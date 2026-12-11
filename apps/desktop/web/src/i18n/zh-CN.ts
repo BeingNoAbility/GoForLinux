@@ -54,6 +54,10 @@ export const zhCN: Dictionary = {
       hardwareIssues: "项硬件提示",
       resetPrefs: "重置",
       resetPrefsTitle: "重置本地保存的装机偏好设置",
+      collapseSidebar: "收起侧边栏 (Ctrl+\\)",
+      expandSidebar: "展开侧边栏 (Ctrl+\\)",
+      openNavMenu: "打开导航侧栏",
+      closeNavMenu: "收起导航侧栏",
     },
   },
   accountExtras: {
