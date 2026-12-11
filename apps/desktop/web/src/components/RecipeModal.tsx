@@ -7,11 +7,17 @@ import {
   Copy,
   Download,
   FileUp,
+  Rocket,
   Share2,
   ShieldCheck,
+  Terminal,
   X,
 } from "lucide-react";
-import { importRecipeTextOrShare } from "../lib/recipe";
+import {
+  buildCliInitSnippet,
+  encodeRecipeDeepLink,
+  importRecipeTextOrShare,
+} from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
 import type { GflRecipe, RecipeExportResponse } from "../types/gfl";
 
@@ -51,6 +57,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
   const { isTauri, t, catalog } = useEnvironment();
   const {
     distroId,
+    username,
     plainPassword,
     jumpToField,
     exportCurrentRecipe,
@@ -67,9 +74,9 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     null,
   );
   const [exportError, setExportError] = useState<string | null>(null);
-  const [copiedKind, setCopiedKind] = useState<"link" | "raw" | "json" | null>(
-    null,
-  );
+  const [copiedKind, setCopiedKind] = useState<
+    "link" | "raw" | "deep" | "cli" | "json" | null
+  >(null);
 
   const [importText, setImportText] = useState("");
   const [importing, setImporting] = useState(false);
@@ -91,7 +98,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
-  // Gently sniff clipboard for a `#r=` or `.gfl.json` recipe when opening the modal (never auto-applying without confirmation).
+  // Gently sniff clipboard for a `#r=` / `goforlinux://` / `.gfl.json` recipe when opening the modal.
   useEffect(() => {
     let active = true;
     if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
@@ -170,6 +177,21 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     if (!exportData) return;
     await copyTextToClipboard(exportData.share_code);
     setCopiedKind("raw");
+    window.setTimeout(() => setCopiedKind(null), 2000);
+  };
+
+  const handleCopyDeepLink = async () => {
+    if (!exportData) return;
+    await copyTextToClipboard(encodeRecipeDeepLink(exportData.recipe));
+    setCopiedKind("deep");
+    window.setTimeout(() => setCopiedKind(null), 2000);
+  };
+
+  const handleCopyCli = async () => {
+    if (!exportData) return;
+    const shareUrl = buildCopyableShareValue(exportData.share_code);
+    await copyTextToClipboard(buildCliInitSnippet(shareUrl, username));
+    setCopiedKind("cli");
     window.setTimeout(() => setCopiedKind(null), 2000);
   };
 
@@ -260,7 +282,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
           </button>
         </div>
 
-        {/* Clipboard Bridge Banner (solves cold-start `#r=` sharing in WeChat / Discord / Tauri) */}
+        {/* Clipboard Bridge Banner */}
         {clipboardCandidate && (
           <div className="px-5 py-2.5 bg-emerald-500/[0.09] border-b border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="inline-flex items-center gap-2 text-emerald-200 min-w-0">
@@ -425,6 +447,44 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                       </>
                     ) : (
                       <span>{t.recipes.copyRawCode}</span>
+                    )}
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={!exportData}
+                    onClick={() => void handleCopyDeepLink()}
+                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    {copiedKind === "deep" ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>{t.recipes.copiedDeepLink}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Rocket className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>{t.recipes.copyDeepLink}</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!exportData}
+                    onClick={() => void handleCopyCli()}
+                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    {copiedKind === "cli" ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>{t.recipes.copiedCliCmd}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Terminal className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>{t.recipes.copyCliCmd}</span>
+                      </>
                     )}
                   </button>
                 </div>

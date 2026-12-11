@@ -217,6 +217,15 @@ export const en = {
     clipboardImportBtn: "Apply Clipboard Recipe",
     copyRawCode: "Copy #r= Token",
     copiedRawCode: "Token Copied!",
+    copyDeepLink: "Copy App Link (goforlinux://)",
+    copiedDeepLink: "App Link Copied!",
+    copyCliCmd: "Copy CLI Command",
+    copiedCliCmd: "CLI Copied!",
+    webHubBadge: "Web Recipe Preview",
+    webHubSubtitle:
+      "Customize your Linux distro & apps online (zero secrets), then launch straight into the Windows app or export .gfl.json.",
+    openInDesktopBtn: "Open in Desktop App",
+    downloadWindowsBtn: "Download for Windows",
     close: "Close",
   },
   preflight: {
