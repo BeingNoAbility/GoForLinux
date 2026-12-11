@@ -1,30 +1,87 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas",
+    "Microsoft YaHei UI", ui-monospace, monospace;
+
+  /* Windows 11 Graphite 4-Tier Surface System */
+  --color-surface-0: #0c0d10;
+  --color-surface-1: #121418;
+  --color-surface-2: #181b20;
+  --color-surface-3: #0e1014;
+  --color-surface-elevated: #1c2026;
+
+  /* Single Unified Primary Accent (Engineering Emerald) */
+  --color-accent: #10b981;
+  --color-accent-fg: #34d399;
+}
+
 @layer base {
   :root {
     color-scheme: dark;
   }
 
-  body {
-    font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-    overflow-x: hidden;
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--color-surface-1);
+    color: #e4e4e7;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid rgba(16, 185, 129, 0.55);
+    outline-offset: 1px;
   }
 
   ::-webkit-scrollbar {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
   }
 
   ::-webkit-scrollbar-track {
-    background: rgba(15, 23, 42, 0.6);
+    background: transparent;
   }
 
   ::-webkit-scrollbar-thumb {
-    background: rgba(71, 85, 105, 0.7);
+    background: rgba(113, 113, 122, 0.35);
     border-radius: 9999px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(100, 116, 139, 0.9);
+    background: rgba(161, 161, 170, 0.55);
   }
+}
+
+.gfl-armed-stripes {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(244, 63, 94, 0.08),
+    rgba(244, 63, 94, 0.08) 8px,
+    rgba(24, 27, 32, 0.92) 8px,
+    rgba(24, 27, 32, 0.92) 16px
+  );
+}
+
+.gfl-esp-stripes {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    rgba(16, 185, 129, 0.28),
+    rgba(16, 185, 129, 0.28) 5px,
+    rgba(16, 185, 129, 0.12) 5px,
+    rgba(16, 185, 129, 0.12) 10px
+  );
 }

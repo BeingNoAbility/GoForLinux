@@ -1,7 +1,5 @@
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -9,11 +7,29 @@ import {
   type ReactNode,
 } from "react";
 import rawCatalog from "../../../../../catalog/catalog.v1.json";
+import {
+  PRESET_FLATPAK_SEEDS,
+  buildInitialSeededFlatpaks,
+  type UnifiedAppCategory,
+} from "../data/presetFlatpakSeeds";
 import { dictionaries, type UiLang } from "../i18n";
-import type { Dictionary } from "../i18n/en";
 import { gflApi, isTauriRuntime } from "../lib/ipc";
 import { decodeRecipeShareInput, validateRecipe } from "../lib/recipe";
-import { RESERVED_USERNAMES, validateStep2Fields } from "../lib/validation";
+import {
+  applyPresetMasterToggle,
+  applySingleAppToggle,
+  cleanSoftwareOnRegionSwitch,
+  computePresetStatus,
+  isRegionAllowed,
+  materializeSoftwareSelection,
+  type PresetStatusSummary,
+  type SoftwareAttribution,
+} from "../lib/softwareModel";
+import {
+  RESERVED_USERNAMES,
+  evaluateWorkbenchReadiness,
+  type WorkbenchSection,
+} from "../lib/validation";
 import type {
   BuildResult,
   ExperienceConfig,
@@ -41,15 +57,32 @@ import type {
   UserIntent,
   WifiConfig,
 } from "../types/gfl";
+import {
+  BuildPipelineContext,
+  DiagnosticsContext,
+  EnvironmentContext,
+  IntentConfigContext,
+  useBuildPipeline,
+  useDiagnostics,
+  useEnvironment,
+  useIntentConfig,
+  type ActiveRecipeBanner,
+  type BuildPipelineContextValue,
+  type DiagnosticsContextValue,
+  type EnvironmentContextValue,
+  type IntentConfigContextValue,
+} from "./contexts";
 
-export type WizardStep = 0 | 1 | 2 | 3;
+export {
+  useBuildPipeline,
+  useDiagnostics,
+  useEnvironment,
+  useIntentConfig,
+  type ActiveRecipeBanner,
+};
+
+export type WizardStep = 0 | 1 | 2 | 3 | 4;
 type FileOutputMode = Exclude<OutputMode, "usb_uefi">;
-
-export interface ActiveRecipeBanner {
-  title: string;
-  distroName: string;
-  itemCount: number;
-}
 
 const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
 
@@ -60,10 +93,18 @@ const DEFAULT_PROXY: ProxyConfig = {
   no_proxy: "localhost,127.0.0.1,::1",
 };
 
-// Static valid SHA-512 crypt placeholder used strictly for zero-IPC-hash recipe exports
-// (`GflRecipe::from_intent` discards `identity` immediately).
-const DUMMY_RECIPE_EXPORT_PASSWORD_HASH =
-  "$6$rounds=5000$gflrecipeexport$rOSFkZBTX7k4.ssVoQE3FW2fg58Pfc.QY7fbcwIoUOQ35p3vDkb1PnByix4kGGmax3oj7EtbCZ1QKHnlo/oeC0";
+// Valid `$6$` format syntactically accepted by `gfl_schema` strictly for zero-secret recipe
+// export (`GflRecipe::from_intent` drops `identity`) and unauthenticated manifest preview
+// (replaced visually by `<PASSWORD_NOT_SET_YET>` in PayloadPreviewModal).
+export const PREVIEW_UNSET_PASSWORD_SENTINEL =
+  "$6$rounds=5000$PASSWORD.NOT.SET$" + "0".repeat(86);
+
+const INITIAL_MATERIALIZED = materializeSoftwareSelection(
+  { preset_ids: ["everyday"], curated_ids: [], flatpak_ids: [] },
+  false,
+  "global",
+  BUNDLED_CATALOG,
+);
 
 function defaultImeForRegion(region: RegionProfile): ImePreset {
   switch (region) {
@@ -118,40 +159,16 @@ function deriveUsername(displayName: string): string {
   return ascii;
 }
 
-function filterSoftwareByRegion(
-  sw: SoftwareSelection,
-  region: RegionProfile,
-  cat: RemoteCatalog | null,
-): SoftwareSelection {
-  if (!cat) return sw;
-  const allowedPresets = new Set(
-    cat.curated_presets
-      .filter((p) => p.regions.includes("*") || p.regions.includes(region))
-      .map((p) => p.id),
-  );
-  const allowedApps = new Set(
-    cat.curated_apps
-      .filter((a) => a.regions.includes("*") || a.regions.includes(region))
-      .map((a) => a.id),
-  );
-  return {
-    preset_ids: sw.preset_ids.filter((id) => allowedPresets.has(id)),
-    curated_ids: sw.curated_ids.filter((id) => allowedApps.has(id)),
-    flatpak_ids: sw.flatpak_ids,
-  };
-}
-
 function buildRecipeBanner(
   recipe: GflRecipe,
+  materializedSw: SoftwareSelection,
   cat: RemoteCatalog | null,
 ): ActiveRecipeBanner {
   const distroName =
     cat?.distros.find((d) => d.id === recipe.distro_id)?.name ??
     recipe.distro_id;
   const itemCount =
-    recipe.software.preset_ids.length +
-    recipe.software.curated_ids.length +
-    recipe.software.flatpak_ids.length;
+    materializedSw.curated_ids.length + materializedSw.flatpak_ids.length;
   return {
     title: recipe.name?.trim() || distroName,
     distroName,
@@ -159,90 +176,13 @@ function buildRecipeBanner(
   };
 }
 
-interface WizardContextValue {
-  isTauri: boolean;
-  uiLang: UiLang;
-  setUiLang: (lang: UiLang) => void;
-  t: Dictionary;
-  step: WizardStep;
-  setStep: (s: WizardStep) => void;
-  catalog: RemoteCatalog | null;
-  catalogSource: string;
-  hostInfo: HostInfoResponse | null;
-  hostPreflight: HostPreflightReport | null;
-  distroId: string;
-  setDistroId: (id: string) => void;
-  safetyMode: SafetyMode;
-  setSafetyMode: (mode: SafetyMode) => void;
-  includeLiveEntry: boolean;
-  setIncludeLiveEntry: (v: boolean) => void;
-  displayName: string;
-  setDisplayName: (name: string) => void;
-  username: string;
-  setUsername: (u: string) => void;
-  plainPassword: string;
-  setPlainPassword: (p: string) => void;
-  hostname: string;
-  setHostname: (h: string) => void;
-  autoLogin: boolean;
-  setAutoLogin: (v: boolean) => void;
-  localization: LocalizationConfig;
-  setLocalization: (patch: Partial<LocalizationConfig>) => void;
-  switchRegion: (region: RegionProfile) => void;
-  wifi: WifiConfig | null;
-  setWifi: (w: WifiConfig | null) => void;
-  proxy: ProxyConfig;
-  setProxy: (patch: Partial<ProxyConfig>) => void;
-  mirrors: MirrorSelection;
-  speedtest: SpeedtestBundle | null;
-  speedtesting: boolean;
-  speedtestError: string | null;
-  triggerSpeedtest: () => Promise<void>;
-  experience: ExperienceConfig;
-  setExperience: (patch: Partial<ExperienceConfig>) => void;
-  software: SoftwareSelection;
-  togglePreset: (presetId: string) => void;
-  toggleCuratedApp: (appId: string) => void;
-  toggleFlatpakApp: (card: FlathubAppCard | string) => void;
-  knownFlatpaks: Record<string, FlathubAppCard>;
-  registerFlatpakCards: (cards: FlathubAppCard[]) => void;
-  activeRecipeBanner: ActiveRecipeBanner | null;
-  dismissRecipeBanner: () => void;
-  applyRecipe: (recipe: GflRecipe) => void;
-  exportCurrentRecipe: (
-    name?: string,
-    description?: string,
-  ) => Promise<RecipeExportResponse>;
-  importRecipeFromInput: (rawInput: string) => Promise<GflRecipe>;
-  output: OutputConfig;
-  setOutput: (patch: Partial<OutputConfig>) => void;
-  outputPath: string;
-  setOutputPath: (p: string) => void;
-  includeFixedUsb: boolean;
-  setIncludeFixedUsb: (v: boolean) => void;
-  usbDisks: PhysicalDisk[];
-  refreshUsbDisks: (includeFixed?: boolean) => Promise<void>;
-  restoringUsb: boolean;
-  restoreUsbError: string | null;
-  restoreUsbResult: RestoredUsb | null;
-  clearRestoreUsbStatus: () => void;
-  restoreSelectedUsb: (label?: string) => Promise<void>;
-  isoInspection: IsoInspectResult | null;
-  setIsoInspection: (r: IsoInspectResult | null) => void;
-  skipLocalChecksum: boolean;
-  setSkipLocalChecksum: (v: boolean) => void;
-  fieldErrors: Record<string, string>;
-  clearFieldError: (field: string) => void;
-  buildMaterializedIntent: () => Promise<UserIntent>;
-  validateStep2BeforeNext: () => boolean;
-  pipelineEvents: PipelineEvent[];
-  building: boolean;
-  buildError: string | null;
-  buildResult: BuildResult | null;
-  startBuild: () => Promise<void>;
-}
-
-const WizardContext = createContext<WizardContextValue | null>(null);
+const SECTION_ORDER: WorkbenchSection[] = [
+  "system",
+  "account",
+  "network",
+  "apps",
+  "flash",
+];
 
 export function WizardProvider({ children }: { children: ReactNode }) {
   const isTauri = useMemo(() => isTauriRuntime(), []);
@@ -252,9 +192,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const distroTouchedRef = useRef<boolean>(false);
   const outputModeTouchedRef = useRef<boolean>(false);
 
-  const [step, setStep] = useState<WizardStep>(0);
+  const [section, setSection] = useState<WorkbenchSection>("system");
+  const [pendingFocusDomId, setPendingFocusDomId] = useState<string | null>(
+    null,
+  );
 
-  // Seed catalog immediately from bundled JSON so Step 1 renders on frame 0 without waiting on network I/O.
   const [catalog, setCatalog] = useState<RemoteCatalog | null>(BUNDLED_CATALOG);
   const [catalogSource, setCatalogSource] = useState<string>("bundled");
   const [hostInfo, setHostInfo] = useState<HostInfoResponse | null>(null);
@@ -269,13 +211,13 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [safetyMode, setSafetyModeState] = useState<SafetyMode>(
     "interactive_storage",
   );
-  const [includeLiveEntry, setIncludeLiveEntry] = useState<boolean>(true);
+  const [includeLiveEntry, setIncludeLiveEntryState] = useState<boolean>(true);
 
   const [displayName, setDisplayNameState] = useState<string>("Alex Morgan");
   const [username, setUsernameState] = useState<string>("alex");
   const [usernameTouched, setUsernameTouched] = useState<boolean>(false);
-  const [plainPassword, setPlainPassword] = useState<string>("");
-  const [hostname, setHostnameState] = useState<string>("alex-linux-pc");
+  const [plainPassword, setPlainPasswordState] = useState<string>("");
+  const [hostname, setHostnameState] = useState<string>("alex-pc");
   const [hostnameTouched, setHostnameTouched] = useState<boolean>(false);
   const [preferredAutoLogin, setPreferredAutoLogin] = useState<boolean>(true);
 
@@ -287,9 +229,12 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     region_profile: "global",
   });
   const [localeTouched, setLocaleTouched] = useState<boolean>(false);
+  const [regionPrunedNotice, setRegionPrunedNotice] = useState<string[]>([]);
 
-  const [wifi, setWifi] = useState<WifiConfig | null>(null);
+  const [wifi, setWifiState] = useState<WifiConfig | null>(null);
   const [proxy, setProxyState] = useState<ProxyConfig>(DEFAULT_PROXY);
+  const [wifiImporting, setWifiImporting] = useState<boolean>(false);
+  const [wifiNote, setWifiNote] = useState<string | null>(null);
 
   const [mirrors, setMirrors] = useState<MirrorSelection>({
     iso: [],
@@ -307,18 +252,27 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     cjk_font_tuning: false,
     auto_gpu_driver: true,
     multimedia_codecs: true,
-    gaming_ready: false,
+    gaming_ready: INITIAL_MATERIALIZED.gamingReady,
     windows_like_desktop: true,
   });
+  const [gamingReadyTouchedManually, setGamingReadyTouchedManually] =
+    useState<boolean>(false);
 
-  const [software, setSoftware] = useState<SoftwareSelection>({
-    preset_ids: ["everyday"],
-    curated_ids: [],
-    flatpak_ids: [],
-  });
+  const [software, setSoftware] = useState<SoftwareSelection>(
+    INITIAL_MATERIALIZED.software,
+  );
+  const [softwareAttribution, setSoftwareAttribution] =
+    useState<SoftwareAttribution>(INITIAL_MATERIALIZED.attribution);
+  const [preservedAppsNotice, setPreservedAppsNotice] = useState<string[]>([]);
+
   const [knownFlatpaks, setKnownFlatpaks] = useState<
     Record<string, FlathubAppCard>
-  >({});
+  >(() => buildInitialSeededFlatpaks("en"));
+  const [flathubQuery, setFlathubQuery] = useState<string>("");
+  const [flathubCategory, setFlathubCategory] =
+    useState<UnifiedAppCategory>("all");
+  const [flathubResults, setFlathubResults] = useState<FlathubAppCard[]>([]);
+  const [flathubSearching, setFlathubSearching] = useState<boolean>(false);
 
   const [activeRecipeBanner, setActiveRecipeBanner] =
     useState<ActiveRecipeBanner | null>(null);
@@ -351,13 +305,28 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [isoInspection, setIsoInspection] = useState<IsoInspectResult | null>(
     null,
   );
-  const [skipLocalChecksum, setSkipLocalChecksum] = useState<boolean>(false);
+  const [inspectingIso, setInspectingIso] = useState<boolean>(false);
+  const [isoInspectError, setIsoInspectError] = useState<string | null>(null);
+  const inspectReqIdRef = useRef<number>(0);
+  const [skipLocalChecksum, setSkipLocalChecksumState] =
+    useState<boolean>(false);
 
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [touchedFields, setTouchedFields] = useState<Record<string, boolean>>(
+    {},
+  );
+  const [submitAttempted, setSubmitAttempted] = useState<boolean>(false);
+  const [backendErrors, setBackendErrors] = useState<Record<string, string>>(
+    {},
+  );
+
   const [pipelineEvents, setPipelineEvents] = useState<PipelineEvent[]>([]);
   const [building, setBuilding] = useState<boolean>(false);
   const [buildError, setBuildError] = useState<string | null>(null);
   const [buildResult, setBuildResult] = useState<BuildResult | null>(null);
+
+  const isBusy = building || restoringUsb;
+  const isBusyRef = useRef<boolean>(false);
+  isBusyRef.current = isBusy;
 
   const setUiLang = useCallback((lang: UiLang) => {
     uiLangTouchedRef.current = true;
@@ -368,7 +337,51 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     if (typeof document !== "undefined") {
       document.documentElement.lang = uiLang;
     }
+    // Refresh localized summaries on frame-0 seeded Flatpaks while preserving online `icon_url`s.
+    setKnownFlatpaks((prev) => {
+      const seeded = buildInitialSeededFlatpaks(uiLang);
+      const next = { ...prev };
+      for (const [id, card] of Object.entries(seeded)) {
+        const existing = next[id];
+        next[id] = existing
+          ? {
+              ...existing,
+              name: existing.icon_url ? existing.name : card.name,
+              summary: existing.icon_url ? existing.summary : card.summary,
+            }
+          : card;
+      }
+      return next;
+    });
   }, [uiLang]);
+
+  const registerFlatpakCards = useCallback((cards: FlathubAppCard[]) => {
+    setKnownFlatpaks((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const c of cards) {
+        const cur = next[c.app_id];
+        const merged: FlathubAppCard = cur
+          ? {
+              ...cur,
+              ...c,
+              icon_url: c.icon_url ?? cur.icon_url,
+            }
+          : c;
+        if (
+          !cur ||
+          cur.name !== merged.name ||
+          cur.summary !== merged.summary ||
+          cur.icon_url !== merged.icon_url ||
+          cur.verified !== merged.verified
+        ) {
+          next[c.app_id] = merged;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
 
   const runSpeedtestFor = useCallback(
     async (
@@ -407,7 +420,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  // Stable identity (`[]` deps) so toggling `includeFixedUsb` in Step 4 never re-runs mount bootstrap.
   const refreshUsbDisks = useCallback(async (incFixed?: boolean) => {
     const effective = incFixed ?? includeFixedUsbRef.current;
     try {
@@ -428,10 +440,36 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  // Persistent Flathub search lifted to store so switching sidebar sections keeps query & results intact.
+  useEffect(() => {
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setFlathubSearching(true);
+      try {
+        const cards = await gflApi.flathubSearch(flathubQuery, 18, proxy);
+        if (!cancelled) {
+          setFlathubResults(cards);
+          registerFlatpakCards(cards);
+        }
+      } catch {
+        if (!cancelled) {
+          setFlathubResults([]);
+        }
+      } finally {
+        if (!cancelled) {
+          setFlathubSearching(false);
+        }
+      }
+    }, 200);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [flathubQuery, proxy, registerFlatpakCards]);
+
   useEffect(() => {
     let active = true;
 
-    // 1. Fire remote/network refreshes asynchronously so slow or offline networks never block startup.
     void gflApi
       .getCatalog()
       .then((catRes) => {
@@ -439,23 +477,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         setCatalog(catRes.catalog);
         setCatalogSource(catRes.source);
       })
-      .catch(() => {
-        // Keep BUNDLED_CATALOG on remote fetch failure.
-      });
-
-    void gflApi
-      .flathubSearch("", 10)
-      .then((popularRes) => {
-        if (!active) return;
-        setKnownFlatpaks((prev) => {
-          const next = { ...prev };
-          for (const c of popularRes) next[c.app_id] = c;
-          return next;
-        });
-      })
       .catch(() => {});
 
-    // 2. Fire fast local hardware scans independently.
     void gflApi
       .getHostPreflight()
       .then((pf) => {
@@ -465,7 +488,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
     void refreshUsbDisks(false);
 
-    // 3. Resolve local host defaults + optional `#r=` URL hash immediately against BUNDLED_CATALOG.
     (async () => {
       let startupRecipe: GflRecipe | null = null;
       if (
@@ -504,7 +526,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         setOutputState((prev) => ({ ...prev, mode: "virtual_usb_image" }));
       }
 
-      // Guard against clobbering any manual edits the user made before hostRes settled.
       if (regionTouchedRef.current || distroTouchedRef.current) {
         return;
       }
@@ -519,7 +540,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         distroIdRef.current = startupRecipe.distro_id;
         setDistroIdState(startupRecipe.distro_id);
         setOutputPaths(defaultOutputPathsForDistro(startupRecipe.distro_id));
-        setIncludeLiveEntry(startupRecipe.include_live_entry);
+        setIncludeLiveEntryState(startupRecipe.include_live_entry);
         setSafetyModeState("interactive_storage");
         setLocalizationState({
           locale: defaultLocaleForRegion(
@@ -531,16 +552,23 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           keyboard_variant: hostRes.keyboard_variant,
           region_profile: startupRecipe.region_profile,
         });
-        setExperienceState(startupRecipe.experience);
-        const filteredSw = filterSoftwareByRegion(
+        const materialized = materializeSoftwareSelection(
           startupRecipe.software,
+          startupRecipe.experience.gaming_ready,
           startupRecipe.region_profile,
           BUNDLED_CATALOG,
         );
-        setSoftware(filteredSw);
+        setExperienceState({
+          ...startupRecipe.experience,
+          gaming_ready: materialized.gamingReady,
+        });
+        setGamingReadyTouchedManually(startupRecipe.experience.gaming_ready);
+        setSoftware(materialized.software);
+        setSoftwareAttribution(materialized.attribution);
         setActiveRecipeBanner(
           buildRecipeBanner(
-            { ...startupRecipe, software: filteredSw },
+            startupRecipe,
+            materialized.software,
             BUNDLED_CATALOG,
           ),
         );
@@ -574,8 +602,22 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     };
   }, [isTauri, refreshUsbDisks, runSpeedtestFor]);
 
+  const resolveAppDisplayName = useCallback(
+    (id: string): string => {
+      const curated = catalog?.curated_apps.find((a) => a.id === id);
+      if (curated) return curated.name;
+      const seed = PRESET_FLATPAK_SEEDS[id];
+      if (seed) {
+        return uiLang === "zh-CN" ? seed.shortName["zh-CN"] : seed.name;
+      }
+      return knownFlatpaks[id]?.name ?? id;
+    },
+    [catalog, knownFlatpaks, uiLang],
+  );
+
   const switchRegion = useCallback(
     (region: RegionProfile) => {
+      if (isBusyRef.current) return;
       regionTouchedRef.current = true;
       speedtestReqIdRef.current += 1;
       setSpeedtesting(false);
@@ -595,8 +637,20 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setMirrors({ iso: [], pkg: [], rpmfusion: [], flathub: [] });
       setSpeedtest(null);
 
-      if (catalog) {
-        setSoftware((prev) => filterSoftwareByRegion(prev, region, catalog));
+      const cleaned = cleanSoftwareOnRegionSwitch({
+        software,
+        attribution: softwareAttribution,
+        nextRegion: region,
+        catalog,
+      });
+      setSoftware(cleaned.software);
+      setSoftwareAttribution(cleaned.attribution);
+      if (cleaned.removedAppIds.length > 0) {
+        setRegionPrunedNotice(
+          cleaned.removedAppIds.map((id) => resolveAppDisplayName(id)),
+        );
+      } else {
+        setRegionPrunedNotice([]);
       }
 
       void runSpeedtestFor(distroId, region, localization.timezone, proxy);
@@ -608,12 +662,55 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       localeTouched,
       localization.timezone,
       proxy,
+      resolveAppDisplayName,
       runSpeedtestFor,
+      software,
+      softwareAttribution,
     ],
+  );
+
+  const dismissRegionPrunedNotice = useCallback(() => {
+    setRegionPrunedNotice([]);
+  }, []);
+
+  const invalidateIsoInspection = useCallback(() => {
+    inspectReqIdRef.current += 1;
+    setInspectingIso(false);
+    setIsoInspection(null);
+    setIsoInspectError(null);
+  }, []);
+
+  const inspectLocalIso = useCallback(
+    async (path: string, verifyChecksum: boolean) => {
+      if (isBusyRef.current) return;
+      const reqId = ++inspectReqIdRef.current;
+      setInspectingIso(true);
+      setIsoInspectError(null);
+      try {
+        const res = await gflApi.inspectLocalIso(
+          path,
+          distroId,
+          verifyChecksum,
+          proxy,
+        );
+        if (reqId !== inspectReqIdRef.current) return;
+        setIsoInspection(res);
+      } catch (err: unknown) {
+        if (reqId !== inspectReqIdRef.current) return;
+        setIsoInspection(null);
+        setIsoInspectError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (reqId === inspectReqIdRef.current) {
+          setInspectingIso(false);
+        }
+      }
+    },
+    [distroId, proxy],
   );
 
   const setDistroId = useCallback(
     (id: string) => {
+      if (isBusyRef.current) return;
       distroTouchedRef.current = true;
       const distroChanged = id !== distroIdRef.current;
       distroIdRef.current = id;
@@ -624,9 +721,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setDistroIdState(id);
       setMirrors({ iso: [], pkg: [], rpmfusion: [], flathub: [] });
       setSpeedtest(null);
-      setIsoInspection(null);
+      invalidateIsoInspection();
       if (distroChanged) {
-        setSkipLocalChecksum(false);
+        setSkipLocalChecksumState(false);
       }
       setBuildResult(null);
       setBuildError(null);
@@ -650,6 +747,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       );
     },
     [
+      invalidateIsoInspection,
       localization.region_profile,
       localization.timezone,
       outputPathsTouched,
@@ -659,15 +757,37 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   );
 
   const setSafetyMode = useCallback((mode: SafetyMode) => {
+    if (isBusyRef.current) return;
     setSafetyModeState(mode);
+  }, []);
+
+  const setIncludeLiveEntry = useCallback((v: boolean) => {
+    if (isBusyRef.current) return;
+    setIncludeLiveEntryState(v);
   }, []);
 
   const autoLogin =
     safetyMode === "full_wipe_unattended" ? false : preferredAutoLogin;
 
+  const setAutoLogin = useCallback((v: boolean) => {
+    if (isBusyRef.current) return;
+    setPreferredAutoLogin(v);
+  }, []);
+
+  const clearBackendError = useCallback((field: string) => {
+    setBackendErrors((prev) => {
+      if (!(field in prev)) return prev;
+      const copy = { ...prev };
+      delete copy[field];
+      return copy;
+    });
+  }, []);
+
   const setDisplayName = useCallback(
     (name: string) => {
+      if (isBusyRef.current) return;
       setDisplayNameState(name);
+      clearBackendError("identity.display_name");
       const derived = deriveUsername(name);
       if (!usernameTouched) {
         setUsernameState(derived);
@@ -676,71 +796,131 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         setHostnameState(`${derived}-pc`);
       }
     },
-    [usernameTouched, hostnameTouched],
+    [clearBackendError, hostnameTouched, usernameTouched],
   );
 
   const setUsername = useCallback(
     (u: string) => {
+      if (isBusyRef.current) return;
       setUsernameTouched(true);
       setUsernameState(u);
+      clearBackendError("identity.username");
       const cleanHost = u.replace(/_/g, "-").replace(/^-+|-+$/g, "");
       if (!hostnameTouched && cleanHost && /^[a-z0-9-]+$/.test(cleanHost)) {
         setHostnameState(`${cleanHost}-pc`);
       }
     },
-    [hostnameTouched],
+    [clearBackendError, hostnameTouched],
   );
 
-  const setHostname = useCallback((h: string) => {
-    setHostnameTouched(true);
-    setHostnameState(h);
-  }, []);
+  const setPlainPassword = useCallback(
+    (p: string) => {
+      if (isBusyRef.current) return;
+      setPlainPasswordState(p);
+      clearBackendError("password");
+    },
+    [clearBackendError],
+  );
 
-  const setLocalization = useCallback((patch: Partial<LocalizationConfig>) => {
-    if (patch.locale !== undefined) {
-      setLocaleTouched(true);
-    }
-    if (patch.region_profile !== undefined) {
-      regionTouchedRef.current = true;
-    }
-    setLocalizationState((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const setHostname = useCallback(
+    (h: string) => {
+      if (isBusyRef.current) return;
+      setHostnameTouched(true);
+      setHostnameState(h);
+      clearBackendError("identity.hostname");
+    },
+    [clearBackendError],
+  );
 
-  const setProxy = useCallback((patch: Partial<ProxyConfig>) => {
-    setProxyState((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const setLocalization = useCallback(
+    (patch: Partial<LocalizationConfig>) => {
+      if (isBusyRef.current) return;
+      if (patch.locale !== undefined) {
+        setLocaleTouched(true);
+      }
+      if (patch.region_profile !== undefined) {
+        regionTouchedRef.current = true;
+      }
+      if (patch.timezone !== undefined) {
+        clearBackendError("localization.timezone");
+      }
+      if (patch.keyboard_variant !== undefined) {
+        clearBackendError("localization.keyboard_variant");
+      }
+      setLocalizationState((prev) => ({ ...prev, ...patch }));
+    },
+    [clearBackendError],
+  );
+
+  const setWifi = useCallback(
+    (w: WifiConfig | null) => {
+      if (isBusyRef.current) return;
+      setWifiState(w);
+      clearBackendError("network.wifi.ssid");
+      clearBackendError("network.wifi.psk");
+    },
+    [clearBackendError],
+  );
+
+  const setProxy = useCallback(
+    (patch: Partial<ProxyConfig>) => {
+      if (isBusyRef.current) return;
+      setProxyState((prev) => ({ ...prev, ...patch }));
+      clearBackendError("network.proxy");
+      clearBackendError("network.proxy.no_proxy");
+    },
+    [clearBackendError],
+  );
 
   const setExperience = useCallback((patch: Partial<ExperienceConfig>) => {
+    if (isBusyRef.current) return;
+    if (patch.gaming_ready !== undefined) {
+      setGamingReadyTouchedManually(true);
+    }
     setExperienceState((prev) => ({ ...prev, ...patch }));
   }, []);
 
-  const setOutput = useCallback((patch: Partial<OutputConfig>) => {
-    if (patch.mode !== undefined) {
-      outputModeTouchedRef.current = true;
-    }
-    setOutputState((prev) => {
-      if (patch.mode && patch.mode !== prev.mode) {
-        setPipelineEvents([]);
-      }
-      if (
-        (patch.mode && patch.mode !== prev.mode) ||
-        (patch.target_disk_id !== undefined &&
-          patch.target_disk_id !== prev.target_disk_id)
-      ) {
-        setRestoreUsbError(null);
-        setRestoreUsbResult(null);
-      }
-      return { ...prev, ...patch };
-    });
-    setBuildResult(null);
-    setBuildError(null);
+  const toggleGamingReadyExplicit = useCallback((next?: boolean) => {
+    if (isBusyRef.current) return;
+    setGamingReadyTouchedManually(true);
+    setExperienceState((prev) => ({
+      ...prev,
+      gaming_ready: next ?? !prev.gaming_ready,
+    }));
   }, []);
+
+  const setOutput = useCallback(
+    (patch: Partial<OutputConfig>) => {
+      if (isBusyRef.current) return;
+      if (patch.mode !== undefined) {
+        outputModeTouchedRef.current = true;
+      }
+      setOutputState((prev) => {
+        if (patch.mode && patch.mode !== prev.mode) {
+          setPipelineEvents([]);
+        }
+        if (
+          (patch.mode && patch.mode !== prev.mode) ||
+          (patch.target_disk_id !== undefined &&
+            patch.target_disk_id !== prev.target_disk_id)
+        ) {
+          setRestoreUsbError(null);
+          setRestoreUsbResult(null);
+        }
+        return { ...prev, ...patch };
+      });
+      setBuildResult(null);
+      setBuildError(null);
+    },
+    [],
+  );
 
   const outputPath =
     output.mode === "usb_uefi" ? "" : outputPaths[output.mode];
 
   const setOutputPath = useCallback(
     (p: string) => {
+      if (isBusyRef.current) return;
       if (output.mode === "usb_uefi") return;
       const m: FileOutputMode = output.mode;
       setOutputPaths((prev) => ({ ...prev, [m]: p }));
@@ -751,6 +931,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
   const setIncludeFixedUsb = useCallback(
     (v: boolean) => {
+      if (isBusyRef.current) return;
       includeFixedUsbRef.current = v;
       setIncludeFixedUsbState(v);
       void refreshUsbDisks(v);
@@ -758,7 +939,13 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [refreshUsbDisks],
   );
 
+  const setSkipLocalChecksum = useCallback((v: boolean) => {
+    if (isBusyRef.current) return;
+    setSkipLocalChecksumState(v);
+  }, []);
+
   const triggerSpeedtest = useCallback(async () => {
+    if (isBusyRef.current) return;
     await runSpeedtestFor(
       distroId,
       localization.region_profile,
@@ -773,25 +960,50 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     runSpeedtestFor,
   ]);
 
+  const t = dictionaries[uiLang];
+
+  const importWindowsWifi = useCallback(async (): Promise<WifiConfig | null> => {
+    if (isBusyRef.current) return null;
+    setWifiImporting(true);
+    setWifiNote(null);
+    try {
+      const detected = await gflApi.readCurrentWifi();
+      if (detected) {
+        setWifiState(detected);
+        clearBackendError("network.wifi.ssid");
+        clearBackendError("network.wifi.psk");
+        return detected;
+      }
+      setWifiNote(t.step2.noActiveWifi);
+      return null;
+    } catch (e: unknown) {
+      setWifiNote(e instanceof Error ? e.message : String(e));
+      return null;
+    } finally {
+      setWifiImporting(false);
+    }
+  }, [clearBackendError, t.step2.noActiveWifi]);
+
   const dismissRecipeBanner = useCallback(() => {
     setActiveRecipeBanner(null);
   }, []);
 
   const applyRecipe = useCallback(
     (recipe: GflRecipe) => {
+      if (isBusyRef.current) return;
       distroTouchedRef.current = true;
       regionTouchedRef.current = true;
       const distroChanged = recipe.distro_id !== distroIdRef.current;
       distroIdRef.current = recipe.distro_id;
 
       setDistroIdState(recipe.distro_id);
-      setIncludeLiveEntry(recipe.include_live_entry);
-      // Security rule: imported recipes must ALWAYS reset disk safety mode to Safe Mode!
+      setIncludeLiveEntryState(recipe.include_live_entry);
+      // Security invariant: imported recipes ALWAYS enforce Safe Mode.
       setSafetyModeState("interactive_storage");
 
-      setIsoInspection(null);
+      invalidateIsoInspection();
       if (distroChanged) {
-        setSkipLocalChecksum(false);
+        setSkipLocalChecksumState(false);
       }
       setBuildResult(null);
       setBuildError(null);
@@ -819,13 +1031,21 @@ export function WizardProvider({ children }: { children: ReactNode }) {
             ),
       }));
 
-      setExperienceState(recipe.experience);
-      const filteredSw = filterSoftwareByRegion(
+      const materialized = materializeSoftwareSelection(
         recipe.software,
+        recipe.experience.gaming_ready,
         recipe.region_profile,
         catalog,
       );
-      setSoftware(filteredSw);
+      setExperienceState({
+        ...recipe.experience,
+        gaming_ready: materialized.gamingReady,
+      });
+      setGamingReadyTouchedManually(recipe.experience.gaming_ready);
+      setSoftware(materialized.software);
+      setSoftwareAttribution(materialized.attribution);
+      setPreservedAppsNotice([]);
+      setRegionPrunedNotice([]);
 
       setMirrors({ iso: [], pkg: [], rpmfusion: [], flathub: [] });
       setSpeedtest(null);
@@ -838,12 +1058,13 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       );
 
       setActiveRecipeBanner(
-        buildRecipeBanner({ ...recipe, software: filteredSw }, catalog),
+        buildRecipeBanner(recipe, materialized.software, catalog),
       );
     },
     [
       catalog,
       hostInfo?.posix_locale,
+      invalidateIsoInspection,
       localeTouched,
       localization.timezone,
       outputPathsTouched,
@@ -852,68 +1073,144 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     ],
   );
 
-  const togglePreset = useCallback((presetId: string) => {
-    setSoftware((prev) => {
-      const exists = prev.preset_ids.includes(presetId);
-      return {
-        ...prev,
-        preset_ids: exists
-          ? prev.preset_ids.filter((id) => id !== presetId)
-          : [...prev.preset_ids, presetId],
-      };
-    });
-  }, []);
+  const visiblePresets = useMemo(
+    () =>
+      (catalog?.curated_presets ?? []).filter((p) =>
+        isRegionAllowed(p.regions, localization.region_profile),
+      ),
+    [catalog, localization.region_profile],
+  );
 
-  const toggleCuratedApp = useCallback((appId: string) => {
-    setSoftware((prev) => {
-      const exists = prev.curated_ids.includes(appId);
-      return {
-        ...prev,
-        curated_ids: exists
-          ? prev.curated_ids.filter((id) => id !== appId)
-          : [...prev.curated_ids, appId],
-      };
-    });
-  }, []);
-
-  const registerFlatpakCards = useCallback((cards: FlathubAppCard[]) => {
-    setKnownFlatpaks((prev) => {
-      const next = { ...prev };
-      for (const c of cards) next[c.app_id] = c;
-      return next;
-    });
-  }, []);
-
-  const toggleFlatpakApp = useCallback((item: FlathubAppCard | string) => {
-    const id = typeof item === "string" ? item : item.app_id;
-    if (typeof item !== "string") {
-      setKnownFlatpaks((prev) => ({ ...prev, [item.app_id]: item }));
+  const presetStatuses = useMemo(() => {
+    const out: Record<string, PresetStatusSummary> = {};
+    for (const p of visiblePresets) {
+      out[p.id] = computePresetStatus(p, software);
     }
-    setSoftware((prev) => {
-      const exists = prev.flatpak_ids.includes(id);
-      return {
-        ...prev,
-        flatpak_ids: exists
-          ? prev.flatpak_ids.filter((x) => x !== id)
-          : [...prev.flatpak_ids, id],
-      };
-    });
+    return out;
+  }, [software, visiblePresets]);
+
+  const dismissPreservedAppsNotice = useCallback(() => {
+    setPreservedAppsNotice([]);
   }, []);
 
-  const clearFieldError = useCallback((field: string) => {
-    setFieldErrors((prev) => {
-      if (!(field in prev)) return prev;
-      const copy = { ...prev };
-      delete copy[field];
-      return copy;
-    });
+  const togglePreset = useCallback(
+    (presetId: string) => {
+      if (isBusyRef.current) return;
+      const preset = visiblePresets.find((p) => p.id === presetId);
+      if (!preset) return;
+      const res = applyPresetMasterToggle({
+        preset,
+        allVisiblePresets: visiblePresets,
+        software,
+        attribution: softwareAttribution,
+        gamingReady: experience.gaming_ready,
+        gamingReadyTouchedManually,
+      });
+      setSoftware(res.software);
+      setSoftwareAttribution(res.attribution);
+      if (res.gamingReady !== experience.gaming_ready) {
+        setExperienceState((prev) => ({
+          ...prev,
+          gaming_ready: res.gamingReady,
+        }));
+      }
+      if (res.preservedAppIds.length > 0) {
+        setPreservedAppsNotice(
+          res.preservedAppIds.map((id) => resolveAppDisplayName(id)),
+        );
+      } else {
+        setPreservedAppsNotice([]);
+      }
+    },
+    [
+      experience.gaming_ready,
+      gamingReadyTouchedManually,
+      resolveAppDisplayName,
+      software,
+      softwareAttribution,
+      visiblePresets,
+    ],
+  );
+
+  const toggleCuratedApp = useCallback(
+    (appId: string, viaPresetId?: string) => {
+      if (isBusyRef.current) return;
+      const res = applySingleAppToggle({
+        kind: "curated",
+        appId,
+        viaPresetId,
+        software,
+        attribution: softwareAttribution,
+      });
+      setSoftware(res.software);
+      setSoftwareAttribution(res.attribution);
+      setPreservedAppsNotice([]);
+    },
+    [software, softwareAttribution],
+  );
+
+  const toggleFlatpakApp = useCallback(
+    (item: FlathubAppCard | string, viaPresetId?: string) => {
+      if (isBusyRef.current) return;
+      const id = typeof item === "string" ? item : item.app_id;
+      if (typeof item !== "string") {
+        registerFlatpakCards([item]);
+      }
+      const res = applySingleAppToggle({
+        kind: "flatpak",
+        appId: id,
+        viaPresetId,
+        software,
+        attribution: softwareAttribution,
+      });
+      setSoftware(res.software);
+      setSoftwareAttribution(res.attribution);
+      setPreservedAppsNotice([]);
+    },
+    [registerFlatpakCards, software, softwareAttribution],
+  );
+
+  const clearAllSelectedApps = useCallback(() => {
+    if (isBusyRef.current) return;
+    setSoftware({ preset_ids: [], curated_ids: [], flatpak_ids: [] });
+    setSoftwareAttribution({ curatedSources: {}, flatpakSources: {} });
+    setPreservedAppsNotice([]);
+    if (!gamingReadyTouchedManually) {
+      setExperienceState((prev) => ({ ...prev, gaming_ready: false }));
+    }
+  }, [gamingReadyTouchedManually]);
+
+  const selectedAppCount =
+    software.curated_ids.length + software.flatpak_ids.length;
+
+  const markFieldTouched = useCallback((field: string) => {
+    setTouchedFields((prev) =>
+      prev[field] ? prev : { ...prev, [field]: true },
+    );
   }, []);
 
-  const t = dictionaries[uiLang];
+  const markSubmitAttempted = useCallback(() => {
+    setSubmitAttempted(true);
+  }, []);
 
-  const validateStep2BeforeNext = useCallback((): boolean => {
+  const clearPendingFocus = useCallback(() => {
+    setPendingFocusDomId(null);
+  }, []);
+
+  const jumpToField = useCallback(
+    (targetSection: WorkbenchSection, domId?: string) => {
+      setSection(targetSection);
+      if (domId) {
+        setPendingFocusDomId(domId);
+      }
+    },
+    [],
+  );
+
+  const readiness = useMemo(() => {
     const v = t.step2.validation;
-    const errs = validateStep2Fields(
+    const rm = t.flashExtras.readinessMsgs;
+    return evaluateWorkbenchReadiness(
       {
         displayName,
         username,
@@ -923,6 +1220,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         keyboardVariant: localization.keyboard_variant,
         wifi,
         proxy,
+        output,
+        outputPath,
+        usbDisks,
+        isoInspection,
+        skipLocalChecksum,
       },
       {
         displayName: v.displayName,
@@ -937,21 +1239,47 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         proxyEmpty: v.proxyEmpty,
         proxyInvalidUrl: (u) => `${v.proxyInvalidUrl}\`${u}\``,
         noProxyInvalid: v.noProxyInvalid,
+        passwordPending: rm.passwordPending,
+        usbTargetMissing: rm.usbTargetMissing,
+        outputPathMissing: rm.outputPathMissing,
+        localIsoMissing: rm.localIsoMissing,
+        localIsoLayoutInvalid: rm.localIsoLayoutInvalid,
+        localIsoChecksumMismatch: rm.localIsoChecksumMismatch,
       },
     );
-    setFieldErrors(errs);
-    return Object.keys(errs).length === 0;
   }, [
-    t,
     displayName,
-    username,
-    plainPassword,
     hostname,
-    localization.timezone,
+    isoInspection,
     localization.keyboard_variant,
-    wifi,
+    localization.timezone,
+    output,
+    outputPath,
+    plainPassword,
     proxy,
+    skipLocalChecksum,
+    t.flashExtras.readinessMsgs,
+    t.step2.validation,
+    usbDisks,
+    username,
+    wifi,
   ]);
+
+  const visibleFieldError = useCallback(
+    (field: string): string | undefined => {
+      if (backendErrors[field]) return backendErrors[field];
+      const err = readiness.fieldErrors[field];
+      if (!err) return undefined;
+      if (field === "password" && plainPassword.length === 0 && !submitAttempted) {
+        return undefined;
+      }
+      if (submitAttempted || touchedFields[field]) {
+        return err;
+      }
+      return undefined;
+    },
+    [backendErrors, plainPassword.length, readiness.fieldErrors, submitAttempted, touchedFields],
+  );
 
   const assembleIntentWithHash = useCallback(
     (password_sha512: string): UserIntent => {
@@ -999,41 +1327,61 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         },
         mirrors,
         experience,
-        software,
+        software: {
+          preset_ids: [],
+          curated_ids: software.curated_ids,
+          flatpak_ids: software.flatpak_ids,
+        },
         output,
       };
     },
     [
-      wifi,
-      distroId,
-      safetyMode,
-      includeLiveEntry,
-      displayName,
-      username,
-      hostname,
       autoLogin,
-      localization,
-      proxy,
-      mirrors,
+      displayName,
+      distroId,
       experience,
-      software,
+      hostname,
+      includeLiveEntry,
+      localization,
+      mirrors,
       output,
+      proxy,
+      safetyMode,
+      software.curated_ids,
+      software.flatpak_ids,
+      username,
+      wifi,
     ],
   );
 
   const buildMaterializedIntent = useCallback(async (): Promise<UserIntent> => {
-    const effectivePass =
-      [...plainPassword].length >= 4 ? plainPassword : "ChangeMe123!";
-    const password_sha512 = await gflApi.hashPassword(effectivePass);
+    const password_sha512 = await gflApi.hashPassword(plainPassword);
     return assembleIntentWithHash(password_sha512);
-  }, [plainPassword, assembleIntentWithHash]);
+  }, [assembleIntentWithHash, plainPassword]);
+
+  const buildPreviewIntent = useCallback(async (): Promise<{
+    intent: UserIntent;
+    usedPlaceholderPassword: boolean;
+  }> => {
+    if ([...plainPassword].length >= 4) {
+      const password_sha512 = await gflApi.hashPassword(plainPassword);
+      return {
+        intent: assembleIntentWithHash(password_sha512),
+        usedPlaceholderPassword: false,
+      };
+    }
+    return {
+      intent: assembleIntentWithHash(PREVIEW_UNSET_PASSWORD_SENTINEL),
+      usedPlaceholderPassword: true,
+    };
+  }, [assembleIntentWithHash, plainPassword]);
 
   const exportCurrentRecipe = useCallback(
     async (
       name?: string,
       description?: string,
     ): Promise<RecipeExportResponse> => {
-      const intent = assembleIntentWithHash(DUMMY_RECIPE_EXPORT_PASSWORD_HASH);
+      const intent = assembleIntentWithHash(PREVIEW_UNSET_PASSWORD_SENTINEL);
       return gflApi.exportRecipe(
         intent,
         name?.trim() ? name : null,
@@ -1045,6 +1393,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
   const importRecipeFromInput = useCallback(
     async (rawInput: string): Promise<GflRecipe> => {
+      if (isBusyRef.current) {
+        throw new Error("Cannot import recipe while a media build is running.");
+      }
       const trimmed = rawInput.trim();
       if (!trimmed) {
         throw new Error(
@@ -1066,6 +1417,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
   const restoreSelectedUsb = useCallback(
     async (label?: string) => {
+      if (isBusyRef.current) return;
       const targetId = output.target_disk_id;
       if (!targetId) return;
       const selectedDisk = usbDisks.find((d) => d.disk_id === targetId);
@@ -1093,17 +1445,25 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         setRestoringUsb(false);
       }
     },
-    [output.target_disk_id, usbDisks, includeFixedUsb, refreshUsbDisks],
+    [includeFixedUsb, output.target_disk_id, refreshUsbDisks, usbDisks],
   );
 
   const startBuild = useCallback(async () => {
-    if (!validateStep2BeforeNext()) {
-      setStep(1);
+    if (isBusyRef.current) return;
+    setSubmitAttempted(true);
+    if (!readiness.canBuild) {
+      const firstIssue = readiness.issues[0];
+      if (firstIssue && firstIssue.section !== "flash") {
+        setSection(firstIssue.section);
+        setPendingFocusDomId(firstIssue.domId);
+      }
       return;
     }
+
     setBuilding(true);
     setBuildError(null);
     setBuildResult(null);
+    setBackendErrors({});
     setRestoreUsbError(null);
     setRestoreUsbResult(null);
     setPipelineEvents([]);
@@ -1125,7 +1485,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           skip_local_checksum: skipLocalChecksum,
         },
         (ev) => {
-          setPipelineEvents((prev) => [...prev.slice(-24), ev]);
+          setPipelineEvents((prev) => [...prev.slice(-29), ev]);
         },
       );
       setBuildResult(res);
@@ -1135,7 +1495,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         for (const e of err as FieldValidationError[]) {
           mapped[e.field] = e.reason;
         }
-        setFieldErrors(mapped);
+        setBackendErrors(mapped);
         setBuildError(
           (err as FieldValidationError[])
             .map((e) => `${e.field}: ${e.reason}`)
@@ -1150,103 +1510,296 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setBuilding(false);
     }
   }, [
-    validateStep2BeforeNext,
     buildMaterializedIntent,
-    usbDisks,
-    outputPath,
     includeFixedUsb,
+    outputPath,
+    readiness.canBuild,
+    readiness.issues,
     skipLocalChecksum,
+    usbDisks,
   ]);
 
-  const value: WizardContextValue = {
-    isTauri,
-    uiLang,
-    setUiLang,
-    t,
-    step,
-    setStep,
-    catalog,
-    catalogSource,
-    hostInfo,
-    hostPreflight,
-    distroId,
-    setDistroId,
-    safetyMode,
-    setSafetyMode,
-    includeLiveEntry,
-    setIncludeLiveEntry,
-    displayName,
-    setDisplayName,
-    username,
-    setUsername,
-    plainPassword,
-    setPlainPassword,
-    hostname,
-    setHostname,
-    autoLogin,
-    setAutoLogin: setPreferredAutoLogin,
-    localization,
-    setLocalization,
-    switchRegion,
-    wifi,
-    setWifi,
-    proxy,
-    setProxy,
-    mirrors,
-    speedtest,
-    speedtesting,
-    speedtestError,
-    triggerSpeedtest,
-    experience,
-    setExperience,
-    software,
-    togglePreset,
-    toggleCuratedApp,
-    toggleFlatpakApp,
-    knownFlatpaks,
-    registerFlatpakCards,
-    activeRecipeBanner,
-    dismissRecipeBanner,
-    applyRecipe,
-    exportCurrentRecipe,
-    importRecipeFromInput,
-    output,
-    setOutput,
-    outputPath,
-    setOutputPath,
-    includeFixedUsb,
-    setIncludeFixedUsb,
-    usbDisks,
-    refreshUsbDisks,
-    restoringUsb,
-    restoreUsbError,
-    restoreUsbResult,
-    clearRestoreUsbStatus,
-    restoreSelectedUsb,
-    isoInspection,
-    setIsoInspection,
-    skipLocalChecksum,
-    setSkipLocalChecksum,
-    fieldErrors,
-    clearFieldError,
-    buildMaterializedIntent,
-    validateStep2BeforeNext,
-    pipelineEvents,
-    building,
-    buildError,
-    buildResult,
-    startBuild,
-  };
+  const envValue = useMemo<EnvironmentContextValue>(
+    () => ({
+      isTauri,
+      uiLang,
+      setUiLang,
+      t,
+      catalog,
+      catalogSource,
+      hostInfo,
+      hostPreflight,
+    }),
+    [
+      catalog,
+      catalogSource,
+      hostInfo,
+      hostPreflight,
+      isTauri,
+      setUiLang,
+      t,
+      uiLang,
+    ],
+  );
+
+  const intentValue = useMemo<IntentConfigContextValue>(
+    () => ({
+      isBusy,
+      section,
+      setSection,
+      pendingFocusDomId,
+      clearPendingFocus,
+      jumpToField,
+      distroId,
+      setDistroId,
+      safetyMode,
+      setSafetyMode,
+      includeLiveEntry,
+      setIncludeLiveEntry,
+      displayName,
+      setDisplayName,
+      username,
+      setUsername,
+      usernameTouched,
+      plainPassword,
+      setPlainPassword,
+      hostname,
+      setHostname,
+      hostnameTouched,
+      autoLogin,
+      setAutoLogin,
+      localization,
+      setLocalization,
+      switchRegion,
+      regionPrunedNotice,
+      dismissRegionPrunedNotice,
+      wifi,
+      setWifi,
+      proxy,
+      setProxy,
+      experience,
+      setExperience,
+      toggleGamingReadyExplicit,
+      software,
+      selectedAppCount,
+      presetStatuses,
+      preservedAppsNotice,
+      dismissPreservedAppsNotice,
+      togglePreset,
+      toggleCuratedApp,
+      toggleFlatpakApp,
+      clearAllSelectedApps,
+      output,
+      setOutput,
+      outputPath,
+      setOutputPath,
+      activeRecipeBanner,
+      dismissRecipeBanner,
+      applyRecipe,
+      exportCurrentRecipe,
+      importRecipeFromInput,
+      buildMaterializedIntent,
+      buildPreviewIntent,
+      touchedFields,
+      markFieldTouched,
+      submitAttempted,
+      markSubmitAttempted,
+      readiness,
+      visibleFieldError,
+    }),
+    [
+      activeRecipeBanner,
+      applyRecipe,
+      autoLogin,
+      buildMaterializedIntent,
+      buildPreviewIntent,
+      clearAllSelectedApps,
+      clearPendingFocus,
+      dismissPreservedAppsNotice,
+      dismissRecipeBanner,
+      dismissRegionPrunedNotice,
+      displayName,
+      distroId,
+      experience,
+      exportCurrentRecipe,
+      hostname,
+      hostnameTouched,
+      importRecipeFromInput,
+      includeLiveEntry,
+      isBusy,
+      jumpToField,
+      localization,
+      markFieldTouched,
+      markSubmitAttempted,
+      output,
+      outputPath,
+      pendingFocusDomId,
+      plainPassword,
+      preservedAppsNotice,
+      presetStatuses,
+      proxy,
+      readiness,
+      regionPrunedNotice,
+      safetyMode,
+      section,
+      selectedAppCount,
+      setAutoLogin,
+      setDisplayName,
+      setDistroId,
+      setExperience,
+      setHostname,
+      setIncludeLiveEntry,
+      setLocalization,
+      setOutput,
+      setOutputPath,
+      setPlainPassword,
+      setProxy,
+      setSafetyMode,
+      setUsername,
+      setWifi,
+      software,
+      submitAttempted,
+      switchRegion,
+      toggleCuratedApp,
+      toggleFlatpakApp,
+      toggleGamingReadyExplicit,
+      togglePreset,
+      touchedFields,
+      username,
+      usernameTouched,
+      visibleFieldError,
+      wifi,
+    ],
+  );
+
+  const diagnosticsValue = useMemo<DiagnosticsContextValue>(
+    () => ({
+      mirrors,
+      speedtest,
+      speedtesting,
+      speedtestError,
+      triggerSpeedtest,
+      includeFixedUsb,
+      setIncludeFixedUsb,
+      usbDisks,
+      refreshUsbDisks,
+      isoInspection,
+      setIsoInspection,
+      inspectingIso,
+      isoInspectError,
+      inspectLocalIso,
+      invalidateIsoInspection,
+      skipLocalChecksum,
+      setSkipLocalChecksum,
+      knownFlatpaks,
+      registerFlatpakCards,
+      flathubQuery,
+      setFlathubQuery,
+      flathubCategory,
+      setFlathubCategory,
+      flathubResults,
+      flathubSearching,
+      wifiImporting,
+      wifiNote,
+      setWifiNote,
+      importWindowsWifi,
+    }),
+    [
+      flathubCategory,
+      flathubQuery,
+      flathubResults,
+      flathubSearching,
+      importWindowsWifi,
+      includeFixedUsb,
+      inspectLocalIso,
+      inspectingIso,
+      invalidateIsoInspection,
+      isoInspectError,
+      isoInspection,
+      knownFlatpaks,
+      mirrors,
+      refreshUsbDisks,
+      registerFlatpakCards,
+      setIncludeFixedUsb,
+      setSkipLocalChecksum,
+      skipLocalChecksum,
+      speedtest,
+      speedtestError,
+      speedtesting,
+      triggerSpeedtest,
+      usbDisks,
+      wifiImporting,
+      wifiNote,
+    ],
+  );
+
+  const buildValue = useMemo<BuildPipelineContextValue>(
+    () => ({
+      building,
+      restoringUsb,
+      isBusy,
+      pipelineEvents,
+      buildError,
+      buildResult,
+      restoreUsbError,
+      restoreUsbResult,
+      clearRestoreUsbStatus,
+      restoreSelectedUsb,
+      startBuild,
+    }),
+    [
+      buildError,
+      buildResult,
+      building,
+      clearRestoreUsbStatus,
+      isBusy,
+      pipelineEvents,
+      restoreSelectedUsb,
+      restoreUsbError,
+      restoreUsbResult,
+      restoringUsb,
+      startBuild,
+    ],
+  );
 
   return (
-    <WizardContext.Provider value={value}>{children}</WizardContext.Provider>
+    <EnvironmentContext.Provider value={envValue}>
+      <IntentConfigContext.Provider value={intentValue}>
+        <DiagnosticsContext.Provider value={diagnosticsValue}>
+          <BuildPipelineContext.Provider value={buildValue}>
+            {children}
+          </BuildPipelineContext.Provider>
+        </DiagnosticsContext.Provider>
+      </IntentConfigContext.Provider>
+    </EnvironmentContext.Provider>
   );
 }
 
-export function useWizard(): WizardContextValue {
-  const ctx = useContext(WizardContext);
-  if (!ctx) {
-    throw new Error("useWizard must be used within WizardProvider");
-  }
-  return ctx;
+/** Combined compatibility facade for modals or callers needing cross-slice access. */
+export function useWizard() {
+  const env = useEnvironment();
+  const intent = useIntentConfig();
+  const diag = useDiagnostics();
+  const build = useBuildPipeline();
+
+  const step = SECTION_ORDER.indexOf(intent.section) as WizardStep;
+  const setStep = (s: WizardStep) => {
+    const target = SECTION_ORDER[s] ?? "system";
+    intent.setSection(target);
+  };
+
+  return {
+    ...env,
+    ...intent,
+    ...diag,
+    ...build,
+    step,
+    setStep,
+    fieldErrors: intent.readiness.fieldErrors,
+    clearFieldError: intent.markFieldTouched,
+    validateStep2BeforeNext: () => {
+      intent.markSubmitAttempted();
+      return Object.keys(intent.readiness.fieldErrors).length === 0;
+    },
+  };
 }

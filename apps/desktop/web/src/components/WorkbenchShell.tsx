@@ -1,0 +1,644 @@
+import { useEffect, useState, type ReactNode } from "react";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Boxes,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Cpu,
+  Disc,
+  Eye,
+  Languages,
+  Loader2,
+  MonitorCog,
+  Rocket,
+  Share2,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  UserCheck,
+  Wifi,
+  X,
+} from "lucide-react";
+import type { Dictionary } from "../i18n/en";
+import type { WorkbenchSection } from "../lib/validation";
+import {
+  useBuildPipeline,
+  useDiagnostics,
+  useEnvironment,
+  useIntentConfig,
+} from "../state/wizardStore";
+import type { PipelineEvent } from "../types/gfl";
+import { PayloadPreviewModal } from "./PayloadPreviewModal";
+import { RecipeModal } from "./RecipeModal";
+
+const SECTION_LIST: WorkbenchSection[] = [
+  "system",
+  "account",
+  "network",
+  "apps",
+  "flash",
+];
+
+function summarizePipelineProgress(
+  events: PipelineEvent[],
+  t: Dictionary,
+): { label: string; pct: number } | null {
+  const last = events[events.length - 1];
+  if (!last) return null;
+  const p = t.step4.phases;
+  switch (last.phase) {
+    case "generating_payload":
+      return { label: p.generatingPayload, pct: 8 };
+    case "resolving_checksum":
+      return { label: p.resolvingChecksum, pct: 12 };
+    case "downloading_iso": {
+      const pct =
+        last.total_bytes > 0
+          ? Math.min(
+              62,
+              Math.round((last.downloaded_bytes / last.total_bytes) * 50) + 12,
+            )
+          : 28;
+      return { label: p.downloadingIso.replace(/[:：]\s*$/, ""), pct };
+    }
+    case "mirror_switched":
+      return { label: p.mirrorSwitched, pct: 30 };
+    case "verifying_checksum":
+      return { label: p.verifyingChecksum, pct: 65 };
+    case "checksum_verified":
+      return { label: p.checksumVerified, pct: 70 };
+    case "formatting_usb":
+      return { label: p.formattingUsb.replace(/[:：]\s*$/, ""), pct: 76 };
+    case "writing_files": {
+      const pct =
+        last.bytes_total > 0
+          ? Math.min(
+              99,
+              Math.round((last.bytes_done / last.bytes_total) * 23) + 76,
+            )
+          : 88;
+      return {
+        label: `${p.writingFiles} ${last.current_file || "grub.cfg"}`,
+        pct,
+      };
+    }
+    case "completed":
+      return { label: t.step4.doneTitle, pct: 100 };
+  }
+}
+
+/**
+ * Isolated component subscribing to `useBuildPipeline()` so 120ms progress events
+ * never re-render the rest of the sidebar or active configuration panels.
+ */
+function SidebarBuildDockCard() {
+  const { t } = useEnvironment();
+  const { section, setSection, readiness, safetyMode } = useIntentConfig();
+  const { building, restoringUsb, pipelineEvents, buildResult } =
+    useBuildPipeline();
+
+  if (building || restoringUsb) {
+    const info = summarizePipelineProgress(pipelineEvents, t);
+    const pct = restoringUsb ? 55 : (info?.pct ?? 18);
+    const label = restoringUsb
+      ? t.usbRestore.restoring
+      : (info?.label ?? t.step4.building);
+
+    return (
+      <button
+        type="button"
+        onClick={() => setSection("flash")}
+        className="w-full text-left rounded-md bg-surface-2 hover:bg-[#1e2229] border border-emerald-500/40 p-2.5 space-y-1.5 transition cursor-pointer"
+      >
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="inline-flex items-center gap-1.5 font-medium text-emerald-300 truncate">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span className="truncate">{label}</span>
+          </span>
+          <span className="font-mono tabular-nums text-[11px] text-zinc-300 shrink-0">
+            {pct}%
+          </span>
+        </div>
+        <div className="w-full h-1.5 rounded-full bg-surface-3 overflow-hidden">
+          <div
+            className="h-full bg-emerald-400 transition-all duration-200"
+            style={{ width: `${pct}%` }}
+          />
+        </div>
+      </button>
+    );
+  }
+
+  if (section === "flash") {
+    if (buildResult) {
+      return (
+        <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-2.5 py-2 flex items-center gap-2 text-xs text-emerald-300">
+          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate font-medium">{t.step4.doneTitle}</span>
+        </div>
+      );
+    }
+    return null;
+  }
+
+  const issueCount = readiness.issues.length;
+  const isArmed = safetyMode === "full_wipe_unattended";
+
+  return (
+    <button
+      type="button"
+      onClick={() => setSection("flash")}
+      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-semibold transition cursor-pointer ${
+        isArmed
+          ? "bg-rose-500 hover:bg-rose-400 text-white"
+          : readiness.canBuild
+            ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
+            : "bg-surface-2 hover:bg-[#1e2229] border border-white/[0.1] text-zinc-100"
+      }`}
+    >
+      <span className="inline-flex items-center gap-1.5 truncate">
+        <Rocket className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate">{t.workbench.status.goToBuild}</span>
+      </span>
+      {issueCount > 0 ? (
+        <span className="text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">
+          {issueCount} {t.workbench.status.pendingItems}
+        </span>
+      ) : (
+        <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+      )}
+    </button>
+  );
+}
+
+export function WorkbenchShell({ children }: { children: ReactNode }) {
+  const { isTauri, uiLang, setUiLang, t, catalog, hostPreflight } =
+    useEnvironment();
+  const {
+    isBusy,
+    section,
+    setSection,
+    pendingFocusDomId,
+    clearPendingFocus,
+    jumpToField,
+    distroId,
+    safetyMode,
+    username,
+    plainPassword,
+    localization,
+    wifi,
+    experience,
+    selectedAppCount,
+    output,
+    activeRecipeBanner,
+    dismissRecipeBanner,
+    readiness,
+  } = useIntentConfig();
+  const { speedtest, speedtesting, usbDisks } = useDiagnostics();
+
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [recipeModalOpen, setRecipeModalOpen] = useState(false);
+  const [preflightDrawerOpen, setPreflightDrawerOpen] = useState(false);
+
+  // Execute smooth cross-panel focus jump when user clicks a Pre-Build Readiness chip.
+  useEffect(() => {
+    if (!pendingFocusDomId) return;
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(pendingFocusDomId);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        if ("focus" in el && typeof el.focus === "function") {
+          (el as HTMLElement).focus();
+        }
+      }
+      clearPendingFocus();
+    }, 40);
+    return () => window.clearTimeout(timer);
+  }, [clearPendingFocus, pendingFocusDomId, section]);
+
+  const currentDistro =
+    catalog?.distros.find((d) => d.id === distroId) ?? catalog?.distros[0];
+  const enabledTweaksCount = [
+    experience.windows_like_desktop,
+    experience.auto_gpu_driver,
+    experience.multimedia_codecs,
+    experience.gaming_ready,
+    experience.cjk_font_tuning,
+    experience.ime_preset !== "none",
+  ].filter(Boolean).length;
+
+  const topIsoMirror = speedtest?.iso.results.find((r) => r.reachable);
+  const selectedUsb = usbDisks.find((d) => d.disk_id === output.target_disk_id);
+
+  const actionableAdvisories =
+    hostPreflight?.advisories.filter(
+      (a) => a.severity === "blocker" || a.severity === "warning",
+    ) ?? [];
+
+  const navItems: {
+    id: WorkbenchSection;
+    title: string;
+    subtitle: string;
+    icon: ReactNode;
+    status: "ready" | "incomplete" | "error";
+    badge?: ReactNode;
+  }[] = [
+    {
+      id: "system",
+      title: `1. ${t.workbench.sections.system}`,
+      subtitle: `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${enabledTweaksCount} ${t.workbench.subtitles.tweaksSuffix}`,
+      icon: <MonitorCog className="w-4 h-4 shrink-0" />,
+      status: readiness.sectionStatus.system,
+    },
+    {
+      id: "account",
+      title: `2. ${t.workbench.sections.account}`,
+      subtitle:
+        plainPassword.length === 0
+          ? `${username || "linux"} · ${t.workbench.subtitles.passwordPending}`
+          : `${username} · ${t.regions[localization.region_profile].split(" (")[0]}`,
+      icon: <UserCheck className="w-4 h-4 shrink-0" />,
+      status: readiness.sectionStatus.account,
+      badge:
+        readiness.sectionStatus.account === "error" ? (
+          <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+        ) : readiness.sectionStatus.account === "incomplete" ? (
+          <span
+            title={t.workbench.subtitles.passwordPending}
+            className="w-2 h-2 rounded-full bg-amber-400 shrink-0"
+          />
+        ) : (
+          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+        ),
+    },
+    {
+      id: "network",
+      title: `3. ${t.workbench.sections.network}`,
+      subtitle: `${
+        topIsoMirror
+          ? topIsoMirror.name.split(" (")[0]
+          : t.workbench.subtitles.mirrorDefault
+      }${wifi?.ssid ? ` · ${wifi.ssid}` : ""}`,
+      icon: <Wifi className="w-4 h-4 shrink-0" />,
+      status: readiness.sectionStatus.network,
+      badge: speedtesting ? (
+        <Loader2 className="w-3.5 h-3.5 text-zinc-400 animate-spin shrink-0" />
+      ) : readiness.sectionStatus.network === "error" ? (
+        <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+      ) : null,
+    },
+    {
+      id: "apps",
+      title: `4. ${t.workbench.sections.apps}`,
+      subtitle:
+        selectedAppCount > 0
+          ? `${t.workbench.subtitles.appsSelected} ${selectedAppCount} ${t.workbench.subtitles.appsUnit}`
+          : t.workbench.subtitles.appsClean,
+      icon: <Boxes className="w-4 h-4 shrink-0" />,
+      status: "ready",
+      badge: (
+        <span
+          className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
+            selectedAppCount > 0
+              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
+              : "bg-white/[0.05] text-zinc-400"
+          }`}
+        >
+          {selectedAppCount}
+        </span>
+      ),
+    },
+    {
+      id: "flash",
+      title: `5. ${t.workbench.sections.flash}`,
+      subtitle: `${
+        output.mode === "usb_uefi"
+          ? (selectedUsb?.model.split(" ").slice(0, 2).join(" ") ?? "UEFI USB")
+          : output.mode === "vm_seed"
+            ? "VM Seed ISO"
+            : output.mode === "ventoy_bundle"
+              ? "Ventoy"
+              : "UEFI .img"
+      } · ${
+        safetyMode === "full_wipe_unattended"
+          ? t.workbench.subtitles.wipeArmed
+          : t.workbench.subtitles.safeInstall
+      }`,
+      icon: <Disc className="w-4 h-4 shrink-0" />,
+      status: readiness.sectionStatus.flash,
+      badge:
+        safetyMode === "full_wipe_unattended" ? (
+          <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
+            WIPE
+          </span>
+        ) : readiness.sectionStatus.flash === "error" ? (
+          <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+        ) : null,
+    },
+  ];
+
+  const currentIdx = SECTION_LIST.indexOf(section);
+  const firstPendingIssue = readiness.issues[0];
+
+  return (
+    <div className="h-screen w-screen overflow-hidden flex bg-surface-1 text-zinc-100 select-none">
+      {/* Left Fixed Windows 11 Graphite Sidebar */}
+      <aside className="w-[240px] shrink-0 h-full bg-surface-0 border-r border-white/[0.07] flex flex-col justify-between">
+        {/* Brand & Compact Host Pre-Flight Status */}
+        <div className="px-3.5 pt-3.5 pb-2.5 border-b border-white/[0.06] space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-md bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0">
+                <Terminal className="w-4 h-4 stroke-[2.5]" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="font-semibold text-[14px] tracking-tight text-zinc-100 truncate">
+                    GoForLinux
+                  </span>
+                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 shrink-0">
+                    UEFI
+                  </span>
+                </div>
+              </div>
+            </div>
+            {!isTauri && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-400 shrink-0">
+                {t.demoBadge}
+              </span>
+            )}
+          </div>
+
+          {hostPreflight && (
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                onClick={() => setPreflightDrawerOpen((v) => !v)}
+                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
+                  actionableAdvisories.length > 0
+                    ? "bg-amber-500/[0.07] border-amber-500/25 text-amber-200 hover:bg-amber-500/[0.12]"
+                    : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-[#1e2229]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  {actionableAdvisories.length > 0 ? (
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {actionableAdvisories.length > 0
+                      ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
+                      : t.workbench.status.hardwareOk}
+                  </span>
+                </span>
+                {preflightDrawerOpen ? (
+                  <ChevronUp className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                )}
+              </button>
+
+              {preflightDrawerOpen && (
+                <div className="rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs">
+                  <div className="flex flex-wrap gap-1 text-[11px] font-mono text-zinc-300">
+                    <span className="px-1.5 py-0.5 rounded bg-surface-3">
+                      {hostPreflight.firmware === "uefi"
+                        ? "UEFI"
+                        : hostPreflight.firmware === "legacy_bios"
+                          ? "Legacy BIOS"
+                          : "Firmware ?"}
+                    </span>
+                    {hostPreflight.secure_boot !== null && (
+                      <span className="px-1.5 py-0.5 rounded bg-surface-3">
+                        SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
+                      </span>
+                    )}
+                  </div>
+                  {hostPreflight.gpus[0] && (
+                    <div className="flex items-center gap-1.5 text-zinc-400 truncate">
+                      <Cpu className="w-3 h-3 text-emerald-400 shrink-0" />
+                      <span className="truncate">
+                        {hostPreflight.gpus[0].name}
+                      </span>
+                    </div>
+                  )}
+                  {hostPreflight.advisories.map((adv) => {
+                    const copy = t.preflight.advisoryCopy[adv.code];
+                    return (
+                      <div
+                        key={adv.code}
+                        className="pt-1 border-t border-white/[0.06] text-zinc-300 leading-snug"
+                      >
+                        <span
+                          className={`font-medium ${
+                            adv.severity === "blocker"
+                              ? "text-rose-300"
+                              : adv.severity === "warning"
+                                ? "text-amber-300"
+                                : "text-emerald-300"
+                          }`}
+                        >
+                          • {copy?.title ?? adv.title}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 5 Non-Blocking Workbench Modules */}
+        <nav
+          aria-label="Workbench navigation"
+          className="flex-1 overflow-y-auto px-2.5 py-2.5 space-y-1"
+        >
+          {navItems.map((item) => {
+            const active = section === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={active ? "page" : undefined}
+                onClick={() => setSection(item.id)}
+                className={`w-full text-left px-3 py-2 rounded-md relative transition cursor-pointer ${
+                  active
+                    ? "bg-white/[0.07] text-zinc-100"
+                    : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.035]"
+                }`}
+              >
+                {active && (
+                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[18px] rounded-r bg-emerald-400" />
+                )}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <span
+                      className={
+                        active ? "text-emerald-400" : "text-zinc-400"
+                      }
+                    >
+                      {item.icon}
+                    </span>
+                    <span className="text-[13px] font-medium truncate">
+                      {item.title}
+                    </span>
+                  </span>
+                  {item.badge}
+                </div>
+                <div className="text-xs text-zinc-500 truncate pl-6 mt-0.5">
+                  {item.subtitle}
+                </div>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Bottom Dock: Active Recipe Card + Live Build Action + Utility Row */}
+        <div className="p-2.5 border-t border-white/[0.06] space-y-2 bg-surface-0">
+          {activeRecipeBanner && (
+            <div className="rounded-md bg-emerald-500/[0.07] border border-emerald-500/25 px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs">
+              <div className="min-w-0">
+                <div className="flex items-center gap-1 text-emerald-300 font-medium truncate">
+                  <Sparkles className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{activeRecipeBanner.title}</span>
+                </div>
+                <div className="text-zinc-400 truncate mt-0.5">
+                  {activeRecipeBanner.distroName} ·{" "}
+                  {activeRecipeBanner.itemCount} {t.recipes.bannerAppsSuffix}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={dismissRecipeBanner}
+                aria-label={t.recipes.bannerDismiss}
+                className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          <SidebarBuildDockCard />
+
+          <div className="grid grid-cols-3 gap-1.5">
+            <button
+              type="button"
+              onClick={() => setRecipeModalOpen(true)}
+              disabled={isBusy}
+              title={t.recipes.button}
+              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+            >
+              <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              <span className="truncate">{t.recipes.button}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setPreviewOpen(true)}
+              title={t.nav.previewConfig}
+              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+            >
+              <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              <span className="truncate">{t.nav.previewConfig}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
+              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+            >
+              <Languages className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              <span>{uiLang === "en" ? "中文" : "EN"}</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Right Full-Height Scrollable Workspace */}
+      <div className="flex-1 min-w-0 h-full flex flex-col bg-surface-1">
+        {isBusy && (
+          <div className="h-8 shrink-0 px-6 bg-amber-500/[0.08] border-b border-amber-500/25 flex items-center justify-between text-xs text-amber-200">
+            <span className="inline-flex items-center gap-1.5">
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span>{t.workbench.status.buildingLocked}</span>
+            </span>
+          </div>
+        )}
+
+        <main className="flex-1 overflow-y-auto px-6 py-5">
+          <div className="max-w-[840px] mx-auto w-full">{children}</div>
+        </main>
+
+        {/* Slim Guided Footer Bar */}
+        <footer className="h-11 shrink-0 px-6 border-t border-white/[0.06] bg-surface-1 flex items-center justify-between gap-3">
+          <div className="min-w-0 flex items-center gap-2 text-xs">
+            {firstPendingIssue ? (
+              <button
+                type="button"
+                onClick={() =>
+                  jumpToField(firstPendingIssue.section, firstPendingIssue.domId)
+                }
+                className={`inline-flex items-center gap-1.5 truncate hover:underline cursor-pointer ${
+                  firstPendingIssue.kind === "invalid"
+                    ? "text-rose-300"
+                    : "text-amber-300"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    firstPendingIssue.kind === "invalid"
+                      ? "bg-rose-400"
+                      : "bg-amber-400"
+                  }`}
+                />
+                <span className="truncate">{firstPendingIssue.message}</span>
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 text-zinc-400 truncate">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">{t.workbench.status.readyToBuild}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {currentIdx > 0 && (
+              <button
+                type="button"
+                onClick={() => setSection(SECTION_LIST[currentIdx - 1])}
+                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center gap-1 text-xs text-zinc-300 transition cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>{t.workbench.status.prevSection}</span>
+              </button>
+            )}
+            {currentIdx < SECTION_LIST.length - 1 && (
+              <button
+                type="button"
+                onClick={() => setSection(SECTION_LIST[currentIdx + 1])}
+                className="h-7 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 text-xs transition cursor-pointer"
+              >
+                <span>{t.workbench.status.nextSection}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </footer>
+      </div>
+
+      {previewOpen && (
+        <PayloadPreviewModal onClose={() => setPreviewOpen(false)} />
+      )}
+      {recipeModalOpen && (
+        <RecipeModal onClose={() => setRecipeModalOpen(false)} />
+      )}
+    </div>
+  );
+}
