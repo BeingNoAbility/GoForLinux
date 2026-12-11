@@ -160,6 +160,10 @@ impl ProvisionContext {
             .flag("GFL_GAMING", self.gaming())
             .flag("GFL_WINDOWS_LIKE", x.windows_like_desktop)
             .flag("GFL_AUTOLOGIN", i.identity.auto_login)
+            .flag(
+                "GFL_DUALBOOT_SAFE",
+                i.target.safety_mode == gfl_schema::SafetyMode::InteractiveStorage,
+            )
             // Fedora: keep MirrorManager metalinks for global users (excellent geo-routing +
             // metalink integrity); pin the tested chain where MirrorManager is unreliable.
             .flag(

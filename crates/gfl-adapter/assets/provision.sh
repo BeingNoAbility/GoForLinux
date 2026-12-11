@@ -24,6 +24,9 @@ gfl_apply_proxy
 
 # Desktop & autologin tweaks: safe offline, run after package stage so optional tools (dconf) exist.
 gfl_offline_stage() {
+    if [ "${GFL_DUALBOOT_SAFE:-0}" = 1 ]; then
+        gfl_step dualboot-rtc "Aligning dual-boot hardware clock and GRUB menu" gfl_dualboot_tuning || true
+    fi
     if [ "${GFL_WINDOWS_LIKE:-0}" = 1 ]; then
         gfl_step windows-like "Applying a familiar Windows-like layout" gfl_windows_like || true
     fi

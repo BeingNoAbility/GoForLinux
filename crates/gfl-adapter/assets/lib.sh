@@ -181,6 +181,54 @@ gfl_download() {
     return 0
 }
 
+# Align hardware RTC to local time and keep GRUB OS prober enabled in Safe Dual-Boot mode
+# so rebooting back into Windows 10/11 never shifts the system clock by 8 hours.
+gfl_dualboot_tuning() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    local adjtime="$root_prefix/etc/adjtime"
+    local grub_def="$root_prefix/etc/default/grub"
+    local grub_changed=0
+
+    mkdir -p "$root_prefix/etc"
+    if [ -z "$root_prefix" ] && ! gfl_in_chroot && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+        command -v timedatectl >/dev/null 2>&1; then
+        timedatectl set-local-rtc 1 --adjust-system-clock >>"$GFL_LOG" 2>&1 || true
+    fi
+    if [ ! -f "$adjtime" ]; then
+        printf '0.0 0 0.0\n0\nLOCAL\n' >"$adjtime"
+        chmod 0644 "$adjtime" 2>/dev/null || true
+    elif grep -qx 'UTC' "$adjtime" 2>/dev/null; then
+        sed -i 's/^UTC$/LOCAL/' "$adjtime"
+    fi
+
+    if [ -f "$grub_def" ]; then
+        if grep -qE '^[#[:space:]]*GRUB_DISABLE_OS_PROBER=' "$grub_def"; then
+            sed -i 's/^[#[:space:]]*GRUB_DISABLE_OS_PROBER=.*/GRUB_DISABLE_OS_PROBER=false/' "$grub_def"
+            grub_changed=1
+        else
+            printf '\nGRUB_DISABLE_OS_PROBER=false\n' >>"$grub_def"
+            grub_changed=1
+        fi
+        if grep -qE '^GRUB_TIMEOUT=["'"'"']?0["'"'"']?$' "$grub_def"; then
+            sed -i 's/^GRUB_TIMEOUT=.*/GRUB_TIMEOUT=10/' "$grub_def"
+            grub_changed=1
+        fi
+        if grep -qE '^GRUB_TIMEOUT_STYLE=["'"'"']?hidden["'"'"']?$' "$grub_def"; then
+            sed -i 's/^GRUB_TIMEOUT_STYLE=.*/GRUB_TIMEOUT_STYLE=menu/' "$grub_def"
+            grub_changed=1
+        fi
+        if [ "$grub_changed" = 1 ] && [ -z "$root_prefix" ] && ! gfl_in_chroot &&
+            [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
+            if command -v update-grub >/dev/null 2>&1; then
+                update-grub >>"$GFL_LOG" 2>&1 || true
+            elif command -v grub2-mkconfig >/dev/null 2>&1 && [ -d /boot/grub2 ]; then
+                grub2-mkconfig -o /boot/grub2/grub.cfg >>"$GFL_LOG" 2>&1 || true
+            fi
+        fi
+    fi
+    return 0
+}
+
 # Infer ISO-3166-1 alpha-2 country code from GFL_REGION or GFL_LOCALE and set Wi-Fi regdom
 # so 5 GHz / Channel 12-13 / 6 GHz APs associate reliably on first boot.
 gfl_apply_wifi_regdom() {
