@@ -43,7 +43,7 @@ pub fn build_client() -> reqwest::Client {
         .user_agent(concat!(
             "GoForLinux/",
             env!("CARGO_PKG_VERSION"),
-            " (+https://github.com/goforlinux/goforlinux)"
+            " (+https://github.com/BeingNoAbility/GoForLinux)"
         ))
         .connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::limited(5))
@@ -86,6 +86,31 @@ fn join_url(base: &str, rel: &str) -> String {
     )
 }
 
+/// Detect HTML soft-404s or captive-portal login bodies (`[BOM] + ASCII whitespace + <!doctype html | <html`).
+fn is_html_probe_prefix(prefix: &[u8]) -> bool {
+    let without_bom = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(prefix);
+    let trimmed = without_bom.trim_ascii_start();
+    if trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case(b"<!doctype html") {
+        return true;
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<html") {
+        let next = trimmed.get(5).copied();
+        if next.is_none_or(|b| b.is_ascii_whitespace() || b == b'>') {
+            return true;
+        }
+    }
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(b"<!doctype") {
+        let after = trimmed[9..].trim_ascii_start();
+        if after.len() != trimmed.len() - 9
+            && after.len() >= 4
+            && after[..4].eq_ignore_ascii_case(b"html")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Probe one mirror. Never fails: errors are reported inside the result.
 pub async fn probe_mirror(
     client: &reqwest::Client,
@@ -124,14 +149,22 @@ pub async fn probe_mirror(
             return Err(format!("HTTP {}", status.as_u16()));
         }
         let mut bytes: u64 = 0;
+        let mut sample_prefix: Vec<u8> = Vec::with_capacity(256);
         let body_start = Instant::now();
         let mut stream = resp.bytes_stream();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| e.to_string())?;
+            if sample_prefix.len() < 256 {
+                let take = (256 - sample_prefix.len()).min(chunk.len());
+                sample_prefix.extend_from_slice(&chunk[..take]);
+            }
             bytes += chunk.len() as u64;
             if bytes >= cfg.sample_bytes {
                 break;
             }
+        }
+        if is_html_probe_prefix(&sample_prefix) {
+            return Err("unexpected HTML response (captive portal or soft 404)".into());
         }
         Ok::<_, String>((status.as_u16(), ttfb, bytes, body_start.elapsed()))
     };
@@ -194,7 +227,6 @@ pub async fn rank_pool(
         .map(|r| r.base_url.clone())
         .collect();
     if ordered.is_empty() {
-        // Offline / captive portal: keep a sane static order so installs can still try.
         tracing::warn!(
             pool_id,
             "no mirror reachable; falling back to catalog order"
@@ -222,6 +254,7 @@ pub async fn rank_pool(
 mod tests {
     use super::*;
     use gfl_schema::RegionProfile;
+    use gfl_testkit::{MockServer, Route};
 
     #[test]
     fn tags_for_regions() {
@@ -257,5 +290,52 @@ mod tests {
         let far = score(400, None, 600);
         assert!(near > far, "latency decides for tiny samples");
         assert!((0.0..=100.0).contains(&fast));
+    }
+
+    #[tokio::test]
+    async fn probe_mirror_rejects_html_soft_404_and_captive_portals() {
+        let server = MockServer::start([
+            (
+                "/portal1/InRelease",
+                Route::ok("  \r\n<!DOCTYPE html><html><body>Login</body></html>"),
+            ),
+            (
+                "/portal2/InRelease",
+                Route::ok("\u{feff}\t<HTML lang=\"en\"><body>Not Found</body></HTML>"),
+            ),
+            (
+                "/valid/InRelease",
+                Route::ok("-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n"),
+            ),
+        ])
+        .await;
+        let client = build_client();
+        let cfg = ProbeConfig::default();
+
+        for bad_path in ["/portal1", "/portal2"] {
+            let entry = MirrorEntry {
+                id: "bad".into(),
+                name: "Bad".into(),
+                regions: vec!["global".into()],
+                base_url: server.url(bad_path),
+                official: false,
+            };
+            let res = probe_mirror(&client, &entry, "InRelease", &cfg).await;
+            assert!(!res.reachable, "HTML must be rejected: {res:?}");
+            assert!(
+                res.error.as_deref().unwrap_or_default().contains("HTML"),
+                "{res:?}"
+            );
+        }
+
+        let good_entry = MirrorEntry {
+            id: "good".into(),
+            name: "Good".into(),
+            regions: vec!["global".into()],
+            base_url: server.url("/valid"),
+            official: true,
+        };
+        let good = probe_mirror(&client, &good_entry, "InRelease", &cfg).await;
+        assert!(good.reachable, "{good:?}");
     }
 }

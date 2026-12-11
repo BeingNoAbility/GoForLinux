@@ -15,6 +15,9 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
+/// Maximum size (4 MiB) of an official `SHA256SUMS` / `CHECKSUM` document.
+const MAX_CHECKSUM_DOC_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Debug, Error)]
 pub enum DownloadError {
     #[error("no mirror could deliver the file: {0}")]
@@ -106,16 +109,25 @@ pub async fn resolve_expected_sha256(
         }
         return Ok(h.to_ascii_lowercase());
     }
-    let text = client
+    let resp = client
         .get(&iso.checksum_url)
         .timeout(Duration::from_secs(20))
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| DownloadError::Checksum(e.to_string()))?
-        .text()
-        .await
         .map_err(|e| DownloadError::Checksum(e.to_string()))?;
+    let mut raw = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| DownloadError::Checksum(e.to_string()))?;
+        if raw.len() + chunk.len() > MAX_CHECKSUM_DOC_BYTES {
+            return Err(DownloadError::Checksum(
+                "official checksum file exceeds 4 MiB safety cap".into(),
+            ));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&raw);
     parse_checksum_file(&text, &iso.filename).ok_or_else(|| {
         DownloadError::Checksum(format!(
             "{} not listed in {}",
@@ -154,14 +166,43 @@ pub fn verify_local_iso(path: &Path, expected_sha256: &str) -> Result<(), Downlo
 enum AttemptError {
     /// Keep the partial data and try again / next mirror.
     Retryable(String),
-    /// Partial data is unusable (server ignored Range on a non-empty file etc.).
+    /// Partial data is unusable (HTTP 416 / corrupted range); delete `.part` and restart.
     Restart(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedContentRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+}
+
+fn parse_content_range(resp: &reqwest::Response) -> Option<ParsedContentRange> {
+    let val = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let rest = val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = match total_part.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    Some(ParsedContentRange { start, end, total })
 }
 
 /// Download `iso` to `dest`, trying `mirror_bases` in order (fastest first).
 ///
-/// A `<dest>.part` file is resumed across attempts *and* across mirrors (all mirrors serve
-/// byte-identical files). The final file only appears at `dest` after the hash matches.
+/// If `dest` already exists on disk and matches `expected_sha256`, returns immediately
+/// without re-downloading. Otherwise, a `<dest>.part` file is resumed across attempts
+/// *and* across mirrors; the final file only appears at `dest` after the hash matches.
 pub async fn download_iso_with_fallback(
     client: &reqwest::Client,
     iso: &IsoSpec,
@@ -176,6 +217,28 @@ pub async fn download_iso_with_fallback(
             "expected hash is not SHA-256".into(),
         ));
     }
+
+    // Fast path: reuse an already-verified destination ISO in cache.
+    if let Ok(meta) = tokio::fs::metadata(dest).await
+        && meta.is_file()
+        && (iso.size_bytes == 0 || meta.len() == iso.size_bytes)
+    {
+        let dest_clone = dest.to_path_buf();
+        if let Ok(Ok(existing_sha)) =
+            tokio::task::spawn_blocking(move || sha256_file(&dest_clone)).await
+            && existing_sha.eq_ignore_ascii_case(expected_sha256)
+        {
+            on_event(DownloadEvent::Progress {
+                downloaded: meta.len(),
+                total: meta.len(),
+            });
+            on_event(DownloadEvent::Verified {
+                sha256: existing_sha,
+            });
+            return Ok(dest.to_path_buf());
+        }
+    }
+
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -203,7 +266,6 @@ pub async fn download_iso_with_fallback(
                         on_event(DownloadEvent::Verified { sha256: actual });
                         return Ok(dest.to_path_buf());
                     }
-                    // Corrupt data from this mirror: discard everything and move on.
                     let _ = tokio::fs::remove_file(&part).await;
                     let reason = format!("checksum mismatch (got {actual})");
                     on_event(DownloadEvent::MirrorFailed {
@@ -270,11 +332,59 @@ async fn attempt(
 
     let status = resp.status().as_u16();
     let mut offset = match (have, status) {
-        (0, 200) => 0,
-        (h, 206) if h > 0 => h,
-        (h, 200) if h > 0 => {
-            // Server ignored Range: restart the file from scratch with this response.
+        (0, 200) => {
+            if expected_size > 0
+                && let Some(cl) = resp.content_length()
+                && cl != expected_size
+            {
+                return Err(AttemptError::Retryable(format!(
+                    "HTTP 200 Content-Length {cl} != expected {expected_size}"
+                )));
+            }
             0
+        }
+        (h, 206) if h > 0 => {
+            let Some(cr) = parse_content_range(&resp) else {
+                return Err(AttemptError::Retryable(
+                    "HTTP 206 missing valid Content-Range header".into(),
+                ));
+            };
+            if expected_size > 0
+                && let Some(total) = cr.total
+                && total != expected_size
+            {
+                return Err(AttemptError::Retryable(format!(
+                    "HTTP 206 Content-Range total {total} != expected {expected_size}"
+                )));
+            }
+            if cr.start == h {
+                h
+            } else if cr.start == 0
+                && (expected_size == 0 || resp.content_length() == Some(expected_size))
+            {
+                0
+            } else {
+                return Err(AttemptError::Retryable(format!(
+                    "unexpected Content-Range start {} (requested {h})",
+                    cr.start
+                )));
+            }
+        }
+        (h, 200) if h > 0 => {
+            // Never truncate multi-GB `.part` progress if a captive portal or error proxy
+            // responds with a tiny 200 HTML page instead of the full ISO size.
+            if expected_size > 0 && resp.content_length() != Some(expected_size) {
+                return Err(AttemptError::Retryable(format!(
+                    "HTTP 200 ignored Range with Content-Length {:?} (expected {expected_size})",
+                    resp.content_length()
+                )));
+            }
+            0
+        }
+        (h, 416) if h > 0 => {
+            return Err(AttemptError::Restart(
+                "HTTP 416 (stale partial file; restarting)".into(),
+            ));
         }
         (_, code) => return Err(AttemptError::Retryable(format!("HTTP {code}"))),
     };

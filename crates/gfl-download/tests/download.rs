@@ -83,6 +83,102 @@ async fn stalled_mirror_resumes_on_next_mirror() {
 }
 
 #[tokio::test]
+async fn captive_portal_200_does_not_clobber_partial_progress() {
+    let data = payload(120_000);
+    let stalling = MockServer::start([(
+        "/releases/test.iso",
+        Route::ok(data.clone()).stall_after(40_000),
+    )])
+    .await;
+    // A captive portal or broken CDN ignores `Range` and replies HTTP 200 with a tiny HTML page.
+    let captive_portal = MockServer::start([(
+        "/releases/test.iso",
+        Route::ok(b"<html>Please sign in to Wi-Fi</html>".to_vec()).without_range(),
+    )])
+    .await;
+    let good = MockServer::start([("/releases/test.iso", Route::ok(data.clone()))]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("test.iso");
+    download_iso_with_fallback(
+        &reqwest::Client::new(),
+        &spec(data.len(), String::new()),
+        &[stalling.base(), captive_portal.base(), good.base()],
+        &dest,
+        &sha(&data),
+        &fast_opts(),
+        |_| {},
+    )
+    .await
+    .expect("captive portal 200 skipped without truncating .part");
+
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    let ranges = good.ranges();
+    let resumed = ranges[0]
+        .1
+        .as_deref()
+        .expect("third mirror resumed intact .part");
+    let start: u64 = resumed
+        .trim_start_matches("bytes=")
+        .trim_end_matches('-')
+        .parse()
+        .unwrap();
+    assert!(
+        start >= 4096,
+        "partial progress was preserved across short 200 response ({start})"
+    );
+}
+
+#[tokio::test]
+async fn reuses_already_verified_cached_iso_and_recovers_from_http_416() {
+    let data = payload(60_000);
+    let expected = sha(&data);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("test.iso");
+    std::fs::write(&dest, &data).unwrap();
+
+    // Dead mirror proves no network download occurs when `dest` already passes SHA-256.
+    let mut cached_events = Vec::new();
+    let cached = download_iso_with_fallback(
+        &reqwest::Client::new(),
+        &spec(data.len(), String::new()),
+        &["http://127.0.0.1:9".into()],
+        &dest,
+        &expected,
+        &fast_opts(),
+        |e| cached_events.push(e),
+    )
+    .await
+    .expect("cached verified ISO reused");
+    assert_eq!(cached, dest);
+    assert!(
+        cached_events
+            .iter()
+            .any(|e| matches!(e, DownloadEvent::Verified { .. }))
+    );
+
+    // Now simulate a stale `.part` file where the first mirror returns HTTP 416:
+    // `.part` must be discarded and the second mirror must start cleanly from offset 0.
+    std::fs::remove_file(&dest).unwrap();
+    std::fs::write(dir.path().join("test.iso.part"), b"stale-partial-bytes").unwrap();
+    let m416 = MockServer::start([("/releases/test.iso", Route::status(416))]).await;
+    let good = MockServer::start([("/releases/test.iso", Route::ok(data.clone()))]).await;
+    download_iso_with_fallback(
+        &reqwest::Client::new(),
+        &spec(data.len(), String::new()),
+        &[m416.base(), good.base()],
+        &dest,
+        &expected,
+        &fast_opts(),
+        |_| {},
+    )
+    .await
+    .expect("416 clears stale .part and downloads cleanly");
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+    assert_eq!(good.ranges()[0].1, None);
+}
+
+#[tokio::test]
 async fn corrupt_mirror_is_discarded_and_next_mirror_restarts() {
     let data = payload(50_000);
     let mut bad = data.clone();
