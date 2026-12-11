@@ -21,6 +21,14 @@ impl OverlayFile {
         }
     }
 
+    pub fn binary(path: impl Into<String>, contents: impl Into<Vec<u8>>) -> Self {
+        Self {
+            path: path.into(),
+            contents: contents.into(),
+            executable: false,
+        }
+    }
+
     pub fn script(path: impl Into<String>, contents: impl Into<String>) -> Self {
         Self {
             path: path.into(),

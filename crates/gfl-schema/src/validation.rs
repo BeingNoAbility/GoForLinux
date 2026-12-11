@@ -9,7 +9,7 @@ use regex::Regex;
 use sha_crypt::{PasswordHasher, ShaCrypt};
 use thiserror::Error;
 
-use crate::intent::{ProxyMode, SafetyMode, UserIntent};
+use crate::intent::{ProxyMode, SafetyMode, UserIntent, WifiSecurity};
 use crate::{SCHEMA_VERSION, catalog::is_valid_flatpak_id};
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -34,10 +34,12 @@ static USERNAME_RE: LazyLock<Regex> =
 static HOSTNAME_LABEL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$").expect("valid regex")
 });
-static LOCALE_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[a-z]{2,3}_[A-Z]{2}\.UTF-8$").expect("valid regex"));
+static LOCALE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(C\.UTF-8|[a-z]{2,3}_[A-Z]{2}\.UTF-8(@[a-z0-9]+)?)$").expect("valid regex")
+});
 static TIMEZONE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(UTC|[A-Z][A-Za-z_-]+(/[A-Z0-9][A-Za-z0-9_+-]+){1,2})$").expect("valid regex")
+    Regex::new(r"^(UTC|GMT|Etc/(UTC|GMT([+-][0-9]{1,2})?)|[A-Z][A-Za-z_-]+(/[A-Z0-9][A-Za-z0-9_+-]*){1,2})$")
+        .expect("valid regex")
 });
 static XKB_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z]{2,8}$").expect("valid regex"));
@@ -45,10 +47,6 @@ static XKB_VARIANT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9_-]{1,32}$").expect("valid regex"));
 static SHA512_CRYPT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\$6\$(rounds=[0-9]{4,9}\$)?[./A-Za-z0-9]{1,16}\$[./A-Za-z0-9]{86}$")
-        .expect("valid regex")
-});
-static PROXY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(http|https|socks5h?)://[A-Za-z0-9._~%:@\[\]-]+(:[0-9]{1,5})?/?$")
         .expect("valid regex")
 });
 
@@ -79,6 +77,7 @@ const RESERVED_USERNAMES: &[&str] = &[
     "lightdm",
     "gdm",
     "sddm",
+    "plasmalogin",
     "adm",
     "wheel",
     "sudo",
@@ -93,6 +92,91 @@ const RESERVED_USERNAMES: &[&str] = &[
 
 fn has_control_chars(s: &str) -> bool {
     s.chars().any(|c| c.is_control())
+}
+
+pub fn is_valid_timezone(tz: &str) -> bool {
+    TIMEZONE_RE.is_match(tz)
+}
+
+/// Strictly validate a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
+/// including optional `user:pass@`, hostname or `[IPv6]`, and numeric port `1..=65535`.
+pub fn is_valid_proxy_url(u: &str) -> bool {
+    if u.len() > 1024
+        || !u
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !"\"'`$\\;|&<>(){}*!#".contains(c))
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = u.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return false;
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.is_empty() || authority.contains('/') {
+        return false;
+    }
+    let host_port = match authority.rsplit_once('@') {
+        Some((userinfo, hp)) => {
+            if userinfo.is_empty()
+                || userinfo.contains('@')
+                || !userinfo
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._~%:-".contains(c))
+            {
+                return false;
+            }
+            hp
+        }
+        None => authority,
+    };
+    let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+        {
+            return false;
+        }
+        if tail.is_empty() {
+            (ipv6, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (ipv6, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = host_port.split_once(':') {
+        if p.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (host_port, None)
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if !host_port.starts_with('[')
+        && !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return false;
+    }
+    if let Some(p) = port_opt {
+        let Ok(port) = p.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn validate_username(username: &str) -> Result<(), ValidationError> {
@@ -179,10 +263,12 @@ impl UserIntent {
                 "must be 1-64 characters",
             )));
         }
-        if has_control_chars(&id.display_name) || id.display_name.contains([':', '"', '\\']) {
+        if has_control_chars(&id.display_name)
+            || id.display_name.contains([':', '"', '\\', '$', '`'])
+        {
             push(Err(field(
                 "identity.display_name",
-                "must not contain control characters, `:`, `\"` or `\\`",
+                "must not contain control characters, `:`, `\"`, `\\`, `$` or `` ` ``",
             )));
         }
         if !is_sha512_crypt(&id.password_sha512) {
@@ -200,7 +286,7 @@ impl UserIntent {
                 "expected e.g. `en_US.UTF-8`",
             )));
         }
-        if !TIMEZONE_RE.is_match(&loc.timezone) {
+        if !is_valid_timezone(&loc.timezone) {
             push(Err(field(
                 "localization.timezone",
                 "expected an IANA zone, e.g. `Europe/Berlin`",
@@ -233,16 +319,30 @@ impl UserIntent {
                     "must not contain control characters",
                 )));
             }
-            if let Some(psk) = &wifi.psk {
-                let hex64 = psk.len() == 64 && psk.chars().all(|c| c.is_ascii_hexdigit());
-                let ascii =
-                    (8..=63).contains(&psk.len()) && psk.chars().all(|c| (' '..='~').contains(&c));
-                if !(hex64 || ascii) {
+            match (wifi.effective_security(), &wifi.psk) {
+                (WifiSecurity::Open, Some(_)) => {
                     push(Err(field(
                         "network.wifi.psk",
-                        "must be 8-63 printable ASCII characters or 64 hex digits",
+                        "open Wi-Fi network must not include a passphrase",
                     )));
                 }
+                (WifiSecurity::WpaPsk | WifiSecurity::Wpa3Sae, None) => {
+                    push(Err(field(
+                        "network.wifi.psk",
+                        "secured Wi-Fi network requires a passphrase",
+                    )));
+                }
+                (_, Some(psk)) => {
+                    let hex64 = psk.len() == 64 && psk.chars().all(|c| c.is_ascii_hexdigit());
+                    let valid_utf8 = (8..=63).contains(&psk.len()) && !has_control_chars(psk);
+                    if !(hex64 || valid_utf8) {
+                        push(Err(field(
+                            "network.wifi.psk",
+                            "must be 8-63 printable characters (UTF-8 bytes) or 64 hex digits",
+                        )));
+                    }
+                }
+                (WifiSecurity::Open, None) => {}
             }
         }
         let proxy = &self.network.proxy;
@@ -254,7 +354,7 @@ impl UserIntent {
                 )));
             }
             for u in [&proxy.http_url, &proxy.https_url].into_iter().flatten() {
-                if !PROXY_RE.is_match(u) {
+                if !is_valid_proxy_url(u) {
                     push(Err(field(
                         "network.proxy",
                         format!("invalid proxy URL `{u}`"),
@@ -346,12 +446,56 @@ impl UserIntent {
     }
 }
 
-/// http(s) URL without whitespace, quotes or shell metacharacters.
+/// http(s) URL with a non-empty host and without whitespace, fragments, quotes, glob brackets
+/// outside `[IPv6]` hosts, or shell metacharacters.
 pub fn is_safe_url(u: &str) -> bool {
-    (u.starts_with("https://") || u.starts_with("http://"))
-        && u.len() <= 2048
-        && u.chars()
-            .all(|c| c.is_ascii_graphic() && !"\"'`$\\;|&<>(){}*!".contains(c))
+    let Some(rest) = u
+        .strip_prefix("https://")
+        .or_else(|| u.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if u.len() > 2048
+        || !u
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !"\"'`$\\;|<>(){}*!#".contains(c))
+    {
+        return false;
+    }
+    let (authority, path_and_query) = match rest.find(['/', '?']) {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || path_and_query.contains(['[', ']']) {
+        return false;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty()
+            || !ipv6
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            || !(tail.is_empty() || tail.starts_with(':'))
+        {
+            return false;
+        }
+        ipv6
+    } else {
+        if host_port.contains(['[', ']']) {
+            return false;
+        }
+        host_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port)
+    };
+    !host.is_empty()
 }
 
 #[cfg(test)]
@@ -367,6 +511,7 @@ mod tests {
         assert!(validate_username("1alex").is_err());
         assert!(validate_username("root").is_err());
         assert!(validate_username("ubuntu").is_err());
+        assert!(validate_username("plasmalogin").is_err());
         assert!(validate_username("a;rm").is_err());
         assert!(validate_username(&"a".repeat(33)).is_err());
     }
@@ -394,14 +539,12 @@ mod tests {
                 .verify_password(b"wrong", h.as_str())
                 .is_err()
         );
-        // Salted: two hashes of the same password differ.
         assert_ne!(h, hash_password_sha512("correct horse").unwrap());
         assert!(hash_password_sha512("abc").is_err());
     }
 
     #[test]
     fn interoperates_with_openssl_passwd() {
-        // Generated with: openssl passwd -6 -salt GoForLinuxSalt1 goforlinux
         let openssl = "$6$GoForLinuxSalt1$rOSFkZBTX7k4.ssVoQE3FW2fg58Pfc.QY7fbcwIoUOQ35p3vDkb1PnByix4kGGmax3oj7EtbCZ1QKHnlo/oeC0";
         assert!(is_sha512_crypt(openssl));
         ShaCrypt::SHA512
@@ -410,10 +553,34 @@ mod tests {
     }
 
     #[test]
-    fn safe_urls() {
+    fn safe_urls_and_strict_proxy_urls() {
         assert!(is_safe_url("https://mirrors.mit.edu/ubuntu"));
+        assert!(is_safe_url("http://[::1]:8080/ubuntu"));
+        assert!(!is_safe_url("https://"));
+        assert!(!is_safe_url("https:///ubuntu"));
+        assert!(!is_safe_url("https://evil.example/ubuntu#fragment"));
+        assert!(!is_safe_url("https://evil.example/ubuntu[1-9]"));
         assert!(!is_safe_url("https://evil.example/$(reboot)"));
         assert!(!is_safe_url("ftp://x"));
         assert!(!is_safe_url("https://a b"));
+
+        assert!(is_valid_proxy_url("http://127.0.0.1:7890"));
+        assert!(is_valid_proxy_url(
+            "http://user:p%40ss@proxy.corp.lan:8080/"
+        ));
+        assert!(is_valid_proxy_url("socks5://[::1]:1080"));
+        assert!(!is_valid_proxy_url("http://127.0.0.1:99999"));
+        assert!(!is_valid_proxy_url("http://127.0.0.1:0"));
+        assert!(!is_valid_proxy_url("http://:::::@:::"));
+    }
+
+    #[test]
+    fn timezone_variants() {
+        assert!(is_valid_timezone("UTC"));
+        assert!(is_valid_timezone("Etc/UTC"));
+        assert!(is_valid_timezone("Etc/GMT+8"));
+        assert!(is_valid_timezone("America/Argentina/Buenos_Aires"));
+        assert!(is_valid_timezone("America/Port-au-Prince"));
+        assert!(!is_valid_timezone("../etc/passwd"));
     }
 }
