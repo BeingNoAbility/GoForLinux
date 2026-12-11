@@ -108,10 +108,11 @@ pub struct RawUsbDevice {
     pub sector_align: usize,
     pub file: std::fs::File,
     locked_volumes: Vec<std::fs::File>,
+    is_physical_disk: bool,
 }
 
 impl RawUsbDevice {
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub(crate) fn new(
         disk_id: String,
         disk_number: u32,
@@ -127,6 +128,7 @@ impl RawUsbDevice {
             sector_align,
             file,
             locked_volumes,
+            is_physical_disk: true,
         }
     }
 
@@ -135,9 +137,10 @@ impl RawUsbDevice {
     pub fn finish(mut self) -> Result<(), PlatformError> {
         self.file.flush()?;
         let _ = self.file.sync_all();
+        let is_phys = self.is_physical_disk;
 
         #[cfg(windows)]
-        {
+        if is_phys {
             let first_update = win_disks::update_disk_properties(&self.file);
             drop(self.locked_volumes);
             if first_update.is_err() {
@@ -145,13 +148,13 @@ impl RawUsbDevice {
             } else {
                 let _ = win_disks::update_disk_properties(&self.file);
             }
+            return Ok(());
         }
 
         #[cfg(not(windows))]
-        {
-            drop(self.locked_volumes);
-        }
+        let _ = is_phys;
 
+        drop(self.locked_volumes);
         Ok(())
     }
 }
@@ -500,17 +503,45 @@ mod tests {
             .open(&tmp_path)
             .unwrap();
         let guard = std::fs::File::open(&tmp_path).unwrap();
-        let mut raw = RawUsbDevice::new(
-            "PhysicalDrive9".to_string(),
-            9,
-            32 * 1024 * 1024 * 1024,
-            4096,
+        let mut raw = RawUsbDevice {
+            disk_id: "PhysicalDrive9".to_string(),
+            disk_number: 9,
+            size_bytes: 32 * 1024 * 1024 * 1024,
+            sector_align: 4096,
             file,
-            vec![guard],
-        );
+            locked_volumes: vec![guard],
+            is_physical_disk: false,
+        };
         raw.file.write_all(&[0xAA; 4096]).unwrap();
         raw.finish().unwrap();
-        let _ = std::fs::remove_file(&tmp_path);
+        assert_eq!(std::fs::metadata(&tmp_path).unwrap().len(), 4096);
+
+        #[cfg(windows)]
+        {
+            let file_phys = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp_path)
+                .unwrap();
+            let guard_phys = std::fs::File::open(&tmp_path).unwrap();
+            let raw_phys = RawUsbDevice::new(
+                "PhysicalDrive9".to_string(),
+                9,
+                32 * 1024 * 1024 * 1024,
+                4096,
+                file_phys,
+                vec![guard_phys],
+            );
+            assert!(matches!(
+                raw_phys.finish(),
+                Err(PlatformError::Win32 {
+                    api: "IOCTL_DISK_UPDATE_PROPERTIES",
+                    ..
+                })
+            ));
+        }
+
+        std::fs::remove_file(&tmp_path).unwrap();
     }
 
     #[test]

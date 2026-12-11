@@ -88,16 +88,24 @@ mod tests {
             .array("C", &["one", "two words", "it's"])
             .array::<&str>("D", &[]);
         let out = e.render();
-        let script = format!("{out}\nprintf '%s|' \"$A\" \"$B\" \"${{C[@]}}\" \"${{#D[@]}}\"");
-        let o = std::process::Command::new("bash")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .unwrap();
-        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(
-            String::from_utf8_lossy(&o.stdout),
-            "x'y $z|1|one|two words|it's|0|"
+            out,
+            "# test\nA='x'\\''y $z'\nB='1'\nC=(\n  'one'\n  'two words'\n  'it'\\''s'\n)\nD=()\n"
         );
+
+        #[cfg(unix)]
+        {
+            let script = format!("{out}\nprintf '%s|' \"$A\" \"$B\" \"${{C[@]}}\" \"${{#D[@]}}\"");
+            let o = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(
+                String::from_utf8_lossy(&o.stdout),
+                "x'y $z|1|one|two words|it's|0|"
+            );
+        }
     }
 }

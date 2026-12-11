@@ -2,8 +2,12 @@
 //! (Ubuntu/Fedora × global/cn, safe/wipe) plus secret isolation, single-disk wipe guards,
 //! chroot-safe NVIDIA/Secure Boot tri-state handling, and captive-portal/laptop hardening.
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 use gfl_adapter::context::ProvisionContext;
@@ -41,6 +45,7 @@ fn text<'a>(p: &'a GeneratedPayload, path: &str) -> &'a str {
         .unwrap()
 }
 
+#[cfg(unix)]
 fn bash_ok(script: &str) -> String {
     let o = Command::new("bash").arg("-c").arg(script).output().unwrap();
     assert!(
@@ -52,6 +57,7 @@ fn bash_ok(script: &str) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
+#[cfg(unix)]
 fn bash_syntax_ok(label: &str, content: &str) {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("s.sh");
@@ -62,6 +68,44 @@ fn bash_syntax_ok(label: &str, content: &str) {
         "{label}: bash -n failed: {}",
         String::from_utf8_lossy(&o.stderr)
     );
+}
+
+/// Pure-Rust RFC 4648 standard base64 decoder (ignoring ASCII whitespace) so embedded payload
+/// verification runs identically on Windows and Linux without external shell binaries.
+fn decode_base64_standard(input: &str) -> Vec<u8> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    assert!(
+        filtered.len().is_multiple_of(4),
+        "base64 length must be a multiple of 4"
+    );
+    let mut out = Vec::with_capacity(filtered.len() / 4 * 3);
+    for chunk in filtered.as_chunks::<4>().0 {
+        let a = val(chunk[0]).expect("valid base64 char 0");
+        let b = val(chunk[1]).expect("valid base64 char 1");
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2]).expect("valid base64 char 2");
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3]).expect("valid base64 char 3");
+                out.push((c << 6) | d);
+            }
+        } else {
+            assert_eq!(chunk[3], b'=', "invalid base64 padding");
+        }
+    }
+    out
 }
 
 /// Pull every embedded base64 file out of a Ventoy standalone `user-data` template.
@@ -76,13 +120,7 @@ fn decode_ventoy_embedded_files(user_data: &str) -> Vec<(String, Vec<u8>)> {
                 .split_once(" | base64 -d > \"${GFL_TARGET_PREFIX:-}/target")
                 .unwrap();
             let path = tail.split('"').next().unwrap().to_string();
-            let decoded = Command::new("bash")
-                .arg("-c")
-                .arg(format!("printf %s {b64} | base64 -d"))
-                .output()
-                .unwrap();
-            assert!(decoded.status.success());
-            out.push((path, decoded.stdout));
+            out.push((path, decode_base64_standard(b64)));
         }
     }
     out
@@ -215,74 +253,88 @@ fn ubuntu_staged_payload_materializes_files_and_isolates_wifi_and_proxy_secrets(
         );
     }
 
-    // Execute `late-commands[0]` against a mock `/cdrom/gfl/payload` tree and verify `/target` files + modes.
     let doc: serde_yaml::Value = serde_yaml::from_str(text(&p, "gfl/seed/user-data")).unwrap();
     let stage_cmd = doc["autoinstall"]["late-commands"][0].as_str().unwrap();
-    bash_syntax_ok("ubuntu-staged-late-command", stage_cmd);
-
-    let tmp = tempfile::tempdir().unwrap();
-    let cdrom = tmp.path().join("cdrom");
-    let target_prefix = tmp.path().join("mnt");
-    for ov in &p.overlay_files {
-        if ov.path.starts_with("gfl/payload/") {
-            let dst = cdrom.join(&ov.path);
-            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            std::fs::write(&dst, &ov.contents).unwrap();
-        }
-    }
-    let o = Command::new("sh")
-        .arg("-c")
-        .arg(stage_cmd)
-        .env("GFL_CDROM_DIR", &cdrom)
-        .env("GFL_TARGET_PREFIX", &target_prefix)
-        .env("GFL_SKIP_HOST_PROBES", "1")
-        .output()
-        .unwrap();
-    assert!(
-        o.status.success(),
-        "staged copy script failed: {}",
-        String::from_utf8_lossy(&o.stderr)
-    );
-
-    let ctx = ProvisionContext::build(&i, cat.distro(&i.target.distro_id).unwrap(), &cat).unwrap();
-    for f in ctx.installed_files() {
-        let materialized = target_prefix.join(format!("target{}", f.path));
-        assert_eq!(
-            std::fs::read(&materialized).unwrap(),
-            f.contents,
-            "{}",
-            f.path
-        );
-        let mode = std::fs::metadata(&materialized)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, f.mode, "mode mismatch on {}", f.path);
-    }
+    assert!(stage_cmd.contains("install -D -m "));
 
     let env = String::from_utf8(staged_overlay_file(&p, "-gfl.env").to_vec()).unwrap();
-    let out = bash_ok(&format!(
-        "{env}\nprintf '%s\\n' \"$GFL_FAMILY\" \"$GFL_UBUNTU_CODENAME\" \"$GFL_GAMING\" \"${{GFL_PKG_MIRRORS[0]}}\" \
-         \"${{GFL_PKG_MIRRORS[-1]}}\" \"${{#GFL_FLATPAKS[@]}}\" \"${{GFL_APT_PACKAGES[*]}}\" \"${{GFL_DIRECT_IDS[*]}}\" \"$GFL_PROXY_HTTPS\""
-    ));
-    let lines: Vec<&str> = out.lines().collect();
-    assert_eq!(lines[0], "ubuntu");
-    assert_eq!(lines[1], "resolute");
-    assert_eq!(lines[2], "1", "gaming preset enables gaming tools");
-    assert_eq!(lines[3], "https://ftp.fau.de/ubuntu");
-    assert_eq!(
-        lines[4], "https://archive.ubuntu.com/ubuntu",
-        "official mirror is the last fallback"
-    );
-    assert_eq!(lines[5], "5", "discord, heroic, protonup + vlc, spotify");
-    assert_eq!(lines[6], "steam-installer");
-    assert_eq!(lines[7], "chrome vscode");
-    assert_eq!(
-        lines[8], "http://corpuser:UltraSecretProxyToken42@10.0.0.2:8080",
-        "authenticated proxy lives safely in 0600 gfl.env"
+    assert!(env.contains("GFL_FAMILY='ubuntu'\n"), "{env}");
+    assert!(env.contains("GFL_UBUNTU_CODENAME='resolute'\n"), "{env}");
+    assert!(env.contains("GFL_GAMING='1'\n"), "{env}");
+    assert!(
+        env.contains("GFL_PROXY_HTTPS='http://corpuser:UltraSecretProxyToken42@10.0.0.2:8080'\n"),
+        "{env}"
     );
     assert!(!env.contains("word"), "Wi-Fi PSK must not be in gfl.env");
+
+    #[cfg(unix)]
+    {
+        // Execute `late-commands[0]` against a mock `/cdrom/gfl/payload` tree and verify `/target` files + modes.
+        bash_syntax_ok("ubuntu-staged-late-command", stage_cmd);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cdrom = tmp.path().join("cdrom");
+        let target_prefix = tmp.path().join("mnt");
+        for ov in &p.overlay_files {
+            if ov.path.starts_with("gfl/payload/") {
+                let dst = cdrom.join(&ov.path);
+                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                std::fs::write(&dst, &ov.contents).unwrap();
+            }
+        }
+        let o = Command::new("sh")
+            .arg("-c")
+            .arg(stage_cmd)
+            .env("GFL_CDROM_DIR", &cdrom)
+            .env("GFL_TARGET_PREFIX", &target_prefix)
+            .env("GFL_SKIP_HOST_PROBES", "1")
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "staged copy script failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+
+        let ctx =
+            ProvisionContext::build(&i, cat.distro(&i.target.distro_id).unwrap(), &cat).unwrap();
+        for f in ctx.installed_files() {
+            let materialized = target_prefix.join(format!("target{}", f.path));
+            assert_eq!(
+                std::fs::read(&materialized).unwrap(),
+                f.contents,
+                "{}",
+                f.path
+            );
+            let mode = std::fs::metadata(&materialized)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, f.mode, "mode mismatch on {}", f.path);
+        }
+
+        let out = bash_ok(&format!(
+            "{env}\nprintf '%s\\n' \"$GFL_FAMILY\" \"$GFL_UBUNTU_CODENAME\" \"$GFL_GAMING\" \"${{GFL_PKG_MIRRORS[0]}}\" \
+             \"${{GFL_PKG_MIRRORS[-1]}}\" \"${{#GFL_FLATPAKS[@]}}\" \"${{GFL_APT_PACKAGES[*]}}\" \"${{GFL_DIRECT_IDS[*]}}\" \"$GFL_PROXY_HTTPS\""
+        ));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "ubuntu");
+        assert_eq!(lines[1], "resolute");
+        assert_eq!(lines[2], "1", "gaming preset enables gaming tools");
+        assert_eq!(lines[3], "https://ftp.fau.de/ubuntu");
+        assert_eq!(
+            lines[4], "https://archive.ubuntu.com/ubuntu",
+            "official mirror is the last fallback"
+        );
+        assert_eq!(lines[5], "5", "discord, heroic, protonup + vlc, spotify");
+        assert_eq!(lines[6], "steam-installer");
+        assert_eq!(lines[7], "chrome vscode");
+        assert_eq!(
+            lines[8], "http://corpuser:UltraSecretProxyToken42@10.0.0.2:8080",
+            "authenticated proxy lives safely in 0600 gfl.env"
+        );
+    }
 
     let nm = String::from_utf8(staged_overlay_file(&p, ".nmconnection").to_vec()).unwrap();
     assert!(nm.contains("ssid=Home Net \"5G\" $HOME\n"), "{nm}");
@@ -378,163 +430,175 @@ fn ubuntu_cn_wipe_has_both_seeds_cn_mirrors_and_single_disk_guard() {
     }
 
     let env = String::from_utf8(staged_overlay_file(&p, "-gfl.env").to_vec()).unwrap();
-    let out = bash_ok(&format!(
-        "{env}\nprintf '%s\\n' \"$GFL_IME\" \"$GFL_CJK_FONTS\" \"${{GFL_FLATHUB_MIRRORS[0]}}\" \"$GFL_PROXY_HTTP\" \"$GFL_PROXY_HTTPS\" \"${{GFL_FLATPAKS[*]}}\""
-    ));
-    let l: Vec<&str> = out.lines().collect();
-    assert_eq!(l[0], "pinyin");
-    assert_eq!(l[1], "1");
-    assert_eq!(l[2], "https://mirrors.ustc.edu.cn/flathub");
-    assert_eq!(l[3], "http://192.168.1.2:7890");
-    assert_eq!(
-        l[4], "http://192.168.1.2:7890",
-        "single-port HTTP proxy must also populate GFL_PROXY_HTTPS"
+    assert!(env.contains("GFL_IME='pinyin'\n"), "{env}");
+    assert!(env.contains("GFL_CJK_FONTS='1'\n"), "{env}");
+    assert!(
+        env.contains("GFL_PROXY_HTTP='http://192.168.1.2:7890'\n")
+            && env.contains("GFL_PROXY_HTTPS='http://192.168.1.2:7890'\n"),
+        "single-port HTTP proxy must also populate GFL_PROXY_HTTPS:\n{env}"
     );
-    assert_eq!(l[5], "com.qq.QQ com.wps.Office org.videolan.VLC");
 
-    // Execute the Ubuntu `early-commands[0]` storage guard against synthetic /sys/block topologies!
-    let guard_script = ai["early-commands"][0].as_str().unwrap();
-    bash_syntax_ok("ubuntu-early-storage-guard", guard_script);
-
-    // Case 1: Single internal NVMe (512 GiB) + USB installer stick + <8 GiB disk + /cdrom virtio stick.
+    #[cfg(unix)]
     {
-        let tmp = tempfile::tempdir().unwrap();
-        let sys_block = tmp.path().join("sys/block");
-        let pci_root = tmp.path().join("sys/devices/pci0000:00");
-        let usb_root = pci_root.join("usb1/1-2");
-        std::fs::create_dir_all(&pci_root).unwrap();
-        std::fs::create_dir_all(&usb_root).unwrap();
-
-        make_mock_block(&sys_block, "loop0", 4_000_000, false, false, &pci_root, &[]);
-        make_mock_block(&sys_block, "sr0", 8_000_000, true, true, &pci_root, &[]);
-        make_mock_block(
-            &sys_block,
-            "nvme0n1",
-            1_000_000_000,
-            false,
-            false,
-            &pci_root,
-            &[],
-        );
-        make_mock_block(
-            &sys_block,
-            "sda",
-            64_000_000,
-            false,
-            false,
-            &usb_root,
-            &["sda1"],
-        );
-        make_mock_block(&sys_block, "sdb", 8_000_000, false, false, &pci_root, &[]); // < 8 GiB
-        make_mock_block(
-            &sys_block,
-            "vda",
-            32_000_000,
-            false,
-            false,
-            &pci_root,
-            &["vda1"],
-        );
-
-        let mounts = tmp.path().join("mounts");
-        std::fs::write(&mounts, "/dev/vda1 /cdrom vfat ro 0 0\n").unwrap();
-        let ai_file = tmp.path().join("autoinstall.yaml");
-        std::fs::write(&ai_file, wipe_raw).unwrap();
-        let log_file = tmp.path().join("guard.log");
-
-        run_guard(
-            guard_script,
-            &sys_block,
-            &mounts,
-            &tmp.path().join("by-label"),
-            &ai_file,
-            &log_file,
-        );
-        let updated: serde_yaml::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(&ai_file).unwrap()).unwrap();
+        let out = bash_ok(&format!(
+            "{env}\nprintf '%s\\n' \"$GFL_IME\" \"$GFL_CJK_FONTS\" \"${{GFL_FLATHUB_MIRRORS[0]}}\" \"$GFL_PROXY_HTTP\" \"$GFL_PROXY_HTTPS\" \"${{GFL_FLATPAKS[*]}}\""
+        ));
+        let l: Vec<&str> = out.lines().collect();
+        assert_eq!(l[0], "pinyin");
+        assert_eq!(l[1], "1");
+        assert_eq!(l[2], "https://mirrors.ustc.edu.cn/flathub");
+        assert_eq!(l[3], "http://192.168.1.2:7890");
         assert_eq!(
-            updated["autoinstall"]["storage"]["layout"]["match"]["path"],
-            "/dev/nvme0n1"
+            l[4], "http://192.168.1.2:7890",
+            "single-port HTTP proxy must also populate GFL_PROXY_HTTPS"
         );
-        assert!(updated["autoinstall"].get("interactive-sections").is_none());
-    }
+        assert_eq!(l[5], "com.qq.QQ com.wps.Office org.videolan.VLC");
 
-    // Case 2: Multi-disk PC (512 GiB NVMe + 2 TiB SATA backup HDD) -> refuses blind wipe, goes interactive!
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let sys_block = tmp.path().join("sys/block");
-        let pci_root = tmp.path().join("sys/devices/pci0000:00");
-        std::fs::create_dir_all(&pci_root).unwrap();
-        make_mock_block(
-            &sys_block,
-            "nvme0n1",
-            1_000_000_000,
-            false,
-            false,
-            &pci_root,
-            &[],
-        );
-        make_mock_block(
-            &sys_block,
-            "sda",
-            4_000_000_000,
-            false,
-            false,
-            &pci_root,
-            &[],
-        );
+        // Execute the Ubuntu `early-commands[0]` storage guard against synthetic /sys/block topologies!
+        let guard_script = ai["early-commands"][0].as_str().unwrap();
+        bash_syntax_ok("ubuntu-early-storage-guard", guard_script);
 
-        let mounts = tmp.path().join("mounts");
-        std::fs::write(&mounts, "").unwrap();
-        let ai_file = tmp.path().join("autoinstall.yaml");
-        std::fs::write(&ai_file, wipe_raw).unwrap();
-        let log_file = tmp.path().join("guard.log");
+        // Case 1: Single internal NVMe (512 GiB) + USB installer stick + <8 GiB disk + /cdrom virtio stick.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let sys_block = tmp.path().join("sys/block");
+            let pci_root = tmp.path().join("sys/devices/pci0000:00");
+            let usb_root = pci_root.join("usb1/1-2");
+            std::fs::create_dir_all(&pci_root).unwrap();
+            std::fs::create_dir_all(&usb_root).unwrap();
 
-        run_guard(
-            guard_script,
-            &sys_block,
-            &mounts,
-            &tmp.path().join("by-label"),
-            &ai_file,
-            &log_file,
-        );
-        let updated: serde_yaml::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(&ai_file).unwrap()).unwrap();
-        assert!(
-            updated["autoinstall"].get("storage").is_none(),
-            "multi-disk system must drop autoinstall.storage"
-        );
-        assert_eq!(updated["autoinstall"]["interactive-sections"][0], "storage");
-        let log = std::fs::read_to_string(&log_file).unwrap();
-        assert!(log.contains("found 2 qualifying internal disk(s)"), "{log}");
-    }
+            make_mock_block(&sys_block, "loop0", 4_000_000, false, false, &pci_root, &[]);
+            make_mock_block(&sys_block, "sr0", 8_000_000, true, true, &pci_root, &[]);
+            make_mock_block(
+                &sys_block,
+                "nvme0n1",
+                1_000_000_000,
+                false,
+                false,
+                &pci_root,
+                &[],
+            );
+            make_mock_block(
+                &sys_block,
+                "sda",
+                64_000_000,
+                false,
+                false,
+                &usb_root,
+                &["sda1"],
+            );
+            make_mock_block(&sys_block, "sdb", 8_000_000, false, false, &pci_root, &[]); // < 8 GiB
+            make_mock_block(
+                &sys_block,
+                "vda",
+                32_000_000,
+                false,
+                false,
+                &pci_root,
+                &["vda1"],
+            );
 
-    // Case 3: Zero qualifying internal disks -> falls back to interactive storage.
-    {
-        let tmp = tempfile::tempdir().unwrap();
-        let sys_block = tmp.path().join("sys/block");
-        std::fs::create_dir_all(&sys_block).unwrap();
-        let mounts = tmp.path().join("mounts");
-        std::fs::write(&mounts, "").unwrap();
-        let ai_file = tmp.path().join("autoinstall.yaml");
-        std::fs::write(&ai_file, wipe_raw).unwrap();
-        let log_file = tmp.path().join("guard.log");
+            let mounts = tmp.path().join("mounts");
+            std::fs::write(&mounts, "/dev/vda1 /cdrom vfat ro 0 0\n").unwrap();
+            let ai_file = tmp.path().join("autoinstall.yaml");
+            std::fs::write(&ai_file, wipe_raw).unwrap();
+            let log_file = tmp.path().join("guard.log");
 
-        run_guard(
-            guard_script,
-            &sys_block,
-            &mounts,
-            &tmp.path().join("by-label"),
-            &ai_file,
-            &log_file,
-        );
-        let updated: serde_yaml::Value =
-            serde_yaml::from_str(&std::fs::read_to_string(&ai_file).unwrap()).unwrap();
-        assert!(updated["autoinstall"].get("storage").is_none());
-        assert_eq!(updated["autoinstall"]["interactive-sections"][0], "storage");
+            run_guard(
+                guard_script,
+                &sys_block,
+                &mounts,
+                &tmp.path().join("by-label"),
+                &ai_file,
+                &log_file,
+            );
+            let updated: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&ai_file).unwrap()).unwrap();
+            assert_eq!(
+                updated["autoinstall"]["storage"]["layout"]["match"]["path"],
+                "/dev/nvme0n1"
+            );
+            assert!(updated["autoinstall"].get("interactive-sections").is_none());
+        }
+
+        // Case 2: Multi-disk PC (512 GiB NVMe + 2 TiB SATA backup HDD) -> refuses blind wipe, goes interactive!
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let sys_block = tmp.path().join("sys/block");
+            let pci_root = tmp.path().join("sys/devices/pci0000:00");
+            std::fs::create_dir_all(&pci_root).unwrap();
+            make_mock_block(
+                &sys_block,
+                "nvme0n1",
+                1_000_000_000,
+                false,
+                false,
+                &pci_root,
+                &[],
+            );
+            make_mock_block(
+                &sys_block,
+                "sda",
+                4_000_000_000,
+                false,
+                false,
+                &pci_root,
+                &[],
+            );
+
+            let mounts = tmp.path().join("mounts");
+            std::fs::write(&mounts, "").unwrap();
+            let ai_file = tmp.path().join("autoinstall.yaml");
+            std::fs::write(&ai_file, wipe_raw).unwrap();
+            let log_file = tmp.path().join("guard.log");
+
+            run_guard(
+                guard_script,
+                &sys_block,
+                &mounts,
+                &tmp.path().join("by-label"),
+                &ai_file,
+                &log_file,
+            );
+            let updated: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&ai_file).unwrap()).unwrap();
+            assert!(
+                updated["autoinstall"].get("storage").is_none(),
+                "multi-disk system must drop autoinstall.storage"
+            );
+            assert_eq!(updated["autoinstall"]["interactive-sections"][0], "storage");
+            let log = std::fs::read_to_string(&log_file).unwrap();
+            assert!(log.contains("found 2 qualifying internal disk(s)"), "{log}");
+        }
+
+        // Case 3: Zero qualifying internal disks -> falls back to interactive storage.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let sys_block = tmp.path().join("sys/block");
+            std::fs::create_dir_all(&sys_block).unwrap();
+            let mounts = tmp.path().join("mounts");
+            std::fs::write(&mounts, "").unwrap();
+            let ai_file = tmp.path().join("autoinstall.yaml");
+            std::fs::write(&ai_file, wipe_raw).unwrap();
+            let log_file = tmp.path().join("guard.log");
+
+            run_guard(
+                guard_script,
+                &sys_block,
+                &mounts,
+                &tmp.path().join("by-label"),
+                &ai_file,
+                &log_file,
+            );
+            let updated: serde_yaml::Value =
+                serde_yaml::from_str(&std::fs::read_to_string(&ai_file).unwrap()).unwrap();
+            assert!(updated["autoinstall"].get("storage").is_none());
+            assert_eq!(updated["autoinstall"]["interactive-sections"][0], "storage");
+        }
     }
 }
 
+#[cfg(unix)]
 fn make_mock_block(
     sys_block: &Path,
     name: &str,
@@ -557,6 +621,7 @@ fn make_mock_block(
     }
 }
 
+#[cfg(unix)]
 fn run_guard(
     script: &str,
     sys_block: &Path,
@@ -583,6 +648,7 @@ fn run_guard(
     );
 }
 
+#[cfg(unix)]
 fn extract_kickstart_pre(ks: &str) -> &str {
     let (_, after) = ks
         .split_once("%pre --log=/tmp/goforlinux-ks-pre.log\n")
@@ -649,6 +715,7 @@ fn fedora_global_kickstart_and_live_updates_archive() {
     assert_eq!(unpack_updates_img_ks(updates_bytes), ks);
 }
 
+#[cfg(unix)]
 #[test]
 fn fedora_pre_preserves_upstream_defaults_and_guards_single_disk_wipe() {
     let (_, safe_p) = generate("fedora-global.json");
@@ -823,12 +890,12 @@ fn fedora_kickstart_embeds_files_losslessly() {
         let after = &rest[start + "base64 -d > ".len()..];
         let (path, after) = after.split_once(" <<'GFL_B64_EOF'\n").unwrap();
         let (b64, after) = after.split_once("\nGFL_B64_EOF\n").unwrap();
-        let decoded = bash_ok(&format!("base64 -d <<'EOF'\n{b64}\nEOF"));
+        let decoded = decode_base64_standard(b64);
         let want = expected
             .iter()
             .find(|f| f.path == path)
             .unwrap_or_else(|| panic!("unexpected {path}"));
-        assert_eq!(decoded.as_bytes(), &want.contents[..], "{path}");
+        assert_eq!(decoded, want.contents, "{path}");
         found += 1;
         rest = after;
     }
@@ -843,20 +910,32 @@ fn fedora_kickstart_embeds_files_losslessly() {
             .clone(),
     )
     .unwrap();
-    let out = bash_ok(&format!(
-        "{env}\nprintf '%s\\n' \"$GFL_FAMILY\" \"$GFL_FEDORA_VERSION\" \"$GFL_DNF_OVERRIDE\" \"${{GFL_RPMFUSION_MIRRORS[0]}}\" \"${{GFL_RPMFUSION_MIRRORS[-1]}}\""
-    ));
-    let l: Vec<&str> = out.lines().collect();
-    assert_eq!(
-        l,
-        [
-            "fedora",
-            "45",
-            "1",
-            "https://mirrors.tuna.tsinghua.edu.cn/rpmfusion",
-            "https://download1.rpmfusion.org"
-        ]
+    assert!(env.contains("GFL_FAMILY='fedora'\n"), "{env}");
+    assert!(env.contains("GFL_FEDORA_VERSION='45'\n"), "{env}");
+    assert!(env.contains("GFL_DNF_OVERRIDE='1'\n"), "{env}");
+    assert!(
+        env.contains("https://mirrors.tuna.tsinghua.edu.cn/rpmfusion")
+            && env.contains("https://download1.rpmfusion.org"),
+        "{env}"
     );
+
+    #[cfg(unix)]
+    {
+        let out = bash_ok(&format!(
+            "{env}\nprintf '%s\\n' \"$GFL_FAMILY\" \"$GFL_FEDORA_VERSION\" \"$GFL_DNF_OVERRIDE\" \"${{GFL_RPMFUSION_MIRRORS[0]}}\" \"${{GFL_RPMFUSION_MIRRORS[-1]}}\""
+        ));
+        let l: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            l,
+            [
+                "fedora",
+                "45",
+                "1",
+                "https://mirrors.tuna.tsinghua.edu.cn/rpmfusion",
+                "https://download1.rpmfusion.org"
+            ]
+        );
+    }
 }
 
 #[test]
@@ -865,13 +944,25 @@ fn fedora_global_keeps_metalink_and_resolves_rpmfusion_steam() {
     let cat = catalog();
     let ctx = ProvisionContext::build(&i, cat.distro(&i.target.distro_id).unwrap(), &cat).unwrap();
     let env = ctx.render_env();
-    let out = bash_ok(&format!(
-        "{env}\nprintf '%s\\n' \"$GFL_DNF_OVERRIDE\" \"$GFL_DNF_NEEDS_RPMFUSION\" \"${{GFL_DNF_PACKAGES[*]}}\" \"${{GFL_DIRECT_IDS[*]}}\""
-    ));
-    let l: Vec<&str> = out.lines().collect();
-    assert_eq!(l, ["0", "1", "steam", "chrome vscode"]);
+    assert!(env.contains("GFL_DNF_OVERRIDE='0'\n"), "{env}");
+    assert!(env.contains("GFL_DNF_NEEDS_RPMFUSION='1'\n"), "{env}");
+    assert!(env.contains("GFL_DNF_PACKAGES=(\n  'steam'\n)\n"), "{env}");
+    assert!(
+        env.contains("GFL_DIRECT_IDS=(\n  'chrome'\n  'vscode'\n)\n"),
+        "{env}"
+    );
+
+    #[cfg(unix)]
+    {
+        let out = bash_ok(&format!(
+            "{env}\nprintf '%s\\n' \"$GFL_DNF_OVERRIDE\" \"$GFL_DNF_NEEDS_RPMFUSION\" \"${{GFL_DNF_PACKAGES[*]}}\" \"${{GFL_DIRECT_IDS[*]}}\""
+        ));
+        let l: Vec<&str> = out.lines().collect();
+        assert_eq!(l, ["0", "1", "steam", "chrome vscode"]);
+    }
 }
 
+#[cfg(unix)]
 #[test]
 fn all_scripts_pass_bash_syntax_check() {
     for f in [
@@ -932,6 +1023,7 @@ fn invalid_intent_is_rejected_before_rendering() {
 /// Exercise lib.sh's first-boot Flatpak stage with stubbed `flatpak`/`curl`:
 /// the first two Flathub mirrors are broken, so installs must fail over to the third one,
 /// and an app that never installs must be recorded for the Retry shortcut.
+#[cfg(unix)]
 #[test]
 fn flatpak_stage_fails_over_across_multiple_mirrors() {
     let dir = tempfile::tempdir().unwrap();
@@ -985,6 +1077,7 @@ cat "{d}/installed"; echo ---; cat "{d}/state/failed"
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn fedora_nvidia_secure_boot_defers_in_chroot_and_resolves_on_firstboot() {
     let dir = tempfile::tempdir().unwrap();
@@ -1172,15 +1265,17 @@ fn captive_portal_magic_bytes_regdom_and_firstboot_unit_hardening() {
     assert!(!provision.contains("sleep:handle-lid-switch:shutdown:idle"));
     assert!(provision.contains("gfl_apply_wifi_regdom"));
 
-    let dir = tempfile::tempdir().unwrap();
-    let d = dir.path();
-    let bin = d.join("bin");
-    std::fs::create_dir_all(&bin).unwrap();
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
 
-    // Stub curl serving HTML captive portal, corrupt binaries, 416-on-Range, or valid .deb/.rpm/OSTree payloads.
-    write_exec(
-        &bin.join("curl"),
-        r#"#!/usr/bin/env bash
+        // Stub curl serving HTML captive portal, corrupt binaries, 416-on-Range, or valid .deb/.rpm/OSTree payloads.
+        write_exec(
+            &bin.join("curl"),
+            r#"#!/usr/bin/env bash
 out=""
 url=""
 has_range=0
@@ -1218,15 +1313,15 @@ case "$url" in
 esac
 exit 0
 "#,
-    );
-    write_exec(
-        &bin.join("iw"),
-        "#!/usr/bin/env bash\necho \"$*\" >> \"$STUB_DIR/iw.calls\"\n",
-    );
+        );
+        write_exec(
+            &bin.join("iw"),
+            "#!/usr/bin/env bash\necho \"$*\" >> \"$STUB_DIR/iw.calls\"\n",
+        );
 
-    let lib = root().join("crates/gfl-adapter/assets/lib.sh");
-    let out = bash_ok(&format!(
-        r#"
+        let lib = root().join("crates/gfl-adapter/assets/lib.sh");
+        let out = bash_ok(&format!(
+            r#"
 set -u
 export PATH="{bin}:$PATH" STUB_DIR="{d}"
 GFL_LOG="{d}/log"
@@ -1246,39 +1341,68 @@ GFL_REGION=global GFL_LOCALE=de_DE.UTF-8 gfl_apply_wifi_regdom
 GFL_REGION=global GFL_LOCALE=en_GB.UTF-8 gfl_apply_wifi_regdom
 cat "{d}/iw.calls"
 "#,
-        bin = bin.display(),
-        d = d.display(),
-        lib = lib.display(),
-    ));
-    assert!(
-        out.contains("p1=reject\np2=reject\np3=accept\np4=accept\n"),
-        "captive portal probe check failed:\n{out}"
-    );
-    assert!(
-        out.contains("d1=reject\nd2=accept\nr1=reject\nr2=accept\n"),
-        "package magic-byte check failed:\n{out}"
-    );
-    assert!(!d.join("a.deb").exists() && !d.join("a.rpm").exists());
-    assert!(d.join("b.deb").exists() && d.join("b.rpm").exists());
-    assert!(
-        out.contains("reg set CN\nreg set DE\nreg set GB"),
-        "Wi-Fi regdom hints failed:\n{out}"
-    );
+            bin = bin.display(),
+            d = d.display(),
+            lib = lib.display(),
+        ));
+        assert!(
+            out.contains("p1=reject\np2=reject\np3=accept\np4=accept\n"),
+            "captive portal probe check failed:\n{out}"
+        );
+        assert!(
+            out.contains("d1=reject\nd2=accept\nr1=reject\nr2=accept\n"),
+            "package magic-byte check failed:\n{out}"
+        );
+        assert!(!d.join("a.deb").exists() && !d.join("a.rpm").exists());
+        assert!(d.join("b.deb").exists() && d.join("b.rpm").exists());
+        assert!(
+            out.contains("reg set CN\nreg set DE\nreg set GB"),
+            "Wi-Fi regdom hints failed:\n{out}"
+        );
+    }
+}
+
+/// Pure-Rust RFC 1952 stored-deflate gunzip + IEEE CRC-32 verifier so `updates.img` archives
+/// are validated identically on Windows and Linux.
+fn gunzip_stored_rfc1952(gz: &[u8]) -> Vec<u8> {
+    assert!(gz.len() >= 18, "gzip stream too short");
+    assert_eq!(&gz[..4], &[0x1f, 0x8b, 0x08, 0x00], "RFC 1952 header");
+    let mut pos = 10usize;
+    let mut raw = Vec::new();
+    loop {
+        let hdr = gz[pos];
+        assert_eq!(hdr & 0b110, 0, "expected RFC 1951 stored block (BTYPE=00)");
+        let is_final = (hdr & 1) != 0;
+        let len = u16::from_le_bytes([gz[pos + 1], gz[pos + 2]]);
+        let nlen = u16::from_le_bytes([gz[pos + 3], gz[pos + 4]]);
+        assert_eq!(len, !nlen, "RFC 1951 stored block LEN/NLEN mismatch");
+        pos += 5;
+        let end = pos + usize::from(len);
+        raw.extend_from_slice(&gz[pos..end]);
+        pos = end;
+        if is_final {
+            break;
+        }
+    }
+    assert_eq!(pos + 8, gz.len(), "RFC 1952 8-byte trailer");
+    let expected_crc = u32::from_le_bytes(gz[pos..pos + 4].try_into().unwrap());
+    let expected_isize = u32::from_le_bytes(gz[pos + 4..pos + 8].try_into().unwrap());
+
+    let mut crc = 0xffff_ffffu32;
+    for &b in &raw {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    assert_eq!(!crc, expected_crc, "RFC 1952 CRC-32 mismatch");
+    assert_eq!(raw.len() as u32, expected_isize, "RFC 1952 ISIZE mismatch");
+    raw
 }
 
 fn unpack_updates_img_ks(updates_bytes: &[u8]) -> String {
-    let dir = tempfile::tempdir().unwrap();
-    let img_path = dir.path().join("updates.img");
-    std::fs::write(&img_path, updates_bytes).unwrap();
-    // Always verify standard `gzip -dc` decompression + SVR4 `newc` cpio framing,
-    // and also run `/bin/cpio` when installed on the host.
-    let cpio_out = dir.path().join("raw.cpio");
-    bash_ok(&format!(
-        "gzip -dc '{}' > '{}'",
-        img_path.display(),
-        cpio_out.display()
-    ));
-    let raw = std::fs::read(&cpio_out).unwrap();
+    let raw = gunzip_stored_rfc1952(updates_bytes);
     assert_eq!(raw.len() % 512, 0, "512-byte cpio block padding");
     let mut pos = 0usize;
     let mut found_ks = None;
@@ -1308,31 +1432,51 @@ fn unpack_updates_img_ks(updates_bytes: &[u8]) -> String {
             pos += 1;
         }
     }
-    if Command::new("bash")
-        .arg("-c")
-        .arg("command -v cpio >/dev/null 2>&1")
-        .status()
-        .unwrap()
-        .success()
+
+    // Also cross-verify with external `gzip` and `/bin/cpio` on Unix hosts.
+    #[cfg(unix)]
     {
-        let unpack_dir = dir.path().join("unpacked");
-        std::fs::create_dir_all(&unpack_dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("updates.img");
+        std::fs::write(&img_path, updates_bytes).unwrap();
+        let cpio_out = dir.path().join("raw.cpio");
         bash_ok(&format!(
-            "cd '{}' && gzip -dc '{}' | cpio -idu --quiet",
-            unpack_dir.display(),
-            img_path.display()
+            "gzip -dc '{}' > '{}'",
+            img_path.display(),
+            cpio_out.display()
         ));
-        let via_cpio = std::fs::read_to_string(unpack_dir.join(ANACONDA_LIVE_DEFAULTS_KS)).unwrap();
-        assert_eq!(Some(via_cpio.as_str()), found_ks.as_deref());
+        assert_eq!(std::fs::read(&cpio_out).unwrap(), raw);
+
+        if Command::new("bash")
+            .arg("-c")
+            .arg("command -v cpio >/dev/null 2>&1")
+            .status()
+            .unwrap()
+            .success()
+        {
+            let unpack_dir = dir.path().join("unpacked");
+            std::fs::create_dir_all(&unpack_dir).unwrap();
+            bash_ok(&format!(
+                "cd '{}' && gzip -dc '{}' | cpio -idu --quiet",
+                unpack_dir.display(),
+                img_path.display()
+            ));
+            let via_cpio =
+                std::fs::read_to_string(unpack_dir.join(ANACONDA_LIVE_DEFAULTS_KS)).unwrap();
+            assert_eq!(Some(via_cpio.as_str()), found_ks.as_deref());
+        }
     }
+
     found_ks.expect("interactive-defaults.ks present in updates.img")
 }
 
+#[cfg(unix)]
 fn write_exec(p: &Path, content: &str) {
     std::fs::write(p, content).unwrap();
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn storage_guards_handle_ahci_hotplug_sata_lsblk_pairs_and_dm_loop_slaves() {
     let (_, u_p) = generate("ubuntu-cn-wipe.json");

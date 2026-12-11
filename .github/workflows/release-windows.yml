@@ -24,6 +24,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $rootToml = Get-Content -Raw "Cargo.toml"
           if ($rootToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
             throw "Could not parse workspace version from Cargo.toml"
@@ -55,11 +56,13 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install frontend dependencies & materialize bundle icons
+      - name: Install frontend dependencies
         working-directory: apps/desktop/web
-        run: |
-          npm install --no-audit --no-fund
-          node ../scripts/ensure-icons.mjs
+        run: npm install --no-audit --no-fund
+
+      - name: Materialize Tauri bundle icons
+        working-directory: apps/desktop/web
+        run: node ../scripts/ensure-icons.mjs
 
       - name: Build standalone headless CLI (`gfl.exe`)
         run: cargo build --release -p gfl-cli
@@ -85,6 +88,7 @@ jobs:
           SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $signDir = Join-Path $RUNNER_TEMP "gfl-signing"
           New-Item -ItemType Directory -Force -Path $signDir | Out-Null
           $helper = Join-Path $signDir "sign-file.ps1"
@@ -92,6 +96,7 @@ jobs:
           @'
           param([Parameter(Mandatory = $true)][string]$FilePath)
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
 
           if ($env:AZURE_CODESIGN_ENDPOINT -and $env:AZURE_CODESIGN_ACCOUNT -and $env:AZURE_CODESIGN_CERT_PROFILE) {
             $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
@@ -136,6 +141,7 @@ jobs:
 
           # Sign standalone CLI before packaging; Tauri hook signs desktop exe + NSIS/MSI bundles during build.
           & pwsh -NoProfile -File $helper -FilePath "target/release/gfl.exe"
+          if ($LASTEXITCODE -ne 0) { throw "CLI signing helper exited with code $LASTEXITCODE" }
 
           $tauriSignOverride = @{
             bundle = @{
@@ -173,6 +179,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $desktopExe = "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe"
           $portableExe = "apps/desktop/src-tauri/target/release/GoForLinux-portable-x64.exe"
           Copy-Item -Path $desktopExe -Destination $portableExe -Force
@@ -202,11 +209,13 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           gh release upload $env:TAG_NAME `
             "target/release/gfl.exe" `
             "apps/desktop/src-tauri/target/release/GoForLinux-portable-x64.exe" `
             "SHA256SUMS.txt" `
             --clobber
+          if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with code $LASTEXITCODE" }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v7
