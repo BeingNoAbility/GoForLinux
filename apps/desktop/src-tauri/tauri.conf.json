@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "io.github.beingnoability.goforlinux",
   "build": {
-    "beforeDevCommand": "npm --prefix web run dev",
+    "beforeDevCommand": "node -e \"const fs=require('fs'),cp=require('child_process');const d=fs.existsSync('web/package.json')?'web':'../web';cp.execSync('npm run dev',{cwd:d,stdio:'inherit'})\"",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm --prefix web run build",
+    "beforeBuildCommand": "node -e \"const fs=require('fs'),cp=require('child_process');const d=fs.existsSync('web/package.json')?'web':'../web';cp.execSync('npm run build',{cwd:d,stdio:'inherit'})\"",
     "frontendDist": "../web/dist"
   },
   "app": {

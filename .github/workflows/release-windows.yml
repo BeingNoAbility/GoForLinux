@@ -2,8 +2,6 @@ name: Release Windows Desktop
 
 on:
   push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -13,6 +11,10 @@ permissions:
 jobs:
   release-windows:
     name: Build Windows NSIS/MSI Installers & Portable Binaries
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.ref == 'refs/heads/main' ||
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -56,13 +58,17 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install Tauri v2 CLI wrapper
+        working-directory: apps/desktop
+        run: npm install --no-audit --no-fund
+
       - name: Install frontend dependencies
         working-directory: apps/desktop/web
         run: npm install --no-audit --no-fund
 
       - name: Materialize Tauri bundle icons
-        working-directory: apps/desktop/web
-        run: node ../scripts/ensure-icons.mjs
+        working-directory: apps/desktop
+        run: node scripts/ensure-icons.mjs
 
       - name: Build standalone headless CLI (`gfl.exe`)
         run: cargo build --release -p gfl-cli
@@ -157,9 +163,11 @@ jobs:
       - name: Build Tauri v2 Windows NSIS & MSI installers (CI / workflow_dispatch build-only)
         if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
         uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          projectPath: apps/desktop/src-tauri
-          args: ${{ env.GFL_TAURI_ARGS || '' }}
+          projectPath: apps/desktop
+          args: ${{ env.GFL_TAURI_ARGS }}
 
       - name: Build & Upload Tauri v2 Windows NSIS & MSI installers to GitHub Release
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
@@ -167,8 +175,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          projectPath: apps/desktop/src-tauri
-          args: ${{ env.GFL_TAURI_ARGS || '' }}
+          projectPath: apps/desktop
+          args: ${{ env.GFL_TAURI_ARGS }}
           tagName: ${{ github.ref_name }}
           releaseName: "GoForLinux v__VERSION__"
           releaseBody: "Windows x86_64 NSIS/MSI installers, standalone portable executable, headless CLI (`gfl.exe`), and SHA-256 checksums."
