@@ -10,7 +10,7 @@ use gfl_schema::{BootEntryKind, BootMenu, VOLUME_LABEL};
 use regex::Regex;
 
 static LABEL_ARG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b(CDLABEL|LABEL)=[^\s:]+").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r#"(\b(?:CDLABEL|LABEL))=[^\s:'";})]+"#).expect("valid regex"));
 
 /// Kernel arguments from the ISO's own menu that must not leak into our entries.
 fn is_dropped_arg(a: &str) -> bool {
@@ -36,56 +36,170 @@ pub struct ParsedBoot {
     pub initrd_cmd: String,
     pub initrds: Vec<String>,
     pub has_loadfont: bool,
+    pub prefix_dir: Option<String>,
 }
 
-fn unquote(t: &str) -> String {
-    t.trim_matches(|c| c == '\'' || c == '"').to_string()
+/// Tokenize a single GRUB command line while honouring `'...'`, `"..."` and `\` escapes,
+/// and stripping unquoted comments (`#...`) and trailing block braces (`}`).
+fn tokenize_grub_line(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => match c {
+                '"' => quote = None,
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                _ => cur.push(c),
+            },
+            Some(_) => unreachable!(),
+            None => match c {
+                '#' if !in_token => break,
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(c);
+                }
+                '\\' => {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '{' | '}' | ';' if !in_token => {
+                    tokens.push(c.to_string());
+                }
+                '}' if in_token && chars.peek().is_none_or(|n| n.is_whitespace()) => {
+                    tokens.push(std::mem::take(&mut cur));
+                    in_token = false;
+                    tokens.push("}".to_string());
+                }
+                _ => {
+                    in_token = true;
+                    cur.push(c);
+                }
+            },
+        }
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn normalize_grub_root_path(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix("($root)/") {
+        format!("/{rest}")
+    } else {
+        p.to_string()
+    }
+}
+
+pub fn extract_prefix_dir(cfg: &str) -> Option<String> {
+    for line in cfg.lines() {
+        let toks = tokenize_grub_line(line.trim());
+        let candidate = match toks.as_slice() {
+            [cmd, expr, ..] if cmd == "set" && expr.starts_with("prefix=") => {
+                Some(&expr["prefix=".len()..])
+            }
+            [expr, ..] if expr.starts_with("prefix=") => Some(&expr["prefix=".len()..]),
+            _ => None,
+        };
+        if let Some(p) = candidate
+            && p.starts_with("($root)/")
+            && p.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "($)/._-".contains(c))
+        {
+            return Some(p.to_string());
+        }
+    }
+    None
 }
 
 /// Extract the first usable `linux`/`initrd` pair from an original GRUB config.
 /// Entries containing `rd.live.check` or `nomodeset` (media check / safe graphics) are skipped.
 pub fn parse_original(cfg: &str, uses_triple_dash: bool) -> Option<ParsedBoot> {
     let has_loadfont = cfg.lines().any(|l| l.trim_start().starts_with("loadfont"));
+    let prefix_dir = extract_prefix_dir(cfg);
     let lines: Vec<&str> = cfg.lines().map(str::trim).collect();
     for (idx, line) in lines.iter().enumerate() {
-        let mut toks = line.split_whitespace();
-        let Some(cmd) = toks.next() else { continue };
+        let toks = tokenize_grub_line(line);
+        let Some(cmd) = toks.first().map(String::as_str) else {
+            continue;
+        };
         if !(cmd == "linux" || cmd == "linuxefi" || cmd == "linux16") {
             continue;
         }
-        if line.contains("rd.live.check") || line.contains("nomodeset") {
+        if toks
+            .iter()
+            .any(|t| t == "rd.live.check" || t == "nomodeset")
+        {
             continue;
         }
-        let Some(kernel) = toks.next().map(str::to_string) else {
+        let Some(kernel) = toks.get(1).map(|s| normalize_grub_root_path(s)) else {
             continue;
         };
         let mut pre = Vec::new();
         let mut post = Vec::new();
         let mut after = false;
-        for t in toks {
-            if uses_triple_dash && t == "---" {
+        for raw_tok in &toks[2..] {
+            if raw_tok == "}" || raw_tok == ";" {
+                break;
+            }
+            if uses_triple_dash && raw_tok == "---" {
                 after = true;
                 continue;
             }
-            let t = unquote(t);
-            if is_dropped_arg(&t) {
+            if is_dropped_arg(raw_tok) {
                 continue;
             }
             let t = LABEL_ARG_RE
-                .replace_all(&t, format!("${{1}}={VOLUME_LABEL}"))
+                .replace_all(raw_tok, format!("${{1}}={VOLUME_LABEL}"))
                 .to_string();
             if after { post.push(t) } else { pre.push(t) }
         }
-        // The matching initrd is the next initrd line after this linux line.
-        let (initrd_cmd, initrds) = lines[idx + 1..]
-            .iter()
-            .find_map(|l| {
-                let mut it = l.split_whitespace();
-                let c = it.next()?;
-                (c == "initrd" || c == "initrdefi" || c == "initrd16")
-                    .then(|| (c.to_string(), it.map(str::to_string).collect::<Vec<_>>()))
-            })
-            .unwrap_or_default();
+        // The matching initrd must live inside the *same* menuentry block.
+        let mut initrd_pair: Option<(String, Vec<String>)> = None;
+        for next_line in &lines[idx + 1..] {
+            let itoks = tokenize_grub_line(next_line);
+            let Some(first) = itoks.first().map(String::as_str) else {
+                continue;
+            };
+            if matches!(first, "}" | "menuentry" | "submenu") {
+                break;
+            }
+            if matches!(first, "initrd" | "initrdefi" | "initrd16") {
+                let paths: Vec<String> = itoks[1..]
+                    .iter()
+                    .take_while(|t| t.as_str() != "}" && t.as_str() != ";")
+                    .map(|s| normalize_grub_root_path(s))
+                    .collect();
+                initrd_pair = Some((first.to_string(), paths));
+                break;
+            }
+        }
+        let Some((initrd_cmd, initrds)) = initrd_pair else {
+            continue;
+        };
         if initrds.is_empty() {
             continue;
         }
@@ -97,6 +211,7 @@ pub fn parse_original(cfg: &str, uses_triple_dash: bool) -> Option<ParsedBoot> {
             initrd_cmd,
             initrds,
             has_loadfont,
+            prefix_dir: prefix_dir.clone(),
         });
     }
     None
@@ -121,6 +236,32 @@ fn grub_title(t: &str) -> String {
         .replace('$', "\\$")
 }
 
+/// Rewrite volume-label references inside the preserved original `grub.cfg` without
+/// corrupting GRUB keywords when an ISO uses a very short volume label.
+fn rewrite_submenu_labels(orig: &str, original_label: Option<&str>) -> String {
+    let mut body = orig.to_string();
+    if let Some(label) = original_label.map(str::trim).filter(|l| !l.is_empty()) {
+        if label.len() >= 6 {
+            body = body.replace(label, VOLUME_LABEL);
+        } else {
+            for (pat, rep) in [
+                (format!("'{label}'"), format!("'{VOLUME_LABEL}'")),
+                (format!("\"{label}\""), format!("\"{VOLUME_LABEL}\"")),
+                (
+                    format!("--label {label}"),
+                    format!("--label {VOLUME_LABEL}"),
+                ),
+                (format!("-l {label}"), format!("-l {VOLUME_LABEL}")),
+            ] {
+                body = body.replace(&pat, &rep);
+            }
+        }
+    }
+    LABEL_ARG_RE
+        .replace_all(&body, format!("${{1}}={VOLUME_LABEL}"))
+        .to_string()
+}
+
 /// Render the final `grub.cfg`.
 ///
 /// * `original` — the ISO's own config (preserved in a submenu, labels rewritten).
@@ -131,6 +272,10 @@ pub fn render_grub_cfg(
     original_label: Option<&str>,
 ) -> String {
     let parsed = original.and_then(|o| parse_original(o, menu.uses_triple_dash));
+    let prefix_dir = parsed
+        .as_ref()
+        .and_then(|p| p.prefix_dir.clone())
+        .or_else(|| original.and_then(extract_prefix_dir));
     let (linux_cmd, kernel, pre, post, initrd_cmd, initrds, loadfont) = match &parsed {
         Some(p) => (
             p.linux_cmd.clone(),
@@ -153,11 +298,15 @@ pub fn render_grub_cfg(
     };
 
     let mut s = String::new();
-    s.push_str("# Generated by GoForLinux (https://github.com/goforlinux/goforlinux).\n");
+    s.push_str("# Generated by GoForLinux (https://github.com/BeingNoAbility/GoForLinux).\n");
     s.push_str("# The ISO's original boot menu is kept under \"Advanced options\".\n");
     s.push_str(&format!(
         "search --no-floppy --set=root --label {VOLUME_LABEL}\n"
     ));
+    if let Some(p) = prefix_dir {
+        s.push_str(&format!("set prefix={p}\n"));
+    }
+    s.push_str("insmod all_video\n");
     s.push_str("set default=0\n");
     s.push_str(&format!("set timeout={}\n", menu.timeout_secs));
     s.push_str("set timeout_style=menu\n");
@@ -178,26 +327,21 @@ pub fn render_grub_cfg(
             args.push("---".into());
             args.extend(post.iter().map(|a| grub_quote(a)));
         }
-        let mut linux_line = vec![linux_cmd.clone(), kernel.clone()];
+        let mut linux_line = vec![linux_cmd.clone(), grub_quote(&kernel)];
         linux_line.extend(args);
+        let quoted_initrds: Vec<String> = initrds.iter().map(|p| grub_quote(p)).collect();
         s.push_str(&format!(
             "menuentry \"{}\" --id {id}-{i} {{\n",
             grub_title(&e.title)
         ));
         s.push_str("    set gfxpayload=keep\n");
         s.push_str(&format!("    {}\n", linux_line.join(" ")));
-        s.push_str(&format!("    {initrd_cmd} {}\n", initrds.join(" ")));
+        s.push_str(&format!("    {initrd_cmd} {}\n", quoted_initrds.join(" ")));
         s.push_str("}\n\n");
     }
 
     if let Some(orig) = original {
-        let mut body = orig.to_string();
-        if let Some(label) = original_label.filter(|l| !l.is_empty()) {
-            body = body.replace(label, VOLUME_LABEL);
-        }
-        body = LABEL_ARG_RE
-            .replace_all(&body, format!("${{1}}={VOLUME_LABEL}"))
-            .to_string();
+        let body = rewrite_submenu_labels(orig, original_label);
         s.push_str("submenu \"Advanced options (original boot menu)\" --id gfl-original {\n");
         for l in body.lines() {
             s.push_str("    ");
@@ -220,7 +364,7 @@ menuentry \"Ubuntu (safe graphics)\" {\n\tset gfxpayload=keep\n\tlinux\t/casper/
 
     const FEDORA_CFG: &str = "set default=\"0\"\nfunction load_video {\n  insmod all_video\n}\n\
 search --no-floppy --set=root -l 'Fedora-KDE-Live-45'\n\
-menuentry 'Start Fedora-KDE-Live 45' --class fedora {\n\tlinux /images/pxeboot/vmlinuz root=live:CDLABEL=Fedora-KDE-Live-45 rd.live.image quiet rhgb\n\tinitrd /images/pxeboot/initrd.img\n}\n\
+menuentry 'Start Fedora-KDE-Live 45' --class fedora {\n\tlinux /images/pxeboot/vmlinuz 'root=live:CDLABEL=Fedora-KDE-Live-45' rd.live.image quiet rhgb\n\tinitrd /images/pxeboot/initrd.img\n}\n\
 menuentry 'Test this media & start Fedora-KDE-Live 45' --class fedora {\n\tlinux /images/pxeboot/vmlinuz root=live:CDLABEL=Fedora-KDE-Live-45 rd.live.image rd.live.check quiet\n\tinitrd /images/pxeboot/initrd.img\n}\n";
 
     fn menu(triple: bool, entries: Vec<BootEntry>) -> BootMenu {
@@ -262,6 +406,32 @@ menuentry 'Test this media & start Fedora-KDE-Live 45' --class fedora {\n\tlinux
     }
 
     #[test]
+    fn quote_aware_tokenizer_and_block_scoped_initrd() {
+        let cfg = "\
+set prefix=($root)/boot/grub2
+menuentry 'Broken Without Initrd' {
+    linux /broken/vmlinuz quiet
+}
+menuentry 'Real Entry' {
+    linux ($root)/boot/x86_64/loader/linux key=\"val with spaces\" 'arg;two'
+    initrd ($root)/boot/x86_64/loader/initrd
+}
+";
+        let p = parse_original(cfg, false).unwrap();
+        assert_eq!(p.kernel, "/boot/x86_64/loader/linux");
+        assert_eq!(p.pre_args, ["key=val with spaces", "arg;two"]);
+        assert_eq!(p.initrds, ["/boot/x86_64/loader/initrd"]);
+        assert_eq!(p.prefix_dir.as_deref(), Some("($root)/boot/grub2"));
+
+        let m = menu(false, vec![]);
+        let rendered = render_grub_cfg(&m, Some(cfg), None);
+        let search_pos = rendered.find("search --no-floppy").unwrap();
+        let prefix_pos = rendered.find("set prefix=($root)/boot/grub2").unwrap();
+        let insmod_pos = rendered.find("insmod all_video").unwrap();
+        assert!(search_pos < prefix_pos && prefix_pos < insmod_pos);
+    }
+
+    #[test]
     fn renders_ubuntu_entry_with_quoted_seed_arg() {
         let m = menu(
             true,
@@ -276,6 +446,7 @@ menuentry 'Test this media & start Fedora-KDE-Live 45' --class fedora {\n\tlinux
             cfg.contains("linux /casper/vmlinuz autoinstall \"ds=nocloud;s=/cdrom/gfl/seed/\" --- quiet splash"),
             "{cfg}"
         );
+        assert!(cfg.contains("insmod all_video"));
         assert!(cfg.contains("search --no-floppy --set=root --label GOFORLINUX"));
         assert!(cfg.contains("submenu \"Advanced options (original boot menu)\""));
         assert!(cfg.contains("loadfont unicode"));
@@ -285,24 +456,45 @@ menuentry 'Test this media & start Fedora-KDE-Live 45' --class fedora {\n\tlinux
     }
 
     #[test]
-    fn renders_fedora_and_rewrites_original_label() {
+    fn renders_fedora_and_preserves_quotes_around_rewritten_labels() {
         let m = menu(
             false,
             vec![BootEntry {
                 kind: BootEntryKind::SafeInstall,
                 title: "GoForLinux".into(),
-                extra_args: vec!["inst.ks=hd:LABEL=GOFORLINUX:/gfl/ks-safe.cfg".into()],
+                extra_args: vec![
+                    "inst.updates=file:///run/initramfs/live/gfl/updates-safe.img".into(),
+                ],
             }],
         );
         let cfg = render_grub_cfg(&m, Some(FEDORA_CFG), Some("Fedora-KDE-Live-45"));
-        assert!(cfg.contains(
-            "linux /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb inst.ks=hd:LABEL=GOFORLINUX:/gfl/ks-safe.cfg"
-        ), "{cfg}");
         assert!(
-            !cfg.contains("Fedora-KDE-Live-45'"),
+            cfg.contains(
+                "linux /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb inst.updates=file:///run/initramfs/live/gfl/updates-safe.img"
+            ),
+            "{cfg}"
+        );
+        assert!(
+            !cfg.contains("Fedora-KDE-Live-45"),
             "old label must be rewritten:\n{cfg}"
         );
+        assert!(
+            cfg.contains("'root=live:CDLABEL=GOFORLINUX'"),
+            "closing single quote in submenu must not be eaten:\n{cfg}"
+        );
         assert!(cfg.contains("-l 'GOFORLINUX'"));
+    }
+
+    #[test]
+    fn short_original_label_does_not_corrupt_grub_keywords() {
+        let orig = "search --set=root -l 'live'\nmenuentry 'Boot' { linux /vmlinuz root=live:CDLABEL=live }\n";
+        let m = menu(false, vec![]);
+        let cfg = render_grub_cfg(&m, Some(orig), Some("live"));
+        assert!(cfg.contains("-l 'GOFORLINUX'"), "{cfg}");
+        assert!(
+            cfg.contains("root=live:CDLABEL=GOFORLINUX }"),
+            "root=live: scheme and closing brace must stay intact:\n{cfg}"
+        );
     }
 
     #[test]
