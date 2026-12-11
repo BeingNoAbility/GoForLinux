@@ -203,24 +203,26 @@ impl ProvisionContext {
 
         let p = &i.network.proxy;
         let manual = p.mode == ProxyMode::Manual;
-        e.var(
-            "GFL_PROXY_HTTP",
-            if manual {
-                p.http_url.as_deref().unwrap_or("")
-            } else {
-                ""
-            },
-        )
-        .var(
-            "GFL_PROXY_HTTPS",
-            if manual {
-                p.https_url.as_deref().unwrap_or("")
-            } else {
-                ""
-            },
-        )
-        .var("GFL_NO_PROXY", &p.no_proxy)
-        .var("GFL_FIRSTBOOT_BUDGET", "900");
+        let http_proxy = if manual {
+            p.http_url.as_deref().unwrap_or("")
+        } else {
+            ""
+        };
+        // Most local/LAN proxies (Clash, v2rayN, corporate proxies) expose a single HTTP
+        // CONNECT port; fall back to `http_url` so `https://` mirrors route through it too.
+        let https_proxy = if manual {
+            p.https_url
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or(p.http_url.as_deref())
+                .unwrap_or("")
+        } else {
+            ""
+        };
+        e.var("GFL_PROXY_HTTP", http_proxy)
+            .var("GFL_PROXY_HTTPS", https_proxy)
+            .var("GFL_NO_PROXY", &p.no_proxy)
+            .var("GFL_FIRSTBOOT_BUDGET", "900");
         e.render()
     }
 
@@ -283,8 +285,8 @@ impl ProvisionContext {
              * Full Unattended Wipe       - only present if you enabled it; ERASES THE DISK.\n\
              {wifi_note}\n\
              Files in this folder:\n\
-             - seed/, seed-wipe/ or ks-*.cfg : unattended installer configuration\n\
-             - intent.redacted.json         : your choices, with secrets removed (for support)\n",
+             - seed/, seed-wipe/ or ks-*.cfg + updates-*.img : unattended installer configuration\n\
+             - intent.redacted.json                          : your choices, secrets removed\n",
             name = self.distro.name,
             id = self.distro.id,
             ver = env!("CARGO_PKG_VERSION"),
