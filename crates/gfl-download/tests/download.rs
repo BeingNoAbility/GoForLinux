@@ -284,3 +284,80 @@ async fn expected_hash_comes_from_official_checksum_file() {
         sha(b"pinned")
     );
 }
+
+#[tokio::test]
+async fn cancellation_aborts_promptly_and_preserves_partial_file_for_resume() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let data = payload(320_000);
+    let stalling = MockServer::start([(
+        "/releases/test.iso",
+        Route::ok(data.clone()).stall_after(120_000),
+    )])
+    .await;
+    let good = MockServer::start([("/releases/test.iso", Route::ok(data.clone()))]).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("cancel-resume.iso");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = cancel_flag.clone();
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        cancel_trigger.store(true, Ordering::SeqCst);
+    });
+
+    // Long stall_timeout (10s) proves cancellation wakes within ~150ms instead of waiting 10s.
+    let slow_opts = DownloadOptions {
+        stall_timeout: Duration::from_secs(10),
+        min_speed_bps: 1,
+        attempts_per_mirror: 1,
+    };
+    let started = std::time::Instant::now();
+    let err = gfl_download::download_iso_with_fallback_cancellable(
+        &reqwest::Client::new(),
+        &spec(data.len(), String::new()),
+        &[stalling.base()],
+        &dest,
+        &sha(&data),
+        &slow_opts,
+        Some(cancel_flag),
+        |_| {},
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, gfl_download::DownloadError::Cancelled));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    let part_path = dir.path().join("cancel-resume.iso.part");
+    assert!(
+        part_path.exists() && std::fs::metadata(&part_path).unwrap().len() >= 4096,
+        ".part file must be preserved on disk after user cancellation"
+    );
+
+    // Resuming later against a working mirror sends HTTP Range and completes cleanly.
+    let mut saw_progress = false;
+    download_iso_with_fallback(
+        &reqwest::Client::new(),
+        &spec(data.len(), String::new()),
+        &[good.base()],
+        &dest,
+        &sha(&data),
+        &fast_opts(),
+        |ev| {
+            if let DownloadEvent::Progress {
+                downloaded, total, ..
+            } = ev
+                && downloaded == total
+            {
+                saw_progress = true;
+            }
+        },
+    )
+    .await
+    .expect("resumes partial download after cancellation");
+    assert!(saw_progress);
+    assert!(good.ranges()[0].1.is_some());
+    assert_eq!(std::fs::read(&dest).unwrap(), data);
+}

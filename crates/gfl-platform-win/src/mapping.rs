@@ -256,53 +256,213 @@ pub fn is_wlan_profile_key_protected(xml: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Parse a Windows `WlanGetProfile` XML document into a [`WifiConfig`].
-///
-/// Works identically on every Windows UI language (English, German, Chinese, Japanese, ...)
-/// because WLAN profile XML tags are invariant. Enterprise (802.1X) profiles without a
-/// pre-shared key return `None` so we never emit a broken WPA-PSK profile.
-pub fn parse_wlan_profile_xml(xml: &str) -> Option<WifiConfig> {
-    let ssid_block = xml_tag(xml, "SSID")?;
+/// Classification of a Windows `WlanGetProfile` XML document.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WlanXmlClassification {
+    Imported(WifiConfig),
+    ProtectedKey,
+    EnterpriseUnsupported { ssid: String, auth: String },
+    Unsupported,
+}
+
+/// Classify a Windows `WlanGetProfile` XML document into a personal/open [`WifiConfig`], a
+/// DPAPI-protected profile requiring elevation, or an 802.1X Enterprise/campus network (`eduroam`).
+pub fn classify_wlan_profile_xml(xml: &str) -> WlanXmlClassification {
+    let Some(ssid_block) = xml_tag(xml, "SSID") else {
+        return WlanXmlClassification::Unsupported;
+    };
     // Prefer `<hex>` when present (Windows encodes exact raw UTF-8 SSID bytes there),
     // falling back to `<name>`.
-    let ssid = xml_tag(ssid_block, "hex")
+    let Some(ssid) = xml_tag(ssid_block, "hex")
         .and_then(decode_hex_utf8)
-        .or_else(|| xml_tag(ssid_block, "name").map(xml_unescape))?;
+        .or_else(|| xml_tag(ssid_block, "name").map(xml_unescape))
+    else {
+        return WlanXmlClassification::Unsupported;
+    };
     if ssid.is_empty() || ssid.len() > 32 {
-        return None;
+        return WlanXmlClassification::Unsupported;
     }
     let hidden = xml_tag(xml, "nonBroadcast")
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let auth = xml_tag(xml, "authentication").unwrap_or("open").trim();
-    let (psk, security) = match auth {
-        "open" | "OWE" => (None, Some(WifiSecurity::Open)),
+    let use_onex = xml_tag(xml, "useOneX")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || xml.contains("<OneX");
+
+    match auth {
+        "open" | "OWE" if !use_onex => WlanXmlClassification::Imported(WifiConfig {
+            ssid,
+            psk: None,
+            security: Some(WifiSecurity::Open),
+            hidden,
+            inherited_from_windows: true,
+        }),
         "WPAPSK" | "WPA2PSK" | "WPA3SAE" | "WPA3SAETransition" => {
             if is_wlan_profile_key_protected(xml) {
-                // Key is still DPAPI-encrypted (missing elevation / flag); refuse ciphertext.
-                return None;
+                return WlanXmlClassification::ProtectedKey;
             }
-            let mat = xml_unescape(xml_tag(xml, "keyMaterial")?);
+            let Some(raw_mat) = xml_tag(xml, "keyMaterial") else {
+                return WlanXmlClassification::ProtectedKey;
+            };
+            let mat = xml_unescape(raw_mat);
             if mat.is_empty() {
-                return None;
+                return WlanXmlClassification::Unsupported;
             }
             let sec = if auth == "WPA3SAE" {
                 WifiSecurity::Wpa3Sae
             } else {
                 WifiSecurity::WpaPsk
             };
-            (Some(mat), Some(sec))
+            WlanXmlClassification::Imported(WifiConfig {
+                ssid,
+                psk: Some(mat),
+                security: Some(sec),
+                hidden,
+                inherited_from_windows: true,
+            })
         }
-        // Enterprise 802.1X / WEP / unknown auth cannot be represented as plain WPA-PSK/SAE.
-        _ => return None,
-    };
-    Some(WifiConfig {
-        ssid,
-        psk,
-        security,
-        hidden,
-        inherited_from_windows: true,
-    })
+        "WPA" | "WPA2" | "WPA3" | "WPA3Enterprise" | "WPA3Enterprise192Bits" => {
+            WlanXmlClassification::EnterpriseUnsupported {
+                ssid,
+                auth: format!("{auth}-Enterprise (802.1X)"),
+            }
+        }
+        _ if use_onex => WlanXmlClassification::EnterpriseUnsupported {
+            ssid,
+            auth: "802.1X Enterprise".to_string(),
+        },
+        _ => WlanXmlClassification::Unsupported,
+    }
+}
+
+/// Parse a Windows `WlanGetProfile` XML document into a [`WifiConfig`].
+///
+/// Works identically on every Windows UI language (English, German, Chinese, Japanese, ...)
+/// because WLAN profile XML tags are invariant. Enterprise (802.1X) profiles without a
+/// pre-shared key return `None` so we never emit a broken WPA-PSK profile.
+pub fn parse_wlan_profile_xml(xml: &str) -> Option<WifiConfig> {
+    match classify_wlan_profile_xml(xml) {
+        WlanXmlClassification::Imported(cfg) => Some(cfg),
+        _ => None,
+    }
+}
+
+/// Map a BIOS/DMI manufacturer and optional product name to a canonical PC brand and its
+/// standard one-time UEFI Boot Menu hotkey.
+pub fn infer_oem_boot_hotkey(
+    manufacturer: &str,
+    product: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    let combined =
+        format!("{} {}", manufacturer.trim(), product.unwrap_or("").trim()).to_ascii_uppercase();
+    if combined.trim().is_empty() {
+        return None;
+    }
+    if combined.contains("LENOVO")
+        || combined.contains("THINKPAD")
+        || combined.contains("THINKBOOK")
+        || combined.contains("LEGION")
+        || combined.contains("IDEAPAD")
+    {
+        Some(("Lenovo", "F12"))
+    } else if combined.contains("DELL") || combined.contains("ALIENWARE") {
+        Some(("Dell", "F12"))
+    } else if combined.contains("HEWLETT-PACKARD")
+        || combined.starts_with("HP ")
+        || combined == "HP"
+        || combined.contains("HP INC")
+        || combined.contains("OMEN")
+        || combined.contains("VICTUS")
+    {
+        Some(("HP", "F9 (or Esc -> F9)"))
+    } else if combined.contains("ASUS")
+        || combined.contains("ROG ")
+        || combined.contains("TUF GAMING")
+    {
+        Some(("ASUS", "F8 or Esc"))
+    } else if combined.contains("MICRO-STAR") || combined.contains("MSI") {
+        Some(("MSI", "F11"))
+    } else if combined.contains("ASROCK") {
+        Some(("ASRock", "F11"))
+    } else if combined.contains("GIGABYTE") || combined.contains("AORUS") {
+        Some(("Gigabyte", "F12"))
+    } else if combined.contains("ACER")
+        || combined.contains("PREDATOR")
+        || combined.contains("NITRO")
+    {
+        Some(("Acer", "F12"))
+    } else if combined.contains("SURFACE")
+        || (combined.contains("MICROSOFT") && !combined.contains("VIRTUAL"))
+    {
+        Some(("Microsoft Surface", "Volume Down + Power"))
+    } else if combined.contains("FRAMEWORK") {
+        Some(("Framework", "F12"))
+    } else if combined.contains("RAZER") {
+        Some(("Razer", "F12"))
+    } else if combined.contains("HUAWEI") || combined.contains("HONOR") {
+        Some(("Huawei / Honor", "F12"))
+    } else if combined.contains("XIAOMI") || combined.contains("TIMI") || combined.contains("REDMI")
+    {
+        Some(("Xiaomi", "F12"))
+    } else if combined.contains("SAMSUNG") {
+        Some(("Samsung", "F10 or Esc"))
+    } else if combined.contains("VALVE")
+        || combined.contains("JUPITER")
+        || combined.contains("GALILEO")
+    {
+        Some(("Steam Deck", "Volume Down + Power"))
+    } else {
+        None
+    }
+}
+
+/// Minimum free unallocated internal disk extent (`25 GiB`) below which dual-boot users get a
+/// gentle pre-flight reminder to shrink a Windows partition (`>= 40 GiB` recommended).
+pub const MIN_DUALBOOT_UNALLOCATED_BYTES: u64 = 25 * 1024 * 1024 * 1024;
+
+/// Compute the largest contiguous unallocated byte gap inside `[usable_start, usable_end]` given
+/// a list of `(start_offset, length)` occupied partition extents.
+pub fn compute_largest_unallocated_extent(
+    usable_start: u64,
+    usable_end: u64,
+    occupied_extents: &[(u64, u64)],
+) -> u64 {
+    if usable_end <= usable_start {
+        return 0;
+    }
+    let mut spans: Vec<(u64, u64)> = occupied_extents
+        .iter()
+        .filter_map(|&(start, len)| {
+            if len == 0 {
+                return None;
+            }
+            let end = start.saturating_add(len);
+            let clamped_start = start.max(usable_start);
+            let clamped_end = end.min(usable_end);
+            (clamped_end > clamped_start).then_some((clamped_start, clamped_end))
+        })
+        .collect();
+    if spans.is_empty() {
+        return usable_end - usable_start;
+    }
+    spans.sort_unstable_by_key(|s| (s.0, s.1));
+
+    let mut max_gap = spans[0].0.saturating_sub(usable_start);
+    let mut cursor = spans[0].1;
+    for &(s, e) in &spans[1..] {
+        if s > cursor {
+            max_gap = max_gap.max(s - cursor);
+            cursor = e;
+        } else if e > cursor {
+            cursor = e;
+        }
+    }
+    if usable_end > cursor {
+        max_gap = max_gap.max(usable_end - cursor);
+    }
+    max_gap
 }
 
 /// Classify a Windows display class entry (`DriverDesc` + `MatchingDeviceId`) into a physical GPU,
@@ -456,6 +616,30 @@ pub fn evaluate_preflight_advisories(
     bitlocker_active: Option<bool>,
     wifi_adapters: &[DetectedWifiAdapter],
 ) -> Vec<PreflightAdvisory> {
+    evaluate_preflight_advisories_with_storage(
+        firmware,
+        secure_boot,
+        gpus,
+        intel_rst_vmd_active,
+        fast_startup_enabled,
+        bitlocker_active,
+        wifi_adapters,
+        None,
+    )
+}
+
+/// Evaluate pre-flight advisories including optional read-only internal disk unallocated space.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_preflight_advisories_with_storage(
+    firmware: FirmwareMode,
+    secure_boot: Option<bool>,
+    gpus: &[DetectedGpu],
+    intel_rst_vmd_active: bool,
+    fast_startup_enabled: Option<bool>,
+    bitlocker_active: Option<bool>,
+    wifi_adapters: &[DetectedWifiAdapter],
+    max_internal_unallocated_bytes: Option<u64>,
+) -> Vec<PreflightAdvisory> {
     let mut advisories = Vec::new();
 
     if firmware == FirmwareMode::LegacyBios {
@@ -538,6 +722,21 @@ pub fn evaluate_preflight_advisories(
             severity: AdvisorySeverity::Warning,
             title: format!("Wi-Fi chipset caveat: {joined_names}"),
             detail,
+            recommended_distro_id: None,
+        });
+    }
+
+    if let Some(unalloc) = max_internal_unallocated_bytes
+        && unalloc < MIN_DUALBOOT_UNALLOCATED_BYTES
+    {
+        let unalloc_gib = unalloc as f64 / (1024.0 * 1024.0 * 1024.0);
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::LowUnallocatedDiskSpace,
+            severity: AdvisorySeverity::Warning,
+            title: format!(
+                "Less than 25 GiB of unallocated space on internal drives ({unalloc_gib:.1} GiB free)"
+            ),
+            detail: "If dual-booting on this PC, open Windows Disk Management (`diskmgmt.msc`) and shrink an internal partition by at least 40–60 GiB to leave unallocated space for Linux (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive.".to_string(),
             recommended_distro_id: None,
         });
     }
@@ -1036,5 +1235,59 @@ mod tests {
             wifi.detail
                 .contains("MediaTek Wi-Fi 6E MT7902 Wireless LAN Card")
         );
+    }
+
+    #[test]
+    fn classifies_8021x_enterprise_wifi_and_oem_hotkeys_and_unallocated_extents() {
+        let eduroam = r#"<WLANProfile><SSIDConfig><SSID><name>eduroam</name></SSID></SSIDConfig>
+<MSM><security><authEncryption><authentication>WPA2</authentication><useOneX>true</useOneX></authEncryption></security></MSM></WLANProfile>"#;
+        assert_eq!(
+            classify_wlan_profile_xml(eduroam),
+            WlanXmlClassification::EnterpriseUnsupported {
+                ssid: "eduroam".into(),
+                auth: "WPA2-Enterprise (802.1X)".into(),
+            }
+        );
+
+        assert_eq!(
+            infer_oem_boot_hotkey("LENOVO", Some("82Y7 Legion Slim 5")),
+            Some(("Lenovo", "F12"))
+        );
+        assert_eq!(
+            infer_oem_boot_hotkey("ASUSTeK COMPUTER INC.", Some("ROG Zephyrus G14")),
+            Some(("ASUS", "F8 or Esc"))
+        );
+        assert_eq!(
+            infer_oem_boot_hotkey("Micro-Star International Co., Ltd.", None),
+            Some(("MSI", "F11"))
+        );
+        assert_eq!(
+            infer_oem_boot_hotkey("HP", Some("OMEN Transcend 14")),
+            Some(("HP", "F9 (or Esc -> F9)"))
+        );
+
+        let gib = 1024 * 1024 * 1024u64;
+        // 512 GiB disk with EFI [1 MiB, 261 MiB] + Windows C: [261 MiB, 430 GiB] => ~82 GiB unallocated tail
+        let free = compute_largest_unallocated_extent(
+            MIB,
+            512 * gib,
+            &[(MIB, 260 * MIB), (261 * MIB, 430 * gib - 261 * MIB)],
+        );
+        assert_eq!(free, 82 * gib);
+
+        // Full disk leaves < 25 GiB -> emits LowUnallocatedDiskSpace advisory
+        let advs = evaluate_preflight_advisories_with_storage(
+            FirmwareMode::Uefi,
+            Some(true),
+            &[],
+            false,
+            Some(false),
+            Some(false),
+            &[],
+            Some(512 * MIB),
+        );
+        assert_eq!(advs.len(), 1);
+        assert_eq!(advs[0].code, AdvisoryCode::LowUnallocatedDiskSpace);
+        assert_eq!(advs[0].severity, AdvisorySeverity::Warning);
     }
 }

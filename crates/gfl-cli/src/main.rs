@@ -1006,10 +1006,26 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     DownloadEvent::MirrorStarted { url, resume_from } => {
                         eprintln!("-> {url} (resume from {resume_from} bytes)");
                     }
-                    DownloadEvent::Progress { downloaded, total } if total > 0 => {
+                    DownloadEvent::Progress {
+                        downloaded,
+                        total,
+                        speed_bps,
+                        eta_secs,
+                    } if total > 0 => {
                         let pct = (downloaded * 100) / total;
                         if pct != last_pct && pct.is_multiple_of(5) {
-                            eprintln!("   {pct}% ({} / {} MiB)", downloaded >> 20, total >> 20);
+                            let speed_note = speed_bps
+                                .map(|b| format!(" · {:.1} MB/s", b as f64 / (1024.0 * 1024.0)))
+                                .unwrap_or_default();
+                            let eta_note = eta_secs
+                                .filter(|&s| s > 0)
+                                .map(|s| format!(" · ETA {s}s"))
+                                .unwrap_or_default();
+                            eprintln!(
+                                "   {pct}% ({} / {} MiB{speed_note}{eta_note})",
+                                downloaded >> 20,
+                                total >> 20
+                            );
                             last_pct = pct;
                         }
                     }
