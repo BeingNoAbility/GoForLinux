@@ -143,7 +143,7 @@ pub fn walk_iso(iso: &Path) -> Result<(Vec<IsoEntry>, usize), UsbError> {
     let mut symlinks = 0usize;
     let mut visited: HashSet<usize> = HashSet::new();
     let mut stack: Vec<(String, hadris_iso::directory::DirectoryRef)> =
-        vec[(String::new(), root.dir_ref())];
+        vec![(String::new(), root.dir_ref())];
 
     while let Some((prefix, dref)) = stack.pop() {
         if !visited.insert(dref.extent.0) {
