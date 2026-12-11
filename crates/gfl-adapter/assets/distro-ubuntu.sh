@@ -47,6 +47,12 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
 }
 
+gfl_apt_proxy_url() {
+    # Debian/Ubuntu APT's native HTTP transport implements `socks5h://`, not `socks5://`.
+    local u=$1
+    printf '%s' "${u/#socks5:\/\//socks5h:\/\/}"
+}
+
 gfl_setup_mirrors() {
     cat >/etc/apt/apt.conf.d/80goforlinux <<'EOF'
 // GoForLinux: never hang on a slow or dead mirror.
@@ -56,10 +62,13 @@ Acquire::https::Timeout "20";
 Acquire::http::Pipeline-Depth "0";
 EOF
     if [ -n "${GFL_PROXY_HTTP:-}${GFL_PROXY_HTTPS:-}" ]; then
+        rm -f /etc/apt/apt.conf.d/90curtin-aptproxy
+        install -m 0600 /dev/null /etc/apt/apt.conf.d/95goforlinux-proxy
         {
-            [ -n "${GFL_PROXY_HTTP:-}" ] && printf 'Acquire::http::Proxy "%s";\n' "$GFL_PROXY_HTTP"
-            [ -n "${GFL_PROXY_HTTPS:-}" ] && printf 'Acquire::https::Proxy "%s";\n' "$GFL_PROXY_HTTPS"
+            [ -n "${GFL_PROXY_HTTP:-}" ] && printf 'Acquire::http::Proxy "%s";\n' "$(gfl_apt_proxy_url "$GFL_PROXY_HTTP")"
+            [ -n "${GFL_PROXY_HTTPS:-}" ] && printf 'Acquire::https::Proxy "%s";\n' "$(gfl_apt_proxy_url "$GFL_PROXY_HTTPS")"
         } >/etc/apt/apt.conf.d/95goforlinux-proxy
+        chmod 0600 /etc/apt/apt.conf.d/95goforlinux-proxy
     fi
     if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && [ ! -f /etc/apt/sources.list.d/ubuntu.sources.gfl-orig ]; then
         cp /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list.d/ubuntu.sources.gfl-orig
@@ -74,8 +83,10 @@ EOF
         fi
         gfl_log "APT mirror failed: $m"
     done
-    if [ -f /etc/apt/sources.list.d/ubuntu.sources.gfl-orig ]; then
-        cp /etc/apt/sources.list.d/ubuntu.sources.gfl-orig /etc/apt/sources.list.d/ubuntu.sources
+    # Offline install fallback: leave a complete ubuntu.sources (including -security) pointing
+    # at the primary mirror rather than Subiquity's temporary `disable_suites: [security]` file.
+    if [ -n "${GFL_PKG_MIRRORS[0]:-}" ]; then
+        gfl_write_sources "${GFL_PKG_MIRRORS[0]}"
     fi
     return 1
 }
@@ -88,12 +99,16 @@ gfl_language_support() {
     zh_CN | zh_SG) short=zh-hans ;;
     zh_TW | zh_HK) short=zh-hant ;;
     esac
+    gfl_pm_install "language-pack-$short" || return 1
+    gfl_pm_install_each "language-pack-gnome-$short" || true
     if command -v check-language-support >/dev/null 2>&1; then
         pkgs=$(check-language-support -l "$loc" 2>/dev/null || true)
         [ -n "$pkgs" ] || pkgs=$(check-language-support -l "$short" 2>/dev/null || true)
     fi
-    # shellcheck disable=SC2086 # word splitting of the package list is intended
-    gfl_pm_install_each "language-pack-$short" "language-pack-gnome-$short" $pkgs || true
+    if [ -n "$pkgs" ]; then
+        # shellcheck disable=SC2086 # word splitting of the package list is intended
+        gfl_pm_install_each $pkgs || true
+    fi
     return 0
 }
 
@@ -151,9 +166,10 @@ gfl_gpu_drivers() {
 
 gfl_enable_i386() {
     if ! dpkg --print-foreign-architectures | grep -qx i386; then
-        dpkg --add-architecture i386
-        gfl_apt_update_ok || return 1
+        dpkg --add-architecture i386 || return 1
     fi
+    gfl_is_done i386-apt-lists && return 0
+    gfl_apt_update_ok && gfl_mark i386-apt-lists
 }
 
 gfl_preseed_steam() {
@@ -172,23 +188,35 @@ gfl_gaming() {
 }
 
 gfl_native_apps() {
-    local rc=0 i f p
+    local rc=0 i f p id tmpdir
     if [ "${#GFL_APT_PACKAGES[@]}" -gt 0 ]; then
         for p in "${GFL_APT_PACKAGES[@]}"; do
             case $p in steam*) gfl_enable_i386 && gfl_preseed_steam ;; esac
         done
         gfl_pm_install_each "${GFL_APT_PACKAGES[@]}" || rc=1
     fi
-    for i in "${!GFL_DIRECT_URLS[@]}"; do
-        f="/tmp/gfl-pkg-$i.deb"
-        if gfl_download "${GFL_DIRECT_URLS[$i]}" "$f" "${GFL_DIRECT_SHA256[$i]}" && gfl_pm_install "$f"; then
-            gfl_clear_failure "app:${GFL_DIRECT_IDS[$i]}"
-        else
-            gfl_fail "app:${GFL_DIRECT_IDS[$i]}"
-            rc=1
-        fi
-        rm -f "$f"
-    done
+    if [ "${#GFL_DIRECT_URLS[@]}" -gt 0 ]; then
+        tmpdir=$(gfl_make_pkg_tmpdir)
+        for i in "${!GFL_DIRECT_URLS[@]}"; do
+            id=${GFL_DIRECT_IDS[$i]}
+            if gfl_is_done "direct-$id"; then
+                gfl_clear_failure "app:$id"
+                continue
+            fi
+            f="$tmpdir/gfl-pkg-$i.deb"
+            if gfl_download "${GFL_DIRECT_URLS[$i]}" "$f" "${GFL_DIRECT_SHA256[$i]}" &&
+                chmod 0644 "$f" &&
+                gfl_pm_install "$f"; then
+                gfl_mark "direct-$id"
+                gfl_clear_failure "app:$id"
+            else
+                gfl_fail "app:$id"
+                rc=1
+            fi
+            rm -f "$f"
+        done
+        rm -rf "$tmpdir"
+    fi
     return $rc
 }
 
@@ -211,6 +239,7 @@ button-layout='appmenu:minimize,maximize,close'"
 
 gfl_autologin() {
     local conf=/etc/gdm3/custom.conf
+    mkdir -p /etc/gdm3
     [ -f "$conf" ] || printf '[daemon]\n' >"$conf"
     grep -q '^\[daemon\]' "$conf" || printf '[daemon]\n' >>"$conf"
     sed -i '/^AutomaticLogin\(Enable\)\?=/d' "$conf"

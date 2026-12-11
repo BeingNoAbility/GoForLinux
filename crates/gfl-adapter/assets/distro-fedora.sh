@@ -6,12 +6,26 @@ gfl_dnf() {
 }
 
 gfl_pm_install() {
-    gfl_dnf install --skip-unavailable "$@"
+    gfl_dnf install "$@"
+}
+
+gfl_pm_install_each() {
+    local p rc=0
+    for p in "$@"; do
+        gfl_pm_install "$p" || {
+            gfl_log "package unavailable or failed: $p"
+            rc=1
+        }
+    done
+    return $rc
 }
 
 gfl_dnf_conf_set() {
     local key=$1 value=$2 conf=/etc/dnf/dnf.conf
+    mkdir -p /etc/dnf
     [ -f "$conf" ] || printf '[main]\n' >"$conf"
+    chmod 0644 "$conf" 2>/dev/null || true
+    grep -q '^\[main\]' "$conf" || printf '[main]\n' >>"$conf"
     if grep -q "^${key}=" "$conf"; then
         sed -i "s|^${key}=.*|${key}=${value}|" "$conf"
     else
@@ -34,7 +48,18 @@ gfl_setup_mirrors() {
     gfl_dnf_conf_set max_parallel_downloads 10
     gfl_dnf_conf_set timeout 20
     gfl_dnf_conf_set minrate 30k
-    [ -n "${GFL_PROXY_HTTPS:-${GFL_PROXY_HTTP:-}}" ] && gfl_dnf_conf_set proxy "${GFL_PROXY_HTTPS:-$GFL_PROXY_HTTP}"
+    local proxy_url=${GFL_PROXY_HTTPS:-${GFL_PROXY_HTTP:-}}
+    if [ -n "$proxy_url" ]; then
+        # Keep /etc/dnf/dnf.conf world-readable (0644) so unprivileged `dnf search`/`Discover`
+        # keep working; isolate authenticated proxies in a 0600 DNF5 drop-in.
+        mkdir -p /etc/dnf/libdnf5.conf.d
+        if [[ "$proxy_url" == *"@"* ]]; then
+            install -m 0600 /dev/null /etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf
+            printf '[main]\nproxy=%s\n' "$proxy_url" >/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf
+        else
+            gfl_dnf_conf_set proxy "$proxy_url"
+        fi
+    fi
 
     local override=/etc/dnf/repos.override.d/80-goforlinux.repo
     if [ "${GFL_DNF_OVERRIDE:-0}" = 1 ]; then
@@ -67,11 +92,38 @@ gfl_rpmfusion() {
     if rpm -q rpmfusion-free-release rpmfusion-nonfree-release >/dev/null 2>&1; then
         return 0
     fi
-    local base v=$GFL_FEDORA_VERSION
+    local base v=$GFL_FEDORA_VERSION tmpdir free_rpm nonfree_rpm
+    local gpg_dir=${GFL_DISTRO_GPG_DIR:-/usr/share/distribution-gpg-keys/rpmfusion}
+    local free_key="$gpg_dir/RPM-GPG-KEY-rpmfusion-free-fedora-$v"
+    local nonfree_key="$gpg_dir/RPM-GPG-KEY-rpmfusion-nonfree-fedora-$v"
+    tmpdir=$(gfl_make_pkg_tmpdir) || return 1
+    free_rpm="$tmpdir/rpmfusion-free-release-$v.noarch.rpm"
+    nonfree_rpm="$tmpdir/rpmfusion-nonfree-release-$v.noarch.rpm"
+
+    if [ -f "$free_key" ] && [ -f "$nonfree_key" ] && command -v rpmkeys >/dev/null 2>&1; then
+        if ! rpmkeys --import "$free_key" "$nonfree_key" >>"$GFL_LOG" 2>&1; then
+            gfl_log "failed to import pre-installed RPM Fusion GPG keys"
+            rm -rf "$tmpdir"
+            return 1
+        fi
+    fi
+
     for base in "${GFL_RPMFUSION_MIRRORS[@]}"; do
         base=${base%/}
-        if gfl_dnf install "$base/free/fedora/rpmfusion-free-release-$v.noarch.rpm" \
-            "$base/nonfree/fedora/rpmfusion-nonfree-release-$v.noarch.rpm"; then
+        rm -f "$free_rpm" "$nonfree_rpm"
+        if ! gfl_download "$base/free/fedora/rpmfusion-free-release-$v.noarch.rpm" "$free_rpm" ||
+            ! gfl_download "$base/nonfree/fedora/rpmfusion-nonfree-release-$v.noarch.rpm" "$nonfree_rpm"; then
+            gfl_log "RPM Fusion package download failed from mirror: $base"
+            continue
+        fi
+        chmod 0644 "$free_rpm" "$nonfree_rpm"
+        if [ -f "$free_key" ] && [ -f "$nonfree_key" ] && command -v rpmkeys >/dev/null 2>&1; then
+            if ! rpmkeys --checksig "$free_rpm" "$nonfree_rpm" >>"$GFL_LOG" 2>&1; then
+                gfl_log "RPM Fusion GPG signature check failed for mirror: $base"
+                continue
+            fi
+        fi
+        if gfl_dnf install "$free_rpm" "$nonfree_rpm"; then
             gfl_log "RPM Fusion enabled via $base"
             if [ "${GFL_DNF_OVERRIDE:-0}" = 1 ]; then
                 mkdir -p /etc/dnf/repos.override.d
@@ -89,10 +141,12 @@ gfl_rpmfusion() {
                 } >/etc/dnf/repos.override.d/81-goforlinux-rpmfusion.repo
             fi
             gfl_dnf makecache || true
+            rm -rf "$tmpdir"
             return 0
         fi
         gfl_log "RPM Fusion mirror failed: $base"
     done
+    rm -rf "$tmpdir"
     return 1
 }
 
@@ -145,7 +199,8 @@ gfl_cjk_fonts() {
 gfl_codecs() {
     gfl_rpmfusion || return 1
     gfl_dnf swap ffmpeg-free ffmpeg --allowerasing || return 1
-    gfl_dnf update @multimedia --setopt=install_weak_deps=False --exclude=PackageKit-gstreamer-plugin || true
+    gfl_dnf group install --with-optional multimedia --setopt=install_weak_deps=False --exclude=PackageKit-gstreamer-plugin ||
+        gfl_dnf update @multimedia --setopt=install_weak_deps=False --exclude=PackageKit-gstreamer-plugin || true
     if gfl_has_amd_gpu; then
         gfl_dnf swap mesa-va-drivers mesa-va-drivers-freeworld --allowerasing || true
         gfl_dnf swap mesa-vdpau-drivers mesa-vdpau-drivers-freeworld --allowerasing || true
@@ -161,23 +216,69 @@ gfl_gpu_drivers() {
         gfl_log "no NVIDIA GPU detected; Mesa drivers are already in place"
         return 0
     fi
-    if ! gfl_secure_boot_disabled; then
-        # Unsigned akmod modules cannot load under Secure Boot; installing them would leave
-        # the user without acceleration and with nouveau blacklisted. Explain instead.
-        mkdir -p /usr/share/goforlinux
-        cat >/usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt <<'EOF'
-GoForLinux detected an NVIDIA GPU with Secure Boot enabled (or undetectable).
-The proprietary NVIDIA driver was NOT installed automatically, because Fedora builds
-it locally and Secure Boot would block the unsigned module.
+    local sb_state root_prefix=${GFL_ROOT_PREFIX:-} doc_dir app_dir guide desktop_entry home desktop_dir
+    sb_state=$(gfl_secure_boot_state)
+    case "$sb_state" in
+    unknown)
+        gfl_log "Secure Boot state undetectable in chroot; deferring NVIDIA driver check to first boot"
+        return 1
+        ;;
+    disabled)
+        gfl_rpmfusion || return 1
+        gfl_pm_install akmod-nvidia xorg-x11-drv-nvidia-cuda
+        return $?
+        ;;
+    enabled)
+        doc_dir="$root_prefix/usr/share/goforlinux"
+        app_dir="$root_prefix/usr/share/applications"
+        guide="$doc_dir/NVIDIA-SECURE-BOOT.txt"
+        mkdir -p "$doc_dir" "$app_dir"
+        cat >"$guide" <<'EOF'
+GoForLinux detected an NVIDIA GPU with UEFI Secure Boot enabled.
 
-Your PC works with the open-source driver. To install the NVIDIA driver later, follow:
-https://rpmfusion.org/Howto/Secure%20Boot  and then  https://rpmfusion.org/Howto/NVIDIA
+The proprietary NVIDIA driver was NOT installed automatically yet, because Fedora
+compiles the NVIDIA kernel module locally (akmod-nvidia) and UEFI Secure Boot blocks
+unsigned kernel modules until you enroll a local Machine Owner Key (MOK).
+
+Your PC is currently running safely with the built-in open-source driver.
+
+To enable the proprietary NVIDIA driver with Secure Boot kept ON:
+  1. Open Konsole and install the MOK signing tools:
+       sudo dnf install kmodtool akmods mokutil openssl
+       sudo kmodgenca -a
+       sudo mokutil --import /etc/pki/akmods/certs/public_key.der
+  2. Reboot and select "Enroll MOK" -> "Continue" -> "Yes" in the blue MokManager screen.
+  3. After booting back into Fedora, install the NVIDIA driver:
+       sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda
+
+Official step-by-step guides:
+  https://rpmfusion.org/Howto/Secure%20Boot
+  https://rpmfusion.org/Howto/NVIDIA
 EOF
-        gfl_log "NVIDIA + Secure Boot: proprietary driver skipped (see /usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt)"
+        chmod 0644 "$guide"
+        desktop_entry="[Desktop Entry]
+Type=Application
+Name=Setup NVIDIA Driver (Secure Boot Guide)
+Comment=Step-by-step MOK enrollment guide for installing NVIDIA drivers on Fedora with Secure Boot
+Exec=xdg-open /usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt
+Icon=dialog-information
+Terminal=false
+Categories=System;Settings;"
+        printf '%s\n' "$desktop_entry" >"$app_dir/goforlinux-nvidia-sb.desktop"
+        chmod 0644 "$app_dir/goforlinux-nvidia-sb.desktop"
+        home=$(gfl_user_home)
+        if [ -n "$home" ] && [ -d "$home" ]; then
+            desktop_dir=$(gfl_user_desktop_dir "$home")
+            mkdir -p "$desktop_dir"
+            printf '%s\n' "$desktop_entry" >"$desktop_dir/goforlinux-nvidia-sb.desktop"
+            chmod 0755 "$desktop_dir/goforlinux-nvidia-sb.desktop"
+            chown "$GFL_USERNAME:" "$desktop_dir" "$desktop_dir/goforlinux-nvidia-sb.desktop" 2>/dev/null || true
+        fi
+        gfl_log "NVIDIA + Secure Boot enabled: wrote guide ($guide) and launcher ($app_dir/goforlinux-nvidia-sb.desktop)"
         return 0
-    fi
-    gfl_rpmfusion || return 1
-    gfl_pm_install akmod-nvidia xorg-x11-drv-nvidia-cuda
+        ;;
+    esac
+    return 1
 }
 
 gfl_gaming() {
@@ -185,23 +286,35 @@ gfl_gaming() {
 }
 
 gfl_native_apps() {
-    local rc=0 i f
+    local rc=0 i f id tmpdir
     if [ "${GFL_DNF_NEEDS_RPMFUSION:-0}" = 1 ]; then
         gfl_rpmfusion || rc=1
     fi
     if [ "${#GFL_DNF_PACKAGES[@]}" -gt 0 ]; then
-        gfl_pm_install "${GFL_DNF_PACKAGES[@]}" || rc=1
+        gfl_pm_install_each "${GFL_DNF_PACKAGES[@]}" || rc=1
     fi
-    for i in "${!GFL_DIRECT_URLS[@]}"; do
-        f="/tmp/gfl-pkg-$i.rpm"
-        if gfl_download "${GFL_DIRECT_URLS[$i]}" "$f" "${GFL_DIRECT_SHA256[$i]}" && gfl_dnf install "$f"; then
-            gfl_clear_failure "app:${GFL_DIRECT_IDS[$i]}"
-        else
-            gfl_fail "app:${GFL_DIRECT_IDS[$i]}"
-            rc=1
-        fi
-        rm -f "$f"
-    done
+    if [ "${#GFL_DIRECT_URLS[@]}" -gt 0 ]; then
+        tmpdir=$(gfl_make_pkg_tmpdir)
+        for i in "${!GFL_DIRECT_URLS[@]}"; do
+            id=${GFL_DIRECT_IDS[$i]}
+            if gfl_is_done "direct-$id"; then
+                gfl_clear_failure "app:$id"
+                continue
+            fi
+            f="$tmpdir/gfl-pkg-$i.rpm"
+            if gfl_download "${GFL_DIRECT_URLS[$i]}" "$f" "${GFL_DIRECT_SHA256[$i]}" &&
+                chmod 0644 "$f" &&
+                gfl_dnf install "$f"; then
+                gfl_mark "direct-$id"
+                gfl_clear_failure "app:$id"
+            else
+                gfl_fail "app:$id"
+                rc=1
+            fi
+            rm -f "$f"
+        done
+        rm -rf "$tmpdir"
+    fi
     return $rc
 }
 
@@ -216,6 +329,15 @@ gfl_windows_like() {
 }
 
 gfl_autologin() {
+    local content
+    content=$(printf '[Autologin]\nUser=%s\nSession=plasma\n' "$GFL_USERNAME")
     mkdir -p /etc/sddm.conf.d
-    printf '[Autologin]\nUser=%s\nSession=plasma\n' "$GFL_USERNAME" >/etc/sddm.conf.d/50-goforlinux-autologin.conf
+    printf '%s\n' "$content" >/etc/sddm.conf.d/50-goforlinux-autologin.conf
+    # Fedora KDE 44/45 transitions from SDDM to Plasma Login Manager (`plasmalogin`).
+    if command -v plasmalogin >/dev/null 2>&1 ||
+        [ -e /usr/lib/systemd/system/plasmalogin.service ] ||
+        [ -d /etc/plasmalogin.conf.d ]; then
+        mkdir -p /etc/plasmalogin.conf.d
+        printf '%s\n' "$content" >/etc/plasmalogin.conf.d/50-goforlinux-autologin.conf
+    fi
 }
