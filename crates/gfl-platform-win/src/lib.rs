@@ -4,12 +4,18 @@
 //! traits so the rest of GoForLinux compiles and tests cleanly on Linux/CI while still
 //! cross-compiling every Win32 call for `x86_64-pc-windows-gnu` and MSVC.
 //!
-//! Safety invariants enforced for USB flashing:
+//! Safety invariants enforced for USB flashing and raw block writing:
 //! 1. Only `BusTypeUsb` drives are ever eligible.
-//! 2. The physical disk hosting `%SystemDrive%` is **always** blocked (even on Windows To Go).
+//! 2. Every physical disk backing the Windows system volume (resolved via `GetSystemDirectoryW`,
+//!    never spoofable environment variables) is **always** blocked (even on Windows To Go or
+//!    multi-extent spanned/RAID system volumes), failing closed if the system volume cannot be
+//!    resolved.
 //! 3. Non-removable USB disks (external SSDs/HDDs) are hidden unless the caller explicitly
-//!    opts in with `include_fixed_usb = true` and passes `allow_fixed_usb = true` to format.
-//! 4. Immediately before formatting, the target disk is re-probed to prevent TOCTOU swaps.
+//!    opts in with `include_fixed_usb = true` and passes `allow_fixed_usb = true`.
+//! 4. Immediately before formatting, restoring, or opening a raw physical USB handle, the target
+//!    disk is re-probed and checked against any expected byte size and hardware serial number to
+//!    eliminate TOCTOU device swaps, and `diskpart.exe` receives its script over piped stdin
+//!    (zero `%TEMP%` script files).
 
 pub mod mapping;
 
@@ -20,6 +26,7 @@ mod win_disks;
 #[cfg(windows)]
 mod win_host;
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use gfl_schema::{RegionProfile, WifiConfig};
@@ -70,13 +77,83 @@ pub struct PhysicalDisk {
 }
 
 /// Result of formatting a USB stick into GPT + FAT32.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormattedUsb {
     pub disk_id: String,
     /// Root directory of the mounted FAT32 volume (e.g. `E:\`).
     pub mount_root: PathBuf,
     pub volume_label: String,
     pub partition_size_bytes: u64,
+}
+
+/// Result of restoring a USB stick back to a single full-capacity partition (`FAT32` or `exFAT`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestoredUsb {
+    pub disk_id: String,
+    /// Root directory of the restored mounted volume (e.g. `E:\`).
+    pub mount_root: PathBuf,
+    /// Filesystem formatted onto the restored partition (`"fat32"` or `"exfat"`).
+    pub filesystem: String,
+    pub volume_label: String,
+    pub size_bytes: u64,
+}
+
+/// Verified raw physical USB device handle with locked/dismounted volume guards held alive
+/// for the entire duration of direct sector writing.
+#[derive(Debug)]
+pub struct RawUsbDevice {
+    pub disk_id: String,
+    pub disk_number: u32,
+    pub size_bytes: u64,
+    pub sector_align: usize,
+    pub file: std::fs::File,
+    locked_volumes: Vec<std::fs::File>,
+}
+
+impl RawUsbDevice {
+    #[cfg(any(windows, test))]
+    pub(crate) fn new(
+        disk_id: String,
+        disk_number: u32,
+        size_bytes: u64,
+        sector_align: usize,
+        file: std::fs::File,
+        locked_volumes: Vec<std::fs::File>,
+    ) -> Self {
+        Self {
+            disk_id,
+            disk_number,
+            size_bytes,
+            sector_align,
+            file,
+            locked_volumes,
+        }
+    }
+
+    /// Flush pending writes, ask Windows Partition/Mount Manager to re-read the newly written
+    /// partition table via `IOCTL_DISK_UPDATE_PROPERTIES`, and drop all locked volume guards.
+    pub fn finish(mut self) -> Result<(), PlatformError> {
+        self.file.flush()?;
+        let _ = self.file.sync_all();
+
+        #[cfg(windows)]
+        {
+            let first_update = win_disks::update_disk_properties(&self.file);
+            drop(self.locked_volumes);
+            if first_update.is_err() {
+                win_disks::update_disk_properties(&self.file)?;
+            } else {
+                let _ = win_disks::update_disk_properties(&self.file);
+            }
+        }
+
+        #[cfg(not(windows))]
+        {
+            drop(self.locked_volumes);
+        }
+
+        Ok(())
+    }
 }
 
 /// Host settings detected on the current machine to pre-fill the wizard.
@@ -92,6 +169,94 @@ pub struct HostDefaults {
     pub keyboard_layout: String,
     pub keyboard_variant: Option<String>,
     pub region_profile: RegionProfile,
+}
+
+/// Host firmware boot mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirmwareMode {
+    Uefi,
+    LegacyBios,
+    Unknown,
+}
+
+/// Graphics processor vendor detected on the host machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Other,
+}
+
+/// Graphics adapter detected during pre-flight inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedGpu {
+    pub name: String,
+    pub vendor: GpuVendor,
+    pub pnp_id: Option<String>,
+}
+
+/// Out-of-the-box Linux kernel driver support classification for a detected Wi-Fi adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiSupportLevel {
+    Supported,
+    NeedsTetheringOrDongle,
+    UnsupportedNoDriver,
+}
+
+/// Wireless network adapter detected during pre-flight inspection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedWifiAdapter {
+    pub name: String,
+    pub pnp_id: Option<String>,
+    pub support: WifiSupportLevel,
+}
+
+/// Severity level for a pre-flight hardware or dual-boot compatibility advisory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisorySeverity {
+    Info,
+    Warning,
+    Blocker,
+}
+
+/// Machine-readable identifier for a pre-flight compatibility advisory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvisoryCode {
+    LegacyBiosDetected,
+    IntelRstVmdActive,
+    NvidiaSecureBoot,
+    FastStartupEnabled,
+    BitLockerEnabled,
+    UnsupportedWifiChipset,
+}
+
+/// Actionable hardware or Windows configuration advisory shown before flashing/rebooting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightAdvisory {
+    pub code: AdvisoryCode,
+    pub severity: AdvisorySeverity,
+    pub title: String,
+    pub detail: String,
+    pub recommended_distro_id: Option<String>,
+}
+
+/// Complete read-only pre-flight hardware & dual-boot readiness report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostPreflightReport {
+    pub firmware: FirmwareMode,
+    pub secure_boot: Option<bool>,
+    pub gpus: Vec<DetectedGpu>,
+    pub intel_rst_vmd_active: bool,
+    pub fast_startup_enabled: Option<bool>,
+    pub bitlocker_active: Option<bool>,
+    pub wifi_adapters: Vec<DetectedWifiAdapter>,
+    pub advisories: Vec<PreflightAdvisory>,
 }
 
 /// Hard safety gate shared by both the enumerator and the formatter.
@@ -128,6 +293,36 @@ pub fn check_disk_safety(disk: &PhysicalDisk, allow_fixed_usb: bool) -> Result<(
     Ok(())
 }
 
+/// Guard against TOCTOU drive-number shifts when a USB drive is unplugged/reinserted
+/// between UI selection and elevated formatting.
+pub fn verify_disk_identity(
+    disk: &PhysicalDisk,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+) -> Result<(), PlatformError> {
+    if let Some(size) = expected_size
+        && size > 0
+        && disk.size_bytes != size
+    {
+        return Err(PlatformError::UnsafeDisk {
+            disk_id: disk.disk_id.clone(),
+            reason: format!(
+                "disk size changed ({} -> {} bytes); please refresh the USB drive list",
+                size, disk.size_bytes
+            ),
+        });
+    }
+    if let Some(exp_serial) = expected_serial.map(str::trim).filter(|s| !s.is_empty())
+        && disk.serial.as_deref().map(str::trim) != Some(exp_serial)
+    {
+        return Err(PlatformError::UnsafeDisk {
+            disk_id: disk.disk_id.clone(),
+            reason: "USB device serial number changed since selection; refusing to format".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Filter a list of all physical disks down to safe USB targets.
 pub fn filter_safe_usb_disks(
     disks: Vec<PhysicalDisk>,
@@ -157,14 +352,49 @@ pub trait DiskService: Send + Sync {
     /// List physical USB disks that pass safety checks.
     fn list_usb_disks(&self, include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>, PlatformError>;
 
-    /// Wipe and format the specified USB disk as GPT + FAT32 (`VOLUME_LABEL`), returning
-    /// its mounted drive root so `gfl_usb::write_to_directory` can populate it.
+    /// Wipe and format the specified USB disk as GPT + FAT32 (`VOLUME_LABEL`), atomically
+    /// verifying `expected_size` and `expected_serial` against the freshly re-probed device
+    /// before executing `diskpart.exe`.
+    fn format_usb_verified(
+        &self,
+        disk_id: &str,
+        label: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<FormattedUsb, PlatformError>;
+
+    /// Convenience wrapper around [`DiskService::format_usb_verified`] without pinned size/serial.
     fn format_usb_gpt_fat32(
         &self,
         disk_id: &str,
         label: &str,
         allow_fixed_usb: bool,
-    ) -> Result<FormattedUsb, PlatformError>;
+    ) -> Result<FormattedUsb, PlatformError> {
+        self.format_usb_verified(disk_id, label, allow_fixed_usb, None, None)
+    }
+
+    /// Lock and dismount all mounted logical volumes on `disk_id`, verify safety and identity
+    /// (`expected_size` / `expected_serial`), clear Windows Partition Manager write guards, and
+    /// open `\\.\PhysicalDrive{N}` for direct sector-aligned raw USB writing.
+    fn open_raw_usb_verified(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<RawUsbDevice, PlatformError>;
+
+    /// Reclaim 100% of a USB drive's capacity as a single clean GPT partition (`FAT32` up to
+    /// 32,000 MiB, `exFAT` above 32,000 MiB) after verifying safety and TOCTOU identity.
+    fn restore_usb_full_capacity(
+        &self,
+        disk_id: &str,
+        label: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<RestoredUsb, PlatformError>;
 }
 
 pub trait HostInfoService: Send + Sync {
@@ -174,6 +404,10 @@ pub trait HostInfoService: Send + Sync {
     /// Opt-in: read the currently connected Wi-Fi SSID and WPA passphrase from the host OS.
     /// Returns `Ok(None)` if not connected to Wi-Fi.
     fn read_current_wifi(&self) -> Result<Option<WifiConfig>, PlatformError>;
+
+    /// Run a read-only, unprivileged pre-flight scan for firmware boot mode, Secure Boot,
+    /// GPUs, Intel RST/VMD RAID, Fast Startup, BitLocker, and Wi-Fi chipset Linux support.
+    fn run_preflight_scan(&self) -> HostPreflightReport;
 }
 
 pub fn native_disk_service() -> Box<dyn DiskService> {
@@ -207,7 +441,7 @@ mod tests {
             disk_number: num,
             disk_id: format!("PhysicalDrive{num}"),
             model: format!("Drive {num}"),
-            serial: None,
+            serial: Some(format!("SN-{num}")),
             size_bytes: gib * 1024 * 1024 * 1024,
             bus,
             removable,
@@ -238,11 +472,54 @@ mod tests {
     }
 
     #[test]
+    fn verifies_disk_identity_against_toctou_swaps() {
+        let d = disk(4, StorageBus::Usb, true, false, 32);
+        assert!(verify_disk_identity(&d, Some(d.size_bytes), Some("SN-4")).is_ok());
+        assert!(verify_disk_identity(&d, Some(d.size_bytes + 512), Some("SN-4")).is_err());
+        assert!(verify_disk_identity(&d, Some(d.size_bytes), Some("SN-99")).is_err());
+    }
+
+    #[test]
     fn parses_disk_ids() {
         assert_eq!(parse_disk_number("PhysicalDrive2").unwrap(), 2);
         assert_eq!(parse_disk_number("PHYSICALDRIVE10").unwrap(), 10);
         assert_eq!(parse_disk_number(r"\\.\PhysicalDrive3").unwrap(), 3);
         assert_eq!(parse_disk_number("4").unwrap(), 4);
         assert!(parse_disk_number("C:").is_err());
+    }
+
+    #[test]
+    fn raw_usb_device_finish_flushes_and_releases_guards() {
+        let tmp_path =
+            std::env::temp_dir().join(format!("gfl-raw-usb-test-{}.bin", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .unwrap();
+        let guard = std::fs::File::open(&tmp_path).unwrap();
+        let mut raw = RawUsbDevice::new(
+            "PhysicalDrive9".to_string(),
+            9,
+            32 * 1024 * 1024 * 1024,
+            4096,
+            file,
+            vec![guard],
+        );
+        raw.file.write_all(&[0xAA; 4096]).unwrap();
+        raw.finish().unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn host_preflight_runs_cleanly_on_current_platform() {
+        let svc = native_host_service();
+        let report = svc.run_preflight_scan();
+        assert!(matches!(
+            report.firmware,
+            FirmwareMode::Uefi | FirmwareMode::LegacyBios | FirmwareMode::Unknown
+        ));
     }
 }
