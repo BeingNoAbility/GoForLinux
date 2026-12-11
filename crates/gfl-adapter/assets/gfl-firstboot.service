@@ -1,17 +1,17 @@
 [Unit]
-Description=GoForLinux: finish app setup before the first login screen
+Description=GoForLinux: background post-install setup (non-blocking desktop boot)
 Documentation=https://github.com/BeingNoAbility/GoForLinux
-After=NetworkManager.service network-online.target NetworkManager-wait-online.service systemd-resolved.service systemd-user-sessions.service plymouth-start.service
+After=NetworkManager.service network-online.target NetworkManager-wait-online.service systemd-resolved.service systemd-user-sessions.service
 Wants=NetworkManager.service network-online.target NetworkManager-wait-online.service
-Before=plymouth-quit.service plymouth-quit-wait.service display-manager.service gdm.service sddm.service plasmalogin.service
 ConditionPathExists=!/var/lib/goforlinux/firstboot.done
 
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/bash /usr/local/lib/goforlinux/provision.sh firstboot
 ExecStopPost=/usr/bin/bash /usr/local/lib/goforlinux/provision.sh finalize-firstboot
-# Hard ceiling; provision.sh keeps its own softer budget (GFL_FIRSTBOOT_BUDGET).
-TimeoutStartSec=1200
+# Hard ceiling; provision.sh keeps its own softer budget (GFL_FIRSTBOOT_BUDGET) and fast-exits
+# immediately when offline or behind a campus/hotel captive portal.
+TimeoutStartSec=900
 StandardOutput=journal
 StandardError=journal
 

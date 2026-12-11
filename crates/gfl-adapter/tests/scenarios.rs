@@ -1761,3 +1761,176 @@ fn fedora_ventoy_live_bridge_targz_unpacks_cleanly_and_dualboot_rtc_tuning_works
     assert!(grub.contains("GRUB_TIMEOUT=10"));
     assert!(grub.contains("GRUB_TIMEOUT_STYLE=menu"));
 }
+
+#[cfg(unix)]
+#[test]
+fn sprint_42_nonblocking_firstboot_ssh_gaming_doctor_and_ntfs_helper() {
+    // 1. Verify gfl-firstboot.service no longer blocks display-manager / gdm / sddm / plasmalogin!
+    let unit =
+        std::fs::read_to_string(root().join("crates/gfl-adapter/assets/gfl-firstboot.service"))
+            .unwrap();
+    assert!(
+        !unit.contains("Before="),
+        "gfl-firstboot.service must not block display-manager.service:\n{unit}"
+    );
+
+    // 2. Verify SSH public key rendering, redaction, key-only sshd hardening, gaming sysctl, and CN dev mirrors.
+    let mut i = intent("ubuntu-cn-wipe.json");
+    i.identity.ssh_authorized_keys = vec![
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl lab@ws"
+            .into(),
+    ];
+    i.identity.enable_ssh_server = true;
+    i.experience.dev_toolchain = true;
+    i.experience.gaming_ready = true;
+
+    let cat = catalog();
+    let p = generate_payload(&i, &cat).unwrap();
+    let redacted = text(&p, "gfl/intent.redacted.json");
+    assert!(
+        !redacted.contains("IOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"),
+        "SSH public key must be redacted in intent.redacted.json"
+    );
+    assert!(redacted.contains("<redacted-ssh-key>"));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_root = tmp.path().join("root");
+    std::fs::create_dir_all(fake_root.join("home").join(&i.identity.username)).unwrap();
+    std::fs::create_dir_all(fake_root.join("etc")).unwrap();
+    std::fs::write(
+        fake_root.join("etc/os-release"),
+        "PRETTY_NAME=\"Ubuntu 26.04.1 LTS\"\n",
+    )
+    .unwrap();
+
+    let lib_dir = fake_root.join("usr/local/lib/goforlinux");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    let ctx = ProvisionContext::build(&i, cat.distro(&i.target.distro_id).unwrap(), &cat).unwrap();
+    for f in ctx.installed_files() {
+        let dst = fake_root.join(f.path.trim_start_matches('/'));
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, &f.contents).unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(f.mode)).unwrap();
+    }
+
+    // Run offlinefirstboot fast-exit (`GFL_FORCE_OFFLINE=1` simulating campus captive portal / no Wi-Fi)
+    let state_dir = fake_root.join("var/lib/goforlinux");
+    let log_file = fake_root.join("var/log/goforlinux.log");
+    std::fs::create_dir_all(log_file.parent().unwrap()).unwrap();
+    let fb = Command::new("bash")
+        .arg(lib_dir.join("provision.sh"))
+        .arg("firstboot")
+        .env("GFL_INHIBITED", "1")
+        .env("GFL_FORCE_OFFLINE", "1")
+        .env("GFL_ROOT_PREFIX", &fake_root)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_LOG", &log_file)
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .output()
+        .unwrap();
+    assert!(
+        fb.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+
+    // Offline fast-exit must complete immediately, mark firstboot.done, record deferred items,
+    // write bilingual retry shortcut, gaming sysctl, CN dev mirrors, and 0600 authorized_keys + key-only sshd drop-in!
+    assert!(state_dir.join("firstboot.done").exists());
+    let failed = std::fs::read_to_string(state_dir.join("failed")).unwrap();
+    assert!(failed.contains("step:native-incomplete"), "{failed}");
+    assert!(failed.contains("flatpak:com.qq.QQ"), "{failed}");
+
+    let retry_desktop =
+        std::fs::read_to_string(fake_root.join("usr/share/applications/goforlinux-retry.desktop"))
+            .unwrap();
+    assert!(retry_desktop.contains("Name[zh_CN]=继续完成 GoForLinux 软件安装"));
+
+    let sysctl_gaming =
+        std::fs::read_to_string(fake_root.join("etc/sysctl.d/99-goforlinux-gaming.conf")).unwrap();
+    assert!(sysctl_gaming.contains("vm.max_map_count = 2147483642"));
+
+    let auth_keys_path = fake_root
+        .join("home")
+        .join(&i.identity.username)
+        .join(".ssh/authorized_keys");
+    let auth_keys = std::fs::read_to_string(&auth_keys_path).unwrap();
+    assert!(auth_keys.contains("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"));
+    assert_eq!(
+        std::fs::metadata(&auth_keys_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let sshd_dropin =
+        std::fs::read_to_string(fake_root.join("etc/ssh/sshd_config.d/60-goforlinux-keyonly.conf"))
+            .unwrap();
+    assert!(sshd_dropin.contains("PasswordAuthentication no"));
+    assert!(sshd_dropin.contains("PermitRootLogin no"));
+
+    let pip_conf =
+        std::fs::read_to_string(fake_root.join("etc/skel/.config/pip/pip.conf")).unwrap();
+    assert!(pip_conf.contains("pypi.tuna.tsinghua.edu.cn"));
+    let cargo_conf =
+        std::fs::read_to_string(fake_root.join("etc/skel/.cargo/config.toml")).unwrap();
+    assert!(cargo_conf.contains("mirrors.tuna.tsinghua.edu.cn/crates.io-index"));
+
+    // 3. Run `/usr/local/bin/gfl-doctor --json` against `fake_root` and parse valid JSON!
+    let doctor_out = Command::new("bash")
+        .arg(fake_root.join("usr/local/bin/gfl-doctor"))
+        .arg("--json")
+        .env("GFL_ROOT_PREFIX", &fake_root)
+        .output()
+        .unwrap();
+    assert!(
+        doctor_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doc_json: serde_json::Value =
+        serde_json::from_slice(&doctor_out.stdout).expect("valid gfl-doctor JSON");
+    assert_eq!(doc_json["distro_id"], "ubuntu-26.04-lts-desktop");
+    assert_eq!(doc_json["vm_max_map_count"], 2_147_483_642u64);
+    assert_eq!(doc_json["firstboot_done"], true);
+    assert_eq!(
+        doc_json["ok"], false,
+        "pending deferred apps should report ok=false"
+    );
+    assert!(doc_json["failed_count"].as_u64().unwrap() >= 2);
+
+    // 4. Run `/usr/local/bin/gfl-ntfs-steam-helper` on a synthetic mounted NTFS SteamLibrary!
+    let ntfs_lib = tmp.path().join("ntfs-drive/SteamLibrary");
+    std::fs::create_dir_all(ntfs_lib.join("steamapps/compatdata/730/pfx")).unwrap();
+    std::fs::write(
+        ntfs_lib.join("steamapps/compatdata/730/pfx/user.reg"),
+        "WINE REGISTRY Version 2\n",
+    )
+    .unwrap();
+    let linux_compat = tmp.path().join("linux-home-compat");
+    let helper_out = Command::new("bash")
+        .arg(fake_root.join("usr/local/bin/gfl-ntfs-steam-helper"))
+        .arg(&ntfs_lib)
+        .env("GFL_LINUX_COMPAT_BASE", &linux_compat)
+        .output()
+        .unwrap();
+    assert!(
+        helper_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&helper_out.stderr)
+    );
+    let compat_link = ntfs_lib.join("steamapps/compatdata");
+    assert!(
+        compat_link
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "compatdata must become a symlink to Linux ext4/btrfs storage"
+    );
+    assert!(
+        compat_link.join("730/pfx/user.reg").is_file(),
+        "existing Proton prefix data must migrate intact across symlink"
+    );
+}

@@ -5,8 +5,8 @@
 #   * Every network operation has a connect timeout AND a low-speed abort, and walks an
 #     ordered mirror chain (fastest first, official last) produced by the Windows-side
 #     speed test. Nothing may block an installation forever.
-#   * Every step is idempotent and records a marker, so the first-boot service and the
-#     "Retry" shortcut can safely re-run whatever did not complete during installation.
+#   * Every step is idempotent and records a marker, so the background first-boot service and
+#     the localized "Finish GoForLinux Setup" shortcut can safely re-run pending items.
 
 GFL_LIB_DIR=${GFL_LIB_DIR:-/usr/local/lib/goforlinux}
 GFL_STATE_DIR=${GFL_STATE_DIR:-/var/lib/goforlinux}
@@ -229,6 +229,117 @@ gfl_dualboot_tuning() {
     return 0
 }
 
+# Offline gaming readiness: raise vm.max_map_count for modern AAA Steam Proton titles,
+# add user to `gamemode` group if present, and configure MangoHud Right_Shift+F12 toggle.
+gfl_gaming_offline_tuning() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    local sysctl_dir="$root_prefix/etc/sysctl.d"
+    mkdir -p "$sysctl_dir"
+    cat >"$sysctl_dir/99-goforlinux-gaming.conf" <<'EOF'
+# Managed by GoForLinux: required by Steam Proton / Wine for modern AAA titles (CS2, Elden Ring, Hogwarts Legacy).
+vm.max_map_count = 2147483642
+EOF
+    chmod 0644 "$sysctl_dir/99-goforlinux-gaming.conf" 2>/dev/null || true
+
+    if [ -z "$root_prefix" ] && ! gfl_in_chroot && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+        command -v sysctl >/dev/null 2>&1; then
+        sysctl --system >>"$GFL_LOG" 2>&1 || true
+    fi
+    if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+        getent group gamemode >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
+        usermod -aG gamemode "$GFL_USERNAME" >>"$GFL_LOG" 2>&1 || true
+    fi
+    if [ -z "$root_prefix" ]; then
+        gfl_write_user_file ".config/MangoHud/MangoHud.conf" "# Managed by GoForLinux (press Right Shift + F12 in-game to toggle FPS overlay)
+toggle_hud=Shift_R+F12
+no_display
+gpu_stats
+gpu_temp
+cpu_stats
+cpu_temp
+vram
+ram
+fps
+frametime" || true
+    fi
+    return 0
+}
+
+# Pre-seed local SSH authorized_keys (0700 ~/.ssh, 0600 authorized_keys) and harden sshd
+# to key-only authentication when SSH public keys are provided alongside GFL_SSH_SERVER=1.
+gfl_setup_ssh_keys() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    local home ssh_dir auth_file sshd_dropin k
+    if [ "${#GFL_SSH_KEYS[@]}" -gt 0 ]; then
+        if [ -n "$root_prefix" ]; then
+            home="$root_prefix/home/$GFL_USERNAME"
+        else
+            home=$(gfl_user_home)
+        fi
+        if [ -n "$home" ]; then
+            ssh_dir="$home/.ssh"
+            auth_file="$ssh_dir/authorized_keys"
+            mkdir -p "$ssh_dir"
+            chmod 0700 "$ssh_dir"
+            : >"$auth_file"
+            for k in "${GFL_SSH_KEYS[@]}"; do
+                [ -n "$k" ] && printf '%s\n' "$k" >>"$auth_file"
+            done
+            chmod 0600 "$auth_file"
+            if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
+                chown -R "$GFL_USERNAME:" "$ssh_dir" 2>/dev/null || true
+            fi
+        fi
+    fi
+
+    if [ "${GFL_SSH_SERVER:-0}" = 1 ] && [ "${#GFL_SSH_KEYS[@]}" -gt 0 ]; then
+        sshd_dropin="$root_prefix/etc/ssh/sshd_config.d/60-goforlinux-keyonly.conf"
+        mkdir -p "$root_prefix/etc/ssh/sshd_config.d"
+        cat >"$sshd_dropin" <<'EOF'
+# Managed by GoForLinux: SSH public keys were pre-seeded, so password brute-force login is disabled.
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+ChallengeResponseAuthentication no
+PermitRootLogin no
+EOF
+        chmod 0644 "$sshd_dropin"
+    fi
+    return 0
+}
+
+# Pre-configure CN developer registry mirrors (PyPI/uv & Cargo crates.io sparse index)
+# using trusted static academic mirrors (zero user-supplied arbitrary URLs).
+gfl_dev_cn_mirrors() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    [ "${GFL_REGION:-}" = "cn" ] || return 0
+    if [ -n "$root_prefix" ]; then
+        mkdir -p "$root_prefix/etc/skel/.config/pip" "$root_prefix/etc/skel/.cargo"
+        cat >"$root_prefix/etc/skel/.config/pip/pip.conf" <<'EOF'
+[global]
+index-url = https://pypi.tuna.tsinghua.edu.cn/simple
+trusted-host = pypi.tuna.tsinghua.edu.cn
+EOF
+        cat >"$root_prefix/etc/skel/.cargo/config.toml" <<'EOF'
+[source.crates-io]
+replace-with = 'tuna'
+
+[source.tuna]
+registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
+EOF
+        return 0
+    fi
+    gfl_write_user_file ".config/pip/pip.conf" "[global]
+index-url = https://pypi.tuna.tsinghua.edu.cn/simple
+trusted-host = pypi.tuna.tsinghua.edu.cn" || true
+    gfl_write_user_file ".cargo/config.toml" "[source.crates-io]
+replace-with = 'tuna'
+
+[source.tuna]
+registry = \"sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/\"" || true
+    return 0
+}
+
 # Infer ISO-3166-1 alpha-2 country code from GFL_REGION or GFL_LOCALE and set Wi-Fi regdom
 # so 5 GHz / Channel 12-13 / 6 GHz APs associate reliably on first boot.
 gfl_apply_wifi_regdom() {
@@ -257,23 +368,38 @@ gfl_apply_wifi_regdom() {
     fi
 }
 
-# Wait (bounded) for NetworkManager or a concrete repository metadata probe to report connectivity.
-gfl_wait_network() {
-    local secs=${1:-25} probe_url=""
-    if command -v nm-online >/dev/null 2>&1; then
-        nm-online -q -t "$secs" && return 0
+# Probe repository metadata directly so campus/hotel captive portals returning 200 OK HTML
+# login pages are rejected immediately rather than stalling package managers for 15 minutes.
+gfl_probe_any_repo() {
+    local url=""
+    if [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_UBUNTU_CODENAME:-}" ]; then
+        url="${GFL_PKG_MIRRORS[0]%/}/dists/${GFL_UBUNTU_CODENAME}/InRelease"
+        gfl_probe "$url" && return 0
+    elif [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_FEDORA_VERSION:-}" ]; then
+        url="${GFL_PKG_MIRRORS[0]%/}/releases/${GFL_FEDORA_VERSION}/Everything/x86_64/os/repodata/repomd.xml"
+        gfl_probe "$url" && return 0
     fi
     if [ -n "${GFL_FLATHUB_MIRRORS[0]:-}" ]; then
-        probe_url="${GFL_FLATHUB_MIRRORS[0]%/}/summary.idx"
-    elif [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_UBUNTU_CODENAME:-}" ]; then
-        probe_url="${GFL_PKG_MIRRORS[0]%/}/dists/${GFL_UBUNTU_CODENAME}/InRelease"
-    elif [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_FEDORA_VERSION:-}" ]; then
-        probe_url="${GFL_PKG_MIRRORS[0]%/}/releases/${GFL_FEDORA_VERSION}/Everything/x86_64/os/repodata/repomd.xml"
-    fi
-    if [ -n "$probe_url" ] && { command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; }; then
-        gfl_probe "$probe_url" && return 0
+        url="${GFL_FLATHUB_MIRRORS[0]%/}/summary.idx"
+        gfl_probe "$url" && return 0
     fi
     return 1
+}
+
+# Wait (bounded) for NetworkManager AND verify real non-captive-portal internet reachability.
+gfl_wait_network() {
+    local secs=${1:-15}
+    if [ "${GFL_FORCE_OFFLINE:-0}" = 1 ]; then
+        return 1
+    fi
+    if command -v nm-online >/dev/null 2>&1; then
+        nm-online -q -t "$secs" || return 1
+    fi
+    if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+        gfl_probe_any_repo && return 0
+        return 1
+    fi
+    return 0
 }
 
 gfl_has_gpu_vendor() {
@@ -416,7 +542,7 @@ gfl_make_pkg_tmpdir() {
     printf '%s' "$d"
 }
 
-# Install the systemd unit that finishes setup before the first login screen.
+# Install the non-blocking systemd unit that finishes background setup on first boot.
 gfl_register_firstboot() {
     local unit=/etc/systemd/system/gfl-firstboot.service
     install -m 0644 "$GFL_LIB_DIR/gfl-firstboot.service" "$unit"
@@ -438,34 +564,73 @@ gfl_unregister_firstboot() {
     fi
 }
 
-# Desktop entry that lets the user finish anything that failed (e.g. no network).
+# Install an XDG autostart notification helper so users logging into the desktop immediately
+# see a friendly bilingual status banner (especially when campus Wi-Fi portal login is needed).
+gfl_install_welcome_autostart() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    local autostart_dir="$root_prefix/etc/xdg/autostart"
+    mkdir -p "$autostart_dir"
+    cat >"$autostart_dir/goforlinux-welcome.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=GoForLinux Post-Install Status
+Name[zh_CN]=GoForLinux 首次开机装机状态通知
+Exec=/usr/bin/bash $GFL_LIB_DIR/provision.sh desktop-check
+Icon=system-software-install
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+    chmod 0644 "$autostart_dir/goforlinux-welcome.desktop"
+}
+
+gfl_remove_welcome_autostart() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    rm -f "$root_prefix/etc/xdg/autostart/goforlinux-welcome.desktop" 2>/dev/null || true
+}
+
+# Localized desktop entry that lets the user finish anything deferred (e.g. campus portal / offline).
 gfl_install_retry_shortcut() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
     local entry home desktop_dir
     entry="[Desktop Entry]
 Type=Application
 Name=Finish GoForLinux Setup
-Comment=Install the apps that could not be installed yet (needs internet)
+Name[zh_CN]=继续完成 GoForLinux 软件安装
+Comment=Install remaining drivers and apps after connecting to the internet
+Comment[zh_CN]=连接网络或完成校园网网页认证后，点击一键补齐剩余驱动与软件
 Exec=pkexec /usr/bin/bash $GFL_LIB_DIR/provision.sh retry
 Icon=system-software-install
 Terminal=true
 Categories=System;"
-    mkdir -p /usr/share/applications
-    printf '%s\n' "$entry" >/usr/share/applications/goforlinux-retry.desktop
-    chmod 0644 /usr/share/applications/goforlinux-retry.desktop
-    home=$(gfl_user_home)
+    mkdir -p "$root_prefix/usr/share/applications"
+    printf '%s\n' "$entry" >"$root_prefix/usr/share/applications/goforlinux-retry.desktop"
+    chmod 0644 "$root_prefix/usr/share/applications/goforlinux-retry.desktop"
+    if [ -n "$root_prefix" ]; then
+        home="$root_prefix/home/$GFL_USERNAME"
+    else
+        home=$(gfl_user_home)
+    fi
     if [ -n "$home" ] && [ -d "$home" ]; then
         desktop_dir=$(gfl_user_desktop_dir "$home")
         mkdir -p "$desktop_dir"
         printf '%s\n' "$entry" >"$desktop_dir/goforlinux-retry.desktop"
         chmod 0755 "$desktop_dir/goforlinux-retry.desktop"
-        chown "$GFL_USERNAME:" "$desktop_dir" "$desktop_dir/goforlinux-retry.desktop" 2>/dev/null || true
+        if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
+            chown "$GFL_USERNAME:" "$desktop_dir" "$desktop_dir/goforlinux-retry.desktop" 2>/dev/null || true
+        fi
     fi
 }
 
 gfl_remove_retry_shortcut() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
     local home desktop_dir
-    rm -f /usr/share/applications/goforlinux-retry.desktop
-    home=$(gfl_user_home)
+    rm -f "$root_prefix/usr/share/applications/goforlinux-retry.desktop"
+    if [ -n "$root_prefix" ]; then
+        home="$root_prefix/home/$GFL_USERNAME"
+    else
+        home=$(gfl_user_home)
+    fi
     if [ -n "$home" ] && [ -d "$home" ]; then
         desktop_dir=$(gfl_user_desktop_dir "$home")
         rm -f "$desktop_dir/goforlinux-retry.desktop" "$home/Desktop/goforlinux-retry.desktop"
@@ -533,6 +698,35 @@ gfl_flatpak_install() {
     return 1
 }
 
+# Apply safe sandbox overrides so Flatpak game launchers can see mounted secondary game drives
+# and ProtonUp-Qt can manage GE-Proton inside native `~/.steam` / `~/.local/share/Steam`.
+gfl_apply_flatpak_gaming_overrides() {
+    local launcher has_gaming_launcher=0
+    command -v flatpak >/dev/null 2>&1 || return 0
+
+    for launcher in com.heroicgameslauncher.hgl net.lutris.Lutris com.usebottles.bottles; do
+        if flatpak info --system "$launcher" >/dev/null 2>&1; then
+            has_gaming_launcher=1
+            flatpak override --system "$launcher" \
+                --filesystem=/mnt \
+                --filesystem=/media \
+                --filesystem=/run/media >>"$GFL_LOG" 2>&1 || true
+        fi
+    done
+
+    if flatpak info --system net.davidotek.pupgui2 >/dev/null 2>&1; then
+        flatpak override --system net.davidotek.pupgui2 \
+            --filesystem=xdg-data/Steam \
+            --filesystem='~/.steam' >>"$GFL_LOG" 2>&1 || true
+    fi
+
+    if [ "${GFL_GAMING:-0}" = 1 ] && [ "$has_gaming_launcher" = 1 ]; then
+        timeout 180 flatpak install --system -y --noninteractive flathub \
+            org.freedesktop.Platform.VulkanLayer.MangoHud >>"$GFL_LOG" 2>&1 || true
+    fi
+    return 0
+}
+
 # gfl_flatpak_stage <deadline-epoch> <id>...
 gfl_flatpak_stage() {
     local deadline=$1 total i=0 id
@@ -564,5 +758,6 @@ gfl_flatpak_stage() {
             gfl_fail "flatpak:$id"
         fi
     done
+    gfl_apply_flatpak_gaming_overrides
     return 0
 }

@@ -2,9 +2,10 @@
 # GoForLinux provisioning entry point.
 #
 #   provision.sh install             # during OS installation (chroot into the new system)
-#   provision.sh register-firstboot  # during installation: arm the first-boot service if needed
-#   provision.sh firstboot           # first boot, before the login screen (systemd unit)
+#   provision.sh register-firstboot  # during installation: arm background firstboot & welcome notifier
+#   provision.sh firstboot           # first boot (non-blocking background systemd unit)
 #   provision.sh finalize-firstboot  # ExecStopPost safety net if firstboot times out
+#   provision.sh desktop-check       # XDG autostart desktop notification on first user login
 #   provision.sh retry               # user-triggered from the "Finish GoForLinux Setup" shortcut
 #
 # All values come from gfl.env, generated from the user's wizard choices.
@@ -22,10 +23,20 @@ export GFL_LIB_DIR
 # Apply proxy variables up front so network checks, Flatpak, and retries always use them.
 gfl_apply_proxy
 
-# Desktop & autologin tweaks: safe offline, run after package stage so optional tools (dconf) exist.
+# Desktop, dual-boot, SSH keys, gaming sysctl & autologin tweaks: 100% safe offline.
 gfl_offline_stage() {
     if [ "${GFL_DUALBOOT_SAFE:-0}" = 1 ]; then
         gfl_step dualboot-rtc "Aligning dual-boot hardware clock and GRUB menu" gfl_dualboot_tuning || true
+    fi
+    if [ "${GFL_GAMING:-0}" = 1 ]; then
+        gfl_step gaming-offline "Applying gaming kernel & VRR tuning" gfl_gaming_offline_tuning || true
+        gfl_step distro-gaming-offline "Applying desktop VRR configuration" gfl_distro_gaming_offline || true
+    fi
+    if [ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ] && [ "${GFL_REGION:-}" = "cn" ]; then
+        gfl_step dev-cn-mirrors "Configuring CN PyPI & Cargo mirrors" gfl_dev_cn_mirrors || true
+    fi
+    if [ "${#GFL_SSH_KEYS[@]}" -gt 0 ] || [ "${GFL_SSH_SERVER:-0}" = 1 ]; then
+        gfl_step ssh-keys "Installing SSH authorized keys" gfl_setup_ssh_keys || true
     fi
     if [ "${GFL_WINDOWS_LIKE:-0}" = 1 ]; then
         gfl_step windows-like "Applying a familiar Windows-like layout" gfl_windows_like || true
@@ -65,6 +76,12 @@ gfl_native_stage() {
     if [ "${GFL_GAMING:-0}" = 1 ]; then
         gfl_step gaming "Setting up gaming tools" gfl_gaming || ok=0
     fi
+    if [ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ]; then
+        gfl_step dev-toolchain "Installing developer toolchain" gfl_dev_toolchain || ok=0
+    fi
+    if [ "${GFL_SSH_SERVER:-0}" = 1 ]; then
+        gfl_step ssh-server "Enabling OpenSSH server" gfl_ssh_server || ok=0
+    fi
     gfl_step native-apps "Installing your apps" gfl_native_apps || ok=0
     if [ "${#GFL_FLATPAKS[@]}" -gt 0 ]; then
         gfl_step flatpak-base "Preparing Flatpak" gfl_flatpak_base || ok=0
@@ -76,14 +93,31 @@ gfl_native_stage() {
     return 1
 }
 
+gfl_mark_deferred_items() {
+    local id
+    if ! gfl_is_done native; then
+        gfl_fail "step:native-incomplete"
+    fi
+    for id in "${GFL_FLATPAKS[@]}"; do
+        if ! command -v flatpak >/dev/null 2>&1 || ! flatpak info --system "$id" >/dev/null 2>&1; then
+            gfl_fail "flatpak:$id"
+        fi
+    done
+}
+
 gfl_cmd_install() {
     gfl_log "=== GoForLinux install stage (${GFL_FAMILY}) ==="
-    gfl_native_stage || gfl_log "some online steps will be retried on first boot"
+    if gfl_wait_network 8; then
+        gfl_native_stage || gfl_log "some online steps will be retried on first boot"
+    else
+        gfl_log "offline or captive portal detected during OS install; skipping online downloads so install finishes promptly"
+    fi
     gfl_offline_stage
     return 0
 }
 
 gfl_cmd_register_firstboot() {
+    gfl_install_welcome_autostart
     if gfl_is_done native && [ "${#GFL_FLATPAKS[@]}" -eq 0 ] && ! gfl_has_failures; then
         gfl_log "nothing left for first boot"
         return 0
@@ -108,48 +142,111 @@ gfl_cmd_firstboot() {
     fi
     local deadline
     deadline=$(($(date +%s) + ${GFL_FIRSTBOOT_BUDGET:-900}))
-    gfl_log "=== GoForLinux first boot ==="
-    gfl_progress "Finishing setup, please don't turn off your computer..."
+    gfl_log "=== GoForLinux first boot (background non-blocking) ==="
     gfl_apply_wifi_regdom
-    if ! gfl_wait_network 25; then
-        gfl_log "no network connectivity reported yet; trying anyway"
+    gfl_offline_stage
+
+    # Fast-exit immediately if offline or behind a campus/hotel Captive Portal HTML login page
+    # so the user can open a browser on the desktop, sign in, and click the Retry shortcut.
+    if ! gfl_wait_network 15; then
+        gfl_log "offline or captive portal detected on first boot; deferring online setup to desktop shortcut"
+        gfl_mark_deferred_items
+        gfl_install_retry_shortcut
+        gfl_mark firstboot
+        gfl_unregister_firstboot
+        return 0
     fi
-    gfl_native_stage || true
+
+    if gfl_native_stage; then
+        gfl_clear_failure "step:native-incomplete"
+    fi
     gfl_offline_stage
     gfl_flatpak_stage "$deadline" "${GFL_FLATPAKS[@]}" || true
     gfl_mark firstboot
-    if gfl_has_failures; then
+    if gfl_has_failures || ! gfl_is_done native; then
+        gfl_mark_deferred_items
         gfl_install_retry_shortcut
-        gfl_progress "Almost done. Some apps will finish installing later."
+        gfl_progress "Some apps need an internet login and can be finished from the desktop shortcut."
+    else
+        gfl_remove_retry_shortcut
     fi
     gfl_unregister_firstboot
     return 0
 }
 
 # Safety net called via ExecStopPost= if systemd kills firstboot on TimeoutStartSec=.
-# Prevents a recurring 20-minute boot-hang loop on every subsequent boot.
+# Prevents a recurring boot-hang loop on every subsequent boot.
 gfl_cmd_finalize_firstboot() {
-    local id
     if gfl_is_done firstboot; then
         return 0
     fi
     gfl_log "WARNING: firstboot terminated before completion; disarming boot unit and creating Retry shortcut"
-    if ! gfl_is_done native; then
-        gfl_fail "step:native-incomplete"
-    fi
-    for id in "${GFL_FLATPAKS[@]}"; do
-        if ! command -v flatpak >/dev/null 2>&1 || ! flatpak info --system "$id" >/dev/null 2>&1; then
-            gfl_fail "flatpak:$id"
-        fi
-    done
+    gfl_mark_deferred_items
     gfl_install_retry_shortcut
     gfl_mark firstboot
     gfl_unregister_firstboot
     return 0
 }
 
+# Unprivileged XDG autostart notification run inside the user's graphical session.
+gfl_cmd_desktop_check() {
+    local seen_file="${XDG_CACHE_HOME:-$HOME/.cache}/goforlinux-welcome-complete.seen"
+    local is_zh=0
+    case "${GFL_LOCALE:-${LANG:-}}" in
+    zh_*) is_zh=1 ;;
+    esac
+
+    [ -f "$seen_file" ] && return 0
+
+    if ! command -v notify-send >/dev/null 2>&1; then
+        return 0
+    fi
+
+    if ! gfl_is_done firstboot; then
+        if [ "$is_zh" = 1 ]; then
+            notify-send -a "GoForLinux" -i system-software-install \
+                "GoForLinux 正在后台配置驱动与应用" \
+                "您可以正常使用桌面或打开浏览器认证校园网；终端运行 gfl-doctor 可随时查看装机进度。" 2>/dev/null || true
+        else
+            notify-send -a "GoForLinux" -i system-software-install \
+                "GoForLinux is finishing setup in the background" \
+                "You can use your desktop normally. Run 'gfl-doctor' in a terminal anytime to inspect status." 2>/dev/null || true
+        fi
+        return 0
+    fi
+
+    if gfl_has_failures || ! gfl_is_done native; then
+        if [ "$is_zh" = 1 ]; then
+            notify-send -u critical -a "GoForLinux" -i dialog-information \
+                "部分软件待联网补齐" \
+                "请先连上 Wi-Fi（或完成校园网网页登录），然后双击桌面上的「继续完成 GoForLinux 软件安装」图标一键补装。" 2>/dev/null || true
+        else
+            notify-send -u critical -a "GoForLinux" -i dialog-information \
+                "Some GoForLinux apps are waiting for internet" \
+                "Connect to Wi-Fi (or sign in to your captive portal), then launch 'Finish GoForLinux Setup' on your Desktop." 2>/dev/null || true
+        fi
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$seen_file")" 2>/dev/null || true
+    : >"$seen_file" 2>/dev/null || true
+    if [ "$is_zh" = 1 ]; then
+        notify-send -a "GoForLinux" -i emblem-default \
+            "GoForLinux 预配置已全部就绪！" \
+            "显卡驱动、输入法与所选软件均已安装完毕。终端输入 gfl-doctor 可查看完整体检报告。" 2>/dev/null || true
+    else
+        notify-send -a "GoForLinux" -i emblem-default \
+            "GoForLinux setup is complete!" \
+            "All drivers, input methods, and selected apps are ready. Run 'gfl-doctor' anytime for a health check." 2>/dev/null || true
+    fi
+    return 0
+}
+
 gfl_cmd_retry() {
-    local deadline
+    local deadline is_zh=0
+    case "${GFL_LOCALE:-${LANG:-}}" in
+    zh_*) is_zh=1 ;;
+    esac
     deadline=$(($(date +%s) + 3600))
     gfl_apply_wifi_regdom
     if gfl_native_stage; then
@@ -157,14 +254,23 @@ gfl_cmd_retry() {
     fi
     gfl_offline_stage
     gfl_flatpak_stage "$deadline" "${GFL_FLATPAKS[@]}" || true
-    if gfl_has_failures; then
+    if gfl_has_failures || ! gfl_is_done native; then
         gfl_log "Still incomplete. Check your internet connection and try again."
-        echo "Some items still failed (see $GFL_LOG). Press Enter to close."
+        if [ "$is_zh" = 1 ]; then
+            echo "仍有部分项目未完成安装（请确认网络已连通，详见 $GFL_LOG 或运行 gfl-doctor）。按回车键关闭窗口。"
+        else
+            echo "Some items still failed (see $GFL_LOG or run gfl-doctor). Press Enter to close."
+        fi
         read -r _ || true
         return 1
     fi
     gfl_remove_retry_shortcut
-    echo "GoForLinux setup is complete. Press Enter to close."
+    gfl_remove_welcome_autostart
+    if [ "$is_zh" = 1 ]; then
+        echo "GoForLinux 驱动与软件已全部安装完成！按回车键关闭窗口。"
+    else
+        echo "GoForLinux setup is complete. Press Enter to close."
+    fi
     read -r _ || true
     return 0
 }
@@ -174,9 +280,10 @@ install) gfl_cmd_install ;;
 register-firstboot) gfl_cmd_register_firstboot ;;
 firstboot) gfl_cmd_firstboot ;;
 finalize-firstboot) gfl_cmd_finalize_firstboot ;;
+desktop-check) gfl_cmd_desktop_check ;;
 retry) gfl_cmd_retry ;;
 *)
-    echo "usage: $0 {install|register-firstboot|firstboot|finalize-firstboot|retry}" >&2
+    echo "usage: $0 {install|register-firstboot|firstboot|finalize-firstboot|desktop-check|retry}" >&2
     exit 2
     ;;
 esac

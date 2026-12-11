@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# GoForLinux read-only post-install health & environment verifier (`gfl-doctor`).
+# Usage:
+#   gfl-doctor          # human-readable scorecard
+#   gfl-doctor --json   # structured JSON report for scripts / classroom TAs
+set -euo pipefail
+
+GFL_ROOT_PREFIX=${GFL_ROOT_PREFIX:-}
+GFL_LIB_DIR=${GFL_LIB_DIR:-${GFL_ROOT_PREFIX}/usr/local/lib/goforlinux}
+GFL_STATE_DIR=${GFL_STATE_DIR:-${GFL_ROOT_PREFIX}/var/lib/goforlinux}
+GFL_SYS_EFI_DIR=${GFL_SYS_EFI_DIR:-${GFL_ROOT_PREFIX}/sys/firmware/efi}
+
+if [ -r "$GFL_LIB_DIR/gfl.env" ]; then
+    # shellcheck source=/dev/null
+    . "$GFL_LIB_DIR/gfl.env"
+fi
+
+JSON_MODE=0
+if [ "${1:-}" = "--json" ]; then
+    JSON_MODE=1
+fi
+
+json_escape() {
+    local s=$1
+    s=${s//\\/\\\\}
+    s=${s//\"/\\\"}
+    s=${s//$'\n'/\\n}
+    s=${s//$'\r'/}
+    s=${s//$'\t'/\\t}
+    printf '%s' "$s"
+}
+
+detect_os_pretty() {
+    local os_rel="$GFL_ROOT_PREFIX/etc/os-release"
+    if [ -r "$os_rel" ]; then
+        sed -n 's/^PRETTY_NAME="\?\([^"]*\)"\?$/\1/p' "$os_rel" | head -n 1
+        return 0
+    fi
+    printf '%s' "${GFL_DISTRO_ID:-Linux}"
+}
+
+detect_secure_boot() {
+    local sb_var="$GFL_SYS_EFI_DIR/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+    local val
+    if [ ! -d "$GFL_SYS_EFI_DIR" ]; then
+        printf 'legacy_bios'
+        return 0
+    fi
+    if [ -r "$sb_var" ]; then
+        val=$(od -An -t u1 -j 4 -N 1 "$sb_var" 2>/dev/null | tr -d ' \t\n' || true)
+        case "$val" in
+        1) printf 'enabled' ; return 0 ;;
+        0) printf 'disabled' ; return 0 ;;
+        esac
+    fi
+    printf 'uefi_unknown_sb'
+}
+
+detect_rtc_mode() {
+    local adj="$GFL_ROOT_PREFIX/etc/adjtime"
+    if [ -r "$adj" ]; then
+        if grep -qx 'LOCAL' "$adj" 2>/dev/null; then
+            printf 'LOCAL'
+            return 0
+        fi
+        if grep -qx 'UTC' "$adj" 2>/dev/null; then
+            printf 'UTC'
+            return 0
+        fi
+    fi
+    printf 'unknown'
+}
+
+detect_windows_efi() {
+    local p
+    for p in \
+        "$GFL_ROOT_PREFIX/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi" \
+        "$GFL_ROOT_PREFIX/efi/EFI/Microsoft/Boot/bootmgfw.efi"; do
+        if [ -f "$p" ]; then
+            printf 'present'
+            return 0
+        fi
+    done
+    printf 'not_detected'
+}
+
+detect_gpu_summary() {
+    if command -v lspci >/dev/null 2>&1 && [ -z "$GFL_ROOT_PREFIX" ]; then
+        lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 | sed 's/^[^ ]* //' || true
+    else
+        printf 'n/a'
+    fi
+}
+
+detect_max_map_count() {
+    local sysctl_file="$GFL_ROOT_PREFIX/etc/sysctl.d/99-goforlinux-gaming.conf"
+    if [ -z "$GFL_ROOT_PREFIX" ] && [ -r /proc/sys/vm/max_map_count ]; then
+        tr -d ' \t\n' </proc/sys/vm/max_map_count
+        return 0
+    fi
+    if [ -r "$sysctl_file" ]; then
+        sed -n 's/^[[:space:]]*vm\.max_map_count[[:space:]]*=[[:space:]]*\([0-9]*\).*/\1/p' "$sysctl_file" | head -n 1
+        return 0
+    fi
+    printf '65530'
+}
+
+OS_NAME=$(detect_os_pretty)
+KERNEL_VER=$(uname -r 2>/dev/null || printf 'unknown')
+SB_STATE=$(detect_secure_boot)
+RTC_MODE=$(detect_rtc_mode)
+WIN_EFI=$(detect_windows_efi)
+GPU_INFO=$(detect_gpu_summary)
+MAX_MAP=$(detect_max_map_count)
+NATIVE_DONE=false
+FIRSTBOOT_DONE=false
+[ -e "$GFL_STATE_DIR/native.done" ] && NATIVE_DONE=true
+[ -e "$GFL_STATE_DIR/firstboot.done" ] && FIRSTBOOT_DONE=true
+
+FAILED_COUNT=0
+FAILED_ITEMS=""
+if [ -s "$GFL_STATE_DIR/failed" ]; then
+    FAILED_COUNT=$(wc -l <"$GFL_STATE_DIR/failed" | tr -d ' ')
+    FAILED_ITEMS=$(tr '\n' ' ' <"$GFL_STATE_DIR/failed" | sed 's/[[:space:]]*$//')
+fi
+
+FLATPAK_INSTALLED=0
+if command -v flatpak >/dev/null 2>&1 && [ -z "$GFL_ROOT_PREFIX" ]; then
+    FLATPAK_INSTALLED=$(flatpak list --app --columns=application 2>/dev/null | wc -l | tr -d ' ' || printf '0')
+fi
+
+OVERALL_OK=true
+if [ "$NATIVE_DONE" != "true" ] || [ "$FAILED_COUNT" -gt 0 ]; then
+    OVERALL_OK=false
+fi
+
+if [ "$JSON_MODE" = 1 ]; then
+    printf '{\n'
+    printf '  "ok": %s,\n' "$OVERALL_OK"
+    printf '  "distro_id": "%s",\n' "$(json_escape "${GFL_DISTRO_ID:-unknown}")"
+    printf '  "os_pretty": "%s",\n' "$(json_escape "$OS_NAME")"
+    printf '  "kernel": "%s",\n' "$(json_escape "$KERNEL_VER")"
+    printf '  "region": "%s",\n' "$(json_escape "${GFL_REGION:-unknown}")"
+    printf '  "locale": "%s",\n' "$(json_escape "${GFL_LOCALE:-${LANG:-unknown}}")"
+    printf '  "ime": "%s",\n' "$(json_escape "${GFL_IME:-none}")"
+    printf '  "secure_boot": "%s",\n' "$(json_escape "$SB_STATE")"
+    printf '  "rtc_clock": "%s",\n' "$(json_escape "$RTC_MODE")"
+    printf '  "windows_boot_manager": "%s",\n' "$(json_escape "$WIN_EFI")"
+    printf '  "gpu": "%s",\n' "$(json_escape "${GPU_INFO:-n/a}")"
+    printf '  "vm_max_map_count": %s,\n' "${MAX_MAP:-65530}"
+    printf '  "native_done": %s,\n' "$NATIVE_DONE"
+    printf '  "firstboot_done": %s,\n' "$FIRSTBOOT_DONE"
+    printf '  "flatpak_apps_installed": %s,\n' "${FLATPAK_INSTALLED:-0}"
+    printf '  "failed_count": %s,\n' "$FAILED_COUNT"
+    printf '  "failed_items": "%s"\n' "$(json_escape "$FAILED_ITEMS")"
+    printf '}\n'
+    exit 0
+fi
+
+echo "============================================================"
+echo " GoForLinux System Health Report (gfl-doctor)"
+echo "============================================================"
+echo " OS / Kernel       : ${OS_NAME} (${KERNEL_VER})"
+echo " Profile / Locale  : region=${GFL_REGION:-n/a} | locale=${GFL_LOCALE:-${LANG:-n/a}} | ime=${GFL_IME:-none}"
+echo " Firmware / Boot   : SecureBoot=${SB_STATE} | RTC=${RTC_MODE} | WindowsEFI=${WIN_EFI}"
+echo " GPU / Gaming      : ${GPU_INFO:-n/a} | vm.max_map_count=${MAX_MAP:-65530}"
+echo " Provisioning      : native=${NATIVE_DONE} | firstboot=${FIRSTBOOT_DONE} | flatpaks=${FLATPAK_INSTALLED}"
+if [ "$FAILED_COUNT" -gt 0 ]; then
+    echo " Pending / Failed  : ${FAILED_COUNT} item(s) -> ${FAILED_ITEMS}"
+    echo " Action            : Connect to Wi-Fi and run: sudo bash ${GFL_LIB_DIR}/provision.sh retry"
+elif [ "$NATIVE_DONE" = "true" ]; then
+    echo " Status            : [OK] All GoForLinux provisioning steps are healthy."
+else
+    echo " Status            : [IN PROGRESS] Background provisioning has not completed yet."
+fi
+if [ "${GFL_FAMILY:-}" = "fedora" ] && [ "$SB_STATE" = "enabled" ] &&
+    printf '%s' "${GPU_INFO:-}" | grep -qi 'nvidia'; then
+    if ! command -v nvidia-smi >/dev/null 2>&1; then
+        echo " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable akmod-nvidia."
+    fi
+fi
+echo "============================================================"
