@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use gfl_catalog::{
     CatalogSource, CatalogStore, DEFAULT_CATALOG_URL, TRUSTED_CATALOG_PUBKEYS, bundled_catalog,
@@ -32,9 +33,11 @@ pub struct AppState {
     pub cache_dir: PathBuf,
     pub iso_cache_dir: PathBuf,
     pub catalog: Arc<RwLock<CatalogSnapshot>>,
-    /// Serializes `execute_build` and `restore_usb_disk` runs so concurrent IPC requests
-    /// cannot race on `.part` downloads or physical USB drive formatting/flashing.
+    /// Serializes `execute_build`, `restore_usb_disk`, and `delete_cached_iso` runs so concurrent
+    /// IPC requests cannot race on `.part` downloads or physical USB drive formatting/flashing.
     pub build_lock: Mutex<()>,
+    /// Atomic cancellation flag toggled by `cancel_build` to abort active ISO downloads or hashing.
+    pub cancel_flag: Arc<AtomicBool>,
     pub remote_catalog_url: Option<String>,
     pub trusted_public_keys: Vec<String>,
 }
@@ -89,6 +92,7 @@ impl AppState {
             iso_cache_dir,
             catalog: Arc::new(RwLock::new(CatalogSnapshot::bundled())),
             build_lock: Mutex::new(()),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
             remote_catalog_url,
             trusted_public_keys,
         }

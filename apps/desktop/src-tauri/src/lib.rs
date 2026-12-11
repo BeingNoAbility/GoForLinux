@@ -24,6 +24,7 @@ pub fn run() {
             commands::get_host_defaults,
             commands::get_host_preflight,
             commands::read_current_wifi,
+            commands::read_current_wifi_detailed,
             commands::list_usb_disks,
             commands::restore_usb_disk,
             commands::export_recipe,
@@ -35,6 +36,11 @@ pub fn run() {
             commands::validate_intent,
             commands::preview_payload,
             commands::inspect_local_iso,
+            commands::list_iso_cache,
+            commands::delete_cached_iso,
+            commands::scan_ventoy_targets,
+            commands::open_disk_management,
+            commands::cancel_build,
             commands::execute_build,
         ])
         .run(tauri::generate_context!())
