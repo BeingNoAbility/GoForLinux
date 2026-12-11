@@ -12,6 +12,19 @@ use thiserror::Error;
 use crate::intent::{ProxyMode, SafetyMode, UserIntent, WifiSecurity};
 use crate::{SCHEMA_VERSION, catalog::is_valid_flatpak_id};
 
+/// Maximum number of SSH authorized public keys accepted in [`crate::IdentityConfig`].
+pub const MAX_SSH_AUTHORIZED_KEYS: usize = 16;
+
+const ALLOWED_SSH_KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ValidationError {
     #[error("unsupported schema_version {found} (expected {expected})")]
@@ -96,6 +109,48 @@ fn has_control_chars(s: &str) -> bool {
 
 pub fn is_valid_timezone(tz: &str) -> bool {
     TIMEZONE_RE.is_match(tz)
+}
+
+/// Strictly validate a single-line OpenSSH public key (`<type> <base64>[ <comment>]`).
+///
+/// Rejects OpenSSH `authorized_keys` option prefixes (such as `command="..."`,
+/// `environment="..."`, `permitopen="..."`), multi-line payloads, control characters,
+/// and non-base64 key blobs so arbitrary options can never be injected.
+pub fn is_valid_ssh_public_key(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.len() < 32 || trimmed.len() > 4096 || has_control_chars(trimmed) {
+        return false;
+    }
+    let Some((algo, rest)) = trimmed.split_once(' ') else {
+        return false;
+    };
+    if !ALLOWED_SSH_KEY_TYPES.contains(&algo) {
+        return false;
+    }
+    let rest = rest.trim_start_matches(' ');
+    let (blob, comment_opt) = match rest.split_once(' ') {
+        Some((b, c)) => (b, Some(c.trim())),
+        None => (rest, None),
+    };
+    if blob.len() < 16 || blob.len() > 3800 || !blob.len().is_multiple_of(4) {
+        return false;
+    }
+    let without_pad = blob.trim_end_matches('=');
+    let pad_len = blob.len() - without_pad.len();
+    if pad_len > 2
+        || without_pad.is_empty()
+        || !without_pad
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/')
+    {
+        return false;
+    }
+    if let Some(comment) = comment_opt
+        && comment.chars().count() > 128
+    {
+        return false;
+    }
+    true
 }
 
 /// Strictly validate a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
@@ -277,6 +332,21 @@ impl UserIntent {
                 "must be a SHA-512 crypt hash ($6$...); never store plain-text passwords",
             )));
         }
+        if id.ssh_authorized_keys.len() > MAX_SSH_AUTHORIZED_KEYS {
+            push(Err(field(
+                "identity.ssh_authorized_keys",
+                format!("at most {MAX_SSH_AUTHORIZED_KEYS} SSH public keys are allowed"),
+            )));
+        }
+        for key in &id.ssh_authorized_keys {
+            if !is_valid_ssh_public_key(key) {
+                push(Err(field(
+                    "identity.ssh_authorized_keys",
+                    "must be single-line OpenSSH public keys (ssh-ed25519 / ecdsa / ssh-rsa) without authorized_keys command options",
+                )));
+                break;
+            }
+        }
 
         // Localization
         let loc = &self.localization;
@@ -420,10 +490,13 @@ impl UserIntent {
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 
-    /// A copy safe for logs: Wi-Fi passphrase, password hash and proxy credentials masked.
+    /// A copy safe for logs: Wi-Fi passphrase, password hash, SSH keys, and proxy credentials masked.
     pub fn redacted(&self) -> UserIntent {
         let mut c = self.clone();
         c.identity.password_sha512 = "<redacted>".into();
+        for key in &mut c.identity.ssh_authorized_keys {
+            *key = "<redacted-ssh-key>".into();
+        }
         if let Some(w) = c.network.wifi.as_mut()
             && w.psk.is_some()
         {
@@ -582,5 +655,25 @@ mod tests {
         assert!(is_valid_timezone("America/Argentina/Buenos_Aires"));
         assert!(is_valid_timezone("America/Port-au-Prince"));
         assert!(!is_valid_timezone("../etc/passwd"));
+    }
+
+    #[test]
+    fn ssh_public_keys_accept_standard_types_and_reject_option_injection() {
+        let ed25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl dev@workstation";
+        let ecdsa = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAAAAAAAAAAAAAAAAAAAAA==";
+        let sk = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl yubikey";
+        assert!(is_valid_ssh_public_key(ed25519));
+        assert!(is_valid_ssh_public_key(ecdsa));
+        assert!(is_valid_ssh_public_key(sk));
+
+        // Reject authorized_keys command="..." options, multiline payloads, and bogus base64
+        assert!(!is_valid_ssh_public_key(
+            "command=\"/bin/sh -c id\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+        ));
+        assert!(!is_valid_ssh_public_key(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\nssh-ed25519 AAAA"
+        ));
+        assert!(!is_valid_ssh_public_key("ssh-ed25519 not_valid_base64!"));
+        assert!(!is_valid_ssh_public_key("ssh-dss AAAAC3NzaC1kc3MAAACB"));
     }
 }

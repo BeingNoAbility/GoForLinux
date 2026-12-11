@@ -1,11 +1,11 @@
 //! Real-firmware UEFI Secure Boot smoke test.
 //!
-//! Packs the host's Microsoft-signed Ubuntu `shimx64.efi.dualsigned` + Canonical-signed
+//! Packs the host's Microsoft-signed Ubuntu `shimx64.efi` + Canonical-signed
 //! `gcdx64.efi.signed` into a synthetic ISO, builds a pure-Rust GPT+FAT32 UEFI disk image
-//! via [`gfl_usb::build_virtual_usb`], and boots it under QEMU + KVM + `OVMF_CODE_4M.ms.fd`
+//! via [`gfl_usb::build_virtual_usb`], and boots it under QEMU + `OVMF_CODE_4M.ms.fd`
 //! (real Microsoft Secure Boot keys enforced).
 //!
-//! Run manually with:
+//! Run manually or in CI with:
 //! `cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture`
 
 use std::io::{Cursor, Write};
@@ -38,18 +38,54 @@ fn dir(name: &str, children: Vec<IsoFile>) -> IsoFile {
     }
 }
 
+fn first_existing<'a>(label: &str, candidates: &[&'a str]) -> &'a Path {
+    for &c in candidates {
+        let p = Path::new(c);
+        if p.exists() {
+            return p;
+        }
+    }
+    panic!(
+        "missing required host file for {label}; checked: {}",
+        candidates.join(", ")
+    );
+}
+
 #[test]
 #[ignore = "requires qemu-system-x86_64, OVMF_CODE_4M.ms.fd, and Ubuntu signed shim/grub"]
 fn uefi_secure_boot_loads_goforlinux_grub_menu() {
-    let shim = Path::new("/usr/lib/shim/shimx64.efi.dualsigned");
-    let grub = Path::new("/usr/lib/grub/x86_64-efi-signed/gcdx64.efi.signed");
-    let mok = Path::new("/usr/lib/shim/mmx64.efi");
-    let ovmf_code = Path::new("/usr/share/OVMF/OVMF_CODE_4M.ms.fd");
-    let ovmf_vars_tmpl = Path::new("/usr/share/OVMF/OVMF_VARS_4M.ms.fd");
-
-    for p in [shim, grub, mok, ovmf_code, ovmf_vars_tmpl] {
-        assert!(p.exists(), "missing required host file: {}", p.display());
-    }
+    let shim = first_existing(
+        "Microsoft-signed shim",
+        &[
+            "/usr/lib/shim/shimx64.efi.dualsigned",
+            "/usr/lib/shim/shimx64.efi.signed.latest",
+            "/usr/lib/shim/shimx64.efi.signed",
+        ],
+    );
+    let grub = first_existing(
+        "Canonical-signed GRUB EFI",
+        &[
+            "/usr/lib/grub/x86_64-efi-signed/gcdx64.efi.signed",
+            "/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed",
+        ],
+    );
+    let mok = first_existing(
+        "MokManager EFI",
+        &["/usr/lib/shim/mmx64.efi.signed", "/usr/lib/shim/mmx64.efi"],
+    );
+    let (ovmf_code, ovmf_vars_tmpl) = if Path::new("/usr/share/OVMF/OVMF_CODE_4M.ms.fd").exists()
+        && Path::new("/usr/share/OVMF/OVMF_VARS_4M.ms.fd").exists()
+    {
+        (
+            Path::new("/usr/share/OVMF/OVMF_CODE_4M.ms.fd"),
+            Path::new("/usr/share/OVMF/OVMF_VARS_4M.ms.fd"),
+        )
+    } else {
+        (
+            first_existing("OVMF_CODE.ms.fd", &["/usr/share/OVMF/OVMF_CODE.ms.fd"]),
+            first_existing("OVMF_VARS.ms.fd", &["/usr/share/OVMF/OVMF_VARS.ms.fd"]),
+        )
+    };
 
     let tmp = tempfile::tempdir().unwrap();
     let iso_path = tmp.path().join("ubuntu-signed-stub.iso");
@@ -116,13 +152,18 @@ fn uefi_secure_boot_loads_goforlinux_grub_menu() {
     )
     .unwrap();
     let mut payload = gfl_adapter::generate_payload(&intent, &cat).unwrap();
-    // Freeze menu long enough to inspect and also verify serial output if needed.
     payload.boot_menu.timeout_secs = 60;
 
     build_virtual_usb(&iso_path, &payload, &usb_img, &mut |_| {}).unwrap();
     std::fs::copy(ovmf_vars_tmpl, &ovmf_vars).unwrap();
 
-    // 3. Boot under QEMU + KVM + Microsoft Secure Boot OVMF and capture framebuffer via monitor.
+    // 3. Boot under QEMU + Microsoft Secure Boot OVMF (KVM when accessible, TCG fallback in CI).
+    let kvm_writable = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok();
+
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args([
         "-machine",
@@ -156,8 +197,10 @@ fn uefi_secure_boot_loads_goforlinux_grub_menu() {
         "-serial",
         "none",
     ]);
-    if Path::new("/dev/kvm").exists() {
+    if kvm_writable {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
+    } else {
+        cmd.args(["-cpu", "max"]);
     }
     let mut child = cmd
         .stdin(Stdio::piped())
@@ -166,13 +209,18 @@ fn uefi_secure_boot_loads_goforlinux_grub_menu() {
         .spawn()
         .expect("spawn qemu-system-x86_64");
 
-    // Wait for OVMF Secure Boot -> shim -> signed GRUB -> GoForLinux menu to render.
-    std::thread::sleep(Duration::from_secs(6));
+    // Allow extra boot budget when running under software TCG emulation on unprivileged CI VMs.
+    let boot_wait = if kvm_writable {
+        Duration::from_secs(7)
+    } else {
+        Duration::from_secs(18)
+    };
+    std::thread::sleep(boot_wait);
     {
         let stdin = child.stdin.as_mut().unwrap();
         writeln!(stdin, "screendump {}", screendump.display()).unwrap();
         stdin.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(800));
         writeln!(stdin, "quit").unwrap();
         stdin.flush().unwrap();
     }

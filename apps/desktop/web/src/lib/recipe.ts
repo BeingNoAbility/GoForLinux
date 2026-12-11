@@ -50,6 +50,7 @@ const ALLOWED_EXPERIENCE_KEYS = new Set([
   "multimedia_codecs",
   "gaming_ready",
   "windows_like_desktop",
+  "dev_toolchain",
 ]);
 
 const ALLOWED_SOFTWARE_KEYS = new Set([
@@ -271,7 +272,12 @@ export function validateRecipe(
   if (typeof imeRaw !== "string" || !VALID_IMES.includes(imeRaw as ImePreset)) {
     throw new Error(`Invalid ime_preset: ${String(imeRaw)}`);
   }
-  // Match Rust `ExperienceConfig::default()` for omitted booleans.
+  const devToolchain = resolveOptionalBoolean(
+    rawExp.dev_toolchain,
+    false,
+    "experience.dev_toolchain",
+  );
+  // Match Rust `ExperienceConfig::default()` for omitted booleans (`skip_serializing_if = "is_false"` on `dev_toolchain`).
   const experience: ExperienceConfig = {
     ime_preset: imeRaw as ImePreset,
     cjk_font_tuning: resolveOptionalBoolean(
@@ -299,6 +305,7 @@ export function validateRecipe(
       false,
       "experience.windows_like_desktop",
     ),
+    ...(devToolchain ? { dev_toolchain: true } : {}),
   };
 
   if (
@@ -423,7 +430,19 @@ export function parseRecipeJson(
 }
 
 export function encodeRecipeShareHash(recipe: GflRecipe): string {
-  const bytes = new TextEncoder().encode(JSON.stringify(recipe));
+  const normalized: GflRecipe = {
+    ...recipe,
+    experience: {
+      ime_preset: recipe.experience.ime_preset,
+      cjk_font_tuning: recipe.experience.cjk_font_tuning,
+      auto_gpu_driver: recipe.experience.auto_gpu_driver,
+      multimedia_codecs: recipe.experience.multimedia_codecs,
+      gaming_ready: recipe.experience.gaming_ready,
+      windows_like_desktop: recipe.experience.windows_like_desktop,
+      ...(recipe.experience.dev_toolchain ? { dev_toolchain: true } : {}),
+    },
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(normalized));
   return `#r=${encodeBase64Url(bytes)}`;
 }
 

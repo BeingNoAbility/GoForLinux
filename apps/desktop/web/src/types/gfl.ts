@@ -130,6 +130,8 @@ export interface IdentityConfig {
   password_sha512: string;
   hostname: string;
   auto_login: boolean;
+  ssh_authorized_keys?: string[];
+  enable_ssh_server?: boolean;
 }
 
 export interface LocalizationConfig {
@@ -174,6 +176,7 @@ export interface ExperienceConfig {
   multimedia_codecs: boolean;
   gaming_ready: boolean;
   windows_like_desktop: boolean;
+  dev_toolchain?: boolean;
 }
 
 export interface SoftwareSelection {

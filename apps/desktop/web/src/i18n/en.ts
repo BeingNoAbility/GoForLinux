@@ -67,6 +67,12 @@ export const en = {
       "Switching region optimizes mirror pools, default system language, and CJK input method preset together.",
     regionPrunedNotice:
       "Automatically removed apps unavailable in the new region: ",
+    sshKeysLabel: "Pre-Seed SSH Public Keys (Optional · Local-Only)",
+    sshKeysPlaceholder: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (one key per line)",
+    sshKeysHint: "Installed to ~/.ssh/authorized_keys (0600) — never exported into shared recipes.",
+    sshServerToggle: "Enable OpenSSH Server (disables password SSH login automatically when keys are set)",
+    sshKeyOnlyBadge: "Key-Only Auth Hardened",
+    sshKeyInvalid: "Enter valid single-line OpenSSH public keys (ssh-ed25519 / ecdsa / ssh-rsa, max 16, no command= options)",
   },
   networkExtras: {
     sectionTitle: "Pre-Seeded Wi-Fi, Mirror Speedtest & Proxy",
@@ -206,6 +212,11 @@ export const en = {
     applying: "Validating...",
     importSuccess:
       "Recipe applied! Safe Mode is enforced; review your local account & network details whenever ready.",
+    jumpToPasswordBtn: "Set Admin Password Now →",
+    clipboardDetectedPrefix: "Detected recipe in clipboard:",
+    clipboardImportBtn: "Apply Clipboard Recipe",
+    copyRawCode: "Copy #r= Token",
+    copiedRawCode: "Token Copied!",
     close: "Close",
   },
   preflight: {
@@ -297,6 +308,9 @@ export const en = {
     cjkFonts: "Crisp CJK fonts (Noto Sans / Serif CJK)",
     cjkFontsDesc:
       "Prevents tofu boxes and blurry glyphs when browsing Chinese, Japanese, or Korean content.",
+    devToolchain: "Developer Toolchain & CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
+    devToolchainDesc:
+      "Installs essential compilers, terminal tools, and coding fonts (plus TUNA PyPI/Cargo mirrors in CN).",
     imeLabel: "Non-Latin Input Method (Wayland-native)",
     imes: {
       none: "None (Latin / European keyboards)",

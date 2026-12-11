@@ -1,7 +1,9 @@
 import { useEffect, useId, useRef, useState } from "react";
 import {
+  ArrowRight,
   Check,
   CheckCircle2,
+  ClipboardPaste,
   Copy,
   Download,
   FileUp,
@@ -9,8 +11,11 @@ import {
   ShieldCheck,
   X,
 } from "lucide-react";
+import { importRecipeTextOrShare } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
-import type { RecipeExportResponse } from "../types/gfl";
+import type { GflRecipe, RecipeExportResponse } from "../types/gfl";
+
+const CANONICAL_RECIPE_WEB_BASE = "https://beingnoability.github.io/GoForLinux/";
 
 async function copyTextToClipboard(text: string): Promise<void> {
   if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -43,9 +48,14 @@ function makeSafeFilename(rawName: string, distroId: string): string {
 }
 
 export function RecipeModal({ onClose }: { onClose: () => void }) {
-  const { isTauri, t } = useEnvironment();
-  const { distroId, exportCurrentRecipe, importRecipeFromInput } =
-    useIntentConfig();
+  const { isTauri, t, catalog } = useEnvironment();
+  const {
+    distroId,
+    plainPassword,
+    jumpToField,
+    exportCurrentRecipe,
+    importRecipeFromInput,
+  } = useIntentConfig();
 
   const titleId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -57,12 +67,19 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     null,
   );
   const [exportError, setExportError] = useState<string | null>(null);
-  const [copiedKind, setCopiedKind] = useState<"link" | "json" | null>(null);
+  const [copiedKind, setCopiedKind] = useState<"link" | "raw" | "json" | null>(
+    null,
+  );
 
   const [importText, setImportText] = useState("");
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccessMsg, setImportSuccessMsg] = useState<string | null>(null);
+
+  const [clipboardCandidate, setClipboardCandidate] = useState<{
+    raw: string;
+    recipe: GflRecipe;
+  } | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -73,6 +90,39 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
+
+  // Gently sniff clipboard for a `#r=` or `.gfl.json` recipe when opening the modal (never auto-applying without confirmation).
+  useEffect(() => {
+    let active = true;
+    if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
+      return;
+    }
+    navigator.clipboard
+      .readText()
+      .then((clip) => {
+        if (!active) return;
+        const trimmed = clip.trim();
+        if (
+          !trimmed ||
+          trimmed.length > 24_576 ||
+          (!trimmed.includes("r=") && !trimmed.includes('"distro_id"'))
+        ) {
+          return;
+        }
+        try {
+          const parsed = importRecipeTextOrShare(trimmed, catalog);
+          setClipboardCandidate({ raw: trimmed, recipe: parsed });
+        } catch {
+          // Ignore non-recipe clipboard text silently.
+        }
+      })
+      .catch(() => {
+        // Ignore clipboard permission denial silently.
+      });
+    return () => {
+      active = false;
+    };
+  }, [catalog]);
 
   useEffect(() => {
     if (tab !== "export") return;
@@ -106,13 +156,20 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     ) {
       return `${window.location.origin}${window.location.pathname}${shareCode}`;
     }
-    return shareCode;
+    return `${CANONICAL_RECIPE_WEB_BASE}${shareCode}`;
   };
 
   const handleCopyLink = async () => {
     if (!exportData) return;
     await copyTextToClipboard(buildCopyableShareValue(exportData.share_code));
     setCopiedKind("link");
+    window.setTimeout(() => setCopiedKind(null), 2000);
+  };
+
+  const handleCopyRawCode = async () => {
+    if (!exportData) return;
+    await copyTextToClipboard(exportData.share_code);
+    setCopiedKind("raw");
     window.setTimeout(() => setCopiedKind(null), 2000);
   };
 
@@ -144,6 +201,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     setImportSuccessMsg(null);
     try {
       await importRecipeFromInput(raw);
+      setClipboardCandidate(null);
       setImportSuccessMsg(t.recipes.importSuccess);
     } catch (err: unknown) {
       setImportError(err instanceof Error ? err.message : String(err));
@@ -177,7 +235,10 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
         <div className="px-5 py-3.5 border-b border-white/[0.07] flex items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 id={titleId} className="text-[15px] font-semibold text-zinc-100">
+              <h2
+                id={titleId}
+                className="text-[15px] font-semibold text-zinc-100"
+              >
                 {t.recipes.modalTitle}
               </h2>
               <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -198,6 +259,44 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {/* Clipboard Bridge Banner (solves cold-start `#r=` sharing in WeChat / Discord / Tauri) */}
+        {clipboardCandidate && (
+          <div className="px-5 py-2.5 bg-emerald-500/[0.09] border-b border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="inline-flex items-center gap-2 text-emerald-200 min-w-0">
+              <ClipboardPaste className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="truncate">
+                {t.recipes.clipboardDetectedPrefix}{" "}
+                <strong className="text-zinc-100">
+                  {clipboardCandidate.recipe.name ||
+                    clipboardCandidate.recipe.distro_id}
+                </strong>
+              </span>
+            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={importing}
+                onClick={() => {
+                  setTab("import");
+                  setImportText(clipboardCandidate.raw);
+                  void applyImportPayload(clipboardCandidate.raw);
+                }}
+                className="h-7 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer"
+              >
+                {t.recipes.clipboardImportBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => setClipboardCandidate(null)}
+                aria-label={t.recipes.bannerDismiss}
+                className="p-1 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Tabs */}
         <div className="px-5 pt-2 border-b border-white/[0.07] flex items-center gap-3 bg-surface-0">
@@ -287,7 +386,11 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                     id="recipe-share-code"
                     type="text"
                     readOnly
-                    value={exportData?.share_code ?? ""}
+                    value={
+                      exportData
+                        ? buildCopyableShareValue(exportData.share_code)
+                        : ""
+                    }
                     onFocus={(e) => e.currentTarget.select()}
                     className="flex-1 min-w-0 h-9 rounded-md bg-surface-3 border border-white/[0.08] px-3 text-xs font-mono text-emerald-300 select-text"
                   />
@@ -307,6 +410,21 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                         <Copy className="w-3.5 h-3.5" />
                         <span>{t.recipes.copyShareLink}</span>
                       </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!exportData}
+                    onClick={() => void handleCopyRawCode()}
+                    className="h-9 px-3 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] disabled:opacity-40 border border-white/[0.09] text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+                  >
+                    {copiedKind === "raw" ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>{t.recipes.copiedRawCode}</span>
+                      </>
+                    ) : (
+                      <span>{t.recipes.copyRawCode}</span>
                     )}
                   </button>
                 </div>
@@ -401,9 +519,24 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
               )}
 
               {importSuccessMsg && (
-                <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/35 p-3 flex items-start gap-2 text-xs text-emerald-200">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                  <span>{importSuccessMsg}</span>
+                <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/35 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-emerald-200">
+                  <div className="flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                    <span>{importSuccessMsg}</span>
+                  </div>
+                  {[...plainPassword].length < 4 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        jumpToField("account", "gfl-input-password");
+                        onClose();
+                      }}
+                      className="h-8 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      <span>{t.recipes.jumpToPasswordBtn}</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               )}
 

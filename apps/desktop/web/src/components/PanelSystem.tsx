@@ -8,6 +8,7 @@ import {
   Keyboard,
   LayoutPanelTop,
   ShieldCheck,
+  Terminal,
   Type,
 } from "lucide-react";
 import { pickI18n } from "../i18n";
@@ -50,14 +51,12 @@ function MiniDesktopWireframe({
           selected ? "border-emerald-500/45" : "border-white/[0.08]"
         }`}
       >
-        {/* Top bar for Ubuntu GNOME when not in Windows-like bottom panel mode */}
         {family === "ubuntu" && (
           <div className="absolute inset-x-0 top-0 h-1.5 bg-white/[0.08] flex items-center justify-center">
             <span className="w-3 h-0.5 rounded-full bg-zinc-400/60" />
           </div>
         )}
 
-        {/* Mock app window */}
         <div
           className={`absolute rounded-[3px] bg-surface-2 border border-white/[0.09] transition-all duration-200 ${
             isBottomTaskbar
@@ -71,7 +70,6 @@ function MiniDesktopWireframe({
           </div>
         </div>
 
-        {/* Dynamic Dock / Taskbar */}
         <div
           className={`absolute transition-all duration-200 flex items-center ${
             isBottomTaskbar
@@ -345,6 +343,13 @@ export function PanelSystem() {
             onChange={(v) => setExperience({ gaming_ready: v })}
           />
           <ExperienceToggleCard
+            icon={<Terminal className="w-4 h-4" />}
+            title={t.step1.devToolchain}
+            desc={t.step1.devToolchainDesc}
+            checked={Boolean(experience.dev_toolchain)}
+            onChange={(v) => setExperience({ dev_toolchain: v })}
+          />
+          <ExperienceToggleCard
             icon={<Type className="w-4 h-4" />}
             title={t.step1.cjkFonts}
             desc={t.step1.cjkFontsDesc}
@@ -353,7 +358,7 @@ export function PanelSystem() {
           />
 
           {/* Wayland-native Input Method Preset */}
-          <div className="rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col justify-between gap-2">
+          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
               <Keyboard className="w-4 h-4 text-zinc-400 shrink-0" />
               <label htmlFor="gfl-select-ime">{t.step1.imeLabel}</label>
@@ -364,7 +369,7 @@ export function PanelSystem() {
               onChange={(e) =>
                 setExperience({ ime_preset: e.target.value as ImePreset })
               }
-              className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+              className="sm:w-80 h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
             >
               <option value="none">{t.step1.imes.none}</option>
               <option value="pinyin">{t.step1.imes.pinyin}</option>

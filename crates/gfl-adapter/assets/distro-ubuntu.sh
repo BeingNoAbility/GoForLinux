@@ -155,13 +155,22 @@ gfl_codecs() {
 }
 
 gfl_gpu_drivers() {
+    local unit
     if ! gfl_has_nvidia; then
         gfl_log "no NVIDIA GPU detected; open-source drivers are already in place"
         return 0
     fi
     # ubuntu-drivers installs the recommended driver with Secure-Boot-signed modules.
     command -v ubuntu-drivers >/dev/null 2>&1 || gfl_pm_install ubuntu-drivers-common || return 1
-    ubuntu-drivers install >>"$GFL_LOG" 2>&1
+    ubuntu-drivers install >>"$GFL_LOG" 2>&1 || return 1
+    if command -v systemctl >/dev/null 2>&1; then
+        for unit in nvidia-suspend.service nvidia-hibernate.service nvidia-resume.service; do
+            if [ -e "/lib/systemd/system/$unit" ] || [ -e "/usr/lib/systemd/system/$unit" ]; then
+                systemctl enable "$unit" >>"$GFL_LOG" 2>&1 || true
+            fi
+        done
+    fi
+    return 0
 }
 
 gfl_enable_i386() {
@@ -180,10 +189,33 @@ gfl_preseed_steam() {
     done
 }
 
+# Unlock Variable Refresh Rate (FreeSync / G-Sync Compatible) & fractional scaling in GNOME Mutter.
+gfl_distro_gaming_offline() {
+    [ -z "${GFL_ROOT_PREFIX:-}" ] || return 0
+    gfl_dconf_write 25-goforlinux-gaming "[org/gnome/mutter]
+experimental-features=['variable-refresh-rate', 'scale-monitor-framebuffer']" || true
+    return 0
+}
+
 gfl_gaming() {
     gfl_enable_i386 || return 1
     gfl_pm_install gamemode mesa-vulkan-drivers mesa-vulkan-drivers:i386 libvulkan1:i386 || return 1
-    gfl_pm_install_each mangohud || true
+    gfl_pm_install_each mangohud steam-devices || true
+    return 0
+}
+
+gfl_dev_toolchain() {
+    gfl_pm_install build-essential git curl wget cmake pkg-config python3-venv python3-pip || return 1
+    gfl_pm_install_each ripgrep tmux fonts-jetbrains-mono || true
+    return 0
+}
+
+gfl_ssh_server() {
+    gfl_pm_install openssh-server || return 1
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl enable ssh.service >>"$GFL_LOG" 2>&1 ||
+            systemctl enable sshd.service >>"$GFL_LOG" 2>&1 || true
+    fi
     return 0
 }
 
@@ -222,7 +254,7 @@ gfl_native_apps() {
 
 gfl_flatpak_base() {
     gfl_pm_install flatpak || return 1
-    gfl_pm_install_each gnome-software-plugin-flatpak || true
+    gfl_pm_install_each gnome-software-plugin-flatpak libnotify-bin || true
     return 0
 }
 

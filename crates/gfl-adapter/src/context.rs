@@ -1,5 +1,5 @@
 //! Distro-independent provisioning context: resolved mirrors and software, plus the
-//! files installed into the target system (`/usr/local/lib/goforlinux/...`).
+//! files installed into the target system (`/usr/local/lib/goforlinux/...` and `/usr/local/bin/...`).
 
 use gfl_schema::{
     AppInstaller, DistroFamily, DistroSpec, ProxyMode, RegionProfile, RemoteCatalog,
@@ -16,6 +16,8 @@ pub const LIB_SH: &str = include_str!("../assets/lib.sh");
 pub const PROVISION_SH: &str = include_str!("../assets/provision.sh");
 pub const DISTRO_UBUNTU_SH: &str = include_str!("../assets/distro-ubuntu.sh");
 pub const DISTRO_FEDORA_SH: &str = include_str!("../assets/distro-fedora.sh");
+pub const DOCTOR_SH: &str = include_str!("../assets/gfl-doctor.sh");
+pub const NTFS_STEAM_SH: &str = include_str!("../assets/gfl-ntfs-steam-helper.sh");
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
 pub const FLATHUB_REPO: &str = include_str!("../assets/flathub.flatpakrepo");
 
@@ -159,7 +161,9 @@ impl ProvisionContext {
             .flag("GFL_AUTO_GPU", x.auto_gpu_driver)
             .flag("GFL_GAMING", self.gaming())
             .flag("GFL_WINDOWS_LIKE", x.windows_like_desktop)
+            .flag("GFL_DEV_TOOLCHAIN", x.dev_toolchain)
             .flag("GFL_AUTOLOGIN", i.identity.auto_login)
+            .flag("GFL_SSH_SERVER", i.identity.enable_ssh_server)
             .flag(
                 "GFL_DUALBOOT_SAFE",
                 i.target.safety_mode == gfl_schema::SafetyMode::InteractiveStorage,
@@ -170,6 +174,7 @@ impl ProvisionContext {
                 "GFL_DNF_OVERRIDE",
                 !matches!(i.localization.region_profile, RegionProfile::Global),
             )
+            .array("GFL_SSH_KEYS", &i.identity.ssh_authorized_keys)
             .array("GFL_PKG_MIRRORS", &self.pkg_mirrors)
             .array("GFL_RPMFUSION_MIRRORS", &self.rpmfusion_mirrors)
             .array("GFL_FLATHUB_MIRRORS", &self.flathub_mirrors);
@@ -251,6 +256,8 @@ impl ProvisionContext {
                 FLATHUB_REPO,
                 0o644,
             ),
+            InstalledFile::new("/usr/local/bin/gfl-doctor", DOCTOR_SH, 0o755),
+            InstalledFile::new("/usr/local/bin/gfl-ntfs-steam-helper", NTFS_STEAM_SH, 0o755),
         ];
         if let Some(w) = &self.intent.network.wifi {
             files.push(InstalledFile::new(
@@ -288,6 +295,9 @@ impl ProvisionContext {
              * Try Live Desktop           - test Linux without changing anything on this PC.\n\
              * Full Unattended Wipe       - only present if you enabled it; ERASES THE DISK.\n\
              {wifi_note}\n\
+             Post-install utilities on your new Linux system:\n\
+             - gfl-doctor                 : one-command health check for drivers, dual-boot & apps\n\
+             - gfl-ntfs-steam-helper      : link Steam Proton prefixes safely for Windows NTFS drives\n\n\
              Files in this folder:\n\
              - seed/, seed-wipe/ or ks-*.cfg + updates-*.img : unattended installer configuration\n\
              - intent.redacted.json                          : your choices, secrets removed\n",

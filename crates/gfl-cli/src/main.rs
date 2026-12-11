@@ -22,8 +22,9 @@ use gfl_download::{
 use gfl_mirror::{ProbeConfig, build_client, rank_pool};
 use gfl_platform_win::{native_disk_service, native_host_service, verify_disk_identity};
 use gfl_schema::{
-    AppInstaller, GflRecipe, MirrorPool, RegionProfile, RemoteCatalog, UserIntent, VOLUME_LABEL,
-    hash_password_sha512, region_tags,
+    AppInstaller, ExperienceConfig, GflRecipe, IdentityConfig, LocalizationConfig, MirrorPool,
+    RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig, UserIntent,
+    VOLUME_LABEL, hash_password_sha512, region_tags,
 };
 use gfl_usb::{
     UsbLayout, analyze, build_virtual_usb, export_ventoy_bundle, export_vm_seed_iso, preflight_iso,
@@ -153,6 +154,39 @@ enum Command {
         /// Plain-text password (omit to read one line from stdin).
         #[arg(long)]
         password: Option<String>,
+    },
+    /// Initialize a valid `UserIntent` JSON from host defaults and an optional `.gfl.json` / `#r=` recipe.
+    InitIntent {
+        /// Optional recipe file path, inline JSON, or `#r=<base64url>` share link to apply.
+        #[arg(long)]
+        recipe: Option<String>,
+        /// Target distribution ID (overrides recipe or defaults to `ubuntu-26.04-lts-desktop`).
+        #[arg(long)]
+        distro: Option<String>,
+        /// Primary administrator username.
+        #[arg(long, default_value = "linux")]
+        user: String,
+        /// Display name (defaults to `--user`).
+        #[arg(long)]
+        display_name: Option<String>,
+        /// Machine hostname (defaults to `<user>-pc`).
+        #[arg(long)]
+        hostname: Option<String>,
+        /// Plain-text password to hash via salted SHA-512 (`$6$...`); omit to read one line from stdin.
+        #[arg(long)]
+        password: Option<String>,
+        /// Optional path(s) to OpenSSH public key `.pub` file(s) (repeatable, local-only).
+        #[arg(long = "ssh-key")]
+        ssh_keys: Vec<PathBuf>,
+        /// Enable `openssh-server` (`sshd`) on the installed system.
+        #[arg(long)]
+        enable_ssh_server: bool,
+        /// Enable the developer compiler & CLI toolchain (`git`, C/C++, Python, `ripgrep`, `tmux`, JetBrains Mono).
+        #[arg(long)]
+        dev_toolchain: bool,
+        /// Output file path for the generated `intent.json`.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Validate an intent JSON and render all unattended files + preview grub.cfg into a directory.
     Generate {
@@ -655,6 +689,92 @@ async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), CliError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_initialized_intent(
+    cat: &RemoteCatalog,
+    recipe_arg: Option<&str>,
+    distro_override: Option<&str>,
+    user: &str,
+    display_name: Option<&str>,
+    hostname: Option<&str>,
+    plain_password: &str,
+    ssh_authorized_keys: Vec<String>,
+    enable_ssh_server: bool,
+    dev_toolchain: bool,
+) -> Result<UserIntent, CliError> {
+    let host = native_host_service().detect_host_defaults();
+    let password_sha512 = hash_password_sha512(plain_password)?;
+    let clean_user = user.trim();
+    let derived_host = format!(
+        "{}-pc",
+        clean_user.trim_start_matches('_').replace('_', "-")
+    );
+    let mut intent = UserIntent {
+        schema_version: gfl_schema::SCHEMA_VERSION,
+        target: TargetConfig {
+            distro_id: "ubuntu-26.04-lts-desktop".to_string(),
+            safety_mode: SafetyMode::InteractiveStorage,
+            include_live_entry: true,
+        },
+        identity: IdentityConfig {
+            display_name: display_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(clean_user)
+                .to_string(),
+            username: clean_user.to_string(),
+            password_sha512,
+            hostname: hostname
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&derived_host)
+                .to_string(),
+            auto_login: true,
+            ssh_authorized_keys,
+            enable_ssh_server,
+        },
+        localization: LocalizationConfig {
+            locale: host.posix_locale,
+            timezone: host.timezone,
+            keyboard_layout: host.keyboard_layout,
+            keyboard_variant: host.keyboard_variant,
+            region_profile: host.region_profile,
+        },
+        network: Default::default(),
+        mirrors: Default::default(),
+        experience: ExperienceConfig {
+            windows_like_desktop: true,
+            ..ExperienceConfig::for_region(host.region_profile)
+        },
+        software: SoftwareSelection {
+            preset_ids: vec!["everyday".to_string()],
+            curated_ids: Vec::new(),
+            flatpak_ids: Vec::new(),
+        },
+        output: Default::default(),
+    };
+
+    if let Some(raw_recipe) = recipe_arg {
+        let parsed = parse_recipe_arg(raw_recipe, cat)?;
+        parsed.apply_to_intent(&mut intent);
+    }
+    if let Some(d) = distro_override {
+        cat.distro(d)?;
+        intent.target.distro_id = d.to_string();
+    }
+    if dev_toolchain {
+        intent.experience.dev_toolchain = true;
+    }
+    if let Err(errs) = intent.validate() {
+        return Err(CliError::Validation(
+            errs.into_iter()
+                .next()
+                .expect("non-empty validation errors"),
+        ));
+    }
+    Ok(intent)
+}
+
 fn safe_join_rel(root: &Path, rel: &str) -> Result<PathBuf, CliError> {
     let bad = rel.is_empty()
         || rel.starts_with('/')
@@ -870,6 +990,62 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 }
             };
             println!("{}", hash_password_sha512(&plain)?);
+        }
+        Command::InitIntent {
+            recipe,
+            distro,
+            user,
+            display_name,
+            hostname,
+            password,
+            ssh_keys,
+            enable_ssh_server,
+            dev_toolchain,
+            out,
+        } => {
+            let plain = match password {
+                Some(p) => p,
+                None => {
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    buf.trim_end_matches(['\r', '\n']).to_string()
+                }
+            };
+            let mut ssh_authorized_keys = Vec::new();
+            for kp in ssh_keys {
+                let raw = std::fs::read_to_string(&kp)?;
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                        ssh_authorized_keys.push(trimmed.to_string());
+                    }
+                }
+            }
+            let intent = build_initialized_intent(
+                &cat,
+                recipe.as_deref(),
+                distro.as_deref(),
+                &user,
+                display_name.as_deref(),
+                hostname.as_deref(),
+                &plain,
+                ssh_authorized_keys,
+                enable_ssh_server,
+                dev_toolchain,
+            )?;
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let rendered = serde_json::to_string_pretty(&intent)?;
+            std::fs::write(&out, format!("{rendered}\n"))?;
+            println!(
+                "Initialized intent (distro={}, user={}@{}, ssh_keys={}) -> {}",
+                intent.target.distro_id,
+                intent.identity.username,
+                intent.identity.hostname,
+                intent.identity.ssh_authorized_keys.len(),
+                out.display()
+            );
         }
         Command::Generate { intent, out } => {
             let intent = load_intent(&intent)?;
@@ -1187,10 +1363,7 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use gfl_catalog::BUNDLED_CATALOG_JSON;
-    use gfl_schema::{
-        ExperienceConfig, IdentityConfig, LocalizationConfig, MirrorSelection, SafetyMode,
-        SoftwareSelection, TargetConfig,
-    };
+    use gfl_schema::MirrorSelection;
 
     fn sample_intent() -> UserIntent {
         UserIntent {
@@ -1206,6 +1379,8 @@ mod tests {
                 password_sha512: hash_password_sha512("correct-horse-battery").unwrap(),
                 hostname: "alex-linux".to_string(),
                 auto_login: false,
+                ssh_authorized_keys: Vec::new(),
+                enable_ssh_server: false,
             },
             localization: LocalizationConfig {
                 locale: "en_US.UTF-8".to_string(),
@@ -1353,5 +1528,37 @@ mod tests {
             Some("application/vnd.debian.binary-package"),
             b"!<arch>\ndebian-binary"
         ));
+    }
+
+    #[test]
+    fn init_intent_overlays_recipe_and_validates_ssh_keys_and_dev_toolchain() {
+        let cat = bundled_catalog();
+        let base = sample_intent();
+        let exported = GflRecipe::from_intent(&base, Some("Lab Workstation".into()), None);
+        let share = format!("#r={}", exported.to_share_code().unwrap());
+
+        let intent = build_initialized_intent(
+            &cat,
+            Some(&share),
+            None,
+            "student",
+            Some("Lab Student"),
+            Some("lab-node-01"),
+            "cs101-password",
+            vec![
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ta@lab"
+                    .to_string(),
+            ],
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(intent.target.distro_id, "fedora-kde-45");
+        assert_eq!(intent.target.safety_mode, SafetyMode::InteractiveStorage);
+        assert_eq!(intent.identity.username, "student");
+        assert_eq!(intent.identity.hostname, "lab-node-01");
+        assert!(intent.identity.enable_ssh_server);
+        assert_eq!(intent.identity.ssh_authorized_keys.len(), 1);
+        assert!(intent.experience.dev_toolchain);
     }
 }

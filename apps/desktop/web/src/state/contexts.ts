@@ -78,6 +78,10 @@ export interface IntentConfigContextValue {
   hostnameTouched: boolean;
   autoLogin: boolean;
   setAutoLogin: (v: boolean) => void;
+  sshKeysInput: string;
+  setSshKeysInput: (v: string) => void;
+  enableSshServer: boolean;
+  setEnableSshServer: (v: boolean) => void;
 
   localization: LocalizationConfig;
   setLocalization: (patch: Partial<LocalizationConfig>) => void;

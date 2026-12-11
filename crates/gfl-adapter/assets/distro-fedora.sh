@@ -216,7 +216,7 @@ gfl_gpu_drivers() {
         gfl_log "no NVIDIA GPU detected; Mesa drivers are already in place"
         return 0
     fi
-    local sb_state root_prefix=${GFL_ROOT_PREFIX:-} doc_dir app_dir guide desktop_entry home desktop_dir
+    local sb_state root_prefix=${GFL_ROOT_PREFIX:-} doc_dir app_dir bin_dir guide helper desktop_entry home desktop_dir
     sb_state=$(gfl_secure_boot_state)
     case "$sb_state" in
     unknown)
@@ -231,38 +231,112 @@ gfl_gpu_drivers() {
     enabled)
         doc_dir="$root_prefix/usr/share/goforlinux"
         app_dir="$root_prefix/usr/share/applications"
+        bin_dir="$root_prefix/usr/local/bin"
         guide="$doc_dir/NVIDIA-SECURE-BOOT.txt"
-        mkdir -p "$doc_dir" "$app_dir"
+        helper="$bin_dir/gfl-setup-nvidia-mok"
+        mkdir -p "$doc_dir" "$app_dir" "$bin_dir"
         cat >"$guide" <<'EOF'
 GoForLinux detected an NVIDIA GPU with UEFI Secure Boot enabled.
+检测到本机配备 NVIDIA 独立显卡且主板开启了 UEFI Secure Boot。
 
-The proprietary NVIDIA driver was NOT installed automatically yet, because Fedora
-compiles the NVIDIA kernel module locally (akmod-nvidia) and UEFI Secure Boot blocks
-unsigned kernel modules until you enroll a local Machine Owner Key (MOK).
-
+Why wasn't the driver installed silently? / 为什么没有静默硬装驱动？
+Fedora compiles the NVIDIA kernel module locally (akmod-nvidia), and UEFI Secure Boot
+blocks unsigned kernel modules until you enroll a local Machine Owner Key (MOK).
 Your PC is currently running safely with the built-in open-source driver.
 
-To enable the proprietary NVIDIA driver with Secure Boot kept ON:
-  1. Open Konsole and install the MOK signing tools:
-       sudo dnf install kmodtool akmods mokutil openssl
-       sudo kmodgenca -a
-       sudo mokutil --import /etc/pki/akmods/certs/public_key.der
-  2. Reboot and select "Enroll MOK" -> "Continue" -> "Yes" in the blue MokManager screen.
-  3. After booting back into Fedora, install the NVIDIA driver:
-       sudo dnf install akmod-nvidia xorg-x11-drv-nvidia-cuda
+One-click interactive wizard / 一键交互配置向导：
+  Run `gfl-setup-nvidia-mok` in Konsole (or double-click the desktop shortcut).
+
+Manual steps / 手动步骤：
+  1. sudo dnf install -y kmodtool akmods mokutil openssl
+     sudo kmodgenca -a
+     sudo mokutil --import /etc/pki/akmods/certs/public_key.der
+  2. Reboot -> select "Enroll MOK" -> "Continue" -> "Yes" -> enter the password you set.
+  3. After rebooting into Fedora:
+     sudo dnf install -y akmod-nvidia xorg-x11-drv-nvidia-cuda
 
 Official step-by-step guides:
   https://rpmfusion.org/Howto/Secure%20Boot
   https://rpmfusion.org/Howto/NVIDIA
 EOF
         chmod 0644 "$guide"
+
+        cat >"$helper" <<'EOF'
+#!/usr/bin/env bash
+# GoForLinux interactive Fedora NVIDIA + Secure Boot MOK enrollment wizard.
+set -euo pipefail
+
+if [ "${EUID:-$(id -u)}" -ne 0 ]; then
+    exec pkexec /usr/bin/bash "$0" "$@"
+fi
+
+GFL_LIB_DIR=/usr/local/lib/goforlinux
+if [ -r "$GFL_LIB_DIR/gfl.env" ]; then
+    # shellcheck source=/dev/null
+    . "$GFL_LIB_DIR/gfl.env"
+    # shellcheck source=/dev/null
+    . "$GFL_LIB_DIR/lib.sh"
+    # shellcheck source=/dev/null
+    . "$GFL_LIB_DIR/distro-fedora.sh"
+    gfl_apply_proxy
+fi
+
+echo "============================================================"
+echo " GoForLinux — Fedora NVIDIA + Secure Boot MOK Setup Wizard"
+echo "============================================================"
+echo " [EN] Step 1: Generating local akmods signing key & queuing MOK enrollment."
+echo " [中] 第 1 步：自动安装签名工具、启用 RPM Fusion 源并生成本机内核模块签名密钥。"
+echo
+
+if declare -F gfl_rpmfusion >/dev/null 2>&1; then
+    gfl_rpmfusion || true
+fi
+dnf -y install kmodtool akmods mokutil openssl
+
+CERT=/etc/pki/akmods/certs/public_key.der
+if [ ! -f "$CERT" ]; then
+    kmodgenca -a
+fi
+
+if mokutil --test-key "$CERT" 2>/dev/null | grep -qi 'already enrolled'; then
+    echo " [OK] MOK signing key is already enrolled in UEFI firmware!"
+    echo " [中] 检测到本机主板已成功注册 MOK 密钥，正在安装 NVIDIA 闭源驱动 (akmod-nvidia)..."
+    dnf -y install akmod-nvidia xorg-x11-drv-nvidia-cuda
+    echo
+    echo " [OK] Driver installed! Wait ~2 minutes for akmods build, then reboot."
+    read -r -p "Press Enter to close / 按回车键退出..." _ || true
+    exit 0
+fi
+
+echo
+echo " [EN] Next, set a simple one-time password (e.g. 8 digits). After rebooting,"
+echo "      choose 'Enroll MOK' -> 'Continue' -> 'Yes' on the blue screen and type it once."
+echo " [中] 请在下方输入一个简单的一次性 8 位密码（输入时不显示星号）："
+echo "      稍后重启电脑出现蓝色 MokManager 界面时，依次选择 Enroll MOK -> Continue -> Yes 并输入该密码。"
+echo
+mokutil --import "$CERT"
+
+echo
+echo " [EN] Installing akmod-nvidia now so your signed module builds automatically..."
+echo " [中] 正在预装 akmod-nvidia 驱动包并签名编译，完成后重启完成蓝屏Enroll MOK即可生效..."
+dnf -y install akmod-nvidia xorg-x11-drv-nvidia-cuda
+akmods --force || true
+
+echo
+echo " [OK] Ready! Reboot your PC now and complete 'Enroll MOK' at startup."
+read -r -p "Press Enter to close / 按回车键退出..." _ || true
+EOF
+        chmod 0755 "$helper"
+
         desktop_entry="[Desktop Entry]
 Type=Application
 Name=Setup NVIDIA Driver (Secure Boot Guide)
-Comment=Step-by-step MOK enrollment guide for installing NVIDIA drivers on Fedora with Secure Boot
-Exec=xdg-open /usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt
+Name[zh_CN]=一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)
+Comment=Interactive MOK enrollment wizard for installing NVIDIA drivers on Fedora with Secure Boot
+Comment[zh_CN]=在不关闭主板 Secure Boot 的前提下引导注册 MOK 密钥并安装 NVIDIA 独显驱动
+Exec=/usr/local/bin/gfl-setup-nvidia-mok
 Icon=dialog-information
-Terminal=false
+Terminal=true
 Categories=System;Settings;"
         printf '%s\n' "$desktop_entry" >"$app_dir/goforlinux-nvidia-sb.desktop"
         chmod 0644 "$app_dir/goforlinux-nvidia-sb.desktop"
@@ -274,15 +348,36 @@ Categories=System;Settings;"
             chmod 0755 "$desktop_dir/goforlinux-nvidia-sb.desktop"
             chown "$GFL_USERNAME:" "$desktop_dir" "$desktop_dir/goforlinux-nvidia-sb.desktop" 2>/dev/null || true
         fi
-        gfl_log "NVIDIA + Secure Boot enabled: wrote guide ($guide) and launcher ($app_dir/goforlinux-nvidia-sb.desktop)"
+        gfl_log "NVIDIA + Secure Boot enabled: wrote guide ($guide), wizard ($helper), and launcher ($app_dir/goforlinux-nvidia-sb.desktop)"
         return 0
         ;;
     esac
     return 1
 }
 
+# KDE Plasma 6 Wayland supports Adaptive Sync / VRR natively in Display Configuration.
+gfl_distro_gaming_offline() {
+    return 0
+}
+
 gfl_gaming() {
-    gfl_pm_install gamemode mangohud vulkan-loader.i686 mesa-vulkan-drivers.i686
+    gfl_pm_install gamemode mangohud vulkan-loader.i686 mesa-vulkan-drivers.i686 || return 1
+    gfl_pm_install_each steam-devices || true
+    return 0
+}
+
+gfl_dev_toolchain() {
+    gfl_pm_install gcc gcc-c++ make git curl wget cmake pkgconf-pkg-config python3-pip || return 1
+    gfl_pm_install_each ripgrep tmux jetbrains-mono-fonts || true
+    return 0
+}
+
+gfl_ssh_server() {
+    gfl_pm_install openssh-server || return 1
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl enable sshd.service >>"$GFL_LOG" 2>&1 || true
+    fi
+    return 0
 }
 
 gfl_native_apps() {
@@ -319,7 +414,9 @@ gfl_native_apps() {
 }
 
 gfl_flatpak_base() {
-    command -v flatpak >/dev/null 2>&1 || gfl_pm_install flatpak
+    command -v flatpak >/dev/null 2>&1 || gfl_pm_install flatpak || return 1
+    gfl_pm_install_each libnotify || true
+    return 0
 }
 
 # Fedora KDE already ships a bottom taskbar + start menu; nothing to change.

@@ -33,6 +33,7 @@ import {
 import {
   RESERVED_USERNAMES,
   evaluateWorkbenchReadiness,
+  parseSshAuthorizedKeysInput,
   type WorkbenchSection,
 } from "../lib/validation";
 import type {
@@ -257,6 +258,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [preferredAutoLogin, setPreferredAutoLogin] = useState<boolean>(
     initialSaved?.preferredAutoLogin ?? true,
   );
+  const [sshKeysInput, setSshKeysInputState] = useState<string>("");
+  const [enableSshServer, setEnableSshServerState] = useState<boolean>(false);
 
   const [localization, setLocalizationState] = useState<LocalizationConfig>(
     initialSaved?.localization ?? {
@@ -935,6 +938,25 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setPreferredAutoLogin(v);
   }, []);
 
+  const setSshKeysInput = useCallback(
+    (v: string) => {
+      if (isBusyRef.current) return;
+      setSshKeysInputState(v);
+      setBackendErrors((prev) => {
+        if (!("identity.ssh_authorized_keys" in prev)) return prev;
+        const copy = { ...prev };
+        delete copy["identity.ssh_authorized_keys"];
+        return copy;
+      });
+    },
+    [],
+  );
+
+  const setEnableSshServer = useCallback((v: boolean) => {
+    if (isBusyRef.current) return;
+    setEnableSshServerState(v);
+  }, []);
+
   const clearBackendError = useCallback((field: string) => {
     setBackendErrors((prev) => {
       if (!(field in prev)) return prev;
@@ -1392,6 +1414,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const parsedSshKeys = useMemo(
+    () => parseSshAuthorizedKeysInput(sshKeysInput),
+    [sshKeysInput],
+  );
+
   const readiness = useMemo(() => {
     const v = t.step2.validation;
     const rm = t.flashExtras.readinessMsgs;
@@ -1411,6 +1438,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         isoInspection,
         skipLocalChecksum,
         copyIsoToVentoy,
+        sshAuthorizedKeys: parsedSshKeys,
       },
       {
         displayName: v.displayName,
@@ -1425,6 +1453,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         proxyEmpty: v.proxyEmpty,
         proxyInvalidUrl: (u) => `${v.proxyInvalidUrl}\`${u}\``,
         noProxyInvalid: v.noProxyInvalid,
+        sshKeyInvalid: t.accountExtras.sshKeyInvalid,
         passwordPending: rm.passwordPending,
         usbTargetMissing: rm.usbTargetMissing,
         outputPathMissing: rm.outputPathMissing,
@@ -1442,7 +1471,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     localization.timezone,
     output,
     outputPath,
+    parsedSshKeys,
     plainPassword,
+    t.accountExtras.sshKeyInvalid,
     proxy,
     skipLocalChecksum,
     t.flashExtras.readinessMsgs,
@@ -1497,6 +1528,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           password_sha512,
           hostname: hostname.trim(),
           auto_login: autoLogin,
+          ...(parsedSshKeys.length > 0
+            ? { ssh_authorized_keys: parsedSshKeys }
+            : {}),
+          ...(enableSshServer ? { enable_ssh_server: true } : {}),
         },
         localization: {
           ...localization,
@@ -1525,6 +1560,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [
       autoLogin,
       displayName,
+      enableSshServer,
       distroId,
       experience,
       hostname,
@@ -1532,6 +1568,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       localization,
       mirrors,
       output,
+      parsedSshKeys,
       proxy,
       safetyMode,
       software.curated_ids,
@@ -1611,6 +1648,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setHostnameState("alex-pc");
     setHostnameTouched(false);
     setPreferredAutoLogin(true);
+    setSshKeysInputState("");
+    setEnableSshServerState(false);
     const nextRegion = hostInfo?.region_profile ?? "global";
     const nextTz = hostInfo?.timezone ?? "America/Los_Angeles";
     setLocalizationState({
@@ -1836,6 +1875,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       hostnameTouched,
       autoLogin,
       setAutoLogin,
+      sshKeysInput,
+      setSshKeysInput,
+      enableSshServer,
+      setEnableSshServer,
       localization,
       setLocalization,
       switchRegion,
@@ -1894,6 +1937,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       dismissRegionPrunedNotice,
       displayName,
       distroId,
+      enableSshServer,
       experience,
       exportCurrentRecipe,
       hostname,
@@ -1931,8 +1975,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setPlainPassword,
       setVentoyImagePath,
       setProxy,
+      setEnableSshServer,
       setSafetyMode,
+      setSshKeysInput,
       setUsername,
+      sshKeysInput,
       setWifi,
       software,
       submitAttempted,

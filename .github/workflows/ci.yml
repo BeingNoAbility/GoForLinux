@@ -49,6 +49,25 @@ jobs:
       - name: Run full Rust test suite (Linux)
         run: cargo test --workspace
 
+  qemu-uefi-secure-boot:
+    name: QEMU + OVMF Microsoft UEFI Secure Boot Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install QEMU, OVMF Secure Boot firmware & Microsoft-signed shim/GRUB
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            grub-efi-amd64-signed ovmf qemu-system-x86 shim-signed
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Boot pure-Rust GPT+FAT32 UEFI USB image under OVMF Microsoft Secure Boot
+        run: cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
+
   frontend:
     name: Desktop Wizard Frontend (TypeScript + Vite)
     runs-on: ubuntu-latest
