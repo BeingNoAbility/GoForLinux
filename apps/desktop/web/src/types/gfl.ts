@@ -1,0 +1,386 @@
+import type { GflRecipe } from "../lib/recipe";
+
+export type { GflRecipe };
+
+export type SafetyMode = "interactive_storage" | "full_wipe_unattended";
+export type RegionProfile = "global" | "cn" | "jp" | "kr";
+export type WifiSecurity = "open" | "wpa_psk" | "wpa3_sae";
+export type ProxyMode = "none" | "manual";
+export type ImePreset = "none" | "pinyin" | "mozc" | "hangul";
+export type OutputMode =
+  | "usb_uefi"
+  | "virtual_usb_image"
+  | "vm_seed"
+  | "ventoy_bundle";
+export type IsoSourceKind = "download" | "local";
+export type DistroFamily = "ubuntu" | "fedora";
+export type UsbLayout = "single_fat32" | "dual_esp_iso9660";
+
+export type FirmwareMode = "uefi" | "legacy_bios" | "unknown";
+export type GpuVendor = "nvidia" | "amd" | "intel" | "other";
+
+export interface DetectedGpu {
+  name: string;
+  vendor: GpuVendor;
+  pnp_id: string | null;
+}
+
+export type WifiSupportLevel =
+  | "supported"
+  | "needs_tethering_or_dongle"
+  | "unsupported_no_driver";
+
+export interface DetectedWifiAdapter {
+  name: string;
+  pnp_id: string | null;
+  support: WifiSupportLevel;
+}
+
+export type AdvisorySeverity = "info" | "warning" | "blocker";
+
+export type AdvisoryCode =
+  | "legacy_bios_detected"
+  | "intel_rst_vmd_active"
+  | "nvidia_secure_boot"
+  | "fast_startup_enabled"
+  | "bit_locker_enabled"
+  | "unsupported_wifi_chipset";
+
+export interface PreflightAdvisory {
+  code: AdvisoryCode;
+  severity: AdvisorySeverity;
+  title: string;
+  detail: string;
+  recommended_distro_id: string | null;
+}
+
+export interface HostPreflightReport {
+  firmware: FirmwareMode;
+  secure_boot: boolean | null;
+  gpus: DetectedGpu[];
+  intel_rst_vmd_active: boolean;
+  fast_startup_enabled: boolean | null;
+  bitlocker_active: boolean | null;
+  wifi_adapters: DetectedWifiAdapter[];
+  advisories: PreflightAdvisory[];
+}
+
+export interface RestoreUsbRequest {
+  disk_id: string;
+  label?: string | null;
+  allow_fixed_usb: boolean;
+  expected_disk_size?: number | null;
+  expected_disk_serial?: string | null;
+}
+
+export interface RestoredUsb {
+  disk_id: string;
+  mount_root: string;
+  filesystem: string;
+  volume_label: string;
+  size_bytes: number;
+}
+
+export interface RecipeExportResponse {
+  recipe: GflRecipe;
+  json: string;
+  share_code: string;
+}
+
+export interface TargetConfig {
+  distro_id: string;
+  safety_mode: SafetyMode;
+  include_live_entry: boolean;
+}
+
+export interface IdentityConfig {
+  display_name: string;
+  username: string;
+  password_sha512: string;
+  hostname: string;
+  auto_login: boolean;
+}
+
+export interface LocalizationConfig {
+  locale: string;
+  timezone: string;
+  keyboard_layout: string;
+  keyboard_variant: string | null;
+  region_profile: RegionProfile;
+}
+
+export interface WifiConfig {
+  ssid: string;
+  psk: string | null;
+  security?: WifiSecurity;
+  hidden: boolean;
+  inherited_from_windows: boolean;
+}
+
+export interface ProxyConfig {
+  mode: ProxyMode;
+  http_url: string | null;
+  https_url: string | null;
+  no_proxy: string;
+}
+
+export interface NetworkConfig {
+  wifi: WifiConfig | null;
+  proxy: ProxyConfig;
+}
+
+export interface MirrorSelection {
+  iso: string[];
+  pkg: string[];
+  rpmfusion: string[];
+  flathub: string[];
+}
+
+export interface ExperienceConfig {
+  ime_preset: ImePreset;
+  cjk_font_tuning: boolean;
+  auto_gpu_driver: boolean;
+  multimedia_codecs: boolean;
+  gaming_ready: boolean;
+  windows_like_desktop: boolean;
+}
+
+export interface SoftwareSelection {
+  preset_ids: string[];
+  curated_ids: string[];
+  flatpak_ids: string[];
+}
+
+export interface IsoSource {
+  kind: IsoSourceKind;
+  local_path: string | null;
+}
+
+export interface OutputConfig {
+  mode: OutputMode;
+  iso_source: IsoSource;
+  target_disk_id: string | null;
+}
+
+export interface UserIntent {
+  schema_version: number;
+  target: TargetConfig;
+  identity: IdentityConfig;
+  localization: LocalizationConfig;
+  network: NetworkConfig;
+  mirrors: MirrorSelection;
+  experience: ExperienceConfig;
+  software: SoftwareSelection;
+  output: OutputConfig;
+}
+
+export interface IsoSpec {
+  filename: string;
+  size_bytes: number;
+  sha256?: string | null;
+  checksum_url: string;
+  relative_path: string;
+}
+
+export interface DistroPools {
+  iso: string;
+  pkg: string;
+  rpmfusion?: string | null;
+  flathub: string;
+}
+
+export interface DistroSpec {
+  id: string;
+  family: DistroFamily;
+  adapter: string;
+  name: string;
+  version: string;
+  codename?: string | null;
+  arch: string;
+  scene_badge_i18n: Record<string, string>;
+  summary_i18n: Record<string, string>;
+  iso: IsoSpec;
+  pools: DistroPools;
+}
+
+export interface MirrorEntry {
+  id: string;
+  name: string;
+  regions: string[];
+  base_url: string;
+  official?: boolean;
+}
+
+export interface MirrorPool {
+  kind: "iso" | "apt" | "dnf" | "rpmfusion" | "flathub";
+  probe_path: string;
+  mirrors: MirrorEntry[];
+}
+
+export interface CuratedPreset {
+  id: string;
+  name_i18n: Record<string, string>;
+  description_i18n: Record<string, string>;
+  regions: string[];
+  enables_gaming_ready?: boolean;
+  curated_ids: string[];
+  flatpak_ids: string[];
+}
+
+export interface CuratedApp {
+  id: string;
+  name: string;
+  category: string;
+  regions: string[];
+  description_i18n: Record<string, string>;
+  installers: Record<string, unknown>;
+}
+
+export interface RemoteCatalog {
+  schema_version: number;
+  generated_at: string;
+  distros: DistroSpec[];
+  mirror_pools: Record<string, MirrorPool>;
+  curated_presets: CuratedPreset[];
+  curated_apps: CuratedApp[];
+}
+
+export interface CatalogResponse {
+  catalog: RemoteCatalog;
+  source: string;
+  warnings: string[];
+}
+
+export interface HostInfoResponse {
+  os_locale: string;
+  posix_locale: string;
+  timezone: string;
+  keyboard_layout: string;
+  keyboard_variant: string | null;
+  region_profile: RegionProfile;
+  host_os: string;
+  supports_usb_flashing: boolean;
+  supports_wifi_import: boolean;
+}
+
+export interface PhysicalDisk {
+  disk_number: number;
+  disk_id: string;
+  model: string;
+  serial: string | null;
+  size_bytes: number;
+  bus: "usb" | "sata" | "nvme" | "scsi" | "virtual" | { other: number };
+  removable: boolean;
+  is_system_disk: boolean;
+}
+
+export interface MirrorProbeResult {
+  mirror_id: string;
+  name: string;
+  base_url: string;
+  official: boolean;
+  reachable: boolean;
+  http_status?: number | null;
+  ttfb_ms: number | null;
+  throughput_kbps: number | null;
+  score: number;
+  error: string | null;
+}
+
+export interface MirrorSpeedReport {
+  pool_id: string;
+  region_tags: string[];
+  tested_at: number;
+  results: MirrorProbeResult[];
+  ordered_fallback_urls: string[];
+}
+
+export interface SpeedtestBundle {
+  distro_id: string;
+  iso: MirrorSpeedReport;
+  pkg: MirrorSpeedReport;
+  flathub: MirrorSpeedReport;
+  rpmfusion: MirrorSpeedReport | null;
+}
+
+export interface FlathubAppCard {
+  app_id: string;
+  name: string;
+  summary: string;
+  icon_url: string | null;
+  category?: string | null;
+  developer?: string | null;
+  verified: boolean;
+  installs_last_month?: number | null;
+  is_free_license?: boolean | null;
+}
+
+export interface FieldValidationError {
+  field: string;
+  reason: string;
+}
+
+export interface PayloadPreview {
+  adapter_id: string;
+  distro_id: string;
+  volume_label: string;
+  overlay_paths: string[];
+  grub_cfg_preview: string;
+  primary_manifest_path: string;
+  primary_manifest_preview: string;
+}
+
+export interface IsoInspectResult {
+  path: string;
+  volume_label: string;
+  file_count: number;
+  total_file_bytes: number;
+  has_uefi_x64_loader: boolean;
+  oversized_files: string[];
+  usb_layout?: UsbLayout | null;
+  layout_valid: boolean;
+  layout_error: string | null;
+  sha256: string | null;
+  expected_sha256: string | null;
+  checksum_matched: boolean | null;
+}
+
+export interface BuildRequest {
+  intent: UserIntent;
+  output_path?: string | null;
+  allow_fixed_usb: boolean;
+  expected_disk_size?: number | null;
+  expected_disk_serial?: string | null;
+  skip_local_checksum: boolean;
+}
+
+export interface BuildResult {
+  mode: OutputMode;
+  output_location: string;
+  files_written: number;
+  bytes_written: number;
+  sha256_verified: string | null;
+  usb_layout?: UsbLayout | null;
+  summary: string;
+}
+
+export type PipelineEvent =
+  | { phase: "resolving_checksum"; distro_id: string }
+  | {
+      phase: "downloading_iso";
+      mirror_url: string;
+      downloaded_bytes: number;
+      total_bytes: number;
+    }
+  | { phase: "mirror_switched"; failed_url: string; reason: string }
+  | { phase: "verifying_checksum"; path: string }
+  | { phase: "checksum_verified"; sha256: string }
+  | { phase: "generating_payload"; adapter_id: string }
+  | { phase: "formatting_usb"; disk_id: string }
+  | {
+      phase: "writing_files";
+      current_file: string;
+      bytes_done: number;
+      bytes_total: number;
+    }
+  | { phase: "completed"; result: BuildResult };

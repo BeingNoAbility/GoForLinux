@@ -1,0 +1,310 @@
+export const en = {
+  brandSub: "Plain-English Linux Pre-Configured USB & VM Wizard",
+  demoBadge: "Browser Preview Engine",
+  regionLabel: "Network Region",
+  regions: {
+    global: "Global (Default)",
+    cn: "Mainland China",
+    jp: "Japan (Preview · EN UI)",
+    kr: "Korea (Preview · EN UI)",
+  },
+  steps: {
+    system: "1. Choose System",
+    setup: "2. Account & Network",
+    apps: "3. Ready-Made Apps",
+    flash: "4. Create Boot Media",
+  },
+  nav: {
+    back: "Back",
+    next: "Continue",
+    previewConfig: "Inspect Generated Configs",
+  },
+  recipes: {
+    button: "Recipes & Share",
+    bannerPrefix: "Active Recipe:",
+    bannerMeta:
+      "Safe Mode enforced · Personal account, password & Wi-Fi remain local",
+    bannerAppsSuffix: "apps/bundles",
+    bannerDismiss: "Dismiss",
+    modalTitle: "Setup Recipes — Share or Import Pre-Configured Builds",
+    modalSubtitle:
+      "Recipes share only your Linux distro, region, desktop tweaks, and app list. Account names, passwords, Wi-Fi keys, proxies, and disk-wipe settings are stripped automatically.",
+    zeroSecretsBadge: "Zero Secrets · Safe Mode Enforced",
+    tabExport: "Share Current Setup",
+    tabImport: "Import Recipe",
+    nameLabel: "Recipe Name (optional)",
+    namePlaceholder: "e.g. Creator & Steam Workstation",
+    descLabel: "Short Note (optional)",
+    descPlaceholder:
+      "e.g. Ubuntu 26.04 LTS with NVIDIA, Pinyin & Flathub essentials",
+    shareCodeLabel: "Compact Share Link / Code (#r=)",
+    copyShareLink: "Copy #r= Share Link",
+    copiedShareLink: "Copied to Clipboard!",
+    downloadJson: "Download .gfl.json",
+    copyJson: "Copy JSON",
+    copiedJson: "JSON Copied!",
+    uploadFileBtn: "Open .gfl.json File...",
+    importInputLabel:
+      "Or paste a #r=... share link, URL, or .gfl.json content",
+    importPlaceholder:
+      'Paste #r=eyJzY2hlbWFfdmVyc2lvbiI6MS... or { "schema_version": 1, ... }',
+    applyBtn: "Validate & Apply Recipe",
+    applying: "Validating...",
+    importSuccess:
+      "Recipe applied! Safe Mode is enforced; review your local account & network details in Step 2 whenever ready.",
+    close: "Close",
+  },
+  preflight: {
+    step1Title: "Host Hardware Readiness Scan",
+    step4Title: "Pre-Flight Dual-Boot & Hardware Checklist",
+    step4Subtitle:
+      "Detected on this PC — review these items if you plan to install or dual-boot Linux on this machine.",
+    firmwareUefi: "UEFI Firmware",
+    firmwareLegacy: "Legacy BIOS",
+    firmwareUnknown: "Firmware Unknown",
+    secureBootOn: "Secure Boot: ON",
+    secureBootOff: "Secure Boot: OFF",
+    wifiReady: "Wi-Fi Driver Ready",
+    allClear: "No dual-boot or firmware blockers detected on this host.",
+    severity: {
+      info: "Tip",
+      warning: "Action Advised",
+      blocker: "Blocker",
+    },
+    switchToPrefix: "Switch to",
+    advisoryCopy: {
+      legacy_bios_detected: {
+        title: "Legacy BIOS Mode Detected (Non-UEFI)",
+        detail:
+          "Direct UEFI USB sticks require UEFI boot mode. Switch your motherboard firmware to UEFI mode, or choose the Ventoy Auto-Install Bundle output mode for Legacy BIOS PCs.",
+      },
+      intel_rst_vmd_active: {
+        title: "Intel RST / VMD Storage Controller Is Active",
+        detail:
+          "Linux installers cannot see NVMe SSDs hidden behind Intel RST/VMD RAID mode. Switch SATA/NVMe mode to AHCI (or disable VMD) in BIOS after setting Windows safeboot so both OSes boot cleanly.",
+      },
+      nvidia_secure_boot: {
+        title: "NVIDIA GPU + UEFI Secure Boot Enabled",
+        detail:
+          "Ubuntu 26.04 LTS ships Canonical-signed NVIDIA kernel modules that load out-of-the-box under Secure Boot. Fedora KDE skips unsigned NVIDIA modules while Secure Boot is on unless you enroll a MOK key.",
+      },
+      fast_startup_enabled: {
+        title: "Windows Fast Startup (Hybrid Hibernation) Is Enabled",
+        detail:
+          "Before dual-booting alongside Windows, disable Fast Startup in Control Panel -> Power Options (or hold Shift while clicking Shut down) so Windows unlocks shared NTFS partitions and Wi-Fi/Bluetooth firmware.",
+      },
+      bit_locker_enabled: {
+        title: "BitLocker Drive Encryption Is Active on C:",
+        detail:
+          "Save your 48-digit BitLocker recovery key to your Microsoft account or a separate note before resizing Windows partitions or changing UEFI boot order.",
+      },
+      unsupported_wifi_chipset: {
+        title: "Wi-Fi Adapter May Need USB Tethering or Ethernet During Setup",
+        detail:
+          "One or more detected wireless chipsets lack an in-tree Linux kernel driver. Keep USB phone tethering or an Ethernet cable handy during first boot so extra drivers and apps can download.",
+      },
+    },
+  },
+  usbRestore: {
+    button: "Restore Full Capacity (exFAT/FAT32)",
+    restoring: "Restoring USB...",
+    modalTitle: "Restore USB Drive to Full Capacity?",
+    modalBody:
+      "All Linux boot/ISO partitions on the selected USB stick will be erased and reformatted into a single full-capacity drive (exFAT for >32 GiB drives, FAT32 for <=32 GiB) for normal everyday use.",
+    labelInput: "Volume Label (A–Z, 0–9, _, - · max 11)",
+    confirmBtn: "Erase & Restore Full Capacity",
+    cancelBtn: "Cancel",
+    successTitle: "USB Drive Restored to Full Capacity",
+  },
+  step1: {
+    title: "Pick the Linux desktop that fits how you use your PC",
+    subtitle:
+      "Official Microsoft-signed UEFI Secure Boot loaders are preserved byte-for-byte. Every choice you make here is pre-installed automatically.",
+    isoSize: "Official ISO",
+    arch: "Architecture",
+    experienceTitle: "Out-of-the-Box Desktop Experience",
+    windowsLike: "Familiar bottom taskbar & minimize-on-click",
+    windowsLikeDesc:
+      "Configures Ubuntu Dock like Windows 11 (Fedora KDE already uses this layout natively).",
+    autoGpu: "Auto-detect & install NVIDIA / AMD graphics drivers",
+    autoGpuDesc:
+      "Detects GPUs on the target PC via lspci and skips unsigned drivers safely if Secure Boot blocks them.",
+    codecs: "Play MP4 / H.264 / HEVC videos & music out of the box",
+    codecsDesc:
+      "Installs multimedia codecs without getting stuck on interactive font EULA prompts.",
+    gamingReady: "PC Gaming Ready (32-bit Vulkan, GameMode, MangoHud)",
+    gamingReadyDesc:
+      "Prepares everything Steam Proton needs to run Windows games smoothly.",
+    cjkFonts: "Crisp CJK fonts (Noto Sans / Serif CJK)",
+    cjkFontsDesc:
+      "Prevents tofu boxes and blurry glyphs when browsing Chinese, Japanese, or Korean content.",
+    imeLabel: "Non-Latin Input Method (Wayland-native)",
+    imes: {
+      none: "None (Latin / European keyboards)",
+      pinyin: "Simplified Chinese — Pinyin (IBus / Fcitx 5)",
+      mozc: "Japanese — Mozc (IBus / Fcitx 5)",
+      hangul: "Korean — Hangul (IBus / Fcitx 5)",
+    },
+  },
+  step2: {
+    title: "Your Linux Account, Language & Network",
+    subtitle:
+      "Your password is hashed locally using salted SHA-512 crypt ($6$) before touching any config file. Plain-text passwords are never saved.",
+    accountCard: "Primary User Account",
+    displayName: "Full Name",
+    username: "Linux Username",
+    password: "Password (min 4 chars)",
+    hostname: "Computer Name (Hostname)",
+    autoLogin: "Log in automatically on startup (disabled in Full-Wipe mode)",
+    localeCard: "Language, Timezone & Keyboard",
+    locale: "System Language",
+    timezone: "Timezone (IANA)",
+    keyboard: "Keyboard Layout (XKB)",
+    keyboardVariant: "Variant (optional, e.g. nodeadkeys, intl)",
+    wifiCard: "Pre-Seed Wi-Fi (Optional)",
+    wifiDesc:
+      "Connects automatically during installation and first boot so apps and drivers finish before you even reach the desktop.",
+    importWifi: "Import Current Windows Wi-Fi",
+    importingWifi: "Reading WLAN Profile...",
+    noActiveWifi: "No active Wi-Fi connection detected on this machine.",
+    clearWifi: "Clear Wi-Fi",
+    ssid: "Wi-Fi Network Name (SSID)",
+    wifiSecurity: "Security",
+    wifiSecOptions: {
+      wpa_psk: "WPA2 / WPA3 Transition",
+      wpa3_sae: "WPA3-Personal (SAE / 6 GHz)",
+      open: "Open (No Password)",
+    },
+    wifiPsk: "Wi-Fi Password",
+    wifiHidden: "Hidden network (non-broadcast SSID)",
+    wifiUsbNote:
+      "Security notice: When Wi-Fi is pre-seeded, the passphrase is stored inside the USB installer config (0600 on Linux). Wipe or keep your USB stick private.",
+    mirrorCard: "Smart Mirror Speed Test & Proxy",
+    mirrorDesc:
+      "Concurrently tests ISO, system package, RPM Fusion, and Flathub mirrors with automatic official fallback.",
+    runSpeedtest: "Test Fastest Mirrors",
+    testingMirrors: "Probing Mirrors...",
+    fastestMirror: "Fastest",
+    officialFallback: "Official fallback",
+    poolIso: "ISO",
+    poolPkg: "System Packages",
+    poolFlathub: "Flathub",
+    poolRpmfusion: "RPM Fusion",
+    proxyToggle: "Use manual HTTP / SOCKS5 proxy",
+    proxyHttp: "HTTP Proxy URL (e.g. http://192.168.1.2:7890)",
+    proxyHttps: "HTTPS Proxy URL (optional, defaults to HTTP proxy)",
+    noProxy: "Bypass proxy for (comma-separated hosts)",
+    validation: {
+      displayName: "Enter 1–64 characters without :, \", \\, $, or `",
+      usernameFormat:
+        "Lowercase letters, digits, `_` or `-` only (must start with a-z or `_`, max 32)",
+      usernameReserved: "Reserved system account name: ",
+      passwordShort: "Password must be at least 4 characters",
+      hostname:
+        "RFC 1123 hostname labels (letters, digits, `-`; cannot start or end with `-`)",
+      timezone: "Enter a valid IANA timezone (e.g. Europe/Berlin, Asia/Shanghai, UTC)",
+      keyboardVariant: "Letters, digits, `_` or `-` only (max 32)",
+      wifiSsid: "Wi-Fi SSID must be 1–32 UTF-8 bytes without control characters",
+      wifiPsk: "WPA/WPA3 passphrase must be 8–63 UTF-8 bytes or 64 hex digits",
+      proxyEmpty: "Provide at least an HTTP or HTTPS/SOCKS5 proxy URL",
+      proxyInvalidUrl: "Invalid proxy URL (expected http/https/socks5://host:port): ",
+      noProxyInvalid: "Comma-separated hosts only (no spaces or quotes)",
+    },
+  },
+  step3: {
+    title: "Pick Your Apps — Installed Before First Login",
+    subtitle:
+      "Native packages install during OS setup; Flathub apps install automatically before your first login screen with a strict time budget and desktop retry shortcut.",
+    presetsTitle: "One-Click Starter Bundles",
+    curatedTitle: "Verified Native Packages (Official Vendor / Distro Repos)",
+    flathubTitle: "Search 2,500+ Apps on Flathub",
+    searchPlaceholder: "Search Flathub (e.g. Firefox, Telegram, Krita, Spotify)...",
+    searching: "Searching...",
+    selectedTitle: "Selected App Queue",
+    noAppsSelected: "Clean minimal desktop — no extra third-party apps selected.",
+    verified: "Verified",
+  },
+  step4: {
+    title: "Safety Mode & Create Boot Media",
+    subtitle:
+      "Default Safe Mode automates everything except choosing which disk to install to — protecting dual-boot Windows drives from accidental erasure.",
+    safetyTitle: "Target PC Disk Safety Policy",
+    safeModeTitle: "Safe Pre-Configured Install (Recommended)",
+    safeModeDesc:
+      "Automates language, account, Wi-Fi, mirrors, drivers, and apps — stops ONLY at the disk picker so you confirm where Linux goes.",
+    wipeModeTitle: "Full Unattended Zero-Touch Wipe (Advanced — Erases Entire Disk)",
+    wipeModeDesc:
+      "Adds a clearly labeled boot entry that wipes a single-disk PC unattended (multi-disk PCs automatically fall back to interactive disk confirmation). Auto-login is disabled.",
+    includeLive: "Keep a 'Try Live Desktop (No Changes to This PC)' boot menu option",
+    outputTitle: "Output Destination",
+    modes: {
+      usb_uefi: "Bootable UEFI USB Stick (Adaptive FAT32 / Dual ESP + ISO 9660)",
+      virtual_usb_image: "Virtual UEFI Disk Image (.img for QEMU / dd)",
+      vm_seed: "Tiny VM Seed ISO (CIDATA / OEMDRV, ~1 MiB)",
+      ventoy_bundle: "Ventoy Auto-Install Bundle (Legacy BIOS Fallback)",
+    },
+    isoSourceTitle: "Official Linux ISO Source",
+    isoDownload: "Auto-download from fastest mirror & verify official SHA-256",
+    isoLocal: "Use an already downloaded official ISO file",
+    browseIso: "Choose ISO...",
+    inspectIso: "Verify SHA-256",
+    inspectingIso: "Checking...",
+    layoutReady: "Ready (UEFI x64 · Adaptive FAT32 / Dual-Partition)",
+    layoutSingleFat32: "Single-Partition UEFI FAT32 (< 4 GiB)",
+    layoutDualEsp: "Adaptive Dual-Partition (FAT32 ESP + ISO 9660 >= 4 GiB)",
+    shaVerified: "Official SHA-256 matched",
+    shaMismatch: "SHA-256 does NOT match official release!",
+    skipChecksumLabel:
+      "Allow custom / modified ISO (skip official SHA-256 check)",
+    usbPickerTitle: "Select Target USB Flash Drive",
+    refreshUsb: "Refresh Drives",
+    fixedUsbBadge: "Fixed USB SSD/HDD",
+    includeFixedUsb: "Show external USB SSDs / HDDs (use caution!)",
+    noUsbFound:
+      "No removable USB flash drives detected. Insert a >= 8 GB USB drive (or switch to Virtual UEFI Image / VM Seed ISO for testing).",
+    outputPathLabel: "Destination File / Folder Path",
+    browseOutput: "Browse...",
+    idleHint: "Volume label: GOFORLINUX · Signed Secure Boot shim/GRUB preserved",
+    startFlash: "Create Pre-Configured Boot Media",
+    building: "Building Boot Media...",
+    wipeModalTitle: "Enable Full Unattended Disk-Wipe Entry?",
+    wipeModalBody:
+      "When you boot a single-internal-disk PC from this USB and choose the 'ERASES ENTIRE DISK' menu entry, the installer will wipe that internal drive without further prompts (multi-disk PCs automatically pause at interactive disk confirmation to protect secondary drives). Type WIPE below to confirm.",
+    wipeConfirmPlaceholder: "Type WIPE to confirm",
+    cancel: "Cancel",
+    confirmWipe: "Enable Full-Wipe Option",
+    doneTitle: "Your GoForLinux Boot Media Is Ready!",
+    nextBootGuide:
+      "Plug the USB stick into your target PC, press the UEFI Boot Menu key at power-on (F12 on Dell/Lenovo, F11 on MSI/ASRock, F8 on ASUS, F9 on HP), and select 'GoForLinux: Safe Preconfigured Install'.",
+    nextFileGuide: {
+      virtual_usb_image:
+        "Attach this raw UEFI GPT disk image (.img) to a QEMU/KVM OVMF virtual machine (with a separate blank virtual target disk) or write it directly to a USB stick via dd.",
+      vm_seed:
+        "Mount this seed ISO (CIDATA / OEMDRV) as a secondary CD-ROM drive alongside the official Linux installer ISO in VMware, VirtualBox, Proxmox, or QEMU/KVM.",
+      ventoy_bundle:
+        "Copy the generated Ventoy folder contents (including ventoy/ventoy.json and gfl/) onto the main data partition of your Ventoy USB drive alongside the official Linux ISO.",
+    },
+    phases: {
+      generatingPayload: "Rendering unattended manifest",
+      resolvingChecksum: "Fetching official SHA-256 checksum",
+      downloadingIso: "Downloading official ISO from",
+      mirrorSwitched: "Switched mirror",
+      verifyingChecksum: "Verifying ISO SHA-256 integrity",
+      checksumVerified: "Official SHA-256 verified",
+      formattingUsb: "Formatting UEFI GPT (GOFORLINUX) on",
+      writingFiles: "Writing",
+    },
+  },
+  preview: {
+    title: "Generated Unattended Manifest & GRUB Menu Preview",
+    subtitle:
+      "Secrets are hashed ($6$), shell values are single-quoted, and official Secure Boot binaries remain untouched.",
+    tabManifest: "Unattended Manifest",
+    tabGrub: "UEFI GRUB Menu (grub.cfg)",
+    tabFiles: "Overlay File Tree",
+    rendering: "Rendering preview...",
+    close: "Close Preview",
+  },
+};
+
+export type Dictionary = typeof en;
