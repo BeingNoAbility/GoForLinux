@@ -38,6 +38,7 @@ pub struct AppState {
     pub build_lock: Mutex<()>,
     /// Atomic cancellation flag toggled by `cancel_build` to abort active ISO downloads or hashing.
     pub cancel_flag: Arc<AtomicBool>,
+    pub startup_recipe_consumed: AtomicBool,
     pub remote_catalog_url: Option<String>,
     pub trusted_public_keys: Vec<String>,
 }
@@ -93,6 +94,7 @@ impl AppState {
             catalog: Arc::new(RwLock::new(CatalogSnapshot::bundled())),
             build_lock: Mutex::new(()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            startup_recipe_consumed: AtomicBool::new(false),
             remote_catalog_url,
             trusted_public_keys,
         }
