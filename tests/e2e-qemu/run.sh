@@ -12,7 +12,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-WORK_DIR="$REPO_ROOT/tests/e2e-qemu/work"
+WORK_DIR="${GFL_QEMU_WORK_DIR:-$REPO_ROOT/tests/e2e-qemu/work}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 INTENT=""
 ISO=""
@@ -31,7 +32,8 @@ Usage: run.sh --intent <intent.json> --iso <official.iso> [options]
 Options:
   --intent <path>       UserIntent JSON fixture (required)
   --iso <path>          Official Ubuntu or Fedora ISO (required)
-  --no-secure-boot      Use standard OVMF_CODE_4M.fd instead of Microsoft Secure Boot keys
+  --secure-boot         Use OVMF Microsoft Secure Boot keys (default)
+  --no-secure-boot      Use standard OVMF without Secure Boot enforcement
   --ram <MB>            Guest memory in MiB (default: 4096)
   --cpus <N>            Guest vCPUs (default: 4)
   --disk-size <size>    Blank target disk size (default: 30G)
@@ -43,32 +45,72 @@ EOF
 
 while [ $# -gt 0 ]; do
     case "$1" in
-    --intent) INTENT=$2; shift 2 ;;
-    --iso) ISO=$2; shift 2 ;;
+    --intent) INTENT=${2:-}; shift 2 ;;
+    --iso) ISO=${2:-}; shift 2 ;;
+    --secure-boot) SECURE_BOOT=1; shift ;;
     --no-secure-boot) SECURE_BOOT=0; shift ;;
-    --ram) RAM_MB=$2; shift 2 ;;
-    --cpus) CPUS=$2; shift 2 ;;
-    --disk-size) DISK_SIZE=$2; shift 2 ;;
-    --vnc) VNC_DISPLAY=$2; shift 2 ;;
-    --timeout) TIMEOUT_SECS=$2; shift 2 ;;
+    --ram) RAM_MB=${2:-}; shift 2 ;;
+    --cpus) CPUS=${2:-}; shift 2 ;;
+    --disk-size) DISK_SIZE=${2:-}; shift 2 ;;
+    --vnc) VNC_DISPLAY=${2:-}; shift 2 ;;
+    --timeout) TIMEOUT_SECS=${2:-}; shift 2 ;;
     -h|--help) usage ;;
     *) echo "Unknown option: $1" >&2; usage ;;
     esac
 done
 
-[ -n "$INTENT" ] && [ -n "$ISO" ] || usage
+if [ -z "$INTENT" ] || [ -z "$ISO" ]; then
+    usage
+fi
 [ -f "$INTENT" ] || { echo "Intent not found: $INTENT" >&2; exit 1; }
 [ -f "$ISO" ] || { echo "ISO not found: $ISO" >&2; exit 1; }
 
+pick_first_existing() {
+    local candidate
+    for candidate in "$@"; do
+        if [ -f "$candidate" ]; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
 if [ "$SECURE_BOOT" = 1 ]; then
-    OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.ms.fd
-    OVMF_VARS_TMPL=/usr/share/OVMF/OVMF_VARS_4M.ms.fd
+    OVMF_CODE=$(pick_first_existing \
+        /usr/share/OVMF/OVMF_CODE_4M.ms.fd \
+        /usr/share/OVMF/OVMF_CODE.secboot.fd \
+        /usr/share/edk2/ovmf/OVMF_CODE.secboot.fd \
+        /usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd) || {
+        echo "Missing Secure Boot OVMF_CODE firmware (install ovmf / edk2-ovmf)" >&2
+        exit 1
+    }
+    OVMF_VARS_TMPL=$(pick_first_existing \
+        /usr/share/OVMF/OVMF_VARS_4M.ms.fd \
+        /usr/share/OVMF/OVMF_VARS.ms.fd \
+        /usr/share/edk2/ovmf/OVMF_VARS.secboot.fd \
+        /usr/share/edk2/x64/OVMF_VARS.4m.fd) || {
+        echo "Missing Secure Boot OVMF_VARS template" >&2
+        exit 1
+    }
 else
-    OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
-    OVMF_VARS_TMPL=/usr/share/OVMF/OVMF_VARS_4M.fd
+    OVMF_CODE=$(pick_first_existing \
+        /usr/share/OVMF/OVMF_CODE_4M.fd \
+        /usr/share/OVMF/OVMF_CODE.fd \
+        /usr/share/edk2/ovmf/OVMF_CODE.fd \
+        /usr/share/edk2/x64/OVMF_CODE.4m.fd) || {
+        echo "Missing OVMF_CODE firmware (install ovmf / edk2-ovmf)" >&2
+        exit 1
+    }
+    OVMF_VARS_TMPL=$(pick_first_existing \
+        /usr/share/OVMF/OVMF_VARS_4M.fd \
+        /usr/share/OVMF/OVMF_VARS.fd \
+        /usr/share/edk2/ovmf/OVMF_VARS.fd \
+        /usr/share/edk2/x64/OVMF_VARS.4m.fd) || {
+        echo "Missing OVMF_VARS template" >&2
+        exit 1
+    }
 fi
-[ -f "$OVMF_CODE" ] || { echo "Missing OVMF firmware: $OVMF_CODE" >&2; exit 1; }
-[ -f "$OVMF_VARS_TMPL" ] || { echo "Missing OVMF vars: $OVMF_VARS_TMPL" >&2; exit 1; }
 
 RUN_ID="$(basename "$INTENT" .json)-$(date +%Y%m%d-%H%M%S)"
 RUN_DIR="$WORK_DIR/$RUN_ID"
@@ -83,7 +125,7 @@ echo "==> Building GoForLinux CLI..."
 cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-cli --release
 
 echo "==> Building pure-Rust GPT+FAT32 UEFI virtual USB..."
-"$REPO_ROOT/target/release/gfl" build-virtual-usb \
+"$TARGET_DIR/release/gfl" build-virtual-usb \
     --intent "$INTENT" \
     --iso "$ISO" \
     --out "$USB_IMG"
@@ -127,7 +169,14 @@ fi
 
 echo "==> Launching QEMU (Secure Boot=$SECURE_BOOT)..."
 if [ "$TIMEOUT_SECS" -gt 0 ]; then
-    timeout "$TIMEOUT_SECS" qemu-system-x86_64 "${QEMU_ARGS[@]}" || true
+    set +e
+    timeout "$TIMEOUT_SECS" qemu-system-x86_64 "${QEMU_ARGS[@]}"
+    rc=$?
+    set -e
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+        echo "QEMU exited with error code $rc" >&2
+        exit "$rc"
+    fi
 else
     qemu-system-x86_64 "${QEMU_ARGS[@]}"
 fi
