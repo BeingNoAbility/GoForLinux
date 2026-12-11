@@ -2,10 +2,14 @@
 //!
 //! Turns an **untouched official ISO** + a [`GeneratedPayload`] into a bootable UEFI medium:
 //!
-//! - [`write_to_directory`]: populate an already formatted FAT32 volume (a USB stick
-//!   mounted by Windows as `E:\`, or any directory) — the production path on Windows.
-//! - [`build_virtual_usb`]: build a complete GPT + FAT32 disk image in user space
+//! - [`write_usb_device`]: stream GPT + adaptive [`UsbLayout`] (`SingleFat32` when all ISO files
+//!   are `< 4 GiB`, or `DualEspIso9660` with a `96 MiB` `GFLBOOT` FAT32 boot partition +
+//!   ISO 9660 Level 3 + Rock Ridge `GOFORLINUX` data partition when any file is `>= 4 GiB`)
+//!   directly into any `Read + Write + Seek` block device or image file through
+//!   [`AlignedSectorDevice`].
+//! - [`build_virtual_usb`]: build a complete GPT UEFI disk image in user space
 //!   (no root, no `mount`, no `mcopy`) — for QEMU/OVMF testing, CI and `dd`.
+//! - [`write_to_directory`]: populate an already mounted FAT32 volume (`< 4 GiB` ISOs only).
 //! - [`export_vm_seed_iso`] / [`export_ventoy_bundle`]: tiny alternatives that pair with
 //!   the official ISO in a hypervisor or on an existing Ventoy stick.
 //!
@@ -16,20 +20,51 @@ pub mod exporters;
 pub mod fat32;
 pub mod gpt;
 pub mod iso;
+pub mod iso9660;
 pub mod target;
 
 use std::fs::OpenOptions;
-use std::io::Read;
+use std::io::{Read, Seek, Write};
 use std::path::Path;
 
-use gfl_adapter::grub::render_grub_cfg;
+use gfl_adapter::grub::{extract_prefix_dir, parse_original, render_grub_cfg};
 use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
 use thiserror::Error;
 
 pub use exporters::{export_ventoy_bundle, export_vm_seed_iso};
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
-pub use target::{DirTarget, PartitionSlice, TargetFs};
+pub use iso9660::{ISO_SECTOR, ISO9660_MAX_EXTENT_BYTES, Iso9660Builder};
+pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
+
+/// Label of Partition 1 (`96 MiB` FAT32 UEFI boot volume) in [`UsbLayout::DualEspIso9660`].
+pub const DUAL_ESP_LABEL: &str = "GFLBOOT";
+/// Byte size of Partition 1 (`96 MiB` >= 65,525 clusters @ 1 sector/cluster: valid FAT32!).
+pub const DUAL_ESP_BYTES: u64 = 96 * 1024 * 1024;
+
+const MAX_ESP_BOOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_ESP_BOOT_TOTAL_BYTES: u64 = 80 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsbLayout {
+    /// GPT + single FAT32 partition (`GOFORLINUX`) when all ISO files are `< 4 GiB`.
+    SingleFat32,
+    /// GPT + 96 MiB FAT32 ESP (`GFLBOOT`) + streaming ISO 9660 Level 3 data partition (`GOFORLINUX`)
+    /// when the ISO contains any file `>= 4 GiB`.
+    DualEspIso9660,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UsbWriteOptions {
+    /// Optional cap on Partition 1 size in [`UsbLayout::SingleFat32`] (e.g. `32_000 MiB` on
+    /// 64 GB / 128 GB sticks for maximum Windows FAT32 compatibility and fast FAT table writes).
+    pub max_single_fat32_bytes: Option<u64>,
+    /// Optional explicit layout override (e.g. force `DualEspIso9660` during testing).
+    pub force_layout: Option<UsbLayout>,
+    /// Optional ISO 9660 Level 3 extent split threshold override (defaults to `ISO9660_MAX_EXTENT_BYTES`).
+    pub iso9660_max_extent_bytes: Option<u64>,
+}
 
 #[derive(Debug, Error)]
 pub enum UsbError {
@@ -53,12 +88,13 @@ pub struct WriteProgress {
 #[derive(Debug, Clone)]
 pub struct WriteReport {
     pub analysis: IsoAnalysis,
+    pub layout: UsbLayout,
     pub files_written: usize,
     pub bytes_written: u64,
     pub grub_cfgs_written: Vec<String>,
 }
 
-/// Overlay paths must be relative, forward-slash, without `..`.
+/// Overlay and host-directory paths must be relative, forward-slash, without `..`, `\`, or `:`.
 pub(crate) fn check_rel_path(p: &str) -> Result<(), UsbError> {
     let bad = p.is_empty()
         || p.starts_with('/')
@@ -72,24 +108,331 @@ pub(crate) fn check_rel_path(p: &str) -> Result<(), UsbError> {
     }
 }
 
+/// Structural POSIX relative path check for ISO 9660 + Rock Ridge trees (where `:` or `\` may
+/// legitimately appear in Rock Ridge POSIX filenames on Partition 2).
+fn check_posix_rel_path(p: &str) -> Result<(), UsbError> {
+    let bad = p.is_empty()
+        || p.starts_with('/')
+        || p.contains('\0')
+        || p.split('/').any(|c| c.is_empty() || c == "." || c == "..");
+    if bad {
+        Err(UsbError::UnsafePath(p.to_string()))
+    } else {
+        Ok(())
+    }
+}
+
+/// Returns `true` when every `/` component of `path` is legal on VFAT/FAT32
+/// (no `:*?"<>|\/`, no control chars `<= 0x1F`, no trailing space/dot, and `<= 255` UTF-16 units).
+fn is_vfat_safe_rel_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.split('/').all(|name| {
+            !name.is_empty()
+                && name != "."
+                && name != ".."
+                && !name.ends_with([' ', '.'])
+                && !name
+                    .chars()
+                    .any(|c| (c as u32) <= 0x1F || ":*?\"<>|\\/".contains(c))
+                && name.encode_utf16().count() <= 255
+        })
+}
+
 fn parent_of(p: &str) -> Option<&str> {
     p.rsplit_once('/').map(|(d, _)| d)
 }
 
-/// Reject ISOs we cannot put on a single FAT32 partition (with a clear reason).
-pub fn check_layout(a: &IsoAnalysis) -> Result<(), UsbError> {
+fn strip_grub_device_prefix(boot_path: &str) -> &str {
+    let s = boot_path.trim();
+    let without_dev = if let Some(after_paren) = s.strip_prefix('(')
+        && let Some((_, rest)) = after_paren.split_once(')')
+    {
+        rest
+    } else {
+        s
+    };
+    without_dev.trim_start_matches('/')
+}
+
+/// Automatically select [`UsbLayout::SingleFat32`] (`< 4 GiB` files) or
+/// [`UsbLayout::DualEspIso9660`] (`>= 4 GiB` files), rejecting non-UEFI or UDF-only ISOs.
+pub fn select_usb_layout(a: &IsoAnalysis) -> Result<UsbLayout, UsbError> {
     if !a.has_uefi_x64_loader {
+        if a.has_udf_descriptors {
+            return Err(UsbError::Layout(
+                "the ISO uses a UDF-only filesystem bridge with no ISO 9660 EFI/BOOT/BOOTX64.EFI tree".into(),
+            ));
+        }
         return Err(UsbError::Layout(
             "the ISO has no EFI/BOOT/BOOTX64.EFI (not UEFI-bootable on x86-64)".into(),
         ));
     }
-    if !a.oversized_files.is_empty() {
+    if a.oversized_files.is_empty() {
+        Ok(UsbLayout::SingleFat32)
+    } else {
+        Ok(UsbLayout::DualEspIso9660)
+    }
+}
+
+/// Verify that an ISO is UEFI-bootable on x86-64 (supports both `< 4 GiB` [`UsbLayout::SingleFat32`]
+/// and `>= 4 GiB` [`UsbLayout::DualEspIso9660`] layouts).
+pub fn check_layout(a: &IsoAnalysis) -> Result<(), UsbError> {
+    select_usb_layout(a).map(|_| ())
+}
+
+/// Reject ISOs that cannot be extracted onto a single mounted FAT32 directory (`>= 4 GiB` files).
+pub fn check_fat32_single_layout(a: &IsoAnalysis) -> Result<(), UsbError> {
+    if select_usb_layout(a)? != UsbLayout::SingleFat32 {
         return Err(UsbError::Layout(format!(
             "files of 4 GiB or more cannot live on FAT32 ({}); this ISO needs the dual-partition layout",
             a.oversized_files.join(", ")
         )));
     }
     Ok(())
+}
+
+/// Scan candidate GRUB config paths on the ISO and return the first config containing a
+/// parseable `linux` + `initrd` pair (handling Kiwi ISOs where `EFI/BOOT/grub.cfg` is a
+/// `configfile` redirect stub pointing to `boot/grub2/grub.cfg`), and verify that the
+/// resulting kernel and initrd files actually exist inside the ISO.
+#[derive(Clone)]
+struct GrubTargetPlan {
+    cfg_path: String,
+    actual_path: Option<String>,
+    original: Option<String>,
+}
+
+fn resolve_grub_source(
+    iso_path: &Path,
+    entries: &[IsoEntry],
+    payload: &GeneratedPayload,
+) -> Result<(Option<String>, Vec<GrubTargetPlan>), UsbError> {
+    let mut per_target = Vec::with_capacity(payload.boot_menu.grub_cfg_paths.len());
+    let mut best_parseable: Option<String> = None;
+
+    for cfg_path in &payload.boot_menu.grub_cfg_paths {
+        let actual = entries
+            .iter()
+            .find(|e| !e.is_dir && e.path.eq_ignore_ascii_case(cfg_path))
+            .map(|e| e.path.clone());
+        let original = iso::read_iso_file(iso_path, entries, cfg_path)?
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        if best_parseable.is_none()
+            && let Some(ref txt) = original
+            && parse_original(txt, payload.boot_menu.uses_triple_dash).is_some()
+        {
+            best_parseable = Some(txt.clone());
+        }
+        per_target.push(GrubTargetPlan {
+            cfg_path: cfg_path.clone(),
+            actual_path: actual,
+            original,
+        });
+    }
+
+    let parsed = best_parseable
+        .as_deref()
+        .and_then(|txt| parse_original(txt, payload.boot_menu.uses_triple_dash));
+    let (kernel, initrds): (String, Vec<String>) = match parsed {
+        Some(p) => (p.kernel, p.initrds),
+        None => (
+            payload.boot_menu.default_kernel.clone(),
+            vec![payload.boot_menu.default_initrd.clone()],
+        ),
+    };
+
+    let has_iso_file = |boot_path: &str| -> bool {
+        let rel = strip_grub_device_prefix(boot_path);
+        !rel.is_empty()
+            && entries
+                .iter()
+                .any(|e| !e.is_dir && e.path.eq_ignore_ascii_case(rel))
+    };
+    if !has_iso_file(&kernel) {
+        return Err(UsbError::Layout(format!(
+            "ISO does not contain expected kernel `{kernel}` for `{}` (did you select a local ISO for a different distribution?)",
+            payload.distro_id
+        )));
+    }
+    for initrd in &initrds {
+        if !has_iso_file(initrd) {
+            return Err(UsbError::Layout(format!(
+                "ISO does not contain expected initrd `{initrd}` for `{}`",
+                payload.distro_id
+            )));
+        }
+    }
+
+    Ok((best_parseable, per_target))
+}
+
+fn render_grub_outputs(
+    analysis: &IsoAnalysis,
+    payload: &GeneratedPayload,
+    best_grub_source: Option<&str>,
+    grub_plan: &[GrubTargetPlan],
+) -> Vec<(String, String)> {
+    let mut outputs = Vec::new();
+    for (
+        idx,
+        GrubTargetPlan {
+            cfg_path,
+            actual_path,
+            original,
+        },
+    ) in grub_plan.iter().enumerate()
+    {
+        if original.is_none() && idx > 0 {
+            continue; // secondary config (e.g. BIOS grub2) not present on this ISO
+        }
+        // If `EFI/BOOT/grub.cfg` is a Kiwi `configfile` stub without kernel lines, render it
+        // using `best_grub_source` (e.g. `boot/grub2/grub.cfg`) so UEFI GRUB boots directly.
+        let merged_with_stub_prefix: Option<String> = match (original, best_grub_source) {
+            (Some(stub), Some(best))
+                if parse_original(stub, payload.boot_menu.uses_triple_dash).is_none() =>
+            {
+                if let Some(p) = extract_prefix_dir(stub)
+                    && extract_prefix_dir(best).is_none()
+                {
+                    Some(format!("set prefix={p}\n{best}"))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let effective_orig = match original {
+            Some(txt) if parse_original(txt, payload.boot_menu.uses_triple_dash).is_some() => {
+                Some(txt.as_str())
+            }
+            _ => merged_with_stub_prefix
+                .as_deref()
+                .or(best_grub_source)
+                .or(original.as_deref()),
+        };
+        let rendered = render_grub_cfg(
+            &payload.boot_menu,
+            effective_orig,
+            Some(&analysis.volume_label),
+        );
+        let path = actual_path.clone().unwrap_or_else(|| cfg_path.clone());
+        outputs.push((path, rendered));
+    }
+    outputs
+}
+
+fn validate_tier0_efi_budget(
+    entries: &[IsoEntry],
+    grub_targets: &[String],
+) -> Result<(), UsbError> {
+    let mut efi_total = 0u64;
+    for e in entries {
+        let lower = e.path.to_ascii_lowercase();
+        if lower == "efi" || lower.starts_with("efi/") {
+            if !is_vfat_safe_rel_path(&e.path) {
+                return Err(UsbError::Layout(format!(
+                    "mandatory UEFI `EFI/` entry `{}` contains characters prohibited on FAT32",
+                    e.path
+                )));
+            }
+            if !e.is_dir && !grub_targets.contains(&lower) {
+                if e.size > MAX_ESP_BOOT_FILE_BYTES {
+                    return Err(UsbError::Layout(format!(
+                        "mandatory UEFI loader `{}` ({} bytes) exceeds {} MiB ESP single-file limit",
+                        e.path,
+                        e.size,
+                        MAX_ESP_BOOT_FILE_BYTES / (1024 * 1024)
+                    )));
+                }
+                efi_total = efi_total.saturating_add(e.size);
+                if efi_total > MAX_ESP_BOOT_TOTAL_BYTES {
+                    return Err(UsbError::Layout(format!(
+                        "mandatory UEFI `EFI/` files exceed {} MiB ESP capacity budget at `{}` ({} bytes)",
+                        MAX_ESP_BOOT_TOTAL_BYTES / (1024 * 1024),
+                        e.path,
+                        e.size
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn preflight_analyzed(
+    analysis: &IsoAnalysis,
+    entries: &[IsoEntry],
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    available_bytes: Option<u64>,
+    forced_layout: Option<UsbLayout>,
+) -> Result<(UsbLayout, Option<String>, Vec<GrubTargetPlan>), UsbError> {
+    let natural_layout = select_usb_layout(analysis)?;
+    let layout = forced_layout.unwrap_or(natural_layout);
+    if layout == UsbLayout::SingleFat32 && !analysis.oversized_files.is_empty() {
+        check_fat32_single_layout(analysis)?;
+    }
+    match layout {
+        UsbLayout::SingleFat32 => {
+            for e in entries {
+                check_rel_path(&e.path)?;
+            }
+        }
+        UsbLayout::DualEspIso9660 => {
+            for e in entries {
+                check_posix_rel_path(&e.path)?;
+            }
+            let grub_targets: Vec<String> = payload
+                .boot_menu
+                .grub_cfg_paths
+                .iter()
+                .map(|p| p.to_ascii_lowercase())
+                .collect();
+            validate_tier0_efi_budget(entries, &grub_targets)?;
+        }
+    }
+    for f in &payload.overlay_files {
+        check_rel_path(&f.path)?;
+    }
+    let (best_src, plan) = resolve_grub_source(iso_path, entries, payload)?;
+    let overlay_bytes: u64 = payload
+        .overlay_files
+        .iter()
+        .map(|f| f.contents.len() as u64)
+        .sum();
+    let required = image_size_for_layout(analysis, overlay_bytes, layout);
+    if let Some(avail) = available_bytes
+        && avail < required
+    {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        return Err(UsbError::Layout(format!(
+            "target USB capacity ({:.2} GiB) is smaller than required ({:.2} GiB) for this ISO",
+            avail as f64 / gib,
+            required as f64 / gib
+        )));
+    }
+    Ok((layout, best_src, plan))
+}
+
+/// Pre-flight an ISO + [`GeneratedPayload`] **before** erasing/formatting a physical USB drive.
+///
+/// Verifies UEFI x64 bootloader presence, safe relative paths, distro-matching kernel/initrd
+/// existence, and (when `available_bytes` is given) sufficient single- or dual-partition capacity.
+pub fn preflight_iso(
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    available_bytes: Option<u64>,
+) -> Result<IsoAnalysis, UsbError> {
+    let (analysis, entries) = analyze(iso_path)?;
+    let _ = preflight_analyzed(
+        &analysis,
+        &entries,
+        iso_path,
+        payload,
+        available_bytes,
+        None,
+    )?;
+    Ok(analysis)
 }
 
 /// Copy the ISO tree + overlay into `target` and write the regenerated GRUB configs.
@@ -101,13 +444,15 @@ pub fn populate<T: TargetFs>(
     payload: &GeneratedPayload,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<WriteReport, UsbError> {
-    check_layout(analysis)?;
+    let layout = select_usb_layout(analysis)?;
     for e in entries {
-        check_rel_path(&e.path)?;
+        check_posix_rel_path(&e.path)?;
     }
     for f in &payload.overlay_files {
         check_rel_path(&f.path)?;
     }
+    let (best_grub_source, grub_plan) = resolve_grub_source(iso_path, entries, payload)?;
+
     let grub_targets: Vec<String> = payload
         .boot_menu
         .grub_cfg_paths
@@ -132,7 +477,7 @@ pub fn populate<T: TargetFs>(
         }
         progress(WriteProgress {
             bytes_done: done,
-            bytes_total: total,
+            bytes_total: total.max(done),
             current: e.path.clone(),
         });
         let mut r = iso::IsoFileReader::open(iso_path, e)?;
@@ -150,45 +495,203 @@ pub fn populate<T: TargetFs>(
         files += 1;
     }
 
-    let mut grub_written = Vec::new();
-    for (idx, cfg_path) in payload.boot_menu.grub_cfg_paths.iter().enumerate() {
-        let actual = entries
-            .iter()
-            .find(|e| !e.is_dir && e.path.eq_ignore_ascii_case(cfg_path))
-            .map(|e| e.path.clone());
-        let original = iso::read_iso_file(iso_path, entries, cfg_path)?
-            .map(|b| String::from_utf8_lossy(&b).into_owned());
-        if original.is_none() && idx > 0 {
-            continue; // secondary config (e.g. BIOS grub2) not present on this ISO
-        }
-        let rendered = render_grub_cfg(
-            &payload.boot_menu,
-            original.as_deref(),
-            Some(&analysis.volume_label),
-        );
-        let path = actual.unwrap_or_else(|| cfg_path.clone());
+    let grub_outputs =
+        render_grub_outputs(analysis, payload, best_grub_source.as_deref(), &grub_plan);
+    let mut grub_written = Vec::with_capacity(grub_outputs.len());
+    for (path, rendered) in grub_outputs {
         if let Some(d) = parent_of(&path) {
             target.create_dir_all(d)?;
         }
         target.write_file(&path, &mut rendered.as_bytes(), rendered.len() as u64)?;
+        done += rendered.len() as u64;
         grub_written.push(path);
         files += 1;
     }
+
+    let final_total = total.max(done);
     progress(WriteProgress {
-        bytes_done: total,
-        bytes_total: total,
+        bytes_done: final_total,
+        bytes_total: final_total,
         current: String::new(),
     });
 
     Ok(WriteReport {
         analysis: analysis.clone(),
+        layout,
         files_written: files,
         bytes_written: done,
         grub_cfgs_written: grub_written,
     })
 }
 
-/// Production path: populate a mounted, freshly formatted FAT32 volume (e.g. `E:\`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EspBootTier {
+    /// Tier 0: `efi/**` — mandatory UEFI bootloaders (`BOOTX64.EFI`, `grubx64.efi`, etc.).
+    Tier0Efi,
+    /// Tier 1: `boot/grub/**` and `boot/grub2/**` — GRUB modules, fonts, and themes.
+    Tier1Grub,
+    /// Tier 2: other `boot/**` opportunistic small files if ESP space remains.
+    Tier2BootOther,
+}
+
+/// Populate Partition 1 (`GFLBOOT`, `96 MiB` FAT32) in [`UsbLayout::DualEspIso9660`]:
+/// copies Tier 0 (`efi/**` — mandatory UEFI loaders, failing closed if oversized),
+/// Tier 1 (`boot/grub/**` and `boot/grub2/**`), and Tier 2 (`boot/**` opportunistic small files,
+/// skipping VFAT-prohibited names since Partition 2's Rock Ridge ISO 9660 volume holds the
+/// authoritative `/boot` tree), plus `gfl/README.txt` + `gfl/intent.redacted.json` and all
+/// regenerated GRUB configs (which start with `search --no-floppy --set=root --label GOFORLINUX`).
+#[allow(clippy::too_many_arguments)]
+fn populate_dual_esp<W: Write + Seek>(
+    dev: &mut W,
+    part_offset: u64,
+    part_len: u64,
+    iso_path: &Path,
+    analysis: &IsoAnalysis,
+    entries: &[IsoEntry],
+    payload: &GeneratedPayload,
+    best_grub_source: Option<&str>,
+    grub_plan: &[GrubTargetPlan],
+) -> Result<(), UsbError> {
+    let mut esp = Fat32Builder::new(
+        dev,
+        part_offset,
+        part_len,
+        DUAL_ESP_LABEL,
+        &format!("{}:esp", payload.distro_id),
+    )?;
+
+    let grub_targets: Vec<String> = payload
+        .boot_menu
+        .grub_cfg_paths
+        .iter()
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+
+    validate_tier0_efi_budget(entries, &grub_targets)?;
+
+    for e in entries.iter().filter(|e| e.is_dir) {
+        let lower = e.path.to_ascii_lowercase();
+        let is_efi_dir = lower == "efi" || lower.starts_with("efi/");
+        let is_safe_boot_dir =
+            (lower == "boot" || lower.starts_with("boot/")) && is_vfat_safe_rel_path(&e.path);
+        if is_efi_dir || is_safe_boot_dir {
+            esp.create_dir_all(&e.path)?;
+        }
+    }
+
+    let classify_esp_tier = |e: &IsoEntry| -> Option<EspBootTier> {
+        if e.is_dir {
+            return None;
+        }
+        let lower = e.path.to_ascii_lowercase();
+        if grub_targets.contains(&lower) {
+            return None;
+        }
+        if lower.starts_with("efi/") {
+            Some(EspBootTier::Tier0Efi)
+        } else if lower.starts_with("boot/grub/") || lower.starts_with("boot/grub2/") {
+            Some(EspBootTier::Tier1Grub)
+        } else if lower.starts_with("boot/") {
+            Some(EspBootTier::Tier2BootOther)
+        } else {
+            None
+        }
+    };
+
+    // Tier 0 (`efi/**` — mandatory UEFI loaders): copied FIRST; fails closed if oversized.
+    let mut esp_used = 0u64;
+    for e in entries {
+        if classify_esp_tier(e) != Some(EspBootTier::Tier0Efi) {
+            continue;
+        }
+        if e.size > MAX_ESP_BOOT_FILE_BYTES {
+            return Err(UsbError::Layout(format!(
+                "mandatory UEFI loader `{}` ({} bytes) exceeds {} MiB ESP single-file limit",
+                e.path,
+                e.size,
+                MAX_ESP_BOOT_FILE_BYTES / (1024 * 1024)
+            )));
+        }
+        if esp_used.saturating_add(e.size) > MAX_ESP_BOOT_TOTAL_BYTES {
+            return Err(UsbError::Layout(format!(
+                "mandatory UEFI `EFI/` files exceed {} MiB ESP capacity budget at `{}` ({} bytes)",
+                MAX_ESP_BOOT_TOTAL_BYTES / (1024 * 1024),
+                e.path,
+                e.size
+            )));
+        }
+        if let Some(d) = parent_of(&e.path) {
+            esp.create_dir_all(d)?;
+        }
+        let mut r = iso::IsoFileReader::open(iso_path, e)?;
+        esp.write_file(&e.path, &mut r, e.size)?;
+        esp_used += e.size;
+    }
+
+    // Tier 1 (`boot/grub/**`, `boot/grub2/**`) then Tier 2 (`boot/**` opportunistic small files):
+    // skip files with VFAT-prohibited names or files that exceed remaining ESP budget.
+    for tier in [EspBootTier::Tier1Grub, EspBootTier::Tier2BootOther] {
+        for e in entries {
+            if classify_esp_tier(e) != Some(tier) {
+                continue;
+            }
+            if !is_vfat_safe_rel_path(&e.path) {
+                continue;
+            }
+            if e.size > MAX_ESP_BOOT_FILE_BYTES
+                || esp_used.saturating_add(e.size) > MAX_ESP_BOOT_TOTAL_BYTES
+            {
+                continue;
+            }
+            if let Some(d) = parent_of(&e.path) {
+                esp.create_dir_all(d)?;
+            }
+            let mut r = iso::IsoFileReader::open(iso_path, e)?;
+            esp.write_file(&e.path, &mut r, e.size)?;
+            esp_used += e.size;
+        }
+    }
+
+    for f in &payload.overlay_files {
+        if f.path.eq_ignore_ascii_case("gfl/README.txt")
+            || f.path.eq_ignore_ascii_case("gfl/intent.redacted.json")
+        {
+            if let Some(d) = parent_of(&f.path) {
+                esp.create_dir_all(d)?;
+            }
+            esp.write_file(&f.path, &mut f.contents.as_slice(), f.contents.len() as u64)?;
+        }
+    }
+
+    let grub_outputs = render_grub_outputs(analysis, payload, best_grub_source, grub_plan);
+    let has_efi_boot_cfg = grub_outputs
+        .iter()
+        .any(|(p, _)| p.eq_ignore_ascii_case("EFI/BOOT/grub.cfg"));
+    let first_rendered = grub_outputs.first().map(|(_, c)| c.clone());
+
+    for (path, rendered) in &grub_outputs {
+        if let Some(d) = parent_of(path) {
+            esp.create_dir_all(d)?;
+        }
+        esp.write_file(path, &mut rendered.as_bytes(), rendered.len() as u64)?;
+    }
+    if !has_efi_boot_cfg && let Some(rendered) = first_rendered {
+        esp.create_dir_all("EFI/BOOT")?;
+        esp.write_file(
+            "EFI/BOOT/grub.cfg",
+            &mut rendered.as_bytes(),
+            rendered.len() as u64,
+        )?;
+    }
+
+    esp.finish()?;
+    Ok(())
+}
+
+/// Populate a mounted, freshly formatted FAT32 volume directory (e.g. `E:\`).
+///
+/// Only supports `< 4 GiB` ISOs ([`UsbLayout::SingleFat32`]); for `>= 4 GiB` ISOs, use
+/// [`write_usb_device`] or [`build_virtual_usb`].
 pub fn write_to_directory(
     iso_path: &Path,
     payload: &GeneratedPayload,
@@ -196,21 +699,210 @@ pub fn write_to_directory(
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<WriteReport, UsbError> {
     let (analysis, entries) = analyze(iso_path)?;
+    check_fat32_single_layout(&analysis)?;
     let mut t = DirTarget::new(mount_root);
     populate(&mut t, iso_path, &analysis, &entries, payload, progress)
 }
 
-/// Size a disk image for the ISO contents (+ overlay + FAT overhead + headroom).
-pub fn image_size_for(a: &IsoAnalysis, overlay_bytes: u64) -> u64 {
+/// Size a disk image for the given [`UsbLayout`] (+ overlay + filesystem overhead + headroom).
+pub fn image_size_for_layout(a: &IsoAnalysis, overlay_bytes: u64, layout: UsbLayout) -> u64 {
     let mib = 1024 * 1024;
-    let cluster = 32 * 1024u64;
     let data = a.total_file_bytes + overlay_bytes;
-    let slack = (a.file_count as u64 + a.dir_count as u64 + 64) * cluster;
-    let raw = data + data / 50 + slack + 64 * mib;
-    raw.div_ceil(mib).max(96) * mib
+    match layout {
+        UsbLayout::SingleFat32 => {
+            let cluster = 32 * 1024u64;
+            let slack = (a.file_count as u64 + a.dir_count as u64 + 64) * cluster;
+            let raw = data + data / 50 + slack + 64 * mib;
+            raw.div_ceil(mib).max(96) * mib
+        }
+        UsbLayout::DualEspIso9660 => {
+            let iso_meta = (a.file_count as u64 * 2 + a.dir_count as u64 + 128) * ISO_SECTOR;
+            let raw = DUAL_ESP_BYTES + data + iso_meta + 32 * mib;
+            raw.div_ceil(mib).max(128) * mib
+        }
+    }
 }
 
-/// Build a complete GPT + FAT32 UEFI disk image without root privileges.
+/// Size a disk image for the ISO contents (+ overlay + FAT32 or Dual ESP/ISO9660 headroom).
+pub fn image_size_for(a: &IsoAnalysis, overlay_bytes: u64) -> u64 {
+    let layout = if a.oversized_files.is_empty() {
+        UsbLayout::SingleFat32
+    } else {
+        UsbLayout::DualEspIso9660
+    };
+    image_size_for_layout(a, overlay_bytes, layout)
+}
+
+/// Stream a complete bootable GPT + [`UsbLayout`] (`SingleFat32` or `DualEspIso9660`) image
+/// onto a raw block device or disk image file through [`AlignedSectorDevice`].
+pub fn write_usb_device<D: Read + Write + Seek>(
+    dev: D,
+    device_bytes: u64,
+    sector_align: usize,
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    max_single_fat32_bytes: Option<u64>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<WriteReport, UsbError> {
+    write_usb_device_with_options(
+        dev,
+        device_bytes,
+        sector_align,
+        iso_path,
+        payload,
+        UsbWriteOptions {
+            max_single_fat32_bytes,
+            force_layout: None,
+            iso9660_max_extent_bytes: None,
+        },
+        progress,
+    )
+}
+
+/// Same as [`write_usb_device`], with configurable [`UsbWriteOptions`] (layout override and
+/// Level 3 extent split threshold for deterministic integration tests).
+pub fn write_usb_device_with_options<D: Read + Write + Seek>(
+    dev: D,
+    device_bytes: u64,
+    sector_align: usize,
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    options: UsbWriteOptions,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<WriteReport, UsbError> {
+    let align = sector_align.max(512);
+    if !align.is_power_of_two() {
+        return Err(UsbError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("sector_align ({sector_align}) must be a power of two"),
+        )));
+    }
+    let usable_bytes = (device_bytes / align as u64) * (align as u64);
+
+    let (analysis, entries) = analyze(iso_path)?;
+    let candidate_layout = options
+        .force_layout
+        .unwrap_or(select_usb_layout(&analysis)?);
+    let effective_avail = match (candidate_layout, options.max_single_fat32_bytes) {
+        (UsbLayout::SingleFat32, Some(cap)) => usable_bytes.min(cap),
+        _ => usable_bytes,
+    };
+    let (layout, best_grub_source, grub_plan) = preflight_analyzed(
+        &analysis,
+        &entries,
+        iso_path,
+        payload,
+        Some(effective_avail),
+        options.force_layout,
+    )?;
+
+    let mut aligned = AlignedSectorDevice::new(dev, usable_bytes, align)?;
+    let total_lbas = usable_bytes / gpt::LBA;
+    let mib = 1024 * 1024u64;
+
+    let report = match layout {
+        UsbLayout::SingleFat32 => {
+            let mut part = gpt::single_partition(total_lbas, gpt::BASIC_DATA, VOLUME_LABEL);
+            if let Some(cap) = options.max_single_fat32_bytes {
+                let cap_aligned_lbas = ((cap / gpt::LBA) / 2048) * 2048;
+                if cap_aligned_lbas > 0 {
+                    let max_last = part.first_lba + cap_aligned_lbas - 1;
+                    if part.last_lba > max_last {
+                        part.last_lba = max_last;
+                    }
+                }
+            }
+            gpt::write_gpt(
+                &mut aligned,
+                total_lbas,
+                std::slice::from_ref(&part),
+                &payload.distro_id,
+            )?;
+
+            let start = part.first_lba * gpt::LBA;
+            let len = (part.last_lba - part.first_lba + 1) * gpt::LBA;
+            let mut builder =
+                Fat32Builder::new(&mut aligned, start, len, VOLUME_LABEL, &payload.distro_id)?;
+            let mut r = populate(
+                &mut builder,
+                iso_path,
+                &analysis,
+                &entries,
+                payload,
+                progress,
+            )?;
+            r.layout = UsbLayout::SingleFat32;
+            builder.finish()?;
+            r
+        }
+        UsbLayout::DualEspIso9660 => {
+            let mut parts = gpt::dual_partitions(
+                total_lbas,
+                DUAL_ESP_BYTES,
+                gpt::BASIC_DATA,
+                DUAL_ESP_LABEL,
+                gpt::LINUX_FILESYSTEM_DATA,
+                VOLUME_LABEL,
+            )?;
+            let overlay_bytes: u64 = payload
+                .overlay_files
+                .iter()
+                .map(|f| f.contents.len() as u64)
+                .sum();
+            let p2_target_bytes = (image_size_for_layout(&analysis, overlay_bytes, layout)
+                .saturating_sub(DUAL_ESP_BYTES)
+                + 32 * mib)
+                .div_ceil(mib)
+                * mib;
+            let p2_cap_last = parts[1]
+                .first_lba
+                .saturating_add(p2_target_bytes / gpt::LBA)
+                .saturating_sub(1);
+            if parts[1].last_lba > p2_cap_last && p2_cap_last >= parts[1].first_lba {
+                parts[1].last_lba = p2_cap_last;
+            }
+            gpt::write_gpt(&mut aligned, total_lbas, &parts, &payload.distro_id)?;
+
+            let p1_start = parts[0].first_lba * gpt::LBA;
+            let p1_len = (parts[0].last_lba - parts[0].first_lba + 1) * gpt::LBA;
+            populate_dual_esp(
+                &mut aligned,
+                p1_start,
+                p1_len,
+                iso_path,
+                &analysis,
+                &entries,
+                payload,
+                best_grub_source.as_deref(),
+                &grub_plan,
+            )?;
+
+            let p2_start = parts[1].first_lba * gpt::LBA;
+            let p2_len = (parts[1].last_lba - parts[1].first_lba + 1) * gpt::LBA;
+            let mut iso_builder =
+                Iso9660Builder::new(&mut aligned, p2_start, p2_len, VOLUME_LABEL)?;
+            if let Some(max_ext) = options.iso9660_max_extent_bytes {
+                iso_builder = iso_builder.with_max_extent_bytes(max_ext)?;
+            }
+            let mut r = populate(
+                &mut iso_builder,
+                iso_path,
+                &analysis,
+                &entries,
+                payload,
+                progress,
+            )?;
+            r.layout = UsbLayout::DualEspIso9660;
+            iso_builder.finish()?;
+            r
+        }
+    };
+
+    aligned.flush()?;
+    Ok(report)
+}
+
+/// Build a complete GPT UEFI disk image (`SingleFat32` or `DualEspIso9660`) without root privileges.
 pub fn build_virtual_usb(
     iso_path: &Path,
     payload: &GeneratedPayload,
@@ -218,15 +910,18 @@ pub fn build_virtual_usb(
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<WriteReport, UsbError> {
     let (analysis, entries) = analyze(iso_path)?;
-    check_layout(&analysis)?;
+    let layout = select_usb_layout(&analysis)?;
+    let _ = preflight_analyzed(&analysis, &entries, iso_path, payload, None, Some(layout))?;
     let overlay: u64 = payload
         .overlay_files
         .iter()
         .map(|f| f.contents.len() as u64)
         .sum();
-    let size = image_size_for(&analysis, overlay);
-    let total_lbas = size / gpt::LBA;
+    let size = image_size_for_layout(&analysis, overlay, layout);
 
+    if let Some(parent) = out_img.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -234,29 +929,7 @@ pub fn build_virtual_usb(
         .truncate(true)
         .open(out_img)?;
     file.set_len(size)?;
-    let part = gpt::single_partition(total_lbas, gpt::BASIC_DATA, VOLUME_LABEL);
-    {
-        let mut f = &file;
-        gpt::write_gpt(
-            &mut f,
-            total_lbas,
-            std::slice::from_ref(&part),
-            &payload.distro_id,
-        )?;
-    }
-
-    let start = part.first_lba * gpt::LBA;
-    let len = (part.last_lba - part.first_lba + 1) * gpt::LBA;
-    let mut builder = Fat32Builder::new(&file, start, len, VOLUME_LABEL, &payload.distro_id)?;
-    let report = populate(
-        &mut builder,
-        iso_path,
-        &analysis,
-        &entries,
-        payload,
-        progress,
-    )?;
-    builder.finish()?;
+    let report = write_usb_device(&file, size, 512, iso_path, payload, None, progress)?;
     file.sync_all()?;
     Ok(report)
 }
@@ -278,9 +951,71 @@ pub fn read_file_from_image(
     Ok(buf)
 }
 
+/// Read a file back from an ISO 9660 + Rock Ridge partition inside an image (verification helper).
+pub fn read_file_from_iso_image(
+    img: &Path,
+    part_offset: u64,
+    part_len: u64,
+    path: &str,
+) -> Result<Vec<u8>, UsbError> {
+    let file = OpenOptions::new().read(true).open(img)?;
+    let iso = hadris_iso::read::IsoImage::open(PartitionSlice::new(file, part_offset, part_len))
+        .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?;
+    let entry = iso
+        .find_path(path)
+        .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?
+        .ok_or_else(|| {
+            UsbError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("ISO path `{path}` not found"),
+            ))
+        })?;
+    iso.read_file(&entry)
+        .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    fn dummy_payload() -> GeneratedPayload {
+        GeneratedPayload {
+            adapter_id: "ubuntu-autoinstall".into(),
+            distro_id: "ubuntu-26.04-lts-desktop".into(),
+            volume_label: VOLUME_LABEL.into(),
+            overlay_files: vec![],
+            boot_menu: gfl_schema::BootMenu {
+                grub_cfg_paths: vec!["boot/grub/grub.cfg".into()],
+                timeout_secs: 10,
+                default_kernel: "/casper/vmlinuz".into(),
+                default_initrd: "/casper/initrd".into(),
+                default_base_args: vec![],
+                default_post_args: vec![],
+                uses_triple_dash: true,
+                entries: vec![],
+            },
+            vm_seed_label: "CIDATA".into(),
+            vm_seed_files: vec![],
+            vm_seed_kernel_args: vec![],
+            ventoy_json: "{}".into(),
+            ventoy_files: vec![],
+        }
+    }
+
+    fn dummy_analysis() -> IsoAnalysis {
+        IsoAnalysis {
+            volume_label: "Ubuntu".into(),
+            file_count: 1,
+            dir_count: 1,
+            total_file_bytes: 1024,
+            largest_file: None,
+            oversized_files: vec!["casper/filesystem.squashfs".into()],
+            has_uefi_x64_loader: true,
+            has_udf_descriptors: false,
+            symlinks_skipped: 0,
+        }
+    }
 
     #[test]
     fn rejects_unsafe_overlay_paths() {
@@ -296,5 +1031,159 @@ mod tests {
             assert!(check_rel_path(bad).is_err(), "{bad}");
         }
         assert!(check_rel_path("gfl/seed/user-data").is_ok());
+    }
+
+    #[test]
+    fn strips_grub_device_prefixes_for_iso_lookup() {
+        assert_eq!(
+            strip_grub_device_prefix("($root)/boot/x86_64/loader/linux"),
+            "boot/x86_64/loader/linux"
+        );
+        assert_eq!(
+            strip_grub_device_prefix("(cd0)/casper/vmlinuz"),
+            "casper/vmlinuz"
+        );
+        assert_eq!(strip_grub_device_prefix("/casper/initrd"), "casper/initrd");
+    }
+
+    #[test]
+    fn populate_dual_esp_fails_closed_when_tier0_efi_exceeds_file_or_total_budget() {
+        let payload = dummy_payload();
+        let analysis = dummy_analysis();
+        let mut dev = Cursor::new(vec![0u8; DUAL_ESP_BYTES as usize]);
+
+        // Single `EFI/**` file exceeding 64 MiB must return `Err(UsbError::Layout(...))`.
+        let single_oversized = vec![IsoEntry {
+            path: "EFI/BOOT/BOOTX64.EFI".into(),
+            is_dir: false,
+            size: MAX_ESP_BOOT_FILE_BYTES + 1,
+            extents: vec![],
+        }];
+        let err = populate_dual_esp(
+            &mut dev,
+            0,
+            DUAL_ESP_BYTES,
+            Path::new("unused.iso"),
+            &analysis,
+            &single_oversized,
+            &payload,
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(err, UsbError::Layout(_)), "{err:?}");
+
+        // Multiple `EFI/**` files whose sum exceeds 80 MiB must also return `Err(UsbError::Layout(...))`.
+        let cumulative_oversized = vec![
+            IsoEntry {
+                path: "EFI/BOOT/BOOTX64.EFI".into(),
+                is_dir: false,
+                size: 48 * 1024 * 1024,
+                extents: vec![],
+            },
+            IsoEntry {
+                path: "EFI/BOOT/grubx64.efi".into(),
+                is_dir: false,
+                size: 40 * 1024 * 1024,
+                extents: vec![],
+            },
+        ];
+        let err_sum = populate_dual_esp(
+            &mut dev,
+            0,
+            DUAL_ESP_BYTES,
+            Path::new("unused.iso"),
+            &analysis,
+            &cumulative_oversized,
+            &payload,
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(matches!(err_sum, UsbError::Layout(_)), "{err_sum:?}");
+    }
+
+    #[test]
+    fn populate_dual_esp_prioritizes_tier0_and_skips_vfat_prohibited_boot_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backing = tmp.path().join("fake.iso");
+        let blob = b"MZ-efi-loader-bytes";
+        std::fs::write(&backing, blob).unwrap();
+
+        let payload = dummy_payload();
+        let analysis = dummy_analysis();
+        let entries = vec![
+            // Appears before `EFI/` in directory order, with VFAT-prohibited characters:
+            // must be skipped cleanly without aborting!
+            IsoEntry {
+                path: "boot/weird:dir".into(),
+                is_dir: true,
+                size: 0,
+                extents: vec![],
+            },
+            IsoEntry {
+                path: "boot/weird:dir/pci-0000:00:1f.2".into(),
+                is_dir: false,
+                size: 4,
+                extents: vec![(0, 4)],
+            },
+            IsoEntry {
+                path: "boot/grub/mod?bad.mod".into(),
+                is_dir: false,
+                size: 4,
+                extents: vec![(0, 4)],
+            },
+            IsoEntry {
+                path: "boot/trailing.".into(),
+                is_dir: false,
+                size: 4,
+                extents: vec![(0, 4)],
+            },
+            IsoEntry {
+                path: "boot/grub/unicode.pf2".into(),
+                is_dir: false,
+                size: 6,
+                extents: vec![(0, 6)],
+            },
+            IsoEntry {
+                path: "EFI/BOOT/BOOTX64.EFI".into(),
+                is_dir: false,
+                size: blob.len() as u64,
+                extents: vec![(0, blob.len() as u64)],
+            },
+        ];
+
+        let mut dev = Cursor::new(vec![0u8; DUAL_ESP_BYTES as usize]);
+        populate_dual_esp(
+            &mut dev,
+            0,
+            DUAL_ESP_BYTES,
+            &backing,
+            &analysis,
+            &entries,
+            &payload,
+            None,
+            &[],
+        )
+        .expect("opportunistic VFAT-incompatible /boot entries must be skipped cleanly");
+
+        dev.set_position(0);
+        let fs = fatfs::FileSystem::new(dev, fatfs::FsOptions::new()).unwrap();
+        let mut efi_out = Vec::new();
+        fs.root_dir()
+            .open_file("EFI/BOOT/BOOTX64.EFI")
+            .unwrap()
+            .read_to_end(&mut efi_out)
+            .unwrap();
+        assert_eq!(efi_out, blob);
+
+        let mut font_out = Vec::new();
+        fs.root_dir()
+            .open_file("boot/grub/unicode.pf2")
+            .unwrap()
+            .read_to_end(&mut font_out)
+            .unwrap();
+        assert_eq!(font_out, &blob[..6]);
+        assert!(fs.root_dir().open_file("boot/trailing.").is_err());
     }
 }

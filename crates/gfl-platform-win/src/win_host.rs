@@ -1,12 +1,22 @@
-//! Windows host locale, timezone, keyboard layout and language-independent WLAN profile reader.
+//! Windows host locale, timezone, keyboard layout, language-independent WLAN profile reader,
+//! and unprivileged Win32 Registry pre-flight hardware scanner.
+
+use std::mem::size_of;
 
 use gfl_schema::WifiConfig;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+};
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::NetworkManagement::WiFi::{
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_GET_PLAINTEXT_KEY,
-    WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanGetProfile, WlanOpenHandle,
-    WlanQueryInterface, wlan_interface_state_connected, wlan_intf_opcode_current_connection,
+    WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO, WLAN_INTERFACE_INFO_LIST,
+    WLAN_PROFILE_GET_PLAINTEXT_KEY, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
+    WlanGetProfile, WlanOpenHandle, WlanQueryInterface, wlan_interface_state_connected,
+    wlan_intf_opcode_current_connection,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
+    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
@@ -14,15 +24,24 @@ use windows_sys::Win32::System::Time::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW;
 
 use crate::mapping::{
-    klid_to_xkb, parse_wlan_profile_xml, windows_locale_to_posix, windows_tz_to_iana,
+    classify_gpu_device, classify_wifi_device, evaluate_preflight_advisories,
+    is_wlan_profile_key_protected, klid_to_xkb, parse_wlan_profile_xml, windows_locale_to_posix,
+    windows_tz_to_iana,
 };
-use crate::{HostDefaults, HostInfoService, PlatformError};
+use crate::{
+    DetectedGpu, DetectedWifiAdapter, FirmwareMode, HostDefaults, HostInfoService,
+    HostPreflightReport, PlatformError,
+};
 
 pub struct WindowsHostInfoService;
 
 fn utf16_nul_to_string(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
+}
+
+fn wide_nul(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 unsafe fn pwstr_to_string(ptr: *const u16) -> String {
@@ -65,6 +84,247 @@ fn detect_keyboard() -> (&'static str, Option<&'static str>) {
     } else {
         ("us", None)
     }
+}
+
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn open_reg_subkey(root: HKEY, subkey: &str) -> Option<RegKey> {
+    let sub_w = wide_nul(subkey);
+    let mut out: HKEY = std::ptr::null_mut();
+    let rc = unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &raw mut out) };
+    if rc == ERROR_SUCCESS && !out.is_null() {
+        Some(RegKey(out))
+    } else {
+        None
+    }
+}
+
+fn query_reg_dword(key: &RegKey, value_name: &str) -> Option<u32> {
+    let name_w = wide_nul(value_name);
+    let mut val_type = 0u32;
+    let mut data = [0u8; 4];
+    let mut cb = data.len() as u32;
+    let rc = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &raw mut val_type,
+            data.as_mut_ptr(),
+            &raw mut cb,
+        )
+    };
+    if rc == ERROR_SUCCESS && val_type == REG_DWORD && cb == 4 {
+        Some(u32::from_ne_bytes(data))
+    } else {
+        None
+    }
+}
+
+fn query_reg_string(key: &RegKey, value_name: &str) -> Option<String> {
+    let name_w = wide_nul(value_name);
+    let mut val_type = 0u32;
+    let mut buf = vec![0u8; 512];
+    let mut cb = buf.len() as u32;
+    let mut rc = unsafe {
+        RegQueryValueExW(
+            key.0,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &raw mut val_type,
+            buf.as_mut_ptr(),
+            &raw mut cb,
+        )
+    };
+    if rc == ERROR_MORE_DATA && cb > 0 && cb <= 65_536 {
+        buf.resize(cb as usize, 0);
+        rc = unsafe {
+            RegQueryValueExW(
+                key.0,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &raw mut val_type,
+                buf.as_mut_ptr(),
+                &raw mut cb,
+            )
+        };
+    }
+    if rc != ERROR_SUCCESS || (val_type != REG_SZ && val_type != REG_EXPAND_SZ) || cb < 2 {
+        return None;
+    }
+    let valid_len = (cb as usize).min(buf.len());
+    let u16s: Vec<u16> = buf[..valid_len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
+        .collect();
+    let s = utf16_nul_to_string(&u16s).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+fn enum_numeric_class_subkeys(class_key: &RegKey, max_items: u32) -> Vec<String> {
+    let mut subkeys = Vec::new();
+    for idx in 0..256u32 {
+        if subkeys.len() >= max_items as usize {
+            break;
+        }
+        let mut name_buf = [0u16; 64];
+        let mut cch_name = name_buf.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                class_key.0,
+                idx,
+                name_buf.as_mut_ptr(),
+                &raw mut cch_name,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        if rc != ERROR_SUCCESS {
+            continue;
+        }
+        let name = String::from_utf16_lossy(&name_buf[..(cch_name as usize).min(name_buf.len())]);
+        if name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit()) {
+            subkeys.push(name);
+        }
+    }
+    subkeys
+}
+
+fn detect_firmware_and_secure_boot() -> (FirmwareMode, Option<bool>) {
+    if let Some(sb_key) = open_reg_subkey(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\SecureBoot\State",
+    ) {
+        match query_reg_dword(&sb_key, "UEFISecureBootEnabled") {
+            Some(1) => return (FirmwareMode::Uefi, Some(true)),
+            Some(0) => return (FirmwareMode::Uefi, Some(false)),
+            _ => {}
+        }
+    }
+
+    if let Some(ctrl_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control")
+    {
+        match query_reg_dword(&ctrl_key, "PEFirmwareType") {
+            Some(1) => return (FirmwareMode::LegacyBios, None),
+            Some(2) => return (FirmwareMode::Uefi, None),
+            _ => {}
+        }
+    }
+
+    (FirmwareMode::Unknown, None)
+}
+
+fn detect_intel_rst_vmd() -> bool {
+    for drv in ["iaStorVD", "iaStorAC", "iaStorV"] {
+        let svc_path = format!(r"SYSTEM\CurrentControlSet\Services\{drv}");
+        let enum_path = format!(r"{svc_path}\Enum");
+        if let Some(enum_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, &enum_path)
+            && let Some(count) = query_reg_dword(&enum_key, "Count")
+        {
+            if count > 0 {
+                return true;
+            }
+            // `Enum\Count == 0` authoritatively confirms Windows PnP did not bind this driver
+            // to any live storage controller on this boot.
+            continue;
+        }
+        if matches!(drv, "iaStorVD" | "iaStorAC")
+            && let Some(svc_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, &svc_path)
+            && query_reg_dword(&svc_key, "Start") == Some(0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_fast_startup() -> Option<bool> {
+    let power_key = open_reg_subkey(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Power",
+    )?;
+    let hibernate = query_reg_dword(&power_key, "HibernateEnabled")
+        .or_else(|| query_reg_dword(&power_key, "HibernateEnabledDefault"));
+    if hibernate == Some(0) {
+        return Some(false);
+    }
+    let hiberboot = query_reg_dword(&power_key, "HiberbootEnabled")?;
+    Some(hiberboot == 1 && hibernate.unwrap_or(1) == 1)
+}
+
+fn detect_bitlocker_active() -> Option<bool> {
+    if let Some(bl_key) = open_reg_subkey(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\BitLockerStatus",
+    ) && let Some(boot_status) = query_reg_dword(&bl_key, "BootStatus")
+    {
+        return Some(boot_status > 0);
+    }
+    None
+}
+
+fn detect_gpus() -> Vec<DetectedGpu> {
+    const DISPLAY_CLASS_PATH: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+    let Some(class_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, DISPLAY_CLASS_PATH) else {
+        return Vec::new();
+    };
+    let mut gpus: Vec<DetectedGpu> = Vec::new();
+    for sub in enum_numeric_class_subkeys(&class_key, 32) {
+        let Some(dev_key) = open_reg_subkey(class_key.0, &sub) else {
+            continue;
+        };
+        let desc = query_reg_string(&dev_key, "DriverDesc").unwrap_or_default();
+        let pnp_id = query_reg_string(&dev_key, "MatchingDeviceId").unwrap_or_default();
+        if let Some(gpu) = classify_gpu_device(&desc, &pnp_id)
+            && !gpus
+                .iter()
+                .any(|existing| existing.vendor == gpu.vendor && existing.name == gpu.name)
+        {
+            gpus.push(gpu);
+        }
+    }
+    gpus
+}
+
+fn detect_wifi_adapters() -> Vec<DetectedWifiAdapter> {
+    const NET_CLASS_PATH: &str =
+        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+    let Some(class_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, NET_CLASS_PATH) else {
+        return Vec::new();
+    };
+    let mut adapters: Vec<DetectedWifiAdapter> = Vec::new();
+    for sub in enum_numeric_class_subkeys(&class_key, 64) {
+        let Some(dev_key) = open_reg_subkey(class_key.0, &sub) else {
+            continue;
+        };
+        let desc = query_reg_string(&dev_key, "DriverDesc").unwrap_or_default();
+        let pnp_id = query_reg_string(&dev_key, "MatchingDeviceId").unwrap_or_default();
+        if let Some(wifi) = classify_wifi_device(&desc, &pnp_id)
+            && !adapters.iter().any(|existing| existing.name == wifi.name)
+        {
+            adapters.push(wifi);
+        }
+    }
+    adapters
 }
 
 struct WlanClient(HANDLE);
@@ -125,7 +385,12 @@ impl HostInfoService for WindowsHostInfoService {
 
         let result = (|| -> Result<Option<WifiConfig>, PlatformError> {
             let count = unsafe { (*list_ptr).dwNumberOfItems } as usize;
-            let first = unsafe { (*list_ptr).InterfaceInfo.as_ptr() };
+            // Raw pointer projection avoids creating a `&[WLAN_INTERFACE_INFO; 1]` reference
+            // whose Stacked Borrows provenance would forbid indexing `i >= 1` on multi-adapter PCs.
+            let first =
+                unsafe { (&raw const (*list_ptr).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>() };
+            let mut saw_access_denied = false;
+
             for i in 0..count {
                 let info = unsafe { &*first.add(i) };
                 if info.isState != wlan_interface_state_connected {
@@ -145,6 +410,10 @@ impl HostInfoService for WindowsHostInfoService {
                     )
                 };
                 if qrc != ERROR_SUCCESS || data_ptr.is_null() {
+                    continue;
+                }
+                if (data_size as usize) < size_of::<WLAN_CONNECTION_ATTRIBUTES>() {
+                    unsafe { WlanFreeMemory(data_ptr) };
                     continue;
                 }
                 let profile_name_w: Vec<u16> = {
@@ -175,19 +444,65 @@ impl HostInfoService for WindowsHostInfoService {
                         std::ptr::null_mut(),
                     )
                 };
+                if prc == ERROR_ACCESS_DENIED {
+                    saw_access_denied = true;
+                    continue;
+                }
                 if prc != ERROR_SUCCESS || xml_ptr.is_null() {
                     continue;
                 }
                 let xml = unsafe { pwstr_to_string(xml_ptr) };
                 unsafe { WlanFreeMemory(xml_ptr.cast()) };
+                if is_wlan_profile_key_protected(&xml) {
+                    // Non-elevated calls on Windows 10/11 may strip `WLAN_PROFILE_GET_PLAINTEXT_KEY`
+                    // and return `<protected>true</protected>`; surface ERROR_ACCESS_DENIED so the
+                    // desktop app triggers on-demand UAC elevation to decrypt the passphrase.
+                    saw_access_denied = true;
+                    continue;
+                }
                 if let Some(cfg) = parse_wlan_profile_xml(&xml) {
                     return Ok(Some(cfg));
                 }
+            }
+            if saw_access_denied {
+                return Err(PlatformError::Win32 {
+                    api: "WlanGetProfile(WLAN_PROFILE_GET_PLAINTEXT_KEY)",
+                    code: ERROR_ACCESS_DENIED,
+                });
             }
             Ok(None)
         })();
 
         unsafe { WlanFreeMemory(list_ptr.cast()) };
         result
+    }
+
+    fn run_preflight_scan(&self) -> HostPreflightReport {
+        let (firmware, secure_boot) = detect_firmware_and_secure_boot();
+        let intel_rst_vmd_active = detect_intel_rst_vmd();
+        let fast_startup_enabled = detect_fast_startup();
+        let bitlocker_active = detect_bitlocker_active();
+        let gpus = detect_gpus();
+        let wifi_adapters = detect_wifi_adapters();
+        let advisories = evaluate_preflight_advisories(
+            firmware,
+            secure_boot,
+            &gpus,
+            intel_rst_vmd_active,
+            fast_startup_enabled,
+            bitlocker_active,
+            &wifi_adapters,
+        );
+
+        HostPreflightReport {
+            firmware,
+            secure_boot,
+            gpus,
+            intel_rst_vmd_active,
+            fast_startup_enabled,
+            bitlocker_active,
+            wifi_adapters,
+            advisories,
+        }
     }
 }

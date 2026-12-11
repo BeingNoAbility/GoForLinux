@@ -34,23 +34,55 @@ pub struct IsoAnalysis {
     pub oversized_files: Vec<String>,
     /// Removable-media UEFI loader present (`EFI/BOOT/BOOTX64.EFI`, any case).
     pub has_uefi_x64_loader: bool,
+    /// Whether ECMA-167 / UDF descriptors (`NSR02` / `NSR03`) were detected.
+    pub has_udf_descriptors: bool,
     pub symlinks_skipped: usize,
 }
 
-/// Read the Primary Volume Descriptor's volume identifier (sector 16, bytes 40..72).
+/// Scan the ISO 9660 Volume Descriptor Set (sectors 16..64) for the Primary Volume
+/// Descriptor (`type == 1`, magic `CD001`) and return its volume identifier (bytes 40..72).
 pub fn read_volume_label(iso: &Path) -> Result<String, UsbError> {
     let mut f = File::open(iso)?;
-    f.seek(SeekFrom::Start(16 * SECTOR))?;
-    let mut pvd = [0u8; 2048];
-    f.read_exact(&mut pvd)?;
-    if pvd[0] != 1 || &pvd[1..6] != b"CD001" {
-        return Err(UsbError::NotAnIso(
-            "missing primary volume descriptor".into(),
-        ));
+    let mut vd = [0u8; 2048];
+    for s in 16..64u64 {
+        if f.seek(SeekFrom::Start(s * SECTOR)).is_err() || f.read_exact(&mut vd).is_err() {
+            break;
+        }
+        if &vd[1..6] != b"CD001" {
+            continue;
+        }
+        if vd[0] == 1 {
+            return Ok(String::from_utf8_lossy(&vd[40..72])
+                .trim_end_matches([' ', '\0'])
+                .to_string());
+        }
+        if vd[0] == 255 {
+            break; // Volume Descriptor Set Terminator
+        }
     }
-    Ok(String::from_utf8_lossy(&pvd[40..72])
-        .trim_end_matches([' ', '\0'])
-        .to_string())
+    Err(UsbError::NotAnIso(
+        "missing ISO 9660 primary volume descriptor".into(),
+    ))
+}
+
+/// Detect ECMA-167 / UDF volume recognition descriptors (`NSR02` / `NSR03`) in sectors 16..64.
+fn detect_udf_descriptors(iso: &Path) -> bool {
+    let Ok(mut f) = File::open(iso) else {
+        return false;
+    };
+    let mut sec = [0u8; 2048];
+    for s in 16..64u64 {
+        if f.seek(SeekFrom::Start(s * SECTOR)).is_err() || f.read_exact(&mut sec).is_err() {
+            break;
+        }
+        if &sec[1..6] == b"NSR02" || &sec[1..6] == b"NSR03" {
+            return true;
+        }
+        if &sec[1..6] == b"TEA01" {
+            break;
+        }
+    }
+    false
 }
 
 /// Prefer the Rock Ridge tree (full POSIX names; Joliet truncates names > 64 chars).
@@ -63,7 +95,14 @@ fn pick_root<R: hadris_io::Read + hadris_io::Seek>(image: &IsoImage<R>) -> RootD
         .unwrap_or_else(|| image.root_dir())
 }
 
-fn clean_name(raw: &str, joliet_bytes: Option<&[u8]>) -> String {
+/// Normalize an ISO 9660 / Joliet / Rock Ridge entry name.
+///
+/// ISO 9660 `;1` version numbers and trailing `.` padding only exist on non-Rock-Ridge
+/// identifiers; when `has_rr_name` is true, `raw` is already the exact POSIX filename.
+fn clean_name(raw: &str, joliet_bytes: Option<&[u8]>, has_rr_name: bool) -> String {
+    if has_rr_name {
+        return raw.to_string();
+    }
     let mut name = match joliet_bytes {
         Some(b) if b.len() % 2 == 0 => {
             let units: Vec<u16> = b
@@ -133,6 +172,7 @@ pub fn walk_iso(iso: &Path) -> Result<(Vec<IsoEntry>, usize), UsbError> {
             let name = clean_name(
                 &entry.display_name(),
                 (joliet && !has_rr_name).then(|| entry.name()),
+                has_rr_name,
             );
             if name.is_empty() || name == "." || name == ".." || name.contains('/') {
                 continue;
@@ -172,6 +212,7 @@ pub fn walk_iso(iso: &Path) -> Result<(Vec<IsoEntry>, usize), UsbError> {
 
 pub fn analyze(iso: &Path) -> Result<(IsoAnalysis, Vec<IsoEntry>), UsbError> {
     let label = read_volume_label(iso)?;
+    let has_udf_descriptors = detect_udf_descriptors(iso);
     let (entries, symlinks) = walk_iso(iso)?;
     let mut a = IsoAnalysis {
         volume_label: label,
@@ -181,6 +222,7 @@ pub fn analyze(iso: &Path) -> Result<(IsoAnalysis, Vec<IsoEntry>), UsbError> {
         largest_file: None,
         oversized_files: vec![],
         has_uefi_x64_loader: false,
+        has_udf_descriptors,
         symlinks_skipped: symlinks,
     };
     for e in &entries {
@@ -209,6 +251,7 @@ pub struct IsoFileReader {
     extents: Vec<(u64, u64)>,
     idx: usize,
     pos_in_extent: u64,
+    need_seek: bool,
 }
 
 impl IsoFileReader {
@@ -218,6 +261,7 @@ impl IsoFileReader {
             extents: entry.extents.clone(),
             idx: 0,
             pos_in_extent: 0,
+            need_seek: true,
         })
     }
 }
@@ -229,10 +273,14 @@ impl Read for IsoFileReader {
             if self.pos_in_extent >= len {
                 self.idx += 1;
                 self.pos_in_extent = 0;
+                self.need_seek = true;
                 continue;
             }
+            if self.need_seek {
+                self.file.seek(SeekFrom::Start(off + self.pos_in_extent))?;
+                self.need_seek = false;
+            }
             let want = buf.len().min((len - self.pos_in_extent) as usize);
-            self.file.seek(SeekFrom::Start(off + self.pos_in_extent))?;
             let n = self.file.read(&mut buf[..want])?;
             if n == 0 {
                 return Err(std::io::Error::new(

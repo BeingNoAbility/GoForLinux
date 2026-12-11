@@ -1,15 +1,36 @@
-//! Pure-Rust mapping and parsing helpers for Windows host data.
+//! Pure-Rust mapping, hardware classification, and parsing helpers for Windows host data.
 //!
-//! Kept platform-independent so every mapping table, XML parser and DiskPart script
-//! generator is covered by unit tests on Linux as well as Windows.
+//! Kept platform-independent so every mapping table, XML parser, hardware risk classifier, and
+//! DiskPart script generator is covered by unit tests on Linux as well as Windows.
 
-use gfl_schema::{RegionProfile, WifiConfig};
+use gfl_schema::{RegionProfile, WifiConfig, WifiSecurity};
+
+use crate::{
+    AdvisoryCode, AdvisorySeverity, DetectedGpu, DetectedWifiAdapter, FirmwareMode, GpuVendor,
+    PreflightAdvisory, WifiSupportLevel,
+};
 
 /// Maximum FAT32 partition size that Windows `diskpart format fs=fat32 quick` accepts.
 /// Leaving 128 MiB of margin below 32 GiB avoids off-by-one sector rounding rejections on
 /// 64 GiB / 128 GiB / 256 GiB USB sticks.
 pub const WINDOWS_FAT32_CAP_MIB: u64 = 32_000;
 const MIB: u64 = 1024 * 1024;
+
+/// Maximum trusted physical sector alignment (1 MiB) accepted from USB storage bridge descriptors.
+pub const MAX_SECTOR_ALIGN_BYTES: usize = 1024 * 1024;
+
+/// Clamp a raw physical/logical sector alignment value reported by a USB bridge descriptor into
+/// a safe power of two in `4096..=1_048_576` (`4 KiB..=1 MiB`).
+pub fn clamp_sector_alignment(raw_align: usize) -> usize {
+    if raw_align == 0 || raw_align > MAX_SECTOR_ALIGN_BYTES {
+        4096
+    } else {
+        raw_align
+            .max(4096)
+            .next_power_of_two()
+            .min(MAX_SECTOR_ALIGN_BYTES)
+    }
+}
 
 /// Map a Windows BCP-47 locale tag (e.g. `en-US`, `de-DE`, `zh-Hans-CN`, `pt-BR`) to a
 /// POSIX UTF-8 locale and inferred [`RegionProfile`].
@@ -28,7 +49,8 @@ pub fn windows_locale_to_posix(bcp47: &str) -> (String, RegionProfile) {
         .map(|p| p.to_ascii_uppercase());
 
     let (posix, profile) = match (lang.as_str(), region.as_deref()) {
-        ("zh", Some("CN" | "SG")) => ("zh_CN.UTF-8".to_string(), RegionProfile::Cn),
+        ("zh", Some("CN")) => ("zh_CN.UTF-8".to_string(), RegionProfile::Cn),
+        ("zh", Some("SG")) => ("zh_SG.UTF-8".to_string(), RegionProfile::Global),
         ("zh", Some("TW" | "HK" | "MO")) => ("zh_TW.UTF-8".to_string(), RegionProfile::Global),
         ("zh", _) => {
             let is_hant = parts.iter().any(|p| p.eq_ignore_ascii_case("Hant"));
@@ -116,7 +138,7 @@ pub fn windows_tz_to_iana(win_tz: &str) -> &'static str {
 /// to an XKB `(layout, optional_variant)`.
 pub fn klid_to_xkb(klid: &str) -> (&'static str, Option<&'static str>) {
     let norm = klid.trim().to_ascii_uppercase();
-    // Exact 8-digit overrides (alternate layouts like US-International, Dvorak, Colemak).
+    // Exact 8-digit overrides (alternate layouts like US-International, Dvorak, Colemak, Turkish F).
     match norm.as_str() {
         "00020409" => return ("us", Some("intl")),
         "00010409" => return ("us", Some("dvorak")),
@@ -125,6 +147,7 @@ pub fn klid_to_xkb(klid: &str) -> (&'static str, Option<&'static str>) {
         "00050409" => return ("us", Some("colemak")),
         "00010407" => return ("de", Some("nodeadkeys")),
         "00010416" => return ("br", Some("abnt2")),
+        "0001041F" => return ("tr", Some("f")),
         "00001009" => return ("ca", Some("fr")),
         "00011009" => return ("ca", Some("multix")),
         _ => {}
@@ -212,6 +235,27 @@ pub fn xml_unescape(s: &str) -> String {
     out
 }
 
+fn decode_hex_utf8(hex_str: &str) -> Option<String> {
+    let h = hex_str.trim();
+    if h.is_empty() || !h.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(h.len() / 2);
+    for pair in h.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Returns `true` when a `WlanGetProfile` XML document holds a DPAPI-encrypted passphrase
+/// (`<protected>true</protected>`), indicating elevation is required for plaintext access.
+pub fn is_wlan_profile_key_protected(xml: &str) -> bool {
+    xml_tag(xml, "protected")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Parse a Windows `WlanGetProfile` XML document into a [`WifiConfig`].
 ///
 /// Works identically on every Windows UI language (English, German, Chinese, Japanese, ...)
@@ -219,7 +263,11 @@ pub fn xml_unescape(s: &str) -> String {
 /// pre-shared key return `None` so we never emit a broken WPA-PSK profile.
 pub fn parse_wlan_profile_xml(xml: &str) -> Option<WifiConfig> {
     let ssid_block = xml_tag(xml, "SSID")?;
-    let ssid = xml_unescape(xml_tag(ssid_block, "name")?);
+    // Prefer `<hex>` when present (Windows encodes exact raw UTF-8 SSID bytes there),
+    // falling back to `<name>`.
+    let ssid = xml_tag(ssid_block, "hex")
+        .and_then(decode_hex_utf8)
+        .or_else(|| xml_tag(ssid_block, "name").map(xml_unescape))?;
     if ssid.is_empty() || ssid.len() > 32 {
         return None;
     }
@@ -227,31 +275,304 @@ pub fn parse_wlan_profile_xml(xml: &str) -> Option<WifiConfig> {
         .map(|v| v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
     let auth = xml_tag(xml, "authentication").unwrap_or("open").trim();
-    let psk = match auth {
-        "open" => None,
+    let (psk, security) = match auth {
+        "open" | "OWE" => (None, Some(WifiSecurity::Open)),
         "WPAPSK" | "WPA2PSK" | "WPA3SAE" | "WPA3SAETransition" => {
-            let protected = xml_tag(xml, "protected")
-                .map(|v| v.trim().eq_ignore_ascii_case("true"))
-                .unwrap_or(false);
-            if protected {
-                // Key is still DPAPI-encrypted (missing elevation / flag); refuse to pass ciphertext.
+            if is_wlan_profile_key_protected(xml) {
+                // Key is still DPAPI-encrypted (missing elevation / flag); refuse ciphertext.
                 return None;
             }
             let mat = xml_unescape(xml_tag(xml, "keyMaterial")?);
             if mat.is_empty() {
                 return None;
             }
-            Some(mat)
+            let sec = if auth == "WPA3SAE" {
+                WifiSecurity::Wpa3Sae
+            } else {
+                WifiSecurity::WpaPsk
+            };
+            (Some(mat), Some(sec))
         }
-        // Enterprise 802.1X / WEP / unknown auth cannot be represented as plain WPA-PSK.
+        // Enterprise 802.1X / WEP / unknown auth cannot be represented as plain WPA-PSK/SAE.
         _ => return None,
     };
     Some(WifiConfig {
         ssid,
         psk,
+        security,
         hidden,
         inherited_from_windows: true,
     })
+}
+
+/// Classify a Windows display class entry (`DriverDesc` + `MatchingDeviceId`) into a physical GPU,
+/// ignoring virtual RDP / Hyper-V / Microsoft Basic Display software adapters.
+pub fn classify_gpu_device(desc: &str, pnp_id: &str) -> Option<DetectedGpu> {
+    let clean_desc = desc.trim();
+    let clean_pnp = pnp_id.trim();
+    if clean_desc.is_empty() && clean_pnp.is_empty() {
+        return None;
+    }
+
+    let desc_up = clean_desc.to_ascii_uppercase();
+    let pnp_up = clean_pnp.to_ascii_uppercase();
+
+    // Skip Microsoft Basic Display / Basic Render / Hyper-V / RDP virtual display devices.
+    if pnp_up.contains("VEN_1414")
+        || pnp_up.starts_with("ROOT\\BASICDISPLAY")
+        || pnp_up.starts_with("ROOT\\BASICRENDER")
+        || pnp_up.starts_with("ROOT\\RDP")
+        || desc_up.contains("MICROSOFT BASIC DISPLAY")
+        || desc_up.contains("MICROSOFT BASIC RENDER")
+        || desc_up.contains("MICROSOFT REMOTE DISPLAY")
+        || desc_up.contains("HYPER-V VIDEO")
+    {
+        return None;
+    }
+
+    let vendor = if pnp_up.contains("VEN_10DE")
+        || desc_up.contains("NVIDIA")
+        || desc_up.contains("GEFORCE")
+        || desc_up.contains("QUADRO")
+    {
+        GpuVendor::Nvidia
+    } else if pnp_up.contains("VEN_1002") || desc_up.contains("AMD") || desc_up.contains("RADEON") {
+        GpuVendor::Amd
+    } else if pnp_up.contains("VEN_8086") || desc_up.contains("INTEL") {
+        GpuVendor::Intel
+    } else if !clean_desc.is_empty() {
+        GpuVendor::Other
+    } else {
+        return None;
+    };
+
+    let name = if clean_desc.is_empty() {
+        match vendor {
+            GpuVendor::Nvidia => "NVIDIA Graphics Adapter".to_string(),
+            GpuVendor::Amd => "AMD Graphics Adapter".to_string(),
+            GpuVendor::Intel => "Intel Graphics Adapter".to_string(),
+            GpuVendor::Other => "Graphics Adapter".to_string(),
+        }
+    } else {
+        clean_desc.to_string()
+    };
+
+    Some(DetectedGpu {
+        name,
+        vendor,
+        pnp_id: (!clean_pnp.is_empty()).then(|| clean_pnp.to_string()),
+    })
+}
+
+/// Classify a Windows network class entry (`DriverDesc` + `MatchingDeviceId`) into a physical
+/// Wi-Fi adapter and its out-of-the-box Linux driver support level.
+///
+/// Ignores wired Ethernet, Bluetooth PAN, Virtual Wi-Fi Direct, and WAN miniports.
+pub fn classify_wifi_device(desc: &str, pnp_id: &str) -> Option<DetectedWifiAdapter> {
+    let clean_desc = desc.trim();
+    let clean_pnp = pnp_id.trim();
+    if clean_desc.is_empty() && clean_pnp.is_empty() {
+        return None;
+    }
+
+    let desc_up = clean_desc.to_ascii_uppercase();
+    let pnp_up = clean_pnp.to_ascii_uppercase();
+
+    // Exclude wired Ethernet, Bluetooth, VPN/WAN miniports, and Windows virtual Wi-Fi clones.
+    if desc_up.contains("WAN MINIPORT")
+        || desc_up.contains("BLUETOOTH")
+        || desc_up.contains("ETHERNET")
+        || desc_up.contains("GIGABIT")
+        || desc_up.contains("GBE FAMILY")
+        || desc_up.contains("WI-FI DIRECT VIRTUAL")
+        || desc_up.contains("HOSTED NETWORK VIRTUAL")
+        || desc_up.contains("HYPER-V")
+        || desc_up.contains("LOOPBACK")
+        || desc_up.contains("KERNEL DEBUG")
+        || desc_up.contains("TAP-WINDOWS")
+        || desc_up.contains("WIREGUARD")
+        || pnp_up.contains("VWIFIMP")
+        || pnp_up.starts_with("BTH\\")
+        || pnp_up.starts_with("MS_")
+        || pnp_up.starts_with("SWD\\MSRRAS")
+    {
+        return None;
+    }
+
+    let is_unsupported_no_driver = pnp_up.contains("VEN_14C3&DEV_7902")
+        || desc_up.contains("MT7902")
+        || pnp_up.contains("VEN_10EC&DEV_B851")
+        || desc_up.contains("RTL8851BE")
+        || pnp_up.contains("VEN_14E4&DEV_43A0")
+        || pnp_up.contains("VEN_14E4&DEV_4360")
+        || desc_up.contains("BCM4360");
+
+    let is_caveat_chipset = pnp_up.contains("VEN_10EC&DEV_C821")
+        || desc_up.contains("RTL8821CE")
+        || pnp_up.contains("VEN_14E4&DEV_4365")
+        || desc_up.contains("BCM43142");
+
+    let is_wireless_keyword = desc_up.contains("WI-FI")
+        || desc_up.contains("WIFI")
+        || desc_up.contains("WIRELESS")
+        || desc_up.contains("802.11")
+        || desc_up.contains("WLAN")
+        || desc_up.contains("CENTRINO")
+        || desc_up.contains("FASTCONNECT");
+
+    if !is_wireless_keyword && !is_unsupported_no_driver && !is_caveat_chipset {
+        return None;
+    }
+
+    let support = if is_unsupported_no_driver {
+        WifiSupportLevel::UnsupportedNoDriver
+    } else if is_caveat_chipset {
+        WifiSupportLevel::NeedsTetheringOrDongle
+    } else {
+        WifiSupportLevel::Supported
+    };
+
+    let name = if clean_desc.is_empty() {
+        "Wireless Network Adapter".to_string()
+    } else {
+        clean_desc.to_string()
+    };
+
+    Some(DetectedWifiAdapter {
+        name,
+        pnp_id: (!clean_pnp.is_empty()).then(|| clean_pnp.to_string()),
+        support,
+    })
+}
+
+/// Evaluate detected firmware, storage, GPU, power/encryption state, and Wi-Fi chipsets into
+/// prioritized, beginner-friendly pre-flight advisories.
+pub fn evaluate_preflight_advisories(
+    firmware: FirmwareMode,
+    secure_boot: Option<bool>,
+    gpus: &[DetectedGpu],
+    intel_rst_vmd_active: bool,
+    fast_startup_enabled: Option<bool>,
+    bitlocker_active: Option<bool>,
+    wifi_adapters: &[DetectedWifiAdapter],
+) -> Vec<PreflightAdvisory> {
+    let mut advisories = Vec::new();
+
+    if firmware == FirmwareMode::LegacyBios {
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::LegacyBiosDetected,
+            severity: AdvisorySeverity::Blocker,
+            title: "Legacy BIOS (CSM) boot mode detected".to_string(),
+            detail: "This PC booted in Legacy BIOS / CSM mode instead of 64-bit UEFI. Use Ventoy Bundle mode (which includes Legacy BIOS boot loaders) or switch your motherboard firmware from CSM/Legacy to UEFI 64-bit before booting the installer.".to_string(),
+            recommended_distro_id: None,
+        });
+    }
+
+    if intel_rst_vmd_active {
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::IntelRstVmdActive,
+            severity: AdvisorySeverity::Blocker,
+            title: "Intel RST / VMD storage controller active".to_string(),
+            detail: "Intel Rapid Storage Technology (RST / VMD RAID) is active and hides internal NVMe SSDs from Linux installers. Switch the storage controller mode to AHCI (or disable Intel VMD) in UEFI settings — if dual-booting Windows, enable Windows Safe Boot once before switching to AHCI so Windows loads its standard NVMe driver.".to_string(),
+            recommended_distro_id: None,
+        });
+    }
+
+    if gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia) && secure_boot == Some(true) {
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::NvidiaSecureBoot,
+            severity: AdvisorySeverity::Info,
+            title: "NVIDIA GPU with UEFI Secure Boot enabled".to_string(),
+            detail: "Ubuntu LTS installs Microsoft/Canonical pre-signed NVIDIA drivers out of the box with Secure Boot ON, whereas Fedora KDE requires a one-time MOK key enrollment on first reboot after enabling NVIDIA drivers.".to_string(),
+            recommended_distro_id: Some("ubuntu-26.04-lts-desktop".to_string()),
+        });
+    }
+
+    if bitlocker_active == Some(true) {
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::BitLockerEnabled,
+            severity: AdvisorySeverity::Warning,
+            title: "BitLocker drive encryption is active".to_string(),
+            detail: "Save your 48-digit BitLocker recovery key (for example at aka.ms/myrecoverykey) before changing UEFI boot order, Secure Boot settings, or disk partitions.".to_string(),
+            recommended_distro_id: None,
+        });
+    }
+
+    if fast_startup_enabled == Some(true) {
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::FastStartupEnabled,
+            severity: AdvisorySeverity::Warning,
+            title: "Windows Fast Startup is enabled".to_string(),
+            detail: "Windows Fast Startup hibernates NTFS volumes and can leave shared Wi-Fi/Bluetooth firmware locked. Hold Shift while clicking Restart to boot the USB cleanly, or run `powercfg /h off` in an elevated Windows terminal if dual-booting.".to_string(),
+            recommended_distro_id: None,
+        });
+    }
+
+    let problematic_wifi: Vec<&DetectedWifiAdapter> = wifi_adapters
+        .iter()
+        .filter(|w| {
+            matches!(
+                w.support,
+                WifiSupportLevel::UnsupportedNoDriver | WifiSupportLevel::NeedsTetheringOrDongle
+            )
+        })
+        .collect();
+
+    if !problematic_wifi.is_empty() {
+        let names: Vec<&str> = problematic_wifi.iter().map(|w| w.name.as_str()).collect();
+        let joined_names = names.join(", ");
+        let has_no_driver = problematic_wifi
+            .iter()
+            .any(|w| w.support == WifiSupportLevel::UnsupportedNoDriver);
+        let detail = if has_no_driver {
+            format!(
+                "Detected Wi-Fi adapter `{joined_names}` does not have an in-tree Linux kernel driver yet. Keep USB phone tethering, an Ethernet cable, or a Linux-compatible USB Wi-Fi dongle handy during and after installation."
+            )
+        } else {
+            format!(
+                "Detected Wi-Fi adapter `{joined_names}` may require an additional driver download during setup. Keep USB phone tethering or an Ethernet connection handy during installation."
+            )
+        };
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::UnsupportedWifiChipset,
+            severity: AdvisorySeverity::Warning,
+            title: format!("Wi-Fi chipset caveat: {joined_names}"),
+            detail,
+            recommended_distro_id: None,
+        });
+    }
+
+    advisories
+}
+
+/// Sanitize a FAT32/exFAT volume label to at most 11 uppercase ASCII characters (`A-Z0-9_-`),
+/// returning `fallback` when `label` contains non-ASCII characters or yields no valid characters.
+pub fn sanitize_volume_label_or(label: &str, fallback: &str) -> String {
+    let clean_ascii = |s: &str| -> String {
+        if !s.is_ascii() {
+            return String::new();
+        }
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(11)
+            .collect::<String>()
+            .to_ascii_uppercase()
+    };
+    let clean = clean_ascii(label);
+    if !clean.is_empty() {
+        return clean;
+    }
+    let clean_fb = clean_ascii(fallback);
+    if clean_fb.is_empty() {
+        "GOFORLINUX".to_string()
+    } else {
+        clean_fb
+    }
+}
+
+/// Sanitize a FAT32/exFAT volume label to at most 11 uppercase ASCII characters (`A-Z0-9_-`).
+pub fn sanitize_volume_label(label: &str) -> String {
+    sanitize_volume_label_or(label, "GOFORLINUX")
 }
 
 /// Build the `diskpart` script that converts a USB stick to GPT + FAT32 labeled `label`.
@@ -259,17 +580,7 @@ pub fn parse_wlan_profile_xml(xml: &str) -> Option<WifiConfig> {
 /// Windows refuses `format fs=fat32 quick` on partitions > 32 GiB, so sticks larger than
 /// [`WINDOWS_FAT32_CAP_MIB`] get a 32,000 MiB FAT32 boot partition (ample for any Linux ISO).
 pub fn build_diskpart_script(disk_number: u32, disk_size_bytes: u64, label: &str) -> (String, u64) {
-    let clean_label: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .take(11)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let label = if clean_label.is_empty() {
-        "GOFORLINUX"
-    } else {
-        &clean_label
-    };
+    let clean_label = sanitize_volume_label(label);
     let disk_mib = disk_size_bytes / MIB;
     let (create_cmd, part_bytes) = if disk_mib > WINDOWS_FAT32_CAP_MIB {
         (
@@ -284,14 +595,43 @@ pub fn build_diskpart_script(disk_number: u32, disk_size_bytes: u64, label: &str
     };
     let script = format!(
         "select disk {disk_number}\n\
+         online disk noerr\n\
+         attributes disk clear readonly noerr\n\
          clean\n\
          convert gpt\n\
          {create_cmd}\n\
-         format fs=fat32 quick label=\"{label}\"\n\
+         format fs=fat32 quick label=\"{clean_label}\"\n\
          assign\n\
          exit\n"
     );
     (script, part_bytes)
+}
+
+/// Build the `diskpart` script that restores a USB stick back to 100% full capacity as a single
+/// primary GPT partition (`fat32` when `<= 32,000 MiB`, `exfat` when larger).
+pub fn build_restore_diskpart_script(
+    disk_number: u32,
+    disk_size_bytes: u64,
+    label: &str,
+) -> (String, &'static str) {
+    let clean_label = sanitize_volume_label_or(label, "USB_DRIVE");
+    let fs = if disk_size_bytes > WINDOWS_FAT32_CAP_MIB * MIB {
+        "exfat"
+    } else {
+        "fat32"
+    };
+    let script = format!(
+        "select disk {disk_number}\n\
+         online disk noerr\n\
+         attributes disk clear readonly noerr\n\
+         clean\n\
+         convert gpt\n\
+         create partition primary\n\
+         format fs={fs} quick label=\"{clean_label}\"\n\
+         assign\n\
+         exit\n"
+    );
+    (script, fs)
 }
 
 #[cfg(test)]
@@ -319,6 +659,10 @@ mod tests {
         assert_eq!(
             windows_locale_to_posix("zh-Hans-CN"),
             ("zh_CN.UTF-8".into(), RegionProfile::Cn)
+        );
+        assert_eq!(
+            windows_locale_to_posix("zh-SG"),
+            ("zh_SG.UTF-8".into(), RegionProfile::Global)
         );
         assert_eq!(
             windows_locale_to_posix("zh-TW"),
@@ -359,6 +703,7 @@ mod tests {
         assert_eq!(klid_to_xkb("00000409"), ("us", None));
         assert_eq!(klid_to_xkb("00020409"), ("us", Some("intl")));
         assert_eq!(klid_to_xkb("00010409"), ("us", Some("dvorak")));
+        assert_eq!(klid_to_xkb("0001041F"), ("tr", Some("f")));
         assert_eq!(klid_to_xkb("00000407"), ("de", None));
         assert_eq!(klid_to_xkb("0000040c"), ("fr", None));
         assert_eq!(klid_to_xkb("00000809"), ("gb", None));
@@ -367,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn wlan_xml_parses_wpa2_open_and_rejects_enterprise_or_encrypted() {
+    fn wlan_xml_parses_wpa2_wpa3_hex_ssid_open_and_rejects_enterprise_or_encrypted() {
         let wpa2 = r#"<?xml version="1.0"?>
 <WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">
   <name>Home &amp; Office</name>
@@ -383,13 +728,22 @@ mod tests {
         let cfg = parse_wlan_profile_xml(wpa2).expect("valid WPA2 profile");
         assert_eq!(cfg.ssid, "Home & \"5G\"");
         assert_eq!(cfg.psk.as_deref(), Some("p<ss&word!"));
+        assert_eq!(cfg.security, Some(WifiSecurity::WpaPsk));
         assert!(cfg.hidden);
         assert!(cfg.inherited_from_windows);
+
+        let wpa3_hex = r#"<WLANProfile><SSIDConfig><SSID><hex>4D795F3647487A</hex></SSID></SSIDConfig>
+<MSM><security><authEncryption><authentication>WPA3SAE</authentication></authEncryption>
+<sharedKey><protected>false</protected><keyMaterial>sae-passphrase</keyMaterial></sharedKey></security></MSM></WLANProfile>"#;
+        let cfg3 = parse_wlan_profile_xml(wpa3_hex).expect("valid WPA3-SAE hex profile");
+        assert_eq!(cfg3.ssid, "My_6GHz");
+        assert_eq!(cfg3.security, Some(WifiSecurity::Wpa3Sae));
 
         let encrypted = wpa2.replace(
             "<protected>false</protected>",
             "<protected>true</protected>",
         );
+        assert!(is_wlan_profile_key_protected(&encrypted));
         assert!(
             parse_wlan_profile_xml(&encrypted).is_none(),
             "DPAPI blob must never be used as PSK"
@@ -406,18 +760,281 @@ mod tests {
         let cfg = parse_wlan_profile_xml(open).unwrap();
         assert_eq!(cfg.ssid, "Cafe");
         assert_eq!(cfg.psk, None);
+        assert_eq!(cfg.security, Some(WifiSecurity::Open));
         assert!(!cfg.hidden);
     }
 
     #[test]
     fn diskpart_caps_large_usb_to_32gb_fat32() {
         let (s_small, _) = build_diskpart_script(2, 16 * 1024 * MIB, "GOFORLINUX");
-        assert!(s_small.contains("select disk 2\nclean\nconvert gpt\ncreate partition primary\n"));
+        assert!(
+            s_small.contains(
+                "select disk 2\nonline disk noerr\nattributes disk clear readonly noerr\nclean\nconvert gpt\ncreate partition primary\n"
+            ),
+            "{s_small}"
+        );
         let (s_big, bytes) = build_diskpart_script(3, 128 * 1024 * MIB, "GOFORLINUX");
         assert!(
             s_big.contains("create partition primary size=32000\n"),
             "{s_big}"
         );
         assert_eq!(bytes, 32_000 * MIB);
+    }
+
+    #[test]
+    fn restore_diskpart_reclaims_full_capacity_with_fat32_or_exfat() {
+        let (s_small, fs_small) = build_restore_diskpart_script(2, 16 * 1024 * MIB, "my usb!");
+        assert_eq!(fs_small, "fat32");
+        assert!(s_small.contains("create partition primary\n"), "{s_small}");
+        assert!(!s_small.contains("size="), "{s_small}");
+        assert!(
+            s_small.contains("format fs=fat32 quick label=\"MYUSB\"\n"),
+            "{s_small}"
+        );
+
+        let (s_boundary, fs_boundary) =
+            build_restore_diskpart_script(2, WINDOWS_FAT32_CAP_MIB * MIB, "USB32");
+        assert_eq!(fs_boundary, "fat32");
+        assert!(
+            s_boundary.contains("format fs=fat32 quick label=\"USB32\"\n"),
+            "{s_boundary}"
+        );
+
+        let (s_large, fs_large) = build_restore_diskpart_script(4, 128 * 1024 * MIB, "usb_128g");
+        assert_eq!(fs_large, "exfat");
+        assert!(s_large.contains("create partition primary\n"), "{s_large}");
+        assert!(!s_large.contains("size="), "{s_large}");
+        assert!(
+            s_large.contains("format fs=exfat quick label=\"USB_128G\"\n"),
+            "{s_large}"
+        );
+    }
+
+    #[test]
+    fn restore_diskpart_non_ascii_label_falls_back_to_usb_drive() {
+        let (script, fs) = build_restore_diskpart_script(2, 16 * 1024 * MIB, "我的U盘");
+        assert_eq!(fs, "fat32");
+        assert!(
+            script.contains("label=\"USB_DRIVE\""),
+            "expected non-ASCII restore label to fall back to USB_DRIVE, got:\n{script}"
+        );
+        assert_eq!(sanitize_volume_label("我的U盘"), "GOFORLINUX");
+        assert_eq!(
+            sanitize_volume_label_or("我的U盘", "USB_DRIVE"),
+            "USB_DRIVE"
+        );
+    }
+
+    #[test]
+    fn sector_alignment_clamps_bogus_usb_bridge_descriptors() {
+        assert_eq!(clamp_sector_alignment(0), 4096);
+        assert_eq!(clamp_sector_alignment(512), 4096);
+        assert_eq!(clamp_sector_alignment(4096), 4096);
+        assert_eq!(clamp_sector_alignment(6000), 8192);
+        assert_eq!(clamp_sector_alignment(1024 * 1024), 1024 * 1024);
+        assert_eq!(clamp_sector_alignment(1024 * 1024 + 1), 4096);
+        assert_eq!(clamp_sector_alignment(u32::MAX as usize), 4096);
+    }
+
+    #[test]
+    fn classifies_nvidia_amd_intel_gpus_and_skips_virtual_displays() {
+        let nv = classify_gpu_device(
+            "NVIDIA GeForce RTX 4070 Laptop GPU",
+            r"PCI\VEN_10DE&DEV_2860&SUBSYS_123410DE",
+        )
+        .expect("NVIDIA GPU");
+        assert_eq!(nv.vendor, GpuVendor::Nvidia);
+        assert_eq!(nv.name, "NVIDIA GeForce RTX 4070 Laptop GPU");
+        assert_eq!(
+            nv.pnp_id.as_deref(),
+            Some(r"PCI\VEN_10DE&DEV_2860&SUBSYS_123410DE")
+        );
+
+        let amd = classify_gpu_device("AMD Radeon RX 7800 XT", r"pci\ven_1002&dev_747e")
+            .expect("AMD GPU");
+        assert_eq!(amd.vendor, GpuVendor::Amd);
+
+        let intel = classify_gpu_device("Intel(R) Arc(TM) Graphics", r"PCI\VEN_8086&DEV_7D55")
+            .expect("Intel GPU");
+        assert_eq!(intel.vendor, GpuVendor::Intel);
+
+        let other = classify_gpu_device("Qualcomm(R) Adreno(TM) X1-85 GPU", r"ACPI\QCOM0D0A")
+            .expect("Qualcomm GPU");
+        assert_eq!(other.vendor, GpuVendor::Other);
+
+        assert!(
+            classify_gpu_device("Microsoft Basic Display Adapter", r"PCI\VEN_1414&DEV_008C")
+                .is_none()
+        );
+        assert!(
+            classify_gpu_device("Microsoft Remote Display Adapter", r"ROOT\RDPBUS\0000").is_none()
+        );
+        assert!(classify_gpu_device("Microsoft Hyper-V Video", r"PCI\VEN_1414&DEV_5353").is_none());
+        assert!(classify_gpu_device("", "").is_none());
+    }
+
+    #[test]
+    fn classifies_wifi_chipsets_and_ignores_non_wifi_adapters() {
+        // UnsupportedNoDriver blocklist
+        let mt7902 = classify_wifi_device(
+            "MediaTek Wi-Fi 6E MT7902 Wireless LAN Card",
+            r"PCI\VEN_14C3&DEV_7902",
+        )
+        .expect("MT7902");
+        assert_eq!(mt7902.support, WifiSupportLevel::UnsupportedNoDriver);
+
+        let rtl8851 = classify_wifi_device(
+            "Realtek RTL8851BE WiFi 6 802.11ax PCIe Adapter",
+            r"PCI\VEN_10EC&DEV_B851",
+        )
+        .expect("RTL8851BE");
+        assert_eq!(rtl8851.support, WifiSupportLevel::UnsupportedNoDriver);
+
+        let bcm4360 = classify_wifi_device(
+            "Broadcom 802.11ac Network Adapter",
+            r"PCI\VEN_14E4&DEV_43A0",
+        )
+        .expect("BCM4360 43A0");
+        assert_eq!(bcm4360.support, WifiSupportLevel::UnsupportedNoDriver);
+
+        let bcm4360_alt = classify_wifi_device(
+            "Broadcom BCM4360 Wireless Adapter",
+            r"PCI\VEN_14E4&DEV_4360",
+        )
+        .expect("BCM4360 4360");
+        assert_eq!(bcm4360_alt.support, WifiSupportLevel::UnsupportedNoDriver);
+
+        // NeedsTetheringOrDongle caveats
+        let rtl8821ce = classify_wifi_device(
+            "Realtek RTL8821CE 802.11ac PCIe Adapter",
+            r"PCI\VEN_10EC&DEV_C821",
+        )
+        .expect("RTL8821CE");
+        assert_eq!(rtl8821ce.support, WifiSupportLevel::NeedsTetheringOrDongle);
+
+        let bcm43142 =
+            classify_wifi_device("Broadcom 802.11n Network Adapter", r"PCI\VEN_14E4&DEV_4365")
+                .expect("BCM43142");
+        assert_eq!(bcm43142.support, WifiSupportLevel::NeedsTetheringOrDongle);
+
+        // Out-of-the-box Supported Wi-Fi chipsets
+        for (desc, pnp) in [
+            ("Intel(R) Wi-Fi 6E AX210 160MHz", r"PCI\VEN_8086&DEV_2725"),
+            ("Intel(R) Wi-Fi 7 BE200 320MHz", r"PCI\VEN_8086&DEV_272B"),
+            (
+                "MediaTek Wi-Fi 6 MT7921 Wireless LAN Card",
+                r"PCI\VEN_14C3&DEV_7961",
+            ),
+            (
+                "Qualcomm Atheros QCA61x4A Wireless Network Adapter",
+                r"PCI\VEN_168C&DEV_003E",
+            ),
+        ] {
+            let w = classify_wifi_device(desc, pnp).expect(desc);
+            assert_eq!(w.support, WifiSupportLevel::Supported);
+        }
+
+        // Non-Wi-Fi network adapters MUST be ignored
+        for (desc, pnp) in [
+            (
+                "Intel(R) Ethernet Connection (17) I219-LM",
+                r"PCI\VEN_8086&DEV_1A1E",
+            ),
+            (
+                "Realtek PCIe GbE Family Controller",
+                r"PCI\VEN_10EC&DEV_8168",
+            ),
+            ("Bluetooth Device (Personal Area Network)", r"BTH\MS_BTHPAN"),
+            ("WAN Miniport (IKEv2)", "ms_agilevpnminiport"),
+            (
+                "Microsoft Wi-Fi Direct Virtual Adapter",
+                r"{5d624f94-8850-40c3-a3fa-a4fd2080baf3}\vwifimp_wfd",
+            ),
+            ("Hyper-V Virtual Ethernet Adapter", r"vms_mp"),
+        ] {
+            assert!(
+                classify_wifi_device(desc, pnp).is_none(),
+                "expected `{desc}` to be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluates_all_preflight_advisories_and_clean_baseline() {
+        // Clean UEFI + Secure Boot + AMD GPU + AHCI + Supported Intel Wi-Fi => zero advisories
+        let clean = evaluate_preflight_advisories(
+            FirmwareMode::Uefi,
+            Some(true),
+            &[DetectedGpu {
+                name: "AMD Radeon 780M".into(),
+                vendor: GpuVendor::Amd,
+                pnp_id: Some(r"PCI\VEN_1002&DEV_15BF".into()),
+            }],
+            false,
+            Some(false),
+            Some(false),
+            &[DetectedWifiAdapter {
+                name: "Intel(R) Wi-Fi 6E AX210 160MHz".into(),
+                pnp_id: Some(r"PCI\VEN_8086&DEV_2725".into()),
+                support: WifiSupportLevel::Supported,
+            }],
+        );
+        assert!(clean.is_empty(), "{clean:?}");
+
+        // Trigger all 6 advisories and verify severity, code, details, and distro recommendation
+        let all = evaluate_preflight_advisories(
+            FirmwareMode::LegacyBios,
+            Some(true),
+            &[DetectedGpu {
+                name: "NVIDIA GeForce RTX 4060".into(),
+                vendor: GpuVendor::Nvidia,
+                pnp_id: Some(r"PCI\VEN_10DE&DEV_2882".into()),
+            }],
+            true,
+            Some(true),
+            Some(true),
+            &[DetectedWifiAdapter {
+                name: "MediaTek Wi-Fi 6E MT7902 Wireless LAN Card".into(),
+                pnp_id: Some(r"PCI\VEN_14C3&DEV_7902".into()),
+                support: WifiSupportLevel::UnsupportedNoDriver,
+            }],
+        );
+        assert_eq!(all.len(), 6);
+
+        let by_code = |code: AdvisoryCode| {
+            all.iter()
+                .find(|a| a.code == code)
+                .unwrap_or_else(|| panic!("missing advisory {code:?}"))
+        };
+
+        let legacy = by_code(AdvisoryCode::LegacyBiosDetected);
+        assert_eq!(legacy.severity, AdvisorySeverity::Blocker);
+        assert!(legacy.detail.contains("Ventoy Bundle"));
+
+        let rst = by_code(AdvisoryCode::IntelRstVmdActive);
+        assert_eq!(rst.severity, AdvisorySeverity::Blocker);
+        assert!(rst.detail.contains("AHCI"));
+
+        let nv = by_code(AdvisoryCode::NvidiaSecureBoot);
+        assert_eq!(nv.severity, AdvisorySeverity::Info);
+        assert_eq!(
+            nv.recommended_distro_id.as_deref(),
+            Some("ubuntu-26.04-lts-desktop")
+        );
+
+        let bl = by_code(AdvisoryCode::BitLockerEnabled);
+        assert_eq!(bl.severity, AdvisorySeverity::Warning);
+        assert!(bl.detail.contains("aka.ms/myrecoverykey"));
+
+        let fs = by_code(AdvisoryCode::FastStartupEnabled);
+        assert_eq!(fs.severity, AdvisorySeverity::Warning);
+        assert!(fs.detail.contains("powercfg /h off"));
+
+        let wifi = by_code(AdvisoryCode::UnsupportedWifiChipset);
+        assert_eq!(wifi.severity, AdvisorySeverity::Warning);
+        assert!(
+            wifi.detail
+                .contains("MediaTek Wi-Fi 6E MT7902 Wireless LAN Card")
+        );
     }
 }
