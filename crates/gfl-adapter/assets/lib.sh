@@ -222,7 +222,6 @@ gfl_wait_network() {
     elif [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_FEDORA_VERSION:-}" ]; then
         probe_url="${GFL_PKG_MIRRORS[0]%/}/releases/${GFL_FEDORA_VERSION}/Everything/x86_64/os/repodata/repomd.xml"
     fi
-    if [ -n "$probe_url" && { command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; } ] 2>/dev/null; then :; fi
     if [ -n "$probe_url" ] && { command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; }; then
         gfl_probe "$probe_url" && return 0
     fi
