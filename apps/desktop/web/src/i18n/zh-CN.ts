@@ -68,6 +68,12 @@ export const zhCN: Dictionary = {
     regionSwitchDesc:
       "切换区域将同步优选对应镜像源池、默认系统语言与中日韩输入法预设。",
     regionPrunedNotice: "已随区域切换自动移除仅限原区域提供的软件：",
+    sshKeysLabel: "预置 SSH 免密登录公钥（可选 · 仅留本地绝不外泄）",
+    sshKeysPlaceholder: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation（每行一条公钥）",
+    sshKeysHint: "写入目标用户 ~/.ssh/authorized_keys (0600)，导出装机配方时自动物理剥离。",
+    sshServerToggle: "启用 OpenSSH Server 远程连接（填入公钥后将自动禁用密码登录防爆破）",
+    sshKeyOnlyBadge: "仅公钥免密加固",
+    sshKeyInvalid: "请输入合法的单行 OpenSSH 公钥（支持 ssh-ed25519 / ecdsa / ssh-rsa，最多 16 条，禁止附带 command= 选项）",
   },
   networkExtras: {
     sectionTitle: "预置 Wi-Fi 自动联网、多源测速与代理",
@@ -203,6 +209,11 @@ export const zhCN: Dictionary = {
     applying: "正在校验...",
     importSuccess:
       "装机配方已成功应用！已自动强制启用安全选盘模式，你可随时在侧边栏核对账号、网络与软件清单。",
+    jumpToPasswordBtn: "前往设置登录密码 →",
+    clipboardDetectedPrefix: "检测到剪贴板中有装机配方：",
+    clipboardImportBtn: "一键导入此配方",
+    copyRawCode: "仅复制 #r= 码",
+    copiedRawCode: "已复制 #r= 码！",
     close: "关闭",
   },
   preflight: {
@@ -293,6 +304,8 @@ export const zhCN: Dictionary = {
       "一次性配齐 Steam Proton 运行 Windows 游戏所需的图形与性能组件。",
     cjkFonts: "高清中日韩字体渲染优化（Noto Sans / Serif CJK）",
     cjkFontsDesc: "彻底告别浏览器与办公软件中的方块字、发虚与异体字错乱。",
+    devToolchain: "开发者编译链与终端套件（Git / C/C++ / CMake / Python / ripgrep / 编程字体）",
+    devToolchainDesc: "一次性装齐基础编译器、tmux、JetBrains Mono 等宽字体（CN 区域自动配置清华 PyPI 与 Cargo 稀疏索引镜像）。",
     imeLabel: "中文 / 日韩输入法预设（原生兼容 Wayland）",
     imes: {
       none: "不预装额外输入法（纯英文 / 欧洲键盘）",

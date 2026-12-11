@@ -266,6 +266,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     experience.multimedia_codecs,
     experience.gaming_ready,
     experience.cjk_font_tuning,
+    Boolean(experience.dev_toolchain),
     experience.ime_preset !== "none",
   ].filter(Boolean).length;
 

@@ -8,9 +8,12 @@ import {
   Globe2,
   Info,
   KeyRound,
+  ShieldCheck,
+  TerminalSquare,
   UserCheck,
   X,
 } from "lucide-react";
+import { parseSshAuthorizedKeysInput } from "../lib/validation";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
 import type { RegionProfile } from "../types/gfl";
 
@@ -55,6 +58,10 @@ export function PanelAccount() {
     hostnameTouched,
     autoLogin,
     setAutoLogin,
+    sshKeysInput,
+    setSshKeysInput,
+    enableSshServer,
+    setEnableSshServer,
     localization,
     setLocalization,
     switchRegion,
@@ -67,6 +74,7 @@ export function PanelAccount() {
   const hasAdvancedError = Boolean(
     visibleFieldError("identity.username") ||
       visibleFieldError("identity.hostname") ||
+      visibleFieldError("identity.ssh_authorized_keys") ||
       visibleFieldError("localization.keyboard_variant"),
   );
 
@@ -74,13 +82,16 @@ export function PanelAccount() {
     () =>
       usernameTouched ||
       hostnameTouched ||
-      Boolean(localization.keyboard_variant),
+      Boolean(localization.keyboard_variant) ||
+      Boolean(sshKeysInput.trim()) ||
+      enableSshServer,
   );
   const [showPassword, setShowPassword] = useState(false);
 
   const effectiveAdvancedOpen = showAdvanced || hasAdvancedError;
   const passwordError = visibleFieldError("password");
   const isPasswordReady = [...plainPassword].length >= 4;
+  const sshKeyCount = parseSshAuthorizedKeysInput(sshKeysInput).length;
 
   return (
     <fieldset
@@ -172,7 +183,7 @@ export function PanelAccount() {
           </FormField>
         </div>
 
-        {/* Progressive Disclosure Bar for Derived System Identity & XKB Layout */}
+        {/* Progressive Disclosure Bar for Derived System Identity, XKB Layout & Local SSH Workstation Access */}
         <div className="rounded-md bg-surface-3 border border-white/[0.07] px-3 py-2 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -188,6 +199,12 @@ export function PanelAccount() {
                   ? ` (${localization.keyboard_variant})`
                   : ""}
               </span>
+              {(sshKeyCount > 0 || enableSshServer) && (
+                <span className="inline-flex items-center gap-1 font-mono text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                  <TerminalSquare className="w-3 h-3" />
+                  SSH{sshKeyCount > 0 ? ` (${sshKeyCount})` : ""}
+                </span>
+              )}
             </div>
             <button
               type="button"
@@ -208,90 +225,147 @@ export function PanelAccount() {
           </div>
 
           {effectiveAdvancedOpen && (
-            <div className="pt-2.5 border-t border-white/[0.06] grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <FormField
-                htmlFor="gfl-input-username"
-                label={t.step2.username}
-                error={visibleFieldError("identity.username")}
-              >
-                <input
-                  id="gfl-input-username"
-                  type="text"
-                  value={username}
-                  onChange={(e) => setUsername(e.target.value.toLowerCase())}
-                  onBlur={() => markFieldTouched("identity.username")}
-                  className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                />
-              </FormField>
-
-              <FormField
-                htmlFor="gfl-input-hostname"
-                label={t.step2.hostname}
-                error={visibleFieldError("identity.hostname")}
-              >
-                <input
-                  id="gfl-input-hostname"
-                  type="text"
-                  value={hostname}
-                  onChange={(e) => setHostname(e.target.value)}
-                  onBlur={() => markFieldTouched("identity.hostname")}
-                  className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                />
-              </FormField>
-
-              <FormField htmlFor="gfl-select-keyboard" label={t.step2.keyboard}>
-                <select
-                  id="gfl-select-keyboard"
-                  value={
-                    COMMON_LAYOUTS.some(
-                      (k) => k.value === localization.keyboard_layout,
-                    )
-                      ? localization.keyboard_layout
-                      : "__custom__"
-                  }
-                  onChange={(e) => {
-                    if (e.target.value !== "__custom__") {
-                      setLocalization({ keyboard_layout: e.target.value });
-                    }
-                  }}
-                  className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+            <div className="pt-2.5 border-t border-white/[0.06] space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <FormField
+                  htmlFor="gfl-input-username"
+                  label={t.step2.username}
+                  error={visibleFieldError("identity.username")}
                 >
-                  {COMMON_LAYOUTS.map((k) => (
-                    <option key={k.value} value={k.value}>
-                      {k.label}
-                    </option>
-                  ))}
-                  {!COMMON_LAYOUTS.some(
-                    (k) => k.value === localization.keyboard_layout,
-                  ) && (
-                    <option value="__custom__">
-                      {localization.keyboard_layout}
-                    </option>
-                  )}
-                </select>
-              </FormField>
+                  <input
+                    id="gfl-input-username"
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value.toLowerCase())}
+                    onBlur={() => markFieldTouched("identity.username")}
+                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
+                  />
+                </FormField>
 
-              <FormField
-                htmlFor="gfl-input-keyboard-variant"
-                label={t.step2.keyboardVariant}
-                error={visibleFieldError("localization.keyboard_variant")}
-              >
-                <input
-                  id="gfl-input-keyboard-variant"
-                  type="text"
-                  value={localization.keyboard_variant ?? ""}
-                  placeholder="intl / nodeadkeys"
-                  onChange={(e) =>
-                    setLocalization({
-                      keyboard_variant: e.target.value || null,
-                    })
-                  }
-                  onBlur={() =>
-                    markFieldTouched("localization.keyboard_variant")
-                  }
-                  className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                />
-              </FormField>
+                <FormField
+                  htmlFor="gfl-input-hostname"
+                  label={t.step2.hostname}
+                  error={visibleFieldError("identity.hostname")}
+                >
+                  <input
+                    id="gfl-input-hostname"
+                    type="text"
+                    value={hostname}
+                    onChange={(e) => setHostname(e.target.value)}
+                    onBlur={() => markFieldTouched("identity.hostname")}
+                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
+                  />
+                </FormField>
+
+                <FormField
+                  htmlFor="gfl-select-keyboard"
+                  label={t.step2.keyboard}
+                >
+                  <select
+                    id="gfl-select-keyboard"
+                    value={
+                      COMMON_LAYOUTS.some(
+                        (k) => k.value === localization.keyboard_layout,
+                      )
+                        ? localization.keyboard_layout
+                        : "__custom__"
+                    }
+                    onChange={(e) => {
+                      if (e.target.value !== "__custom__") {
+                        setLocalization({ keyboard_layout: e.target.value });
+                      }
+                    }}
+                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+                  >
+                    {COMMON_LAYOUTS.map((k) => (
+                      <option key={k.value} value={k.value}>
+                        {k.label}
+                      </option>
+                    ))}
+                    {!COMMON_LAYOUTS.some(
+                      (k) => k.value === localization.keyboard_layout,
+                    ) && (
+                      <option value="__custom__">
+                        {localization.keyboard_layout}
+                      </option>
+                    )}
+                  </select>
+                </FormField>
+
+                <FormField
+                  htmlFor="gfl-input-keyboard-variant"
+                  label={t.step2.keyboardVariant}
+                  error={visibleFieldError("localization.keyboard_variant")}
+                >
+                  <input
+                    id="gfl-input-keyboard-variant"
+                    type="text"
+                    value={localization.keyboard_variant ?? ""}
+                    placeholder="intl / nodeadkeys"
+                    onChange={(e) =>
+                      setLocalization({
+                        keyboard_variant: e.target.value || null,
+                      })
+                    }
+                    onBlur={() =>
+                      markFieldTouched("localization.keyboard_variant")
+                    }
+                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
+                  />
+                </FormField>
+              </div>
+
+              {/* Local-Only Workstation SSH Public Keys & Key-Only Hardened sshd */}
+              <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
+                <FormField
+                  htmlFor="gfl-input-ssh-keys"
+                  label={t.accountExtras.sshKeysLabel}
+                  error={visibleFieldError("identity.ssh_authorized_keys")}
+                >
+                  <textarea
+                    id="gfl-input-ssh-keys"
+                    rows={2}
+                    value={sshKeysInput}
+                    placeholder={t.accountExtras.sshKeysPlaceholder}
+                    onChange={(e) => setSshKeysInput(e.target.value)}
+                    onBlur={() =>
+                      markFieldTouched("identity.ssh_authorized_keys")
+                    }
+                    className="w-full rounded-md bg-surface-2 border border-white/[0.1] p-2.5 text-xs font-mono text-zinc-100 select-text"
+                  />
+                </FormField>
+                <p className="text-[11px] text-zinc-400">
+                  {t.accountExtras.sshKeysHint}
+                </p>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    role="checkbox"
+                    aria-checked={enableSshServer}
+                    onClick={() => setEnableSshServer(!enableSshServer)}
+                    className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer"
+                  >
+                    <span
+                      className={`w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
+                        enableSshServer
+                          ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                          : "bg-surface-2 border-zinc-600 text-transparent"
+                      }`}
+                    >
+                      <Check className="w-3 h-3 stroke-[2.75]" />
+                    </span>
+                    <span>{t.accountExtras.sshServerToggle}</span>
+                  </button>
+
+                  {enableSshServer && sshKeyCount > 0 && (
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      <ShieldCheck className="w-3 h-3" />
+                      <span>{t.accountExtras.sshKeyOnlyBadge}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
           )}
         </div>
