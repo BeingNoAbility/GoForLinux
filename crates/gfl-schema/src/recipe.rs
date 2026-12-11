@@ -351,6 +351,14 @@ impl GflRecipe {
         Ok(base64url_encode(json.as_bytes()))
     }
 
+    /// Encode this recipe as a `goforlinux://recipe?r=<base64url>` desktop deep-link URL.
+    ///
+    /// Uses a `?r=` query parameter rather than a `#` fragment so Windows/Chromium external
+    /// protocol handlers never strip the payload during OS shell handoff.
+    pub fn to_deep_link(&self) -> Result<String, ValidationError> {
+        Ok(format!("goforlinux://recipe?r={}", self.to_share_code()?))
+    }
+
     /// Decode and validate a [`GflRecipe`] from a raw `<base64url>` token, `#r=<base64url>`,
     /// `r=<base64url>`, or a full URL containing `#r=<base64url>`.
     ///
@@ -403,16 +411,42 @@ fn extract_share_token(input: &str) -> Result<&str, ValidationError> {
         return Err(field_err("share_code", "share code must not be empty"));
     }
 
-    let token = if let Some((_, frag)) = trimmed.split_once('#') {
-        frag.split('&')
-            .find_map(|part| part.strip_prefix("r="))
-            .ok_or_else(|| field_err("share_code", "URL fragment does not contain `#r=<code>`"))?
+    fn find_r_param(params: &str) -> Option<&str> {
+        params
+            .split('&')
+            .find_map(|part| part.trim().strip_prefix("r="))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    let (before_hash, frag_opt) = match trimmed.split_once('#') {
+        Some((head, frag)) => (head, Some(frag)),
+        None => (trimmed, None),
+    };
+
+    if let Some(frag) = frag_opt
+        && let Some(tok) = find_r_param(frag)
+    {
+        return Ok(tok);
+    }
+
+    if let Some((_, query)) = before_hash.split_once('?')
+        && let Some(tok) = find_r_param(query)
+    {
+        return Ok(tok);
+    }
+
+    let token = if frag_opt.is_some() {
+        return Err(field_err(
+            "share_code",
+            "URL fragment does not contain `#r=<code>`",
+        ));
     } else if let Some(rest) = trimmed.strip_prefix("r=") {
-        rest.split('&').next().unwrap_or(rest)
+        rest.split('&').next().unwrap_or(rest).trim()
     } else if trimmed.contains("://") {
         return Err(field_err(
             "share_code",
-            "URL does not contain a `#r=<code>` fragment",
+            "URL does not contain a `?r=<code>` or `#r=<code>` recipe token",
         ));
     } else {
         trimmed
@@ -1801,5 +1835,29 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn deep_link_and_query_string_share_urls_roundtrip_cleanly() {
+        let cat = bundled_test_catalog();
+        let recipe = GflRecipe::from_intent(
+            &sample_full_intent(),
+            Some("CS101 Deep Link".into()),
+            Some("Zero-secret protocol test".into()),
+        );
+        let deep = recipe.to_deep_link().unwrap();
+        assert!(deep.starts_with("goforlinux://recipe?r="), "{deep}");
+
+        let decoded_deep = GflRecipe::from_share_code(&deep, Some(&cat)).unwrap();
+        assert_eq!(decoded_deep, recipe);
+
+        let multi_query = format!(
+            "goforlinux://open?utm_source=pages&r={}&lang=zh-CN#top",
+            recipe.to_share_code().unwrap()
+        );
+        let decoded_multi = GflRecipe::from_share_code(&multi_query, Some(&cat)).unwrap();
+        assert_eq!(decoded_multi, recipe);
+
+        assert!(GflRecipe::from_share_code("goforlinux://recipe?foo=bar", Some(&cat)).is_err());
     }
 }
