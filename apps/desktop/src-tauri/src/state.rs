@@ -1,0 +1,195 @@
+//! Shared application state for the GoForLinux Tauri v2 backend.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gfl_catalog::{
+    CatalogSource, CatalogStore, DEFAULT_CATALOG_URL, TRUSTED_CATALOG_PUBKEYS, bundled_catalog,
+};
+use gfl_mirror::build_client;
+use gfl_schema::RemoteCatalog;
+use tokio::sync::{Mutex, RwLock};
+
+#[derive(Debug, Clone)]
+pub struct CatalogSnapshot {
+    pub catalog: RemoteCatalog,
+    pub source: &'static str,
+    pub warnings: Vec<String>,
+}
+
+impl CatalogSnapshot {
+    pub fn bundled() -> Self {
+        Self {
+            catalog: bundled_catalog(),
+            source: "bundled",
+            warnings: Vec::new(),
+        }
+    }
+}
+
+pub struct AppState {
+    pub client: reqwest::Client,
+    pub cache_dir: PathBuf,
+    pub iso_cache_dir: PathBuf,
+    pub catalog: Arc<RwLock<CatalogSnapshot>>,
+    /// Serializes `execute_build` and `restore_usb_disk` runs so concurrent IPC requests
+    /// cannot race on `.part` downloads or physical USB drive formatting/flashing.
+    pub build_lock: Mutex<()>,
+    pub remote_catalog_url: Option<String>,
+    pub trusted_public_keys: Vec<String>,
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        let base_dir = default_data_dir();
+        let cache_dir = base_dir.join("catalog-cache");
+        let iso_cache_dir = base_dir.join("isos");
+
+        // Release builds strictly pin the compile-time catalog endpoint and Ed25519 key ring,
+        // ignoring `HKCU\Environment` / process environment variables so unprivileged malware
+        // cannot hijack the catalog trust root.
+        #[cfg(not(debug_assertions))]
+        let (remote_catalog_url, trusted_public_keys) = (
+            Some(DEFAULT_CATALOG_URL.to_string()),
+            TRUSTED_CATALOG_PUBKEYS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        );
+
+        #[cfg(debug_assertions)]
+        let (remote_catalog_url, trusted_public_keys) = {
+            let url = std::env::var("GFL_CATALOG_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(DEFAULT_CATALOG_URL.to_string()));
+            let keys: Vec<String> = match std::env::var("GFL_CATALOG_PUBKEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(override_keys) => override_keys
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect(),
+                None => TRUSTED_CATALOG_PUBKEYS
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            };
+            (url, keys)
+        };
+
+        Self {
+            client: build_client(),
+            cache_dir,
+            iso_cache_dir,
+            catalog: Arc::new(RwLock::new(CatalogSnapshot::bundled())),
+            build_lock: Mutex::new(()),
+            remote_catalog_url,
+            trusted_public_keys,
+        }
+    }
+
+    pub async fn refresh_catalog(&self) -> CatalogSnapshot {
+        if self.trusted_public_keys.is_empty() {
+            return self.catalog.read().await.clone();
+        }
+        let loaded = CatalogStore::with_keys(&self.cache_dir, self.trusted_public_keys.clone())
+            .load(&self.client, self.remote_catalog_url.as_deref())
+            .await;
+        let source = match loaded.source {
+            CatalogSource::Remote => "remote",
+            CatalogSource::Cache => "cache",
+            CatalogSource::Bundled => "bundled",
+        };
+        let snap = CatalogSnapshot {
+            catalog: loaded.catalog,
+            source,
+            warnings: loaded.warnings,
+        };
+        *self.catalog.write().await = snap.clone();
+        snap
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn fallback_temp_cache_dirname(username: Option<&str>) -> String {
+    let clean_user = username
+        .map(|u| {
+            u.trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .take(64)
+                .collect::<String>()
+        })
+        .filter(|u| !u.is_empty());
+    match clean_user {
+        Some(u) => format!("goforlinux-cache-{u}"),
+        None => "goforlinux-cache".to_string(),
+    }
+}
+
+fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return PathBuf::from(local).join("GoForLinux");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("goforlinux");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".cache").join("goforlinux");
+    }
+    let user = std::env::var("USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("USERNAME")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    std::env::temp_dir().join(fallback_temp_cache_dirname(user.as_deref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_app_state_pins_compile_time_catalog_trust_root() {
+        let state = AppState::new();
+        assert!(state.remote_catalog_url.is_some());
+        assert!(!state.trusted_public_keys.is_empty());
+    }
+
+    #[test]
+    fn temp_cache_fallback_appends_sanitized_os_username() {
+        assert_eq!(
+            fallback_temp_cache_dirname(Some("alice_01")),
+            "goforlinux-cache-alice_01"
+        );
+        assert_eq!(
+            fallback_temp_cache_dirname(Some("../domain\\bob")),
+            "goforlinux-cache-domainbob"
+        );
+        assert_eq!(fallback_temp_cache_dirname(Some("   ")), "goforlinux-cache");
+        assert_eq!(fallback_temp_cache_dirname(None), "goforlinux-cache");
+    }
+}

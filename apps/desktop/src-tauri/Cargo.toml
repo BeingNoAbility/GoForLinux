@@ -1,0 +1,54 @@
+[package]
+name = "goforlinux-desktop"
+version = "0.1.0"
+description = "GoForLinux — Plain-English Linux Pre-Configured USB & VM Wizard"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/BeingNoAbility/GoForLinux"
+rust-version = "1.88"
+
+# Standalone workspace so root `cargo test --workspace` on headless Linux CI does not
+# pull Linux WebKitGTK system libraries, while Windows builds compile natively.
+[workspace]
+
+[lib]
+name = "goforlinux_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+gfl-schema = { path = "../../../crates/gfl-schema" }
+gfl-mirror = { path = "../../../crates/gfl-mirror" }
+gfl-catalog = { path = "../../../crates/gfl-catalog" }
+gfl-download = { path = "../../../crates/gfl-download" }
+gfl-adapter = { path = "../../../crates/gfl-adapter" }
+gfl-usb = { path = "../../../crates/gfl-usb" }
+gfl-platform-win = { path = "../../../crates/gfl-platform-win" }
+
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "sync"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "socks"] }
+getrandom = "0.3"
+hex = "0.4"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

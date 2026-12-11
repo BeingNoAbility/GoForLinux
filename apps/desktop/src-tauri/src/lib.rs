@@ -1,0 +1,42 @@
+//! GoForLinux Tauri v2 Desktop Application Backend.
+
+pub mod commands;
+pub mod elevate;
+pub mod state;
+
+use state::AppState;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .try_init();
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState::new())
+        .invoke_handler(tauri::generate_handler![
+            commands::get_catalog,
+            commands::get_host_defaults,
+            commands::get_host_preflight,
+            commands::read_current_wifi,
+            commands::list_usb_disks,
+            commands::restore_usb_disk,
+            commands::export_recipe,
+            commands::import_recipe,
+            commands::run_speedtest,
+            commands::flathub_search,
+            commands::flathub_popular,
+            commands::hash_password,
+            commands::validate_intent,
+            commands::preview_payload,
+            commands::inspect_local_iso,
+            commands::execute_build,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running GoForLinux desktop wizard");
+}
