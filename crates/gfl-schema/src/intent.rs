@@ -122,6 +122,17 @@ pub struct NetworkConfig {
     pub proxy: ProxyConfig,
 }
 
+/// Wi-Fi key management mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WifiSecurity {
+    Open,
+    /// WPA / WPA2-Personal (and WPA2/WPA3 transition networks).
+    WpaPsk,
+    /// Pure WPA3-Personal (SAE, required for 6 GHz / WPA3-only SSIDs).
+    Wpa3Sae,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WifiConfig {
@@ -129,10 +140,23 @@ pub struct WifiConfig {
     /// WPA/WPA2/WPA3-Personal passphrase. `None` means an open network.
     #[serde(default)]
     pub psk: Option<String>,
+    /// Optional explicit key-management mode (inferred from `psk` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<WifiSecurity>,
     #[serde(default)]
     pub hidden: bool,
     #[serde(default)]
     pub inherited_from_windows: bool,
+}
+
+impl WifiConfig {
+    pub fn effective_security(&self) -> WifiSecurity {
+        match self.security {
+            Some(sec) => sec,
+            None if self.psk.is_some() => WifiSecurity::WpaPsk,
+            None => WifiSecurity::Open,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

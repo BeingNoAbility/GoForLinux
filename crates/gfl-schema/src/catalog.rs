@@ -1,11 +1,28 @@
 //! Remote catalog (`catalog.v1.json`): distros, regional mirror pools, curated presets & apps.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::SCHEMA_VERSION;
 use crate::intent::{RegionProfile, UserIntent};
+use crate::validation::is_safe_url;
+
+static GENERATED_AT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$").expect("valid regex"));
+static DISTRO_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}$").expect("valid regex"));
+static VERSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$").expect("valid regex"));
+static CODENAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{1,31}$").expect("valid regex"));
+
+pub(crate) fn is_safe_distro_id(id: &str) -> bool {
+    !id.contains("..") && DISTRO_ID_RE.is_match(id)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -115,17 +132,34 @@ impl MirrorPool {
     }
 
     /// Default fallback order for a set of region tags without probing:
-    /// region matches first (catalog order), then other non-official, official last.
+    /// most-specific region matches first, then `global`-tagged non-official mirrors,
+    /// and the official upstream endpoint last.
     pub fn default_order(&self, region_tags: &[String]) -> Vec<String> {
-        let matches = |m: &MirrorEntry| m.regions.iter().any(|r| region_tags.contains(r));
+        let push_unique = |out: &mut Vec<String>, url: &str| {
+            if !out.iter().any(|u| u == url) {
+                out.push(url.to_string());
+            }
+        };
         let mut out: Vec<String> = Vec::new();
-        for m in self.mirrors.iter().filter(|m| !m.official && matches(m)) {
-            out.push(m.base_url.clone());
+        for tag in region_tags {
+            for m in self
+                .mirrors
+                .iter()
+                .filter(|m| !m.official && m.regions.iter().any(|r| r == tag))
+            {
+                push_unique(&mut out, &m.base_url);
+            }
+        }
+        for m in self
+            .mirrors
+            .iter()
+            .filter(|m| !m.official && m.regions.iter().any(|r| r == "global"))
+        {
+            push_unique(&mut out, &m.base_url);
         }
         if let Some(o) = self.official() {
-            out.push(o.base_url.clone());
+            push_unique(&mut out, &o.base_url);
         }
-        out.dedup();
         out
     }
 }
@@ -251,6 +285,8 @@ pub enum CatalogLookupError {
     NoInstaller { app: String, family: DistroFamily },
     #[error("invalid flatpak app id `{0}`")]
     InvalidFlatpakId(String),
+    #[error("invalid catalog entry: {0}")]
+    InvalidEntry(String),
 }
 
 /// Map a region profile + IANA timezone to mirror region tags (most specific first).
@@ -273,6 +309,7 @@ pub fn region_tags(profile: RegionProfile, timezone: &str) -> Vec<String> {
             _,
             "America/Sao_Paulo"
             | "America/Buenos_Aires"
+            | "America/Argentina/Buenos_Aires"
             | "America/Santiago"
             | "America/Bogota"
             | "America/Lima",
@@ -311,6 +348,45 @@ pub fn is_valid_flatpak_id(id: &str) -> bool {
                 && p.chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
         })
+}
+
+fn is_valid_pkg_name(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 128
+        && p.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".+_-:".contains(c))
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_safe_iso_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && !name.contains("..")
+        && !name.ends_with(['.', ' '])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !"/\\:*?\"<>|".contains(c))
+}
+
+/// Safe non-empty forward-slash relative path within a mirror pool (no leading `/`, `\`, `..`,
+/// empty segments, scheme injections, or control characters).
+fn is_safe_relative_repo_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 512
+        && !path.starts_with('/')
+        && !path.contains('\\')
+        && !path.contains("://")
+        && !path
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '?' | '#'))
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 impl RemoteCatalog {
@@ -364,9 +440,78 @@ impl RemoteCatalog {
             .collect()
     }
 
-    /// Check internal consistency (pool references, preset/app references, flatpak ids).
+    /// Check internal consistency, uniqueness, and URL/package safety across all catalog entries.
     pub fn validate(&self) -> Result<(), CatalogLookupError> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(CatalogLookupError::InvalidEntry(format!(
+                "unsupported catalog schema_version {}",
+                self.schema_version
+            )));
+        }
+        if !GENERATED_AT_RE.is_match(&self.generated_at) {
+            return Err(CatalogLookupError::InvalidEntry(format!(
+                "invalid RFC 3339 UTC generated_at `{}`",
+                self.generated_at
+            )));
+        }
+
+        let mut distro_ids = BTreeSet::new();
         for d in &self.distros {
+            if !is_safe_distro_id(&d.id) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "invalid distro id `{}`",
+                    d.id
+                )));
+            }
+            if !distro_ids.insert(&d.id) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "duplicate distro id `{}`",
+                    d.id
+                )));
+            }
+            if !VERSION_RE.is_match(&d.version) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "invalid version `{}` on distro `{}`",
+                    d.version, d.id
+                )));
+            }
+            if d.family == DistroFamily::Ubuntu
+                && !d
+                    .codename
+                    .as_deref()
+                    .is_some_and(|c| CODENAME_RE.is_match(c))
+            {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "Ubuntu distro `{}` must define a valid ASCII codename",
+                    d.id
+                )));
+            }
+            if !is_safe_iso_filename(&d.iso.filename) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "unsafe ISO filename `{}` on distro `{}`",
+                    d.iso.filename, d.id
+                )));
+            }
+            if !is_safe_relative_repo_path(&d.iso.relative_path) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "unsafe ISO relative_path `{}` on distro `{}`",
+                    d.iso.relative_path, d.id
+                )));
+            }
+            if !d.iso.checksum_url.starts_with("https://") || !is_safe_url(&d.iso.checksum_url) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "unsafe or non-HTTPS checksum_url on distro `{}`",
+                    d.id
+                )));
+            }
+            if let Some(sha) = &d.iso.sha256
+                && !is_valid_sha256(sha)
+            {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "invalid ISO sha256 on distro `{}`",
+                    d.id
+                )));
+            }
             self.pool(d, &d.pools.iso)?;
             self.pool(d, &d.pools.pkg)?;
             self.pool(d, &d.pools.flathub)?;
@@ -374,22 +519,107 @@ impl RemoteCatalog {
                 self.pool(d, rf)?;
             }
         }
+
+        for (pool_id, pool) in &self.mirror_pools {
+            if !is_safe_relative_repo_path(&pool.probe_path) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "unsafe probe_path `{}` in pool `{pool_id}`",
+                    pool.probe_path
+                )));
+            }
+            if pool.mirrors.is_empty() {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "mirror pool `{pool_id}` must not be empty"
+                )));
+            }
+            if pool.official().is_none() {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "mirror pool `{pool_id}` must include an official fallback mirror"
+                )));
+            }
+            let mut mirror_ids = BTreeSet::new();
+            for m in &pool.mirrors {
+                if !mirror_ids.insert(&m.id) {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "duplicate mirror id `{}` in pool `{pool_id}`",
+                        m.id
+                    )));
+                }
+                if !is_safe_url(&m.base_url) {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "unsafe base_url `{}` in pool `{pool_id}`",
+                        m.base_url
+                    )));
+                }
+                if matches!(pool.kind, PoolKind::Rpmfusion | PoolKind::Flathub)
+                    && !m.base_url.starts_with("https://")
+                {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "non-HTTPS base_url `{}` in {:?} pool `{pool_id}`",
+                        m.base_url, pool.kind
+                    )));
+                }
+            }
+        }
+
+        let mut app_ids = BTreeSet::new();
+        for a in &self.curated_apps {
+            if !app_ids.insert(&a.id) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "duplicate curated app id `{}`",
+                    a.id
+                )));
+            }
+            for inst in a.installers.values() {
+                match inst {
+                    AppInstaller::Flatpak { app_id } => {
+                        if !is_valid_flatpak_id(app_id) {
+                            return Err(CatalogLookupError::InvalidFlatpakId(app_id.clone()));
+                        }
+                    }
+                    AppInstaller::Apt { packages } | AppInstaller::Dnf { packages, .. } => {
+                        if packages.is_empty() || !packages.iter().all(|p| is_valid_pkg_name(p)) {
+                            return Err(CatalogLookupError::InvalidEntry(format!(
+                                "invalid package name in app `{}`",
+                                a.id
+                            )));
+                        }
+                    }
+                    AppInstaller::DirectDeb { url, sha256 }
+                    | AppInstaller::DirectRpm { url, sha256 } => {
+                        if !(url.starts_with("https://") && is_safe_url(url)) {
+                            return Err(CatalogLookupError::InvalidEntry(format!(
+                                "unsafe or non-HTTPS direct download URL `{url}` in app `{}`",
+                                a.id
+                            )));
+                        }
+                        if let Some(h) = sha256
+                            && !is_valid_sha256(h)
+                        {
+                            return Err(CatalogLookupError::InvalidEntry(format!(
+                                "invalid sha256 in app `{}`",
+                                a.id
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut preset_ids = BTreeSet::new();
         for p in &self.curated_presets {
+            if !preset_ids.insert(&p.id) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "duplicate preset id `{}`",
+                    p.id
+                )));
+            }
             for id in &p.curated_ids {
                 self.app(id)?;
             }
             for id in &p.flatpak_ids {
                 if !is_valid_flatpak_id(id) {
                     return Err(CatalogLookupError::InvalidFlatpakId(id.clone()));
-                }
-            }
-        }
-        for a in &self.curated_apps {
-            for inst in a.installers.values() {
-                if let AppInstaller::Flatpak { app_id } = inst
-                    && !is_valid_flatpak_id(app_id)
-                {
-                    return Err(CatalogLookupError::InvalidFlatpakId(app_id.clone()));
                 }
             }
         }
@@ -473,6 +703,185 @@ impl RemoteCatalog {
 mod tests {
     use super::*;
 
+    fn sample_catalog_with_direct_urls(deb_url: &str, rpm_url: &str) -> RemoteCatalog {
+        let mut installers = BTreeMap::new();
+        installers.insert(
+            DistroFamily::Ubuntu,
+            AppInstaller::DirectDeb {
+                url: deb_url.to_string(),
+                sha256: None,
+            },
+        );
+        installers.insert(
+            DistroFamily::Fedora,
+            AppInstaller::DirectRpm {
+                url: rpm_url.to_string(),
+                sha256: None,
+            },
+        );
+
+        let mut mirror_pools = BTreeMap::new();
+        for (id, kind) in [
+            ("iso-pool", PoolKind::Iso),
+            ("pkg-pool", PoolKind::Apt),
+            ("flathub", PoolKind::Flathub),
+        ] {
+            mirror_pools.insert(
+                id.to_string(),
+                MirrorPool {
+                    kind,
+                    probe_path: "probe".to_string(),
+                    mirrors: vec![MirrorEntry {
+                        id: "official".to_string(),
+                        name: "Official".to_string(),
+                        regions: vec!["global".to_string()],
+                        base_url: "https://example.org/repo".to_string(),
+                        official: true,
+                    }],
+                },
+            );
+        }
+
+        RemoteCatalog {
+            schema_version: SCHEMA_VERSION,
+            generated_at: "2026-12-11T08:00:00Z".to_string(),
+            distros: vec![DistroSpec {
+                id: "ubuntu-26.04-lts-desktop".to_string(),
+                family: DistroFamily::Ubuntu,
+                adapter: "ubuntu-subiquity-v1".to_string(),
+                name: "Ubuntu 26.04 LTS".to_string(),
+                version: "26.04.1".to_string(),
+                codename: Some("resolute".to_string()),
+                arch: "amd64".to_string(),
+                scene_badge_i18n: BTreeMap::new(),
+                summary_i18n: BTreeMap::new(),
+                iso: IsoSpec {
+                    filename: "ubuntu-26.04.1-desktop-amd64.iso".to_string(),
+                    size_bytes: 1024,
+                    sha256: None,
+                    checksum_url: "https://releases.ubuntu.com/26.04/SHA256SUMS".to_string(),
+                    relative_path: "26.04/ubuntu-26.04.1-desktop-amd64.iso".to_string(),
+                },
+                pools: DistroPools {
+                    iso: "iso-pool".to_string(),
+                    pkg: "pkg-pool".to_string(),
+                    rpmfusion: None,
+                    flathub: "flathub".to_string(),
+                },
+            }],
+            mirror_pools,
+            curated_presets: Vec::new(),
+            curated_apps: vec![CuratedApp {
+                id: "vendor-app".to_string(),
+                name: "Vendor App".to_string(),
+                category: "browser".to_string(),
+                regions: vec!["*".to_string()],
+                description_i18n: BTreeMap::new(),
+                installers,
+            }],
+        }
+    }
+
+    #[test]
+    fn direct_deb_and_rpm_enforce_https() {
+        let ok = sample_catalog_with_direct_urls(
+            "https://vendor.example.com/pkg/app_amd64.deb",
+            "https://vendor.example.com/pkg/app_x86_64.rpm",
+        );
+        assert!(ok.validate().is_ok());
+
+        let http_deb = sample_catalog_with_direct_urls(
+            "http://vendor.example.com/pkg/app_amd64.deb",
+            "https://vendor.example.com/pkg/app_x86_64.rpm",
+        );
+        let err_deb = http_deb.validate().unwrap_err();
+        assert!(
+            matches!(&err_deb, CatalogLookupError::InvalidEntry(msg) if msg.contains("non-HTTPS")),
+            "expected non-HTTPS InvalidEntry for DirectDeb, got {err_deb:?}"
+        );
+
+        let http_rpm = sample_catalog_with_direct_urls(
+            "https://vendor.example.com/pkg/app_amd64.deb",
+            "http://vendor.example.com/pkg/app_x86_64.rpm",
+        );
+        let err_rpm = http_rpm.validate().unwrap_err();
+        assert!(
+            matches!(&err_rpm, CatalogLookupError::InvalidEntry(msg) if msg.contains("non-HTTPS")),
+            "expected non-HTTPS InvalidEntry for DirectRpm, got {err_rpm:?}"
+        );
+    }
+
+    #[test]
+    fn catalog_validate_enforces_relative_paths_official_mirror_and_https_pools() {
+        let base = sample_catalog_with_direct_urls(
+            "https://vendor.example.com/pkg/app_amd64.deb",
+            "https://vendor.example.com/pkg/app_x86_64.rpm",
+        );
+
+        for bad_path in [
+            "",
+            "/abs/path.iso",
+            "a\\b.iso",
+            "../escape.iso",
+            "bad\n.iso",
+        ] {
+            let mut c = base.clone();
+            c.distros[0].iso.relative_path = bad_path.to_string();
+            assert!(c.validate().is_err(), "expected rejection for `{bad_path}`");
+
+            let mut c_probe = base.clone();
+            c_probe.mirror_pools.get_mut("iso-pool").unwrap().probe_path = bad_path.to_string();
+            assert!(
+                c_probe.validate().is_err(),
+                "expected probe_path rejection for `{bad_path}`"
+            );
+        }
+
+        let mut empty_pool = base.clone();
+        empty_pool
+            .mirror_pools
+            .get_mut("iso-pool")
+            .unwrap()
+            .mirrors
+            .clear();
+        assert!(empty_pool.validate().is_err());
+
+        let mut no_official = base.clone();
+        no_official
+            .mirror_pools
+            .get_mut("iso-pool")
+            .unwrap()
+            .mirrors[0]
+            .official = false;
+        assert!(no_official.validate().is_err());
+
+        let mut http_flathub = base.clone();
+        http_flathub
+            .mirror_pools
+            .get_mut("flathub")
+            .unwrap()
+            .mirrors[0]
+            .base_url = "http://mirror.example.org/flathub".to_string();
+        assert!(http_flathub.validate().is_err());
+
+        let mut http_rpmfusion = base;
+        http_rpmfusion.mirror_pools.insert(
+            "rpmfusion".to_string(),
+            MirrorPool {
+                kind: PoolKind::Rpmfusion,
+                probe_path: "free/fedora/rpmfusion-free-release-45.noarch.rpm".to_string(),
+                mirrors: vec![MirrorEntry {
+                    id: "official".to_string(),
+                    name: "Official".to_string(),
+                    regions: vec!["global".to_string()],
+                    base_url: "http://download1.rpmfusion.org".to_string(),
+                    official: true,
+                }],
+            },
+        );
+        assert!(http_rpmfusion.validate().is_err());
+    }
+
     #[test]
     fn flatpak_id_validation() {
         assert!(is_valid_flatpak_id("org.videolan.VLC"));
@@ -483,6 +892,26 @@ mod tests {
         assert!(!is_valid_flatpak_id("org.video lan.VLC"));
         assert!(!is_valid_flatpak_id("org.videolan.VLC; rm -rf /"));
         assert!(!is_valid_flatpak_id("org..VLC"));
+    }
+
+    #[test]
+    fn pkg_name_validation() {
+        assert!(is_valid_pkg_name("steam-installer"));
+        assert!(is_valid_pkg_name("libvulkan1:i386"));
+        assert!(is_valid_pkg_name("g++"));
+        assert!(!is_valid_pkg_name("-y"));
+        assert!(!is_valid_pkg_name("foo;rm"));
+    }
+
+    #[test]
+    fn iso_filename_validation() {
+        assert!(is_safe_iso_filename("ubuntu-26.04.1-desktop-amd64.iso"));
+        assert!(is_safe_iso_filename(
+            "Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"
+        ));
+        assert!(!is_safe_iso_filename("../evil.iso"));
+        assert!(!is_safe_iso_filename("sub/evil.iso"));
+        assert!(!is_safe_iso_filename("C:evil.iso"));
     }
 
     #[test]
