@@ -1,253 +1,115 @@
-# GoForLinux — 双发行版 Adapter 与注入规范（Global-First）
+# GoForLinux — 双发行版 Adapter 与注入规范（Global-First · 实现同步版）
 
-> 本文档给出 V1 首发双发行版（**Ubuntu LTS Desktop** + **Fedora KDE Desktop Live**）的无人值守配置规范、启动参数注入、全球多镜像源回退机制，以及共享的“首次进桌面前（Pre-Desktop）”预装流水线。  
-> 所有地区专属项（CJK 输入法/字体、地区镜像、地区应用）均由 `UserIntent.localization.region_profile` 与 `experience.*` 条件驱动，默认输出纯净、高速的全球通用配置。
+> 本文档与 `crates/gfl-adapter` 及 `crates/gfl-usb` 实际代码保持严格一致，定义 **Ubuntu 26.04 LTS Desktop** 与 **Fedora KDE Plasma Desktop 45 Live** 的无人值守配置、安装器凭据零落盘隔离、单内盘防误抹保护、UEFI GRUB 菜单渲染、多镜像源防劫持故障切换及首次进桌面前（First-Boot）预装流水线。
 
 ---
 
-## 1. 通用架构约束（所有 Adapter 必须遵守）
+## 1. 通用架构约束（所有 Adapter 强制遵守）
 
-1. **U 盘统一卷标**：`GOFORLINUX`（10 字符全大写 ASCII，FAT32 / GRUB / Linux `by-label` 全兼容）。
-2. **目录隔离**：所有 GoForLinux 注入的配置、脚本与回退镜像列表统一放在 U 盘根目录的 `/gfl/` 下，绝不污染官方 ISO 解包目录（唯一修改的官方文件只有纯文本 `boot/grub/grub.cfg`）。
-3. **三项英文引导菜单规范（避免 UEFI 固件字库乱码）**：
-   - 项 0（默认，倒计时 5 秒）：`GoForLinux: Safe Preconfigured Install (Confirm Disk Only)`
-   - 项 1：`Try Live Desktop (No Changes to This PC)`
-   - 项 2（仅当 `safety_mode == full_wipe_unattended` 时生成）：`GoForLinux: Full Unattended Wipe Install (ERASES ENTIRE DISK)`
-4. **安全容错红线**：
-   - 安装期任何第三方软件下载失败、网络超时**必须非阻塞（`|| true`）并写入 `/var/log/goforlinux-install.log`**，绝不允许因单个源抖动导致操作系统安装失败。
-   - 所有联网操作统一封装在 `/usr/local/lib/goforlinux/fallback.sh` 中，具备“连接超时 10s + 低速熔断（20s 低于 30KB/s）+ 自动切换下一镜像源”能力。
+1. **统一 FAT32 卷标**：`GOFORLINUX`（10 字符全大写 ASCII，FAT32 / GRUB `search --label` / Linux `CDLABEL=` 全兼容；双分区大镜像模式下引导分区卷标 `GFLBOOT`）。
+2. **目录隔离与 Secure Boot 直通**：
+   - 官方微软签名 `EFI/BOOT/BOOTX64.EFI`（`shimx64.efi`）与 `grubx64.efi` **原字节保留**。
+   - 所有 GoForLinux 生成文件统一收纳于 `/gfl/` 下；唯一重写的官方文件为纯文本 `grub.cfg`（原始菜单完整保留在 `Advanced options (original boot menu)` 子菜单内）。
+3. **静态脚本 + 单一转义环境文件（零命令注入面）**：
+   - 所有逻辑位于静态脚本 `assets/{lib.sh,provision.sh,distro-ubuntu.sh,distro-fedora.sh}`，构建与测试期强制通过 `bash -n` 与 `shellcheck`（零警告）。
+   - 用户输入仅写入单引号严格转义的 `/usr/local/lib/goforlinux/gfl.env`（权限 `0600`）；Wi-Fi 预共享密钥仅写入 `/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection`（权限 `0600`，兼容 Netplan UTF-8 `ssid=`、纯数字 SSID 字节数组兜底与 WPA2-PSK / WPA3-SAE `key-mgmt=sae`）。
+4. **全自动清盘模式的单内盘安全门禁（Single-Internal-Disk Wipe Guard）**：
+   - 在 `safety_mode == full_wipe_unattended` 下，**严禁**盲目使用 `size: largest` 或无限制 `clearpart --all`（防止在“512 GB NVMe 系统盘 + 2 TB 机械备份盘”台式机上误抹数据盘）。
+   - Ubuntu（`early-commands`）与 Fedora（`%pre`）均扫描 `/sys/block/*`，剔除虚拟块设备（`loop*`/`ram*`/`zram*`/`sr*`/`dm-*`/`md*`/`mmcblk*boot*`/`mmcblk*rpmb*`）、承载安装介质的设备（`/cdrom`、`/run/initramfs/live` 及卷标 `GOFORLINUX`/`GFLBOOT`/`CIDATA`/`OEMDRV`）、USB 总线传输设备（sysfs `/usb` 或 `ID_BUS=usb`）、只读/可移动设备（`ro=1`/`removable=1`）及 `< 8 GiB` 小容量盘：
+     - **仅当合格内部磁盘数量严格为 `1` 时**，才锁定该唯一磁盘自动分区；
+     - **若检测到 `0` 块或 `> 1` 块内部磁盘**，自动降级回图形化安装器的磁盘选择界面（Ubuntu `interactive-sections: [storage]` / Fedora `Installation Destination`），并将原因写入日志。
+5. **全英文 GRUB 菜单标题**（规避主板 UEFI 固件缺中文字库导致方块乱码）：
+   - 默认项（5 秒倒计时）：`GoForLinux: Safe Preconfigured Install of <Distro> (Confirm Disk Only)`
+   - 体验项：`Try <Distro> Live Desktop (No Changes to This PC)`
+   - 可选高危项（仅 `safety_mode == full_wipe_unattended` 时生成）：`GoForLinux: Full Unattended Install of <Distro> (ERASES ENTIRE DISK)`
 
 ---
 
 ## 2. Adapter A：Ubuntu LTS Desktop（`ubuntu-subiquity-v1`）
 
-### 2.1 U 盘注入布局
+### 2.1 U 盘与 CIDATA 种子注入布局（`gfl/payload/` 凭据隔离）
+Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目标系统的 `/var/log/installer/autoinstall-user-data` 与 `subiquity-server-debug.log`。为彻底杜绝 Wi-Fi 明文密码与带认证代理凭据落入安装器日志：
+- 所有 `InstalledFile` 独立暂存于安装介质 `gfl/payload/{idx:02}-{basename}`（以及 `export-vm` 的 `CIDATA` 种子镜像 `gfl-payload/{idx:02}-{basename}`），且带 `user:pass@` 的代理地址绝不写入 `autoinstall.proxy`：
 ```text
 /                                 (FAT32, LABEL=GOFORLINUX)
-├── boot/grub/grub.cfg            # 注入 GoForLinux 英文引导菜单
-├── EFI/BOOT/BOOTX64.EFI          # 官方微软签名 shimx64.efi（原封不动，Secure Boot 直通）
-├── EFI/BOOT/grubx64.efi          # 官方签名 GRUB（原封不动）
-├── casper/...                    # 官方原版 ISO 解包文件
+├── boot/grub/grub.cfg            # 基于原盘 grub.cfg 动态解析内核路径后生成的英文菜单
+├── EFI/BOOT/BOOTX64.EFI          # 官方微软签名 shim（原封不动）
+├── casper/...                    # 官方 ISO 解包文件
 └── gfl/
-    ├── seed/
-    │   ├── meta-data             # NoCloud 元数据
-    │   └── user-data             # Subiquity autoinstall.yaml（安全模式）
-    ├── seed-wipe/                # （可选）全自动抹盘模式专用 user-data
+    ├── README.txt                # 启动热键说明与 Wi-Fi 隐私提醒
+    ├── intent.redacted.json      # 脱敏后的配置快照（供排障）
+    ├── payload/                  # 独立暂存载荷（避免 user-data 内联 base64 泄露凭据）
+    │   ├── 00-gfl.env
+    │   ├── 01-lib.sh
+    │   ├── 02-provision.sh
+    │   ├── 03-distro-ubuntu.sh
+    │   ├── 04-gfl-firstboot.service
+    │   ├── 05-flathub.flatpakrepo
+    │   └── 06-goforlinux-wifi.nmconnection
+    ├── seed/                     # 安全半自动模式 NoCloud 种子（零明文/base64 凭据）
     │   ├── meta-data
     │   └── user-data
-    └── scripts/
-        ├── fallback.sh           # 多镜像源自动回退库
-        ├── write-wifi.sh         # 写入 NetworkManager Wi-Fi 配置（0600 权限）
-        ├── install-stage1.sh     # 安装期：换源 / 驱动 / 解码器 / 游戏库 / 条件 CJK / 原生应用 / 桌面布局
-        └── pre-desktop.sh        # 首次进桌面前 Flathub 预装脚本
+    └── seed-wipe/                # （可选）全自动单盘守护模式 NoCloud 种子
+        ├── meta-data
+        └── user-data
 ```
+- `late-commands` 自动从 `/cdrom/gfl/payload`（或只读临时挂载 `CIDATA` / `GOFORLINUX` / `GFLBOOT` 至 `/run/gfl-cidata`）通过 `install -D -m {mode}` 复制文件至 `/target/...`。
+- 仅针对 **Ventoy** 单文件自动安装模板（`gfl/ventoy/<distro-id>-*.yaml`，启动后 `/cdrom` 挂载原版 ISO 而非 Ventoy 分区），采用 `DeliveryMode::EmbeddedForVentoy`（外包 `sh -c 'set +x; ...'` 抑制调试回显）保持单 YAML 文件自包含。
 
-### 2.2 GRUB 启动参数注入要点
-利用 Ubuntu 内核原生 `ds=nocloud` 指向挂载于 `/cdrom` 的 U 盘路径：
-
+### 2.2 GRUB 参数顺序与引号保护
+Ubuntu `casper` 要求 `autoinstall` 与 `ds=nocloud;...` 位于 `---` 分隔符**之前**，且先执行 `search --set=root --label GOFORLINUX` 再加载图形模块，含分号参数必须加双引号防止被 GRUB 当作命令分隔符：
 ```grub
-set timeout=5
+search --no-floppy --set=root --label GOFORLINUX
+insmod all_video
 set default=0
-
-menuentry "GoForLinux: Safe Preconfigured Install Ubuntu LTS (Confirm Disk Only)" {
-    set gfxpayload=keep
-    linux   /casper/vmlinuz autoinstall "ds=nocloud;s=/cdrom/gfl/seed/" quiet splash ---
-    initrd  /casper/initrd
-}
-
-menuentry "Try Ubuntu LTS Live (No Changes to This PC)" {
-    set gfxpayload=keep
-    linux   /casper/vmlinuz quiet splash ---
-    initrd  /casper/initrd
-}
-```
-> **关键校验点**：分号 `;` 在 GRUB 中会被当成命令分隔符，必须双引号包裹 `"ds=nocloud;s=/cdrom/gfl/seed/"` 或转义 `\;`。
-
-### 2.3 `autoinstall.yaml` 核心规范与防卡死设计
-
-```yaml
-#cloud-config
-autoinstall:
-  version: 1
-
-  # 【防卡死 1】禁止安装器联网自更新，确保全球网络下安装流程可预测、不卡死
-  refresh-installer:
-    update: false
-
-  # 【防卡死 2】禁用安装期默认全量更新与缓慢的 GeoIP 探测，改由 Windows 测速后的最快区域源接管
-  updates: none
-  apt:
-    geoip: false
-    preserve_sources_list: false
-    fallback: offline-install
-    primary:
-      - arches: [amd64, i386]
-        uri: "{{MIRROR_APT_PRIMARY}}"
-    security:
-      - arches: [amd64, i386]
-        uri: "{{MIRROR_APT_PRIMARY}}"
-
-  # 【安全护栏】默认模式仅在选盘界面停下来让人确认；全自动模式则省略此段并写入 storage.layout
-  interactive-sections:
-    - storage
-
-  locale: "{{LOCALE}}"
-  timezone: "{{TIMEZONE}}"
-  keyboard:
-    layout: "{{KEYBOARD_LAYOUT}}"
-    variant: "{{KEYBOARD_VARIANT}}"
-
-  identity:
-    hostname: "{{HOSTNAME}}"
-    username: "{{USERNAME}}"
-    realname: "{{DISPLAY_NAME}}"
-    password: "{{PASSWORD_SHA512}}"
-
-  # 驱动安装统一交由 stage1 脚本走已测速镜像源 + lspci 动态探测
-  drivers:
-    install: false
-
-  late-commands:
-    - mkdir -p /target/usr/local/lib/goforlinux
-    - cp -r /cdrom/gfl/scripts/* /target/usr/local/lib/goforlinux/
-    - chmod +x /target/usr/local/lib/goforlinux/*.sh
-    - /target/usr/local/lib/goforlinux/write-wifi.sh /target
-    - curtin in-target --target=/target -- /usr/local/lib/goforlinux/install-stage1.sh || true
-    - curtin in-target --target=/target -- /usr/local/lib/goforlinux/register-pre-desktop.sh || true
-```
-
-### 2.4 Ubuntu 阶段一（`install-stage1.sh`）关键动作
-1. **多源回退激活 APT**：遍历 `MIRROR_APT_CHAIN`，通过 `apt-get update` 锁定首个高速可用源，写入 `/etc/apt/sources.list.d/ubuntu.sources`（DEB822 格式）。
-2. **显卡驱动与多媒体解码器（目标机动态探测）**：
-   - `auto_gpu_driver == true` 且 `lspci -nn | grep -iE 'VGA|3D' | grep -i nvidia` 命中时，调用 `ubuntu-drivers install` 自动安装适配的闭源驱动。
-   - `multimedia_codecs == true` 时，预先用 `debconf-set-selections` 接受 EULA 后安装 `ubuntu-restricted-extras`，避免弹窗卡死。
-3. **Gaming Ready 套装（`gaming_ready == true`，海外核心需求）**：
-   - 启用 `i386` 多架构（`dpkg --add-architecture i386`），安装 `gamemode`、`mangohud`、`vulkan-tools` 及对应 32 位 Vulkan 运行库（Steam 本体按 `curated_ids` 触发 `steam-installer`）。
-4. **条件化区域与 CJK 语言支持（仅当对应开关启用时执行）**：
-   - `ime_preset == fcitx5_pinyin`：安装 `language-pack-zh-hans`、`fcitx5`、`fcitx5-pinyin` 与 GTK/Qt 前端，并配置 `im-config -n fcitx5`。
-   - `ime_preset == fcitx5_mozc` / `fcitx5_hangul`：按需安装日文/韩文输入法包。
-   - `cjk_font_tuning == true`：安装 `fonts-noto-cjk` 并写入 `/etc/fonts/local.conf` 优化清晰度。
-5. **原生软件直装**：
-   - 遍历 `curated_ids`：对 `direct_deb` 下载至 `/tmp` 后用 `apt-get install -y /tmp/xxx.deb` 解决依赖安装；对 `apt_pkg` 直接安装。
-6. **类 Windows 桌面布局预设（`windows_like_desktop == true`）**：
-   - 写入 `/etc/dconf/db/local.d/01-goforlinux` 并执行 `dconf update`，将 Dock 置于屏幕底部并启用点击最小化。
-7. **Flatpak 基础环境预置**：
-   - 预先安装 `flatpak` 与 `gnome-software-plugin-flatpak` 本体，为阶段二铺平道路。
-
----
-
-## 3. Adapter B：Fedora KDE Desktop Live（`fedora-anaconda-live-v1`）
-
-### 3.1 Fedora Live ISO 的关键架构约束
-- Fedora KDE Live ISO 采用 `LiveOS/squashfs.img` 整包拷贝部署，**Anaconda 会忽略 Kickstart 中的 `%packages` 段**。
-- 所有镜像替换、RPM Fusion、解码器、NVIDIA 驱动、Gaming 运行库、条件化 CJK 输入法与原生 `.rpm` 软件**统一在 `%post` 中执行**。
-- 关键脚本通过 heredoc 直接内联写入 `/usr/local/lib/goforlinux/`，避免 `%post` 挂载 U 盘路径因设备名漂移而失效。
-
-### 3.2 GRUB 启动参数注入要点
-```grub
 set timeout=5
-set default=0
+set timeout_style=menu
 
-menuentry "GoForLinux: Safe Preconfigured Install Fedora KDE (Confirm Disk Only)" {
-    linuxefi /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image inst.ks=hd:LABEL=GOFORLINUX:/gfl/ks-safe.cfg quiet
-    initrdefi /images/pxeboot/initrd.img
-}
-
-menuentry "Try Fedora KDE Live (No Changes to This PC)" {
-    linuxefi /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image quiet
-    initrdefi /images/pxeboot/initrd.img
+menuentry "GoForLinux: Safe Preconfigured Install of Ubuntu 26.04 LTS (Confirm Disk Only)" --id gfl-safe-install-0 {
+    set gfxpayload=keep
+    linux /casper/vmlinuz autoinstall "ds=nocloud;s=/cdrom/gfl/seed/" --- quiet splash
+    initrd /casper/initrd
 }
 ```
-> **关键校验点**：将 U 盘卷标统一设为 `GOFORLINUX` 后，`root=live:CDLABEL=GOFORLINUX` 与 `inst.ks=hd:LABEL=GOFORLINUX:` 保持完全一致。
 
-### 3.3 `ks-safe.cfg` 核心规范
-
-```kickstart
-# GoForLinux Generated Kickstart (Safe Interactive Storage Mode)
-graphical
-lang {{LOCALE}}
-keyboard --xlayouts='{{KEYBOARD_XKB}}'
-timezone {{TIMEZONE}} --utc
-
-rootpw --lock
-user --name={{USERNAME}} --gecos="{{DISPLAY_NAME}}" --groups=wheel --iscrypted --password={{PASSWORD_SHA512}}
-network --hostname={{HOSTNAME}}
-
-# 【安全护栏】安全模式下刻意省略 clearpart / autopart / part，
-# 强制 Anaconda WebUI 仅停留在“Installation Destination（选盘）”等待人工确认；
-# 若用户显式勾选全自动抹盘，则生成 ks-wipe.cfg，附加 zerombr + clearpart --all + autopart --type=btrfs。
-
-reboot
-
-%post --erroronfail=false --log=/var/log/goforlinux-install.log
-mkdir -p /usr/local/lib/goforlinux
-# ...（内联写入 Wi-Fi 配置、fallback.sh、install-stage1.sh、pre-desktop.sh）...
-/usr/local/lib/goforlinux/install-stage1.sh || true
-/usr/local/lib/goforlinux/register-pre-desktop.sh || true
-%end
-```
-
-### 3.4 Fedora 阶段一（`install-stage1.sh`）关键动作
-1. **区域适配的 DNF 加速策略**：
-   - 在 `region_profile == global`（欧美等网络畅通地区）：写入 `max_parallel_downloads=8`、`fastestmirror=True`，保留测速最快的区域直连源并在失败时回退至 Fedora 官方 Metalink。
-   - 在 `region_profile == cn` 等弱国际出口区域：优先使用测速排第一的国内高校/云镜像 `baseurl` 替换 `metalink`，并按回退链表切换。
-2. **RPM Fusion + 多媒体解码器 + Gaming Ready**：
-   - 按测速后的 RPM Fusion 源安装 `rpmfusion-free-release` 与 `rpmfusion-nonfree-release`。
-   - `multimedia_codecs == true`：用 `ffmpeg` 替换 `ffmpeg-free`（`--allowerasing`），并补齐 H.264/HEVC 硬件加速解码器。
-   - `gaming_ready == true`：安装 `gamemode`、`mangohud`、`vulkan-loader.i686`（Steam 经由 RPM Fusion Nonfree 安装）。
-3. **NVIDIA 独显动态探测与 Secure Boot 安全策略**：
-   - 仅当 `lspci` 检测到 NVIDIA 显卡时安装 `akmod-nvidia`、`xorg-x11-drv-nvidia-cuda`。
-   - **关键防黑屏处理**：若检测到目标机处于 UEFI Secure Boot 开启状态（`mokutil --sb-state`），在构建内核模块后记录清晰的开机引导提示（或按 Fedora 官方 `kmodgenca` 流程引导一次性注册本机 MOK 密钥），避免未知原因的黑屏。
-4. **条件化区域与 CJK 支持**：
-   - 仅当 `ime_preset != none` 时安装对应语言包与 `fcitx5`（如 `fcitx5-chinese-addons` / `fcitx5-mozc` / `fcitx5-hangul`、`kcm-fcitx5`），并在 `/etc/xdg/kwinrc` 中启用 KDE Wayland 虚拟键盘集成。
-   - 欧美默认配置下保持纯净零多余包。
-5. **原生 `.rpm` 软件直装**：
-   - 按 `curated_ids` 拉取官方 `.rpm` 并用 `dnf install -y` 补全依赖。
+### 2.3 Subiquity 防卡死与安全要点
+- 强制关闭安装器自更新与在线驱动探测：`refresh-installer.update: false`、`apt.geoip: false`、`drivers.install: false`、`oem.install: false`、`codecs.install: false`、`source.search_drivers: false`。
+- 全自动清盘模式在 `early-commands` 中运行 Python 3 + sysfs 单内盘守护脚本：仅 1 块合格内盘时重写 `/autoinstall.yaml` 精确绑定 `match: { path: /dev/<DISK> }`；多盘或无合格盘时移除 `storage` 并切换为 `interactive-sections: [storage]`，日志落盘于 `/var/log/goforlinux-storage-guard.log`。
+- `apt.fallback: offline-install` + 安装期临时 `disable_suites: [security]`；进入 `provision.sh install` 后，无论联网或离线均写入含 `${suite}-security` 的完整 DEB822 `/etc/apt/sources.list.d/ubuntu.sources`（代理配置 `/etc/apt/apt.conf.d/95goforlinux-proxy` 严格设为 `0600`，并自动将 `socks5://` 归一为 `socks5h://` 供 APT 解析）。
+- Wayland 原生输入法：Ubuntu GNOME 使用原生 `ibus`（`ibus-libpinyin` / `ibus-mozc` / `ibus-hangul`）并写入 `/etc/dconf/db/local.d/10-goforlinux-input`。
 
 ---
 
-## 4. 共享阶段二：首次进桌面前预装流水线（Pre-Desktop Provisioner）
+## 3. Adapter B：Fedora KDE Plasma Live（`fedora-anaconda-live-v1`）
 
-解决 **Flatpak 无法在安装期 chroot 中运行**的限制，让用户在首次看到桌面时即拿到完整预制成品（海外生态中 Discord / Spotify / OBS / Heroic / Bitwarden / VLC / Obsidian 等主力软件均经由 Flathub 交付）。
+### 3.1 Fedora 42–45 Live 安装器机制、`%pre` 上游配置保留与单盘守护
+上游 Anaconda 在 Live 镜像环境中有三项关键机制：
+1. `/usr/bin/liveinst` 会主动拦截内核命令行中的 `inst.ks=` 并弹窗报错拒绝启动；
+2. `pyanaconda/startup_utils.py` 在 `--liveinst` 模式下忽略 `options.ksfile`，固定只读取 `/usr/share/anaconda/interactive-defaults.ks`（同时 `dracut` `dmsquash-live` 将未修改的只读 squashfs 根挂载于 `/run/rootfsbase`）；
+3. Fedora 42–45 Live ISO 由 Kiwi 构建，`EFI/BOOT/grub.cfg` 仅是设置 `set prefix=($root)/boot/grub2` 并跳转至 `boot/grub2/grub.cfg` 的 `configfile` 桩文件，真实内核位于 `/boot/x86_64/loader/linux`。
 
-### 4.1 Systemd Unit 规范（`/etc/systemd/system/gfl-pre-desktop.service`）
-
-```ini
-[Unit]
-Description=GoForLinux Pre-Desktop App Provisioning
-After=network-online.target NetworkManager-wait-online.service dbus.service
-Wants=network-online.target
-Before=display-manager.service
-
-[Service]
-Type=oneshot
-TimeoutStartSec=900
-ExecStart=/usr/local/lib/goforlinux/pre-desktop.sh
-StandardOutput=append:/var/log/goforlinux-pre-desktop.log
-StandardError=append:/var/log/goforlinux-pre-desktop.log
-
-[Install]
-WantedBy=multi-user.target
-```
-
-### 4.2 `pre-desktop.sh` 行为与防卡死契约
-1. **无 Flatpak 任务时秒过**：若 `flatpak_ids` 为空，根本不注册此服务，首次开机零耗时。
-2. **网络等待上限**：最多等待 `25 秒` 让预设 Wi-Fi 完成连接；超时仍无网则立即放行进入桌面，并在桌面留下极简的 `Retry-App-Setup.desktop`。
-3. **Plymouth 实时进度文案**：
-   - 按用户语言在启动画面显示简洁进度，如 `GoForLinux: Preparing your apps (2/5) — Installing Discord...`，消除“卡黑屏”焦虑。
-4. **Flathub 多源自动回退**：
-   - 按 `UserIntent.mirrors.flathub` 顺序探测 `summary.idx`：国际用户直接命中最快的 `dl.flathub.org`（Fastly CDN）；中国区用户自动命中 SJTU / USTC 镜像并在异常时回退官方源。
-   - 单应用安装超时 `240 秒`，失败记录日志并继续下一个，**永不阻塞开机进入桌面**。
-5. **彻底自清理（零常驻残留）**：
-   - 执行结束无条件 `systemctl disable gfl-pre-desktop.service && rm -f /etc/systemd/system/gfl-pre-desktop.service`，第二次开机起零额外开销。
+**GoForLinux 解决方案**：
+- `gfl-usb` 在写入前执行 `preflight_iso` 扫描全部候选 `grub_cfg_paths`，自动穿透 Kiwi 的 `EFI/BOOT/grub.cfg` 桩文件提取真实内核与 initrd（保留 `set prefix=($root)/boot/grub2`），并校验目标盘容量。
+- `gfl-adapter` 纯 Rust 生成标准 RFC 1952 gzip 封装的 SVR4 `newc` (`070701`) cpio 归档 `gfl/updates-safe.img`（及可选 `gfl/updates-wipe.img`），内含 `usr/share/anaconda/interactive-defaults.ks`。
+- Kickstart 内置 `%pre --log=/tmp/goforlinux-ks-pre.log` 并在正文头部引入 `%include /tmp/gfl-upstream-defaults.ks` 与 `%include /tmp/gfl-storage.ks`：
+  1. **上游默认项无损保留**：若存在 `/run/rootfsbase/usr/share/anaconda/interactive-defaults.ks`，自动提取其中未被 GoForLinux 接管的底层指令（如 `liveimg` / `selinux` 等，过滤 `graphical`/`lang`/`keyboard`/`timezone`/`user`/`clearpart`/`autopart` 等受控指令并在任何 `%` 段头前停止）；
+  2. **存储安全分流**：安全模式下 `/tmp/gfl-storage.ks` 为空注释（Anaconda 仅停在磁盘确认界面）；全自动模式下扫描 `/sys/block/*`，仅当存在唯一合格内部磁盘 `$DISK` 时写入 `zerombr` + `ignoredisk --only-use=$DISK` + `clearpart --drives=$DISK --all --initlabel --disklabel=gpt` + `autopart --type=btrfs`，检测到 `0` 或 `> 1` 块内部磁盘时自动留空退回图形化磁盘选择页。
+- **Chroot 感知的 NVIDIA + Secure Boot 三态决策（`gfl_secure_boot_state`）**：
+  - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节（兜底 `mokutil --sb-state` 及非 chroot Legacy BIOS 判定），精确返回 `disabled`、`enabled` 或 `unknown`。
+  - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，`gfl_gpu_drivers` 记录日志并返回 `1`（不锁死 `step-gpu.done`），自动交由首次启动真实内核下的 `gfl-firstboot.service` 复检：`disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda`；`enabled` 时生成 `/usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt` 与应用菜单/桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`（避免未签名模块被 UEFI 拦截导致黑屏）。
+- 代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 输入法配置均幂等落盘。
 
 ---
 
-## 5. Phase 0 POC 高危验证清单
+## 4. 共享首次开机收尾服务与网络抗干扰加固（`gfl-firstboot.service`）
 
-在进入前端 UI 开发前，QEMU + OVMF 必须逐项验证以下两套核心场景（`global` 英文主力场景 + `cn` 中文区域场景）：
-- [ ] **Global 场景（Ubuntu + Fedora KDE）**：`en_US.UTF-8` + 非美式键盘（如 `de`）+ `gaming_ready` + Flathub 应用（VLC / Discord）在 UEFI 下完整安装并进入桌面。
-- [ ] **CN 场景（Ubuntu + Fedora KDE）**：国内测速镜像链 + `refresh-installer: update: false` 防卡死 + Fcitx5 拼音 + Noto CJK 字体 + SJTU Flathub 镜像回退完整跑通。
-- [ ] **半无人安全护栏**：Ubuntu `interactive-sections: [storage]` 与 Fedora Partial Kickstart 均确实跳过所有前置页，唯独停在选盘确认界面。
-- [ ] **全英文 GRUB 菜单 & Secure Boot**：UEFI Secure Boot 开启下引导直通无 MOK 蓝屏，菜单文字零乱码。
-- [ ] **Wi-Fi 预置与 Pre-Desktop 自清理**：安装期写入的 NetworkManager 配置在首次开机生效，`gfl-pre-desktop.service` 完成后自动清除且不拖慢二次开机。
+1. **按需注册与休眠防中断**：
+   - 若安装期 `native` 阶段（含显卡驱动复检）已全部完成且无 Flatpak 应用待装，则不注册 `gfl-firstboot.service`。
+   - `After=NetworkManager.service network-online.target NetworkManager-wait-online.service systemd-resolved.service ...` 且 `Wants=NetworkManager.service network-online.target NetworkManager-wait-online.service`。
+   - `provision.sh firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:shutdown:idle` 自我重入保护（若极简环境无 `systemd-inhibit`/logind 则平滑降级），防止笔记本用户在首次开机装软件期间合盖休眠打断 `dpkg`/`rpm`/`flatpak`。
+2. **Wi-Fi 监管域提示与酒店/校园网 Captive Portal 防护**：
+   - 首次开机等待网络前调用 `gfl_apply_wifi_regdom`，从 `GFL_REGION`（`CN`/`JP`/`KR`）或 `GFL_LOCALE`（如 `en_US.UTF-8` -> `US`、`de_DE.UTF-8` -> `DE`）提取 ISO-3166-1 国家码并执行 `iw reg set`，保障 5 GHz / 12–13 信道 / 6 GHz 路由器顺利关联。
+   - `gfl_probe` 拉取前 256 字节并拦截以 `<!DOCTYPE html` 或 `<html` 开头的 `200 OK` 强制门户登录页；`gfl_download` 除 SHA-256 校验外，强制核验 `.deb`（`!<arch>\n`）与 `.rpm`（`ed ab ee db`）文件魔数，拒绝将门户 HTML 页面喂给 `apt-get` 或 `dnf`。
+3. **永不死循环卡开机（`ExecStopPost=finalize-firstboot` 兜底）**：
+   - 软时间预算 `GFL_FIRSTBOOT_BUDGET=900s`，systemd 硬超时 `TimeoutStartSec=1200`。
+   - 无论正常结束还是被超时终止，未完成项均会登记并在桌面生成 `Finish GoForLinux Setup` 一键补装快捷方式，随后写入 `firstboot.done` 并卸载服务。
