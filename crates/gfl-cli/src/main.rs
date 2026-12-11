@@ -1,8 +1,9 @@
 //! GoForLinux headless CLI (`gfl`).
 //!
-//! Drives the exact same Rust core engine that the Tauri desktop wizard will call, enabling
+//! Drives the exact same Rust core engine that the Tauri desktop wizard calls, enabling
 //! reproducible developer workflows, CI verification and QEMU/OVMF UEFI install testing.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -10,18 +11,28 @@ use std::time::Duration;
 use clap::{Parser, Subcommand, ValueEnum};
 use gfl_adapter::generate_payload;
 use gfl_adapter::grub::render_grub_cfg;
-use gfl_catalog::bundled_catalog;
 use gfl_catalog::flathub::FlathubClient;
+use gfl_catalog::{
+    CatalogStore, DEFAULT_CATALOG_URL, TRUSTED_CATALOG_PUBKEYS, bundled_catalog,
+    verify_and_parse_any,
+};
 use gfl_download::{
     DownloadEvent, DownloadOptions, download_iso_with_fallback, resolve_expected_sha256,
 };
 use gfl_mirror::{ProbeConfig, build_client, rank_pool};
-use gfl_platform_win::{native_disk_service, native_host_service};
+use gfl_platform_win::{native_disk_service, native_host_service, verify_disk_identity};
 use gfl_schema::{
-    RegionProfile, RemoteCatalog, UserIntent, VOLUME_LABEL, hash_password_sha512, region_tags,
+    AppInstaller, GflRecipe, MirrorPool, RegionProfile, RemoteCatalog, UserIntent, VOLUME_LABEL,
+    hash_password_sha512, region_tags,
 };
-use gfl_usb::{build_virtual_usb, export_ventoy_bundle, export_vm_seed_iso, write_to_directory};
+use gfl_usb::{
+    UsbLayout, analyze, build_virtual_usb, export_ventoy_bundle, export_vm_seed_iso, preflight_iso,
+    select_usb_layout, write_to_directory, write_usb_device,
+};
 use thiserror::Error;
+
+/// Maximum single FAT32 partition size (`32_000 MiB`) used in [`UsbLayout::SingleFat32`].
+const MAX_WIN_FAT32_PART_BYTES: u64 = 32_000 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 enum CliError {
@@ -73,24 +84,44 @@ impl From<RegionArg> for RegionProfile {
     about = "GoForLinux — Raspberry Pi Imager for PCs (headless engine CLI)"
 )]
 struct Cli {
+    /// Opt-in: refresh the signed catalog over HTTPS via `CatalogStore::default_trusted`
+    /// instead of using the offline bundled catalog.
+    #[arg(long, global = true)]
+    refresh_catalog: bool,
+
     #[command(subcommand)]
     cmd: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Inspect distros, presets and curated apps in the bundled catalog.
+    /// Inspect distros, presets and curated apps in the catalog.
     Catalog {
         #[arg(long, value_enum, default_value = "global")]
         region: RegionArg,
         #[arg(long)]
         json: bool,
     },
+    /// Verify a catalog JSON file's schema, Minisign signature, and optional live mirror/package URLs.
+    VerifyCatalog {
+        #[arg(long)]
+        catalog: PathBuf,
+        #[arg(long)]
+        sig: Option<PathBuf>,
+        /// Allow schema-only verification when no `.minisig` signature file is provided or present.
+        #[arg(long)]
+        allow_unsigned: bool,
+        #[arg(long)]
+        live: bool,
+    },
     /// Show locale, timezone, keyboard layout and region inferred from this machine.
     HostInfo {
         /// Opt-in: query the currently connected Wi-Fi profile (Windows WLAN API).
         #[arg(long)]
         read_wifi: bool,
+        /// Run the read-only hardware & dual-boot pre-flight readiness scan and print JSON.
+        #[arg(long)]
+        preflight: bool,
     },
     /// List removable USB drives eligible for flashing (Windows).
     Disks {
@@ -130,6 +161,28 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Export a secret-free shareable setup recipe (`.gfl.json` or `#r=<base64url>`) from an intent JSON.
+    RecipeExport {
+        #[arg(long)]
+        intent: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        share_code: bool,
+    },
+    /// Import a `.gfl.json` recipe file or `#r=<base64url>` share code onto a base intent JSON.
+    RecipeImport {
+        #[arg(long)]
+        recipe: String,
+        #[arg(long)]
+        base_intent: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Export a tiny CIDATA / OEMDRV seed ISO for VM testing alongside an official ISO.
     ExportVm {
         #[arg(long)]
@@ -155,7 +208,7 @@ enum Command {
         #[arg(long, default_value = "UTC")]
         timezone: String,
     },
-    /// Build a rootless GPT + FAT32 UEFI disk image (`GOFORLINUX`) for QEMU/OVMF or dd.
+    /// Build a rootless GPT UEFI disk image (`SingleFat32` or `DualEspIso9660`) for QEMU/OVMF or dd.
     BuildVirtualUsb {
         #[arg(long)]
         intent: PathBuf,
@@ -173,7 +226,7 @@ enum Command {
         #[arg(long)]
         dir: PathBuf,
     },
-    /// Format a Windows USB stick (GPT + FAT32) and write the preconfigured installer.
+    /// Stream a bootable GPT UEFI installer (`SingleFat32` or `DualEspIso9660` >= 4 GiB) onto a USB stick.
     FlashUsb {
         #[arg(long)]
         intent: PathBuf,
@@ -183,15 +236,441 @@ enum Command {
         disk: String,
         #[arg(long)]
         allow_fixed_usb: bool,
+        #[arg(long)]
+        expected_size: Option<u64>,
+        #[arg(long)]
+        expected_serial: Option<String>,
+        /// Required confirmation acknowledging the target USB drive will be erased.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Reclaim 100% of a USB drive's capacity as a single clean GPT partition (`FAT32` or `exFAT`).
+    RestoreUsb {
+        #[arg(long)]
+        disk: String,
+        #[arg(long, default_value = "USB_DRIVE")]
+        label: String,
+        #[arg(long)]
+        allow_fixed_usb: bool,
+        #[arg(long)]
+        expected_size: Option<u64>,
+        #[arg(long)]
+        expected_serial: Option<String>,
         /// Required confirmation acknowledging the target USB drive will be erased.
         #[arg(long)]
         yes: bool,
     },
 }
 
+fn cli_catalog_cache_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return PathBuf::from(local)
+                .join("GoForLinux")
+                .join("catalog-cache");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("goforlinux").join("catalog-cache");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("goforlinux")
+            .join("catalog-cache");
+    }
+    std::env::temp_dir()
+        .join("goforlinux-cache")
+        .join("catalog-cache")
+}
+
 fn load_intent(path: &Path) -> Result<UserIntent, CliError> {
     let raw = std::fs::read_to_string(path)?;
     Ok(serde_json::from_str(&raw)?)
+}
+
+fn default_minisig_path(catalog_path: &Path) -> PathBuf {
+    let mut os = catalog_path.as_os_str().to_os_string();
+    os.push(".minisig");
+    PathBuf::from(os)
+}
+
+fn verify_catalog_offline(
+    catalog_path: &Path,
+    sig: Option<PathBuf>,
+    allow_unsigned: bool,
+) -> Result<(RemoteCatalog, Option<PathBuf>), CliError> {
+    let json_bytes = std::fs::read(catalog_path)?;
+    let effective_sig = match sig {
+        Some(explicit) => Some(explicit),
+        None => {
+            let auto_sig = default_minisig_path(catalog_path);
+            auto_sig.exists().then_some(auto_sig)
+        }
+    };
+    if let Some(sig_path) = effective_sig {
+        let sig_text = std::fs::read_to_string(&sig_path)?;
+        let parsed = verify_and_parse_any(&json_bytes, &sig_text, TRUSTED_CATALOG_PUBKEYS)?;
+        Ok((parsed, Some(sig_path)))
+    } else if allow_unsigned {
+        let parsed: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
+        parsed.validate()?;
+        Ok((parsed, None))
+    } else {
+        Err(CliError::Msg(format!(
+            "missing Minisign signature `{}` (pass `--sig <path>` or `--allow-unsigned`)",
+            default_minisig_path(catalog_path).display()
+        )))
+    }
+}
+
+fn parse_recipe_arg(raw_arg: &str, cat: &RemoteCatalog) -> Result<GflRecipe, CliError> {
+    let arg = raw_arg.trim();
+    if arg.starts_with("#r=") || arg.starts_with("r=") || arg.contains("#r=") {
+        return Ok(GflRecipe::from_share_code(arg, Some(cat))?);
+    }
+    let candidate_path = Path::new(arg);
+    if candidate_path.exists() || arg.ends_with(".json") {
+        let content = std::fs::read_to_string(candidate_path)?;
+        let trimmed = content.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('{') {
+            return Ok(GflRecipe::parse_json_or_redacted_intent(
+                trimmed,
+                Some(cat),
+            )?);
+        }
+        return Ok(GflRecipe::from_share_code(trimmed, Some(cat))?);
+    }
+    let no_bom = arg.trim_start_matches('\u{feff}').trim();
+    if no_bom.starts_with('{') {
+        Ok(GflRecipe::parse_json_or_redacted_intent(no_bom, Some(cat))?)
+    } else {
+        Ok(GflRecipe::from_share_code(no_bom, Some(cat))?)
+    }
+}
+
+fn looks_like_html_payload(content_type: Option<&str>, prefix: &[u8]) -> bool {
+    if let Some(ct) = content_type
+        && ct.to_ascii_lowercase().contains("text/html")
+    {
+        return true;
+    }
+    let without_bom = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(prefix);
+    let trimmed = without_bom.trim_ascii_start();
+    if trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case(b"<!doctype html") {
+        return true;
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<html") {
+        let next = trimmed.get(5).copied();
+        if next.is_none_or(|b| b.is_ascii_whitespace() || b == b'>') {
+            return true;
+        }
+    }
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case(b"<!doctype") {
+        let after = trimmed[9..].trim_ascii_start();
+        if after.len() != trimmed.len() - 9
+            && after.len() >= 4
+            && after[..4].eq_ignore_ascii_case(b"html")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn all_pool_tags(pool: &MirrorPool) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    set.insert("global".to_string());
+    for m in &pool.mirrors {
+        for r in &m.regions {
+            set.insert(r.clone());
+        }
+    }
+    set.into_iter().collect()
+}
+
+async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), CliError> {
+    let client = build_client();
+    let probe_cfg = ProbeConfig {
+        timeout: Duration::from_secs(10),
+        ..ProbeConfig::default()
+    };
+
+    println!("\nLive Mirror Pool Health:");
+    println!(
+        "  {:<18} {:<10} {:<12} {:<10} FASTEST / DETAIL",
+        "POOL", "STATUS", "REACHABLE", "OFFICIAL"
+    );
+    let mut failures: Vec<String> = Vec::new();
+
+    for (pool_id, pool) in &cat.mirror_pools {
+        let all_tags = all_pool_tags(pool);
+        let report = rank_pool(&client, pool_id, pool, None, &all_tags, &probe_cfg).await;
+        let reachable_count = report.results.iter().filter(|r| r.reachable).count();
+        let total_count = report.results.len();
+        let official_ok = report.results.iter().any(|r| r.official && r.reachable);
+
+        if reachable_count > 0 && official_ok {
+            let best = report
+                .results
+                .iter()
+                .find(|r| r.reachable)
+                .map(|r| format!("{} ({} ms)", r.base_url, r.ttfb_ms.unwrap_or(0)))
+                .unwrap_or_default();
+            println!(
+                "  {:<18} {:<10} {:<12} {:<10} {}",
+                pool_id,
+                "OK",
+                format!("{reachable_count}/{total_count}"),
+                "OK",
+                best
+            );
+        } else {
+            let official_label = if official_ok { "OK" } else { "FAIL" };
+            println!(
+                "  {:<18} {:<10} {:<12} {:<10} pool check failed",
+                pool_id,
+                "FAIL",
+                format!("{reachable_count}/{total_count}"),
+                official_label
+            );
+            if reachable_count == 0 {
+                failures.push(format!("mirror pool `{pool_id}` has 0 reachable mirrors"));
+            }
+            if !official_ok {
+                failures.push(format!(
+                    "mirror pool `{pool_id}` official upstream mirror is unreachable"
+                ));
+            }
+        }
+    }
+
+    println!("\nLive Distro ISO Endpoints:");
+    println!(
+        "  {:<26} {:<10} {:<12} {:<10} RELATIVE PATH",
+        "DISTRO", "STATUS", "REACHABLE", "OFFICIAL"
+    );
+    for distro in &cat.distros {
+        let iso_pool = cat.pool(distro, &distro.pools.iso)?;
+        let all_tags = all_pool_tags(iso_pool);
+        let report = rank_pool(
+            &client,
+            &distro.pools.iso,
+            iso_pool,
+            Some(&distro.iso.relative_path),
+            &all_tags,
+            &probe_cfg,
+        )
+        .await;
+        let reachable_count = report.results.iter().filter(|r| r.reachable).count();
+        let total_count = report.results.len();
+        let official_ok = report.results.iter().any(|r| r.official && r.reachable);
+        if reachable_count > 0 && official_ok {
+            println!(
+                "  {:<26} {:<10} {:<12} {:<10} {}",
+                distro.id,
+                "OK",
+                format!("{reachable_count}/{total_count}"),
+                "OK",
+                distro.iso.relative_path
+            );
+        } else {
+            let official_label = if official_ok { "OK" } else { "FAIL" };
+            println!(
+                "  {:<26} {:<10} {:<12} {:<10} {}",
+                distro.id,
+                "FAIL",
+                format!("{reachable_count}/{total_count}"),
+                official_label,
+                distro.iso.relative_path
+            );
+            if reachable_count == 0 {
+                failures.push(format!(
+                    "distro `{}` ISO `{}` unreachable on all mirrors in pool `{}`",
+                    distro.id, distro.iso.relative_path, distro.pools.iso
+                ));
+            }
+            if !official_ok {
+                failures.push(format!(
+                    "distro `{}` ISO `{}` unreachable on official mirror in pool `{}`",
+                    distro.id, distro.iso.relative_path, distro.pools.iso
+                ));
+            }
+        }
+    }
+
+    println!("\nLive Direct Installer URLs:");
+    println!("  {:<22} {:<10} DETAIL", "APP / FAMILY", "STATUS");
+    for app in &cat.curated_apps {
+        for (family, installer) in &app.installers {
+            let (kind_label, url) = match installer {
+                AppInstaller::DirectDeb { url, .. } => ("deb", url.as_str()),
+                AppInstaller::DirectRpm { url, .. } => ("rpm", url.as_str()),
+                _ => continue,
+            };
+            let label = format!("{}:{:?}({kind_label})", app.id, family);
+            let probe_res: Result<u16, String> = async {
+                // 1) Bounded Range GET (`bytes=0-255`)
+                let try_range = async {
+                    let mut resp = client
+                        .get(url)
+                        .header("Range", "bytes=0-255")
+                        .timeout(Duration::from_secs(12))
+                        .send()
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        return Err(format!("Range GET HTTP {}", status.as_u16()));
+                    }
+                    let ct = resp
+                        .headers()
+                        .get("content-type")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    let mut sample = Vec::with_capacity(256);
+                    while sample.len() < 256 {
+                        match tokio::time::timeout(Duration::from_secs(12), resp.chunk()).await {
+                            Ok(Ok(Some(chunk))) => {
+                                let take = (256 - sample.len()).min(chunk.len());
+                                sample.extend_from_slice(&chunk[..take]);
+                                if take < chunk.len() {
+                                    break;
+                                }
+                            }
+                            Ok(Ok(None)) => break,
+                            Ok(Err(e)) => return Err(e.to_string()),
+                            Err(_) => return Err("Range body read timed out after 12s".into()),
+                        }
+                    }
+                    if looks_like_html_payload(ct.as_deref(), &sample) {
+                        return Err(format!(
+                            "unexpected HTML response (Content-Type: {:?})",
+                            ct.unwrap_or_default()
+                        ));
+                    }
+                    Ok::<u16, String>(status.as_u16())
+                };
+                let range_err = match try_range.await {
+                    Ok(code) => return Ok(code),
+                    Err(e) if e.contains("unexpected HTML response") => return Err(e),
+                    Err(e) => e,
+                };
+
+                // 2) HEAD fallback when server rejects Range
+                let head_err = match client
+                    .head(url)
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        let ct = resp
+                            .headers()
+                            .get("content-type")
+                            .and_then(|v| v.to_str().ok())
+                            .map(String::from);
+                        if looks_like_html_payload(ct.as_deref(), &[]) {
+                            return Err(format!(
+                                "unexpected HTML HEAD Content-Type: {:?}",
+                                ct.unwrap_or_default()
+                            ));
+                        }
+                        return Ok(resp.status().as_u16());
+                    }
+                    Ok(resp) => format!("HEAD HTTP {}", resp.status().as_u16()),
+                    Err(e) => format!("HEAD {e}"),
+                };
+
+                // 3) Bounded 256-byte plain GET stream fallback when both Range and HEAD fail
+                let mut resp = client
+                    .get(url)
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await
+                    .map_err(|e| format!("{range_err}; {head_err}; GET {e}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    return Err(format!(
+                        "{range_err}; {head_err}; GET HTTP {}",
+                        status.as_u16()
+                    ));
+                }
+                let ct = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                let mut sample = Vec::with_capacity(256);
+                while sample.len() < 256 {
+                    match tokio::time::timeout(Duration::from_secs(12), resp.chunk()).await {
+                        Ok(Ok(Some(chunk))) => {
+                            let take = (256 - sample.len()).min(chunk.len());
+                            sample.extend_from_slice(&chunk[..take]);
+                            if take < chunk.len() {
+                                break;
+                            }
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(e)) => return Err(e.to_string()),
+                        Err(_) => return Err("plain GET body read timed out after 12s".into()),
+                    }
+                }
+                if looks_like_html_payload(ct.as_deref(), &sample) {
+                    return Err(format!(
+                        "unexpected HTML response (Content-Type: {:?})",
+                        ct.unwrap_or_default()
+                    ));
+                }
+                Ok(status.as_u16())
+            }
+            .await;
+
+            match probe_res {
+                Ok(code) => {
+                    println!("  {:<22} {:<10} HTTP {code} ({url})", label, "OK");
+                }
+                Err(reason) => {
+                    println!("  {:<22} {:<10} {reason} ({url})", label, "FAIL");
+                    failures.push(format!("direct installer `{label}` ({url}): {reason}"));
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        return Err(CliError::Msg(format!(
+            "live catalog health verification failed ({} issue(s)):\n  - {}",
+            failures.len(),
+            failures.join("\n  - ")
+        )));
+    }
+    Ok(())
+}
+
+fn safe_join_rel(root: &Path, rel: &str) -> Result<PathBuf, CliError> {
+    let bad = rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains(':')
+        || rel
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..");
+    if bad {
+        return Err(CliError::Msg(format!(
+            "refusing unsafe relative output path `{rel}`"
+        )));
+    }
+    Ok(rel
+        .split('/')
+        .fold(root.to_path_buf(), |acc, c| acc.join(c)))
 }
 
 fn print_catalog(
@@ -238,19 +717,70 @@ fn print_catalog(
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
-    let cat = bundled_catalog();
+    let cat = if cli.refresh_catalog {
+        let loaded = CatalogStore::default_trusted(cli_catalog_cache_dir())
+            .load(&build_client(), Some(DEFAULT_CATALOG_URL))
+            .await;
+        for w in &loaded.warnings {
+            tracing::warn!("{w}");
+        }
+        loaded.catalog
+    } else {
+        bundled_catalog()
+    };
+
     match cli.cmd {
         Command::Catalog { region, json } => print_catalog(&cat, region.into(), json)?,
-        Command::HostInfo { read_wifi } => {
+        Command::VerifyCatalog {
+            catalog,
+            sig,
+            allow_unsigned,
+            live,
+        } => {
+            let (verified_cat, used_sig) = verify_catalog_offline(&catalog, sig, allow_unsigned)?;
+            if let Some(sig_path) = used_sig {
+                println!(
+                    "OK verified Minisign signature ({}) & schema v{} (generated {}, {} distros, {} pools, {} apps)",
+                    sig_path.display(),
+                    verified_cat.schema_version,
+                    verified_cat.generated_at,
+                    verified_cat.distros.len(),
+                    verified_cat.mirror_pools.len(),
+                    verified_cat.curated_apps.len()
+                );
+            } else {
+                println!(
+                    "OK verified unsigned schema v{} (--allow-unsigned; generated {}, {} distros, {} pools, {} apps)",
+                    verified_cat.schema_version,
+                    verified_cat.generated_at,
+                    verified_cat.distros.len(),
+                    verified_cat.mirror_pools.len(),
+                    verified_cat.curated_apps.len()
+                );
+            }
+
+            if live {
+                verify_catalog_live(&verified_cat).await?;
+            }
+        }
+        Command::HostInfo {
+            read_wifi,
+            preflight,
+        } => {
             let host = native_host_service();
-            let defaults = host.detect_host_defaults();
-            println!("{}", serde_json::to_string_pretty(&defaults)?);
+            if preflight {
+                let report = host.run_preflight_scan();
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let defaults = host.detect_host_defaults();
+                println!("{}", serde_json::to_string_pretty(&defaults)?);
+            }
             if read_wifi {
                 match host.read_current_wifi()? {
                     Some(w) => println!(
-                        "Active Wi-Fi: ssid={:?}, secured={}, hidden={}",
+                        "Active Wi-Fi: ssid={:?}, security={:?}, hidden={}",
                         w.ssid,
-                        w.psk.is_some(),
+                        w.effective_security(),
                         w.hidden
                     ),
                     None => println!("Active Wi-Fi: none detected"),
@@ -346,7 +876,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let payload = generate_payload(&intent, &cat)?;
             std::fs::create_dir_all(&out)?;
             for f in &payload.overlay_files {
-                let dest = f.path.split('/').fold(out.clone(), |acc, c| acc.join(c));
+                let dest = safe_join_rel(&out, &f.path)?;
                 if let Some(p) = dest.parent() {
                     std::fs::create_dir_all(p)?;
                 }
@@ -354,9 +884,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             // Also write a preview grub.cfg (rendered from adapter defaults).
             let grub = render_grub_cfg(&payload.boot_menu, None, None);
-            let grub_path = payload.boot_menu.grub_cfg_paths[0]
-                .split('/')
-                .fold(out.clone(), |acc, c| acc.join(c));
+            let grub_path = safe_join_rel(&out, &payload.boot_menu.grub_cfg_paths[0])?;
             if let Some(p) = grub_path.parent() {
                 std::fs::create_dir_all(p)?;
             }
@@ -366,6 +894,61 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 payload.overlay_files.len(),
                 payload.boot_menu.grub_cfg_paths[0],
                 payload.distro_id,
+                out.display()
+            );
+        }
+        Command::RecipeExport {
+            intent,
+            name,
+            description,
+            out,
+            share_code,
+        } => {
+            let intent = load_intent(&intent)?;
+            let clean_name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let clean_desc = description
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let recipe = GflRecipe::from_intent(&intent, clean_name, clean_desc);
+            recipe.validate(Some(&cat))?;
+            let rendered = if share_code {
+                format!("#r={}", recipe.to_share_code()?)
+            } else {
+                serde_json::to_string_pretty(&recipe)?
+            };
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::write(&out_path, format!("{rendered}\n"))?;
+                println!("Exported recipe -> {}", out_path.display());
+            } else {
+                println!("{rendered}");
+            }
+        }
+        Command::RecipeImport {
+            recipe,
+            base_intent,
+            out,
+        } => {
+            let parsed_recipe = parse_recipe_arg(&recipe, &cat)?;
+            let mut intent = load_intent(&base_intent)?;
+            parsed_recipe.apply_to_intent(&mut intent);
+            if let Err(errs) = intent.validate() {
+                return Err(CliError::Validation(
+                    errs.into_iter()
+                        .next()
+                        .expect("non-empty validation errors"),
+                ));
+            }
+            if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let rendered = serde_json::to_string_pretty(&intent)?;
+            std::fs::write(&out, format!("{rendered}\n"))?;
+            println!(
+                "Imported recipe (distro={}, safety_mode=interactive_storage) -> {}",
+                intent.target.distro_id,
                 out.display()
             );
         }
@@ -425,7 +1008,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     }
                     DownloadEvent::Progress { downloaded, total } if total > 0 => {
                         let pct = (downloaded * 100) / total;
-                        if pct != last_pct && pct % 5 == 0 {
+                        if pct != last_pct && pct.is_multiple_of(5) {
                             eprintln!("   {pct}% ({} / {} MiB)", downloaded >> 20, total >> 20);
                             last_pct = pct;
                         }
@@ -447,7 +1030,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let payload = generate_payload(&intent, &cat)?;
             let report = build_virtual_usb(&iso, &payload, &out, &mut |_| {})?;
             println!(
-                "Built UEFI GPT+FAT32 virtual USB ({} files, {} MiB, GRUB: {:?}) -> {}",
+                "Built UEFI {:?} virtual USB ({} files, {} MiB, GRUB: {:?}) -> {}",
+                report.layout,
                 report.files_written,
                 report.bytes_written >> 20,
                 report.grub_cfgs_written,
@@ -470,6 +1054,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             iso,
             disk,
             allow_fixed_usb,
+            expected_size,
+            expected_serial,
             yes,
         } => {
             if !yes {
@@ -479,15 +1065,88 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             let intent = load_intent(&intent)?;
             let payload = generate_payload(&intent, &cat)?;
-            let formatted =
-                native_disk_service().format_usb_gpt_fat32(&disk, VOLUME_LABEL, allow_fixed_usb)?;
-            let report = write_to_directory(&iso, &payload, &formatted.mount_root, &mut |_| {})?;
+            let svc = native_disk_service();
+            let target_num = gfl_platform_win::parse_disk_number(&disk)?;
+            let disks = svc.list_usb_disks(allow_fixed_usb)?;
+            let found = disks
+                .iter()
+                .find(|d| d.disk_number == target_num)
+                .ok_or_else(|| gfl_platform_win::PlatformError::DiskNotFound(disk.clone()))?;
+            verify_disk_identity(found, expected_size, expected_serial.as_deref())?;
+
+            // Pre-flight ISO layout (`SingleFat32` vs `DualEspIso9660` >= 4 GiB), distro
+            // kernel/initrd match, and capacity BEFORE locking or overwriting the USB drive!
+            let (analysis, _) = analyze(&iso)?;
+            let planned_layout = select_usb_layout(&analysis)?;
+            let effective_cap = match planned_layout {
+                UsbLayout::SingleFat32 => found.size_bytes.min(MAX_WIN_FAT32_PART_BYTES),
+                UsbLayout::DualEspIso9660 => found.size_bytes,
+            };
+            preflight_iso(&iso, &payload, Some(effective_cap))?;
+
+            let pinned_serial = expected_serial.as_deref().or(found.serial.as_deref());
+            let mut raw = svc.open_raw_usb_verified(
+                &disk,
+                allow_fixed_usb,
+                Some(found.size_bytes),
+                pinned_serial,
+            )?;
+            let disk_id = raw.disk_id.clone();
+            let mut last_pct = 101u64;
+            let report = write_usb_device(
+                &mut raw.file,
+                raw.size_bytes,
+                raw.sector_align,
+                &iso,
+                &payload,
+                Some(MAX_WIN_FAT32_PART_BYTES),
+                &mut |p| {
+                    if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total)
+                        && pct != last_pct
+                        && pct.is_multiple_of(10)
+                    {
+                        eprintln!("   writing USB: {pct}% ({})", p.current);
+                        last_pct = pct;
+                    }
+                },
+            )?;
+            raw.finish()?;
             println!(
-                "Flashed {} -> {} ({} files, GRUB: {:?})",
-                formatted.disk_id,
-                formatted.mount_root.display(),
+                "Flashed {} ({}, layout={:?}, {} files, GRUB: {:?})",
+                disk_id,
+                VOLUME_LABEL,
+                report.layout,
                 report.files_written,
                 report.grub_cfgs_written
+            );
+        }
+        Command::RestoreUsb {
+            disk,
+            label,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+            yes,
+        } => {
+            if !yes {
+                return Err(CliError::Msg(
+                    "refusing to wipe disk without `--yes` confirmation flag".into(),
+                ));
+            }
+            let restored = native_disk_service().restore_usb_full_capacity(
+                &disk,
+                &label,
+                allow_fixed_usb,
+                expected_size,
+                expected_serial.as_deref(),
+            )?;
+            println!(
+                "Restored {} -> {} ({}, label={}, {:.2} GiB)",
+                restored.disk_id,
+                restored.mount_root.display(),
+                restored.filesystem,
+                restored.volume_label,
+                restored.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
             );
         }
     }
@@ -504,5 +1163,179 @@ async fn main() {
     if let Err(e) = run(cli).await {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use gfl_catalog::BUNDLED_CATALOG_JSON;
+    use gfl_schema::{
+        ExperienceConfig, IdentityConfig, LocalizationConfig, MirrorSelection, SafetyMode,
+        SoftwareSelection, TargetConfig,
+    };
+
+    fn sample_intent() -> UserIntent {
+        UserIntent {
+            schema_version: 1,
+            target: TargetConfig {
+                distro_id: "fedora-kde-45".to_string(),
+                safety_mode: SafetyMode::FullWipeUnattended,
+                include_live_entry: true,
+            },
+            identity: IdentityConfig {
+                display_name: "Alex".to_string(),
+                username: "alex".to_string(),
+                password_sha512: hash_password_sha512("correct-horse-battery").unwrap(),
+                hostname: "alex-linux".to_string(),
+                auto_login: false,
+            },
+            localization: LocalizationConfig {
+                locale: "en_US.UTF-8".to_string(),
+                timezone: "UTC".to_string(),
+                keyboard_layout: "us".to_string(),
+                keyboard_variant: None,
+                region_profile: RegionProfile::Global,
+            },
+            network: Default::default(),
+            mirrors: MirrorSelection {
+                iso: vec!["https://mirrors.mit.edu/fedora/linux".to_string()],
+                ..Default::default()
+            },
+            experience: ExperienceConfig::default(),
+            software: SoftwareSelection {
+                preset_ids: vec!["gaming".to_string()],
+                curated_ids: vec!["vscode".to_string()],
+                flatpak_ids: vec!["org.videolan.VLC".to_string()],
+            },
+            output: Default::default(),
+        }
+    }
+
+    #[test]
+    fn clap_cli_schema_is_valid_and_parses_new_subcommands() {
+        Cli::command().debug_assert();
+
+        let parsed = Cli::try_parse_from([
+            "gfl",
+            "verify-catalog",
+            "--catalog",
+            "catalog/catalog.v1.json",
+            "--sig",
+            "catalog/catalog.v1.json.minisig",
+            "--live",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            Command::VerifyCatalog {
+                live: true,
+                allow_unsigned: false,
+                ..
+            }
+        ));
+
+        let unsigned_flag = Cli::try_parse_from([
+            "gfl",
+            "verify-catalog",
+            "--catalog",
+            "catalog/catalog.v1.json",
+            "--allow-unsigned",
+        ])
+        .unwrap();
+        assert!(matches!(
+            unsigned_flag.cmd,
+            Command::VerifyCatalog {
+                allow_unsigned: true,
+                ..
+            }
+        ));
+
+        let restore = Cli::try_parse_from([
+            "gfl",
+            "--refresh-catalog",
+            "restore-usb",
+            "--disk",
+            "PhysicalDrive2",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(restore.refresh_catalog);
+        assert!(matches!(restore.cmd, Command::RestoreUsb { yes: true, .. }));
+
+        let host = Cli::try_parse_from(["gfl", "host-info", "--preflight"]).unwrap();
+        assert!(matches!(
+            host.cmd,
+            Command::HostInfo {
+                preflight: true,
+                read_wifi: false
+            }
+        ));
+    }
+
+    #[test]
+    fn verify_catalog_requires_signature_unless_allow_unsigned_is_set() {
+        let mut nonce = [0u8; 8];
+        getrandom_fallback(&mut nonce);
+        let tmp_json = std::env::temp_dir().join(format!(
+            "gfl-unsigned-cat-{}-{}.json",
+            std::process::id(),
+            u64::from_le_bytes(nonce)
+        ));
+        std::fs::write(&tmp_json, BUNDLED_CATALOG_JSON).unwrap();
+
+        assert!(
+            verify_catalog_offline(&tmp_json, None, false).is_err(),
+            "unsigned catalog without .minisig must be rejected by default"
+        );
+        let (parsed, sig_used) = verify_catalog_offline(&tmp_json, None, true).unwrap();
+        assert!(sig_used.is_none());
+        assert_eq!(parsed.distros.len(), bundled_catalog().distros.len());
+
+        let _ = std::fs::remove_file(&tmp_json);
+    }
+
+    fn getrandom_fallback(out: &mut [u8]) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(42);
+        out.copy_from_slice(&nanos.to_le_bytes()[..out.len()]);
+    }
+
+    #[test]
+    fn parse_recipe_arg_handles_share_codes_and_inline_json_and_clamps_safety() {
+        let cat = bundled_catalog();
+        let mut base = sample_intent();
+        let exported = GflRecipe::from_intent(&base, Some("Gaming Deck".into()), None);
+        let code = format!("#r={}", exported.to_share_code().unwrap());
+
+        let from_code = parse_recipe_arg(&code, &cat).unwrap();
+        assert_eq!(from_code, exported);
+
+        let inline_json = serde_json::to_string(&exported).unwrap();
+        let from_json = parse_recipe_arg(&inline_json, &cat).unwrap();
+        assert_eq!(from_json, exported);
+
+        from_code.apply_to_intent(&mut base);
+        assert_eq!(base.target.safety_mode, SafetyMode::InteractiveStorage);
+        assert_eq!(base.mirrors, MirrorSelection::default());
+    }
+
+    #[test]
+    fn html_payload_detector_catches_html_headers_and_soft_404_bodies() {
+        assert!(looks_like_html_payload(
+            Some("text/html; charset=utf-8"),
+            b"binary"
+        ));
+        assert!(looks_like_html_payload(
+            Some("application/octet-stream"),
+            b"  <!DOCTYPE html><html>"
+        ));
+        assert!(!looks_like_html_payload(
+            Some("application/vnd.debian.binary-package"),
+            b"!<arch>\ndebian-binary"
+        ));
     }
 }
