@@ -7,7 +7,8 @@
 //! image or (through an aligned writer) a raw USB device.
 //!
 //! Long file names (VFAT LFN) are emitted for every name that is not plain upper-case 8.3,
-//! so case is preserved exactly (Linux `casper/`, `EFI/BOOT/BOOTX64.EFI`, ...).
+//! so case is preserved exactly (Linux `casper/`, `EFI/BOOT/BOOTX64.EFI`, ...), while
+//! directory lookups fold ASCII case so colliding names cannot corrupt the FAT directory.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -25,6 +26,7 @@ const ATTR_DIR: u8 = 0x10;
 const ATTR_ARCHIVE: u8 = 0x20;
 const ATTR_VOLUME: u8 = 0x08;
 const ATTR_LFN: u8 = 0x0F;
+const MAX_LFN_UTF16_UNITS: usize = 255;
 /// Fixed timestamp (2026-01-01 00:00) for reproducible images.
 const FAT_DATE: u16 = ((2026 - 1980) << 9) | (1 << 5) | 1;
 const FAT_TIME: u16 = 0;
@@ -50,6 +52,11 @@ impl Fat32Geometry {
     /// cluster count stays inside the FAT32 range.
     pub fn for_size(bytes: u64) -> Result<Self, UsbError> {
         let total = bytes / SECTOR;
+        if total <= RESERVED_SECTORS || total > u64::from(u32::MAX) {
+            return Err(UsbError::Layout(format!(
+                "a {bytes}-byte volume is outside the 512B-sector FAT32 range"
+            )));
+        }
         let preferred: u64 = match bytes {
             b if b <= 260 * 1024 * 1024 => 1,
             b if b <= 8 * 1024 * 1024 * 1024 => 8,
@@ -84,14 +91,45 @@ impl Fat32Geometry {
 
 #[derive(Debug, Default)]
 struct DirNode {
-    /// name → child (sorted for reproducibility; insertion of the same name replaces).
-    children: BTreeMap<String, Node>,
+    /// Upper-cased folded key → `(original_name, child)` (sorted deterministically;
+    /// case-insensitive replacement matches VFAT semantics).
+    children: BTreeMap<String, (String, Node)>,
 }
 
 #[derive(Debug)]
 enum Node {
     Dir(DirNode),
-    File { first_cluster: u32, size: u64 },
+    File {
+        first_cluster: u32,
+        cluster_count: u32,
+        size: u64,
+    },
+}
+
+fn validate_component_name(name: &str) -> Result<(), UsbError> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(UsbError::Layout("invalid FAT32 filename component".into()));
+    }
+    if name.ends_with([' ', '.']) {
+        return Err(UsbError::Layout(format!(
+            "filename `{name}` has trailing space or dot prohibited by VFAT"
+        )));
+    }
+    if name
+        .chars()
+        .any(|c| (c as u32) <= 0x1F || ":*?\"<>|\\/".contains(c))
+    {
+        return Err(UsbError::Layout(format!(
+            "filename `{name}` contains characters prohibited on FAT32"
+        )));
+    }
+    let utf16_len = name.encode_utf16().count();
+    if utf16_len > MAX_LFN_UTF16_UNITS {
+        return Err(UsbError::Layout(format!(
+            "filename `{name}` exceeds the 255-UTF-16-unit VFAT LFN limit ({utf16_len})"
+        )));
+    }
+    Ok(())
 }
 
 /// Streams a FAT32 volume into `dev` starting at byte `offset`.
@@ -116,9 +154,25 @@ impl<W: Write + Seek> Fat32Builder<W> {
         seed: &str,
     ) -> Result<Self, UsbError> {
         let geo = Fat32Geometry::for_size(volume_bytes)?;
+        let raw_clean: Vec<u8> = label
+            .trim()
+            .bytes()
+            .map(|b| b.to_ascii_uppercase())
+            .filter(|&b| is_short_char(b) || b == b' ')
+            .collect();
+        let trimmed_start = raw_clean
+            .iter()
+            .position(|&b| b != b' ')
+            .map(|i| &raw_clean[i..])
+            .unwrap_or(&[]);
+        let src = if trimmed_start.is_empty() {
+            &b"GOFORLINUX"[..]
+        } else {
+            trimmed_start
+        };
         let mut l = [b' '; 11];
-        for (i, b) in label.bytes().take(11).enumerate() {
-            l[i] = b.to_ascii_uppercase();
+        for (i, &b) in src.iter().take(11).enumerate() {
+            l[i] = b;
         }
         Ok(Self {
             dev,
@@ -149,6 +203,13 @@ impl<W: Write + Seek> Fat32Builder<W> {
         Ok((first as u32, n as u32))
     }
 
+    fn release_run(&mut self, first_cluster: u32, cluster_count: u32) {
+        if first_cluster >= 2 && cluster_count > 0 {
+            self.runs
+                .retain(|&(f, c)| !(f == first_cluster && c == cluster_count));
+        }
+    }
+
     fn cluster_offset(&self, cluster: u32) -> u64 {
         self.offset + self.geo.data_start() + u64::from(cluster - 2) * self.geo.cluster_bytes()
     }
@@ -156,11 +217,13 @@ impl<W: Write + Seek> Fat32Builder<W> {
     fn dir_mut(&mut self, path: &str) -> Result<&mut DirNode, UsbError> {
         let mut cur = &mut self.root;
         for comp in path.split('/').filter(|c| !c.is_empty()) {
+            validate_component_name(comp)?;
+            let key = comp.to_ascii_uppercase();
             let entry = cur
                 .children
-                .entry(comp.to_string())
-                .or_insert_with(|| Node::Dir(DirNode::default()));
-            cur = match entry {
+                .entry(key)
+                .or_insert_with(|| (comp.to_string(), Node::Dir(DirNode::default())));
+            cur = match &mut entry.1 {
                 Node::Dir(d) => d,
                 Node::File { .. } => {
                     return Err(UsbError::Layout(format!(
@@ -202,7 +265,9 @@ impl<W: Write + Seek> Fat32Builder<W> {
         };
         set(0, 0x0FFF_FFF8);
         set(1, EOC);
+        let mut allocated_clusters = 0u64;
         for &(first, count) in &self.runs {
+            allocated_clusters += u64::from(count);
             for c in first..first + count - 1 {
                 set(c, c + 1);
             }
@@ -216,8 +281,7 @@ impl<W: Write + Seek> Fat32Builder<W> {
         }
 
         // 4. Boot sector + FSInfo (+ backups at sectors 6/7).
-        let used = u64::from(self.next_cluster) - 2;
-        let free = self.geo.cluster_count - used;
+        let free = self.geo.cluster_count.saturating_sub(allocated_clusters);
         let boot = self.boot_sector(root_cluster);
         let info = fsinfo(free as u32, self.next_cluster);
         let mut reserved = vec![0u8; (RESERVED_SECTORS * SECTOR) as usize];
@@ -247,7 +311,7 @@ impl<W: Write + Seek> Fat32Builder<W> {
         // Short names must be decided before sizing (LFN entry count depends on them).
         let mut used_short: HashSet<[u8; 11]> = HashSet::new();
         let mut named: Vec<(&String, &Node, [u8; 11], bool)> = Vec::new();
-        for (name, node) in &dir.children {
+        for (name, node) in dir.children.values() {
             let (short, needs_lfn) = short_name(name, &used_short);
             used_short.insert(short);
             named.push((name, node, short, needs_lfn));
@@ -277,6 +341,7 @@ impl<W: Write + Seek> Fat32Builder<W> {
                 Node::File {
                     first_cluster,
                     size,
+                    ..
                 } => (*first_cluster, *size, ATTR_ARCHIVE),
                 Node::Dir(sub) => {
                     let parent_for_child = if is_root { None } else { Some(my_cluster) };
@@ -348,28 +413,56 @@ impl<W: Write + Seek> TargetFs for Fat32Builder<W> {
             )));
         }
         let (dir_path, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let first_cluster = if len == 0 {
-            0
+        validate_component_name(name)?;
+        let key = name.to_ascii_uppercase();
+        if let Some((_, Node::Dir(_))) = self.dir_mut(dir_path)?.children.get(&key) {
+            return Err(UsbError::Layout(format!(
+                "{path} collides with an existing directory"
+            )));
+        }
+
+        let (first_cluster, cluster_count) = if len == 0 {
+            (0, 0)
         } else {
-            let (first, _) = self.alloc(len)?;
+            let (first, count) = self.alloc(len)?;
             let off = self.cluster_offset(first);
             self.dev.seek(SeekFrom::Start(off))?;
             let n = io::copy(&mut data.take(len), &mut self.dev)?;
             if n != len {
+                self.release_run(first, count);
                 return Err(UsbError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!("{path}: wrote {n} of {len} bytes"),
                 )));
             }
-            first
+            let slack = (u64::from(count) * self.geo.cluster_bytes()).saturating_sub(len) as usize;
+            if slack > 0 {
+                self.dev.write_all(&vec![0u8; slack])?;
+            }
+            (first, count)
         };
-        self.dir_mut(dir_path)?.children.insert(
-            name.to_string(),
-            Node::File {
-                first_cluster,
-                size: len,
-            },
+        let old = self.dir_mut(dir_path)?.children.insert(
+            key,
+            (
+                name.to_string(),
+                Node::File {
+                    first_cluster,
+                    cluster_count,
+                    size: len,
+                },
+            ),
         );
+        if let Some((
+            _,
+            Node::File {
+                first_cluster: old_first,
+                cluster_count: old_count,
+                ..
+            },
+        )) = old
+        {
+            self.release_run(old_first, old_count);
+        }
         Ok(())
     }
 }
@@ -520,13 +613,61 @@ mod tests {
     }
 
     #[test]
-    fn geometry_ranges() {
+    fn geometry_ranges_and_underflow_overflow_guards() {
+        assert!(
+            Fat32Geometry::for_size(0).is_err(),
+            "zero-byte volume must not underflow"
+        );
+        assert!(
+            Fat32Geometry::for_size(4096).is_err(),
+            "<16 KiB volume must not underflow"
+        );
+        assert!(
+            Fat32Geometry::for_size(3 * 1024 * 1024 * 1024 * 1024).is_err(),
+            ">=2 TiB volume must not truncate BPB_TotSec32"
+        );
         let g = Fat32Geometry::for_size(96 * 1024 * 1024).unwrap();
         assert_eq!(g.sectors_per_cluster, 1);
         assert!(g.cluster_count >= 65_525);
         let g = Fat32Geometry::for_size(7 * 1024 * 1024 * 1024).unwrap();
         assert_eq!(g.sectors_per_cluster, 8);
         assert!(Fat32Geometry::for_size(8 * 1024 * 1024).is_err());
+    }
+
+    #[test]
+    fn case_insensitive_overwrite_illegal_vfat_chars_and_lfn_limit() {
+        let mut mem = std::io::Cursor::new(vec![0xFFu8; 40 * 1024 * 1024]);
+        let mut b =
+            Fat32Builder::new(&mut mem, 0, 40 * 1024 * 1024, "  GOFORLINUX ", "seed").unwrap();
+        b.create_dir_all("EFI/BOOT").unwrap();
+        b.write_file("efi/boot/grub.cfg", &mut &b"old"[..], 3)
+            .unwrap();
+        b.write_file("EFI/BOOT/GRUB.CFG", &mut &b"updated"[..], 7)
+            .unwrap();
+        for illegal in ["bad:name.txt", "trailing.", "space ", "q?.cfg", "star*.sh"] {
+            assert!(
+                b.write_file(illegal, &mut &b"x"[..], 1).is_err(),
+                "illegal VFAT filename `{illegal}` must be rejected"
+            );
+        }
+        let overlong = "a".repeat(256);
+        assert!(
+            b.write_file(&overlong, &mut &b"x"[..], 1).is_err(),
+            "256-char LFN must be rejected"
+        );
+        b.finish().unwrap();
+        mem.set_position(0);
+
+        let fs = fatfs::FileSystem::new(mem, fatfs::FsOptions::new()).unwrap();
+        assert_eq!(fs.volume_label(), "GOFORLINUX");
+        let mut out = String::new();
+        use std::io::Read as _;
+        fs.root_dir()
+            .open_file("EFI/BOOT/grub.cfg")
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "updated");
     }
 
     #[test]

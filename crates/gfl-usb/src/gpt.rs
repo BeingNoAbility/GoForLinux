@@ -1,6 +1,6 @@
 //! Minimal GPT writer (protective MBR + primary/backup headers + entry arrays).
 
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha256};
 
@@ -9,12 +9,17 @@ const ENTRIES: u32 = 128;
 const ENTRY_SIZE: u32 = 128;
 /// LBAs occupied by the entry array (128 * 128 / 512).
 const ENTRY_LBAS: u64 = (ENTRIES as u64 * ENTRY_SIZE as u64) / LBA;
+const MIN_GPT_LBAS: u64 = 2 * (2 + ENTRY_LBAS) + 64;
+const MIB_ALIGN_LBAS: u64 = 2048;
 
 /// Microsoft Basic Data: FAT32 partition Windows mounts *and* UEFI firmware boots from
 /// (the same choice Rufus makes for GPT/UEFI sticks).
 pub const BASIC_DATA: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 /// EFI System Partition (hidden from Windows Explorer).
 pub const EFI_SYSTEM: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+/// Linux filesystem data: mounted natively by GRUB2 and Linux `udevd` without triggering
+/// Windows Explorer "You need to format the disk" dialogs on ISO 9660 data partitions.
+pub const LINUX_FILESYSTEM_DATA: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 
 #[derive(Debug, Clone)]
 pub struct GptPartition {
@@ -28,8 +33,10 @@ pub struct GptPartition {
 pub fn guid_bytes(s: &str) -> [u8; 16] {
     let hex: String = s.chars().filter(|c| *c != '-').collect();
     let mut b = [0u8; 16];
-    for (i, byte) in b.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("valid GUID");
+    if hex.len() == 32 {
+        for (i, byte) in b.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+        }
     }
     b[0..4].reverse();
     b[4..6].reverse();
@@ -49,20 +56,72 @@ fn derived_guid(seed: &str) -> [u8; 16] {
 
 /// First/last usable LBAs for a disk of `total_lbas`.
 pub fn usable_range(total_lbas: u64) -> (u64, u64) {
-    (2 + ENTRY_LBAS, total_lbas - 2 - ENTRY_LBAS)
+    (2 + ENTRY_LBAS, total_lbas.saturating_sub(2 + ENTRY_LBAS))
 }
 
 /// One partition starting at 1 MiB and spanning the rest of the disk (MiB-aligned end).
 pub fn single_partition(total_lbas: u64, type_guid: &'static str, name: &str) -> GptPartition {
     let (_, last_usable) = usable_range(total_lbas);
-    let align = 2048;
-    let last = ((last_usable + 1) / align) * align - 1;
+    let last = ((last_usable + 1) / MIB_ALIGN_LBAS)
+        .saturating_mul(MIB_ALIGN_LBAS)
+        .saturating_sub(1);
     GptPartition {
         type_guid,
         name: name.into(),
-        first_lba: 2048,
+        first_lba: MIB_ALIGN_LBAS,
         last_lba: last,
     }
+}
+
+/// Two contiguous 1 MiB-aligned GPT partitions:
+/// - Partition 1 starts at LBA 2048 (`1 MiB`) and spans `first_part_bytes / 512` LBAs.
+/// - Partition 2 starts immediately after Partition 1 and spans to the MiB-aligned `last_usable` LBA.
+pub fn dual_partitions(
+    total_lbas: u64,
+    first_part_bytes: u64,
+    first_type: &'static str,
+    first_name: &str,
+    second_type: &'static str,
+    second_name: &str,
+) -> io::Result<[GptPartition; 2]> {
+    if !first_part_bytes.is_multiple_of(MIB_ALIGN_LBAS * LBA) || first_part_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("first_part_bytes ({first_part_bytes}) must be a non-zero multiple of 1 MiB"),
+        ));
+    }
+    let first_lbas = first_part_bytes / LBA;
+    let (first_usable, last_usable) = usable_range(total_lbas);
+    let p1_first = MIB_ALIGN_LBAS;
+    let p1_last = p1_first + first_lbas - 1;
+    let p2_first = p1_last + 1;
+    let p2_last = ((last_usable + 1) / MIB_ALIGN_LBAS)
+        .saturating_mul(MIB_ALIGN_LBAS)
+        .saturating_sub(1);
+
+    if p1_first < first_usable || p2_first > p2_last || p2_last > last_usable {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "disk ({total_lbas} LBAs) is too small for dual GPT partitions ({first_part_bytes}B + data)"
+            ),
+        ));
+    }
+
+    Ok([
+        GptPartition {
+            type_guid: first_type,
+            name: first_name.into(),
+            first_lba: p1_first,
+            last_lba: p1_last,
+        },
+        GptPartition {
+            type_guid: second_type,
+            name: second_name.into(),
+            first_lba: p2_first,
+            last_lba: p2_last,
+        },
+    ])
 }
 
 fn header(
@@ -98,12 +157,37 @@ pub fn write_gpt<W: Write + Seek>(
     total_lbas: u64,
     parts: &[GptPartition],
     seed: &str,
-) -> std::io::Result<()> {
+) -> io::Result<()> {
+    if total_lbas < MIN_GPT_LBAS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("disk too small for GPT ({total_lbas} LBAs)"),
+        ));
+    }
+    if parts.len() > ENTRIES as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("too many GPT partitions ({})", parts.len()),
+        ));
+    }
     let (first_usable, last_usable) = usable_range(total_lbas);
-    for p in parts {
-        assert!(
-            p.first_lba >= first_usable && p.last_lba <= last_usable && p.first_lba <= p.last_lba
-        );
+    for (idx, p) in parts.iter().enumerate() {
+        if !(p.first_lba >= first_usable && p.last_lba <= last_usable && p.first_lba <= p.last_lba)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "GPT partition range {}..={} outside usable {}..={}",
+                    p.first_lba, p.last_lba, first_usable, last_usable
+                ),
+            ));
+        }
+        if idx > 0 && p.first_lba <= parts[idx - 1].last_lba {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "overlapping GPT partitions",
+            ));
+        }
     }
 
     // Protective MBR.
@@ -176,5 +260,52 @@ mod tests {
                 0xC9, 0x3B
             ]
         );
+        // Linux filesystem data GUID: AF 3D C6 0F 83 84 72 47 8E 79 3D 69 D8 47 7D E4
+        assert_eq!(
+            guid_bytes(LINUX_FILESYSTEM_DATA),
+            [
+                0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47,
+                0x7D, 0xE4
+            ]
+        );
+    }
+
+    #[test]
+    fn dual_partitions_are_mib_aligned_and_reject_undersized_disks() {
+        let mib = 1024 * 1024u64;
+        let total_lbas = (128 * mib) / LBA;
+        let [p1, p2] = dual_partitions(
+            total_lbas,
+            96 * mib,
+            BASIC_DATA,
+            "GFLBOOT",
+            LINUX_FILESYSTEM_DATA,
+            "GOFORLINUX",
+        )
+        .unwrap();
+        assert_eq!(p1.first_lba, 2048);
+        assert_eq!((p1.last_lba - p1.first_lba + 1) * LBA, 96 * mib);
+        assert_eq!(p2.first_lba, p1.last_lba + 1);
+        assert_eq!(p2.first_lba % 2048, 0);
+        assert_eq!((p2.last_lba + 1) % 2048, 0);
+
+        // Undersized disk that cannot hold 96 MiB + Partition 2 + GPT headers fails cleanly.
+        assert!(
+            dual_partitions(
+                (97 * mib) / LBA,
+                96 * mib,
+                BASIC_DATA,
+                "GFLBOOT",
+                LINUX_FILESYSTEM_DATA,
+                "GOFORLINUX"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_undersized_gpt_without_panicking() {
+        let mut cur = io::Cursor::new(vec![0u8; 4096]);
+        assert!(write_gpt(&mut cur, 8, &[], "seed").is_err());
     }
 }
