@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
   push:
     paths:
+      - ".github/workflows/catalog-health.yml"
       - "catalog/**"
       - "crates/gfl-catalog/**"
       - "crates/gfl-cli/**"
@@ -13,6 +14,7 @@ on:
       - "crates/gfl-schema/**"
   pull_request:
     paths:
+      - ".github/workflows/catalog-health.yml"
       - "catalog/**"
       - "crates/gfl-catalog/**"
       - "crates/gfl-cli/**"
@@ -30,7 +32,7 @@ jobs:
     name: Verify Catalog Schema, Minisign Signature & Live Endpoints
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
