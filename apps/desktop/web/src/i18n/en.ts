@@ -1,6 +1,6 @@
 export const en = {
   brandSub: "Plain-English Linux Pre-Configured USB & VM Wizard",
-  demoBadge: "Browser Preview Engine",
+  demoBadge: "Browser Preview",
   regionLabel: "Network Region",
   regions: {
     global: "Global (Default)",
@@ -17,14 +17,134 @@ export const en = {
   nav: {
     back: "Back",
     next: "Continue",
-    previewConfig: "Inspect Generated Configs",
+    previewConfig: "Inspect Configs",
+  },
+  workbench: {
+    sections: {
+      system: "System & Desktop",
+      account: "Account & Region",
+      network: "Network & Mirrors",
+      apps: "Apps & Bundles",
+      flash: "Media & Flash",
+    },
+    subtitles: {
+      tweaksSuffix: "tweaks",
+      passwordPending: "Password needed",
+      accountReady: "Account ready",
+      mirrorReady: "Mirrors ranked",
+      mirrorDefault: "Official mirrors",
+      wifiConfigured: "Wi-Fi set",
+      appsSelected: "Selected",
+      appsUnit: "apps",
+      appsClean: "Clean desktop",
+      safeInstall: "Safe disk picker",
+      wipeArmed: "WIPE ARMED",
+    },
+    status: {
+      readyToBuild: "All required checks passed",
+      pendingItems: "pending",
+      errorItems: "needs fix",
+      buildingLocked: "Media build active — configuration locked read-only",
+      goToBuild: "Go to Build",
+      prevSection: "Previous",
+      nextSection: "Continue",
+      hardwareOk: "Host UEFI Ready",
+      hardwareIssues: "advisories",
+    },
+  },
+  accountExtras: {
+    sectionTitle: "Admin Account, Network Region & Localization",
+    sectionSubtitle:
+      "Your password is salted and hashed locally via SHA-512 ($6$) — plain-text passwords are never stored or transmitted.",
+    derivedSummaryLabel: "System Identity & Keyboard",
+    editAdvanced: "Customize",
+    collapseAdvanced: "Collapse",
+    passwordHint: "Required for login & sudo elevation (min 4 characters)",
+    regionCardTitle: "Region Profile, System Language & Timezone",
+    regionSwitchDesc:
+      "Switching region optimizes mirror pools, default system language, and CJK input method preset together.",
+    regionPrunedNotice:
+      "Automatically removed apps unavailable in the new region: ",
+  },
+  networkExtras: {
+    sectionTitle: "Pre-Seeded Wi-Fi, Mirror Speedtest & Proxy",
+    sectionSubtitle:
+      "All fields here are optional. Pre-seeding Wi-Fi lets your new Linux PC pull GPU drivers and apps automatically before first login.",
+  },
+  bundleExtras: {
+    stateAll: "All Selected",
+    statePartial: "Customized",
+    stateNonePrefix: "Includes",
+    stateNoneSuffix: "apps",
+    gamingEnvChip: "Gaming Runtime (32-bit Vulkan / GameMode / MangoHud)",
+    preservedNotice: "Kept apps also used by another bundle or manual pick: ",
+    libraryTitle: "Unified Software Library",
+    librarySubtitle:
+      "Toggle any app card below or any chip inside a bundle above — selections stay deduplicated and synchronized in real time.",
+    manageQueue: "Manage List",
+    collapseQueue: "Hide List",
+    clearAll: "Clear All",
+    sourceNative: "DEB / RPM",
+    sourceFlatpak: "FLATPAK",
+    categories: {
+      all: "Featured & All",
+      browser: "Browsers",
+      social_office: "Social & Office",
+      media: "Media",
+      gaming: "Gaming",
+      dev_creator: "Dev & Creator",
+    },
+  },
+  flashExtras: {
+    readinessTitle: "Pre-Build Readiness Checklist",
+    readinessFixAction: "Complete now →",
+    readinessPass: "All required settings and output media are ready",
+    readinessMsgs: {
+      passwordPending: "Linux admin login password is not set yet",
+      usbTargetMissing: "Select a target USB flash drive (or switch output mode)",
+      outputPathMissing: "Specify a destination file or directory path",
+      localIsoMissing: "Choose a local official Linux ISO file",
+      localIsoLayoutInvalid: "Local ISO failed UEFI x86_64 layout verification",
+      localIsoChecksumMismatch:
+        "Local ISO SHA-256 does not match official release",
+    },
+    armingSafeBadge: "SAFE GUARD",
+    armingSafeSummary:
+      "Safe Pre-Configured Install: automates account, Wi-Fi, mirrors, drivers & apps, stopping ONLY at disk selection so Windows drives stay protected.",
+    armingUnlockBtn: "Unlock Full-Disk Wipe…",
+    armingArmedBadge: "FULL WIPE ARMED",
+    armingArmedSummary:
+      "Adds ERASES ENTIRE DISK boot entry (wipes single-internal-disk PCs unattended; multi-disk PCs fall back to manual disk picker). Auto-login disabled.",
+    armingDisarmBtn: "Revert to Safe Mode",
+    startFlashArmed: "Create Full-Wipe Boot Media (ERASES DISK)",
+    topologyTitle: "Adaptive UEFI Partition Topology Blueprint",
+    topologyEsp: "ESP · FAT32 (Signed Secure Boot + gfl/)",
+    topologyIso: "ISO9660 OS Payload",
+    topologySingle: "Single FAT32 (Signed Secure Boot + ISO + gfl/)",
+    topologyFree: "Free Space (1-click exFAT restore ready)",
+    stages: {
+      payload: "Payload",
+      download: "ISO Source",
+      verify: "SHA-256",
+      partition: "GPT Layout",
+      write: "Write & Sync",
+    },
+    eventLogToggle: "Telemetry Log",
+    nvidiaAffinity:
+      "Signed NVIDIA kernel driver loads under Secure Boot on this PC",
+    wireframeBottomDock: "Bottom Taskbar",
+    wireframeSideDock: "Side Dock",
+  },
+  previewExtras: {
+    unsetPasswordBanner:
+      "Admin password not entered yet — preview shows a <PASSWORD_NOT_SET_YET> placeholder hash until you set your password in Account & Region.",
   },
   recipes: {
     button: "Recipes & Share",
-    bannerPrefix: "Active Recipe:",
+    bannerPrefix: "Recipe:",
     bannerMeta:
-      "Safe Mode enforced · Personal account, password & Wi-Fi remain local",
-    bannerAppsSuffix: "apps/bundles",
+      "Safe Mode enforced · Account, password & Wi-Fi remain local",
+    bannerAppsSuffix: "apps",
     bannerDismiss: "Dismiss",
     modalTitle: "Setup Recipes — Share or Import Pre-Configured Builds",
     modalSubtitle:
@@ -51,12 +171,12 @@ export const en = {
     applyBtn: "Validate & Apply Recipe",
     applying: "Validating...",
     importSuccess:
-      "Recipe applied! Safe Mode is enforced; review your local account & network details in Step 2 whenever ready.",
+      "Recipe applied! Safe Mode is enforced; review your local account & network details whenever ready.",
     close: "Close",
   },
   preflight: {
     step1Title: "Host Hardware Readiness Scan",
-    step4Title: "Pre-Flight Dual-Boot & Hardware Checklist",
+    step4Title: "Host Dual-Boot & Firmware Advisories",
     step4Subtitle:
       "Detected on this PC — review these items if you plan to install or dual-boot Linux on this machine.",
     firmwareUefi: "UEFI Firmware",
@@ -106,7 +226,7 @@ export const en = {
     },
   },
   usbRestore: {
-    button: "Restore Full Capacity (exFAT/FAT32)",
+    button: "Restore Full Capacity",
     restoring: "Restoring USB...",
     modalTitle: "Restore USB Drive to Full Capacity?",
     modalBody:
@@ -117,11 +237,11 @@ export const en = {
     successTitle: "USB Drive Restored to Full Capacity",
   },
   step1: {
-    title: "Pick the Linux desktop that fits how you use your PC",
+    title: "Choose Your Linux System & Desktop Experience",
     subtitle:
-      "Official Microsoft-signed UEFI Secure Boot loaders are preserved byte-for-byte. Every choice you make here is pre-installed automatically.",
+      "Official Microsoft-signed UEFI Secure Boot loaders are preserved byte-for-byte. Every choice you make here is pre-configured automatically.",
     isoSize: "Official ISO",
-    arch: "Architecture",
+    arch: "Arch",
     experienceTitle: "Out-of-the-Box Desktop Experience",
     windowsLike: "Familiar bottom taskbar & minimize-on-click",
     windowsLikeDesc:
@@ -150,10 +270,10 @@ export const en = {
     title: "Your Linux Account, Language & Network",
     subtitle:
       "Your password is hashed locally using salted SHA-512 crypt ($6$) before touching any config file. Plain-text passwords are never saved.",
-    accountCard: "Primary User Account",
+    accountCard: "Primary Administrator Account",
     displayName: "Full Name",
     username: "Linux Username",
-    password: "Password (min 4 chars)",
+    password: "Login Password (min 4 chars)",
     hostname: "Computer Name (Hostname)",
     autoLogin: "Log in automatically on startup (disabled in Full-Wipe mode)",
     localeCard: "Language, Timezone & Keyboard",
@@ -161,11 +281,11 @@ export const en = {
     timezone: "Timezone (IANA)",
     keyboard: "Keyboard Layout (XKB)",
     keyboardVariant: "Variant (optional, e.g. nodeadkeys, intl)",
-    wifiCard: "Pre-Seed Wi-Fi (Optional)",
+    wifiCard: "Pre-Seed Wi-Fi Auto-Connect (Optional)",
     wifiDesc:
       "Connects automatically during installation and first boot so apps and drivers finish before you even reach the desktop.",
-    importWifi: "Import Current Windows Wi-Fi",
-    importingWifi: "Reading WLAN Profile...",
+    importWifi: "Import Windows Wi-Fi",
+    importingWifi: "Reading WLAN...",
     noActiveWifi: "No active Wi-Fi connection detected on this machine.",
     clearWifi: "Clear Wi-Fi",
     ssid: "Wi-Fi Network Name (SSID)",
@@ -179,14 +299,14 @@ export const en = {
     wifiHidden: "Hidden network (non-broadcast SSID)",
     wifiUsbNote:
       "Security notice: When Wi-Fi is pre-seeded, the passphrase is stored inside the USB installer config (0600 on Linux). Wipe or keep your USB stick private.",
-    mirrorCard: "Smart Mirror Speed Test & Proxy",
+    mirrorCard: "Concurrent Mirror Speed Test & Proxy",
     mirrorDesc:
-      "Concurrently tests ISO, system package, RPM Fusion, and Flathub mirrors with automatic official fallback.",
-    runSpeedtest: "Test Fastest Mirrors",
-    testingMirrors: "Probing Mirrors...",
+      "Concurrently probes ISO, system package, RPM Fusion, and Flathub mirrors with automatic official fallback.",
+    runSpeedtest: "Probe Fastest Mirrors",
+    testingMirrors: "Probing...",
     fastestMirror: "Fastest",
     officialFallback: "Official fallback",
-    poolIso: "ISO",
+    poolIso: "ISO Image",
     poolPkg: "System Packages",
     poolFlathub: "Flathub",
     poolRpmfusion: "RPM Fusion",
@@ -202,43 +322,47 @@ export const en = {
       passwordShort: "Password must be at least 4 characters",
       hostname:
         "RFC 1123 hostname labels (letters, digits, `-`; cannot start or end with `-`)",
-      timezone: "Enter a valid IANA timezone (e.g. Europe/Berlin, Asia/Shanghai, UTC)",
+      timezone:
+        "Enter a valid IANA timezone (e.g. Europe/Berlin, Asia/Shanghai, UTC)",
       keyboardVariant: "Letters, digits, `_` or `-` only (max 32)",
       wifiSsid: "Wi-Fi SSID must be 1–32 UTF-8 bytes without control characters",
       wifiPsk: "WPA/WPA3 passphrase must be 8–63 UTF-8 bytes or 64 hex digits",
       proxyEmpty: "Provide at least an HTTP or HTTPS/SOCKS5 proxy URL",
-      proxyInvalidUrl: "Invalid proxy URL (expected http/https/socks5://host:port): ",
+      proxyInvalidUrl:
+        "Invalid proxy URL (expected http/https/socks5://host:port): ",
       noProxyInvalid: "Comma-separated hosts only (no spaces or quotes)",
     },
   },
   step3: {
-    title: "Pick Your Apps — Installed Before First Login",
+    title: "Apps & Scenario Bundles — Ready Before First Login",
     subtitle:
-      "Native packages install during OS setup; Flathub apps install automatically before your first login screen with a strict time budget and desktop retry shortcut.",
-    presetsTitle: "One-Click Starter Bundles",
-    curatedTitle: "Verified Native Packages (Official Vendor / Distro Repos)",
+      "Click a bundle to check all its apps or uncheck individual items right inside the bundle. Native packages install during setup; Flatpaks install before first login.",
+    presetsTitle: "One-Click Scenario Bundles (Customizable)",
+    curatedTitle: "Verified Native Packages",
     flathubTitle: "Search 2,500+ Apps on Flathub",
-    searchPlaceholder: "Search Flathub (e.g. Firefox, Telegram, Krita, Spotify)...",
+    searchPlaceholder: "Search apps (e.g. Firefox, Telegram, Krita, Spotify, OBS)...",
     searching: "Searching...",
-    selectedTitle: "Selected App Queue",
+    selectedTitle: "Selected Pre-Install Queue",
     noAppsSelected: "Clean minimal desktop — no extra third-party apps selected.",
     verified: "Verified",
   },
   step4: {
-    title: "Safety Mode & Create Boot Media",
+    title: "Disk Safety Policy & Boot Media Creation",
     subtitle:
       "Default Safe Mode automates everything except choosing which disk to install to — protecting dual-boot Windows drives from accidental erasure.",
     safetyTitle: "Target PC Disk Safety Policy",
     safeModeTitle: "Safe Pre-Configured Install (Recommended)",
     safeModeDesc:
       "Automates language, account, Wi-Fi, mirrors, drivers, and apps — stops ONLY at the disk picker so you confirm where Linux goes.",
-    wipeModeTitle: "Full Unattended Zero-Touch Wipe (Advanced — Erases Entire Disk)",
+    wipeModeTitle:
+      "Full Unattended Zero-Touch Wipe (Advanced — Erases Entire Disk)",
     wipeModeDesc:
       "Adds a clearly labeled boot entry that wipes a single-disk PC unattended (multi-disk PCs automatically fall back to interactive disk confirmation). Auto-login is disabled.",
-    includeLive: "Keep a 'Try Live Desktop (No Changes to This PC)' boot menu option",
+    includeLive: "Keep a 'Try Live Desktop (No Changes to PC)' boot menu entry",
     outputTitle: "Output Destination",
     modes: {
-      usb_uefi: "Bootable UEFI USB Stick (Adaptive FAT32 / Dual ESP + ISO 9660)",
+      usb_uefi:
+        "Bootable UEFI USB Stick (Adaptive FAT32 / Dual ESP + ISO 9660)",
       virtual_usb_image: "Virtual UEFI Disk Image (.img for QEMU / dd)",
       vm_seed: "Tiny VM Seed ISO (CIDATA / OEMDRV, ~1 MiB)",
       ventoy_bundle: "Ventoy Auto-Install Bundle (Legacy BIOS Fallback)",
@@ -256,15 +380,15 @@ export const en = {
     shaMismatch: "SHA-256 does NOT match official release!",
     skipChecksumLabel:
       "Allow custom / modified ISO (skip official SHA-256 check)",
-    usbPickerTitle: "Select Target USB Flash Drive",
-    refreshUsb: "Refresh Drives",
+    usbPickerTitle: "Target USB Flash Drive",
+    refreshUsb: "Refresh",
     fixedUsbBadge: "Fixed USB SSD/HDD",
     includeFixedUsb: "Show external USB SSDs / HDDs (use caution!)",
     noUsbFound:
       "No removable USB flash drives detected. Insert a >= 8 GB USB drive (or switch to Virtual UEFI Image / VM Seed ISO for testing).",
     outputPathLabel: "Destination File / Folder Path",
     browseOutput: "Browse...",
-    idleHint: "Volume label: GOFORLINUX · Signed Secure Boot shim/GRUB preserved",
+    idleHint: "Volume: GOFORLINUX · Microsoft-signed Secure Boot shim/GRUB intact",
     startFlash: "Create Pre-Configured Boot Media",
     building: "Building Boot Media...",
     wipeModalTitle: "Enable Full Unattended Disk-Wipe Entry?",
@@ -272,7 +396,7 @@ export const en = {
       "When you boot a single-internal-disk PC from this USB and choose the 'ERASES ENTIRE DISK' menu entry, the installer will wipe that internal drive without further prompts (multi-disk PCs automatically pause at interactive disk confirmation to protect secondary drives). Type WIPE below to confirm.",
     wipeConfirmPlaceholder: "Type WIPE to confirm",
     cancel: "Cancel",
-    confirmWipe: "Enable Full-Wipe Option",
+    confirmWipe: "Arm Full-Wipe Mode",
     doneTitle: "Your GoForLinux Boot Media Is Ready!",
     nextBootGuide:
       "Plug the USB stick into your target PC, press the UEFI Boot Menu key at power-on (F12 on Dell/Lenovo, F11 on MSI/ASRock, F8 on ASUS, F9 on HP), and select 'GoForLinux: Safe Preconfigured Install'.",

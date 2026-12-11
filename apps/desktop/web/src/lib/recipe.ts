@@ -5,7 +5,7 @@ import type {
   RemoteCatalog,
   SoftwareSelection,
 } from "../types/gfl";
-import { hasControlChars } from "./validation";
+import { hasControlChars } from "./validation.ts";
 
 export interface GflRecipe {
   schema_version: number;

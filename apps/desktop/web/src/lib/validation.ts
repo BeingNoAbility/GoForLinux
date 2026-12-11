@@ -1,4 +1,10 @@
-import type { ProxyConfig, WifiConfig } from "../types/gfl";
+import type {
+  IsoInspectResult,
+  OutputConfig,
+  PhysicalDisk,
+  ProxyConfig,
+  WifiConfig,
+} from "../types/gfl";
 
 /** Exact 36 reserved system accounts mirrored from `crates/gfl-schema/src/validation.rs`. */
 export const RESERVED_USERNAMES = new Set<string>([
@@ -113,7 +119,11 @@ export function isValidProxyUrl(u: string): boolean {
   if (atIdx !== -1) {
     const userinfo = rest.slice(0, atIdx);
     hostPort = rest.slice(atIdx + 1);
-    if (!userinfo || userinfo.includes("@") || !/^[A-Za-z0-9._~%:-]+$/.test(userinfo)) {
+    if (
+      !userinfo ||
+      userinfo.includes("@") ||
+      !/^[A-Za-z0-9._~%:-]+$/.test(userinfo)
+    ) {
       return false;
     }
   }
@@ -229,7 +239,12 @@ export function validateStep2Fields(
   if (input.wifi) {
     const ssid = input.wifi.ssid;
     const ssidBytes = utf8ByteLength(ssid);
-    if (!ssid.trim() || ssidBytes === 0 || ssidBytes > 32 || hasControlChars(ssid)) {
+    if (
+      !ssid.trim() ||
+      ssidBytes === 0 ||
+      ssidBytes > 32 ||
+      hasControlChars(ssid)
+    ) {
       errs["network.wifi.ssid"] = msg.wifiSsid;
     }
     const sec = input.wifi.security ?? (input.wifi.psk ? "wpa_psk" : "open");
@@ -260,4 +275,225 @@ export function validateStep2Fields(
   }
 
   return errs;
+}
+
+export type WorkbenchSection =
+  | "system"
+  | "account"
+  | "network"
+  | "apps"
+  | "flash";
+
+export interface ReadinessIssue {
+  field: string;
+  section: WorkbenchSection;
+  domId: string;
+  kind: "incomplete" | "invalid";
+  message: string;
+}
+
+export interface ReadinessMessages extends ValidationMessages {
+  passwordPending: string;
+  usbTargetMissing: string;
+  outputPathMissing: string;
+  localIsoMissing: string;
+  localIsoLayoutInvalid: string;
+  localIsoChecksumMismatch: string;
+}
+
+export interface WorkbenchReadinessSummary {
+  fieldErrors: Record<string, string>;
+  issues: ReadinessIssue[];
+  sectionStatus: Record<WorkbenchSection, "ready" | "incomplete" | "error">;
+  canBuild: boolean;
+}
+
+export const FIELD_SECTION_MAP: Record<
+  string,
+  { section: WorkbenchSection; domId: string }
+> = {
+  "identity.display_name": {
+    section: "account",
+    domId: "gfl-input-display-name",
+  },
+  "identity.username": {
+    section: "account",
+    domId: "gfl-input-username",
+  },
+  password: {
+    section: "account",
+    domId: "gfl-input-password",
+  },
+  "identity.hostname": {
+    section: "account",
+    domId: "gfl-input-hostname",
+  },
+  "localization.timezone": {
+    section: "account",
+    domId: "gfl-input-timezone",
+  },
+  "localization.keyboard_variant": {
+    section: "account",
+    domId: "gfl-input-keyboard-variant",
+  },
+  "network.wifi.ssid": {
+    section: "network",
+    domId: "gfl-input-wifi-ssid",
+  },
+  "network.wifi.psk": {
+    section: "network",
+    domId: "gfl-input-wifi-psk",
+  },
+  "network.proxy": {
+    section: "network",
+    domId: "gfl-input-proxy-http",
+  },
+  "network.proxy.no_proxy": {
+    section: "network",
+    domId: "gfl-input-no-proxy",
+  },
+  "output.target_disk_id": {
+    section: "flash",
+    domId: "gfl-flash-target-section",
+  },
+  "output.output_path": {
+    section: "flash",
+    domId: "gfl-input-output-path",
+  },
+  "output.local_iso": {
+    section: "flash",
+    domId: "gfl-input-local-iso",
+  },
+};
+
+export function evaluateWorkbenchReadiness(
+  input: {
+    displayName: string;
+    username: string;
+    plainPassword: string;
+    hostname: string;
+    timezone: string;
+    keyboardVariant: string | null;
+    wifi: WifiConfig | null;
+    proxy: ProxyConfig;
+    output: OutputConfig;
+    outputPath: string;
+    usbDisks: PhysicalDisk[];
+    isoInspection: IsoInspectResult | null;
+    skipLocalChecksum: boolean;
+  },
+  msg: ReadinessMessages,
+): WorkbenchReadinessSummary {
+  const step2Errs = validateStep2Fields(input, msg);
+  const issues: ReadinessIssue[] = [];
+
+  for (const [field, message] of Object.entries(step2Errs)) {
+    const target = FIELD_SECTION_MAP[field] ?? {
+      section: "account" as WorkbenchSection,
+      domId: field,
+    };
+    if (field === "password" && input.plainPassword.length === 0) {
+      issues.push({
+        field,
+        section: target.section,
+        domId: target.domId,
+        kind: "incomplete",
+        message: msg.passwordPending,
+      });
+    } else {
+      issues.push({
+        field,
+        section: target.section,
+        domId: target.domId,
+        kind: "invalid",
+        message,
+      });
+    }
+  }
+
+  const needsIso =
+    input.output.mode === "usb_uefi" ||
+    input.output.mode === "virtual_usb_image";
+
+  if (needsIso && input.output.iso_source.kind === "local") {
+    const localPath = input.output.iso_source.local_path?.trim() ?? "";
+    if (!localPath) {
+      issues.push({
+        field: "output.local_iso",
+        section: "flash",
+        domId: "gfl-input-local-iso",
+        kind: "incomplete",
+        message: msg.localIsoMissing,
+      });
+    } else if (input.isoInspection && !input.isoInspection.layout_valid) {
+      issues.push({
+        field: "output.local_iso",
+        section: "flash",
+        domId: "gfl-input-local-iso",
+        kind: "invalid",
+        message: input.isoInspection.layout_error || msg.localIsoLayoutInvalid,
+      });
+    } else if (
+      input.isoInspection &&
+      input.isoInspection.checksum_matched === false &&
+      !input.skipLocalChecksum
+    ) {
+      issues.push({
+        field: "output.local_iso",
+        section: "flash",
+        domId: "gfl-input-local-iso",
+        kind: "invalid",
+        message: msg.localIsoChecksumMismatch,
+      });
+    }
+  }
+
+  if (input.output.mode === "usb_uefi") {
+    const hasSelectedDisk =
+      Boolean(input.output.target_disk_id) &&
+      input.usbDisks.some((d) => d.disk_id === input.output.target_disk_id);
+    if (!hasSelectedDisk) {
+      issues.push({
+        field: "output.target_disk_id",
+        section: "flash",
+        domId: "gfl-flash-target-section",
+        kind: "incomplete",
+        message: msg.usbTargetMissing,
+      });
+    }
+  } else if (!input.outputPath.trim()) {
+    issues.push({
+      field: "output.output_path",
+      section: "flash",
+      domId: "gfl-input-output-path",
+      kind: "incomplete",
+      message: msg.outputPathMissing,
+    });
+  }
+
+  const sectionStatus: Record<
+    WorkbenchSection,
+    "ready" | "incomplete" | "error"
+  > = {
+    system: "ready",
+    account: "ready",
+    network: "ready",
+    apps: "ready",
+    flash: "ready",
+  };
+
+  for (const iss of issues) {
+    if (iss.kind === "invalid") {
+      sectionStatus[iss.section] = "error";
+    } else if (sectionStatus[iss.section] === "ready") {
+      sectionStatus[iss.section] = "incomplete";
+    }
+  }
+
+  return {
+    fieldErrors: step2Errs,
+    issues,
+    sectionStatus,
+    canBuild: issues.length === 0,
+  };
 }
