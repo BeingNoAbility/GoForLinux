@@ -31,7 +31,10 @@ use gfl_adapter::grub::{extract_prefix_dir, parse_original, render_grub_cfg};
 use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
 use thiserror::Error;
 
-pub use exporters::{export_ventoy_bundle, export_vm_seed_iso};
+pub use exporters::{
+    export_ventoy_bundle, export_ventoy_bundle_with_options, export_vm_seed_iso,
+    normalize_ventoy_image_path, rewrite_ventoy_json_image, scan_ventoy_dir_isos,
+};
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
 pub use iso9660::{ISO_SECTOR, ISO9660_MAX_EXTENT_BYTES, Iso9660Builder};

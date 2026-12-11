@@ -699,3 +699,42 @@ fn oversized_isos_route_to_dual_partition_while_fat32_dir_and_non_uefi_are_rejec
             .contains("BOOTX64.EFI")
     );
 }
+
+#[test]
+fn ventoy_auto_discovers_iso_in_subfolder_and_merges_injection_plugin() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("ISO")).unwrap();
+    std::fs::write(
+        d.path()
+            .join("ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"),
+        b"stub-iso",
+    )
+    .unwrap();
+
+    let p = payload("fedora-cn-wipe.json");
+    let matches = gfl_usb::scan_ventoy_dir_isos(
+        d.path(),
+        &p.distro_id,
+        "Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso",
+    );
+    assert_eq!(
+        matches,
+        vec!["/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"]
+    );
+
+    let written = export_ventoy_bundle(&p, d.path()).unwrap();
+    assert!(written.contains(&"gfl/ventoy/fedora-kde-45-live-bridge.tar.gz".to_string()));
+
+    let doc: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(d.path().join("ventoy/ventoy.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        doc["auto_install"][0]["image"],
+        "/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"
+    );
+    assert_eq!(
+        doc["injection"][0]["image"],
+        "/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"
+    );
+}

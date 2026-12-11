@@ -111,6 +111,7 @@ export function PanelSystem() {
   } = useIntentConfig();
 
   const distros = catalog?.distros ?? [];
+  const ubuntuDistro = distros.find((d) => d.family === "ubuntu");
   const criticalAdvisories =
     hostPreflight?.advisories.filter((a) =>
       SYSTEM_CRITICAL_ADVISORIES.has(a.code),
@@ -278,6 +279,35 @@ export function PanelSystem() {
           );
         })}
       </div>
+
+      {/* Explicit Fedora + NVIDIA + Secure Boot MOK Advisory */}
+      {hasNvidiaSecureBoot && distroId.startsWith("fedora") && (
+        <div className="rounded-lg p-3.5 border bg-amber-500/[0.07] border-amber-500/30 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="font-semibold text-zinc-100">
+                {t.flashExtras.fedoraNvidiaTitle}
+              </div>
+              <p className="text-xs text-zinc-300 leading-relaxed">
+                {t.flashExtras.fedoraNvidiaDetail}
+              </p>
+            </div>
+          </div>
+          {ubuntuDistro && (
+            <button
+              type="button"
+              onClick={() => setDistroId(ubuntuDistro.id)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer shrink-0"
+            >
+              <span>
+                {t.preflight.switchToPrefix} {ubuntuDistro.name}
+              </span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Out-of-the-Box Desktop Experience Tweaks */}
       <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3">

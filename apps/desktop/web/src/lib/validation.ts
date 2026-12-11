@@ -381,6 +381,7 @@ export function evaluateWorkbenchReadiness(
     usbDisks: PhysicalDisk[];
     isoInspection: IsoInspectResult | null;
     skipLocalChecksum: boolean;
+    copyIsoToVentoy?: boolean;
   },
   msg: ReadinessMessages,
 ): WorkbenchReadinessSummary {
@@ -413,7 +414,8 @@ export function evaluateWorkbenchReadiness(
 
   const needsIso =
     input.output.mode === "usb_uefi" ||
-    input.output.mode === "virtual_usb_image";
+    input.output.mode === "virtual_usb_image" ||
+    (input.output.mode === "ventoy_bundle" && Boolean(input.copyIsoToVentoy));
 
   if (needsIso && input.output.iso_source.kind === "local") {
     const localPath = input.output.iso_source.local_path?.trim() ?? "";

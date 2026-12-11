@@ -6,8 +6,10 @@ import type {
   FieldValidationError,
   FlathubAppCard,
   GflRecipe,
+  CachedIsoEntry,
   HostInfoResponse,
   HostPreflightReport,
+  IsoCacheStatus,
   IsoInspectResult,
   MirrorPool,
   MirrorSpeedReport,
@@ -22,7 +24,9 @@ import type {
   SpeedtestBundle,
   UsbLayout,
   UserIntent,
+  VentoyTargetCandidate,
   WifiConfig,
+  WifiImportOutcome,
 } from "../types/gfl";
 import {
   encodeRecipeShareHash,
@@ -46,6 +50,17 @@ import {
 const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
 const FOUR_GIB = 4 * 1024 * 1024 * 1024;
 const THIRTY_TWO_GIB = 32 * 1024 * 1024 * 1024;
+
+let mockCancelRequested = false;
+let mockCachedEntries: CachedIsoEntry[] = [
+  {
+    filename: BUNDLED_CATALOG.distros[0].iso.filename,
+    distro_id: BUNDLED_CATALOG.distros[0].id,
+    size_bytes: BUNDLED_CATALOG.distros[0].iso.size_bytes,
+    expected_bytes: BUNDLED_CATALOG.distros[0].iso.size_bytes,
+    is_partial: false,
+  },
+];
 
 const SAMPLE_FLATHUB_APPS: FlathubAppCard[] = [
   {
@@ -341,6 +356,9 @@ export const mockBridge = {
           support: "supported",
         },
       ],
+      system_manufacturer: "Lenovo",
+      boot_menu_hotkey: "F12",
+      max_internal_unallocated_bytes: 64 * 1024 * 1024 * 1024,
       advisories: [
         {
           code: "nvidia_secure_boot",
@@ -371,6 +389,52 @@ export const mockBridge = {
       hidden: false,
       inherited_from_windows: true,
     };
+  },
+
+  async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {
+    const wifi = await mockBridge.readCurrentWifi();
+    return wifi ? { status: "imported", wifi } : { status: "no_active_wifi" };
+  },
+
+  async listIsoCache(): Promise<IsoCacheStatus> {
+    const total_bytes = mockCachedEntries.reduce((acc, e) => acc + e.size_bytes, 0);
+    return {
+      cache_dir: "C:\\Users\\Alex\\AppData\\Local\\GoForLinux\\isos",
+      total_bytes,
+      entries: [...mockCachedEntries],
+    };
+  },
+
+  async deleteCachedIso(filename: string): Promise<IsoCacheStatus> {
+    mockCachedEntries = mockCachedEntries.filter((e) => e.filename !== filename);
+    return mockBridge.listIsoCache();
+  },
+
+  async scanVentoyTargets(
+    distroId: string,
+    _customDir?: string | null,
+  ): Promise<VentoyTargetCandidate[]> {
+    const spec =
+      BUNDLED_CATALOG.distros.find((d) => d.id === distroId) ??
+      BUNDLED_CATALOG.distros[0];
+    return [
+      {
+        root_path: "E:\\",
+        volume_label: "Ventoy",
+        free_bytes: 58 * 1024 * 1024 * 1024,
+        total_bytes: 128 * 1024 * 1024 * 1024,
+        matching_isos: [`/ISO/${spec.iso.filename}`],
+      },
+    ];
+  },
+
+  async openDiskManagement(): Promise<void> {
+    await sleep(40);
+  },
+
+  async cancelBuild(): Promise<boolean> {
+    mockCancelRequested = true;
+    return true;
   },
 
   async listUsbDisks(includeFixedUsb: boolean): Promise<PhysicalDisk[]> {
@@ -752,7 +816,7 @@ export const mockBridge = {
         "search --no-floppy --set=root --label GOFORLINUX",
         "insmod all_video",
         "set default=0",
-        "set timeout=5",
+        "set timeout=15",
         "set timeout_style=menu",
         "",
         ...grubEntries,
@@ -797,6 +861,7 @@ export const mockBridge = {
     request: BuildRequest,
     onEvent: (ev: PipelineEvent) => void,
   ): Promise<BuildResult> {
+    mockCancelRequested = false;
     await mockBridge.validateIntent(request.intent);
     const distro =
       BUNDLED_CATALOG.distros.find(
@@ -820,11 +885,19 @@ export const mockBridge = {
         const mirror =
           request.intent.mirrors.iso[0] ?? "https://releases.ubuntu.com";
         for (const frac of [0.25, 0.6, 1.0]) {
+          if (mockCancelRequested) {
+            throw new Error("Build cancelled.");
+          }
+          const dl = Math.round(distro.iso.size_bytes * frac);
+          const speed = 54 * 1024 * 1024;
+          const eta = Math.max(0, Math.round((distro.iso.size_bytes - dl) / speed));
           onEvent({
             phase: "downloading_iso",
             mirror_url: mirror,
-            downloaded_bytes: Math.round(distro.iso.size_bytes * frac),
+            downloaded_bytes: dl,
             total_bytes: distro.iso.size_bytes,
+            speed_bps: speed,
+            eta_secs: eta,
           });
           await sleep(140);
         }
@@ -853,11 +926,15 @@ export const mockBridge = {
         ],
         [1.0, "boot/grub/grub.cfg"],
       ] as const) {
+        const done = Math.round(distro.iso.size_bytes * frac);
+        const wrSpeed = 78 * 1024 * 1024;
         onEvent({
           phase: "writing_files",
           current_file: file,
-          bytes_done: Math.round(distro.iso.size_bytes * frac),
+          bytes_done: done,
           bytes_total: distro.iso.size_bytes,
+          speed_bps: wrSpeed,
+          eta_secs: Math.max(0, Math.round((distro.iso.size_bytes - done) / wrSpeed)),
         });
         await sleep(140);
       }

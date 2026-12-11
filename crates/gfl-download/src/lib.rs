@@ -7,6 +7,8 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -17,6 +19,8 @@ use tokio::io::AsyncWriteExt;
 
 /// Maximum size (4 MiB) of an official `SHA256SUMS` / `CHECKSUM` document.
 const MAX_CHECKSUM_DOC_BYTES: usize = 4 * 1024 * 1024;
+/// Poll interval used so cancellation aborts even a stalled mirror within <= 150 ms.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -26,6 +30,8 @@ pub enum DownloadError {
     ChecksumMismatch { expected: String, actual: String },
     #[error("could not obtain the official checksum: {0}")]
     Checksum(String),
+    #[error("operation cancelled by user")]
+    Cancelled,
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -52,10 +58,27 @@ impl Default for DownloadOptions {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadEvent {
-    MirrorStarted { url: String, resume_from: u64 },
-    Progress { downloaded: u64, total: u64 },
-    MirrorFailed { url: String, reason: String },
-    Verified { sha256: String },
+    MirrorStarted {
+        url: String,
+        resume_from: u64,
+    },
+    Progress {
+        downloaded: u64,
+        total: u64,
+        speed_bps: Option<u64>,
+        eta_secs: Option<u64>,
+    },
+    MirrorFailed {
+        url: String,
+        reason: String,
+    },
+    Verified {
+        sha256: String,
+    },
+}
+
+fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
+    flag.is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
 fn join_url(base: &str, rel: &str) -> String {
@@ -151,6 +174,30 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
+/// Stream a local file through SHA-256 while checking `cancel_flag` every 1 MiB chunk.
+pub fn sha256_file_cancellable(
+    path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, DownloadError> {
+    if is_cancelled(cancel_flag) {
+        return Err(DownloadError::Cancelled);
+    }
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        if is_cancelled(cancel_flag) {
+            return Err(DownloadError::Cancelled);
+        }
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 pub fn verify_local_iso(path: &Path, expected_sha256: &str) -> Result<(), DownloadError> {
     let actual = sha256_file(path)?;
     if actual.eq_ignore_ascii_case(expected_sha256) {
@@ -168,6 +215,8 @@ enum AttemptError {
     Retryable(String),
     /// Partial data is unusable (HTTP 416 / corrupted range); delete `.part` and restart.
     Restart(String),
+    /// User requested cancellation; preserve `.part` for resume and abort immediately.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +247,32 @@ fn parse_content_range(resp: &reqwest::Response) -> Option<ParsedContentRange> {
     Some(ParsedContentRange { start, end, total })
 }
 
+/// Wait on `fut` with `timeout_dur`, waking every [`CANCEL_POLL_INTERVAL`] to check `cancel_flag`.
+async fn await_with_stall_and_cancel<F, T>(
+    fut: F,
+    timeout_dur: Duration,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<Result<T, ()>, ()>
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let deadline = tokio::time::Instant::now() + timeout_dur;
+    loop {
+        if is_cancelled(cancel_flag) {
+            return Err(());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(Err(()));
+        }
+        let step = (deadline - now).min(CANCEL_POLL_INTERVAL);
+        if let Ok(val) = tokio::time::timeout(step, &mut fut).await {
+            return Ok(Ok(val));
+        }
+    }
+}
+
 /// Download `iso` to `dest`, trying `mirror_bases` in order (fastest first).
 ///
 /// If `dest` already exists on disk and matches `expected_sha256`, returns immediately
@@ -210,12 +285,42 @@ pub async fn download_iso_with_fallback(
     dest: &Path,
     expected_sha256: &str,
     opts: &DownloadOptions,
+    on_event: impl FnMut(DownloadEvent),
+) -> Result<PathBuf, DownloadError> {
+    download_iso_with_fallback_cancellable(
+        client,
+        iso,
+        mirror_bases,
+        dest,
+        expected_sha256,
+        opts,
+        None,
+        on_event,
+    )
+    .await
+}
+
+/// Cancellable variant of [`download_iso_with_fallback`]. When `cancel_flag` becomes `true`,
+/// the active HTTP stream or SHA-256 verification aborts cleanly while keeping `<dest>.part`
+/// intact on disk so the next build resumes without losing downloaded bytes.
+#[allow(clippy::too_many_arguments)]
+pub async fn download_iso_with_fallback_cancellable(
+    client: &reqwest::Client,
+    iso: &IsoSpec,
+    mirror_bases: &[String],
+    dest: &Path,
+    expected_sha256: &str,
+    opts: &DownloadOptions,
+    cancel_flag: Option<Arc<AtomicBool>>,
     mut on_event: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf, DownloadError> {
     if !is_sha256_hex(expected_sha256) {
         return Err(DownloadError::Checksum(
             "expected hash is not SHA-256".into(),
         ));
+    }
+    if is_cancelled(cancel_flag.as_deref()) {
+        return Err(DownloadError::Cancelled);
     }
 
     // Fast path: reuse an already-verified destination ISO in cache.
@@ -224,18 +329,26 @@ pub async fn download_iso_with_fallback(
         && (iso.size_bytes == 0 || meta.len() == iso.size_bytes)
     {
         let dest_clone = dest.to_path_buf();
-        if let Ok(Ok(existing_sha)) =
-            tokio::task::spawn_blocking(move || sha256_file(&dest_clone)).await
-            && existing_sha.eq_ignore_ascii_case(expected_sha256)
+        let cancel_clone = cancel_flag.clone();
+        match tokio::task::spawn_blocking(move || {
+            sha256_file_cancellable(&dest_clone, cancel_clone.as_deref())
+        })
+        .await
         {
-            on_event(DownloadEvent::Progress {
-                downloaded: meta.len(),
-                total: meta.len(),
-            });
-            on_event(DownloadEvent::Verified {
-                sha256: existing_sha,
-            });
-            return Ok(dest.to_path_buf());
+            Ok(Err(DownloadError::Cancelled)) => return Err(DownloadError::Cancelled),
+            Ok(Ok(existing_sha)) if existing_sha.eq_ignore_ascii_case(expected_sha256) => {
+                on_event(DownloadEvent::Progress {
+                    downloaded: meta.len(),
+                    total: meta.len(),
+                    speed_bps: None,
+                    eta_secs: Some(0),
+                });
+                on_event(DownloadEvent::Verified {
+                    sha256: existing_sha,
+                });
+                return Ok(dest.to_path_buf());
+            }
+            _ => {}
         }
     }
 
@@ -253,11 +366,25 @@ pub async fn download_iso_with_fallback(
     for base in mirror_bases {
         let url = join_url(base, &iso.relative_path);
         for _ in 0..opts.attempts_per_mirror.max(1) {
-            match attempt(client, &url, &part, iso.size_bytes, opts, &mut on_event).await {
+            if is_cancelled(cancel_flag.as_deref()) {
+                return Err(DownloadError::Cancelled);
+            }
+            match attempt(
+                client,
+                &url,
+                &part,
+                iso.size_bytes,
+                opts,
+                cancel_flag.as_deref(),
+                &mut on_event,
+            )
+            .await
+            {
                 Ok(()) => {
+                    let cancel_for_hash = cancel_flag.clone();
                     let actual = tokio::task::spawn_blocking({
                         let part = part.clone();
-                        move || sha256_file(&part)
+                        move || sha256_file_cancellable(&part, cancel_for_hash.as_deref())
                     })
                     .await
                     .map_err(|e| std::io::Error::other(e.to_string()))??;
@@ -275,6 +402,7 @@ pub async fn download_iso_with_fallback(
                     failures.push(format!("{url}: {reason}"));
                     break;
                 }
+                Err(AttemptError::Cancelled) => return Err(DownloadError::Cancelled),
                 Err(AttemptError::Retryable(reason)) => {
                     on_event(DownloadEvent::MirrorFailed {
                         url: url.clone(),
@@ -302,8 +430,12 @@ async fn attempt(
     part: &Path,
     expected_size: u64,
     opts: &DownloadOptions,
+    cancel_flag: Option<&AtomicBool>,
     on_event: &mut impl FnMut(DownloadEvent),
 ) -> Result<(), AttemptError> {
+    if is_cancelled(cancel_flag) {
+        return Err(AttemptError::Cancelled);
+    }
     let have = tokio::fs::metadata(part)
         .await
         .map(|m| m.len())
@@ -325,9 +457,11 @@ async fn attempt(
     if have > 0 {
         req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
     }
-    let resp = tokio::time::timeout(opts.stall_timeout, req.send())
+    let send_res = await_with_stall_and_cancel(req.send(), opts.stall_timeout, cancel_flag)
         .await
-        .map_err(|_| AttemptError::Retryable("no response (timeout)".into()))?
+        .map_err(|()| AttemptError::Cancelled)?;
+    let resp = send_res
+        .map_err(|()| AttemptError::Retryable("no response (timeout)".into()))?
         .map_err(|e| AttemptError::Retryable(e.to_string()))?;
 
     let status = resp.status().as_u16();
@@ -405,24 +539,49 @@ async fn attempt(
     let mut window_bytes: u64 = 0;
     let mut last_report = Instant::now() - Duration::from_secs(1);
 
+    let attempt_start = Instant::now();
+    let initial_offset = offset;
+    let mut rate_sample_start = Instant::now();
+    let mut rate_sample_bytes: u64 = 0;
+    let mut smoothed_bps: Option<f64> = None;
+
     loop {
-        let next = tokio::time::timeout(opts.stall_timeout, stream.next())
-            .await
-            .map_err(|_| {
-                AttemptError::Retryable(format!("stalled for {:?}", opts.stall_timeout))
-            })?;
+        let next_res =
+            await_with_stall_and_cancel(stream.next(), opts.stall_timeout, cancel_flag).await;
+        let next = match next_res {
+            Err(()) => {
+                let _ = file.flush().await;
+                return Err(AttemptError::Cancelled);
+            }
+            Ok(Err(())) => {
+                let _ = file.flush().await;
+                return Err(AttemptError::Retryable(format!(
+                    "stalled for {:?}",
+                    opts.stall_timeout
+                )));
+            }
+            Ok(Ok(item)) => item,
+        };
         let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| AttemptError::Retryable(e.to_string()))?;
         file.write_all(&chunk)
             .await
             .map_err(|e| AttemptError::Retryable(e.to_string()))?;
-        offset += chunk.len() as u64;
-        window_bytes += chunk.len() as u64;
+        let chunk_len = chunk.len() as u64;
+        offset += chunk_len;
+        window_bytes += chunk_len;
+        rate_sample_bytes += chunk_len;
+
         if expected_size > 0 && offset > expected_size {
             return Err(AttemptError::Restart(
                 "received more bytes than expected".into(),
             ));
         }
+        if is_cancelled(cancel_flag) {
+            let _ = file.flush().await;
+            return Err(AttemptError::Cancelled);
+        }
+
         let elapsed = window_start.elapsed();
         if elapsed >= opts.stall_timeout {
             let bps = (window_bytes as f64 / elapsed.as_secs_f64()) as u64;
@@ -434,9 +593,34 @@ async fn attempt(
             window_bytes = 0;
         }
         if last_report.elapsed() >= Duration::from_millis(200) {
+            let sample_dt = rate_sample_start.elapsed().as_secs_f64();
+            if sample_dt >= 0.05 && rate_sample_bytes > 0 {
+                let inst_bps = rate_sample_bytes as f64 / sample_dt;
+                smoothed_bps = Some(match smoothed_bps {
+                    Some(prev) => 0.35 * inst_bps + 0.65 * prev,
+                    None => inst_bps,
+                });
+                rate_sample_start = Instant::now();
+                rate_sample_bytes = 0;
+            } else if smoothed_bps.is_none() {
+                let total_dt = attempt_start.elapsed().as_secs_f64();
+                let gained = offset.saturating_sub(initial_offset);
+                if total_dt >= 0.01 && gained > 0 {
+                    smoothed_bps = Some(gained as f64 / total_dt);
+                }
+            }
+            let speed_bps = smoothed_bps.map(|v| v.round() as u64).filter(|&v| v > 0);
+            let eta_secs = match speed_bps {
+                Some(bps) if total > offset => Some((total - offset).div_ceil(bps)),
+                Some(_) if total > 0 => Some(0),
+                _ => None,
+            };
+
             on_event(DownloadEvent::Progress {
                 downloaded: offset,
                 total,
+                speed_bps,
+                eta_secs,
             });
             last_report = Instant::now();
         }
@@ -444,9 +628,21 @@ async fn attempt(
     file.flush()
         .await
         .map_err(|e| AttemptError::Retryable(e.to_string()))?;
+
+    let final_dt = attempt_start.elapsed().as_secs_f64();
+    let final_gained = offset.saturating_sub(initial_offset);
+    let final_bps = smoothed_bps
+        .map(|v| v.round() as u64)
+        .or_else(|| {
+            (final_dt >= 0.001 && final_gained > 0).then(|| (final_gained as f64 / final_dt) as u64)
+        })
+        .filter(|&v| v > 0);
+
     on_event(DownloadEvent::Progress {
         downloaded: offset,
         total,
+        speed_bps: final_bps,
+        eta_secs: (total > 0 && offset >= total).then_some(0),
     });
     if expected_size > 0 && offset != expected_size {
         return Err(AttemptError::Retryable(format!(
@@ -477,5 +673,15 @@ mod tests {
             Some("79703d9f3b21a4f7873f2874ec129d6511cb00a08532d8f9b36daacaa96e97a5")
         );
         assert_eq!(parse_checksum_file(gnu, "missing.iso"), None);
+    }
+
+    #[test]
+    fn sha256_file_cancellable_aborts_when_flagged() {
+        let tmp = std::env::temp_dir().join(format!("gfl-sha-cancel-{}.bin", std::process::id()));
+        std::fs::write(&tmp, vec![0x42u8; 2 * 1024 * 1024]).unwrap();
+        let flag = AtomicBool::new(true);
+        let res = sha256_file_cancellable(&tmp, Some(&flag));
+        let _ = std::fs::remove_file(&tmp);
+        assert!(matches!(res, Err(DownloadError::Cancelled)));
     }
 }

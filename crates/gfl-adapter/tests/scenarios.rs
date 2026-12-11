@@ -1007,7 +1007,12 @@ fn ventoy_and_readme_outputs() {
         v["auto_install"][0]["template"][0],
         "/gfl/ventoy/fedora-kde-45-safe.ks"
     );
-    assert_eq!(p.ventoy_files.len(), 2);
+    assert_eq!(
+        v["injection"][0]["archive"],
+        "/gfl/ventoy/fedora-kde-45-live-bridge.tar.gz"
+    );
+    assert_eq!(p.ventoy_files.len(), 3);
+    assert_eq!(p.boot_menu.timeout_secs, 15);
     let redacted = text(&p, "gfl/intent.redacted.json");
     assert!(!redacted.contains("rOSFkZBTX7k4"));
 
@@ -1684,4 +1689,75 @@ fn storage_guards_handle_ahci_hotplug_sata_lsblk_pairs_and_dm_loop_slaves() {
             "Fedora guard failed to exclude partitionless/dm/loop media:\n{f_storage}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn fedora_ventoy_live_bridge_targz_unpacks_cleanly_and_dualboot_rtc_tuning_works() {
+    use std::process::Command;
+
+    let (_, p) = generate("fedora-cn-wipe.json");
+    let bridge = p
+        .ventoy_files
+        .iter()
+        .find(|f| f.path == "gfl/ventoy/fedora-kde-45-live-bridge.tar.gz")
+        .expect("ventoy live bridge tar.gz present");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let archive_path = tmp.path().join("bridge.tar.gz");
+    let extract_dir = tmp.path().join("extracted");
+    std::fs::create_dir_all(&extract_dir).unwrap();
+    std::fs::write(&archive_path, &bridge.contents).unwrap();
+
+    let out = Command::new("tar")
+        .arg("-xzf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let hook = extract_dir.join("usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh");
+    assert!(hook.is_file(), "dracut pre-pivot hook unpacked cleanly");
+    let hook_txt = std::fs::read_to_string(&hook).unwrap();
+    assert!(hook_txt.contains("/sysroot/usr/share/anaconda/interactive-defaults.ks"));
+    assert!(hook_txt.contains("/usr/bin/liveinst"));
+
+    // Verify dual-boot RTC LOCAL + GRUB os-prober tuning from lib.sh
+    let fake_root = tmp.path().join("root");
+    std::fs::create_dir_all(fake_root.join("etc/default")).unwrap();
+    std::fs::write(fake_root.join("etc/adjtime"), "0.0 0 0.0\n0\nUTC\n").unwrap();
+    std::fs::write(
+        fake_root.join("etc/default/grub"),
+        "GRUB_TIMEOUT=0\nGRUB_TIMEOUT_STYLE=hidden\n#GRUB_DISABLE_OS_PROBER=false\n",
+    )
+    .unwrap();
+
+    let lib_sh = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/lib.sh");
+    let tune = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "source '{}' && GFL_ROOT_PREFIX='{}' GFL_SKIP_HOST_PROBES=1 gfl_dualboot_tuning",
+            lib_sh.display(),
+            fake_root.display()
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        tune.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tune.stderr)
+    );
+
+    let adj = std::fs::read_to_string(fake_root.join("etc/adjtime")).unwrap();
+    assert!(adj.ends_with("LOCAL\n"), "expected LOCAL RTC, got: {adj}");
+    let grub = std::fs::read_to_string(fake_root.join("etc/default/grub")).unwrap();
+    assert!(grub.contains("GRUB_DISABLE_OS_PROBER=false"));
+    assert!(grub.contains("GRUB_TIMEOUT=10"));
+    assert!(grub.contains("GRUB_TIMEOUT_STYLE=menu"));
 }

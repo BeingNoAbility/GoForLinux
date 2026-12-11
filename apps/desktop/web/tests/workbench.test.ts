@@ -10,6 +10,16 @@ import {
   buildInitialSeededFlatpaks,
 } from "../src/data/presetFlatpakSeeds.ts";
 import {
+  parseWorkbenchPreferences,
+  sanitizeProxyForStorage,
+  serializeWorkbenchPreferences,
+} from "../src/lib/preferences.ts";
+import {
+  buildOfflineCheatSheetText,
+  encodeQrMatrix,
+  renderQrSvgPath,
+} from "../src/lib/qrSvg.ts";
+import {
   decodeRecipeShareInput,
   encodeRecipeShareHash,
   validateRecipe,
@@ -268,7 +278,10 @@ test("gaming preset syncs gaming_ready and respects manual override on rollback"
     software: enabled.software,
     attribution: enabled.attribution,
   });
-  assert.equal(computePresetStatus(gaming, withoutDiscord.software).state, "partial");
+  assert.equal(
+    computePresetStatus(gaming, withoutDiscord.software).state,
+    "partial",
+  );
 
   // Re-complete then disable without manual touch -> gamingReady rolls back to false
   const completedAgain = applyPresetMasterToggle({
@@ -342,7 +355,7 @@ test("switching CN -> Global cascades cleanup to cn_daily Flatpaks without touch
   ]);
 });
 
-test("declarative readiness separates gentle incomplete password from invalid field errors", () => {
+test("declarative readiness separates gentle incomplete password from invalid field errors & validates Ventoy ISO copy", () => {
   const baseMsgs = {
     displayName: "bad display name",
     usernameFormat: "bad username",
@@ -425,4 +438,133 @@ test("declarative readiness separates gentle incomplete password from invalid fi
   );
   assert.equal(invalidReadiness.sectionStatus.account, "error");
   assert.ok(invalidReadiness.issues.every((i) => i.kind === "invalid"));
+
+  // Ventoy mode with copyIsoToVentoy=true and missing local ISO triggers output.local_iso issue
+  const ventoyCopyReadiness = evaluateWorkbenchReadiness(
+    {
+      displayName: "Alex",
+      username: "alex",
+      plainPassword: "strongpassword",
+      hostname: "alex-pc",
+      timezone: "Asia/Shanghai",
+      keyboardVariant: null,
+      wifi: null,
+      proxy: {
+        mode: "none",
+        http_url: null,
+        https_url: null,
+        no_proxy: "localhost",
+      },
+      output: {
+        mode: "ventoy_bundle",
+        iso_source: { kind: "local", local_path: "" },
+        target_disk_id: null,
+      },
+      outputPath: "E:\\",
+      usbDisks: [],
+      isoInspection: null,
+      skipLocalChecksum: false,
+      copyIsoToVentoy: true,
+    },
+    baseMsgs,
+  );
+  assert.equal(ventoyCopyReadiness.canBuild, false);
+  assert.equal(ventoyCopyReadiness.issues[0].field, "output.local_iso");
+});
+
+test("Sprint 4.1: zero-dependency QR encoder & offline reboot cheat-sheet invariant", () => {
+  const cheatZh = buildOfflineCheatSheetText({
+    distroName: "Ubuntu 26.04 LTS Desktop",
+    username: "alex",
+    hostname: "alex-legion",
+    safetyMode: "interactive_storage",
+    oemBrand: "LENOVO",
+    bootHotkey: "F12 (Novo)",
+    uiLang: "zh-CN",
+  });
+  assert.ok(cheatZh.includes("LENOVO: F12 (Novo)"));
+  assert.ok(cheatZh.includes("alex@alex-legion"));
+  assert.ok(cheatZh.includes("Safe Preconfigured Install"));
+  assert.ok(!cheatZh.toLowerCase().includes("password"));
+  assert.ok(!cheatZh.includes("$6$"));
+
+  const matrix = encodeQrMatrix(cheatZh);
+  const n = matrix.length;
+  // Valid QR version size = 4 * V + 17 (between 21 and 57 for Versions 1..10)
+  assert.ok(n >= 21 && n <= 57 && (n - 17) % 4 === 0);
+  assert.ok(matrix.every((row) => row.length === n));
+
+  // Verify all 3 finder pattern centers & dark module invariant
+  assert.equal(matrix[3][3], true, "top-left finder center must be dark");
+  assert.equal(matrix[3][n - 4], true, "top-right finder center must be dark");
+  assert.equal(matrix[n - 4][3], true, "bottom-left finder center must be dark");
+  assert.equal(matrix[n - 8][8], true, "QR dark module must be dark");
+  // Separator around top-left finder (row 7, cols 0..7) must be light
+  for (let c = 0; c <= 7; c++) {
+    assert.equal(matrix[7][c], false);
+  }
+
+  const svg = renderQrSvgPath(cheatZh);
+  assert.equal(svg.viewBoxSize, n + 4);
+  assert.ok(svg.pathD.startsWith("M"));
+});
+
+test("Sprint 4.1: zero-secret preference persistence strips authenticated proxy credentials", () => {
+  const sanitized = sanitizeProxyForStorage({
+    mode: "manual",
+    http_url: "http://alice:supersecret@192.168.1.2:7890",
+    https_url: "http://192.168.1.2:7890",
+    no_proxy: "localhost,127.0.0.1",
+  });
+  assert.equal(sanitized.http_url, null);
+  assert.equal(sanitized.https_url, "http://192.168.1.2:7890");
+  assert.equal(sanitized.mode, "manual");
+
+  // If all manual URLs carried credentials, mode safely falls back to "none"
+  const fullyStripped = sanitizeProxyForStorage({
+    mode: "manual",
+    http_url: "socks5://user:pass@proxy.internal:1080",
+    https_url: null,
+    no_proxy: "localhost",
+  });
+  assert.equal(fullyStripped.mode, "none");
+  assert.equal(fullyStripped.http_url, null);
+
+  const raw = serializeWorkbenchPreferences({
+    uiLang: "zh-CN",
+    distroId: "fedora-kde-45",
+    includeLiveEntry: true,
+    displayName: "Linus",
+    username: "linus",
+    usernameTouched: true,
+    hostname: "thinkpad-linux",
+    hostnameTouched: true,
+    preferredAutoLogin: true,
+    software: {
+      preset_ids: ["everyday"],
+      curated_ids: ["chrome"],
+      flatpak_ids: ["org.videolan.VLC"],
+    },
+    proxy: {
+      mode: "manual",
+      http_url: "http://bob:topsecret@10.0.0.2:8080",
+      https_url: "http://10.0.0.2:8080",
+      no_proxy: "localhost,127.0.0.1,::1",
+    },
+  });
+
+  assert.ok(!raw.includes("topsecret"));
+  assert.ok(!raw.includes("bob:"));
+  assert.ok(!raw.includes("password"));
+  assert.ok(!raw.includes("full_wipe_unattended"));
+
+  const parsed = parseWorkbenchPreferences(raw);
+  assert.ok(parsed);
+  assert.equal(parsed.uiLang, "zh-CN");
+  assert.equal(parsed.distroId, "fedora-kde-45");
+  assert.equal(parsed.username, "linus");
+  assert.deepEqual(parsed.software?.preset_ids, []);
+  assert.deepEqual(parsed.software?.curated_ids, ["chrome"]);
+  assert.equal(parsed.proxy?.http_url, null);
+  assert.equal(parsed.proxy?.https_url, "http://10.0.0.2:8080");
 });

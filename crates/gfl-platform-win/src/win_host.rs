@@ -1,5 +1,5 @@
 //! Windows host locale, timezone, keyboard layout, language-independent WLAN profile reader,
-//! and unprivileged Win32 Registry pre-flight hardware scanner.
+//! and unprivileged Win32 Registry & storage pre-flight hardware scanner.
 
 use std::mem::size_of;
 
@@ -24,13 +24,14 @@ use windows_sys::Win32::System::Time::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW;
 
 use crate::mapping::{
-    classify_gpu_device, classify_wifi_device, evaluate_preflight_advisories,
-    is_wlan_profile_key_protected, klid_to_xkb, parse_wlan_profile_xml, windows_locale_to_posix,
-    windows_tz_to_iana,
+    WlanXmlClassification, classify_gpu_device, classify_wifi_device, classify_wlan_profile_xml,
+    evaluate_preflight_advisories_with_storage, infer_oem_boot_hotkey, klid_to_xkb,
+    windows_locale_to_posix, windows_tz_to_iana,
 };
+use crate::win_disks::{has_locked_bitlocker_fixed_volume, probe_max_internal_unallocated_bytes};
 use crate::{
     DetectedGpu, DetectedWifiAdapter, FirmwareMode, HostDefaults, HostInfoService,
-    HostPreflightReport, PlatformError,
+    HostPreflightReport, PlatformError, WifiImportOutcome,
 };
 
 pub struct WindowsHostInfoService;
@@ -174,6 +175,24 @@ fn query_reg_string(key: &RegKey, value_name: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+fn reg_key_has_any_subkey(key: &RegKey) -> bool {
+    let mut name_buf = [0u16; 64];
+    let mut cch_name = name_buf.len() as u32;
+    let rc = unsafe {
+        RegEnumKeyExW(
+            key.0,
+            0,
+            name_buf.as_mut_ptr(),
+            &raw mut cch_name,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA
+}
+
 fn enum_numeric_class_subkeys(class_key: &RegKey, max_items: u32) -> Vec<String> {
     let mut subkeys = Vec::new();
     for idx in 0..256u32 {
@@ -232,6 +251,25 @@ fn detect_firmware_and_secure_boot() -> (FirmwareMode, Option<bool>) {
     (FirmwareMode::Unknown, None)
 }
 
+fn detect_bios_manufacturer_and_hotkey() -> (Option<String>, Option<String>) {
+    let Some(bios_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\BIOS")
+    else {
+        return (None, None);
+    };
+    let vendor = query_reg_string(&bios_key, "SystemManufacturer")
+        .or_else(|| query_reg_string(&bios_key, "BaseBoardManufacturer"));
+    let product = query_reg_string(&bios_key, "SystemProductName")
+        .or_else(|| query_reg_string(&bios_key, "BaseBoardProduct"));
+    let Some(raw_vendor) = vendor else {
+        return (None, None);
+    };
+    if let Some((brand, key)) = infer_oem_boot_hotkey(&raw_vendor, product.as_deref()) {
+        (Some(brand.to_string()), Some(key.to_string()))
+    } else {
+        (Some(raw_vendor), None)
+    }
+}
+
 fn detect_intel_rst_vmd() -> bool {
     for drv in ["iaStorVD", "iaStorAC", "iaStorV"] {
         let svc_path = format!(r"SYSTEM\CurrentControlSet\Services\{drv}");
@@ -271,14 +309,32 @@ fn detect_fast_startup() -> Option<bool> {
 }
 
 fn detect_bitlocker_active() -> Option<bool> {
+    let mut known = false;
     if let Some(bl_key) = open_reg_subkey(
         HKEY_LOCAL_MACHINE,
         r"SYSTEM\CurrentControlSet\Control\BitLockerStatus",
     ) && let Some(boot_status) = query_reg_dword(&bl_key, "BootStatus")
     {
-        return Some(boot_status > 0);
+        if boot_status > 0 {
+            return Some(true);
+        }
+        known = true;
     }
-    None
+
+    // Check secondary fixed data drives: locked BitLocker volumes (`ERROR_FVE_LOCKED_VOLUME`)
+    // or registered BitLocker Auto-Unlock data volumes (`FVEAutoUnlock`).
+    if has_locked_bitlocker_fixed_volume() {
+        return Some(true);
+    }
+    if let Some(auto_key) = open_reg_subkey(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\FVEAutoUnlock",
+    ) && reg_key_has_any_subkey(&auto_key)
+    {
+        return Some(true);
+    }
+
+    known.then_some(false)
 }
 
 fn detect_gpus() -> Vec<DetectedGpu> {
@@ -356,6 +412,15 @@ impl HostInfoService for WindowsHostInfoService {
     }
 
     fn read_current_wifi(&self) -> Result<Option<WifiConfig>, PlatformError> {
+        match self.read_current_wifi_detailed()? {
+            WifiImportOutcome::Imported { wifi } => Ok(Some(wifi)),
+            WifiImportOutcome::EnterpriseUnsupported { .. } | WifiImportOutcome::NoActiveWifi => {
+                Ok(None)
+            }
+        }
+    }
+
+    fn read_current_wifi_detailed(&self) -> Result<WifiImportOutcome, PlatformError> {
         let mut negotiated = 0u32;
         let mut raw_handle: HANDLE = std::ptr::null_mut();
         let rc = unsafe {
@@ -383,13 +448,14 @@ impl HostInfoService for WindowsHostInfoService {
             });
         }
 
-        let result = (|| -> Result<Option<WifiConfig>, PlatformError> {
+        let result = (|| -> Result<WifiImportOutcome, PlatformError> {
             let count = unsafe { (*list_ptr).dwNumberOfItems } as usize;
             // Raw pointer projection avoids creating a `&[WLAN_INTERFACE_INFO; 1]` reference
             // whose Stacked Borrows provenance would forbid indexing `i >= 1` on multi-adapter PCs.
             let first =
                 unsafe { (&raw const (*list_ptr).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>() };
             let mut saw_access_denied = false;
+            let mut saw_enterprise: Option<(String, String)> = None;
 
             for i in 0..count {
                 let info = unsafe { &*first.add(i) };
@@ -433,7 +499,7 @@ impl HostInfoService for WindowsHostInfoService {
 
                 let mut xml_ptr: *mut u16 = std::ptr::null_mut();
                 let mut flags = WLAN_PROFILE_GET_PLAINTEXT_KEY;
-                let prc = unsafe {
+                let mut prc = unsafe {
                     WlanGetProfile(
                         client.0,
                         &raw const info.InterfaceGuid,
@@ -444,24 +510,48 @@ impl HostInfoService for WindowsHostInfoService {
                         std::ptr::null_mut(),
                     )
                 };
+                // If unprivileged plaintext read is denied, query metadata without plaintext flag first
+                // so 802.1X Enterprise profiles (e.g. `eduroam`) are identified immediately without UAC!
                 if prc == ERROR_ACCESS_DENIED {
-                    saw_access_denied = true;
-                    continue;
+                    let mut meta_flags = 0u32;
+                    let meta_rc = unsafe {
+                        WlanGetProfile(
+                            client.0,
+                            &raw const info.InterfaceGuid,
+                            profile_name_w.as_ptr(),
+                            std::ptr::null(),
+                            &raw mut xml_ptr,
+                            &raw mut meta_flags,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if meta_rc == ERROR_SUCCESS && !xml_ptr.is_null() {
+                        prc = ERROR_SUCCESS;
+                    } else {
+                        saw_access_denied = true;
+                        continue;
+                    }
                 }
                 if prc != ERROR_SUCCESS || xml_ptr.is_null() {
                     continue;
                 }
                 let xml = unsafe { pwstr_to_string(xml_ptr) };
                 unsafe { WlanFreeMemory(xml_ptr.cast()) };
-                if is_wlan_profile_key_protected(&xml) {
-                    // Non-elevated calls on Windows 10/11 may strip `WLAN_PROFILE_GET_PLAINTEXT_KEY`
-                    // and return `<protected>true</protected>`; surface ERROR_ACCESS_DENIED so the
-                    // desktop app triggers on-demand UAC elevation to decrypt the passphrase.
-                    saw_access_denied = true;
-                    continue;
-                }
-                if let Some(cfg) = parse_wlan_profile_xml(&xml) {
-                    return Ok(Some(cfg));
+
+                match classify_wlan_profile_xml(&xml) {
+                    WlanXmlClassification::Imported(wifi) => {
+                        return Ok(WifiImportOutcome::Imported { wifi });
+                    }
+                    WlanXmlClassification::ProtectedKey => {
+                        // Non-elevated calls on Windows 10/11 strip `WLAN_PROFILE_GET_PLAINTEXT_KEY`
+                        // and return `<protected>true</protected>`; surface ERROR_ACCESS_DENIED so
+                        // the desktop app triggers on-demand UAC elevation to decrypt the passphrase.
+                        saw_access_denied = true;
+                    }
+                    WlanXmlClassification::EnterpriseUnsupported { ssid, auth } => {
+                        saw_enterprise = Some((ssid, auth));
+                    }
+                    WlanXmlClassification::Unsupported => {}
                 }
             }
             if saw_access_denied {
@@ -470,7 +560,10 @@ impl HostInfoService for WindowsHostInfoService {
                     code: ERROR_ACCESS_DENIED,
                 });
             }
-            Ok(None)
+            if let Some((ssid, auth)) = saw_enterprise {
+                return Ok(WifiImportOutcome::EnterpriseUnsupported { ssid, auth });
+            }
+            Ok(WifiImportOutcome::NoActiveWifi)
         })();
 
         unsafe { WlanFreeMemory(list_ptr.cast()) };
@@ -479,12 +572,14 @@ impl HostInfoService for WindowsHostInfoService {
 
     fn run_preflight_scan(&self) -> HostPreflightReport {
         let (firmware, secure_boot) = detect_firmware_and_secure_boot();
+        let (system_manufacturer, boot_menu_hotkey) = detect_bios_manufacturer_and_hotkey();
         let intel_rst_vmd_active = detect_intel_rst_vmd();
         let fast_startup_enabled = detect_fast_startup();
         let bitlocker_active = detect_bitlocker_active();
         let gpus = detect_gpus();
         let wifi_adapters = detect_wifi_adapters();
-        let advisories = evaluate_preflight_advisories(
+        let max_internal_unallocated_bytes = probe_max_internal_unallocated_bytes();
+        let advisories = evaluate_preflight_advisories_with_storage(
             firmware,
             secure_boot,
             &gpus,
@@ -492,6 +587,7 @@ impl HostInfoService for WindowsHostInfoService {
             fast_startup_enabled,
             bitlocker_active,
             &wifi_adapters,
+            max_internal_unallocated_bytes,
         );
 
         HostPreflightReport {
@@ -503,6 +599,9 @@ impl HostInfoService for WindowsHostInfoService {
             bitlocker_active,
             wifi_adapters,
             advisories,
+            system_manufacturer,
+            boot_menu_hotkey,
+            max_internal_unallocated_bytes,
         }
     }
 }

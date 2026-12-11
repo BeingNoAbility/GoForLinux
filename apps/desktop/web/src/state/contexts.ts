@@ -14,6 +14,7 @@ import type {
   GflRecipe,
   HostInfoResponse,
   HostPreflightReport,
+  IsoCacheStatus,
   IsoInspectResult,
   LocalizationConfig,
   MirrorSelection,
@@ -29,6 +30,7 @@ import type {
   SoftwareSelection,
   SpeedtestBundle,
   UserIntent,
+  VentoyTargetCandidate,
   WifiConfig,
 } from "../types/gfl";
 
@@ -109,6 +111,10 @@ export interface IntentConfigContextValue {
   setOutput: (patch: Partial<OutputConfig>) => void;
   outputPath: string;
   setOutputPath: (p: string) => void;
+  ventoyImagePath: string | null;
+  setVentoyImagePath: (p: string | null) => void;
+  copyIsoToVentoy: boolean;
+  setCopyIsoToVentoy: (v: boolean) => void;
 
   activeRecipeBanner: ActiveRecipeBanner | null;
   dismissRecipeBanner: () => void;
@@ -118,6 +124,7 @@ export interface IntentConfigContextValue {
     description?: string,
   ) => Promise<RecipeExportResponse>;
   importRecipeFromInput: (rawInput: string) => Promise<GflRecipe>;
+  resetSavedPreferences: () => void;
   buildMaterializedIntent: () => Promise<UserIntent>;
   buildPreviewIntent: () => Promise<{
     intent: UserIntent;
@@ -143,6 +150,13 @@ export interface DiagnosticsContextValue {
   setIncludeFixedUsb: (v: boolean) => void;
   usbDisks: PhysicalDisk[];
   refreshUsbDisks: (includeFixed?: boolean) => Promise<void>;
+
+  isoCache: IsoCacheStatus | null;
+  refreshIsoCache: () => Promise<void>;
+  deleteCachedIsoFile: (filename: string) => Promise<void>;
+
+  ventoyTargets: VentoyTargetCandidate[];
+  refreshVentoyTargets: (customDir?: string | null) => Promise<void>;
 
   isoInspection: IsoInspectResult | null;
   setIsoInspection: (r: IsoInspectResult | null) => void;
@@ -170,6 +184,7 @@ export interface DiagnosticsContextValue {
 
 export interface BuildPipelineContextValue {
   building: boolean;
+  cancellingBuild: boolean;
   restoringUsb: boolean;
   isBusy: boolean;
   pipelineEvents: PipelineEvent[];
@@ -179,6 +194,7 @@ export interface BuildPipelineContextValue {
   restoreUsbResult: RestoredUsb | null;
   clearRestoreUsbStatus: () => void;
   restoreSelectedUsb: (label?: string) => Promise<void>;
+  cancelActiveBuild: () => Promise<void>;
   startBuild: () => Promise<void>;
 }
 

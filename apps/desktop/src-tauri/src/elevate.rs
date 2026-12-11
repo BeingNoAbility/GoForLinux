@@ -21,7 +21,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gfl_platform_win::{FormattedUsb, RestoredUsb, native_disk_service, native_host_service};
+use gfl_platform_win::{
+    FormattedUsb, RestoredUsb, WifiImportOutcome, native_disk_service, native_host_service,
+};
 use gfl_schema::{GeneratedPayload, WifiConfig};
 use gfl_usb::{UsbLayout, WriteProgress};
 use serde::{Deserialize, Serialize};
@@ -447,6 +449,12 @@ fn run_helper_cli(args: &[String]) -> i32 {
                 .map_err(|e| e.to_string());
             write_helper_output(pipe_path, token, res)
         }
+        "read-wifi-detailed" => {
+            let res = native_host_service()
+                .read_current_wifi_detailed()
+                .map_err(|e| e.to_string());
+            write_helper_output(pipe_path, token, res)
+        }
         "format-usb" => {
             let Some(disk) = flags.disk.as_deref() else {
                 return write_helper_output::<FormattedUsb>(
@@ -497,6 +505,29 @@ fn run_helper_cli(args: &[String]) -> i32 {
         }
         "flash-usb-raw" => run_flash_usb_raw_helper(pipe_path, token),
         _ => 2,
+    }
+}
+
+/// Read the active Wi-Fi profile with 802.1X Enterprise classification, requesting UAC elevation
+/// on Windows only when a personal WPA/WPA3 passphrase is DPAPI-protected.
+pub fn read_wifi_detailed_privileged() -> Result<WifiImportOutcome, String> {
+    match native_host_service().read_current_wifi_detailed() {
+        Ok(outcome) => return Ok(outcome),
+        Err(_err) => {
+            #[cfg(not(windows))]
+            {
+                return Err(_err.to_string());
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        if is_current_process_elevated() {
+            return native_host_service()
+                .read_current_wifi_detailed()
+                .map_err(|e| e.to_string());
+        }
+        invoke_elevated_helper(&["read-wifi-detailed".to_string()])
     }
 }
 

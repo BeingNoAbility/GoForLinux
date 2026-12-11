@@ -1,39 +1,46 @@
 //! Typed Tauri v2 IPC commands exposing the GoForLinux core engine to the wizard UI.
 
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gfl_adapter::generate_payload;
 use gfl_adapter::grub::render_grub_cfg;
 use gfl_catalog::flathub::{FlathubAppCard, FlathubClient};
 use gfl_download::{
-    DownloadEvent, DownloadOptions, download_iso_with_fallback, resolve_expected_sha256,
-    sha256_file,
+    DownloadEvent, DownloadOptions, download_iso_with_fallback_cancellable,
+    resolve_expected_sha256, sha256_file, sha256_file_cancellable,
 };
 use gfl_mirror::{ProbeConfig, rank_pool};
 use gfl_platform_win::{
-    HostDefaults, HostPreflightReport, PhysicalDisk, PlatformError, RestoredUsb,
+    HostDefaults, HostPreflightReport, PhysicalDisk, PlatformError, RestoredUsb, WifiImportOutcome,
     native_disk_service, native_host_service, parse_disk_number, verify_disk_identity,
 };
 use gfl_schema::{
-    GflRecipe, IsoSourceKind, MirrorSpeedReport, OutputMode, ProxyConfig, ProxyMode, RegionProfile,
-    RemoteCatalog, UserIntent, VOLUME_LABEL, ValidationError, hash_password_sha512, region_tags,
+    DistroSpec, GflRecipe, IsoSourceKind, MirrorSpeedReport, OutputMode, ProxyConfig, ProxyMode,
+    RegionProfile, RemoteCatalog, UserIntent, VOLUME_LABEL, ValidationError, hash_password_sha512,
+    region_tags,
 };
 use gfl_usb::{
-    UsbLayout, analyze, build_virtual_usb, check_layout, export_ventoy_bundle, export_vm_seed_iso,
-    preflight_iso, select_usb_layout,
+    UsbLayout, analyze, build_virtual_usb, check_layout, export_ventoy_bundle_with_options,
+    export_vm_seed_iso, normalize_ventoy_image_path, preflight_iso, scan_ventoy_dir_isos,
+    select_usb_layout,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::elevate::{
-    FlashUsbJob, flash_usb_raw_privileged, read_wifi_privileged, restore_usb_privileged,
+    FlashUsbJob, flash_usb_raw_privileged, read_wifi_detailed_privileged, read_wifi_privileged,
+    restore_usb_privileged,
 };
 use crate::state::AppState;
 
 /// Maximum single FAT32 partition size (`32_000 MiB`) used for `UsbLayout::SingleFat32`.
 const MAX_WIN_FAT32_PART_BYTES: u64 = 32_000 * 1024 * 1024;
+const BUILD_CANCELLED_MSG: &str = "Build cancelled.";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CatalogResponse {
@@ -93,6 +100,31 @@ pub struct IsoInspectResult {
     pub checksum_matched: Option<bool>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CachedIsoEntry {
+    pub filename: String,
+    pub distro_id: Option<String>,
+    pub size_bytes: u64,
+    pub expected_bytes: Option<u64>,
+    pub is_partial: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IsoCacheStatus {
+    pub cache_dir: String,
+    pub total_bytes: u64,
+    pub entries: Vec<CachedIsoEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VentoyTargetCandidate {
+    pub root_path: String,
+    pub volume_label: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub matching_isos: Vec<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuildRequest {
     pub intent: UserIntent,
@@ -111,6 +143,12 @@ pub struct BuildRequest {
     /// Skip SHA-256 verification for custom/modified local ISOs if user explicitly chose to.
     #[serde(default)]
     pub skip_local_checksum: bool,
+    /// Optional explicit Ventoy ISO path on the Ventoy stick (e.g. `"/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"`).
+    #[serde(default)]
+    pub ventoy_image_path: Option<String>,
+    /// Optional: also copy the verified official ISO onto the Ventoy stick if not already present.
+    #[serde(default)]
+    pub copy_iso_to_ventoy: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -154,6 +192,10 @@ pub enum PipelineEvent {
         mirror_url: String,
         downloaded_bytes: u64,
         total_bytes: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        speed_bps: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eta_secs: Option<u64>,
     },
     MirrorSwitched {
         failed_url: String,
@@ -175,10 +217,197 @@ pub enum PipelineEvent {
         current_file: String,
         bytes_done: u64,
         bytes_total: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        speed_bps: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        eta_secs: Option<u64>,
     },
     Completed {
         result: BuildResult,
     },
+}
+
+/// Sliding-window EWMA throughput & ETA estimator for streaming disk/image writes.
+struct ThroughputMeter {
+    started: Instant,
+    last_sample_at: Instant,
+    last_bytes: u64,
+    smoothed_bps: Option<f64>,
+}
+
+impl ThroughputMeter {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            started: now,
+            last_sample_at: now,
+            last_bytes: 0,
+            smoothed_bps: None,
+        }
+    }
+
+    fn sample(&mut self, bytes_done: u64, bytes_total: u64) -> (Option<u64>, Option<u64>) {
+        let dt = self.last_sample_at.elapsed().as_secs_f64();
+        let gained = bytes_done.saturating_sub(self.last_bytes);
+        if dt >= 0.05 && gained > 0 {
+            let inst = gained as f64 / dt;
+            self.smoothed_bps = Some(match self.smoothed_bps {
+                Some(prev) => 0.35 * inst + 0.65 * prev,
+                None => inst,
+            });
+            self.last_sample_at = Instant::now();
+            self.last_bytes = bytes_done;
+        } else if self.smoothed_bps.is_none() {
+            let total_dt = self.started.elapsed().as_secs_f64();
+            if total_dt >= 0.01 && bytes_done > 0 {
+                self.smoothed_bps = Some(bytes_done as f64 / total_dt);
+            }
+        }
+        let speed_bps = self
+            .smoothed_bps
+            .map(|v| v.round() as u64)
+            .filter(|&v| v > 0);
+        let eta_secs = match speed_bps {
+            Some(bps) if bytes_total > bytes_done => Some((bytes_total - bytes_done).div_ceil(bps)),
+            Some(_) if bytes_total > 0 => Some(0),
+            _ => None,
+        };
+        (speed_bps, eta_secs)
+    }
+}
+
+fn ensure_not_cancelled(flag: &AtomicBool) -> Result<(), String> {
+    if flag.load(Ordering::Relaxed) {
+        Err(BUILD_CANCELLED_MSG.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn is_safe_cached_iso_filename(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 160
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control())
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.ends_with(".iso") || lower.ends_with(".iso.part")
+}
+
+fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCacheStatus {
+    let mut entries = Vec::new();
+    let mut total_bytes = 0u64;
+
+    if let Ok(rd) = std::fs::read_dir(cache_dir) {
+        for item in rd.flatten() {
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let filename = item.file_name().to_string_lossy().into_owned();
+            if !is_safe_cached_iso_filename(&filename) {
+                continue;
+            }
+            let is_partial = filename.to_ascii_lowercase().ends_with(".part");
+            let base_iso_name = filename.strip_suffix(".part").unwrap_or(&filename);
+            let matched_distro = catalog
+                .distros
+                .iter()
+                .find(|d| d.iso.filename.eq_ignore_ascii_case(base_iso_name));
+            let size_bytes = meta.len();
+            total_bytes = total_bytes.saturating_add(size_bytes);
+            entries.push(CachedIsoEntry {
+                filename,
+                distro_id: matched_distro.map(|d| d.id.clone()),
+                size_bytes,
+                expected_bytes: matched_distro.map(|d| d.iso.size_bytes).filter(|&b| b > 0),
+                is_partial,
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| a.filename.cmp(&b.filename));
+    IsoCacheStatus {
+        cache_dir: cache_dir.to_string_lossy().into_owned(),
+        total_bytes,
+        entries,
+    }
+}
+
+/// Stream-copy an ISO file to `dest` via `<dest>.part`, checking `cancel_flag` every 1 MiB chunk
+/// and flushing via `sync_all()` before atomically renaming to `dest`.
+fn copy_file_cancellable(
+    src: &Path,
+    dest: &Path,
+    cancel_flag: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<u64, String> {
+    ensure_not_cancelled(cancel_flag)?;
+    let total = std::fs::metadata(src)
+        .map_err(|e| format!("cannot read source ISO `{}`: {e}", src.display()))?
+        .len();
+    if let Ok(dest_meta) = std::fs::metadata(dest)
+        && dest_meta.is_file()
+        && dest_meta.len() == total
+    {
+        on_progress(total, total);
+        return Ok(0);
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let part = dest.with_file_name(format!(
+        "{}.gfl-copy.part",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("linux.iso")
+    ));
+    let mut reader = std::fs::File::open(src).map_err(|e| e.to_string())?;
+    let mut writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&part)
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; 1 << 20];
+    let mut copied = 0u64;
+    loop {
+        if cancel_flag.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = std::fs::remove_file(&part);
+            return Err(BUILD_CANCELLED_MSG.to_string());
+        }
+        let n = reader.read(&mut buf).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            e.to_string()
+        })?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| {
+            let _ = std::fs::remove_file(&part);
+            e.to_string()
+        })?;
+        copied += n as u64;
+        on_progress(copied, total);
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    writer.sync_all().map_err(|e| e.to_string())?;
+    drop(writer);
+    std::fs::rename(&part, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        e.to_string()
+    })?;
+    Ok(copied)
 }
 
 /// Build an HTTP client honoring an explicit `ProxyConfig` if `Manual` mode is active.
@@ -253,6 +482,13 @@ pub async fn read_current_wifi() -> Result<Option<gfl_schema::WifiConfig>, Strin
 }
 
 #[tauri::command]
+pub async fn read_current_wifi_detailed() -> Result<WifiImportOutcome, String> {
+    tokio::task::spawn_blocking(read_wifi_detailed_privileged)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn list_usb_disks(include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>, String> {
     tokio::task::spawn_blocking(move || {
         match native_disk_service().list_usb_disks(include_fixed_usb) {
@@ -263,6 +499,149 @@ pub async fn list_usb_disks(include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn list_iso_cache(state: State<'_, AppState>) -> Result<IsoCacheStatus, String> {
+    let cache_dir = state.iso_cache_dir.clone();
+    let cat = state.catalog.read().await.catalog.clone();
+    tokio::task::spawn_blocking(move || inspect_iso_cache_dir(&cache_dir, &cat))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn delete_cached_iso(
+    filename: String,
+    state: State<'_, AppState>,
+) -> Result<IsoCacheStatus, String> {
+    let _build_guard = state.build_lock.try_lock().map_err(|_| {
+        "Cannot delete cached ISO files while a media build or download is active.".to_string()
+    })?;
+    let clean = filename.trim().to_string();
+    if !is_safe_cached_iso_filename(&clean) {
+        return Err(format!("Refusing unsafe cached ISO filename `{clean}`."));
+    }
+    let cache_dir = state.iso_cache_dir.clone();
+    let cat = state.catalog.read().await.catalog.clone();
+    tokio::task::spawn_blocking(move || {
+        let target = cache_dir.join(&clean);
+        match std::fs::remove_file(&target) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Failed to delete `{clean}`: {e}")),
+        }
+        Ok(inspect_iso_cache_dir(&cache_dir, &cat))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn scan_ventoy_targets(
+    distro_id: String,
+    custom_dir: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<VentoyTargetCandidate>, String> {
+    let cat = state.catalog.read().await.catalog.clone();
+    let expected_filename = cat
+        .distro(&distro_id)
+        .map(|d| d.iso.filename.clone())
+        .unwrap_or_default();
+    tokio::task::spawn_blocking(move || {
+        let mut volumes = native_disk_service().list_ventoy_volumes();
+        if let Some(raw_custom) = custom_dir
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let custom_path = PathBuf::from(&raw_custom);
+            if custom_path.is_dir()
+                && !volumes.iter().any(|v| {
+                    v.root_path
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&raw_custom)
+                })
+            {
+                volumes.push(gfl_platform_win::MountedVentoyVolume {
+                    root_path: custom_path,
+                    volume_label: "Ventoy".into(),
+                    free_bytes: 0,
+                    total_bytes: 0,
+                });
+            }
+        }
+        volumes
+            .into_iter()
+            .map(|vol| {
+                let matching_isos =
+                    scan_ventoy_dir_isos(&vol.root_path, &distro_id, &expected_filename);
+                VentoyTargetCandidate {
+                    root_path: vol.root_path.to_string_lossy().into_owned(),
+                    volume_label: vol.volume_label,
+                    free_bytes: vol.free_bytes,
+                    total_bytes: vol.total_bytes,
+                    matching_isos,
+                }
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_disk_management() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let mut buf = [0u16; 1024];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() {
+            return Err("Could not resolve System32 directory.".into());
+        }
+        let sys32 = PathBuf::from(OsString::from_wide(&buf[..len]));
+        let mmc = sys32.join("mmc.exe");
+        let msc = sys32.join("diskmgmt.msc");
+        let to_wide =
+            |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+        let verb_w = to_wide(OsStr::new("open"));
+        let file_w = to_wide(mmc.as_os_str());
+        let param_str = format!("\"{}\"", msc.display());
+        let params_w = to_wide(OsStr::new(&param_str));
+        let dir_w = to_wide(sys32.as_os_str());
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_w.as_ptr(),
+                file_w.as_ptr(),
+                params_w.as_ptr(),
+                dir_w.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!(
+                "Failed to launch Windows Disk Management (ShellExecuteW code {}).",
+                rc as isize
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Windows Disk Management (diskmgmt.msc) is only available on Windows hosts.".into())
+    }
+}
+
+#[tauri::command]
+pub fn cancel_build(state: State<'_, AppState>) -> bool {
+    state.cancel_flag.store(true, Ordering::SeqCst);
+    true
 }
 
 #[tauri::command]
@@ -542,6 +921,155 @@ pub async fn inspect_local_iso(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn acquire_verified_iso(
+    request: &BuildRequest,
+    spec: &DistroSpec,
+    cat: &RemoteCatalog,
+    http_client: &reqwest::Client,
+    iso_cache_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    on_event: &Channel<PipelineEvent>,
+) -> Result<(PathBuf, Option<String>), String> {
+    ensure_not_cancelled(cancel_flag)?;
+    match request.intent.output.iso_source.kind {
+        IsoSourceKind::Local => {
+            let raw = request
+                .intent
+                .output
+                .iso_source
+                .local_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Please select a local official ISO file.".to_string())?;
+            let p = PathBuf::from(raw);
+            if !p.exists() {
+                return Err(format!("Local ISO file not found: {}", p.display()));
+            }
+            if request.skip_local_checksum {
+                Ok((p, None))
+            } else {
+                let _ = on_event.send(PipelineEvent::ResolvingChecksum {
+                    distro_id: spec.id.clone(),
+                });
+                let expected = resolve_expected_sha256(http_client, &spec.iso)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                ensure_not_cancelled(cancel_flag)?;
+                let _ = on_event.send(PipelineEvent::VerifyingChecksum {
+                    path: p.to_string_lossy().into_owned(),
+                });
+                let p_hash = p.clone();
+                let cancel_clone = cancel_flag.clone();
+                let actual = tokio::task::spawn_blocking(move || {
+                    sha256_file_cancellable(&p_hash, Some(cancel_clone.as_ref()))
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| match e {
+                    gfl_download::DownloadError::Cancelled => BUILD_CANCELLED_MSG.to_string(),
+                    other => other.to_string(),
+                })?;
+                if !actual.eq_ignore_ascii_case(&expected) {
+                    return Err(format!(
+                        "ISO SHA-256 mismatch (expected {expected}, got {actual}). Re-download the official ISO or explicitly bypass verification."
+                    ));
+                }
+                let _ = on_event.send(PipelineEvent::ChecksumVerified {
+                    sha256: actual.clone(),
+                });
+                Ok((p, Some(actual)))
+            }
+        }
+        IsoSourceKind::Download => {
+            let _ = on_event.send(PipelineEvent::ResolvingChecksum {
+                distro_id: spec.id.clone(),
+            });
+            let expected = resolve_expected_sha256(http_client, &spec.iso)
+                .await
+                .map_err(|e| e.to_string())?;
+            ensure_not_cancelled(cancel_flag)?;
+            let dest = iso_cache_dir.join(&spec.iso.filename);
+
+            let mirrors = if !request.intent.mirrors.iso.is_empty() {
+                request.intent.mirrors.iso.clone()
+            } else {
+                let tags = region_tags(
+                    request.intent.localization.region_profile,
+                    &request.intent.localization.timezone,
+                );
+                let iso_pool = cat.pool(spec, &spec.pools.iso).map_err(|e| e.to_string())?;
+                rank_pool(
+                    http_client,
+                    &spec.pools.iso,
+                    iso_pool,
+                    Some(&spec.iso.relative_path),
+                    &tags,
+                    &ProbeConfig::default(),
+                )
+                .await
+                .ordered_fallback_urls
+            };
+            ensure_not_cancelled(cancel_flag)?;
+
+            let mut current_mirror = mirrors.first().cloned().unwrap_or_default();
+            let ch = on_event.clone();
+            let mut verified_digest = expected.clone();
+            let path = download_iso_with_fallback_cancellable(
+                http_client,
+                &spec.iso,
+                &mirrors,
+                &dest,
+                &expected,
+                &DownloadOptions::default(),
+                Some(cancel_flag.clone()),
+                |ev| match ev {
+                    DownloadEvent::MirrorStarted { url, resume_from } => {
+                        current_mirror = url.clone();
+                        let _ = ch.send(PipelineEvent::DownloadingIso {
+                            mirror_url: url,
+                            downloaded_bytes: resume_from,
+                            total_bytes: spec.iso.size_bytes,
+                            speed_bps: None,
+                            eta_secs: None,
+                        });
+                    }
+                    DownloadEvent::Progress {
+                        downloaded,
+                        total,
+                        speed_bps,
+                        eta_secs,
+                    } => {
+                        let _ = ch.send(PipelineEvent::DownloadingIso {
+                            mirror_url: current_mirror.clone(),
+                            downloaded_bytes: downloaded,
+                            total_bytes: total,
+                            speed_bps,
+                            eta_secs,
+                        });
+                    }
+                    DownloadEvent::MirrorFailed { url, reason } => {
+                        let _ = ch.send(PipelineEvent::MirrorSwitched {
+                            failed_url: url,
+                            reason,
+                        });
+                    }
+                    DownloadEvent::Verified { sha256 } => {
+                        verified_digest = sha256.clone();
+                        let _ = ch.send(PipelineEvent::ChecksumVerified { sha256 });
+                    }
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                gfl_download::DownloadError::Cancelled => BUILD_CANCELLED_MSG.to_string(),
+                other => other.to_string(),
+            })?;
+            Ok((path, Some(verified_digest)))
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn execute_build(
     request: BuildRequest,
@@ -552,6 +1080,7 @@ pub async fn execute_build(
         "Another build or USB flashing task is already in progress. Please wait for it to finish."
             .to_string()
     })?;
+    state.cancel_flag.store(false, Ordering::SeqCst);
 
     let http_client = client_for_proxy(&state.client, &request.intent.network.proxy)?;
     let cat = state.catalog.read().await.catalog.clone();
@@ -564,6 +1093,7 @@ pub async fn execute_build(
     let _ = on_event.send(PipelineEvent::GeneratingPayload {
         adapter_id: payload.adapter_id.clone(),
     });
+    ensure_not_cancelled(&state.cancel_flag)?;
 
     let mode = request.intent.output.mode;
 
@@ -614,30 +1144,97 @@ pub async fn execute_build(
                     "Please choose a target folder for the Ventoy bundle.".to_string()
                 })?,
         );
+
+        let mut custom_ventoy_image = request
+            .ventoy_image_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_ventoy_image_path)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+
+        let mut copied_iso_bytes = 0u64;
+        let mut verified_sha: Option<String> = None;
+        if request.copy_iso_to_ventoy {
+            let (iso_src, sha) = acquire_verified_iso(
+                &request,
+                &spec,
+                &cat,
+                &http_client,
+                &state.iso_cache_dir,
+                &state.cancel_flag,
+                &on_event,
+            )
+            .await?;
+            verified_sha = sha;
+            let rel_target = custom_ventoy_image
+                .clone()
+                .unwrap_or_else(|| format!("/{}", spec.iso.filename));
+            custom_ventoy_image = Some(rel_target.clone());
+            let dest_iso = rel_target
+                .trim_start_matches('/')
+                .split('/')
+                .fold(out_dir.clone(), |acc, comp| acc.join(comp));
+            let display_name = rel_target.clone();
+            let cancel_for_copy = state.cancel_flag.clone();
+            let ch = on_event.clone();
+            copied_iso_bytes = tokio::task::spawn_blocking(move || {
+                let mut meter = ThroughputMeter::new();
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                copy_file_cancellable(&iso_src, &dest_iso, &cancel_for_copy, |done, total| {
+                    if done == total || last_emit.elapsed() >= Duration::from_millis(120) {
+                        let (speed_bps, eta_secs) = meter.sample(done, total);
+                        let _ = ch.send(PipelineEvent::WritingFiles {
+                            current_file: display_name.clone(),
+                            bytes_done: done,
+                            bytes_total: total,
+                            speed_bps,
+                            eta_secs,
+                        });
+                        last_emit = Instant::now();
+                    }
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
+
         let p_clone = payload.clone();
         let out_clone = out_dir.clone();
-        let written =
-            tokio::task::spawn_blocking(move || export_ventoy_bundle(&p_clone, &out_clone))
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-        let bytes: u64 = payload.ventoy_json.len() as u64
+        let img_override = custom_ventoy_image.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            export_ventoy_bundle_with_options(&p_clone, &out_clone, img_override.as_deref())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+        let cfg_bytes: u64 = payload.ventoy_json.len() as u64
             + payload
                 .ventoy_files
                 .iter()
                 .map(|f| f.contents.len() as u64)
                 .sum::<u64>();
+        let total_files = written.len() + usize::from(copied_iso_bytes > 0);
+        let summary = if copied_iso_bytes > 0 {
+            format!(
+                "Exported Ventoy auto-install bundle + official ISO ({} files)",
+                total_files
+            )
+        } else {
+            format!(
+                "Exported Ventoy auto-install bundle ({} files)",
+                written.len()
+            )
+        };
         let result = BuildResult {
             mode,
             output_location: out_dir.to_string_lossy().into_owned(),
-            files_written: written.len(),
-            bytes_written: bytes,
-            sha256_verified: None,
+            files_written: total_files,
+            bytes_written: cfg_bytes.saturating_add(copied_iso_bytes),
+            sha256_verified: verified_sha,
             usb_layout: None,
-            summary: format!(
-                "Exported Ventoy auto-install bundle ({} files)",
-                written.len()
-            ),
+            summary,
         };
         let _ = on_event.send(PipelineEvent::Completed {
             result: result.clone(),
@@ -646,127 +1243,17 @@ pub async fn execute_build(
     }
 
     // Modes requiring a verified official ISO (`UsbUefi` and `VirtualUsbImage`):
-    let (iso_path, verified_sha): (PathBuf, Option<String>) = match request
-        .intent
-        .output
-        .iso_source
-        .kind
-    {
-        IsoSourceKind::Local => {
-            let raw = request
-                .intent
-                .output
-                .iso_source
-                .local_path
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "Please select a local official ISO file.".to_string())?;
-            let p = PathBuf::from(raw);
-            if !p.exists() {
-                return Err(format!("Local ISO file not found: {}", p.display()));
-            }
-            if request.skip_local_checksum {
-                (p, None)
-            } else {
-                let _ = on_event.send(PipelineEvent::ResolvingChecksum {
-                    distro_id: spec.id.clone(),
-                });
-                let expected = resolve_expected_sha256(&http_client, &spec.iso)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ = on_event.send(PipelineEvent::VerifyingChecksum {
-                    path: p.to_string_lossy().into_owned(),
-                });
-                let p_hash = p.clone();
-                let actual = tokio::task::spawn_blocking(move || sha256_file(&p_hash))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())?;
-                if !actual.eq_ignore_ascii_case(&expected) {
-                    return Err(format!(
-                        "ISO SHA-256 mismatch (expected {expected}, got {actual}). Re-download the official ISO or explicitly bypass verification."
-                    ));
-                }
-                let _ = on_event.send(PipelineEvent::ChecksumVerified {
-                    sha256: actual.clone(),
-                });
-                (p, Some(actual))
-            }
-        }
-        IsoSourceKind::Download => {
-            let _ = on_event.send(PipelineEvent::ResolvingChecksum {
-                distro_id: spec.id.clone(),
-            });
-            let expected = resolve_expected_sha256(&http_client, &spec.iso)
-                .await
-                .map_err(|e| e.to_string())?;
-            let dest = state.iso_cache_dir.join(&spec.iso.filename);
-
-            let mirrors = if !request.intent.mirrors.iso.is_empty() {
-                request.intent.mirrors.iso.clone()
-            } else {
-                let tags = region_tags(
-                    request.intent.localization.region_profile,
-                    &request.intent.localization.timezone,
-                );
-                let iso_pool = cat
-                    .pool(&spec, &spec.pools.iso)
-                    .map_err(|e| e.to_string())?;
-                rank_pool(
-                    &http_client,
-                    &spec.pools.iso,
-                    iso_pool,
-                    Some(&spec.iso.relative_path),
-                    &tags,
-                    &ProbeConfig::default(),
-                )
-                .await
-                .ordered_fallback_urls
-            };
-
-            let mut current_mirror = mirrors.first().cloned().unwrap_or_default();
-            let ch = on_event.clone();
-            let mut verified_digest = expected.clone();
-            let path = download_iso_with_fallback(
-                &http_client,
-                &spec.iso,
-                &mirrors,
-                &dest,
-                &expected,
-                &DownloadOptions::default(),
-                |ev| match ev {
-                    DownloadEvent::MirrorStarted { url, .. } => {
-                        current_mirror = url.clone();
-                        let _ = ch.send(PipelineEvent::DownloadingIso {
-                            mirror_url: url,
-                            downloaded_bytes: 0,
-                            total_bytes: spec.iso.size_bytes,
-                        });
-                    }
-                    DownloadEvent::Progress { downloaded, total } => {
-                        let _ = ch.send(PipelineEvent::DownloadingIso {
-                            mirror_url: current_mirror.clone(),
-                            downloaded_bytes: downloaded,
-                            total_bytes: total,
-                        });
-                    }
-                    DownloadEvent::MirrorFailed { url, reason } => {
-                        let _ = ch.send(PipelineEvent::MirrorSwitched {
-                            failed_url: url,
-                            reason,
-                        });
-                    }
-                    DownloadEvent::Verified { sha256 } => {
-                        verified_digest = sha256.clone();
-                        let _ = ch.send(PipelineEvent::ChecksumVerified { sha256 });
-                    }
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            (path, Some(verified_digest))
-        }
-    };
+    let (iso_path, verified_sha) = acquire_verified_iso(
+        &request,
+        &spec,
+        &cat,
+        &http_client,
+        &state.iso_cache_dir,
+        &state.cancel_flag,
+        &on_event,
+    )
+    .await?;
+    ensure_not_cancelled(&state.cancel_flag)?;
 
     match mode {
         OutputMode::VirtualUsbImage => {
@@ -785,15 +1272,19 @@ pub async fn execute_build(
             let ch = on_event.clone();
             let report = tokio::task::spawn_blocking(move || {
                 preflight_iso(&iso_clone, &payload_clone, None)?;
+                let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
                 build_virtual_usb(&iso_clone, &payload_clone, &out_clone, &mut |wp| {
                     if wp.bytes_done == wp.bytes_total
                         || last_emit.elapsed() >= Duration::from_millis(120)
                     {
+                        let (speed_bps, eta_secs) = meter.sample(wp.bytes_done, wp.bytes_total);
                         let _ = ch.send(PipelineEvent::WritingFiles {
                             current_file: wp.current,
                             bytes_done: wp.bytes_done,
                             bytes_total: wp.bytes_total,
+                            speed_bps,
+                            eta_secs,
                         });
                         last_emit = Instant::now();
                     }
@@ -892,6 +1383,9 @@ pub async fn execute_build(
                 .await
                 .map_err(|e| e.to_string())??;
 
+            // Final safe cancellation gate BEFORE locking/wiping raw sectors on the physical USB stick.
+            ensure_not_cancelled(&state.cancel_flag)?;
+
             let _ = on_event.send(PipelineEvent::FormattingUsb {
                 disk_id: disk_id.clone(),
             });
@@ -907,15 +1401,19 @@ pub async fn execute_build(
             };
             let ch = on_event.clone();
             let outcome = tokio::task::spawn_blocking(move || {
+                let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
                 flash_usb_raw_privileged(job, &mut |wp| {
                     if wp.bytes_done == wp.bytes_total
                         || last_emit.elapsed() >= Duration::from_millis(120)
                     {
+                        let (speed_bps, eta_secs) = meter.sample(wp.bytes_done, wp.bytes_total);
                         let _ = ch.send(PipelineEvent::WritingFiles {
                             current_file: wp.current,
                             bytes_done: wp.bytes_done,
                             bytes_total: wp.bytes_total,
+                            speed_bps,
+                            eta_secs,
                         });
                         last_emit = Instant::now();
                     }
@@ -949,5 +1447,81 @@ pub async fn execute_build(
             Ok(result)
         }
         OutputMode::VmSeed | OutputMode::VentoyBundle => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gfl_catalog::bundled_catalog;
+
+    #[test]
+    fn cached_iso_filename_guard_blocks_traversal_and_non_iso_files() {
+        assert!(is_safe_cached_iso_filename(
+            "ubuntu-26.04.1-desktop-amd64.iso"
+        ));
+        assert!(is_safe_cached_iso_filename(
+            "Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso.part"
+        ));
+        assert!(!is_safe_cached_iso_filename("../ubuntu.iso"));
+        assert!(!is_safe_cached_iso_filename("sub/ubuntu.iso"));
+        assert!(!is_safe_cached_iso_filename(r"C:\ubuntu.iso"));
+        assert!(!is_safe_cached_iso_filename("catalog.json"));
+    }
+
+    #[test]
+    fn inspect_iso_cache_dir_matches_catalog_distros_and_partials() {
+        let cat = bundled_catalog();
+        let ub_file = &cat.distros[0].iso.filename;
+        let fed_part = format!("{}.part", cat.distros[1].iso.filename);
+        let tmp = std::env::temp_dir().join(format!("gfl-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join(ub_file), vec![0xAA; 1024]).unwrap();
+        std::fs::write(tmp.join(&fed_part), vec![0xBB; 512]).unwrap();
+        std::fs::write(tmp.join("unrelated.txt"), b"ignore").unwrap();
+
+        let status = inspect_iso_cache_dir(&tmp, &cat);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert_eq!(status.total_bytes, 1536);
+        assert_eq!(status.entries.len(), 2);
+        let full = status
+            .entries
+            .iter()
+            .find(|e| e.filename == *ub_file)
+            .unwrap();
+        assert!(!full.is_partial);
+        assert_eq!(full.distro_id.as_deref(), Some(cat.distros[0].id.as_str()));
+
+        let part = status
+            .entries
+            .iter()
+            .find(|e| e.filename == fed_part)
+            .unwrap();
+        assert!(part.is_partial);
+        assert_eq!(part.distro_id.as_deref(), Some(cat.distros[1].id.as_str()));
+    }
+
+    #[test]
+    fn copy_file_cancellable_cleans_up_temp_file_on_cancel() {
+        let tmp = std::env::temp_dir().join(format!("gfl-copy-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("source.iso");
+        let dst = tmp.join("dest.iso");
+        std::fs::write(&src, vec![0x55; 3 * 1024 * 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let err = copy_file_cancellable(&src, &dst, &cancel, |done, _| {
+            if done >= 1024 * 1024 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err, BUILD_CANCELLED_MSG);
+        assert!(!dst.exists());
+        assert!(!tmp.join("dest.iso.gfl-copy.part").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

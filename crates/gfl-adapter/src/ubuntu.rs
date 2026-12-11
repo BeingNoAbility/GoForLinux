@@ -537,7 +537,7 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
 
         let boot_menu = BootMenu {
             grub_cfg_paths: vec!["boot/grub/grub.cfg".into()],
-            timeout_secs: 5,
+            timeout_secs: 15,
             default_kernel: "/casper/vmlinuz".into(),
             default_initrd: "/casper/initrd".into(),
             default_base_args: vec![],

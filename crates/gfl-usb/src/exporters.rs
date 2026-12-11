@@ -1,6 +1,7 @@
 //! Lightweight exports that work with the *untouched* official ISO.
 
 use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -10,6 +11,19 @@ use hadris_iso::write::options::{CreationFeatures, IsoFormatOptions};
 use hadris_iso::write::{File as IsoFile, InputFiles, IsoImageWriter};
 
 use crate::UsbError;
+
+/// Write bytes to `path` and flush to underlying storage (`sync_all`) so removable USB sticks on
+/// Windows never lose buffered metadata or config contents if unplugged promptly.
+fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(bytes)?;
+    f.flush()?;
+    f.sync_all()
+}
 
 /// Build a tiny ISO (labelled `CIDATA` for cloud-init/Subiquity or `OEMDRV` for Anaconda)
 /// holding the unattended config, plus a `<out>.README.txt` with boot instructions.
@@ -53,6 +67,8 @@ pub fn export_vm_seed_iso(payload: &GeneratedPayload, out_iso: &Path) -> Result<
         .open(out_iso)?;
     IsoImageWriter::create(&mut out, input, options)
         .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?;
+    out.flush()?;
+    let _ = out.sync_all();
 
     let placement_hint = if payload.boot_menu.uses_triple_dash {
         "insert BEFORE `---` on the `linux` line"
@@ -80,12 +96,178 @@ pub fn export_vm_seed_iso(payload: &GeneratedPayload, out_iso: &Path) -> Result<
     );
     let mut readme_path = out_iso.as_os_str().to_owned();
     readme_path.push(".README.txt");
-    std::fs::write(readme_path, readme)?;
+    write_and_sync(Path::new(&readme_path), readme.as_bytes())?;
     Ok(())
 }
 
+/// Normalize and validate a relative Ventoy ISO path (e.g. `"/ISO/ubuntu-26.04.1-desktop-amd64.iso"`).
+pub fn normalize_ventoy_image_path(raw: &str) -> Result<String, UsbError> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let rel = trimmed.trim_start_matches('/');
+    crate::check_rel_path(rel)?;
+    if !rel.to_ascii_lowercase().ends_with(".iso") {
+        return Err(UsbError::UnsafePath(format!(
+            "Ventoy image path `{raw}` must end with .iso"
+        )));
+    }
+    Ok(format!("/{rel}"))
+}
+
+/// Rewrite all `"image"` entries inside a generated `ventoy.json` (`auto_install` and `injection`)
+/// to point to `custom_image_path` (for example `"/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"`).
+pub fn rewrite_ventoy_json_image(
+    ventoy_json: &str,
+    custom_image_path: &str,
+) -> Result<String, UsbError> {
+    let clean_img = normalize_ventoy_image_path(custom_image_path)?;
+    let mut doc: serde_json::Value = serde_json::from_str(ventoy_json)
+        .map_err(|e| UsbError::Layout(format!("invalid generated ventoy.json ({e})")))?;
+    let Some(obj) = doc.as_object_mut() else {
+        return Err(UsbError::Layout(
+            "generated ventoy.json root is not an object".into(),
+        ));
+    };
+    for key in ["auto_install", "injection"] {
+        if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            for entry in arr {
+                if let Some(map) = entry.as_object_mut()
+                    && map.contains_key("image")
+                {
+                    map.insert("image".into(), serde_json::Value::String(clean_img.clone()));
+                }
+            }
+        }
+    }
+    serde_json::to_string_pretty(&doc)
+        .map_err(|e| UsbError::Layout(format!("failed to serialize ventoy.json: {e}")))
+}
+
+/// Scan `ventoy_root` (root + common Ventoy ISO folders `/ISO`, `/ISOs`, `/Linux` up to depth 2)
+/// for existing `.iso` files matching `expected_filename` or the target distro family.
+///
+/// Exact filename matches come first, followed by fuzzy distro-family `.iso` matches.
+pub fn scan_ventoy_dir_isos(
+    ventoy_root: &Path,
+    distro_id: &str,
+    expected_filename: &str,
+) -> Vec<String> {
+    let mut exact_matches = Vec::new();
+    let mut family_matches = Vec::new();
+    let exp_lower = expected_filename
+        .trim_start_matches('/')
+        .to_ascii_lowercase();
+    let family_prefix = if distro_id.starts_with("ubuntu") {
+        "ubuntu-"
+    } else if distro_id.starts_with("fedora") {
+        "fedora-"
+    } else {
+        ""
+    };
+
+    let mut visit_file = |rel_path: String, file_name: &str| {
+        let lower = file_name.to_ascii_lowercase();
+        if !lower.ends_with(".iso") {
+            return;
+        }
+        let ventoy_rel = format!("/{}", rel_path.trim_start_matches('/'));
+        if !exp_lower.is_empty() && lower == exp_lower {
+            if !exact_matches.contains(&ventoy_rel) {
+                exact_matches.push(ventoy_rel);
+            }
+        } else if !family_prefix.is_empty()
+            && lower.starts_with(family_prefix)
+            && !family_matches.contains(&ventoy_rel)
+        {
+            family_matches.push(ventoy_rel);
+        }
+    };
+
+    let Ok(entries) = std::fs::read_dir(ventoy_root) else {
+        return Vec::new();
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.eq_ignore_ascii_case("System Volume Information") {
+            continue;
+        }
+        if ft.is_file() {
+            visit_file(name.clone(), &name);
+        } else if ft.is_dir()
+            && !name.eq_ignore_ascii_case("ventoy")
+            && !name.eq_ignore_ascii_case("gfl")
+        {
+            subdirs.push((name, entry.path()));
+        }
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (dir_name, dir_path) in subdirs.into_iter().take(24) {
+        let Ok(sub_entries) = std::fs::read_dir(&dir_path) else {
+            continue;
+        };
+        for sub in sub_entries.flatten().take(128) {
+            let Ok(ft) = sub.file_type() else {
+                continue;
+            };
+            let sub_name = sub.file_name().to_string_lossy().into_owned();
+            if sub_name.starts_with('.') {
+                continue;
+            }
+            if ft.is_file() {
+                visit_file(format!("{dir_name}/{sub_name}"), &sub_name);
+            }
+        }
+    }
+
+    exact_matches.sort();
+    family_matches.sort();
+    exact_matches.extend(family_matches);
+    exact_matches
+}
+
+fn merge_plugin_array_by_image(
+    ex_obj: &mut serde_json::Map<String, serde_json::Value>,
+    incoming: &serde_json::Value,
+    plugin_key: &str,
+) -> Result<(), UsbError> {
+    let Some(in_items) = incoming.get(plugin_key).and_then(|v| v.as_array()) else {
+        return Ok(());
+    };
+    if in_items.is_empty() {
+        return Ok(());
+    }
+    let incoming_images: Vec<&str> = in_items
+        .iter()
+        .filter_map(|item| item.get("image").and_then(|v| v.as_str()))
+        .collect();
+    let arr = ex_obj
+        .entry(plugin_key.to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if let Some(list) = arr.as_array_mut() {
+        list.retain(|item| {
+            item.get("image")
+                .and_then(|v| v.as_str())
+                .is_none_or(|img| {
+                    !incoming_images
+                        .iter()
+                        .any(|in_img| img.eq_ignore_ascii_case(in_img))
+                })
+        });
+        list.extend(in_items.iter().cloned());
+        Ok(())
+    } else {
+        Err(UsbError::Layout(format!(
+            "existing ventoy/ventoy.json `{plugin_key}` field is not an array; refusing to overwrite"
+        )))
+    }
+}
+
 /// Merge a newly generated `ventoy.json` document into an existing one (preserving unrelated
-/// Ventoy plugins and `auto_install` rules for other ISOs on the stick).
+/// Ventoy plugins and `auto_install` / `injection` rules for other ISOs on the stick).
 ///
 /// Strips an optional UTF-8 BOM (`\u{FEFF}`, common when edited in Windows Notepad) and fails
 /// safely instead of clobbering malformed user configs.
@@ -106,56 +288,69 @@ fn merge_ventoy_json(existing_raw: &str, incoming_raw: &str) -> Result<String, U
             "existing ventoy/ventoy.json root is not a JSON object; refusing to overwrite".into(),
         ));
     };
-    let Some(in_apps) = incoming.get("auto_install").and_then(|v| v.as_array()) else {
-        return Ok(incoming_raw.to_string());
-    };
 
-    let incoming_images: Vec<&str> = in_apps
-        .iter()
-        .filter_map(|item| item.get("image").and_then(|v| v.as_str()))
-        .collect();
-    let arr = ex_obj
-        .entry("auto_install")
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    if let Some(list) = arr.as_array_mut() {
-        list.retain(|item| {
-            item.get("image")
-                .and_then(|v| v.as_str())
-                .is_none_or(|img| {
-                    !incoming_images
-                        .iter()
-                        .any(|in_img| img.eq_ignore_ascii_case(in_img))
-                })
-        });
-        list.extend(in_apps.iter().cloned());
-    } else {
-        return Err(UsbError::Layout(
-            "existing ventoy/ventoy.json `auto_install` field is not an array; refusing to overwrite"
-                .into(),
-        ));
-    }
+    merge_plugin_array_by_image(ex_obj, &incoming, "auto_install")?;
+    merge_plugin_array_by_image(ex_obj, &incoming, "injection")?;
+
     serde_json::to_string_pretty(&existing)
         .map_err(|e| UsbError::Layout(format!("failed to serialize merged ventoy.json: {e}")))
 }
 
-/// Write `ventoy/ventoy.json` + templates for an existing Ventoy stick (legacy BIOS fallback).
-pub fn export_ventoy_bundle(
+fn default_image_from_ventoy_json(ventoy_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(ventoy_json).ok()?;
+    v.get("auto_install")?
+        .as_array()?
+        .first()?
+        .get("image")?
+        .as_str()
+        .map(String::from)
+}
+
+/// Write `ventoy/ventoy.json` + templates for an existing Ventoy stick, optionally overriding
+/// `"image"` with `custom_image_path` (or auto-discovering the ISO inside subfolders like `/ISO/`
+/// when it isn't in the drive root), and flushing every file with `sync_all()`.
+pub fn export_ventoy_bundle_with_options(
     payload: &GeneratedPayload,
     out_dir: &Path,
+    custom_image_path: Option<&str>,
 ) -> Result<Vec<String>, UsbError> {
     for f in &payload.ventoy_files {
         crate::check_rel_path(&f.path)?;
     }
+
+    let resolved_incoming_json =
+        if let Some(explicit_img) = custom_image_path.map(str::trim).filter(|s| !s.is_empty()) {
+            rewrite_ventoy_json_image(&payload.ventoy_json, explicit_img)?
+        } else if let Some(default_img) = default_image_from_ventoy_json(&payload.ventoy_json) {
+            let bare_name = default_img.trim_start_matches('/');
+            if !out_dir.join(bare_name).is_file() {
+                let discovered = scan_ventoy_dir_isos(out_dir, &payload.distro_id, bare_name);
+                if let Some(found_exact) = discovered.into_iter().find(|p| {
+                    p.rsplit('/')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(bare_name))
+                }) {
+                    rewrite_ventoy_json_image(&payload.ventoy_json, &found_exact)?
+                } else {
+                    payload.ventoy_json.clone()
+                }
+            } else {
+                payload.ventoy_json.clone()
+            }
+        } else {
+            payload.ventoy_json.clone()
+        };
+
     let mut written = Vec::new();
     let ventoy_dir = out_dir.join("ventoy");
     std::fs::create_dir_all(&ventoy_dir)?;
     let ventoy_json_path = ventoy_dir.join("ventoy.json");
     let final_json = match std::fs::read_to_string(&ventoy_json_path) {
-        Ok(existing) => merge_ventoy_json(&existing, &payload.ventoy_json)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => payload.ventoy_json.clone(),
+        Ok(existing) => merge_ventoy_json(&existing, &resolved_incoming_json)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => resolved_incoming_json,
         Err(e) => return Err(UsbError::Io(e)),
     };
-    std::fs::write(&ventoy_json_path, final_json)?;
+    write_and_sync(&ventoy_json_path, final_json.as_bytes())?;
     written.push("ventoy/ventoy.json".to_string());
     for f in &payload.ventoy_files {
         let p = f
@@ -165,8 +360,16 @@ pub fn export_ventoy_bundle(
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&p, &f.contents)?;
+        write_and_sync(&p, &f.contents)?;
         written.push(f.path.clone());
     }
     Ok(written)
+}
+
+/// Write `ventoy/ventoy.json` + templates for an existing Ventoy stick (legacy BIOS fallback).
+pub fn export_ventoy_bundle(
+    payload: &GeneratedPayload,
+    out_dir: &Path,
+) -> Result<Vec<String>, UsbError> {
+    export_ventoy_bundle_with_options(payload, out_dir, None)
 }

@@ -22,7 +22,7 @@ pub mod mapping;
 #[cfg(not(windows))]
 mod non_windows;
 #[cfg(windows)]
-mod win_disks;
+pub(crate) mod win_disks;
 #[cfg(windows)]
 mod win_host;
 
@@ -96,6 +96,28 @@ pub struct RestoredUsb {
     pub filesystem: String,
     pub volume_label: String,
     pub size_bytes: u64,
+}
+
+/// Mounted Ventoy data volume discovered on the host (read-only inspection).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedVentoyVolume {
+    pub root_path: PathBuf,
+    pub volume_label: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Detailed result of reading the currently connected Wi-Fi profile from the host OS.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WifiImportOutcome {
+    /// Personal or open Wi-Fi profile imported cleanly.
+    Imported { wifi: WifiConfig },
+    /// Connected to an 802.1X Enterprise / campus Wi-Fi network (e.g. `eduroam`) that requires
+    /// per-user EAP credentials after reaching the Linux desktop rather than a WPA pre-shared key.
+    EnterpriseUnsupported { ssid: String, auth: String },
+    /// No Wi-Fi adapter is currently associated with an access point.
+    NoActiveWifi,
 }
 
 /// Verified raw physical USB device handle with locked/dismounted volume guards held alive
@@ -237,6 +259,7 @@ pub enum AdvisoryCode {
     FastStartupEnabled,
     BitLockerEnabled,
     UnsupportedWifiChipset,
+    LowUnallocatedDiskSpace,
 }
 
 /// Actionable hardware or Windows configuration advisory shown before flashing/rebooting.
@@ -260,6 +283,12 @@ pub struct HostPreflightReport {
     pub bitlocker_active: Option<bool>,
     pub wifi_adapters: Vec<DetectedWifiAdapter>,
     pub advisories: Vec<PreflightAdvisory>,
+    #[serde(default)]
+    pub system_manufacturer: Option<String>,
+    #[serde(default)]
+    pub boot_menu_hotkey: Option<String>,
+    #[serde(default)]
+    pub max_internal_unallocated_bytes: Option<u64>,
 }
 
 /// Hard safety gate shared by both the enumerator and the formatter.
@@ -355,6 +384,11 @@ pub trait DiskService: Send + Sync {
     /// List physical USB disks that pass safety checks.
     fn list_usb_disks(&self, include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>, PlatformError>;
 
+    /// List mounted non-system Ventoy volumes discovered on the host (unprivileged).
+    fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
+        Vec::new()
+    }
+
     /// Wipe and format the specified USB disk as GPT + FAT32 (`VOLUME_LABEL`), atomically
     /// verifying `expected_size` and `expected_serial` against the freshly re-probed device
     /// before executing `diskpart.exe`.
@@ -405,11 +439,21 @@ pub trait HostInfoService: Send + Sync {
     fn detect_host_defaults(&self) -> HostDefaults;
 
     /// Opt-in: read the currently connected Wi-Fi SSID and WPA passphrase from the host OS.
-    /// Returns `Ok(None)` if not connected to Wi-Fi.
+    /// Returns `Ok(None)` if not connected to a personal/open Wi-Fi network.
     fn read_current_wifi(&self) -> Result<Option<WifiConfig>, PlatformError>;
 
+    /// Opt-in: read the currently connected Wi-Fi profile while distinguishing 802.1X
+    /// Enterprise/campus networks (e.g. `eduroam`) from having no active Wi-Fi connection.
+    fn read_current_wifi_detailed(&self) -> Result<WifiImportOutcome, PlatformError> {
+        match self.read_current_wifi()? {
+            Some(wifi) => Ok(WifiImportOutcome::Imported { wifi }),
+            None => Ok(WifiImportOutcome::NoActiveWifi),
+        }
+    }
+
     /// Run a read-only, unprivileged pre-flight scan for firmware boot mode, Secure Boot,
-    /// GPUs, Intel RST/VMD RAID, Fast Startup, BitLocker, and Wi-Fi chipset Linux support.
+    /// GPUs, Intel RST/VMD RAID, Fast Startup, BitLocker, Wi-Fi chipsets, OEM boot hotkey,
+    /// and internal disk unallocated space.
     fn run_preflight_scan(&self) -> HostPreflightReport;
 }
 

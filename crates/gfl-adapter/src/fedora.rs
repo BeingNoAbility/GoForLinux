@@ -1,4 +1,4 @@
-//! Fedora KDE Live adapter (Anaconda Kickstart + Live `inst.updates` delivery).
+//! Fedora KDE Live adapter (Anaconda Kickstart + Live `inst.updates` & Ventoy Live bridge).
 //!
 //! Live ISOs copy a pre-built image, so Kickstart `%packages` is ignored: everything
 //! user-specific happens in `%post` through the shared provisioning scripts, which are
@@ -6,15 +6,16 @@
 //!
 //! Upstream Anaconda's `/usr/bin/liveinst` explicitly rejects `inst.ks=` on Live media
 //! and `pyanaconda/startup_utils.py` ignores `options.ksfile` whenever `--liveinst` is
-//! active, reading `/usr/share/anaconda/interactive-defaults.ks` instead. However,
-//! `liveinst` natively honors `inst.updates=<url>` (including offline `file:///...`
-//! URLs via `curl`) and unpacks gzip-compressed SVR4 `newc` cpio archives over `/`
-//! before starting Anaconda. We ship both plain `gfl/ks-*.cfg` (for inspection,
-//! Ventoy, and non-Live/netinst boot) and `gfl/updates-*.img` containing
-//! `usr/share/anaconda/interactive-defaults.ks` so Fedora 42-45 KDE Live boots into a
-//! truly preconfigured installation offline or online, while preserving upstream's
-//! unmodified `/run/rootfsbase/usr/share/anaconda/interactive-defaults.ks` directives
-//! via `%pre`.
+//! active, reading `/usr/share/anaconda/interactive-defaults.ks` instead.
+//! - On direct UEFI USB / Virtual USB media, `liveinst` natively honors `inst.updates=<url>`
+//!   (offline `file:///run/initramfs/live/gfl/updates-*.img`) and unpacks gzip-compressed
+//!   SVR4 `newc` cpio archives over `/` before starting Anaconda.
+//! - On Ventoy USB media, Ventoy's `auto_install` plugin stages the user-selected Kickstart
+//!   template at `/ventoy/autoinstall` in initramfs, and our paired `injection` archive
+//!   (`gfl/ventoy/<distro>-live-bridge.tar.gz`) installs a dracut `pre-pivot` hook that
+//!   bridges `/ventoy/autoinstall` onto `/sysroot/usr/share/anaconda/interactive-defaults.ks`
+//!   and auto-launches `/usr/bin/liveinst` (while remaining a no-op if the user boots without
+//!   an auto-install template).
 
 use gfl_schema::{
     BootEntry, BootEntryKind, BootMenu, DistroSpec, GeneratedPayload, OverlayFile, RemoteCatalog,
@@ -35,6 +36,27 @@ pub const UPDATES_WIPE: &str = "gfl/updates-wipe.img";
 
 /// Kickstart target path loaded unconditionally by `anaconda --liveinst`.
 pub const ANACONDA_LIVE_DEFAULTS_KS: &str = "usr/share/anaconda/interactive-defaults.ks";
+
+/// Dracut `pre-pivot` hook unpacked by Ventoy's `injection` plugin to bridge `/ventoy/autoinstall`
+/// into Fedora Live's `/sysroot/usr/share/anaconda/interactive-defaults.ks`.
+const VENTOY_DRACUT_LIVE_HOOK: &str = r#"#!/bin/sh
+# GoForLinux Ventoy Live Kickstart Bridge for Fedora Live (dracut pre-pivot)
+if [ -s /ventoy/autoinstall ] && [ -d /sysroot/usr/share/anaconda ] && [ -x /sysroot/usr/bin/liveinst ]; then
+  cp /ventoy/autoinstall /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
+  chmod 0644 /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
+  mkdir -p /sysroot/etc/xdg/autostart 2>/dev/null || true
+  cat >/sysroot/etc/xdg/autostart/goforlinux-ventoy-liveinst.desktop <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=GoForLinux Preconfigured Installer
+Exec=/usr/bin/liveinst
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-KDE-autostart-after=panel
+EOF
+  chmod 0644 /sysroot/etc/xdg/autostart/goforlinux-ventoy-liveinst.desktop 2>/dev/null || true
+fi
+"#;
 
 /// Kickstart only understands `layout (variant)` in `--xlayouts`.
 fn xlayout(layout: &str, variant: Option<&str>) -> String {
@@ -333,7 +355,12 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
             i.localization.keyboard_variant.as_deref()
         )
     ));
-    ks.push_str(&format!("timezone {}\n", i.localization.timezone));
+    if wipe {
+        ks.push_str(&format!("timezone {} --utc\n", i.localization.timezone));
+    } else {
+        // Safe dual-boot mode aligns RTC to LOCAL time so Windows 10/11 clocks never shift by 8h.
+        ks.push_str(&format!("timezone {}\n", i.localization.timezone));
+    }
     ks.push_str("rootpw --lock\n");
     ks.push_str(&format!(
         "user --name={} --gecos=\"{}\" --groups=wheel --iscrypted --password={}\n",
@@ -474,6 +501,77 @@ pub fn build_anaconda_updates_img(kickstart: &str) -> Vec<u8> {
     gzip_stored(&cpio)
 }
 
+/// Append one POSIX.1-1988 `ustar` entry (directory `typeflag = b'5'` or regular file `b'0'`).
+fn push_tar_ustar_entry(out: &mut Vec<u8>, path: &str, mode: u32, typeflag: u8, data: &[u8]) {
+    debug_assert!(path.len() <= 99, "tar entry path fits in 100-byte name");
+    let mut hdr = [0u8; 512];
+    hdr[..path.len()].copy_from_slice(path.as_bytes());
+    hdr[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());
+    hdr[108..115].copy_from_slice(b"0000000"); // uid = 0
+    hdr[116..123].copy_from_slice(b"0000000"); // gid = 0
+    let size_val = if typeflag == b'5' { 0 } else { data.len() };
+    hdr[124..135].copy_from_slice(format!("{size_val:011o}").as_bytes());
+    hdr[136..147].copy_from_slice(format!("{:011o}", 1_700_000_000u64).as_bytes());
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    hdr[265..269].copy_from_slice(b"root");
+    hdr[297..301].copy_from_slice(b"root");
+
+    let chksum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    hdr[148..154].copy_from_slice(format!("{chksum:06o}").as_bytes());
+    hdr[154] = 0;
+    hdr[155] = b' ';
+
+    out.extend_from_slice(&hdr);
+    if typeflag != b'5' && !data.is_empty() {
+        out.extend_from_slice(data);
+        let rem = data.len() % 512;
+        if rem != 0 {
+            out.resize(out.len() + (512 - rem), 0);
+        }
+    }
+}
+
+/// Build a self-contained `.tar.gz` archive for Ventoy's `injection` plugin so Fedora KDE Live
+/// ISOs automatically copy Ventoy's selected `/ventoy/autoinstall` template into
+/// `/sysroot/usr/share/anaconda/interactive-defaults.ks` before `switch_root`.
+pub fn build_ventoy_live_bridge_targz() -> Vec<u8> {
+    let mut tar = Vec::with_capacity(4096);
+    for dir in [
+        "lib/",
+        "lib/dracut/",
+        "lib/dracut/hooks/",
+        "lib/dracut/hooks/pre-pivot/",
+        "usr/",
+        "usr/lib/",
+        "usr/lib/dracut/",
+        "usr/lib/dracut/hooks/",
+        "usr/lib/dracut/hooks/pre-pivot/",
+    ] {
+        push_tar_ustar_entry(&mut tar, dir, 0o755, b'5', &[]);
+    }
+    let hook_bytes = VENTOY_DRACUT_LIVE_HOOK.as_bytes();
+    push_tar_ustar_entry(
+        &mut tar,
+        "lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh",
+        0o755,
+        b'0',
+        hook_bytes,
+    );
+    push_tar_ustar_entry(
+        &mut tar,
+        "usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh",
+        0o755,
+        b'0',
+        hook_bytes,
+    );
+    // Two 512-byte zero blocks mark end-of-archive in POSIX tar.
+    tar.resize(tar.len() + 1024, 0);
+    gzip_stored(&tar)
+}
+
 impl DistroAdapter for FedoraAnacondaLiveAdapter {
     fn adapter_id(&self) -> &'static str {
         "fedora-anaconda-live-v1"
@@ -551,7 +649,7 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
             // Fedora's signed GRUB reads `EFI/BOOT/grub.cfg` (on Kiwi ISOs, a tiny stub pointing
             // to `boot/grub2/grub.cfg`); we overwrite both with the rendered menu.
             grub_cfg_paths: vec!["EFI/BOOT/grub.cfg".into(), "boot/grub2/grub.cfg".into()],
-            timeout_secs: 5,
+            timeout_secs: 15,
             // Fedora 42-45 Kiwi Live paths (overridden dynamically when grub.cfg is parsed).
             default_kernel: "/boot/x86_64/loader/linux".into(),
             default_initrd: "/boot/x86_64/loader/initrd".into(),
@@ -569,15 +667,21 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
         let vm_ks = wipe_ks.clone().unwrap_or_else(|| safe_ks.clone());
         let vm_updates = wipe_updates.unwrap_or(safe_updates);
         let safe_vt = format!("gfl/ventoy/{}-safe.ks", distro.id);
-        let mut ventoy_files = vec![OverlayFile::text(safe_vt.clone(), safe_ks)];
+        let bridge_vt = format!("gfl/ventoy/{}-live-bridge.tar.gz", distro.id);
+        let mut ventoy_files = vec![
+            OverlayFile::text(safe_vt.clone(), safe_ks),
+            OverlayFile::binary(bridge_vt.clone(), build_ventoy_live_bridge_targz()),
+        ];
         let mut templates = vec![json!(format!("/{safe_vt}"))];
         if let Some(w) = wipe_ks {
             let wipe_vt = format!("gfl/ventoy/{}-full-wipe.ks", distro.id);
             ventoy_files.push(OverlayFile::text(wipe_vt.clone(), w));
             templates.push(json!(format!("/{wipe_vt}")));
         }
+        let default_iso_path = format!("/{}", distro.iso.filename);
         let ventoy_json = serde_json::to_string_pretty(&json!({
-            "auto_install": [{ "image": format!("/{}", distro.iso.filename), "template": templates }]
+            "auto_install": [{ "image": default_iso_path, "template": templates }],
+            "injection": [{ "image": format!("/{}", distro.iso.filename), "archive": format!("/{bridge_vt}") }]
         }))
         .unwrap_or_default();
 
