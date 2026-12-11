@@ -197,7 +197,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const initialSaved = useMemo(() => {
     if (
       typeof window !== "undefined" &&
-      window.location.hash.includes("r=")
+      (window.location.hash.includes("r=") ||
+        window.location.search.includes("r="))
     ) {
       return null;
     }
@@ -644,15 +645,27 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       let startupRecipe: GflRecipe | null = null;
       if (
         typeof window !== "undefined" &&
-        window.location.hash.includes("r=")
+        (window.location.hash.includes("r=") ||
+          window.location.search.includes("r="))
       ) {
+        const rawUrlToken = window.location.hash.includes("r=")
+          ? window.location.hash
+          : window.location.href;
         try {
           const imported = await gflApi
-            .importRecipe(window.location.hash)
-            .catch(() =>
-              decodeRecipeShareInput(window.location.hash, BUNDLED_CATALOG),
-            );
+            .importRecipe(rawUrlToken)
+            .catch(() => decodeRecipeShareInput(rawUrlToken, BUNDLED_CATALOG));
           startupRecipe = validateRecipe(imported, BUNDLED_CATALOG);
+        } catch {
+          startupRecipe = null;
+        }
+      }
+      if (!startupRecipe && isTauri) {
+        try {
+          const fromCliOrProtocol = await gflApi.getStartupRecipe();
+          if (fromCliOrProtocol) {
+            startupRecipe = validateRecipe(fromCliOrProtocol, BUNDLED_CATALOG);
+          }
         } catch {
           startupRecipe = null;
         }

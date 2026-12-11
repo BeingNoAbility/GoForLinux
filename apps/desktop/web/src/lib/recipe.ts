@@ -106,20 +106,35 @@ function decodeBase64Url(code: string): Uint8Array {
   return out;
 }
 
+function findRParam(params: string): string | null {
+  for (const rawPart of params.split("&")) {
+    const part = rawPart.trim();
+    if (part.startsWith("r=")) {
+      const token = part.slice(2).trim();
+      if (token) return token;
+    }
+  }
+  return null;
+}
+
 export function extractShareToken(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;
 
   const hashIdx = trimmed.indexOf("#");
+  const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
   if (hashIdx >= 0) {
-    const fragment = trimmed.slice(hashIdx + 1);
-    for (const rawPart of fragment.split("&")) {
-      const part = rawPart.trim();
-      if (part.startsWith("r=")) {
-        const token = part.slice(2).trim();
-        return token || null;
-      }
-    }
+    const fromFrag = findRParam(trimmed.slice(hashIdx + 1));
+    if (fromFrag) return fromFrag;
+  }
+
+  const qIdx = beforeHash.indexOf("?");
+  if (qIdx >= 0) {
+    const fromQuery = findRParam(beforeHash.slice(qIdx + 1));
+    if (fromQuery) return fromQuery;
+  }
+
+  if (hashIdx >= 0) {
     return null;
   }
 
@@ -444,6 +459,20 @@ export function encodeRecipeShareHash(recipe: GflRecipe): string {
   };
   const bytes = new TextEncoder().encode(JSON.stringify(normalized));
   return `#r=${encodeBase64Url(bytes)}`;
+}
+
+export function encodeRecipeDeepLink(recipe: GflRecipe): string {
+  const hash = encodeRecipeShareHash(recipe);
+  return `goforlinux://recipe?r=${hash.slice(3)}`;
+}
+
+export function buildCliInitSnippet(
+  shareUrlOrHash: string,
+  username = "alex",
+): string {
+  const safeUser = /^[a-z_][a-z0-9_-]{0,31}$/.test(username) ? username : "alex";
+  const safeShare = shareUrlOrHash.replace(/["`\\$\n\r]/g, "");
+  return `gfl init-intent --recipe "${safeShare}" --user ${safeUser} --out intent.json`;
 }
 
 export function decodeRecipeShareInput(
