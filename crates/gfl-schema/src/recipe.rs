@@ -1439,6 +1439,10 @@ mod tests {
                 password_sha512: hash_password_sha512("super-secret-pass").unwrap(),
                 hostname: "alex-rig".to_string(),
                 auto_login: false,
+                ssh_authorized_keys: vec![
+                    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alex@key".to_string()
+                ],
+                enable_ssh_server: true,
             },
             localization: LocalizationConfig {
                 locale: "zh_CN.UTF-8".to_string(),
@@ -1473,6 +1477,7 @@ mod tests {
                 multimedia_codecs: true,
                 gaming_ready: true,
                 windows_like_desktop: true,
+                dev_toolchain: true,
             },
             software: SoftwareSelection {
                 preset_ids: vec!["gaming".to_string(), "cn_daily".to_string()],
@@ -1512,6 +1517,9 @@ mod tests {
         assert!(!json.contains("7890"));
         assert!(!json.contains("PhysicalDrive2"));
         assert!(!json.contains("full_wipe_unattended"));
+        assert!(!json.contains("ssh-ed25519"));
+        assert!(!json.contains("enable_ssh_server"));
+        assert!(json.contains("\"dev_toolchain\":true"));
     }
 
     #[test]

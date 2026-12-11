@@ -57,6 +57,14 @@ pub struct IdentityConfig {
     pub hostname: String,
     #[serde(default)]
     pub auto_login: bool,
+    /// Optional local-only OpenSSH public keys installed to `~/.ssh/authorized_keys` (`0600`).
+    /// Strictly excluded from shareable [`crate::GflRecipe`] files and `#r=` links.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_authorized_keys: Vec<String>,
+    /// Optional local-only toggle to install & enable `openssh-server` (`sshd`).
+    /// When combined with `ssh_authorized_keys`, password SSH authentication is disabled.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enable_ssh_server: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -218,12 +226,16 @@ pub struct ExperienceConfig {
     pub auto_gpu_driver: bool,
     #[serde(default = "default_true")]
     pub multimedia_codecs: bool,
-    /// Steam-ready: 32-bit libs, Vulkan, GameMode, MangoHud.
+    /// Steam-ready: 32-bit libs, Vulkan, GameMode, MangoHud, VRR & controller udev rules.
     #[serde(default)]
     pub gaming_ready: bool,
     /// Bottom taskbar / minimize-on-click defaults for Windows switchers.
     #[serde(default)]
     pub windows_like_desktop: bool,
+    /// Developer CLI & compiler toolchain (`git`, C/C++ toolchain, `cmake`, `pkg-config`,
+    /// `python3-venv`, `ripgrep`, `tmux`, JetBrains Mono font, plus CN PyPI/Cargo mirrors).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dev_toolchain: bool,
 }
 
 impl Default for ExperienceConfig {
@@ -235,6 +247,7 @@ impl Default for ExperienceConfig {
             multimedia_codecs: true,
             gaming_ready: false,
             windows_like_desktop: false,
+            dev_toolchain: false,
         }
     }
 }
@@ -285,7 +298,7 @@ pub struct SoftwareSelection {
     /// Curated native apps from the catalog (installed during the OS install phase).
     #[serde(default)]
     pub curated_ids: Vec<String>,
-    /// Flathub application ids (installed in the pre-desktop phase).
+    /// Flathub application ids (installed in the desktop/background phase).
     #[serde(default)]
     pub flatpak_ids: Vec<String>,
 }
@@ -345,6 +358,10 @@ pub enum IsoSourceKind {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_no_proxy() -> String {
