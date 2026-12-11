@@ -1,8 +1,9 @@
 //! # gfl-catalog
 //!
 //! - [`CatalogStore`]: loads `catalog.v1.json` from a remote URL **only if** its Minisign
-//!   signature verifies against a pinned public key; otherwise falls back to the last
-//!   verified cache, then to the catalog bundled into the binary at build time.
+//!   signature verifies against the compile-time Ed25519 key rotation ring (or caller-supplied
+//!   keys); otherwise falls back to the last verified cache, then to the catalog bundled into
+//!   the binary at build time.
 //! - [`flathub`]: a small client for Flathub's public API (search / popular apps), so the
 //!   wizard can offer the whole Flathub store without GoForLinux hosting any software.
 
@@ -10,11 +11,31 @@ pub mod flathub;
 
 use std::path::{Path, PathBuf};
 
+use futures::StreamExt;
 use gfl_schema::{RemoteCatalog, SCHEMA_VERSION};
 use thiserror::Error;
 
+/// Default HTTPS endpoint hosting the signed hot-updatable catalog.
+pub const DEFAULT_CATALOG_URL: &str =
+    "https://beingnoability.github.io/GoForLinux/catalog/catalog.v1.json";
+
+/// Active Ed25519 Minisign public key (base64) used to sign `catalog.v1.json`.
+pub const PRIMARY_CATALOG_PUBKEY: &str = "RWQ5X0No1zCOlpaCPsbLDHn9ux/CuCCAtcZIem5XvvPcv596LJU4bgtZ";
+
+/// Cold-storage backup Ed25519 Minisign public key (base64) for seamless key rotation.
+pub const BACKUP_CATALOG_PUBKEY: &str = "RWS/CBL/2QfpoLL99pLppLX4eiO/+gnFclvtEH/2Kecc2G+aKDwY0/yi";
+
+/// Compile-time trusted Minisign public key rotation ring.
+pub const TRUSTED_CATALOG_PUBKEYS: &[&str] = &[PRIMARY_CATALOG_PUBKEY, BACKUP_CATALOG_PUBKEY];
+
 /// The catalog shipped inside the binary (always available, even fully offline).
 pub const BUNDLED_CATALOG_JSON: &str = include_str!("../../../catalog/catalog.v1.json");
+
+/// Minisign detached signature corresponding to [`BUNDLED_CATALOG_JSON`].
+pub const BUNDLED_CATALOG_MINISIG: &str = include_str!("../../../catalog/catalog.v1.json.minisig");
+
+/// Hard cap (4 MiB) on remote JSON/signature responses so captive portals cannot OOM the client.
+pub(crate) const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CatalogError {
@@ -38,18 +59,45 @@ pub fn bundled_catalog() -> RemoteCatalog {
     cat
 }
 
-/// Verify `json` against a Minisign signature and a base64 public key, then parse it.
-pub fn verify_and_parse(
+/// Verify `json` against a Minisign signature using any public key in `public_keys_b64`, then
+/// parse and validate the catalog.
+pub fn verify_and_parse_any(
     json: &[u8],
     signature: &str,
-    public_key_b64: &str,
+    public_keys_b64: &[&str],
 ) -> Result<RemoteCatalog, CatalogError> {
-    let pk = minisign_verify::PublicKey::from_base64(public_key_b64)
-        .map_err(|e| CatalogError::Signature(format!("bad public key: {e}")))?;
+    if public_keys_b64.is_empty() {
+        return Err(CatalogError::Signature(
+            "no trusted public keys provided".into(),
+        ));
+    }
     let sig = minisign_verify::Signature::decode(signature)
         .map_err(|e| CatalogError::Signature(format!("bad signature: {e}")))?;
-    pk.verify(json, &sig, false)
-        .map_err(|e| CatalogError::Signature(e.to_string()))?;
+
+    let mut last_err = String::from("no key matched signature");
+    let mut verified = false;
+    for pk_b64 in public_keys_b64 {
+        let pk = match minisign_verify::PublicKey::from_base64(pk_b64) {
+            Ok(pk) => pk,
+            Err(e) => {
+                last_err = format!("bad public key: {e}");
+                continue;
+            }
+        };
+        match pk.verify(json, &sig, false) {
+            Ok(()) => {
+                verified = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+            }
+        }
+    }
+    if !verified {
+        return Err(CatalogError::Signature(last_err));
+    }
+
     let cat: RemoteCatalog = serde_json::from_slice(json)?;
     if cat.schema_version != SCHEMA_VERSION {
         return Err(CatalogError::Rejected(format!(
@@ -60,6 +108,15 @@ pub fn verify_and_parse(
     cat.validate()
         .map_err(|e| CatalogError::Rejected(e.to_string()))?;
     Ok(cat)
+}
+
+/// Verify `json` against a Minisign signature and a single base64 public key, then parse it.
+pub fn verify_and_parse(
+    json: &[u8],
+    signature: &str,
+    public_key_b64: &str,
+) -> Result<RemoteCatalog, CatalogError> {
+    verify_and_parse_any(json, signature, &[public_key_b64])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,16 +137,39 @@ pub struct LoadedCatalog {
 /// Remote catalog loader with verified cache and bundled fallback.
 pub struct CatalogStore {
     cache_dir: PathBuf,
-    /// Pinned Minisign public key (base64). `None` disables remote updates entirely.
-    trusted_public_key: Option<String>,
+    /// Pinned Minisign public key ring (base64). Empty disables remote updates entirely.
+    trusted_public_keys: Vec<String>,
 }
 
 impl CatalogStore {
+    /// Create a store pinned to zero or one Minisign public key.
     pub fn new(cache_dir: impl Into<PathBuf>, trusted_public_key: Option<String>) -> Self {
         Self {
             cache_dir: cache_dir.into(),
-            trusted_public_key,
+            trusted_public_keys: trusted_public_key.into_iter().collect(),
         }
+    }
+
+    /// Create a store pinned to an explicit rotation ring of Minisign public keys.
+    pub fn with_keys<I, S>(cache_dir: impl Into<PathBuf>, keys: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self {
+            cache_dir: cache_dir.into(),
+            trusted_public_keys: keys.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Create a store pre-configured with the compile-time [`TRUSTED_CATALOG_PUBKEYS`] ring.
+    pub fn default_trusted(cache_dir: impl Into<PathBuf>) -> Self {
+        Self::with_keys(cache_dir, TRUSTED_CATALOG_PUBKEYS.iter().copied())
+    }
+
+    /// Active trusted Minisign public keys configured on this store.
+    pub fn trusted_public_keys(&self) -> &[String] {
+        &self.trusted_public_keys
     }
 
     fn cache_paths(&self) -> (PathBuf, PathBuf) {
@@ -106,7 +186,7 @@ impl CatalogStore {
         let bundled = bundled_catalog();
         let mut warnings = Vec::new();
 
-        let Some(pk) = self.trusted_public_key.as_deref() else {
+        if self.trusted_public_keys.is_empty() {
             return LoadedCatalog {
                 catalog: bundled,
                 source: CatalogSource::Bundled,
@@ -114,9 +194,15 @@ impl CatalogStore {
                     "no trusted catalog key configured; using the bundled catalog".into(),
                 ],
             };
-        };
+        }
 
-        let cached = match self.read_cache(pk) {
+        let keys_refs: Vec<&str> = self
+            .trusted_public_keys
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let cached = match self.read_cache(&keys_refs) {
             Ok(c) => c,
             Err(e) => {
                 if self.cache_paths().0.exists() {
@@ -128,7 +214,7 @@ impl CatalogStore {
         let floor = newest(&bundled, cached.as_ref()).generated_at.clone();
 
         if let Some(url) = url {
-            match fetch_signed(client, url, pk).await {
+            match fetch_signed(client, url, &keys_refs).await {
                 Ok((cat, json, sig)) if cat.generated_at >= floor => {
                     if let Err(e) = self.write_cache(&json, &sig) {
                         warnings.push(format!("could not cache catalog: {e}"));
@@ -161,15 +247,14 @@ impl CatalogStore {
         }
     }
 
-    fn read_cache(&self, pk: &str) -> Result<Option<RemoteCatalog>, CatalogError> {
+    fn read_cache(&self, keys_refs: &[&str]) -> Result<Option<RemoteCatalog>, CatalogError> {
         let (json_p, sig_p) = self.cache_paths();
         if !json_p.exists() || !sig_p.exists() {
             return Ok(None);
         }
         let json = std::fs::read(&json_p)?;
         let sig = std::fs::read_to_string(&sig_p)?;
-        // The cache is re-verified on every load: a tampered cache is as bad as a tampered CDN.
-        verify_and_parse(&json, &sig, pk).map(Some)
+        verify_and_parse_any(&json, &sig, keys_refs).map(Some)
     }
 
     fn write_cache(&self, json: &[u8], sig: &str) -> Result<(), CatalogError> {
@@ -189,15 +274,51 @@ fn newest<'a>(a: &'a RemoteCatalog, b: Option<&'a RemoteCatalog>) -> &'a RemoteC
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("catalog");
+    let mut rnd = [0u8; 4];
+    let _ = getrandom::fill(&mut rnd);
+    let nonce = u32::from_le_bytes(rnd);
+    let tmp = path.with_file_name(format!(".{fname}.{nonce:08x}.tmp"));
     std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path)
+    let res = std::fs::rename(&tmp, path);
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+pub(crate) async fn read_bounded_bytes(
+    resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CatalogError> {
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(CatalogError::Network(format!(
+            "response too large ({cl} bytes > {max_bytes} limit)"
+        )));
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| CatalogError::Network(e.to_string()))?;
+        if out.len() + chunk.len() > max_bytes {
+            return Err(CatalogError::Network(format!(
+                "response exceeded {max_bytes}-byte safety cap"
+            )));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 async fn fetch_signed(
     client: &reqwest::Client,
     url: &str,
-    pk: &str,
+    keys_refs: &[&str],
 ) -> Result<(RemoteCatalog, Vec<u8>, String), CatalogError> {
     let get = |u: String| async move {
         let resp = client
@@ -212,26 +333,163 @@ async fn fetch_signed(
                 resp.status().as_u16()
             )));
         }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| CatalogError::Network(e.to_string()))
+        read_bounded_bytes(resp, MAX_METADATA_BYTES).await
     };
     let json = get(url.to_string()).await?;
     let sig_bytes = get(format!("{url}.minisig")).await?;
     let sig = String::from_utf8(sig_bytes)
         .map_err(|_| CatalogError::Signature("signature is not UTF-8".into()))?;
-    let cat = verify_and_parse(&json, &sig, pk)?;
+    let cat = verify_and_parse_any(&json, &sig, keys_refs)?;
     Ok((cat, json, sig))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
+    use gfl_testkit::{MockServer, Route};
+    use minisign::{KeyAlgorithm, KeyPair};
+
     use super::*;
 
+    fn gen_keypair() -> KeyPair {
+        KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap()
+    }
+
+    fn sign_bytes(kp: &KeyPair, data: &[u8]) -> String {
+        minisign::sign(
+            Some(&kp.pk),
+            &kp.sk,
+            Cursor::new(data),
+            Some("goforlinux catalog rotation test"),
+            None,
+        )
+        .unwrap()
+        .into_string()
+    }
+
     #[test]
-    fn bundled_catalog_loads() {
+    fn bundled_catalog_loads_and_verifies_against_trusted_pubkeys() {
+        assert_eq!(PRIMARY_CATALOG_PUBKEY.len(), 56);
+        assert!(PRIMARY_CATALOG_PUBKEY.starts_with("RW"));
+        assert_eq!(BACKUP_CATALOG_PUBKEY.len(), 56);
+        assert!(BACKUP_CATALOG_PUBKEY.starts_with("RW"));
+        assert_ne!(PRIMARY_CATALOG_PUBKEY, BACKUP_CATALOG_PUBKEY);
+
         let c = bundled_catalog();
         assert!(c.distros.len() >= 2);
+        assert_eq!(c.generated_at, "2026-12-11T08:00:00Z");
+
+        let verified = verify_and_parse_any(
+            BUNDLED_CATALOG_JSON.as_bytes(),
+            BUNDLED_CATALOG_MINISIG,
+            TRUSTED_CATALOG_PUBKEYS,
+        )
+        .expect("bundled catalog + minisig must verify against TRUSTED_CATALOG_PUBKEYS");
+        assert_eq!(verified, c);
+
+        // Empty key ring must fail closed.
+        assert!(
+            verify_and_parse_any(
+                BUNDLED_CATALOG_JSON.as_bytes(),
+                BUNDLED_CATALOG_MINISIG,
+                &[]
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn key_rotation_accepts_secondary_key_and_rejects_untrusted_third_key() {
+        let key1 = gen_keypair();
+        let key2 = gen_keypair();
+        let key3 = gen_keypair();
+
+        let bundled_ts = bundled_catalog().generated_at;
+        let newer_json = BUNDLED_CATALOG_JSON.replace(&bundled_ts, "2099-06-01T00:00:00Z");
+        let sig_by_key2 = sign_bytes(&key2, newer_json.as_bytes());
+        let sig_by_key3 = sign_bytes(&key3, newer_json.as_bytes());
+
+        // Secondary key in a 2-key ring verifies cleanly via verify_and_parse_any.
+        let ring = [key1.pk.to_base64(), key2.pk.to_base64()];
+        let ring_refs: Vec<&str> = ring.iter().map(String::as_str).collect();
+        assert!(verify_and_parse_any(newer_json.as_bytes(), &sig_by_key2, &ring_refs).is_ok());
+        assert!(verify_and_parse_any(newer_json.as_bytes(), &sig_by_key3, &ring_refs).is_err());
+
+        let client = reqwest::Client::new();
+
+        // Untrusted key #3 over HTTP is rejected and falls back safely to Bundled.
+        let bad_server = MockServer::start([
+            ("/catalog.v1.json", Route::ok(newer_json.clone())),
+            ("/catalog.v1.json.minisig", Route::ok(sig_by_key3)),
+        ])
+        .await;
+        let dir_untrusted = tempfile::tempdir().unwrap();
+        let store_untrusted = CatalogStore::with_keys(dir_untrusted.path(), ring.clone());
+        let fallback = store_untrusted
+            .load(&client, Some(&bad_server.url("/catalog.v1.json")))
+            .await;
+        assert_eq!(fallback.source, CatalogSource::Bundled);
+        assert!(
+            fallback.warnings.iter().any(|w| w.contains("signature")),
+            "{:?}",
+            fallback.warnings
+        );
+
+        // Secondary key #2 in `[key1, key2]` loads from Remote and persists to Cache.
+        let good_server = MockServer::start([
+            ("/catalog.v1.json", Route::ok(newer_json)),
+            ("/catalog.v1.json.minisig", Route::ok(sig_by_key2)),
+        ])
+        .await;
+        let dir_rotated = tempfile::tempdir().unwrap();
+        let store_rotated = CatalogStore::with_keys(dir_rotated.path(), ring);
+        let loaded = store_rotated
+            .load(&client, Some(&good_server.url("/catalog.v1.json")))
+            .await;
+        assert_eq!(
+            loaded.source,
+            CatalogSource::Remote,
+            "{:?}",
+            loaded.warnings
+        );
+        assert_eq!(loaded.catalog.generated_at, "2099-06-01T00:00:00Z");
+
+        // Offline reload verifies cached signature against key #2 in the ring.
+        let cached = store_rotated.load(&client, None).await;
+        assert_eq!(cached.source, CatalogSource::Cache);
+        assert_eq!(cached.catalog.generated_at, "2099-06-01T00:00:00Z");
+    }
+
+    #[tokio::test]
+    async fn rollback_protection_ignores_older_signed_remote_catalog() {
+        let key1 = gen_keypair();
+        let key2 = gen_keypair();
+        let bundled = bundled_catalog();
+        let older_json =
+            BUNDLED_CATALOG_JSON.replace(&bundled.generated_at, "2024-01-01T00:00:00Z");
+        let older_sig = sign_bytes(&key2, older_json.as_bytes());
+
+        let server = MockServer::start([
+            ("/catalog.v1.json", Route::ok(older_json)),
+            ("/catalog.v1.json.minisig", Route::ok(older_sig)),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let store = CatalogStore::with_keys(dir.path(), [key1.pk.to_base64(), key2.pk.to_base64()]);
+        let loaded = store
+            .load(
+                &reqwest::Client::new(),
+                Some(&server.url("/catalog.v1.json")),
+            )
+            .await;
+
+        assert_eq!(loaded.source, CatalogSource::Bundled);
+        assert_eq!(loaded.catalog.generated_at, bundled.generated_at);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("rollback")),
+            "{:?}",
+            loaded.warnings
+        );
     }
 }

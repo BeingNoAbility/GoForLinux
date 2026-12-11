@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::CatalogError;
+use crate::{CatalogError, MAX_METADATA_BYTES, read_bounded_bytes};
 
 pub const DEFAULT_API_BASE: &str = "https://flathub.org/api/v2";
 
@@ -130,10 +130,7 @@ impl FlathubClient {
                 resp.status().as_u16()
             )));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| CatalogError::Network(e.to_string()))?;
+        let bytes = read_bounded_bytes(resp, MAX_METADATA_BYTES).await?;
         let hits: Hits = serde_json::from_slice(&bytes)?;
         Ok(hits
             .hits

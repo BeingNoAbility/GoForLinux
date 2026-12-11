@@ -24,11 +24,17 @@ fn sign(kp: &KeyPair, data: &[u8]) -> String {
 }
 
 fn newer_catalog_json() -> String {
-    BUNDLED_CATALOG_JSON.replace("2026-12-11T05:00:00Z", "2099-01-01T00:00:00Z")
+    BUNDLED_CATALOG_JSON.replace(
+        &gfl_catalog::bundled_catalog().generated_at,
+        "2099-01-01T00:00:00Z",
+    )
 }
 
 fn older_catalog_json() -> String {
-    BUNDLED_CATALOG_JSON.replace("2026-12-11T05:00:00Z", "2020-01-01T00:00:00Z")
+    BUNDLED_CATALOG_JSON.replace(
+        &gfl_catalog::bundled_catalog().generated_at,
+        "2020-01-01T00:00:00Z",
+    )
 }
 
 #[test]
