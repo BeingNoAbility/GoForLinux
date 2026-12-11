@@ -109,11 +109,53 @@ enum Command {
         catalog: PathBuf,
         #[arg(long)]
         sig: Option<PathBuf>,
+        /// Explicit Minisign public key(s) (`RW...` base64); defaults to the bundled trusted key ring when omitted.
+        #[arg(long = "pubkey")]
+        pubkeys: Vec<String>,
         /// Allow schema-only verification when no `.minisig` signature file is provided or present.
         #[arg(long)]
         allow_unsigned: bool,
         #[arg(long)]
         live: bool,
+    },
+    /// Generate an Ed25519 Minisign keypair (`.pub` + `0600` `.key`) for signing `catalog.v1.json`.
+    KeygenCatalog {
+        /// Output path for the Minisign public key box (e.g. `catalog.pub`).
+        #[arg(long)]
+        out_pub: PathBuf,
+        /// Output path for the Minisign secret key box (e.g. `catalog.key`, chmod `0600` on Unix).
+        #[arg(long)]
+        out_key: PathBuf,
+        /// Untrusted comment embedded in the generated key files.
+        #[arg(long)]
+        comment: Option<String>,
+        /// Overwrite existing `--out-pub` / `--out-key` files if present.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Validate and sign a `catalog.v1.json` file with a Minisign secret key, producing `<catalog>.minisig`.
+    SignCatalog {
+        /// Path to `catalog.v1.json` to validate and sign.
+        #[arg(long)]
+        catalog: PathBuf,
+        /// Path to the Minisign secret key file (`.key`). Reads `GFL_MINISIGN_PASSWORD` if encrypted.
+        #[arg(long)]
+        secret_key: PathBuf,
+        /// Optional output path for the detached signature (defaults to `<catalog>.minisig`).
+        #[arg(long)]
+        out_sig: Option<PathBuf>,
+        /// Optional RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) to stamp into `generated_at` before signing.
+        #[arg(long)]
+        set_generated_at: Option<String>,
+        /// Optional Minisign trusted comment (defaults to `GoForLinux catalog.v1.json (<generated_at>)`).
+        #[arg(long)]
+        trusted_comment: Option<String>,
+        /// Optional Minisign untrusted comment line.
+        #[arg(long)]
+        untrusted_comment: Option<String>,
+        /// Also assert that the signing key belongs to the compile-time `TRUSTED_CATALOG_PUBKEYS` ring.
+        #[arg(long)]
+        verify_trusted_ring: bool,
     },
     /// Show locale, timezone, keyboard layout and region inferred from this machine.
     HostInfo {
@@ -339,6 +381,7 @@ fn default_minisig_path(catalog_path: &Path) -> PathBuf {
 fn verify_catalog_offline(
     catalog_path: &Path,
     sig: Option<PathBuf>,
+    custom_pubkeys: &[String],
     allow_unsigned: bool,
 ) -> Result<(RemoteCatalog, Option<PathBuf>), CliError> {
     let json_bytes = std::fs::read(catalog_path)?;
@@ -351,7 +394,12 @@ fn verify_catalog_offline(
     };
     if let Some(sig_path) = effective_sig {
         let sig_text = std::fs::read_to_string(&sig_path)?;
-        let parsed = verify_and_parse_any(&json_bytes, &sig_text, TRUSTED_CATALOG_PUBKEYS)?;
+        let key_refs: Vec<&str> = if custom_pubkeys.is_empty() {
+            TRUSTED_CATALOG_PUBKEYS.to_vec()
+        } else {
+            custom_pubkeys.iter().map(String::as_str).collect()
+        };
+        let parsed = verify_and_parse_any(&json_bytes, &sig_text, &key_refs)?;
         Ok((parsed, Some(sig_path)))
     } else if allow_unsigned {
         let parsed: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
@@ -365,9 +413,145 @@ fn verify_catalog_offline(
     }
 }
 
+fn generate_catalog_keypair_files(
+    out_pub: &Path,
+    out_key: &Path,
+    comment: Option<&str>,
+    password: Option<String>,
+    force: bool,
+) -> Result<String, CliError> {
+    if !force && (out_pub.exists() || out_key.exists()) {
+        return Err(CliError::Msg(format!(
+            "refusing to overwrite existing key file (`{}` or `{}`); pass `--force` to overwrite",
+            out_pub.display(),
+            out_key.display()
+        )));
+    }
+    let kp = match password {
+        Some(pw) if !pw.is_empty() => {
+            minisign::KeyPair::generate_encrypted_keypair(minisign::KeyAlgorithm::Ed25519, Some(pw))
+                .map_err(|e| CliError::Msg(format!("Minisign keygen failed: {e}")))?
+        }
+        _ => minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .map_err(|e| CliError::Msg(format!("Minisign keygen failed: {e}")))?,
+    };
+    let label = comment.unwrap_or("goforlinux-catalog-ed25519");
+    let pk_b64 = kp.pk.to_base64();
+    let pk_box = kp
+        .pk
+        .to_box()
+        .map_err(|e| CliError::Msg(format!("Minisign public key box error: {e}")))?
+        .into_string();
+    let sk_box = kp
+        .sk
+        .to_box(Some(label))
+        .map_err(|e| CliError::Msg(format!("Minisign secret key box error: {e}")))?
+        .into_string();
+
+    if let Some(parent) = out_pub.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Some(parent) = out_key.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(out_pub, pk_box.as_bytes())?;
+    std::fs::write(out_key, sk_box.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(out_key, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(pk_b64)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_catalog_file(
+    catalog_path: &Path,
+    secret_key_path: &Path,
+    out_sig: Option<PathBuf>,
+    set_generated_at: Option<&str>,
+    trusted_comment: Option<&str>,
+    untrusted_comment: Option<&str>,
+    password: Option<String>,
+    verify_trusted_ring: bool,
+) -> Result<(PathBuf, String, RemoteCatalog), CliError> {
+    if let Some(ts) = set_generated_at {
+        let mut parsed: RemoteCatalog = serde_json::from_slice(&std::fs::read(catalog_path)?)?;
+        parsed.generated_at = ts.trim().to_string();
+        parsed.validate()?;
+        let mut pretty = serde_json::to_string_pretty(&parsed)?;
+        pretty.push('\n');
+        std::fs::write(catalog_path, pretty.as_bytes())?;
+    }
+
+    let json_bytes = std::fs::read(catalog_path)?;
+    let parsed_before: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
+    if parsed_before.schema_version != gfl_schema::SCHEMA_VERSION {
+        return Err(CliError::Msg(format!(
+            "unsupported catalog schema_version {} (expected {})",
+            parsed_before.schema_version,
+            gfl_schema::SCHEMA_VERSION
+        )));
+    }
+    parsed_before.validate()?;
+
+    let sk_box_str = std::fs::read_to_string(secret_key_path)?;
+    let sk_box = minisign::SecretKeyBox::from_string(&sk_box_str)
+        .map_err(|e| CliError::Msg(format!("invalid Minisign secret key file: {e}")))?;
+    let sk = sk_box
+        .into_secret_key(password)
+        .or_else(|_| {
+            minisign::SecretKeyBox::from_string(&sk_box_str)
+                .map_err(|e| CliError::Msg(format!("invalid Minisign secret key: {e}")))?
+                .into_unencrypted_secret_key()
+                .map_err(|e| {
+                    CliError::Msg(format!(
+                        "failed to unlock Minisign secret key (set GFL_MINISIGN_PASSWORD if encrypted): {e}"
+                    ))
+                })
+        })?;
+    let pk = minisign::PublicKey::from_secret_key(&sk)
+        .map_err(|e| CliError::Msg(format!("could not derive Minisign public key: {e}")))?;
+    let pk_b64 = pk.to_base64();
+
+    let default_trusted = format!(
+        "GoForLinux catalog.v1.json ({})",
+        parsed_before.generated_at
+    );
+    let t_comment = trusted_comment.unwrap_or(&default_trusted);
+    let u_comment = untrusted_comment.unwrap_or("goforlinux-catalog-ed25519");
+
+    let sig_box = minisign::sign(
+        Some(&pk),
+        &sk,
+        std::io::Cursor::new(&json_bytes),
+        Some(t_comment),
+        Some(u_comment),
+    )
+    .map_err(|e| CliError::Msg(format!("Minisign signing failed: {e}")))?;
+    let sig_str = sig_box.into_string();
+
+    let verified = verify_and_parse_any(&json_bytes, &sig_str, &[pk_b64.as_str()])?;
+    if verify_trusted_ring {
+        verify_and_parse_any(&json_bytes, &sig_str, TRUSTED_CATALOG_PUBKEYS)?;
+    }
+
+    let sig_dest = out_sig.unwrap_or_else(|| default_minisig_path(catalog_path));
+    if let Some(parent) = sig_dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&sig_dest, sig_str.as_bytes())?;
+    Ok((sig_dest, pk_b64, verified))
+}
+
 fn parse_recipe_arg(raw_arg: &str, cat: &RemoteCatalog) -> Result<GflRecipe, CliError> {
     let arg = raw_arg.trim();
-    if arg.starts_with("#r=") || arg.starts_with("r=") || arg.contains("#r=") {
+    if arg.starts_with("#r=")
+        || arg.starts_with("r=")
+        || arg.starts_with("goforlinux://")
+        || arg.contains("#r=")
+        || arg.contains("?r=")
+    {
         return Ok(GflRecipe::from_share_code(arg, Some(cat))?);
     }
     let candidate_path = Path::new(arg);
@@ -854,10 +1038,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::VerifyCatalog {
             catalog,
             sig,
+            pubkeys,
             allow_unsigned,
             live,
         } => {
-            let (verified_cat, used_sig) = verify_catalog_offline(&catalog, sig, allow_unsigned)?;
+            let (verified_cat, used_sig) =
+                verify_catalog_offline(&catalog, sig, &pubkeys, allow_unsigned)?;
             if let Some(sig_path) = used_sig {
                 println!(
                     "OK verified Minisign signature ({}) & schema v{} (generated {}, {} distros, {} pools, {} apps)",
@@ -882,6 +1068,52 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             if live {
                 verify_catalog_live(&verified_cat).await?;
             }
+        }
+        Command::KeygenCatalog {
+            out_pub,
+            out_key,
+            comment,
+            force,
+        } => {
+            let pw = std::env::var("GFL_MINISIGN_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let pk_b64 =
+                generate_catalog_keypair_files(&out_pub, &out_key, comment.as_deref(), pw, force)?;
+            println!("Generated Minisign Ed25519 catalog keypair:");
+            println!("  Public key (base64): {pk_b64}");
+            println!("  Public key file    : {}", out_pub.display());
+            println!("  Secret key file    : {}", out_key.display());
+        }
+        Command::SignCatalog {
+            catalog,
+            secret_key,
+            out_sig,
+            set_generated_at,
+            trusted_comment,
+            untrusted_comment,
+            verify_trusted_ring,
+        } => {
+            let pw = std::env::var("GFL_MINISIGN_PASSWORD")
+                .ok()
+                .filter(|s| !s.is_empty());
+            let (sig_path, pk_b64, verified) = sign_catalog_file(
+                &catalog,
+                &secret_key,
+                out_sig,
+                set_generated_at.as_deref(),
+                trusted_comment.as_deref(),
+                untrusted_comment.as_deref(),
+                pw,
+                verify_trusted_ring,
+            )?;
+            println!(
+                "OK signed & verified `{}` -> `{}` (pubkey `{}`, generated {})",
+                catalog.display(),
+                sig_path.display(),
+                pk_b64,
+                verified.generated_at
+            );
         }
         Command::HostInfo {
             read_wifi,
@@ -1477,10 +1709,10 @@ mod tests {
         std::fs::write(&tmp_json, BUNDLED_CATALOG_JSON).unwrap();
 
         assert!(
-            verify_catalog_offline(&tmp_json, None, false).is_err(),
+            verify_catalog_offline(&tmp_json, None, &[], false).is_err(),
             "unsigned catalog without .minisig must be rejected by default"
         );
-        let (parsed, sig_used) = verify_catalog_offline(&tmp_json, None, true).unwrap();
+        let (parsed, sig_used) = verify_catalog_offline(&tmp_json, None, &[], true).unwrap();
         assert!(sig_used.is_none());
         assert_eq!(parsed.distros.len(), bundled_catalog().distros.len());
 
@@ -1560,5 +1792,68 @@ mod tests {
         assert!(intent.identity.enable_ssh_server);
         assert_eq!(intent.identity.ssh_authorized_keys.len(), 1);
         assert!(intent.experience.dev_toolchain);
+
+        // Also accepts `goforlinux://recipe?r=...` deep-link URLs
+        let deep_link = exported.to_deep_link().unwrap();
+        let parsed_deep = parse_recipe_arg(&deep_link, &cat).unwrap();
+        assert_eq!(parsed_deep, exported);
+    }
+
+    #[test]
+    fn keygen_sign_and_verify_catalog_roundtrip_and_rejects_invalid_schema() {
+        let mut nonce = [0u8; 8];
+        getrandom_fallback(&mut nonce);
+        let dir = std::env::temp_dir().join(format!(
+            "gfl-sign-cat-{}-{}",
+            std::process::id(),
+            u64::from_le_bytes(nonce)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pub_path = dir.join("catalog.pub");
+        let key_path = dir.join("catalog.key");
+        let cat_path = dir.join("catalog.v1.json");
+        std::fs::write(&cat_path, BUNDLED_CATALOG_JSON).unwrap();
+
+        let pk_b64 = generate_catalog_keypair_files(
+            &pub_path,
+            &key_path,
+            Some("test-rotation-key"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(pk_b64.starts_with("RW"));
+        // Refuses overwrite without --force
+        assert!(generate_catalog_keypair_files(&pub_path, &key_path, None, None, false).is_err());
+
+        let (sig_path, signed_pk, verified) = sign_catalog_file(
+            &cat_path,
+            &key_path,
+            None,
+            Some("2027-01-15T12:00:00Z"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(signed_pk, pk_b64);
+        assert_eq!(verified.generated_at, "2027-01-15T12:00:00Z");
+
+        // Verifies cleanly with explicit --pubkey, fails against bundled ring
+        let (re_verified, used_sig) =
+            verify_catalog_offline(&cat_path, Some(sig_path.clone()), &[pk_b64], false).unwrap();
+        assert_eq!(re_verified.generated_at, "2027-01-15T12:00:00Z");
+        assert_eq!(used_sig.as_deref(), Some(sig_path.as_path()));
+        assert!(verify_catalog_offline(&cat_path, Some(sig_path), &[], false).is_err());
+
+        // Refuses to sign malformed catalog JSON
+        let bad_cat = dir.join("bad-catalog.json");
+        std::fs::write(&bad_cat, br#"{"schema_version":1,"generated_at":"not-a-timestamp","distros":[],"mirror_pools":{}}"#).unwrap();
+        assert!(
+            sign_catalog_file(&bad_cat, &key_path, None, None, None, None, None, false).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

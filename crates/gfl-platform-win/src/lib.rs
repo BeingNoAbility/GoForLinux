@@ -479,6 +479,42 @@ pub fn native_host_service() -> Box<dyn HostInfoService> {
     }
 }
 
+/// Build a safely quoted Windows shell open command (`"C:\...\goforlinux.exe" --open-url "%1"`)
+/// for the per-user `goforlinux://` custom URI scheme, rejecting paths with embedded quotes or
+/// control characters to prevent registry command-line injection.
+pub fn format_protocol_open_command(exe_path: &std::path::Path) -> Result<String, PlatformError> {
+    let raw = exe_path.to_str().ok_or_else(|| {
+        PlatformError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "executable path is not valid UTF-8",
+        ))
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('"') || trimmed.chars().any(char::is_control) {
+        return Err(PlatformError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "executable path contains invalid characters for URL protocol registration",
+        )));
+    }
+    Ok(format!("\"{trimmed}\" --open-url \"%1\""))
+}
+
+/// Register the unprivileged per-user `HKEY_CURRENT_USER\Software\Classes\goforlinux` URL
+/// protocol handler on Windows so clicking `goforlinux://recipe?r=...` in a browser launches the
+/// desktop app with `--open-url "%1"`. Validates `exe_path` and succeeds as a no-op on non-Windows.
+pub fn ensure_url_protocol_registered(exe_path: &std::path::Path) -> Result<(), PlatformError> {
+    let open_cmd = format_protocol_open_command(exe_path)?;
+    #[cfg(windows)]
+    {
+        win_host::register_hkcu_url_protocol(&open_cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = open_cmd;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,5 +632,24 @@ mod tests {
             report.firmware,
             FirmwareMode::Uefi | FirmwareMode::LegacyBios | FirmwareMode::Unknown
         ));
+    }
+
+    #[test]
+    fn protocol_open_command_quotes_exe_and_rejects_injection_chars() {
+        let ok = format_protocol_open_command(std::path::Path::new(
+            r"C:\Users\Alex\AppData\Local\Programs\GoForLinux\GoForLinux.exe",
+        ))
+        .unwrap();
+        assert_eq!(
+            ok,
+            r#""C:\Users\Alex\AppData\Local\Programs\GoForLinux\GoForLinux.exe" --open-url "%1""#
+        );
+        assert!(
+            format_protocol_open_command(std::path::Path::new(r#"C:\bad"quote\gfl.exe"#)).is_err()
+        );
+        assert!(
+            format_protocol_open_command(std::path::Path::new("C:\\bad\nline\\gfl.exe")).is_err()
+        );
+        assert!(format_protocol_open_command(std::path::Path::new("   ")).is_err());
     }
 }

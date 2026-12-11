@@ -446,6 +446,74 @@ fn client_for_proxy(
     builder.build().map_err(|e| e.to_string())
 }
 
+const MAX_STARTUP_RECIPE_ARG_BYTES: usize = 24_576;
+const MAX_STARTUP_RECIPE_FILE_BYTES: u64 = 65_536;
+
+fn parse_single_startup_recipe_arg(arg: &str, catalog: &RemoteCatalog) -> Option<GflRecipe> {
+    let trimmed = arg.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.len() > MAX_STARTUP_RECIPE_ARG_BYTES {
+        return None;
+    }
+    if trimmed.starts_with("goforlinux://")
+        || trimmed.starts_with("#r=")
+        || trimmed.starts_with("r=")
+        || trimmed.contains("#r=")
+        || trimmed.contains("?r=")
+    {
+        return GflRecipe::from_share_code(trimmed, Some(catalog)).ok();
+    }
+    if trimmed.ends_with(".gfl.json") || trimmed.ends_with(".json") {
+        let p = Path::new(trimmed);
+        let meta = std::fs::metadata(p).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_STARTUP_RECIPE_FILE_BYTES {
+            return None;
+        }
+        let raw = std::fs::read_to_string(p).ok()?;
+        return GflRecipe::parse_json_or_redacted_intent(
+            raw.trim_start_matches('\u{feff}').trim(),
+            Some(catalog),
+        )
+        .ok();
+    }
+    None
+}
+
+fn extract_startup_recipe_from_args<I, S>(args: I, catalog: &RemoteCatalog) -> Option<GflRecipe>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    while let Some(item) = iter.next() {
+        let s = item.as_ref();
+        if s == "--open-url" {
+            if let Some(url_arg) = iter.next()
+                && let Some(recipe) = parse_single_startup_recipe_arg(url_arg.as_ref(), catalog)
+            {
+                return Some(recipe);
+            }
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        if let Some(recipe) = parse_single_startup_recipe_arg(s, catalog) {
+            return Some(recipe);
+        }
+    }
+    None
+}
+
+#[tauri::command]
+pub async fn get_startup_recipe(state: State<'_, AppState>) -> Result<Option<GflRecipe>, String> {
+    if state.startup_recipe_consumed.swap(true, Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let catalog = state.catalog.read().await.catalog.clone();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    Ok(extract_startup_recipe_from_args(args, &catalog))
+}
+
 #[tauri::command]
 pub async fn get_catalog(state: State<'_, AppState>) -> Result<CatalogResponse, String> {
     let snap = state.refresh_catalog().await;
@@ -1523,5 +1591,40 @@ mod tests {
         assert!(!dst.exists());
         assert!(!tmp.join("dest.iso.gfl-copy.part").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn extract_startup_recipe_accepts_deep_link_open_url_flag_and_ignores_bogus_args() {
+        let cat = bundled_catalog();
+        let recipe = GflRecipe {
+            schema_version: 1,
+            name: Some("Pages Deep Link".into()),
+            description: None,
+            distro_id: "ubuntu-26.04-lts-desktop".into(),
+            include_live_entry: true,
+            region_profile: RegionProfile::Global,
+            experience: gfl_schema::ExperienceConfig::for_region(RegionProfile::Global),
+            software: gfl_schema::SoftwareSelection {
+                preset_ids: vec!["everyday".into()],
+                curated_ids: Vec::new(),
+                flatpak_ids: Vec::new(),
+            },
+        };
+        let deep = recipe.to_deep_link().unwrap();
+
+        let matched =
+            extract_startup_recipe_from_args(["--some-flag", "--open-url", &deep], &cat).unwrap();
+        assert_eq!(matched, recipe);
+
+        let direct = extract_startup_recipe_from_args([&deep], &cat).unwrap();
+        assert_eq!(direct, recipe);
+
+        assert!(
+            extract_startup_recipe_from_args(
+                ["--open-url", "goforlinux://recipe?r=not_valid_b64!!"],
+                &cat
+            )
+            .is_none()
+        );
     }
 }

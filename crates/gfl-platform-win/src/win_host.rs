@@ -15,8 +15,9 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
     wlan_intf_opcode_current_connection,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
-    RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
@@ -604,4 +605,68 @@ impl HostInfoService for WindowsHostInfoService {
             max_internal_unallocated_bytes,
         }
     }
+}
+
+fn create_hkcu_subkey_writable(subkey: &str) -> Result<RegKey, PlatformError> {
+    let sub_w = wide_nul(subkey);
+    let mut out: HKEY = std::ptr::null_mut();
+    let rc = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            sub_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &raw mut out,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc == ERROR_SUCCESS && !out.is_null() {
+        Ok(RegKey(out))
+    } else {
+        Err(PlatformError::Win32 {
+            api: r"RegCreateKeyExW(HKCU\Software\Classes\goforlinux)",
+            code: rc,
+        })
+    }
+}
+
+fn set_reg_sz_value(
+    key: &RegKey,
+    value_name: Option<&str>,
+    data: &str,
+) -> Result<(), PlatformError> {
+    let name_w = value_name.map(wide_nul);
+    let data_w = wide_nul(data);
+    let cb = (data_w.len() * size_of::<u16>()) as u32;
+    let rc = unsafe {
+        RegSetValueExW(
+            key.0,
+            name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            0,
+            REG_SZ,
+            data_w.as_ptr().cast(),
+            cb,
+        )
+    };
+    if rc == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(PlatformError::Win32 {
+            api: r"RegSetValueExW(HKCU\Software\Classes\goforlinux)",
+            code: rc,
+        })
+    }
+}
+
+pub(crate) fn register_hkcu_url_protocol(open_command: &str) -> Result<(), PlatformError> {
+    let root_key = create_hkcu_subkey_writable(r"Software\Classes\goforlinux")?;
+    set_reg_sz_value(&root_key, None, "URL:GoForLinux Recipe Protocol")?;
+    set_reg_sz_value(&root_key, Some("URL Protocol"), "")?;
+
+    let cmd_key = create_hkcu_subkey_writable(r"Software\Classes\goforlinux\shell\open\command")?;
+    set_reg_sz_value(&cmd_key, None, open_command)?;
+    Ok(())
 }

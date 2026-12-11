@@ -16,11 +16,16 @@ pub fn run() {
         .with_target(false)
         .try_init();
 
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = gfl_platform_win::ensure_url_protocol_registered(&exe);
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
             commands::get_catalog,
+            commands::get_startup_recipe,
             commands::get_host_defaults,
             commands::get_host_preflight,
             commands::read_current_wifi,

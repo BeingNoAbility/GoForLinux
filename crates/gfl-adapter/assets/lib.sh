@@ -704,7 +704,7 @@ gfl_apply_flatpak_gaming_overrides() {
     local launcher has_gaming_launcher=0
     command -v flatpak >/dev/null 2>&1 || return 0
 
-    for launcher in com.heroicgameslauncher.hgl net.lutris.Lutris com.usebottles.bottles; do
+    for launcher in com.heroicgameslauncher.hgl net.lutris.Lutris com.usebottles.bottles org.prismlauncher.PrismLauncher; do
         if flatpak info --system "$launcher" >/dev/null 2>&1; then
             has_gaming_launcher=1
             flatpak override --system "$launcher" \

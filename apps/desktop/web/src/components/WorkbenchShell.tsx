@@ -26,6 +26,11 @@ import {
   X,
 } from "lucide-react";
 import type { Dictionary } from "../i18n/en";
+import {
+  buildCliInitSnippet,
+  encodeRecipeDeepLink,
+  encodeRecipeShareHash,
+} from "../lib/recipe";
 import type { WorkbenchSection } from "../lib/validation";
 import {
   useBuildPipeline,
@@ -223,12 +228,14 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     clearPendingFocus,
     jumpToField,
     distroId,
+    includeLiveEntry,
     safetyMode,
     username,
     plainPassword,
     localization,
     wifi,
     experience,
+    software,
     selectedAppCount,
     output,
     activeRecipeBanner,
@@ -241,6 +248,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
   const [preflightDrawerOpen, setPreflightDrawerOpen] = useState(false);
+  const [webCopiedCli, setWebCopiedCli] = useState(false);
 
   // Execute smooth cross-panel focus jump when user clicks a Pre-Build Readiness chip.
   useEffect(() => {
@@ -382,6 +390,20 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
   const currentIdx = SECTION_LIST.indexOf(section);
   const firstPendingIssue = readiness.issues[0];
+
+  const webLiveRecipe = !isTauri
+    ? {
+        schema_version: 1,
+        ...(activeRecipeBanner?.title
+          ? { name: activeRecipeBanner.title }
+          : {}),
+        distro_id: distroId,
+        include_live_entry: includeLiveEntry,
+        region_profile: localization.region_profile,
+        experience,
+        software,
+      }
+    : null;
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-surface-1 text-zinc-100 select-none">
@@ -646,6 +668,70 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
       {/* Right Full-Height Scrollable Workspace */}
       <div className="flex-1 min-w-0 h-full flex flex-col bg-surface-1">
+        {webLiveRecipe && (
+          <div className="shrink-0 px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold shrink-0">
+                <Sparkles className="w-3 h-3" />
+                <span>{t.recipes.webHubBadge}</span>
+              </span>
+              <span className="text-zinc-300 truncate">
+                {t.recipes.webHubSubtitle}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <a
+                href={encodeRecipeDeepLink(webLiveRecipe)}
+                className="h-7 px-2.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 transition"
+              >
+                <Rocket className="w-3 h-3" />
+                <span>{t.recipes.openInDesktopBtn}</span>
+              </a>
+              <a
+                href="https://github.com/BeingNoAbility/GoForLinux/releases/latest"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.1] text-zinc-200 font-medium inline-flex items-center gap-1 transition"
+              >
+                <span>{t.recipes.downloadWindowsBtn}</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  const shareHash = encodeRecipeShareHash(webLiveRecipe);
+                  const shareUrl =
+                    typeof window !== "undefined" &&
+                    /^https?:$/i.test(window.location.protocol)
+                      ? `${window.location.origin}${window.location.pathname}${shareHash}`
+                      : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
+                  const cliCmd = buildCliInitSnippet(shareUrl, username);
+                  if (
+                    typeof navigator !== "undefined" &&
+                    navigator.clipboard?.writeText
+                  ) {
+                    void navigator.clipboard.writeText(cliCmd);
+                  }
+                  setWebCopiedCli(true);
+                  window.setTimeout(() => setWebCopiedCli(false), 1800);
+                }}
+                className="h-7 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.09] text-zinc-300 inline-flex items-center gap-1 transition cursor-pointer"
+              >
+                {webCopiedCli ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-400" />
+                    <span>{t.recipes.copiedCliCmd}</span>
+                  </>
+                ) : (
+                  <>
+                    <Terminal className="w-3 h-3 text-zinc-400" />
+                    <span>{t.recipes.copyCliCmd}</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        )}
+
         {isBusy && (
           <div className="h-8 shrink-0 px-6 bg-amber-500/[0.08] border-b border-amber-500/25 flex items-center justify-between text-xs text-amber-200">
             <span className="inline-flex items-center gap-1.5">

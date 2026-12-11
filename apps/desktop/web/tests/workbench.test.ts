@@ -729,3 +729,76 @@ test("Sprint 4.2: GflRecipe preserves dev_toolchain while rejecting SSH/identity
     ),
   );
 });
+
+import {
+  buildCliInitSnippet,
+  encodeRecipeDeepLink,
+  isValidFlatpakId,
+} from "../src/lib/recipe.ts";
+
+test("Sprint 4.3: expanded 30-app bilingual storefront & goforlinux:// deep-link protocol", () => {
+  const seedIds = Object.keys(PRESET_FLATPAK_SEEDS);
+  assert.equal(
+    seedIds.length,
+    26,
+    "expected 26 seeded Flatpak apps (+4 native = 30 total)",
+  );
+  for (const [fid, meta] of Object.entries(PRESET_FLATPAK_SEEDS)) {
+    assert.equal(meta.app_id, fid);
+    assert.equal(isValidFlatpakId(fid), true, `invalid Flatpak ID ${fid}`);
+    assert.ok(meta.shortName.en.length > 0);
+    assert.ok(meta.shortName["zh-CN"].length > 0);
+    assert.ok(meta.summary.en.length > 0);
+    assert.ok(meta.summary["zh-CN"].length > 0);
+    assert.ok(meta.monogram.length >= 1 && meta.monogram.length <= 2);
+  }
+
+  const recipe = validateRecipe(
+    {
+      schema_version: 1,
+      name: "Bilibili Gaming & Lab Pack",
+      distro_id: "fedora-kde-45",
+      include_live_entry: true,
+      region_profile: "cn",
+      experience: {
+        ime_preset: "pinyin",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: true,
+        windows_like_desktop: true,
+        dev_toolchain: true,
+      },
+      software: {
+        preset_ids: [],
+        curated_ids: ["steam", "vscode"],
+        flatpak_ids: [
+          "net.lutris.Lutris",
+          "org.localsend.localsend_app",
+          "io.podman_desktop.PodmanDesktop",
+        ],
+      },
+    },
+    CATALOG,
+  );
+
+  const deepLink = encodeRecipeDeepLink(recipe);
+  assert.ok(deepLink.startsWith("goforlinux://recipe?r="));
+  const decodedFromDeep = decodeRecipeShareInput(deepLink, CATALOG);
+  assert.deepEqual(decodedFromDeep, recipe);
+
+  const queryPageUrl = `https://beingnoability.github.io/GoForLinux/?utm=video&r=${encodeRecipeShareHash(recipe).slice(3)}#top`;
+  const decodedFromQuery = decodeRecipeShareInput(queryPageUrl, CATALOG);
+  assert.deepEqual(decodedFromQuery, recipe);
+
+  const cliCmd = buildCliInitSnippet(
+    `https://beingnoability.github.io/GoForLinux/${encodeRecipeShareHash(recipe)}`,
+    "student_01",
+  );
+  assert.ok(
+    cliCmd.startsWith(
+      'gfl init-intent --recipe "https://beingnoability.github.io/GoForLinux/#r=',
+    ),
+  );
+  assert.ok(cliCmd.endsWith("--user student_01 --out intent.json"));
+});

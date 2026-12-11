@@ -39,6 +39,11 @@ export const gflApi = {
     return invoke<CatalogResponse>("get_catalog");
   },
 
+  async getStartupRecipe(): Promise<GflRecipe | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke<GflRecipe | null>("get_startup_recipe");
+  },
+
   async getHostDefaults(): Promise<HostInfoResponse> {
     if (!isTauriRuntime()) return mockBridge.getHostDefaults();
     return invoke<HostInfoResponse>("get_host_defaults");

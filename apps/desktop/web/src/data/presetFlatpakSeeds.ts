@@ -22,11 +22,54 @@ export interface SeededAppMeta {
 }
 
 /**
- * Complete static frame-0 metadata for all 12 Flatpak IDs referenced in `catalog/catalog.v1.json`
- * (`curated_presets`), preventing raw reverse-DNS IDs (`net.davidotek.pupgui2`, etc.) from ever
- * showing when offline or before Flathub search results arrive, without touching signed `catalog.v1.json`.
+ * Complete static frame-0 metadata for 26 curated Flathub apps (all 12 preset bundle members
+ * in `catalog/catalog.v1.json` plus 14 top community essentials across browsers, gaming,
+ * dev/containers, LAN file transfer, and media). Renders crisp bilingual cards offline at frame 0
+ * while keeping signed `catalog.v1.json` untouched.
  */
 export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
+  "org.mozilla.firefox": {
+    app_id: "org.mozilla.firefox",
+    name: "Mozilla Firefox",
+    shortName: { en: "Firefox", "zh-CN": "Firefox 火狐浏览器" },
+    summary: {
+      en: "Fast, privacy-first open-source browser with native Wayland hardware acceleration.",
+      "zh-CN": "注重隐私的开源主力浏览器，原生支持 Wayland 高刷与硬件视频解码。",
+    },
+    flathubCategory: "Network",
+    unifiedCategory: "browser",
+    developer: "Mozilla",
+    verified: true,
+    monogram: "FF",
+  },
+  "com.brave.Browser": {
+    app_id: "com.brave.Browser",
+    name: "Brave Browser",
+    shortName: { en: "Brave", "zh-CN": "Brave 浏览器" },
+    summary: {
+      en: "Chromium-compatible browser with built-in ad, tracker, and fingerprint blocking.",
+      "zh-CN": "兼容 Chrome 扩展生态，内置广告与追踪器拦截的高速隐私浏览器。",
+    },
+    flathubCategory: "Network",
+    unifiedCategory: "browser",
+    developer: "Brave Software",
+    verified: true,
+    monogram: "BR",
+  },
+  "app.zen_browser.zen": {
+    app_id: "app.zen_browser.zen",
+    name: "Zen Browser",
+    shortName: { en: "Zen Browser", "zh-CN": "Zen 垂直标签浏览器" },
+    summary: {
+      en: "Modern vertical-tab workspace browser built on the Firefox engine.",
+      "zh-CN": "基于 Firefox 内核的现代垂直标签与多工作区效率浏览器。",
+    },
+    flathubCategory: "Network",
+    unifiedCategory: "browser",
+    developer: "Zen Team",
+    verified: true,
+    monogram: "ZN",
+  },
   "org.videolan.VLC": {
     app_id: "org.videolan.VLC",
     name: "VLC",
@@ -40,6 +83,20 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     developer: "VideoLAN",
     verified: true,
     monogram: "VL",
+  },
+  "com.spotify.Client": {
+    app_id: "com.spotify.Client",
+    name: "Spotify",
+    shortName: { en: "Spotify", "zh-CN": "Spotify 音乐" },
+    summary: {
+      en: "Music and podcast streaming desktop player with media-key integration.",
+      "zh-CN": "全球正版流媒体音乐与播客桌面客户端，支持系统媒体快捷键控制。",
+    },
+    flathubCategory: "AudioVideo",
+    unifiedCategory: "media",
+    developer: "Spotify",
+    verified: false,
+    monogram: "SP",
   },
   "org.libreoffice.LibreOffice": {
     app_id: "org.libreoffice.LibreOffice",
@@ -68,6 +125,34 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     developer: "Bitwarden",
     verified: true,
     monogram: "BW",
+  },
+  "org.localsend.localsend_app": {
+    app_id: "org.localsend.localsend_app",
+    name: "LocalSend",
+    shortName: { en: "LocalSend", "zh-CN": "LocalSend 局域网快传" },
+    summary: {
+      en: "Open-source AirDrop alternative for instant LAN file sharing across Windows, Linux, iOS, and Android.",
+      "zh-CN": "免外网局域网互传神器，在 Windows、Linux、iPhone 与安卓间秒传大文件。",
+    },
+    flathubCategory: "Network",
+    unifiedCategory: "social_office",
+    developer: "LocalSend",
+    verified: true,
+    monogram: "LS",
+  },
+  "org.telegram.desktop": {
+    app_id: "org.telegram.desktop",
+    name: "Telegram Desktop",
+    shortName: { en: "Telegram", "zh-CN": "Telegram 桌面版" },
+    summary: {
+      en: "Fast, cloud-synced instant messaging desktop client.",
+      "zh-CN": "轻量流畅的跨平台即时通讯与频道订阅桌面客户端。",
+    },
+    flathubCategory: "Network",
+    unifiedCategory: "social_office",
+    developer: "Telegram FZ-LLC",
+    verified: true,
+    monogram: "TG",
   },
   "com.discordapp.Discord": {
     app_id: "com.discordapp.Discord",
@@ -111,6 +196,62 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     verified: true,
     monogram: "PU",
   },
+  "net.lutris.Lutris": {
+    app_id: "net.lutris.Lutris",
+    name: "Lutris",
+    shortName: { en: "Lutris", "zh-CN": "Lutris 全能游戏库" },
+    summary: {
+      en: "Unified PC gaming manager for Battle.net, EA App, Ubisoft, emulators, and Wine/Proton runners.",
+      "zh-CN": "通吃战网、EA、育碧、复古模拟器与独立 Windows 游戏的开源游戏管家。",
+    },
+    flathubCategory: "Game",
+    unifiedCategory: "gaming",
+    developer: "Lutris Team",
+    verified: true,
+    monogram: "LT",
+  },
+  "com.usebottles.bottles": {
+    app_id: "com.usebottles.bottles",
+    name: "Bottles",
+    shortName: { en: "Bottles", "zh-CN": "Bottles (Windows 容器)" },
+    summary: {
+      en: "Clean sandboxed environments to run Windows apps and games effortlessly on Linux.",
+      "zh-CN": "用清爽隔离容器在 Linux 上流畅运行各类 Windows 专属软件与游戏。",
+    },
+    flathubCategory: "Game",
+    unifiedCategory: "gaming",
+    developer: "Bottles Developers",
+    verified: true,
+    monogram: "BT",
+  },
+  "org.prismlauncher.PrismLauncher": {
+    app_id: "org.prismlauncher.PrismLauncher",
+    name: "Prism Launcher",
+    shortName: { en: "Prism Launcher", "zh-CN": "Prism Launcher (MC)" },
+    summary: {
+      en: "Open-source Minecraft Java Edition launcher with 1-click Modrinth & CurseForge modpacks.",
+      "zh-CN": "口碑极佳的开源 Minecraft 启动器，支持一键下载整合包与多版本 Java 管理。",
+    },
+    flathubCategory: "Game",
+    unifiedCategory: "gaming",
+    developer: "Prism Launcher",
+    verified: true,
+    monogram: "PL",
+  },
+  "com.moonlight_stream.Moonlight": {
+    app_id: "com.moonlight_stream.Moonlight",
+    name: "Moonlight",
+    shortName: { en: "Moonlight", "zh-CN": "Moonlight 串流" },
+    summary: {
+      en: "Ultra-low-latency 4K/120Hz game streaming client for Sunshine and NVIDIA GameStream hosts.",
+      "zh-CN": "超低延迟 4K/120Hz 远程游戏串流客户端，完美搭配 Sunshine 主机。",
+    },
+    flathubCategory: "Game",
+    unifiedCategory: "gaming",
+    developer: "Moonlight Game Streaming",
+    verified: true,
+    monogram: "ML",
+  },
   "com.obsproject.Studio": {
     app_id: "com.obsproject.Studio",
     name: "OBS Studio",
@@ -139,6 +280,20 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     verified: true,
     monogram: "GM",
   },
+  "org.kde.krita": {
+    app_id: "org.kde.krita",
+    name: "Krita",
+    shortName: { en: "Krita", "zh-CN": "Krita 数字绘画" },
+    summary: {
+      en: "Professional digital painting, concept art, and 2D animation studio.",
+      "zh-CN": "专业级开源数位板插画、概念设计与 2D 逐帧动画创作软件。",
+    },
+    flathubCategory: "Graphics",
+    unifiedCategory: "dev_creator",
+    developer: "KDE",
+    verified: true,
+    monogram: "KR",
+  },
   "org.blender.Blender": {
     app_id: "org.blender.Blender",
     name: "Blender",
@@ -166,6 +321,48 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     developer: "Obsidian",
     verified: true,
     monogram: "OD",
+  },
+  "com.usebruno.Bruno": {
+    app_id: "com.usebruno.Bruno",
+    name: "Bruno",
+    shortName: { en: "Bruno API", "zh-CN": "Bruno 接口调试" },
+    summary: {
+      en: "Fast, offline-first, Git-friendly open-source API client for REST & GraphQL.",
+      "zh-CN": "纯本地离线、原生支持 Git 版本控制的开源 API 接口调试工具（替代 Postman）。",
+    },
+    flathubCategory: "Development",
+    unifiedCategory: "dev_creator",
+    developer: "Bruno",
+    verified: true,
+    monogram: "BN",
+  },
+  "io.podman_desktop.PodmanDesktop": {
+    app_id: "io.podman_desktop.PodmanDesktop",
+    name: "Podman Desktop",
+    shortName: { en: "Podman Desktop", "zh-CN": "Podman 容器桌面" },
+    summary: {
+      en: "Graphical dashboard for rootless containers, Compose, and local Kubernetes clusters.",
+      "zh-CN": "开源无守护进程容器与本地 Kubernetes 可视化管理工作台（兼容 Docker 命令）。",
+    },
+    flathubCategory: "Development",
+    unifiedCategory: "dev_creator",
+    developer: "Red Hat",
+    verified: true,
+    monogram: "PD",
+  },
+  "com.github.tchx84.Flatseal": {
+    app_id: "com.github.tchx84.Flatseal",
+    name: "Flatseal",
+    shortName: { en: "Flatseal", "zh-CN": "Flatseal 权限管家" },
+    summary: {
+      en: "Review and customize Flatpak sandbox permissions (folders, GPUs, devices, network) visually.",
+      "zh-CN": "可视化查看与管理所有 Flatpak 应用的磁盘目录、显卡与外设沙盒权限。",
+    },
+    flathubCategory: "Utility",
+    unifiedCategory: "dev_creator",
+    developer: "Martín Abente Lahaye",
+    verified: true,
+    monogram: "FS",
   },
   "com.qq.QQ": {
     app_id: "com.qq.QQ",

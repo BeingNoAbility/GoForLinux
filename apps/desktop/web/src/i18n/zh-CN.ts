@@ -214,6 +214,15 @@ export const zhCN: Dictionary = {
     clipboardImportBtn: "一键导入此配方",
     copyRawCode: "仅复制 #r= 码",
     copiedRawCode: "已复制 #r= 码！",
+    copyDeepLink: "复制客户端唤起链接 (goforlinux://)",
+    copiedDeepLink: "唤起链接已复制！",
+    copyCliCmd: "复制 CLI 命令",
+    copiedCliCmd: "CLI 命令已复制！",
+    webHubBadge: "在线配方预览台",
+    webHubSubtitle:
+      "在浏览器中自由定制发行版与软件清单（零密码与隐私），一键唤起 Windows 客户端刷盘或下载 .gfl.json。",
+    openInDesktopBtn: "在桌面客户端中打开",
+    downloadWindowsBtn: "下载 Windows 客户端",
     close: "关闭",
   },
   preflight: {
