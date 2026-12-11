@@ -1,13 +1,15 @@
 //! Non-Windows fallback implementation (used on Linux/macOS during development & CI).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gfl_schema::WifiConfig;
 
-use crate::mapping::{evaluate_preflight_advisories, windows_locale_to_posix};
+use crate::mapping::{
+    evaluate_preflight_advisories_with_storage, infer_oem_boot_hotkey, windows_locale_to_posix,
+};
 use crate::{
     DiskService, FirmwareMode, FormattedUsb, HostDefaults, HostInfoService, HostPreflightReport,
-    PhysicalDisk, PlatformError, RawUsbDevice, RestoredUsb,
+    MountedVentoyVolume, PhysicalDisk, PlatformError, RawUsbDevice, RestoredUsb,
 };
 
 pub struct StubDiskService;
@@ -17,6 +19,43 @@ impl DiskService for StubDiskService {
         Err(PlatformError::Unsupported(
             "USB physical disk enumeration is Windows-only; on Linux use `build-virtual-usb` or `write-dir`",
         ))
+    }
+
+    fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
+        let mut out = Vec::new();
+        for base in ["/media", "/run/media", "/mnt"] {
+            let Ok(entries) = std::fs::read_dir(base) else {
+                continue;
+            };
+            for entry in entries.flatten().take(32) {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case("ventoy") && path.is_dir() {
+                    out.push(MountedVentoyVolume {
+                        root_path: path,
+                        volume_label: name,
+                        free_bytes: 0,
+                        total_bytes: 0,
+                    });
+                    continue;
+                }
+                if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                    for sub in sub_entries.flatten().take(16) {
+                        let sub_name = sub.file_name().to_string_lossy().into_owned();
+                        let sub_path: PathBuf = sub.path();
+                        if sub_name.eq_ignore_ascii_case("ventoy") && sub_path.is_dir() {
+                            out.push(MountedVentoyVolume {
+                                root_path: sub_path,
+                                volume_label: sub_name,
+                                free_bytes: 0,
+                                total_bytes: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn format_usb_verified(
@@ -111,6 +150,25 @@ fn detect_linux_efi_and_secure_boot() -> (FirmwareMode, Option<bool>) {
     (FirmwareMode::Uefi, secure_boot)
 }
 
+fn detect_linux_dmi_oem_hotkey() -> (Option<String>, Option<String>) {
+    let read_dmi = |name: &str| -> Option<String> {
+        std::fs::read_to_string(Path::new("/sys/class/dmi/id").join(name))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let vendor = read_dmi("sys_vendor").or_else(|| read_dmi("board_vendor"));
+    let product = read_dmi("product_name");
+    let Some(raw_vendor) = vendor else {
+        return (None, None);
+    };
+    if let Some((brand, key)) = infer_oem_boot_hotkey(&raw_vendor, product.as_deref()) {
+        (Some(brand.to_string()), Some(key.to_string()))
+    } else {
+        (Some(raw_vendor), None)
+    }
+}
+
 pub struct UnixHostInfoService;
 
 impl HostInfoService for UnixHostInfoService {
@@ -156,9 +214,10 @@ impl HostInfoService for UnixHostInfoService {
 
     fn run_preflight_scan(&self) -> HostPreflightReport {
         let (firmware, secure_boot) = detect_linux_efi_and_secure_boot();
+        let (system_manufacturer, boot_menu_hotkey) = detect_linux_dmi_oem_hotkey();
         let gpus = Vec::new();
         let wifi_adapters = Vec::new();
-        let advisories = evaluate_preflight_advisories(
+        let advisories = evaluate_preflight_advisories_with_storage(
             firmware,
             secure_boot,
             &gpus,
@@ -166,6 +225,7 @@ impl HostInfoService for UnixHostInfoService {
             None,
             None,
             &wifi_adapters,
+            None,
         );
         HostPreflightReport {
             firmware,
@@ -176,6 +236,9 @@ impl HostInfoService for UnixHostInfoService {
             bitlocker_active: None,
             wifi_adapters,
             advisories,
+            system_manufacturer,
+            boot_menu_hotkey,
+            max_internal_unallocated_bytes: None,
         }
     }
 }
