@@ -44,7 +44,8 @@ export type AdvisoryCode =
   | "nvidia_secure_boot"
   | "fast_startup_enabled"
   | "bit_locker_enabled"
-  | "unsupported_wifi_chipset";
+  | "unsupported_wifi_chipset"
+  | "low_unallocated_disk_space";
 
 export interface PreflightAdvisory {
   code: AdvisoryCode;
@@ -63,6 +64,36 @@ export interface HostPreflightReport {
   bitlocker_active: boolean | null;
   wifi_adapters: DetectedWifiAdapter[];
   advisories: PreflightAdvisory[];
+  system_manufacturer?: string | null;
+  boot_menu_hotkey?: string | null;
+  max_internal_unallocated_bytes?: number | null;
+}
+
+export type WifiImportOutcome =
+  | { status: "imported"; wifi: WifiConfig }
+  | { status: "enterprise_unsupported"; ssid: string; auth: string }
+  | { status: "no_active_wifi" };
+
+export interface CachedIsoEntry {
+  filename: string;
+  distro_id: string | null;
+  size_bytes: number;
+  expected_bytes: number | null;
+  is_partial: boolean;
+}
+
+export interface IsoCacheStatus {
+  cache_dir: string;
+  total_bytes: number;
+  entries: CachedIsoEntry[];
+}
+
+export interface VentoyTargetCandidate {
+  root_path: string;
+  volume_label: string;
+  free_bytes: number;
+  total_bytes: number;
+  matching_isos: string[];
 }
 
 export interface RestoreUsbRequest {
@@ -352,6 +383,8 @@ export interface BuildRequest {
   expected_disk_size?: number | null;
   expected_disk_serial?: string | null;
   skip_local_checksum: boolean;
+  ventoy_image_path?: string | null;
+  copy_iso_to_ventoy?: boolean;
 }
 
 export interface BuildResult {
@@ -371,6 +404,8 @@ export type PipelineEvent =
       mirror_url: string;
       downloaded_bytes: number;
       total_bytes: number;
+      speed_bps?: number | null;
+      eta_secs?: number | null;
     }
   | { phase: "mirror_switched"; failed_url: string; reason: string }
   | { phase: "verifying_checksum"; path: string }
@@ -382,5 +417,7 @@ export type PipelineEvent =
       current_file: string;
       bytes_done: number;
       bytes_total: number;
+      speed_bps?: number | null;
+      eta_secs?: number | null;
     }
   | { phase: "completed"; result: BuildResult };

@@ -14,6 +14,11 @@ import {
 } from "../data/presetFlatpakSeeds";
 import { dictionaries, type UiLang } from "../i18n";
 import { gflApi, isTauriRuntime } from "../lib/ipc";
+import {
+  clearSavedPreferences,
+  loadSavedPreferences,
+  savePreferences,
+} from "../lib/preferences";
 import { decodeRecipeShareInput, validateRecipe } from "../lib/recipe";
 import {
   applyPresetMasterToggle,
@@ -39,6 +44,7 @@ import type {
   HostInfoResponse,
   HostPreflightReport,
   ImePreset,
+  IsoCacheStatus,
   IsoInspectResult,
   LocalizationConfig,
   MirrorSelection,
@@ -55,6 +61,7 @@ import type {
   SoftwareSelection,
   SpeedtestBundle,
   UserIntent,
+  VentoyTargetCandidate,
   WifiConfig,
 } from "../types/gfl";
 import {
@@ -186,10 +193,22 @@ const SECTION_ORDER: WorkbenchSection[] = [
 
 export function WizardProvider({ children }: { children: ReactNode }) {
   const isTauri = useMemo(() => isTauriRuntime(), []);
-  const [uiLang, setUiLangState] = useState<UiLang>("en");
-  const uiLangTouchedRef = useRef<boolean>(false);
-  const regionTouchedRef = useRef<boolean>(false);
-  const distroTouchedRef = useRef<boolean>(false);
+  const initialSaved = useMemo(() => {
+    if (
+      typeof window !== "undefined" &&
+      window.location.hash.includes("r=")
+    ) {
+      return null;
+    }
+    return loadSavedPreferences();
+  }, []);
+
+  const [uiLang, setUiLangState] = useState<UiLang>(
+    initialSaved?.uiLang ?? "en",
+  );
+  const uiLangTouchedRef = useRef<boolean>(Boolean(initialSaved?.uiLang));
+  const regionTouchedRef = useRef<boolean>(Boolean(initialSaved?.localization));
+  const distroTouchedRef = useRef<boolean>(Boolean(initialSaved?.distroId));
   const outputModeTouchedRef = useRef<boolean>(false);
 
   const [section, setSection] = useState<WorkbenchSection>("system");
@@ -203,36 +222,60 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [hostPreflight, setHostPreflight] =
     useState<HostPreflightReport | null>(null);
 
-  const [distroId, setDistroIdState] = useState<string>(
-    "ubuntu-26.04-lts-desktop",
-  );
-  const distroIdRef = useRef<string>("ubuntu-26.04-lts-desktop");
+  const initialDistroId =
+    initialSaved?.distroId &&
+    BUNDLED_CATALOG.distros.some((d) => d.id === initialSaved.distroId)
+      ? initialSaved.distroId
+      : "ubuntu-26.04-lts-desktop";
+
+  const [distroId, setDistroIdState] = useState<string>(initialDistroId);
+  const distroIdRef = useRef<string>(initialDistroId);
 
   const [safetyMode, setSafetyModeState] = useState<SafetyMode>(
     "interactive_storage",
   );
-  const [includeLiveEntry, setIncludeLiveEntryState] = useState<boolean>(true);
+  const [includeLiveEntry, setIncludeLiveEntryState] = useState<boolean>(
+    initialSaved?.includeLiveEntry ?? true,
+  );
 
-  const [displayName, setDisplayNameState] = useState<string>("Alex Morgan");
-  const [username, setUsernameState] = useState<string>("alex");
-  const [usernameTouched, setUsernameTouched] = useState<boolean>(false);
+  const [displayName, setDisplayNameState] = useState<string>(
+    initialSaved?.displayName ?? "Alex Morgan",
+  );
+  const [username, setUsernameState] = useState<string>(
+    initialSaved?.username ?? "alex",
+  );
+  const [usernameTouched, setUsernameTouched] = useState<boolean>(
+    initialSaved?.usernameTouched ?? false,
+  );
   const [plainPassword, setPlainPasswordState] = useState<string>("");
-  const [hostname, setHostnameState] = useState<string>("alex-pc");
-  const [hostnameTouched, setHostnameTouched] = useState<boolean>(false);
-  const [preferredAutoLogin, setPreferredAutoLogin] = useState<boolean>(true);
+  const [hostname, setHostnameState] = useState<string>(
+    initialSaved?.hostname ?? "alex-pc",
+  );
+  const [hostnameTouched, setHostnameTouched] = useState<boolean>(
+    initialSaved?.hostnameTouched ?? false,
+  );
+  const [preferredAutoLogin, setPreferredAutoLogin] = useState<boolean>(
+    initialSaved?.preferredAutoLogin ?? true,
+  );
 
-  const [localization, setLocalizationState] = useState<LocalizationConfig>({
-    locale: "en_US.UTF-8",
-    timezone: "America/Los_Angeles",
-    keyboard_layout: "us",
-    keyboard_variant: null,
-    region_profile: "global",
-  });
-  const [localeTouched, setLocaleTouched] = useState<boolean>(false);
+  const [localization, setLocalizationState] = useState<LocalizationConfig>(
+    initialSaved?.localization ?? {
+      locale: "en_US.UTF-8",
+      timezone: "America/Los_Angeles",
+      keyboard_layout: "us",
+      keyboard_variant: null,
+      region_profile: "global",
+    },
+  );
+  const [localeTouched, setLocaleTouched] = useState<boolean>(
+    Boolean(initialSaved?.localization),
+  );
   const [regionPrunedNotice, setRegionPrunedNotice] = useState<string[]>([]);
 
   const [wifi, setWifiState] = useState<WifiConfig | null>(null);
-  const [proxy, setProxyState] = useState<ProxyConfig>(DEFAULT_PROXY);
+  const [proxy, setProxyState] = useState<ProxyConfig>(
+    initialSaved?.proxy ?? DEFAULT_PROXY,
+  );
   const [wifiImporting, setWifiImporting] = useState<boolean>(false);
   const [wifiNote, setWifiNote] = useState<string | null>(null);
 
@@ -247,22 +290,41 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [speedtestError, setSpeedtestError] = useState<string | null>(null);
   const speedtestReqIdRef = useRef<number>(0);
 
-  const [experience, setExperienceState] = useState<ExperienceConfig>({
-    ime_preset: "none",
-    cjk_font_tuning: false,
-    auto_gpu_driver: true,
-    multimedia_codecs: true,
-    gaming_ready: INITIAL_MATERIALIZED.gamingReady,
-    windows_like_desktop: true,
-  });
+  const initialMaterializedSw = useMemo(() => {
+    if (initialSaved?.software) {
+      return materializeSoftwareSelection(
+        initialSaved.software,
+        initialSaved.experience?.gaming_ready ?? false,
+        initialSaved.localization?.region_profile ?? "global",
+        BUNDLED_CATALOG,
+      );
+    }
+    return INITIAL_MATERIALIZED;
+  }, [initialSaved]);
+
+  const [experience, setExperienceState] = useState<ExperienceConfig>(
+    initialSaved?.experience
+      ? {
+          ...initialSaved.experience,
+          gaming_ready: initialMaterializedSw.gamingReady,
+        }
+      : {
+          ime_preset: "none",
+          cjk_font_tuning: false,
+          auto_gpu_driver: true,
+          multimedia_codecs: true,
+          gaming_ready: initialMaterializedSw.gamingReady,
+          windows_like_desktop: true,
+        },
+  );
   const [gamingReadyTouchedManually, setGamingReadyTouchedManually] =
-    useState<boolean>(false);
+    useState<boolean>(Boolean(initialSaved?.experience?.gaming_ready));
 
   const [software, setSoftware] = useState<SoftwareSelection>(
-    INITIAL_MATERIALIZED.software,
+    initialMaterializedSw.software,
   );
   const [softwareAttribution, setSoftwareAttribution] =
-    useState<SoftwareAttribution>(INITIAL_MATERIALIZED.attribution);
+    useState<SoftwareAttribution>(initialMaterializedSw.attribution);
   const [preservedAppsNotice, setPreservedAppsNotice] = useState<string[]>([]);
 
   const [knownFlatpaks, setKnownFlatpaks] = useState<
@@ -283,8 +345,12 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     target_disk_id: null,
   });
   const [outputPaths, setOutputPaths] = useState<Record<FileOutputMode, string>>(
-    () => defaultOutputPathsForDistro("ubuntu-26.04-lts-desktop"),
+    () => defaultOutputPathsForDistro(initialDistroId),
   );
+  const [ventoyImagePath, setVentoyImagePathState] = useState<string | null>(
+    null,
+  );
+  const [copyIsoToVentoy, setCopyIsoToVentoyState] = useState<boolean>(false);
   const [outputPathsTouched, setOutputPathsTouched] = useState<
     Record<FileOutputMode, boolean>
   >({
@@ -319,8 +385,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     {},
   );
 
+  const [isoCache, setIsoCache] = useState<IsoCacheStatus | null>(null);
+  const [ventoyTargets, setVentoyTargets] = useState<VentoyTargetCandidate[]>(
+    [],
+  );
+
   const [pipelineEvents, setPipelineEvents] = useState<PipelineEvent[]>([]);
   const [building, setBuilding] = useState<boolean>(false);
+  const [cancellingBuild, setCancellingBuild] = useState<boolean>(false);
   const [buildError, setBuildError] = useState<string | null>(null);
   const [buildResult, setBuildResult] = useState<BuildResult | null>(null);
 
@@ -420,6 +492,81 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [],
   );
 
+  const refreshIsoCache = useCallback(async () => {
+    try {
+      const status = await gflApi.listIsoCache();
+      setIsoCache(status);
+    } catch {
+      // Ignore cache listing errors in browser preview / restricted fs
+    }
+  }, []);
+
+  const deleteCachedIsoFile = useCallback(async (filename: string) => {
+    if (isBusyRef.current) return;
+    const status = await gflApi.deleteCachedIso(filename);
+    setIsoCache(status);
+  }, []);
+
+  const refreshVentoyTargets = useCallback(
+    async (customDir?: string | null) => {
+      try {
+        const targets = await gflApi.scanVentoyTargets(
+          distroIdRef.current,
+          customDir ?? null,
+        );
+        setVentoyTargets(targets);
+        if (targets.length > 0) {
+          const first = targets[0];
+          setOutputPaths((prev) =>
+            outputPathsTouched.ventoy_bundle
+              ? prev
+              : { ...prev, ventoy_bundle: first.root_path },
+          );
+          setVentoyImagePathState(first.matching_isos[0] ?? null);
+          if (first.matching_isos.length > 0) {
+            setCopyIsoToVentoyState(false);
+          }
+        }
+      } catch {
+        setVentoyTargets([]);
+      }
+    },
+    [outputPathsTouched.ventoy_bundle],
+  );
+
+  // Persist non-secret preferences automatically whenever configuration changes.
+  useEffect(() => {
+    savePreferences({
+      uiLang,
+      distroId,
+      includeLiveEntry,
+      displayName,
+      username,
+      usernameTouched,
+      hostname,
+      hostnameTouched,
+      preferredAutoLogin,
+      localization,
+      experience,
+      software,
+      proxy,
+    });
+  }, [
+    displayName,
+    distroId,
+    experience,
+    hostname,
+    hostnameTouched,
+    includeLiveEntry,
+    localization,
+    preferredAutoLogin,
+    proxy,
+    software,
+    uiLang,
+    username,
+    usernameTouched,
+  ]);
+
   const refreshUsbDisks = useCallback(async (incFixed?: boolean) => {
     const effective = incFixed ?? includeFixedUsbRef.current;
     try {
@@ -487,6 +634,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       .catch(() => {});
 
     void refreshUsbDisks(false);
+    void refreshIsoCache();
+    void refreshVentoyTargets(null);
 
     (async () => {
       let startupRecipe: GflRecipe | null = null;
@@ -527,6 +676,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       }
 
       if (regionTouchedRef.current || distroTouchedRef.current) {
+        if (speedtestReqIdRef.current === 0) {
+          void runSpeedtestFor(
+            distroIdRef.current,
+            localization.region_profile,
+            localization.timezone,
+            proxy,
+          );
+        }
         return;
       }
 
@@ -600,7 +757,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  }, [isTauri, refreshUsbDisks, runSpeedtestFor]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTauri]);
 
   const resolveAppDisplayName = useCallback(
     (id: string): string => {
@@ -728,6 +886,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setBuildResult(null);
       setBuildError(null);
       setPipelineEvents([]);
+      setVentoyImagePathState(null);
+      void refreshVentoyTargets(null);
 
       const defaults = defaultOutputPathsForDistro(id);
       setOutputPaths((prev) => ({
@@ -752,6 +912,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       localization.timezone,
       outputPathsTouched,
       proxy,
+      refreshVentoyTargets,
       runSpeedtestFor,
     ],
   );
@@ -895,6 +1056,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       if (patch.mode !== undefined) {
         outputModeTouchedRef.current = true;
       }
+      if (patch.mode === "ventoy_bundle") {
+        void refreshVentoyTargets(null);
+      }
       setOutputState((prev) => {
         if (patch.mode && patch.mode !== prev.mode) {
           setPipelineEvents([]);
@@ -912,8 +1076,18 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setBuildResult(null);
       setBuildError(null);
     },
-    [],
+    [refreshVentoyTargets],
   );
+
+  const setVentoyImagePath = useCallback((p: string | null) => {
+    if (isBusyRef.current) return;
+    setVentoyImagePathState(p);
+  }, []);
+
+  const setCopyIsoToVentoy = useCallback((v: boolean) => {
+    if (isBusyRef.current) return;
+    setCopyIsoToVentoyState(v);
+  }, []);
 
   const outputPath =
     output.mode === "usb_uefi" ? "" : outputPaths[output.mode];
@@ -967,12 +1141,18 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setWifiImporting(true);
     setWifiNote(null);
     try {
-      const detected = await gflApi.readCurrentWifi();
-      if (detected) {
-        setWifiState(detected);
+      const outcome = await gflApi.readCurrentWifiDetailed();
+      if (outcome.status === "imported") {
+        setWifiState(outcome.wifi);
         clearBackendError("network.wifi.ssid");
         clearBackendError("network.wifi.psk");
-        return detected;
+        return outcome.wifi;
+      }
+      if (outcome.status === "enterprise_unsupported") {
+        setWifiNote(
+          `${t.flashExtras.enterpriseWifiPrefix} "${outcome.ssid}" (${outcome.auth}) — ${t.flashExtras.enterpriseWifiDetail}`,
+        );
+        return null;
       }
       setWifiNote(t.step2.noActiveWifi);
       return null;
@@ -982,7 +1162,12 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     } finally {
       setWifiImporting(false);
     }
-  }, [clearBackendError, t.step2.noActiveWifi]);
+  }, [
+    clearBackendError,
+    t.flashExtras.enterpriseWifiDetail,
+    t.flashExtras.enterpriseWifiPrefix,
+    t.step2.noActiveWifi,
+  ]);
 
   const dismissRecipeBanner = useCallback(() => {
     setActiveRecipeBanner(null);
@@ -1225,6 +1410,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         usbDisks,
         isoInspection,
         skipLocalChecksum,
+        copyIsoToVentoy,
       },
       {
         displayName: v.displayName,
@@ -1248,6 +1434,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       },
     );
   }, [
+    copyIsoToVentoy,
     displayName,
     hostname,
     isoInspection,
@@ -1410,6 +1597,77 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [applyRecipe, catalog],
   );
 
+  const resetSavedPreferences = useCallback(() => {
+    if (isBusyRef.current) return;
+    clearSavedPreferences();
+    distroIdRef.current = "ubuntu-26.04-lts-desktop";
+    setDistroIdState("ubuntu-26.04-lts-desktop");
+    setSafetyModeState("interactive_storage");
+    setIncludeLiveEntryState(true);
+    setDisplayNameState("Alex Morgan");
+    setUsernameState("alex");
+    setUsernameTouched(false);
+    setPlainPasswordState("");
+    setHostnameState("alex-pc");
+    setHostnameTouched(false);
+    setPreferredAutoLogin(true);
+    const nextRegion = hostInfo?.region_profile ?? "global";
+    const nextTz = hostInfo?.timezone ?? "America/Los_Angeles";
+    setLocalizationState({
+      locale: hostInfo?.posix_locale ?? "en_US.UTF-8",
+      timezone: nextTz,
+      keyboard_layout: hostInfo?.keyboard_layout ?? "us",
+      keyboard_variant: hostInfo?.keyboard_variant ?? null,
+      region_profile: nextRegion,
+    });
+    setLocaleTouched(false);
+    setWifiState(null);
+    setWifiNote(null);
+    setProxyState(DEFAULT_PROXY);
+    const freshSw = materializeSoftwareSelection(
+      { preset_ids: ["everyday"], curated_ids: [], flatpak_ids: [] },
+      false,
+      nextRegion,
+      catalog,
+    );
+    setExperienceState({
+      ime_preset: defaultImeForRegion(nextRegion),
+      cjk_font_tuning: nextRegion !== "global",
+      auto_gpu_driver: true,
+      multimedia_codecs: true,
+      gaming_ready: freshSw.gamingReady,
+      windows_like_desktop: true,
+    });
+    setGamingReadyTouchedManually(false);
+    setSoftware(freshSw.software);
+    setSoftwareAttribution(freshSw.attribution);
+    setActiveRecipeBanner(null);
+    setPreservedAppsNotice([]);
+    setRegionPrunedNotice([]);
+    setTouchedFields({});
+    setSubmitAttempted(false);
+    setBackendErrors({});
+    setBuildError(null);
+    setBuildResult(null);
+    setPipelineEvents([]);
+    void runSpeedtestFor(
+      "ubuntu-26.04-lts-desktop",
+      nextRegion,
+      nextTz,
+      DEFAULT_PROXY,
+    );
+  }, [catalog, hostInfo, runSpeedtestFor]);
+
+  const cancelActiveBuild = useCallback(async () => {
+    if (!building || cancellingBuild) return;
+    setCancellingBuild(true);
+    try {
+      await gflApi.cancelBuild();
+    } catch {
+      // Ignore IPC error
+    }
+  }, [building, cancellingBuild]);
+
   const clearRestoreUsbStatus = useCallback(() => {
     setRestoreUsbError(null);
     setRestoreUsbResult(null);
@@ -1461,6 +1719,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     }
 
     setBuilding(true);
+    setCancellingBuild(false);
     setBuildError(null);
     setBuildResult(null);
     setBackendErrors({});
@@ -1483,6 +1742,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           expected_disk_size: selectedDisk?.size_bytes ?? null,
           expected_disk_serial: selectedDisk?.serial ?? null,
           skip_local_checksum: skipLocalChecksum,
+          ventoy_image_path:
+            intent.output.mode === "ventoy_bundle" ? ventoyImagePath : null,
+          copy_iso_to_ventoy:
+            intent.output.mode === "ventoy_bundle" ? copyIsoToVentoy : false,
         },
         (ev) => {
           setPipelineEvents((prev) => [...prev.slice(-29), ev]);
@@ -1508,15 +1771,20 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       }
     } finally {
       setBuilding(false);
+      setCancellingBuild(false);
+      void refreshIsoCache();
     }
   }, [
     buildMaterializedIntent,
+    copyIsoToVentoy,
     includeFixedUsb,
     outputPath,
     readiness.canBuild,
     readiness.issues,
+    refreshIsoCache,
     skipLocalChecksum,
     usbDisks,
+    ventoyImagePath,
   ]);
 
   const envValue = useMemo<EnvironmentContextValue>(
@@ -1593,11 +1861,16 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setOutput,
       outputPath,
       setOutputPath,
+      ventoyImagePath,
+      setVentoyImagePath,
+      copyIsoToVentoy,
+      setCopyIsoToVentoy,
       activeRecipeBanner,
       dismissRecipeBanner,
       applyRecipe,
       exportCurrentRecipe,
       importRecipeFromInput,
+      resetSavedPreferences,
       buildMaterializedIntent,
       buildPreviewIntent,
       touchedFields,
@@ -1615,6 +1888,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       buildPreviewIntent,
       clearAllSelectedApps,
       clearPendingFocus,
+      copyIsoToVentoy,
       dismissPreservedAppsNotice,
       dismissRecipeBanner,
       dismissRegionPrunedNotice,
@@ -1640,6 +1914,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       proxy,
       readiness,
       regionPrunedNotice,
+      resetSavedPreferences,
       safetyMode,
       section,
       selectedAppCount,
@@ -1651,8 +1926,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setIncludeLiveEntry,
       setLocalization,
       setOutput,
+      setCopyIsoToVentoy,
       setOutputPath,
       setPlainPassword,
+      setVentoyImagePath,
       setProxy,
       setSafetyMode,
       setUsername,
@@ -1667,6 +1944,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       touchedFields,
       username,
       usernameTouched,
+      ventoyImagePath,
       visibleFieldError,
       wifi,
     ],
@@ -1683,6 +1961,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setIncludeFixedUsb,
       usbDisks,
       refreshUsbDisks,
+      isoCache,
+      refreshIsoCache,
+      deleteCachedIsoFile,
+      ventoyTargets,
+      refreshVentoyTargets,
       isoInspection,
       setIsoInspection,
       inspectingIso,
@@ -1705,6 +1988,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       importWindowsWifi,
     }),
     [
+      deleteCachedIsoFile,
       flathubCategory,
       flathubQuery,
       flathubResults,
@@ -1714,11 +1998,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       inspectLocalIso,
       inspectingIso,
       invalidateIsoInspection,
+      isoCache,
       isoInspectError,
       isoInspection,
       knownFlatpaks,
       mirrors,
+      refreshIsoCache,
       refreshUsbDisks,
+      refreshVentoyTargets,
       registerFlatpakCards,
       setIncludeFixedUsb,
       setSkipLocalChecksum,
@@ -1728,6 +2015,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       speedtesting,
       triggerSpeedtest,
       usbDisks,
+      ventoyTargets,
       wifiImporting,
       wifiNote,
     ],
@@ -1736,6 +2024,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const buildValue = useMemo<BuildPipelineContextValue>(
     () => ({
       building,
+      cancellingBuild,
       restoringUsb,
       isBusy,
       pipelineEvents,
@@ -1745,12 +2034,15 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       restoreUsbResult,
       clearRestoreUsbStatus,
       restoreSelectedUsb,
+      cancelActiveBuild,
       startBuild,
     }),
     [
       buildError,
       buildResult,
       building,
+      cancelActiveBuild,
+      cancellingBuild,
       clearRestoreUsbStatus,
       isBusy,
       pipelineEvents,
