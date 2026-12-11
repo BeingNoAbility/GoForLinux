@@ -492,7 +492,7 @@ pub fn is_safe_url(u: &str) -> bool {
         }
         host_port
             .split_once(':')
-            .map(|(h, _)_| h)
+            .map(|(h, _)| h)
             .unwrap_or(host_port)
     };
     !host.is_empty()
