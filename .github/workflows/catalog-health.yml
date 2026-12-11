@@ -1,0 +1,47 @@
+name: Catalog Supply-Chain & Mirror Health
+
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - "catalog/**"
+      - "crates/gfl-catalog/**"
+      - "crates/gfl-cli/**"
+      - "crates/gfl-mirror/**"
+      - "crates/gfl-schema/**"
+  pull_request:
+    paths:
+      - "catalog/**"
+      - "crates/gfl-catalog/**"
+      - "crates/gfl-cli/**"
+      - "crates/gfl-mirror/**"
+      - "crates/gfl-schema/**"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-catalog:
+    name: Verify Catalog Schema, Minisign Signature & Live Endpoints
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run schema, mirror, catalog & CLI verification unit tests
+        run: cargo test -p gfl-schema -p gfl-mirror -p gfl-catalog -p gfl-cli
+
+      - name: Verify signed catalog & probe live mirror/checksum/package URLs
+        run: >-
+          cargo run -p gfl-cli -- verify-catalog
+          --catalog catalog/catalog.v1.json
+          --sig catalog/catalog.v1.json.minisig
+          --live
