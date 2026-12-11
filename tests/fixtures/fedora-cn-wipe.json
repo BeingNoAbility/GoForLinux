@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "target": {
+    "distro_id": "fedora-kde-45",
+    "safety_mode": "full_wipe_unattended"
+  },
+  "identity": {
+    "display_name": "Li Si",
+    "username": "lisi",
+    "password_sha512": "$6$GoForLinuxSalt1$rOSFkZBTX7k4.ssVoQE3FW2fg58Pfc.QY7fbcwIoUOQ35p3vDkb1PnByix4kGGmax3oj7EtbCZ1QKHnlo/oeC0",
+    "hostname": "lisi-pc"
+  },
+  "localization": {
+    "locale": "zh_CN.UTF-8",
+    "timezone": "Asia/Shanghai",
+    "keyboard_layout": "us",
+    "region_profile": "cn"
+  },
+  "mirrors": {
+    "iso": ["https://mirrors.tuna.tsinghua.edu.cn/fedora", "https://mirrors.ustc.edu.cn/fedora", "https://download.fedoraproject.org/pub/fedora/linux"],
+    "pkg": ["https://mirrors.tuna.tsinghua.edu.cn/fedora", "https://mirrors.ustc.edu.cn/fedora", "https://download.fedoraproject.org/pub/fedora/linux"],
+    "rpmfusion": ["https://mirrors.tuna.tsinghua.edu.cn/rpmfusion", "https://mirrors.ustc.edu.cn/rpmfusion", "https://download1.rpmfusion.org"],
+    "flathub": ["https://mirrors.ustc.edu.cn/flathub", "https://dl.flathub.org/repo"]
+  },
+  "experience": {
+    "ime_preset": "pinyin",
+    "cjk_font_tuning": true,
+    "auto_gpu_driver": true,
+    "multimedia_codecs": true,
+    "gaming_ready": false,
+    "windows_like_desktop": false
+  },
+  "software": {
+    "preset_ids": ["cn_daily"],
+    "flatpak_ids": []
+  },
+  "output": {
+    "mode": "virtual_usb_image"
+  }
+}

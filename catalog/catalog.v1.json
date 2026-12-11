@@ -1,0 +1,212 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-11T05:00:00Z",
+  "distros": [
+    {
+      "id": "ubuntu-26.04-lts-desktop",
+      "family": "ubuntu",
+      "adapter": "ubuntu-subiquity-v1",
+      "name": "Ubuntu 26.04 LTS",
+      "version": "26.04.1",
+      "codename": "resolute",
+      "arch": "amd64",
+      "scene_badge_i18n": {
+        "en": "Most Compatible · Rock-Solid Everyday Linux",
+        "zh-CN": "稳妥通用 · 硬件兼容性之王"
+      },
+      "summary_i18n": {
+        "en": "The best all-rounder for everyday work, coding and reviving older PCs, with 5 years of free security updates and the largest community.",
+        "zh-CN": "适合绝大多数办公、开发和老电脑翻新，5 年免费安全更新，社区与教程最全。"
+      },
+      "iso": {
+        "filename": "ubuntu-26.04.1-desktop-amd64.iso",
+        "size_bytes": 6482409472,
+        "sha256": "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f",
+        "checksum_url": "https://releases.ubuntu.com/26.04/SHA256SUMS",
+        "relative_path": "26.04/ubuntu-26.04.1-desktop-amd64.iso"
+      },
+      "pools": {
+        "iso": "ubuntu-releases",
+        "pkg": "ubuntu-archive",
+        "flathub": "flathub"
+      }
+    },
+    {
+      "id": "fedora-kde-45",
+      "family": "fedora",
+      "adapter": "fedora-anaconda-live-v1",
+      "name": "Fedora KDE Plasma Desktop 45",
+      "version": "45",
+      "arch": "x86_64",
+      "scene_badge_i18n": {
+        "en": "Windows-Like · Modern & Great for Gaming",
+        "zh-CN": "类 Windows 体验 · 现代清爽且适合游戏"
+      },
+      "summary_i18n": {
+        "en": "A familiar taskbar and start menu out of the box, fresh graphics drivers for gaming, and no Snap.",
+        "zh-CN": "开机就是熟悉的底部任务栏与开始菜单，图形驱动新、适合游戏，没有 Snap。"
+      },
+      "iso": {
+        "filename": "Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso",
+        "size_bytes": 3543603200,
+        "sha256": "79703d9f3b21a4f7873f2874ec129d6511cb00a08532d8f9b36daacaa96e97a5",
+        "checksum_url": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/KDE/x86_64/iso/Fedora-KDE-45-1.4-x86_64-CHECKSUM",
+        "relative_path": "releases/45/KDE/x86_64/iso/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"
+      },
+      "pools": {
+        "iso": "fedora",
+        "pkg": "fedora",
+        "rpmfusion": "rpmfusion",
+        "flathub": "flathub"
+      }
+    }
+  ],
+  "mirror_pools": {
+    "ubuntu-releases": {
+      "kind": "iso",
+      "probe_path": "26.04/SHA256SUMS",
+      "mirrors": [
+        { "id": "official", "name": "Ubuntu Releases (Official)", "regions": ["global"], "base_url": "https://releases.ubuntu.com", "official": true },
+        { "id": "mit", "name": "MIT (US East)", "regions": ["na", "sa", "global"], "base_url": "https://mirrors.mit.edu/ubuntu-releases" },
+        { "id": "fau", "name": "FAU Erlangen (Germany)", "regions": ["eu", "af", "global"], "base_url": "https://ftp.fau.de/ubuntu-releases" },
+        { "id": "riken", "name": "RIKEN (Japan)", "regions": ["apac", "jp", "kr", "oc"], "base_url": "https://ftp.riken.jp/Linux/ubuntu-releases" },
+        { "id": "tuna", "name": "Tsinghua TUNA (China)", "regions": ["cn"], "base_url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases" },
+        { "id": "ustc", "name": "USTC (China)", "regions": ["cn"], "base_url": "https://mirrors.ustc.edu.cn/ubuntu-releases" }
+      ]
+    },
+    "ubuntu-archive": {
+      "kind": "apt",
+      "probe_path": "dists/resolute/InRelease",
+      "mirrors": [
+        { "id": "official", "name": "Ubuntu Archive (Official)", "regions": ["global"], "base_url": "https://archive.ubuntu.com/ubuntu", "official": true },
+        { "id": "mit", "name": "MIT (US East)", "regions": ["na", "sa", "global"], "base_url": "https://mirrors.mit.edu/ubuntu" },
+        { "id": "fau", "name": "FAU Erlangen (Germany)", "regions": ["eu", "af", "global"], "base_url": "https://ftp.fau.de/ubuntu" },
+        { "id": "riken", "name": "RIKEN (Japan)", "regions": ["apac", "jp", "kr", "oc"], "base_url": "https://ftp.riken.jp/Linux/ubuntu" },
+        { "id": "tuna", "name": "Tsinghua TUNA (China)", "regions": ["cn"], "base_url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu" },
+        { "id": "ustc", "name": "USTC (China)", "regions": ["cn"], "base_url": "https://mirrors.ustc.edu.cn/ubuntu" }
+      ]
+    },
+    "fedora": {
+      "kind": "dnf",
+      "probe_path": "releases/45/Everything/x86_64/os/repodata/repomd.xml",
+      "mirrors": [
+        { "id": "official", "name": "Fedora MirrorManager (Official)", "regions": ["global"], "base_url": "https://download.fedoraproject.org/pub/fedora/linux", "official": true },
+        { "id": "mit", "name": "MIT (US East)", "regions": ["na", "sa", "global"], "base_url": "https://mirrors.mit.edu/fedora/linux" },
+        { "id": "fau", "name": "FAU Erlangen (Germany)", "regions": ["eu", "af", "global"], "base_url": "https://ftp.fau.de/fedora/linux" },
+        { "id": "riken", "name": "RIKEN (Japan)", "regions": ["apac", "jp", "kr", "oc"], "base_url": "https://ftp.riken.jp/Linux/fedora" },
+        { "id": "tuna", "name": "Tsinghua TUNA (China)", "regions": ["cn"], "base_url": "https://mirrors.tuna.tsinghua.edu.cn/fedora" },
+        { "id": "ustc", "name": "USTC (China)", "regions": ["cn"], "base_url": "https://mirrors.ustc.edu.cn/fedora" }
+      ]
+    },
+    "rpmfusion": {
+      "kind": "rpmfusion",
+      "probe_path": "free/fedora/rpmfusion-free-release-45.noarch.rpm",
+      "mirrors": [
+        { "id": "official", "name": "RPM Fusion (Official)", "regions": ["global"], "base_url": "https://download1.rpmfusion.org", "official": true },
+        { "id": "tuna", "name": "Tsinghua TUNA (China)", "regions": ["cn"], "base_url": "https://mirrors.tuna.tsinghua.edu.cn/rpmfusion" },
+        { "id": "ustc", "name": "USTC (China)", "regions": ["cn"], "base_url": "https://mirrors.ustc.edu.cn/rpmfusion" }
+      ]
+    },
+    "flathub": {
+      "kind": "flathub",
+      "probe_path": "summary.idx",
+      "mirrors": [
+        { "id": "official", "name": "Flathub (Official, Fastly CDN)", "regions": ["global", "na", "sa", "eu", "apac", "jp", "kr", "oc", "af"], "base_url": "https://dl.flathub.org/repo", "official": true },
+        { "id": "ustc", "name": "USTC (China)", "regions": ["cn"], "base_url": "https://mirrors.ustc.edu.cn/flathub" }
+      ]
+    }
+  },
+  "curated_presets": [
+    {
+      "id": "everyday",
+      "name_i18n": { "en": "Everyday Essentials", "zh-CN": "日常办公影音" },
+      "description_i18n": {
+        "en": "Browser, media player, office suite and a password manager.",
+        "zh-CN": "浏览器、播放器、办公套件与密码管理器。"
+      },
+      "regions": ["*"],
+      "curated_ids": ["chrome"],
+      "flatpak_ids": ["org.videolan.VLC", "org.libreoffice.LibreOffice", "com.bitwarden.desktop"]
+    },
+    {
+      "id": "gaming",
+      "name_i18n": { "en": "PC Gaming Ready", "zh-CN": "PC 游戏开箱套装" },
+      "description_i18n": {
+        "en": "Steam with Proton, Discord, Heroic (Epic/GOG), ProtonUp-Qt, GameMode, MangoHud and GPU drivers.",
+        "zh-CN": "Steam (Proton)、Discord、Heroic (Epic/GOG)、ProtonUp-Qt、GameMode、MangoHud 与显卡驱动。"
+      },
+      "regions": ["*"],
+      "enables_gaming_ready": true,
+      "curated_ids": ["steam"],
+      "flatpak_ids": ["com.discordapp.Discord", "com.heroicgameslauncher.hgl", "net.davidotek.pupgui2"]
+    },
+    {
+      "id": "creator",
+      "name_i18n": { "en": "Creator & Developer", "zh-CN": "创作与开发" },
+      "description_i18n": {
+        "en": "VS Code, OBS Studio, GIMP, Blender and Obsidian.",
+        "zh-CN": "VS Code、OBS Studio、GIMP、Blender 与 Obsidian。"
+      },
+      "regions": ["*"],
+      "curated_ids": ["vscode"],
+      "flatpak_ids": ["com.obsproject.Studio", "org.gimp.GIMP", "org.blender.Blender", "md.obsidian.Obsidian"]
+    },
+    {
+      "id": "cn_daily",
+      "name_i18n": { "en": "China Daily Pack", "zh-CN": "国内日常刚需" },
+      "description_i18n": {
+        "en": "WeChat, QQ and WPS Office.",
+        "zh-CN": "微信、QQ 与 WPS Office。"
+      },
+      "regions": ["cn"],
+      "curated_ids": ["wechat"],
+      "flatpak_ids": ["com.qq.QQ", "com.wps.Office"]
+    }
+  ],
+  "curated_apps": [
+    {
+      "id": "chrome",
+      "name": "Google Chrome",
+      "category": "browser",
+      "regions": ["*"],
+      "description_i18n": { "en": "Google's web browser (adds Google's official update repository).", "zh-CN": "Google 官方浏览器（自动添加官方更新源）。" },
+      "installers": {
+        "ubuntu": { "kind": "direct_deb", "url": "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb" },
+        "fedora": { "kind": "direct_rpm", "url": "https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm" }
+      }
+    },
+    {
+      "id": "vscode",
+      "name": "Visual Studio Code",
+      "category": "developer",
+      "regions": ["*"],
+      "description_i18n": { "en": "Microsoft's code editor (official package).", "zh-CN": "微软代码编辑器（官方安装包）。" },
+      "installers": {
+        "ubuntu": { "kind": "direct_deb", "url": "https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64" },
+        "fedora": { "kind": "direct_rpm", "url": "https://code.visualstudio.com/sha/download?build=stable&os=linux-rpm-x64" }
+      }
+    },
+    {
+      "id": "steam",
+      "name": "Steam",
+      "category": "gaming",
+      "regions": ["*"],
+      "description_i18n": { "en": "Valve's PC gaming platform with Proton for Windows games.", "zh-CN": "Valve 游戏平台，支持 Proton 运行 Windows 游戏。" },
+      "installers": {
+        "ubuntu": { "kind": "apt", "packages": ["steam-installer"] },
+        "fedora": { "kind": "dnf", "packages": ["steam"], "needs_rpmfusion": true }
+      }
+    },
+    {
+      "id": "wechat",
+      "name": "WeChat",
+      "category": "communication",
+      "regions": ["cn"],
+      "description_i18n": { "en": "Tencent's official native Linux client.", "zh-CN": "腾讯官方原生 Linux 客户端。" },
+      "installers": {
+        "ubuntu": { "kind": "direct_deb", "url": "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb" },
+        "fedora": { "kind": "direct_rpm", "url": "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.rpm" }
+      }
+    }
+  ]
+}

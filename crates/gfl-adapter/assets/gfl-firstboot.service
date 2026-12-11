@@ -1,0 +1,18 @@
+[Unit]
+Description=GoForLinux: finish app setup before the first login screen
+Documentation=https://github.com/goforlinux/goforlinux
+After=NetworkManager.service systemd-user-sessions.service plymouth-start.service
+Wants=NetworkManager.service
+Before=display-manager.service gdm.service sddm.service
+ConditionPathExists=!/var/lib/goforlinux/firstboot.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bash /usr/local/lib/goforlinux/provision.sh firstboot
+# Hard ceiling; provision.sh keeps its own softer budget (GFL_FIRSTBOOT_BUDGET).
+TimeoutStartSec=1200
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

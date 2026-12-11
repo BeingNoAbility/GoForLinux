@@ -1,0 +1,371 @@
+//! # gfl-download
+//!
+//! Downloads an official ISO from the fastest mirror, resuming partial files and switching
+//! to the next mirror when one fails, stalls or crawls. The SHA-256 is computed while
+//! streaming and must match a hash from the signed catalog or the **official** checksum
+//! file; mirrors are never trusted for integrity.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use gfl_schema::IsoSpec;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use tokio::io::AsyncWriteExt;
+
+#[derive(Debug, Error)]
+pub enum DownloadError {
+    #[error("no mirror could deliver the file: {0}")]
+    AllMirrorsFailed(String),
+    #[error("checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+    #[error("could not obtain the official checksum: {0}")]
+    Checksum(String),
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadOptions {
+    /// Abort a mirror if no bytes arrive for this long, and use it as the speed window.
+    pub stall_timeout: Duration,
+    /// Abort a mirror whose average speed over one window is below this (bytes/s).
+    pub min_speed_bps: u64,
+    /// Attempts per mirror before moving on (resumes between attempts).
+    pub attempts_per_mirror: usize,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            stall_timeout: Duration::from_secs(20),
+            min_speed_bps: 30 * 1024,
+            attempts_per_mirror: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DownloadEvent {
+    MirrorStarted { url: String, resume_from: u64 },
+    Progress { downloaded: u64, total: u64 },
+    MirrorFailed { url: String, reason: String },
+    Verified { sha256: String },
+}
+
+fn join_url(base: &str, rel: &str) -> String {
+    format!(
+        "{}/{}",
+        base.trim_end_matches('/'),
+        rel.trim_start_matches('/')
+    )
+}
+
+/// Extract the SHA-256 for `filename` from a GNU (`<hash> *name`) or BSD
+/// (`SHA256 (name) = <hash>`, used by Fedora `CHECKSUM`) checksum file.
+/// PGP clear-sign armour around the content is ignored.
+pub fn parse_checksum_file(text: &str, filename: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("SHA256 (") {
+            if let Some((name, hash)) = rest.split_once(") = ")
+                && name == filename
+                && is_sha256_hex(hash.trim())
+            {
+                return Some(hash.trim().to_ascii_lowercase());
+            }
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some(hash), Some(name)) = (parts.next(), parts.next()) {
+            let name = name.trim_start_matches('*');
+            if name == filename && is_sha256_hex(hash) {
+                return Some(hash.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The trusted SHA-256: pinned in the (signed) catalog, else fetched from the official host.
+pub async fn resolve_expected_sha256(
+    client: &reqwest::Client,
+    iso: &IsoSpec,
+) -> Result<String, DownloadError> {
+    if let Some(h) = &iso.sha256 {
+        if !is_sha256_hex(h) {
+            return Err(DownloadError::Checksum(format!(
+                "catalog hash `{h}` is not SHA-256"
+            )));
+        }
+        return Ok(h.to_ascii_lowercase());
+    }
+    let text = client
+        .get(&iso.checksum_url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| DownloadError::Checksum(e.to_string()))?
+        .text()
+        .await
+        .map_err(|e| DownloadError::Checksum(e.to_string()))?;
+    parse_checksum_file(&text, &iso.filename).ok_or_else(|| {
+        DownloadError::Checksum(format!(
+            "{} not listed in {}",
+            iso.filename, iso.checksum_url
+        ))
+    })
+}
+
+/// Stream a local file through SHA-256 (for user-supplied ISOs).
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+pub fn verify_local_iso(path: &Path, expected_sha256: &str) -> Result<(), DownloadError> {
+    let actual = sha256_file(path)?;
+    if actual.eq_ignore_ascii_case(expected_sha256) {
+        Ok(())
+    } else {
+        Err(DownloadError::ChecksumMismatch {
+            expected: expected_sha256.to_ascii_lowercase(),
+            actual,
+        })
+    }
+}
+
+enum AttemptError {
+    /// Keep the partial data and try again / next mirror.
+    Retryable(String),
+    /// Partial data is unusable (server ignored Range on a non-empty file etc.).
+    Restart(String),
+}
+
+/// Download `iso` to `dest`, trying `mirror_bases` in order (fastest first).
+///
+/// A `<dest>.part` file is resumed across attempts *and* across mirrors (all mirrors serve
+/// byte-identical files). The final file only appears at `dest` after the hash matches.
+pub async fn download_iso_with_fallback(
+    client: &reqwest::Client,
+    iso: &IsoSpec,
+    mirror_bases: &[String],
+    dest: &Path,
+    expected_sha256: &str,
+    opts: &DownloadOptions,
+    mut on_event: impl FnMut(DownloadEvent),
+) -> Result<PathBuf, DownloadError> {
+    if !is_sha256_hex(expected_sha256) {
+        return Err(DownloadError::Checksum(
+            "expected hash is not SHA-256".into(),
+        ));
+    }
+    if let Some(parent) = dest.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let part = dest.with_file_name(format!(
+        "{}.part",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download.iso")
+    ));
+    let mut failures: Vec<String> = Vec::new();
+
+    for base in mirror_bases {
+        let url = join_url(base, &iso.relative_path);
+        for _ in 0..opts.attempts_per_mirror.max(1) {
+            match attempt(client, &url, &part, iso.size_bytes, opts, &mut on_event).await {
+                Ok(()) => {
+                    let actual = tokio::task::spawn_blocking({
+                        let part = part.clone();
+                        move || sha256_file(&part)
+                    })
+                    .await
+                    .map_err(|e| std::io::Error::other(e.to_string()))??;
+                    if actual.eq_ignore_ascii_case(expected_sha256) {
+                        tokio::fs::rename(&part, dest).await?;
+                        on_event(DownloadEvent::Verified { sha256: actual });
+                        return Ok(dest.to_path_buf());
+                    }
+                    // Corrupt data from this mirror: discard everything and move on.
+                    let _ = tokio::fs::remove_file(&part).await;
+                    let reason = format!("checksum mismatch (got {actual})");
+                    on_event(DownloadEvent::MirrorFailed {
+                        url: url.clone(),
+                        reason: reason.clone(),
+                    });
+                    failures.push(format!("{url}: {reason}"));
+                    break;
+                }
+                Err(AttemptError::Retryable(reason)) => {
+                    on_event(DownloadEvent::MirrorFailed {
+                        url: url.clone(),
+                        reason: reason.clone(),
+                    });
+                    failures.push(format!("{url}: {reason}"));
+                }
+                Err(AttemptError::Restart(reason)) => {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    on_event(DownloadEvent::MirrorFailed {
+                        url: url.clone(),
+                        reason: reason.clone(),
+                    });
+                    failures.push(format!("{url}: {reason}"));
+                }
+            }
+        }
+    }
+    Err(DownloadError::AllMirrorsFailed(failures.join("; ")))
+}
+
+async fn attempt(
+    client: &reqwest::Client,
+    url: &str,
+    part: &Path,
+    expected_size: u64,
+    opts: &DownloadOptions,
+    on_event: &mut impl FnMut(DownloadEvent),
+) -> Result<(), AttemptError> {
+    let have = tokio::fs::metadata(part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if expected_size > 0 && have == expected_size {
+        return Ok(());
+    }
+    if expected_size > 0 && have > expected_size {
+        return Err(AttemptError::Restart(
+            "partial file larger than expected".into(),
+        ));
+    }
+    on_event(DownloadEvent::MirrorStarted {
+        url: url.to_string(),
+        resume_from: have,
+    });
+
+    let mut req = client.get(url);
+    if have > 0 {
+        req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+    }
+    let resp = tokio::time::timeout(opts.stall_timeout, req.send())
+        .await
+        .map_err(|_| AttemptError::Retryable("no response (timeout)".into()))?
+        .map_err(|e| AttemptError::Retryable(e.to_string()))?;
+
+    let status = resp.status().as_u16();
+    let mut offset = match (have, status) {
+        (0, 200) => 0,
+        (h, 206) if h > 0 => h,
+        (h, 200) if h > 0 => {
+            // Server ignored Range: restart the file from scratch with this response.
+            0
+        }
+        (_, code) => return Err(AttemptError::Retryable(format!("HTTP {code}"))),
+    };
+    let mut file = if offset == 0 {
+        tokio::fs::File::create(part).await
+    } else {
+        tokio::fs::OpenOptions::new().append(true).open(part).await
+    }
+    .map_err(|e| AttemptError::Retryable(e.to_string()))?;
+
+    let total = if expected_size > 0 {
+        expected_size
+    } else {
+        offset + resp.content_length().unwrap_or(0)
+    };
+    let mut stream = resp.bytes_stream();
+    let mut window_start = Instant::now();
+    let mut window_bytes: u64 = 0;
+    let mut last_report = Instant::now() - Duration::from_secs(1);
+
+    loop {
+        let next = tokio::time::timeout(opts.stall_timeout, stream.next())
+            .await
+            .map_err(|_| {
+                AttemptError::Retryable(format!("stalled for {:?}", opts.stall_timeout))
+            })?;
+        let Some(chunk) = next else { break };
+        let chunk = chunk.map_err(|e| AttemptError::Retryable(e.to_string()))?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| AttemptError::Retryable(e.to_string()))?;
+        offset += chunk.len() as u64;
+        window_bytes += chunk.len() as u64;
+        if expected_size > 0 && offset > expected_size {
+            return Err(AttemptError::Restart(
+                "received more bytes than expected".into(),
+            ));
+        }
+        let elapsed = window_start.elapsed();
+        if elapsed >= opts.stall_timeout {
+            let bps = (window_bytes as f64 / elapsed.as_secs_f64()) as u64;
+            if bps < opts.min_speed_bps {
+                file.flush().await.ok();
+                return Err(AttemptError::Retryable(format!("too slow ({bps} B/s)")));
+            }
+            window_start = Instant::now();
+            window_bytes = 0;
+        }
+        if last_report.elapsed() >= Duration::from_millis(200) {
+            on_event(DownloadEvent::Progress {
+                downloaded: offset,
+                total,
+            });
+            last_report = Instant::now();
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| AttemptError::Retryable(e.to_string()))?;
+    on_event(DownloadEvent::Progress {
+        downloaded: offset,
+        total,
+    });
+    if expected_size > 0 && offset != expected_size {
+        return Err(AttemptError::Retryable(format!(
+            "connection closed early ({offset}/{expected_size} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_gnu_and_bsd_checksums() {
+        let gnu = "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f *ubuntu-26.04.1-desktop-amd64.iso\n\
+                   cc8a95cde20f6ced61a322420de00f10cc3c90ced545daa46cb9c1a117f1d927 *ubuntu-26.04.1-live-server-amd64.iso\n";
+        assert_eq!(
+            parse_checksum_file(gnu, "ubuntu-26.04.1-desktop-amd64.iso").as_deref(),
+            Some("601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f")
+        );
+        let bsd = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\n\
+                   # Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso: 3543603200 bytes\n\
+                   SHA256 (Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso) = 79703d9f3b21a4f7873f2874ec129d6511cb00a08532d8f9b36daacaa96e97a5\n\
+                   -----BEGIN PGP SIGNATURE-----\n";
+        assert_eq!(
+            parse_checksum_file(bsd, "Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso").as_deref(),
+            Some("79703d9f3b21a4f7873f2874ec129d6511cb00a08532d8f9b36daacaa96e97a5")
+        );
+        assert_eq!(parse_checksum_file(gnu, "missing.iso"), None);
+    }
+}

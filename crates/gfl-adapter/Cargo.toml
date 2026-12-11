@@ -1,0 +1,19 @@
+[package]
+name = "gfl-adapter"
+description = "Distro adapters: translate a UserIntent into unattended-install manifests, GRUB menus and provisioning scripts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gfl-schema.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "gfl-schema"
+description = "GoForLinux shared data contracts: UserIntent, RemoteCatalog, payloads and validation."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+sha-crypt.workspace = true
+getrandom.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

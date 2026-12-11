@@ -1,0 +1,23 @@
+[package]
+name = "gfl-usb"
+description = "Pure-Rust ISO extraction, UEFI GPT/FAT32 image building, USB volume writing and VM/Ventoy exporters."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gfl-schema.workspace = true
+gfl-adapter.workspace = true
+hadris-iso.workspace = true
+hadris-io.workspace = true
+fatfs.workspace = true
+crc32fast.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+gpt.workspace = true
+tempfile.workspace = true
+serde_json.workspace = true

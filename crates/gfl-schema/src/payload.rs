@@ -1,0 +1,104 @@
+//! Distro-agnostic adapter output consumed by the USB writer and the exporters.
+
+use serde::{Deserialize, Serialize};
+
+/// A file that GoForLinux adds on top of the extracted official ISO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverlayFile {
+    /// Path relative to the medium root, forward slashes, no leading slash (e.g. `gfl/seed/user-data`).
+    pub path: String,
+    pub contents: Vec<u8>,
+    /// Hint for the Linux side (FAT32 has no permission bits; scripts are `chmod`ed on install).
+    pub executable: bool,
+}
+
+impl OverlayFile {
+    pub fn text(path: impl Into<String>, contents: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            contents: contents.into().into_bytes(),
+            executable: false,
+        }
+    }
+
+    pub fn script(path: impl Into<String>, contents: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            contents: contents.into().into_bytes(),
+            executable: true,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        std::str::from_utf8(&self.contents).ok()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BootEntryKind {
+    /// Pre-configured install that stops only at disk selection.
+    SafeInstall,
+    /// Plain live session, no changes to the machine.
+    TryLive,
+    /// Zero-touch install that erases the selected/largest disk.
+    FullWipe,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootEntry {
+    pub kind: BootEntryKind,
+    /// English-only title (UEFI firmware fonts rarely render CJK glyphs).
+    pub title: String,
+    /// Kernel arguments appended to the distro's base arguments.
+    pub extra_args: Vec<String>,
+}
+
+/// A GRUB menu description, rendered against the ISO's original `grub.cfg` at write time
+/// (so kernel/initrd paths and base arguments always match the actual ISO).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootMenu {
+    /// Which config files the signed GRUB reads (Ubuntu: `boot/grub/grub.cfg`;
+    /// Fedora: `EFI/BOOT/grub.cfg` and `boot/grub2/grub.cfg`).
+    pub grub_cfg_paths: Vec<String>,
+    pub timeout_secs: u32,
+    /// Fallback kernel path if it cannot be parsed from the original config.
+    pub default_kernel: String,
+    /// Fallback initrd path.
+    pub default_initrd: String,
+    /// Fallback kernel args before `---` (Ubuntu) / all args (Fedora).
+    pub default_base_args: Vec<String>,
+    /// Fallback args after the `---` separator (Ubuntu only; empty for Fedora).
+    pub default_post_args: Vec<String>,
+    /// Whether this distro uses the `---` separator convention.
+    pub uses_triple_dash: bool,
+    pub entries: Vec<BootEntry>,
+}
+
+/// Everything an adapter produces for one `UserIntent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedPayload {
+    pub adapter_id: String,
+    pub distro_id: String,
+    /// USB volume label (always [`crate::VOLUME_LABEL`] today).
+    pub volume_label: String,
+    /// Files placed on the USB medium (under `gfl/`).
+    pub overlay_files: Vec<OverlayFile>,
+    pub boot_menu: BootMenu,
+    /// Volume label for the tiny VM seed ISO (`CIDATA` for cloud-init, `OEMDRV` for Anaconda).
+    pub vm_seed_label: String,
+    /// Files placed at the root of the VM seed ISO.
+    pub vm_seed_files: Vec<OverlayFile>,
+    /// Kernel args a user must add when booting the official ISO with the VM seed attached.
+    pub vm_seed_kernel_args: Vec<String>,
+    /// `ventoy/ventoy.json` content for the Ventoy bundle export.
+    pub ventoy_json: String,
+    /// Files for the Ventoy bundle (relative to the Ventoy data partition root).
+    pub ventoy_files: Vec<OverlayFile>,
+}
+
+impl GeneratedPayload {
+    pub fn overlay(&self, path: &str) -> Option<&OverlayFile> {
+        self.overlay_files.iter().find(|f| f.path == path)
+    }
+}

@@ -1,0 +1,56 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/goforlinux/goforlinux"
+rust-version = "1.88"
+
+[workspace.dependencies]
+# Internal crates
+gfl-schema = { path = "crates/gfl-schema" }
+gfl-mirror = { path = "crates/gfl-mirror" }
+gfl-catalog = { path = "crates/gfl-catalog" }
+gfl-download = { path = "crates/gfl-download" }
+gfl-adapter = { path = "crates/gfl-adapter" }
+gfl-usb = { path = "crates/gfl-usb" }
+gfl-platform-win = { path = "crates/gfl-platform-win" }
+gfl-testkit = { path = "crates/gfl-testkit" }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+
+# Async + HTTP (rustls only: no OpenSSL dependency on Windows or Linux CI)
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "net", "sync"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2"] }
+
+# Crypto / integrity
+sha2 = "0.10"
+hex = "0.4"
+sha-crypt = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
+getrandom = "0.3"
+minisign-verify = "0.3"
+crc32fast = "1"
+
+# Storage formats (pure Rust, no external binaries)
+hadris-iso = "2.5"
+hadris-io = "2.5"
+fatfs = "0.3.6"
+
+# Errors / logging / CLI
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+
+# Dev / test only
+tempfile = "3"
+gpt = "4.1"
+minisign = "0.11"

@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "target": {
+    "distro_id": "ubuntu-26.04-lts-desktop",
+    "safety_mode": "full_wipe_unattended"
+  },
+  "identity": {
+    "display_name": "Zhang San",
+    "username": "zhangsan",
+    "password_sha512": "$6$GoForLinuxSalt1$rOSFkZBTX7k4.ssVoQE3FW2fg58Pfc.QY7fbcwIoUOQ35p3vDkb1PnByix4kGGmax3oj7EtbCZ1QKHnlo/oeC0",
+    "hostname": "zhangsan-pc"
+  },
+  "localization": {
+    "locale": "zh_CN.UTF-8",
+    "timezone": "Asia/Shanghai",
+    "keyboard_layout": "us",
+    "region_profile": "cn"
+  },
+  "network": {
+    "wifi": {
+      "ssid": "TP-LINK_5G",
+      "psk": "12345678abc",
+      "inherited_from_windows": true
+    },
+    "proxy": {
+      "mode": "manual",
+      "http_url": "http://192.168.1.2:7890",
+      "https_url": "http://192.168.1.2:7890",
+      "no_proxy": "localhost,127.0.0.1,::1,.cn"
+    }
+  },
+  "mirrors": {
+    "iso": ["https://mirrors.ustc.edu.cn/ubuntu-releases", "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases", "https://releases.ubuntu.com"],
+    "pkg": ["https://mirrors.ustc.edu.cn/ubuntu", "https://mirrors.tuna.tsinghua.edu.cn/ubuntu", "https://archive.ubuntu.com/ubuntu"],
+    "flathub": ["https://mirrors.ustc.edu.cn/flathub", "https://dl.flathub.org/repo"]
+  },
+  "experience": {
+    "ime_preset": "pinyin",
+    "cjk_font_tuning": true,
+    "auto_gpu_driver": true,
+    "multimedia_codecs": true,
+    "gaming_ready": false,
+    "windows_like_desktop": true
+  },
+  "software": {
+    "preset_ids": ["cn_daily"],
+    "curated_ids": [],
+    "flatpak_ids": ["org.videolan.VLC"]
+  },
+  "output": {
+    "mode": "virtual_usb_image"
+  }
+}

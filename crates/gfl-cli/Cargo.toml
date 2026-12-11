@@ -1,0 +1,27 @@
+[package]
+name = "gfl-cli"
+description = "Headless CLI for GoForLinux: mirror speedtest, Flathub search, payload generation, UEFI image building and VM/Ventoy export."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "gfl"
+path = "src/main.rs"
+
+[dependencies]
+gfl-schema.workspace = true
+gfl-mirror.workspace = true
+gfl-catalog.workspace = true
+gfl-download.workspace = true
+gfl-adapter.workspace = true
+gfl-usb.workspace = true
+gfl-platform-win.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,293 @@
+//! Distro-independent provisioning context: resolved mirrors and software, plus the
+//! files installed into the target system (`/usr/local/lib/goforlinux/...`).
+
+use gfl_schema::{
+    AppInstaller, DistroFamily, DistroSpec, ProxyMode, RegionProfile, RemoteCatalog,
+    ResolvedSoftware, UserIntent, region_tags,
+};
+
+use crate::AdapterError;
+use crate::nm::{NM_CONNECTION_PATH, render_wifi_keyfile};
+use crate::shell::EnvFile;
+
+pub const LIB_DIR: &str = "/usr/local/lib/goforlinux";
+
+pub const LIB_SH: &str = include_str!("../assets/lib.sh");
+pub const PROVISION_SH: &str = include_str!("../assets/provision.sh");
+pub const DISTRO_UBUNTU_SH: &str = include_str!("../assets/distro-ubuntu.sh");
+pub const DISTRO_FEDORA_SH: &str = include_str!("../assets/distro-fedora.sh");
+pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
+pub const FLATHUB_REPO: &str = include_str!("../assets/flathub.flatpakrepo");
+
+/// A file written into the installed system.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledFile {
+    /// Absolute path inside the target root.
+    pub path: String,
+    pub contents: Vec<u8>,
+    pub mode: u32,
+}
+
+impl InstalledFile {
+    fn new(path: impl Into<String>, contents: impl Into<Vec<u8>>, mode: u32) -> Self {
+        Self {
+            path: path.into(),
+            contents: contents.into(),
+            mode,
+        }
+    }
+
+    pub fn dir(&self) -> &str {
+        self.path
+            .rsplit_once('/')
+            .map(|(d, _)| d)
+            .filter(|d| !d.is_empty())
+            .unwrap_or("/")
+    }
+}
+
+/// Everything an adapter needs, resolved once.
+#[derive(Debug, Clone)]
+pub struct ProvisionContext {
+    pub intent: UserIntent,
+    pub distro: DistroSpec,
+    pub family: DistroFamily,
+    pub region_tags: Vec<String>,
+    pub pkg_mirrors: Vec<String>,
+    pub rpmfusion_mirrors: Vec<String>,
+    pub flathub_mirrors: Vec<String>,
+    pub software: ResolvedSoftware,
+}
+
+/// Use the speed-tested chain if present, else the catalog's regional order; always make
+/// sure the pool's official endpoint is the final fallback.
+fn chain(
+    catalog: &RemoteCatalog,
+    distro: &DistroSpec,
+    pool_id: &str,
+    tested: &[String],
+    tags: &[String],
+) -> Result<Vec<String>, AdapterError> {
+    let pool = catalog.pool(distro, pool_id)?;
+    let mut out: Vec<String> = if tested.is_empty() {
+        pool.default_order(tags)
+    } else {
+        tested
+            .iter()
+            .map(|u| u.trim_end_matches('/').to_string())
+            .collect()
+    };
+    if let Some(official) = pool.official()
+        && !out.contains(&official.base_url)
+    {
+        out.push(official.base_url.clone());
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|u| seen.insert(u.clone()));
+    Ok(out)
+}
+
+impl ProvisionContext {
+    pub fn build(
+        intent: &UserIntent,
+        distro: &DistroSpec,
+        catalog: &RemoteCatalog,
+    ) -> Result<Self, AdapterError> {
+        let tags = region_tags(
+            intent.localization.region_profile,
+            &intent.localization.timezone,
+        );
+        let m = &intent.mirrors;
+        let pkg_mirrors = chain(catalog, distro, &distro.pools.pkg, &m.pkg, &tags)?;
+        let flathub_mirrors = chain(catalog, distro, &distro.pools.flathub, &m.flathub, &tags)?;
+        let rpmfusion_mirrors = match &distro.pools.rpmfusion {
+            Some(p) => chain(catalog, distro, p, &m.rpmfusion, &tags)?,
+            None => Vec::new(),
+        };
+        let software = catalog.resolve_software(intent, distro.family)?;
+        Ok(Self {
+            intent: intent.clone(),
+            distro: distro.clone(),
+            family: distro.family,
+            region_tags: tags,
+            pkg_mirrors,
+            rpmfusion_mirrors,
+            flathub_mirrors,
+            software,
+        })
+    }
+
+    pub fn gaming(&self) -> bool {
+        self.software.gaming_ready || self.intent.experience.gaming_ready
+    }
+
+    /// `gfl.env`: the only file carrying user-specific values into the scripts.
+    pub fn render_env(&self) -> String {
+        let i = &self.intent;
+        let x = &i.experience;
+        let mut e = EnvFile::new(&format!(
+            "GoForLinux provisioning values (generated; sourced by provision.sh).\n\
+             distro: {} | region: {}",
+            self.distro.id,
+            i.localization.region_profile.as_str()
+        ));
+        e.var("GFL_VERSION", env!("CARGO_PKG_VERSION"))
+            .var(
+                "GFL_FAMILY",
+                match self.family {
+                    DistroFamily::Ubuntu => "ubuntu",
+                    DistroFamily::Fedora => "fedora",
+                },
+            )
+            .var("GFL_DISTRO_ID", &self.distro.id)
+            .var(
+                "GFL_UBUNTU_CODENAME",
+                self.distro.codename.as_deref().unwrap_or(""),
+            )
+            .var("GFL_FEDORA_VERSION", &self.distro.version)
+            .var("GFL_REGION", i.localization.region_profile.as_str())
+            .var("GFL_USERNAME", &i.identity.username)
+            .var("GFL_LOCALE", &i.localization.locale)
+            .var("GFL_KEYBOARD_LAYOUT", &i.localization.keyboard_layout)
+            .var(
+                "GFL_KEYBOARD_VARIANT",
+                i.localization.keyboard_variant.as_deref().unwrap_or(""),
+            )
+            .var("GFL_IME", x.ime_preset.as_str())
+            .flag("GFL_CJK_FONTS", x.cjk_font_tuning)
+            .flag("GFL_CODECS", x.multimedia_codecs)
+            .flag("GFL_AUTO_GPU", x.auto_gpu_driver)
+            .flag("GFL_GAMING", self.gaming())
+            .flag("GFL_WINDOWS_LIKE", x.windows_like_desktop)
+            .flag("GFL_AUTOLOGIN", i.identity.auto_login)
+            // Fedora: keep MirrorManager metalinks for global users (excellent geo-routing +
+            // metalink integrity); pin the tested chain where MirrorManager is unreliable.
+            .flag(
+                "GFL_DNF_OVERRIDE",
+                !matches!(i.localization.region_profile, RegionProfile::Global),
+            )
+            .array("GFL_PKG_MIRRORS", &self.pkg_mirrors)
+            .array("GFL_RPMFUSION_MIRRORS", &self.rpmfusion_mirrors)
+            .array("GFL_FLATHUB_MIRRORS", &self.flathub_mirrors);
+
+        let mut apt = Vec::new();
+        let mut dnf = Vec::new();
+        let mut dnf_rpmfusion = false;
+        let (mut ids, mut urls, mut shas) = (Vec::new(), Vec::new(), Vec::new());
+        for app in &self.software.native {
+            match &app.installer {
+                AppInstaller::Apt { packages } => apt.extend(packages.iter().cloned()),
+                AppInstaller::Dnf {
+                    packages,
+                    needs_rpmfusion,
+                } => {
+                    dnf.extend(packages.iter().cloned());
+                    dnf_rpmfusion |= *needs_rpmfusion;
+                }
+                AppInstaller::DirectDeb { url, sha256 }
+                | AppInstaller::DirectRpm { url, sha256 } => {
+                    ids.push(app.id.clone());
+                    urls.push(url.clone());
+                    shas.push(sha256.clone().unwrap_or_default());
+                }
+                AppInstaller::Flatpak { .. } => {}
+            }
+        }
+        e.array("GFL_APT_PACKAGES", &apt)
+            .array("GFL_DNF_PACKAGES", &dnf)
+            .flag("GFL_DNF_NEEDS_RPMFUSION", dnf_rpmfusion)
+            .array("GFL_DIRECT_IDS", &ids)
+            .array("GFL_DIRECT_URLS", &urls)
+            .array("GFL_DIRECT_SHA256", &shas)
+            .array("GFL_FLATPAKS", &self.software.flatpak_ids);
+
+        let p = &i.network.proxy;
+        let manual = p.mode == ProxyMode::Manual;
+        e.var(
+            "GFL_PROXY_HTTP",
+            if manual {
+                p.http_url.as_deref().unwrap_or("")
+            } else {
+                ""
+            },
+        )
+        .var(
+            "GFL_PROXY_HTTPS",
+            if manual {
+                p.https_url.as_deref().unwrap_or("")
+            } else {
+                ""
+            },
+        )
+        .var("GFL_NO_PROXY", &p.no_proxy)
+        .var("GFL_FIRSTBOOT_BUDGET", "900");
+        e.render()
+    }
+
+    /// Files written into the target system by every adapter.
+    pub fn installed_files(&self) -> Vec<InstalledFile> {
+        let distro_sh = match self.family {
+            DistroFamily::Ubuntu => ("distro-ubuntu.sh", DISTRO_UBUNTU_SH),
+            DistroFamily::Fedora => ("distro-fedora.sh", DISTRO_FEDORA_SH),
+        };
+        let mut files = vec![
+            InstalledFile::new(format!("{LIB_DIR}/gfl.env"), self.render_env(), 0o600),
+            InstalledFile::new(format!("{LIB_DIR}/lib.sh"), LIB_SH, 0o755),
+            InstalledFile::new(format!("{LIB_DIR}/provision.sh"), PROVISION_SH, 0o755),
+            InstalledFile::new(format!("{LIB_DIR}/{}", distro_sh.0), distro_sh.1, 0o755),
+            InstalledFile::new(
+                format!("{LIB_DIR}/gfl-firstboot.service"),
+                FIRSTBOOT_UNIT,
+                0o644,
+            ),
+            InstalledFile::new(
+                format!("{LIB_DIR}/flathub.flatpakrepo"),
+                FLATHUB_REPO,
+                0o644,
+            ),
+        ];
+        if let Some(w) = &self.intent.network.wifi {
+            files.push(InstalledFile::new(
+                NM_CONNECTION_PATH,
+                render_wifi_keyfile(w),
+                0o600,
+            ));
+        }
+        files
+    }
+
+    /// Short, stable identifier for this configuration (used for cloud-init instance-id).
+    pub fn config_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let json = serde_json::to_vec(&self.intent).unwrap_or_default();
+        hex::encode(&Sha256::digest(&json)[..6])
+    }
+
+    /// README placed on the medium next to the generated configs.
+    pub fn medium_readme(&self) -> String {
+        let wifi_note = if self.intent.network.wifi.is_some() {
+            "\nSECURITY NOTE: this USB stick contains your Wi-Fi password (inside the install\n\
+             configuration) so the new system can connect automatically. Re-format the stick\n\
+             or delete the gfl/ folder after installation if you lend it to someone.\n"
+        } else {
+            ""
+        };
+        format!(
+            "GoForLinux boot medium\n======================\n\n\
+             Distribution : {name} ({id})\n\
+             Created by   : GoForLinux {ver}\n\n\
+             Boot this USB stick in UEFI mode (F12 / F11 / F8 / Esc / F2 at power-on, depending\n\
+             on your PC brand) and pick one of the GoForLinux entries:\n\n\
+             * Safe Preconfigured Install - everything is automatic except choosing the disk.\n\
+             * Try Live Desktop           - test Linux without changing anything on this PC.\n\
+             * Full Unattended Wipe       - only present if you enabled it; ERASES THE DISK.\n\
+             {wifi_note}\n\
+             Files in this folder:\n\
+             - seed/, seed-wipe/ or ks-*.cfg : unattended installer configuration\n\
+             - intent.redacted.json         : your choices, with secrets removed (for support)\n",
+            name = self.distro.name,
+            id = self.distro.id,
+            ver = env!("CARGO_PKG_VERSION"),
+        )
+    }
+}

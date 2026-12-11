@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+
+# Large binary artifacts (never commit ISOs or disk images)
+*.iso
+*.img
+*.qcow2
+*.part
+*.fd
+
+# Local test outputs
+/tests/e2e-qemu/work/
+/out/
+.env

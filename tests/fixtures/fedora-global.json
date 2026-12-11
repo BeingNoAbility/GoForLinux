@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "target": {
+    "distro_id": "fedora-kde-45",
+    "safety_mode": "interactive_storage",
+    "include_live_entry": true
+  },
+  "identity": {
+    "display_name": "Sam O'Neil",
+    "username": "sam",
+    "password_sha512": "$6$GoForLinuxSalt1$rOSFkZBTX7k4.ssVoQE3FW2fg58Pfc.QY7fbcwIoUOQ35p3vDkb1PnByix4kGGmax3oj7EtbCZ1QKHnlo/oeC0",
+    "hostname": "sam-desktop"
+  },
+  "localization": {
+    "locale": "en_US.UTF-8",
+    "timezone": "America/Los_Angeles",
+    "keyboard_layout": "us",
+    "region_profile": "global"
+  },
+  "network": {
+    "wifi": {
+      "ssid": "CoffeeShop",
+      "psk": null,
+      "inherited_from_windows": false
+    }
+  },
+  "mirrors": {
+    "iso": ["https://mirrors.mit.edu/fedora/linux", "https://download.fedoraproject.org/pub/fedora/linux"],
+    "pkg": ["https://mirrors.mit.edu/fedora/linux", "https://download.fedoraproject.org/pub/fedora/linux"],
+    "rpmfusion": ["https://download1.rpmfusion.org"],
+    "flathub": ["https://dl.flathub.org/repo"]
+  },
+  "experience": {
+    "ime_preset": "none",
+    "auto_gpu_driver": true,
+    "multimedia_codecs": true,
+    "gaming_ready": true,
+    "windows_like_desktop": true
+  },
+  "software": {
+    "preset_ids": ["gaming", "everyday"],
+    "curated_ids": ["vscode"],
+    "flatpak_ids": ["com.obsproject.Studio"]
+  },
+  "output": {
+    "mode": "virtual_usb_image"
+  }
+}

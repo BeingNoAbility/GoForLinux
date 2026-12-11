@@ -1,0 +1,18 @@
+[package]
+name = "gfl-mirror"
+description = "Geo-aware concurrent mirror speed test and fallback-chain builder."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gfl-schema.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+futures.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+gfl-testkit.workspace = true
+tokio.workspace = true

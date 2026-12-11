@@ -1,0 +1,25 @@
+[package]
+name = "gfl-platform-win"
+description = "Windows USB disk enumeration/formatting and host locale/keyboard/timezone/Wi-Fi detection."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gfl-schema.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_WiFi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
