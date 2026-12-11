@@ -46,6 +46,18 @@ export const RESERVED_USERNAMES = new Set<string>([
   "flatpak",
 ]);
 
+export const MAX_SSH_AUTHORIZED_KEYS = 16;
+
+const ALLOWED_SSH_KEY_TYPES = new Set<string>([
+  "ssh-ed25519",
+  "ssh-rsa",
+  "ecdsa-sha2-nistp256",
+  "ecdsa-sha2-nistp384",
+  "ecdsa-sha2-nistp521",
+  "sk-ssh-ed25519@openssh.com",
+  "sk-ecdsa-sha2-nistp256@openssh.com",
+]);
+
 const USERNAME_RE = /^[a-z_][a-z0-9_-]{0,31}$/;
 const HOSTNAME_LABEL_RE = /^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
 const TIMEZONE_RE =
@@ -92,6 +104,47 @@ export function isValidWpaPassphrase(psk: string): boolean {
   }
   const bytes = utf8ByteLength(psk);
   return bytes >= 8 && bytes <= 63 && !hasControlChars(psk);
+}
+
+/**
+ * Mirror `gfl_schema::is_valid_ssh_public_key`: single-line OpenSSH key
+ * `<type> <base64>[ <comment>]` without `command="..."` option prefixes.
+ */
+export function isValidSshPublicKey(line: string): boolean {
+  const trimmed = line.trim();
+  const byteLen = utf8ByteLength(trimmed);
+  if (byteLen < 32 || byteLen > 4096 || hasControlChars(trimmed)) {
+    return false;
+  }
+  const firstSpace = trimmed.indexOf(" ");
+  if (firstSpace <= 0) return false;
+  const algo = trimmed.slice(0, firstSpace);
+  if (!ALLOWED_SSH_KEY_TYPES.has(algo)) return false;
+
+  const rest = trimmed.slice(firstSpace + 1).replace(/^ +/, "");
+  const secondSpace = rest.indexOf(" ");
+  const blob = secondSpace >= 0 ? rest.slice(0, secondSpace) : rest;
+  const comment =
+    secondSpace >= 0 ? rest.slice(secondSpace + 1).trim() : undefined;
+
+  if (blob.length < 16 || blob.length > 3800 || blob.length % 4 !== 0) {
+    return false;
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(blob)) {
+    return false;
+  }
+  if (comment !== undefined && [...comment].length > 128) {
+    return false;
+  }
+  return true;
+}
+
+export function parseSshAuthorizedKeysInput(raw: string): string[] {
+  if (!raw.trim()) return [];
+  return raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0 && !l.startsWith("#"));
 }
 
 /** Mirror `gfl_schema::is_valid_proxy_url` (`http`, `https`, `socks5`, `socks5h`, port 1..65535). */
@@ -184,6 +237,7 @@ export interface ValidationMessages {
   proxyEmpty: string;
   proxyInvalidUrl: (u: string) => string;
   noProxyInvalid: string;
+  sshKeyInvalid?: string;
 }
 
 export function validateStep2Fields(
@@ -196,6 +250,7 @@ export function validateStep2Fields(
     keyboardVariant: string | null;
     wifi: WifiConfig | null;
     proxy: ProxyConfig;
+    sshAuthorizedKeys?: string[];
   },
   msg: ValidationMessages,
 ): Record<string, string> {
@@ -226,6 +281,17 @@ export function validateStep2Fields(
 
   if (!isValidHostname(input.hostname.trim())) {
     errs["identity.hostname"] = msg.hostname;
+  }
+
+  if (input.sshAuthorizedKeys && input.sshAuthorizedKeys.length > 0) {
+    if (
+      input.sshAuthorizedKeys.length > MAX_SSH_AUTHORIZED_KEYS ||
+      !input.sshAuthorizedKeys.every((k) => isValidSshPublicKey(k))
+    ) {
+      errs["identity.ssh_authorized_keys"] =
+        msg.sshKeyInvalid ??
+        "Invalid OpenSSH public key (expected ssh-ed25519 / ecdsa / ssh-rsa single-line key)";
+    }
   }
 
   if (!isValidTimezone(input.timezone.trim())) {
@@ -328,6 +394,10 @@ export const FIELD_SECTION_MAP: Record<
     section: "account",
     domId: "gfl-input-hostname",
   },
+  "identity.ssh_authorized_keys": {
+    section: "account",
+    domId: "gfl-input-ssh-keys",
+  },
   "localization.timezone": {
     section: "account",
     domId: "gfl-input-timezone",
@@ -382,6 +452,7 @@ export function evaluateWorkbenchReadiness(
     isoInspection: IsoInspectResult | null;
     skipLocalChecksum: boolean;
     copyIsoToVentoy?: boolean;
+    sshAuthorizedKeys?: string[];
   },
   msg: ReadinessMessages,
 ): WorkbenchReadinessSummary {

@@ -568,3 +568,164 @@ test("Sprint 4.1: zero-secret preference persistence strips authenticated proxy 
   assert.equal(parsed.proxy?.http_url, null);
   assert.equal(parsed.proxy?.https_url, "http://10.0.0.2:8080");
 });
+
+import {
+  isValidSshPublicKey,
+  parseSshAuthorizedKeysInput,
+} from "../src/lib/validation.ts";
+
+test("Sprint 4.2: OpenSSH public key parser & strict option-injection rejection", () => {
+  const ed25519 =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI dev@workstation";
+  const skKey =
+    "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl yubikey";
+
+  assert.equal(isValidSshPublicKey(ed25519), true);
+  assert.equal(isValidSshPublicKey(skKey), true);
+  assert.equal(
+    isValidSshPublicKey(`command="rm -rf /" ${ed25519}`),
+    false,
+    "authorized_keys command option prefix must be rejected",
+  );
+  assert.equal(
+    isValidSshPublicKey("ssh-ed25519 not_valid_base64!!"),
+    false,
+    "malformed base64 payload must be rejected",
+  );
+
+  const parsed = parseSshAuthorizedKeysInput(
+    `# Laptop keys\n\n  ${ed25519}  \n# Comment line\n${skKey}\n`,
+  );
+  assert.deepEqual(parsed, [ed25519, skKey]);
+
+  const baseMsgs = {
+    displayName: "bad display name",
+    usernameFormat: "bad username",
+    usernameReserved: (u: string) => `reserved ${u}`,
+    passwordShort: "password too short",
+    hostname: "bad hostname",
+    timezone: "bad tz",
+    keyboardVariant: "bad variant",
+    wifiSsid: "bad ssid",
+    wifiPsk: "bad psk",
+    proxyEmpty: "empty proxy",
+    proxyInvalidUrl: (u: string) => `bad proxy ${u}`,
+    noProxyInvalid: "bad no_proxy",
+    sshKeyInvalid: "invalid ssh key",
+    passwordPending: "password pending",
+    usbTargetMissing: "usb missing",
+    outputPathMissing: "path missing",
+    localIsoMissing: "iso missing",
+    localIsoLayoutInvalid: "layout bad",
+    localIsoChecksumMismatch: "sha mismatch",
+  };
+
+  const badSshReadiness = evaluateWorkbenchReadiness(
+    {
+      displayName: "Alex",
+      username: "alex",
+      plainPassword: "strongpassword",
+      hostname: "alex-pc",
+      timezone: "Asia/Shanghai",
+      keyboardVariant: null,
+      wifi: null,
+      proxy: {
+        mode: "none",
+        http_url: null,
+        https_url: null,
+        no_proxy: "localhost",
+      },
+      output: {
+        mode: "vm_seed",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: null,
+      },
+      outputPath: "ubuntu-seed.iso",
+      usbDisks: [],
+      isoInspection: null,
+      skipLocalChecksum: false,
+      sshAuthorizedKeys: [`command="id" ${ed25519}`],
+    },
+    baseMsgs,
+  );
+  assert.equal(badSshReadiness.canBuild, false);
+  assert.equal(badSshReadiness.sectionStatus.account, "error");
+  assert.equal(badSshReadiness.issues[0].field, "identity.ssh_authorized_keys");
+});
+
+test("Sprint 4.2: GflRecipe preserves dev_toolchain while rejecting SSH/identity secrets", () => {
+  const withDev = validateRecipe(
+    {
+      schema_version: 1,
+      name: "CS101 Workstation",
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "cn",
+      experience: {
+        ime_preset: "pinyin",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        windows_like_desktop: false,
+        dev_toolchain: true,
+      },
+      software: {
+        preset_ids: [],
+        curated_ids: ["vscode"],
+        flatpak_ids: [],
+      },
+    },
+    CATALOG,
+  );
+  assert.equal(withDev.experience.dev_toolchain, true);
+
+  const shareUrl = `https://beingnoability.github.io/GoForLinux/${encodeRecipeShareHash(withDev)}`;
+  const roundtrip = decodeRecipeShareInput(shareUrl, CATALOG);
+  assert.equal(roundtrip.experience.dev_toolchain, true);
+  assert.equal(roundtrip.region_profile, "cn");
+
+  // Omitted/false dev_toolchain stays omitted on wire for backward compatibility
+  const withoutDev = validateRecipe(
+    {
+      schema_version: 1,
+      distro_id: "fedora-kde-45",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: true,
+        windows_like_desktop: true,
+        dev_toolchain: false,
+      },
+      software: {
+        preset_ids: [],
+        curated_ids: [],
+        flatpak_ids: [],
+      },
+    },
+    CATALOG,
+  );
+  assert.equal("dev_toolchain" in withoutDev.experience, false);
+
+  // Strict allowlist: SSH keys or sshd flags are rejected inside GflRecipe JSON
+  assert.throws(() =>
+    validateRecipe(
+      {
+        schema_version: 1,
+        distro_id: "ubuntu-26.04-lts-desktop",
+        include_live_entry: true,
+        region_profile: "global",
+        ssh_authorized_keys: [
+          "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI",
+        ],
+        experience: withoutDev.experience,
+        software: withoutDev.software,
+      },
+      CATALOG,
+    ),
+  );
+});
