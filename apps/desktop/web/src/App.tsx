@@ -1,30 +1,33 @@
-import { StepApps } from "./components/StepApps";
-import { StepFlash } from "./components/StepFlash";
-import { StepSetup } from "./components/StepSetup";
-import { StepSystem } from "./components/StepSystem";
-import { WizardShell } from "./components/WizardShell";
-import { WizardProvider, useWizard } from "./state/wizardStore";
+import { PanelAccount } from "./components/PanelAccount";
+import { PanelApps } from "./components/PanelApps";
+import { PanelFlash } from "./components/PanelFlash";
+import { PanelNetwork } from "./components/PanelNetwork";
+import { PanelSystem } from "./components/PanelSystem";
+import { WorkbenchShell } from "./components/WorkbenchShell";
+import { WizardProvider, useIntentConfig } from "./state/wizardStore";
 
-function ActiveWizardStep() {
-  const { step } = useWizard();
-  switch (step) {
-    case 0:
-      return <StepSystem />;
-    case 1:
-      return <StepSetup />;
-    case 2:
-      return <StepApps />;
-    case 3:
-      return <StepFlash />;
+function ActiveWorkbenchPanel() {
+  const { section } = useIntentConfig();
+  switch (section) {
+    case "system":
+      return <PanelSystem />;
+    case "account":
+      return <PanelAccount />;
+    case "network":
+      return <PanelNetwork />;
+    case "apps":
+      return <PanelApps />;
+    case "flash":
+      return <PanelFlash />;
   }
 }
 
 export function App() {
   return (
     <WizardProvider>
-      <WizardShell>
-        <ActiveWizardStep />
-      </WizardShell>
+      <WorkbenchShell>
+        <ActiveWorkbenchPanel />
+      </WorkbenchShell>
     </WizardProvider>
   );
 }
