@@ -1,0 +1,11 @@
+# Enforce LF line endings on every platform (including Windows with core.autocrlf=true).
+# This preserves byte-exact Ed25519 signatures over catalog/catalog.v1.json and prevents
+# CRLF (\r\n) corruption in Linux bash/systemd assets embedded via include_str! on Windows.
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.ico binary
+*.icns binary
+*.img binary
+*.iso binary

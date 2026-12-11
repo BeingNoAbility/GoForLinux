@@ -179,6 +179,11 @@ fn ubuntu_global_safe_user_data() {
     let cat = catalog();
     let ctx = ProvisionContext::build(&i, cat.distro(&i.target.distro_id).unwrap(), &cat).unwrap();
     for (idx, f) in ctx.installed_files().iter().enumerate() {
+        assert!(
+            !f.contents.contains(&b'\r'),
+            "Linux provisioning asset {} must never contain CR (\\r) bytes on any host OS",
+            f.path
+        );
         let name = staged_payload_filename(idx, f);
         let ov = p
             .overlay(&format!("{PAYLOAD_DIR}/{name}"))
