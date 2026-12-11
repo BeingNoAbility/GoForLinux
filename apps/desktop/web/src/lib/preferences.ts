@@ -1,0 +1,215 @@
+import type { UiLang } from "../i18n";
+import type {
+  ExperienceConfig,
+  LocalizationConfig,
+  ProxyConfig,
+  SoftwareSelection,
+} from "../types/gfl";
+
+export const PREFS_STORAGE_KEY = "gfl.workbench.prefs.v1";
+
+export interface SavedWorkbenchPreferences {
+  schema_version: 1;
+  uiLang?: UiLang;
+  distroId?: string;
+  includeLiveEntry?: boolean;
+  displayName?: string;
+  username?: string;
+  usernameTouched?: boolean;
+  hostname?: string;
+  hostnameTouched?: boolean;
+  preferredAutoLogin?: boolean;
+  localization?: LocalizationConfig;
+  experience?: ExperienceConfig;
+  software?: SoftwareSelection;
+  proxy?: ProxyConfig;
+}
+
+function urlContainsCredentials(url: string | null | undefined): boolean {
+  if (!url) return false;
+  const afterScheme = url.includes("://") ? url.split("://")[1] : url;
+  const authority = (afterScheme ?? "").split(/[/?#]/)[0] ?? "";
+  return authority.includes("@");
+}
+
+/**
+ * Strip any proxy URL carrying `user:pass@host` credentials before persisting to `localStorage`
+ * so zero secrets ever touch disk or browser storage.
+ */
+export function sanitizeProxyForStorage(proxy: ProxyConfig): ProxyConfig {
+  const cleanHttp = urlContainsCredentials(proxy.http_url)
+    ? null
+    : (proxy.http_url ?? null);
+  const cleanHttps = urlContainsCredentials(proxy.https_url)
+    ? null
+    : (proxy.https_url ?? null);
+  if (proxy.mode === "manual" && !cleanHttp && !cleanHttps) {
+    return {
+      mode: "none",
+      http_url: null,
+      https_url: null,
+      no_proxy: proxy.no_proxy || "localhost,127.0.0.1,::1",
+    };
+  }
+  return {
+    mode: proxy.mode,
+    http_url: cleanHttp,
+    https_url: cleanHttps,
+    no_proxy: proxy.no_proxy || "localhost,127.0.0.1,::1",
+  };
+}
+
+export function serializeWorkbenchPreferences(
+  prefs: Omit<SavedWorkbenchPreferences, "schema_version">,
+): string {
+  const payload: SavedWorkbenchPreferences = {
+    schema_version: 1,
+    uiLang: prefs.uiLang,
+    distroId: prefs.distroId,
+    includeLiveEntry: prefs.includeLiveEntry,
+    displayName: prefs.displayName,
+    username: prefs.username,
+    usernameTouched: prefs.usernameTouched,
+    hostname: prefs.hostname,
+    hostnameTouched: prefs.hostnameTouched,
+    preferredAutoLogin: prefs.preferredAutoLogin,
+    localization: prefs.localization,
+    experience: prefs.experience,
+    software: prefs.software
+      ? {
+          preset_ids: [],
+          curated_ids: [...prefs.software.curated_ids],
+          flatpak_ids: [...prefs.software.flatpak_ids],
+        }
+      : undefined,
+    proxy: prefs.proxy ? sanitizeProxyForStorage(prefs.proxy) : undefined,
+  };
+  return JSON.stringify(payload);
+}
+
+export function parseWorkbenchPreferences(
+  raw: string | null | undefined,
+): SavedWorkbenchPreferences | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || parsed.schema_version !== 1) {
+      return null;
+    }
+    const uiLang =
+      parsed.uiLang === "en" || parsed.uiLang === "zh-CN"
+        ? parsed.uiLang
+        : undefined;
+    const distroId =
+      typeof parsed.distroId === "string" && parsed.distroId.length <= 64
+        ? parsed.distroId
+        : undefined;
+    const displayName =
+      typeof parsed.displayName === "string" && parsed.displayName.length <= 64
+        ? parsed.displayName
+        : undefined;
+    const username =
+      typeof parsed.username === "string" && parsed.username.length <= 32
+        ? parsed.username
+        : undefined;
+    const hostname =
+      typeof parsed.hostname === "string" && parsed.hostname.length <= 64
+        ? parsed.hostname
+        : undefined;
+
+    const swRaw = parsed.software as Record<string, unknown> | undefined;
+    const software: SoftwareSelection | undefined =
+      swRaw &&
+      Array.isArray(swRaw.curated_ids) &&
+      Array.isArray(swRaw.flatpak_ids)
+        ? {
+            preset_ids: [],
+            curated_ids: swRaw.curated_ids
+              .filter((x): x is string => typeof x === "string")
+              .slice(0, 64),
+            flatpak_ids: swRaw.flatpak_ids
+              .filter((x): x is string => typeof x === "string")
+              .slice(0, 64),
+          }
+        : undefined;
+
+    const proxyRaw = parsed.proxy as ProxyConfig | undefined;
+    const proxy =
+      proxyRaw &&
+      (proxyRaw.mode === "none" || proxyRaw.mode === "manual") &&
+      typeof proxyRaw.no_proxy === "string"
+        ? sanitizeProxyForStorage(proxyRaw)
+        : undefined;
+
+    return {
+      schema_version: 1,
+      uiLang,
+      distroId,
+      includeLiveEntry:
+        typeof parsed.includeLiveEntry === "boolean"
+          ? parsed.includeLiveEntry
+          : undefined,
+      displayName,
+      username,
+      usernameTouched:
+        typeof parsed.usernameTouched === "boolean"
+          ? parsed.usernameTouched
+          : undefined,
+      hostname,
+      hostnameTouched:
+        typeof parsed.hostnameTouched === "boolean"
+          ? parsed.hostnameTouched
+          : undefined,
+      preferredAutoLogin:
+        typeof parsed.preferredAutoLogin === "boolean"
+          ? parsed.preferredAutoLogin
+          : undefined,
+      localization:
+        parsed.localization && typeof parsed.localization === "object"
+          ? (parsed.localization as LocalizationConfig)
+          : undefined,
+      experience:
+        parsed.experience && typeof parsed.experience === "object"
+          ? (parsed.experience as ExperienceConfig)
+          : undefined,
+      software,
+      proxy,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function loadSavedPreferences(): SavedWorkbenchPreferences | null {
+  if (typeof window === "undefined" || !window.localStorage) return null;
+  try {
+    return parseWorkbenchPreferences(
+      window.localStorage.getItem(PREFS_STORAGE_KEY),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function savePreferences(
+  prefs: Omit<SavedWorkbenchPreferences, "schema_version">,
+): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(
+      PREFS_STORAGE_KEY,
+      serializeWorkbenchPreferences(prefs),
+    );
+  } catch {
+    // Ignore storage quota / private-mode errors silently.
+  }
+}
+
+export function clearSavedPreferences(): void {
+  if (typeof window === "undefined" || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(PREFS_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors silently.
+  }
+}

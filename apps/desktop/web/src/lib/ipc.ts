@@ -8,6 +8,7 @@ import type {
   GflRecipe,
   HostInfoResponse,
   HostPreflightReport,
+  IsoCacheStatus,
   IsoInspectResult,
   PayloadPreview,
   PhysicalDisk,
@@ -19,7 +20,9 @@ import type {
   RestoredUsb,
   SpeedtestBundle,
   UserIntent,
+  VentoyTargetCandidate,
   WifiConfig,
+  WifiImportOutcome,
 } from "../types/gfl";
 import { mockBridge } from "./mockBridge";
 
@@ -51,9 +54,47 @@ export const gflApi = {
     return invoke<WifiConfig | null>("read_current_wifi");
   },
 
+  async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {
+    if (!isTauriRuntime()) return mockBridge.readCurrentWifiDetailed();
+    return invoke<WifiImportOutcome>("read_current_wifi_detailed");
+  },
+
   async listUsbDisks(includeFixedUsb: boolean): Promise<PhysicalDisk[]> {
     if (!isTauriRuntime()) return mockBridge.listUsbDisks(includeFixedUsb);
     return invoke<PhysicalDisk[]>("list_usb_disks", { includeFixedUsb });
+  },
+
+  async listIsoCache(): Promise<IsoCacheStatus> {
+    if (!isTauriRuntime()) return mockBridge.listIsoCache();
+    return invoke<IsoCacheStatus>("list_iso_cache");
+  },
+
+  async deleteCachedIso(filename: string): Promise<IsoCacheStatus> {
+    if (!isTauriRuntime()) return mockBridge.deleteCachedIso(filename);
+    return invoke<IsoCacheStatus>("delete_cached_iso", { filename });
+  },
+
+  async scanVentoyTargets(
+    distroId: string,
+    customDir?: string | null,
+  ): Promise<VentoyTargetCandidate[]> {
+    if (!isTauriRuntime()) {
+      return mockBridge.scanVentoyTargets(distroId, customDir);
+    }
+    return invoke<VentoyTargetCandidate[]>("scan_ventoy_targets", {
+      distroId,
+      customDir: customDir ?? null,
+    });
+  },
+
+  async openDiskManagement(): Promise<void> {
+    if (!isTauriRuntime()) return mockBridge.openDiskManagement();
+    return invoke<void>("open_disk_management");
+  },
+
+  async cancelBuild(): Promise<boolean> {
+    if (!isTauriRuntime()) return mockBridge.cancelBuild();
+    return invoke<boolean>("cancel_build");
   },
 
   async restoreUsbDisk(request: RestoreUsbRequest): Promise<RestoredUsb> {
@@ -179,7 +220,7 @@ export const gflApi = {
 
   async pickDirectory(): Promise<string | null> {
     if (!isTauriRuntime()) {
-      return "/tmp/ventoy-stick";
+      return "E:\\";
     }
     const picked = await open({
       multiple: false,

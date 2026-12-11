@@ -15,6 +15,7 @@ import {
   Loader2,
   MonitorCog,
   Rocket,
+  RotateCcw,
   Share2,
   ShieldAlert,
   ShieldCheck,
@@ -44,18 +45,39 @@ const SECTION_LIST: WorkbenchSection[] = [
   "flash",
 ];
 
+function formatEta(secs: number): string {
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
+function formatThroughputTelemetry(
+  speedBps?: number | null,
+  etaSecs?: number | null,
+): string | null {
+  const parts: string[] = [];
+  if (speedBps && speedBps > 0) {
+    parts.push(`${(speedBps / (1024 * 1024)).toFixed(1)} MB/s`);
+  }
+  if (etaSecs !== null && etaSecs !== undefined && etaSecs >= 0) {
+    parts.push(`ETA ${formatEta(etaSecs)}`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
 function summarizePipelineProgress(
   events: PipelineEvent[],
   t: Dictionary,
-): { label: string; pct: number } | null {
+): { label: string; pct: number; telemetry: string | null } | null {
   const last = events[events.length - 1];
   if (!last) return null;
   const p = t.step4.phases;
   switch (last.phase) {
     case "generating_payload":
-      return { label: p.generatingPayload, pct: 8 };
+      return { label: p.generatingPayload, pct: 8, telemetry: null };
     case "resolving_checksum":
-      return { label: p.resolvingChecksum, pct: 12 };
+      return { label: p.resolvingChecksum, pct: 12, telemetry: null };
     case "downloading_iso": {
       const pct =
         last.total_bytes > 0
@@ -64,16 +86,24 @@ function summarizePipelineProgress(
               Math.round((last.downloaded_bytes / last.total_bytes) * 50) + 12,
             )
           : 28;
-      return { label: p.downloadingIso.replace(/[:：]\s*$/, ""), pct };
+      return {
+        label: p.downloadingIso.replace(/[:：]\s*$/, ""),
+        pct,
+        telemetry: formatThroughputTelemetry(last.speed_bps, last.eta_secs),
+      };
     }
     case "mirror_switched":
-      return { label: p.mirrorSwitched, pct: 30 };
+      return { label: p.mirrorSwitched, pct: 30, telemetry: null };
     case "verifying_checksum":
-      return { label: p.verifyingChecksum, pct: 65 };
+      return { label: p.verifyingChecksum, pct: 65, telemetry: null };
     case "checksum_verified":
-      return { label: p.checksumVerified, pct: 70 };
+      return { label: p.checksumVerified, pct: 70, telemetry: null };
     case "formatting_usb":
-      return { label: p.formattingUsb.replace(/[:：]\s*$/, ""), pct: 76 };
+      return {
+        label: p.formattingUsb.replace(/[:：]\s*$/, ""),
+        pct: 76,
+        telemetry: null,
+      };
     case "writing_files": {
       const pct =
         last.bytes_total > 0
@@ -85,10 +115,11 @@ function summarizePipelineProgress(
       return {
         label: `${p.writingFiles} ${last.current_file || "grub.cfg"}`,
         pct,
+        telemetry: formatThroughputTelemetry(last.speed_bps, last.eta_secs),
       };
     }
     case "completed":
-      return { label: t.step4.doneTitle, pct: 100 };
+      return { label: t.step4.doneTitle, pct: 100, telemetry: null };
   }
 }
 
@@ -124,6 +155,11 @@ function SidebarBuildDockCard() {
             {pct}%
           </span>
         </div>
+        {info?.telemetry && !restoringUsb && (
+          <div className="text-[11px] font-mono tabular-nums text-zinc-400 truncate">
+            {info.telemetry}
+          </div>
+        )}
         <div className="w-full h-1.5 rounded-full bg-surface-3 overflow-hidden">
           <div
             className="h-full bg-emerald-400 transition-all duration-200"
@@ -197,6 +233,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     output,
     activeRecipeBanner,
     dismissRecipeBanner,
+    resetSavedPreferences,
     readiness,
   } = useIntentConfig();
   const { speedtest, speedtesting, usbDisks } = useDiagnostics();
@@ -405,7 +442,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               </button>
 
               {preflightDrawerOpen && (
-                <div className="rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs">
+                <div className="max-h-60 overflow-y-auto rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs select-text">
                   <div className="flex flex-wrap gap-1 text-[11px] font-mono text-zinc-300">
                     <span className="px-1.5 py-0.5 rounded bg-surface-3">
                       {hostPreflight.firmware === "uefi"
@@ -419,6 +456,26 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                         SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
                       </span>
                     )}
+                    {hostPreflight.boot_menu_hotkey && (
+                      <span
+                        title={`${t.flashExtras.bootHotkeyBadgePrefix} ${hostPreflight.boot_menu_hotkey}`}
+                        className="px-1.5 py-0.5 rounded bg-surface-3 text-emerald-300 truncate max-w-full"
+                      >
+                        {hostPreflight.system_manufacturer ?? "UEFI"} ·{" "}
+                        {hostPreflight.boot_menu_hotkey}
+                      </span>
+                    )}
+                    {typeof hostPreflight.max_internal_unallocated_bytes ===
+                      "number" && (
+                      <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
+                        {t.flashExtras.unallocatedBadgePrefix}{" "}
+                        {(
+                          hostPreflight.max_internal_unallocated_bytes /
+                          (1024 * 1024 * 1024)
+                        ).toFixed(1)}{" "}
+                        GiB
+                      </span>
+                    )}
                   </div>
                   {hostPreflight.gpus[0] && (
                     <div className="flex items-center gap-1.5 text-zinc-400 truncate">
@@ -430,12 +487,20 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   )}
                   {hostPreflight.advisories.map((adv) => {
                     const copy = t.preflight.advisoryCopy[adv.code];
+                    const titleText =
+                      uiLang === "en" && adv.title
+                        ? adv.title
+                        : (copy?.title ?? adv.title);
+                    const detailText =
+                      uiLang === "en" && adv.detail
+                        ? adv.detail
+                        : (copy?.detail ?? adv.detail);
                     return (
                       <div
                         key={adv.code}
-                        className="pt-1 border-t border-white/[0.06] text-zinc-300 leading-snug"
+                        className="pt-1.5 border-t border-white/[0.06] space-y-0.5 text-zinc-300 leading-snug"
                       >
-                        <span
+                        <div
                           className={`font-medium ${
                             adv.severity === "blocker"
                               ? "text-rose-300"
@@ -444,8 +509,13 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                                 : "text-emerald-300"
                           }`}
                         >
-                          • {copy?.title ?? adv.title}
-                        </span>
+                          • {titleText}
+                        </div>
+                        {detailText && (
+                          <p className="text-[11px] text-zinc-400 leading-relaxed pl-2.5">
+                            {detailText}
+                          </p>
+                        )}
                       </div>
                     );
                   })}
@@ -527,13 +597,13 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
           <SidebarBuildDockCard />
 
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => setRecipeModalOpen(true)}
               disabled={isBusy}
               title={t.recipes.button}
-              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+              className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
             >
               <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
               <span className="truncate">{t.recipes.button}</span>
@@ -543,7 +613,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               type="button"
               onClick={() => setPreviewOpen(true)}
               title={t.nav.previewConfig}
-              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+              className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
             >
               <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
               <span className="truncate">{t.nav.previewConfig}</span>
@@ -552,10 +622,22 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             <button
               type="button"
               onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
-              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+              title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
+              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer shrink-0"
             >
               <Languages className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              <span>{uiLang === "en" ? "中文" : "EN"}</span>
+              <span>{uiLang === "en" ? "中" : "EN"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={resetSavedPreferences}
+              disabled={isBusy}
+              title={t.workbench.status.resetPrefsTitle}
+              aria-label={t.workbench.status.resetPrefsTitle}
+              className="h-8 w-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
