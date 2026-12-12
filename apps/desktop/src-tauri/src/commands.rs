@@ -1213,6 +1213,92 @@ async fn acquire_verified_iso(
     }
 }
 
+struct OfflineCacheStageGuard(PathBuf);
+
+impl Drop for OfflineCacheStageGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn acquire_offline_cache_stage(
+    intent: &UserIntent,
+    cat: &RemoteCatalog,
+    http_client: &reqwest::Client,
+    iso_cache_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    on_event: &Channel<PipelineEvent>,
+) -> Result<(Option<PathBuf>, Option<OfflineCacheStageGuard>), String> {
+    if !intent.output.bundle_offline_packages {
+        return Ok((None, None));
+    }
+    if !intent_has_offline_bundle_targets(intent, cat).map_err(|e| e.to_string())? {
+        return Ok((None, None));
+    }
+    let cache_root = iso_cache_dir
+        .parent()
+        .unwrap_or(iso_cache_dir)
+        .join("offline-packages");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage_dir = std::env::temp_dir().join(format!(
+        "gfl-offline-stage-{}-{nanos:x}",
+        std::process::id(),
+    ));
+    let guard = OfflineCacheStageGuard(stage_dir.clone());
+    let ch = on_event.clone();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    prefetch_offline_bundle(
+        http_client,
+        intent,
+        cat,
+        &cache_root,
+        &stage_dir,
+        Some(cancel_flag.as_ref()),
+        |ev| match ev {
+            OfflineCacheEvent::ResolvingFlathubIndex { mirror_url } => {
+                let _ = ch.send(PipelineEvent::DownloadingOfflinePackages {
+                    label: format!("Flathub OSTree index ({mirror_url})"),
+                    item_index: 0,
+                    item_total: 1,
+                    downloaded_bytes: 0,
+                    total_bytes: 0,
+                });
+            }
+            OfflineCacheEvent::DownloadingAsset {
+                label,
+                item_index,
+                item_total,
+                bytes_done,
+                bytes_total,
+            } => {
+                if bytes_done == bytes_total
+                    || bytes_done == 0
+                    || last_emit.elapsed() >= Duration::from_millis(120)
+                {
+                    let _ = ch.send(PipelineEvent::DownloadingOfflinePackages {
+                        label,
+                        item_index,
+                        item_total,
+                        downloaded_bytes: bytes_done,
+                        total_bytes: bytes_total,
+                    });
+                    last_emit = Instant::now();
+                }
+            }
+            OfflineCacheEvent::Completed { .. } => {}
+        },
+    )
+    .await
+    .map_err(|e| match e {
+        gfl_download::DownloadError::Cancelled => BUILD_CANCELLED_MSG.to_string(),
+        other => other.to_string(),
+    })?;
+    Ok((Some(stage_dir), Some(guard)))
+}
+
 #[tauri::command]
 pub async fn execute_build(
     request: BuildRequest,
@@ -1393,7 +1479,7 @@ pub async fn execute_build(
         } else {
             format!(
                 "Exported Ventoy auto-install bundle ({} files)",
-                written.len()
+                total_files
             )
         };
         let result = BuildResult {

@@ -1,6 +1,6 @@
 [package]
 name = "goforlinux-desktop"
-version = "0.2.0"
+version = "0.3.0"
 description = "GoForLinux — Plain-English Linux Pre-Configured USB & VM Wizard"
 edition = "2024"
 license = "MIT"

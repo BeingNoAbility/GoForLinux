@@ -22,13 +22,13 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use crate::{
-    PhysicalDisk, PlatformError, StorageBus, check_disk_safety, disk_ids_match,
-    filter_safe_usb_disks, verify_disk_identity,
-};
+use crate::{PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
 
 #[cfg(target_os = "linux")]
-use crate::{DiskService, FormattedUsb, MountedVentoyVolume, RawUsbDevice, RestoredUsb};
+use crate::{
+    DiskService, FormattedUsb, MountedVentoyVolume, RawUsbDevice, RestoredUsb, check_disk_safety,
+    disk_ids_match, verify_disk_identity,
+};
 
 const ROOT_AND_LIVE_BACKING_MOUNTS: &[&str] = &[
     "/",

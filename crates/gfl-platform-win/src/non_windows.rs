@@ -1,15 +1,16 @@
 //! Unix host detection (`UnixHostInfoService`) and fallback `StubDiskService` for non-Linux/macOS
 //! Unix targets.
 
+#[cfg(not(target_os = "macos"))]
 use std::path::Path;
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use std::path::PathBuf;
 
 use gfl_schema::WifiConfig;
 
-use crate::mapping::{
-    evaluate_preflight_advisories_with_storage, infer_oem_boot_hotkey, windows_locale_to_posix,
-};
+#[cfg(not(target_os = "macos"))]
+use crate::mapping::infer_oem_boot_hotkey;
+use crate::mapping::{evaluate_preflight_advisories_with_storage, windows_locale_to_posix};
 use crate::{
     DetectedGpu, FirmwareMode, GpuVendor, HostDefaults, HostInfoService, HostPreflightReport,
     PlatformError,
@@ -192,7 +193,7 @@ fn detect_unix_xkb_layout() -> (String, Option<String>) {
 fn detect_unix_efi_and_secure_boot() -> (FirmwareMode, Option<bool>) {
     #[cfg(target_os = "macos")]
     {
-        return (FirmwareMode::Uefi, None);
+        (FirmwareMode::Uefi, None)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -275,10 +276,10 @@ fn detect_linux_pci_gpus() -> Vec<DetectedGpu> {
 fn detect_linux_dmi_oem_hotkey() -> (Option<String>, Option<String>) {
     #[cfg(target_os = "macos")]
     {
-        return (
+        (
             Some("Apple".to_string()),
             Some("Option (Alt) / Power Hold".to_string()),
-        );
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
