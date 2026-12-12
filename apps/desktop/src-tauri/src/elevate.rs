@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 /// Maximum JSON request size (8 MiB) accepted by `--gfl-helper flash-usb-raw`.
 const MAX_FLASH_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum byte length of the initial `ClientHello` authentication line (`<= 4096` bytes).
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 const MAX_CLIENT_HELLO_BYTES: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,14 +88,14 @@ enum HelperStreamMsg {
     Done(HelperEnvelope<FlashUsbOutcome>),
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 #[derive(Debug, PartialEq, Eq)]
 enum ValidatedStreamEvent {
     Progress(WriteProgress),
     Outcome(Result<FlashUsbOutcome, String>),
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 fn verify_client_hello_line(line_bytes: &[u8], expected_token: &str) -> bool {
     if line_bytes.len() > MAX_CLIENT_HELLO_BYTES {
         return false;
@@ -109,7 +109,7 @@ fn verify_client_hello_line(line_bytes: &[u8], expected_token: &str) -> bool {
     hello.token == expected_token
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 fn parse_validated_stream_line(
     line: &str,
     expected_token: &str,
@@ -175,6 +175,9 @@ pub fn is_valid_hex_128(s: &str) -> bool {
 pub fn is_valid_elev_pipe_name(s: &str) -> bool {
     s.strip_prefix(r"\\.\pipe\gfl-elev-")
         .is_some_and(is_valid_hex_128)
+        || s.strip_prefix("/tmp/gfl-elev-")
+            .and_then(|rest| rest.strip_suffix("/ipc.sock"))
+            .is_some_and(is_valid_hex_128)
 }
 
 fn parse_helper_flags(args: &[String]) -> Result<ParsedHelperFlags, &'static str> {
@@ -202,30 +205,39 @@ fn parse_helper_flags(args: &[String]) -> Result<ParsedHelperFlags, &'static str
     Ok(out)
 }
 
+#[cfg(windows)]
 fn open_pipe_client_anonymous(pipe_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // `security_qos_flags(0)` sets `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, preventing
-        // the pipe server from impersonating the elevated helper's token.
-        opts.security_qos_flags(0);
-    }
+    // `security_qos_flags(0)` sets `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, preventing
+    // the pipe server from impersonating the elevated helper's token.
+    opts.security_qos_flags(0);
     opts.open(pipe_path)
 }
 
+#[cfg(windows)]
 fn open_pipe_client_duplex_anonymous(pipe_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // `security_qos_flags(0)` sets `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS`, preventing
-        // the pipe server from impersonating the elevated helper's token.
-        opts.security_qos_flags(0);
-    }
+    opts.security_qos_flags(0);
     opts.open(pipe_path)
+}
+
+#[cfg(unix)]
+fn connect_unix_helper_socket(sock_path: &Path) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let parent = sock_path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing socket directory")
+    })?;
+    let meta = std::fs::symlink_metadata(parent)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing symlinked elevation socket directory",
+        ));
+    }
+    std::os::unix::net::UnixStream::connect(sock_path)
 }
 
 fn write_helper_output<T: Serialize>(pipe_path: &Path, token: &str, res: Result<T, String>) -> i32 {
@@ -248,13 +260,27 @@ fn write_helper_output<T: Serialize>(pipe_path: &Path, token: &str, res: Result<
     let Ok(bytes) = serde_json::to_vec(&env) else {
         return 2;
     };
-    let Ok(mut f) = open_pipe_client_anonymous(pipe_path) else {
-        return 2;
-    };
-    if f.write_all(&bytes).is_ok() && f.flush().is_ok() {
-        exit_code
-    } else {
-        2
+    #[cfg(windows)]
+    {
+        let Ok(mut f) = open_pipe_client_anonymous(pipe_path) else {
+            return 2;
+        };
+        if f.write_all(&bytes).is_ok() && f.flush().is_ok() {
+            exit_code
+        } else {
+            2
+        }
+    }
+    #[cfg(unix)]
+    {
+        let Ok(mut s) = connect_unix_helper_socket(pipe_path) else {
+            return 2;
+        };
+        if s.write_all(&bytes).is_ok() && s.flush().is_ok() {
+            exit_code
+        } else {
+            2
+        }
     }
 }
 
@@ -326,12 +352,11 @@ fn execute_raw_flash_job(
     })
 }
 
-fn run_flash_usb_raw_helper(pipe_path: &Path, token: &str) -> i32 {
-    let Ok(pipe_file) = open_pipe_client_duplex_anonymous(pipe_path) else {
-        return 2;
-    };
-
-    let mut writer = &pipe_file;
+fn run_flash_usb_raw_helper_stream<R: Read, W: Write>(
+    reader_src: R,
+    mut writer: W,
+    token: &str,
+) -> i32 {
     // Client-first authentication handshake: prove knowledge of `--token` BEFORE the parent
     // transmits `AuthenticatedFlashRequest` (which carries Wi-Fi PSK and proxy credentials).
     let Ok(mut hello_bytes) = serde_json::to_vec(&ClientHello {
@@ -346,13 +371,13 @@ fn run_flash_usb_raw_helper(pipe_path: &Path, token: &str) -> i32 {
 
     let mut req_line = String::new();
     {
-        let mut reader = BufReader::new((&pipe_file).take(MAX_FLASH_REQUEST_BYTES + 1));
+        let mut reader = BufReader::new(reader_src.take(MAX_FLASH_REQUEST_BYTES + 1));
         if reader.read_line(&mut req_line).is_err() {
             return 2;
         }
     }
 
-    let send_done = |w: &mut &std::fs::File, res: Result<FlashUsbOutcome, String>| -> i32 {
+    let send_done = |w: &mut W, res: Result<FlashUsbOutcome, String>| -> i32 {
         let (exit_code, env) = match res {
             Ok(data) => (
                 0,
@@ -422,6 +447,26 @@ fn run_flash_usb_raw_helper(pipe_path: &Path, token: &str) -> i32 {
     });
 
     send_done(&mut writer, res)
+}
+
+fn run_flash_usb_raw_helper(pipe_path: &Path, token: &str) -> i32 {
+    #[cfg(windows)]
+    {
+        let Ok(pipe_file) = open_pipe_client_duplex_anonymous(pipe_path) else {
+            return 2;
+        };
+        run_flash_usb_raw_helper_stream(&pipe_file, &pipe_file, token)
+    }
+    #[cfg(unix)]
+    {
+        let Ok(stream) = connect_unix_helper_socket(pipe_path) else {
+            return 2;
+        };
+        let Ok(writer) = stream.try_clone() else {
+            return 2;
+        };
+        run_flash_usb_raw_helper_stream(stream, writer, token)
+    }
 }
 
 fn run_helper_cli(args: &[String]) -> i32 {
@@ -511,17 +556,17 @@ fn run_helper_cli(args: &[String]) -> i32 {
 /// Read the active Wi-Fi profile with 802.1X Enterprise classification, requesting UAC elevation
 /// on Windows only when a personal WPA/WPA3 passphrase is DPAPI-protected.
 pub fn read_wifi_detailed_privileged() -> Result<WifiImportOutcome, String> {
-    match native_host_service().read_current_wifi_detailed() {
-        Ok(outcome) => return Ok(outcome),
-        Err(_err) => {
-            #[cfg(not(windows))]
-            {
-                return Err(_err.to_string());
-            }
-        }
+    #[cfg(not(windows))]
+    {
+        native_host_service()
+            .read_current_wifi_detailed()
+            .map_err(|e| e.to_string())
     }
     #[cfg(windows)]
     {
+        if let Ok(outcome) = native_host_service().read_current_wifi_detailed() {
+            return Ok(outcome);
+        }
         if is_current_process_elevated() {
             return native_host_service()
                 .read_current_wifi_detailed()
@@ -533,18 +578,17 @@ pub fn read_wifi_detailed_privileged() -> Result<WifiImportOutcome, String> {
 
 /// Read the active Wi-Fi profile, requesting UAC elevation on Windows only if needed.
 pub fn read_wifi_privileged() -> Result<Option<WifiConfig>, String> {
-    match native_host_service().read_current_wifi() {
-        Ok(Some(cfg)) => return Ok(Some(cfg)),
-        Ok(None) => return Ok(None),
-        Err(_err) => {
-            #[cfg(not(windows))]
-            {
-                return Err(_err.to_string());
-            }
-        }
+    #[cfg(not(windows))]
+    {
+        native_host_service()
+            .read_current_wifi()
+            .map_err(|e| e.to_string())
     }
     #[cfg(windows)]
     {
+        if let Ok(cfg) = native_host_service().read_current_wifi() {
+            return Ok(cfg);
+        }
         if is_current_process_elevated() {
             return native_host_service()
                 .read_current_wifi()
@@ -554,7 +598,7 @@ pub fn read_wifi_privileged() -> Result<Option<WifiConfig>, String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 fn build_disk_helper_args(
     subcmd: &str,
     disk_id: &str,
@@ -584,7 +628,23 @@ fn build_disk_helper_args(
     args
 }
 
-/// Format a physical USB stick as GPT + FAT32, requesting UAC elevation on Windows if needed.
+#[cfg(any(target_os = "linux", test))]
+fn should_fallback_to_pkexec_on_linux(err: &str) -> bool {
+    if err.contains("refused by safety guard")
+        || err.contains("NotAuthorized")
+        || err.contains("Dismissed")
+        || err.contains("Cannot open ISO")
+    {
+        return false;
+    }
+    err.contains("udisks2-dbus")
+        || err.contains("cannot connect to system D-Bus socket")
+        || err.contains("ServiceUnknown")
+        || err.contains("NameHasNoOwner")
+        || err.contains("org.freedesktop.UDisks2")
+}
+
+/// Format a physical USB stick as GPT + FAT32, requesting OS privilege elevation if needed.
 pub fn format_usb_privileged(
     disk_id: &str,
     label: &str,
@@ -613,7 +673,52 @@ pub fn format_usb_privileged(
         );
         invoke_elevated_helper(&args)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if is_unix_root() {
+            return format_usb_checked(
+                disk_id,
+                label,
+                allow_fixed_usb,
+                expected_size,
+                expected_serial,
+            );
+        }
+        let args = build_disk_helper_args(
+            "format-usb",
+            disk_id,
+            label,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+        );
+        invoke_unix_elevated_helper(&args)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match format_usb_checked(
+            disk_id,
+            label,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+        ) {
+            Ok(res) => Ok(res),
+            Err(err) if !is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
+                let args = build_disk_helper_args(
+                    "format-usb",
+                    disk_id,
+                    label,
+                    allow_fixed_usb,
+                    expected_size,
+                    expected_serial,
+                );
+                invoke_unix_elevated_helper(&args)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         format_usb_checked(
             disk_id,
@@ -626,7 +731,7 @@ pub fn format_usb_privileged(
 }
 
 /// Restore a physical USB stick back to a single full-capacity partition (`FAT32` or `exFAT`),
-/// requesting UAC elevation on Windows if needed.
+/// requesting UAC (Windows), Polkit/`UDisks2` or `pkexec` (Linux), or `osascript` (macOS) if needed.
 pub fn restore_usb_privileged(
     disk_id: &str,
     label: &str,
@@ -655,7 +760,52 @@ pub fn restore_usb_privileged(
         );
         invoke_elevated_helper(&args)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if is_unix_root() {
+            return restore_usb_checked(
+                disk_id,
+                label,
+                allow_fixed_usb,
+                expected_size,
+                expected_serial,
+            );
+        }
+        let args = build_disk_helper_args(
+            "restore-usb",
+            disk_id,
+            label,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+        );
+        invoke_unix_elevated_helper(&args)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match restore_usb_checked(
+            disk_id,
+            label,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+        ) {
+            Ok(res) => Ok(res),
+            Err(err) if !is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
+                let args = build_disk_helper_args(
+                    "restore-usb",
+                    disk_id,
+                    label,
+                    allow_fixed_usb,
+                    expected_size,
+                    expected_serial,
+                );
+                invoke_unix_elevated_helper(&args)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         restore_usb_checked(
             disk_id,
@@ -668,7 +818,8 @@ pub fn restore_usb_privileged(
 }
 
 /// Stream a bootable GPT + (`SingleFat32` or `DualEspIso9660`) image directly onto a verified
-/// physical USB drive, requesting UAC elevation on Windows over a duplex Named Pipe if needed.
+/// physical USB drive, requesting UAC (Windows), Polkit/`UDisks2` or `pkexec` (Linux), or
+/// `osascript` (macOS) over a client-first authenticated IPC channel if needed.
 pub fn flash_usb_raw_privileged(
     req: FlashUsbJob,
     on_progress: &mut dyn FnMut(WriteProgress),
@@ -680,7 +831,24 @@ pub fn flash_usb_raw_privileged(
         }
         invoke_elevated_flash_helper(req, on_progress)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if is_unix_root() {
+            return execute_raw_flash_job(&req, on_progress);
+        }
+        invoke_unix_elevated_flash_helper(req, on_progress)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match execute_raw_flash_job(&req, on_progress) {
+            Ok(res) => Ok(res),
+            Err(err) if !is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
+                invoke_unix_elevated_flash_helper(req, on_progress)
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         execute_raw_flash_job(&req, on_progress)
     }
@@ -1419,6 +1587,402 @@ fn invoke_elevated_flash_helper(
     }
 }
 
+pub fn quote_posix_shell_arg(arg: &str) -> Result<String, String> {
+    if arg.contains('\0') {
+        return Err("NUL byte prohibited in POSIX helper argument".into());
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn is_unix_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(unix)]
+struct UnixElevSocketGuard {
+    dir_path: PathBuf,
+    sock_path: PathBuf,
+    listener: std::os::unix::net::UnixListener,
+}
+
+#[cfg(unix)]
+impl UnixElevSocketGuard {
+    fn create_fresh() -> Result<(Self, String), String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+        let mut pipe_rand = [0u8; 16];
+        let mut tok_rand = [0u8; 16];
+        getrandom::fill(&mut pipe_rand).map_err(|e| format!("CSPRNG failed: {e}"))?;
+        getrandom::fill(&mut tok_rand).map_err(|e| format!("CSPRNG failed: {e}"))?;
+        let pipe_hex = hex::encode(pipe_rand);
+        let token = hex::encode(tok_rand);
+
+        let dir_path = PathBuf::from(format!("/tmp/gfl-elev-{pipe_hex}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir_path)
+            .map_err(|e| {
+                format!(
+                    "failed to create 0700 elevation directory `{}`: {e}",
+                    dir_path.display()
+                )
+            })?;
+
+        let sock_path = dir_path.join("ipc.sock");
+        let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_dir(&dir_path);
+                return Err(format!("failed to bind Unix elevation socket: {e}"));
+            }
+        };
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("failed to configure nonblocking elevation socket: {e}"))?;
+
+        Ok((
+            Self {
+                dir_path,
+                sock_path,
+                listener,
+            },
+            token,
+        ))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixElevSocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.sock_path);
+        let _ = std::fs::remove_dir(&self.dir_path);
+    }
+}
+
+#[cfg(unix)]
+fn spawn_unix_elevated_child(helper_args: &[String]) -> Result<std::process::Child, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate GoForLinux executable for elevation: {e}"))?;
+    let exe_str = exe
+        .to_str()
+        .ok_or_else(|| "executable path is not valid UTF-8".to_string())?;
+    let _ = exe_str;
+
+    let mut full_args = Vec::with_capacity(helper_args.len() + 1);
+    full_args.push("--gfl-helper".to_string());
+    full_args.extend_from_slice(helper_args);
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut quoted_parts = Vec::with_capacity(full_args.len() + 1);
+        quoted_parts.push(quote_posix_shell_arg(exe_str)?);
+        for a in &full_args {
+            quoted_parts.push(quote_posix_shell_arg(a)?);
+        }
+        let shell_cmd = quoted_parts.join(" ");
+        std::process::Command::new("/usr/bin/osascript")
+            .arg("-e")
+            .arg(
+                "on run argv
+do shell script (item 1 of argv) with administrator privileges
+end run",
+            )
+            .arg("--")
+            .arg(&shell_cmd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to launch macOS administrator dialog (osascript): {e}"))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::process::Command::new("pkexec")
+            .arg(&exe)
+            .args(&full_args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "failed to launch Polkit `pkexec` helper ({e}). Install `udisks2` or `polkit`, or run with `sudo`."
+                )
+            })
+    }
+}
+
+#[cfg(unix)]
+fn invoke_unix_elevated_helper<T: serde::de::DeserializeOwned>(
+    base_args: &[String],
+) -> Result<T, String> {
+    let (guard, token) = UnixElevSocketGuard::create_fresh()?;
+    let sock_str = guard
+        .sock_path
+        .to_str()
+        .ok_or_else(|| "invalid socket path".to_string())?
+        .to_string();
+
+    let mut helper_args = base_args.to_vec();
+    helper_args.push("--pipe".into());
+    helper_args.push(sock_str);
+    helper_args.push("--token".into());
+    helper_args.push(token.clone());
+
+    let mut child = spawn_unix_elevated_child(&helper_args)?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut accepted_payload: Option<Vec<u8>> = None;
+
+    while Instant::now() < deadline {
+        match guard.listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let mut buf = Vec::new();
+                if std::io::Read::by_ref(&mut stream)
+                    .take(MAX_FLASH_REQUEST_BYTES)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                    && let Ok(env) = serde_json::from_slice::<HelperEnvelope<T>>(&buf)
+                {
+                    match env {
+                        HelperEnvelope::Ok { token: t, data } if t == token => {
+                            let _ = child.wait();
+                            return Ok(data);
+                        }
+                        HelperEnvelope::Err { token: t, message } if t == token => {
+                            let _ = child.wait();
+                            return Err(message);
+                        }
+                        _ => {}
+                    }
+                }
+                accepted_payload = Some(buf);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Ok(Some(status)) = child.try_wait() {
+                    // Drain one final accept check in case child wrote and exited immediately.
+                    if let Ok((mut stream, _)) = guard.listener.accept() {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = Vec::new();
+                        let _ = std::io::Read::by_ref(&mut stream)
+                            .take(MAX_FLASH_REQUEST_BYTES)
+                            .read_to_end(&mut buf);
+                        if let Ok(env) = serde_json::from_slice::<HelperEnvelope<T>>(&buf) {
+                            match env {
+                                HelperEnvelope::Ok { token: t, data } if t == token => {
+                                    return Ok(data);
+                                }
+                                HelperEnvelope::Err { token: t, message } if t == token => {
+                                    return Err(message);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let mut stderr_txt = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        let _ = se.read_to_string(&mut stderr_txt);
+                    }
+                    if stderr_txt.contains("User canceled")
+                        || stderr_txt.contains("(-128)")
+                        || status.code() == Some(126)
+                    {
+                        return Err("Administrator authorization was cancelled.".into());
+                    }
+                    return Err(format!(
+                        "Elevated helper exited without completing request (status {status}): {}",
+                        stderr_txt.trim()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            Err(e) => return Err(format!("Unix elevation socket accept failed: {e}")),
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = accepted_payload;
+    Err("Elevated USB helper timed out.".into())
+}
+
+#[cfg(unix)]
+fn serve_unix_flash_handshake_once(
+    guard: &UnixElevSocketGuard,
+    token: &str,
+    req: &FlashUsbJob,
+    aborted: &std::sync::atomic::AtomicBool,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<Option<Result<FlashUsbOutcome, String>>, String> {
+    use std::sync::atomic::Ordering;
+
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    while !aborted.load(Ordering::SeqCst) && Instant::now() < deadline {
+        match guard.listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
+                let mut hello_buf = Vec::with_capacity(128);
+                let mut reader = BufReader::new(
+                    stream
+                        .try_clone()
+                        .map_err(|e| format!("failed to clone Unix elevation stream: {e}"))?,
+                );
+                {
+                    let mut bounded = (&mut reader).take((MAX_CLIENT_HELLO_BYTES + 1) as u64);
+                    if bounded.read_until(b'\n', &mut hello_buf).is_err() {
+                        continue;
+                    }
+                }
+                if !verify_client_hello_line(&hello_buf, token) {
+                    // Reject unauthenticated squatter without transmitting any job secrets!
+                    continue;
+                }
+
+                // Authenticated! Stream `AuthenticatedFlashRequest` and read NDJSON progress.
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(1800)));
+                let mut req_bytes = serde_json::to_vec(&AuthenticatedFlashRequest {
+                    token: token.to_string(),
+                    job: req.clone(),
+                })
+                .map_err(|e| e.to_string())?;
+                req_bytes.push(b'\n');
+                stream
+                    .write_all(&req_bytes)
+                    .and_then(|_| stream.flush())
+                    .map_err(|e| format!("failed to send flash job to elevated helper: {e}"))?;
+
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = reader
+                        .read_line(&mut line)
+                        .map_err(|e| format!("lost connection to elevated flash helper: {e}"))?;
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    match parse_validated_stream_line(&line, token)? {
+                        ValidatedStreamEvent::Progress(wp) => on_progress(wp),
+                        ValidatedStreamEvent::Outcome(res) => return Ok(Some(res)),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            Err(e) => return Err(format!("Unix elevation socket accept error: {e}")),
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn invoke_unix_elevated_flash_helper(
+    req: FlashUsbJob,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<FlashUsbOutcome, String> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, RecvTimeoutError};
+
+    let (guard, token) = UnixElevSocketGuard::create_fresh()?;
+    let sock_str = guard
+        .sock_path
+        .to_str()
+        .ok_or_else(|| "invalid socket path".to_string())?
+        .to_string();
+
+    let helper_args = vec![
+        "flash-usb-raw".to_string(),
+        "--pipe".to_string(),
+        sock_str,
+        "--token".to_string(),
+        token.clone(),
+    ];
+
+    let mut child = spawn_unix_elevated_child(&helper_args)?;
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_worker = Arc::clone(&aborted);
+    let (prog_tx, prog_rx) = mpsc::channel::<WriteProgress>();
+
+    let worker = std::thread::spawn(move || {
+        let res =
+            serve_unix_flash_handshake_once(&guard, &token, &req, &aborted_worker, &mut |wp| {
+                let _ = prog_tx.send(wp);
+            });
+        drop(guard);
+        res
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    let mut exit_status = None;
+    while Instant::now() < deadline {
+        match prog_rx.recv_timeout(Duration::from_millis(80)) {
+            Ok(wp) => on_progress(wp),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Ok(Some(st)) = child.try_wait() {
+                    exit_status = Some(st);
+                    // Allow worker thread a brief window to finish draining final `Done` frame.
+                    std::thread::sleep(Duration::from_millis(80));
+                    aborted.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+    }
+
+    while let Ok(wp) = prog_rx.try_recv() {
+        on_progress(wp);
+    }
+
+    aborted.store(true, Ordering::SeqCst);
+    if exit_status.is_none() {
+        exit_status = child.wait().ok();
+    }
+
+    let worker_out = worker
+        .join()
+        .map_err(|_| "Unix elevated flash worker thread panicked".to_string())??;
+
+    match worker_out {
+        Some(Ok(outcome)) => Ok(outcome),
+        Some(Err(msg)) => Err(msg),
+        None => {
+            let mut stderr_txt = String::new();
+            if let Some(mut se) = child.stderr.take() {
+                let _ = se.read_to_string(&mut stderr_txt);
+            }
+            if stderr_txt.contains("User canceled")
+                || stderr_txt.contains("(-128)")
+                || exit_status.and_then(|s| s.code()) == Some(126)
+            {
+                return Err("Administrator authorization was cancelled.".into());
+            }
+            Err(format!(
+                "Elevated flash helper exited before completing stream: {}",
+                stderr_txt.trim()
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1607,6 +2171,121 @@ mod tests {
         assert_eq!(
             parse_validated_stream_line(&done_err_line, tok).unwrap(),
             ValidatedStreamEvent::Outcome(Err("USB write failed".to_string()))
+        );
+    }
+
+    #[test]
+    fn posix_shell_quoting_and_unix_socket_pipe_validation() {
+        assert_eq!(
+            quote_posix_shell_arg("--gfl-helper").unwrap(),
+            "'--gfl-helper'"
+        );
+        assert_eq!(
+            quote_posix_shell_arg("/Applications/GoForLinux.app/Contents/MacOS/GoForLinux")
+                .unwrap(),
+            "'/Applications/GoForLinux.app/Contents/MacOS/GoForLinux'"
+        );
+        assert_eq!(
+            quote_posix_shell_arg("it's a 'quote'").unwrap(),
+            r#"'it'\''s a '\''quote'\'''"#
+        );
+        assert!(quote_posix_shell_arg("bad\0nul").is_err());
+
+        assert!(is_valid_elev_pipe_name(
+            "/tmp/gfl-elev-0123456789abcdef0123456789abcdef/ipc.sock"
+        ));
+        assert!(!is_valid_elev_pipe_name(
+            "/tmp/gfl-elev-0123456789abcdef0123456789abcdef/../ipc.sock"
+        ));
+        assert!(!is_valid_elev_pipe_name("/tmp/other/ipc.sock"));
+
+        assert!(should_fallback_to_pkexec_on_linux(
+            "command `udisks2-dbus` failed: cannot connect to system D-Bus socket `/run/dbus/system_bus_socket`"
+        ));
+        assert!(!should_fallback_to_pkexec_on_linux(
+            "disk `/dev/sda` refused by safety guard: cannot touch the physical disk hosting the operating system"
+        ));
+        assert!(!should_fallback_to_pkexec_on_linux(
+            "command `UDisks2.Block.OpenDevice` failed: org.freedesktop.UDisks2.Error.NotAuthorizedDismissed"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_domain_socket_flash_handshake_rejects_squatter_and_authenticates_valid_client() {
+        use std::sync::atomic::AtomicBool;
+
+        let (guard, token) = UnixElevSocketGuard::create_fresh().unwrap();
+        let sock_path = guard.sock_path.clone();
+        let dir_path = guard.dir_path.clone();
+        assert!(sock_path.to_str().unwrap().len() < 100);
+
+        let dummy_job = FlashUsbJob {
+            disk_id: "/dev/sdb".into(),
+            iso_path: PathBuf::from("/nonexistent/test-unix-ipc.iso"),
+            payload: GeneratedPayload {
+                adapter_id: "ubuntu-autoinstall".into(),
+                distro_id: "ubuntu-26.04-lts-desktop".into(),
+                volume_label: "GOFORLINUX".into(),
+                overlay_files: vec![],
+                boot_menu: gfl_schema::BootMenu {
+                    grub_cfg_paths: vec!["boot/grub/grub.cfg".into()],
+                    timeout_secs: 10,
+                    default_kernel: "/casper/vmlinuz".into(),
+                    default_initrd: "/casper/initrd".into(),
+                    default_base_args: vec![],
+                    default_post_args: vec![],
+                    uses_triple_dash: true,
+                    entries: vec![],
+                },
+                vm_seed_label: "CIDATA".into(),
+                vm_seed_files: vec![],
+                vm_seed_kernel_args: vec![],
+                ventoy_json: "{}".into(),
+                ventoy_files: vec![],
+            },
+            allow_fixed_usb: false,
+            expected_size: None,
+            expected_serial: None,
+            max_single_fat32_bytes: None,
+        };
+
+        let tok_for_client = token.clone();
+        let sock_for_client = sock_path.clone();
+        let client_thread = std::thread::spawn(move || {
+            // 1. Rogue squatter connects first with a bogus token — server must drop it without leaking job!
+            {
+                let mut rogue = std::os::unix::net::UnixStream::connect(&sock_for_client).unwrap();
+                rogue
+                    .write_all(br#"{"token":"00000000000000000000000000000000"}"#)
+                    .and_then(|_| rogue.write_all(b"\n"))
+                    .unwrap();
+                let mut leaked = Vec::new();
+                let _ = rogue.read_to_end(&mut leaked);
+                assert!(
+                    leaked.is_empty(),
+                    "server must never transmit secrets to unauthenticated squatter!"
+                );
+            }
+
+            // 2. Real helper connects with valid CSPRNG token and runs full protocol.
+            let code = run_flash_usb_raw_helper(&sock_for_client, &tok_for_client);
+            assert_eq!(code, 1); // ISO preflight fails cleanly and returns authenticated Err envelope
+        });
+
+        let aborted = AtomicBool::new(false);
+        let outcome =
+            serve_unix_flash_handshake_once(&guard, &token, &dummy_job, &aborted, &mut |_| {})
+                .unwrap()
+                .expect("expected authenticated helper outcome");
+        let err_msg = outcome.unwrap_err();
+        assert!(err_msg.contains("Cannot open ISO"), "{err_msg}");
+
+        client_thread.join().unwrap();
+        drop(guard);
+        assert!(
+            !dir_path.exists(),
+            "0700 elevation socket directory must be cleaned up on drop"
         );
     }
 }
