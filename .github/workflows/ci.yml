@@ -182,14 +182,15 @@ jobs:
       - name: Run workspace unit & integration tests on Windows
         shell: pwsh
         run: |
-          $log = Join-Path $RUNNER_TEMP "cargo-test.log"
-          $env:CARGO_TERM_COLOR = "never"; cmd /c "cargo test --workspace > `"$log`" 2>&1"
+          $ErrorActionPreference = "Continue"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $env:CARGO_TERM_COLOR = "never"
+          $out = & cargo test --workspace 2>&1
           $code = $LASTEXITCODE
-          Get-Content $log
+          $out | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {
-            $lines = Select-String -Path $log -Pattern "FAILED|panicked at|assertion|error\[" -Context 2,2 |
-              ForEach-Object { $_.ToString() } | Select-Object -Last 25
-            $msg = ($lines -join " | ") -replace "[`r`n]+", " ; "
+            $hits = @($out | ForEach-Object { "$_" } | Where-Object { $_ -match 'FAILED|panicked at|assertion|error\[' }) | Select-Object -Last 25
+            $msg = ($hits -join " ; ") -replace "[`r`n]+", " "
             Write-Host "::error title=cargo test failed (Windows)::$msg"
             exit $code
           }

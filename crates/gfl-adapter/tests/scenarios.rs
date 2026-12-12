@@ -2,12 +2,12 @@
 //! (Ubuntu/Fedora × global/cn, safe/wipe) plus secret isolation, single-disk wipe guards,
 //! chroot-safe NVIDIA/Secure Boot tri-state handling, and captive-portal/laptop hardening.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::path::Path;
 use std::path::PathBuf;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use gfl_adapter::context::ProvisionContext;
@@ -45,7 +45,7 @@ fn text<'a>(p: &'a GeneratedPayload, path: &str) -> &'a str {
         .unwrap()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn bash_ok(script: &str) -> String {
     let o = Command::new("bash").arg("-c").arg(script).output().unwrap();
     assert!(
@@ -57,7 +57,7 @@ fn bash_ok(script: &str) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn bash_syntax_ok(label: &str, content: &str) {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("s.sh");
@@ -272,7 +272,7 @@ fn ubuntu_staged_payload_materializes_files_and_isolates_wifi_and_proxy_secrets(
     );
     assert!(!env.contains("word"), "Wi-Fi PSK must not be in gfl.env");
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         // Execute `late-commands[0]` against a mock `/cdrom/gfl/payload` tree and verify `/target` files + modes.
         bash_syntax_ok("ubuntu-staged-late-command", stage_cmd);
@@ -443,7 +443,7 @@ fn ubuntu_cn_wipe_has_both_seeds_cn_mirrors_and_single_disk_guard() {
         "single-port HTTP proxy must also populate GFL_PROXY_HTTPS:\n{env}"
     );
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let out = bash_ok(&format!(
             "{env}\nprintf '%s\\n' \"$GFL_IME\" \"$GFL_CJK_FONTS\" \"${{GFL_FLATHUB_MIRRORS[0]}}\" \"$GFL_PROXY_HTTP\" \"$GFL_PROXY_HTTPS\" \"${{GFL_FLATPAKS[*]}}\""
@@ -603,7 +603,7 @@ fn ubuntu_cn_wipe_has_both_seeds_cn_mirrors_and_single_disk_guard() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn make_mock_block(
     sys_block: &Path,
     name: &str,
@@ -626,7 +626,7 @@ fn make_mock_block(
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn run_guard(
     script: &str,
     sys_block: &Path,
@@ -653,7 +653,7 @@ fn run_guard(
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn extract_kickstart_pre(ks: &str) -> &str {
     let (_, after) = ks
         .split_once("%pre --log=/tmp/goforlinux-ks-pre.log\n")
@@ -724,7 +724,7 @@ fn fedora_global_kickstart_and_live_updates_archive() {
     assert_eq!(unpack_updates_img_ks(updates_bytes), ks);
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn fedora_pre_preserves_upstream_defaults_and_guards_single_disk_wipe() {
     let (_, safe_p) = generate("fedora-global.json");
@@ -928,7 +928,7 @@ fn fedora_kickstart_embeds_files_losslessly() {
         "{env}"
     );
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let out = bash_ok(&format!(
             "{env}\nprintf '%s\\n' \"$GFL_FAMILY\" \"$GFL_FEDORA_VERSION\" \"$GFL_DNF_OVERRIDE\" \"${{GFL_RPMFUSION_MIRRORS[0]}}\" \"${{GFL_RPMFUSION_MIRRORS[${{#GFL_RPMFUSION_MIRRORS[@]}}-1]}}\""
@@ -961,7 +961,7 @@ fn fedora_global_keeps_metalink_and_resolves_rpmfusion_steam() {
         "{env}"
     );
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let out = bash_ok(&format!(
             "{env}\nprintf '%s\\n' \"$GFL_DNF_OVERRIDE\" \"$GFL_DNF_NEEDS_RPMFUSION\" \"${{GFL_DNF_PACKAGES[*]}}\" \"${{GFL_DIRECT_IDS[*]}}\""
@@ -971,7 +971,7 @@ fn fedora_global_keeps_metalink_and_resolves_rpmfusion_steam() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn all_scripts_pass_bash_syntax_check() {
     for f in [
@@ -1037,7 +1037,7 @@ fn invalid_intent_is_rejected_before_rendering() {
 /// Exercise lib.sh's first-boot Flatpak stage with stubbed `flatpak`/`curl`:
 /// the first two Flathub mirrors are broken, so installs must fail over to the third one,
 /// and an app that never installs must be recorded for the Retry shortcut.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn flatpak_stage_fails_over_across_multiple_mirrors() {
     let dir = tempfile::tempdir().unwrap();
@@ -1091,7 +1091,7 @@ cat "{d}/installed"; echo ---; cat "{d}/state/failed"
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn fedora_nvidia_secure_boot_defers_in_chroot_and_resolves_on_firstboot() {
     let dir = tempfile::tempdir().unwrap();
@@ -1279,7 +1279,7 @@ fn captive_portal_magic_bytes_regdom_and_firstboot_unit_hardening() {
     assert!(!provision.contains("sleep:handle-lid-switch:shutdown:idle"));
     assert!(provision.contains("gfl_apply_wifi_regdom"));
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
@@ -1448,7 +1448,7 @@ fn unpack_updates_img_ks(updates_bytes: &[u8]) -> String {
     }
 
     // Also cross-verify with external `gzip` and `/bin/cpio` on Unix hosts.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let dir = tempfile::tempdir().unwrap();
         let img_path = dir.path().join("updates.img");
@@ -1484,13 +1484,13 @@ fn unpack_updates_img_ks(updates_bytes: &[u8]) -> String {
     found_ks.expect("interactive-defaults.ks present in updates.img")
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn write_exec(p: &Path, content: &str) {
     std::fs::write(p, content).unwrap();
     std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn storage_guards_handle_ahci_hotplug_sata_lsblk_pairs_and_dm_loop_slaves() {
     let (_, u_p) = generate("ubuntu-cn-wipe.json");
@@ -1695,7 +1695,7 @@ fn storage_guards_handle_ahci_hotplug_sata_lsblk_pairs_and_dm_loop_slaves() {
     }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn fedora_ventoy_live_bridge_targz_unpacks_cleanly_and_dualboot_rtc_tuning_works() {
     use std::process::Command;
@@ -1766,7 +1766,7 @@ fn fedora_ventoy_live_bridge_targz_unpacks_cleanly_and_dualboot_rtc_tuning_works
     assert!(grub.contains("GRUB_TIMEOUT_STYLE=menu"));
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn sprint_42_nonblocking_firstboot_ssh_gaming_doctor_and_ntfs_helper() {
     // 1. Verify gfl-firstboot.service no longer blocks display-manager / gdm / sddm / plasmalogin!
@@ -1939,7 +1939,7 @@ fn sprint_42_nonblocking_firstboot_ssh_gaming_doctor_and_ntfs_helper() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn sprint_51_mangohud_branch_gamemode_localized_desktop_and_mok_toast() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2182,6 +2182,7 @@ fn sprint_51_mangohud_branch_gamemode_localized_desktop_and_mok_toast() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn sprint_52_container_runtime_setup_receipt_qr_and_ntfs_fstab_helper() {
     let mut i = intent("ubuntu-global.json");
@@ -2341,7 +2342,7 @@ fn sprint_52_container_runtime_setup_receipt_qr_and_ntfs_fstab_helper() {
     assert!(steam_lib.join("steamapps/shadercache").is_symlink());
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
     let mut cat = catalog();

@@ -616,12 +616,17 @@ gfl_user_desktop_dir() {
 # (such as `~/桌面`), so shortcuts written to `~/Desktop` would otherwise stay hidden. Migrate any
 # active GoForLinux shortcuts into the real localized desktop folder cleanly.
 gfl_sync_localized_desktop_shortcuts() {
-    local home=${HOME:-} actual="" f base dst
+    local home=${HOME:-} xdg_cfg="" actual="" f base dst
     [ -n "$home" ] && [ -d "$home" ] || return 0
+    xdg_cfg=${XDG_CONFIG_HOME:-$home/.config}
+    case "$xdg_cfg" in
+        "$home"/*) ;;
+        *) xdg_cfg="$home/.config" ;;
+    esac
     if command -v xdg-user-dir >/dev/null 2>&1; then
-        actual=$(xdg-user-dir DESKTOP 2>/dev/null || true)
+        actual=$(HOME="$home" XDG_CONFIG_HOME="$xdg_cfg" xdg-user-dir DESKTOP 2>/dev/null || true)
     fi
-    if [ -z "$actual" ] || [ "$actual" = "$home" ]; then
+    if [ -z "$actual" ] || [ "$actual" = "$home" ] || [ "$actual" = "$home/Desktop" ]; then
         actual=$(gfl_user_desktop_dir "$home")
     fi
     [ -n "$actual" ] || return 0
