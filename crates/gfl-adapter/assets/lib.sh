@@ -243,6 +243,53 @@ gfl_sync_gamemode_group() {
     fi
 }
 
+# Unlocked post-package container access sync:
+# - `podman_rootless`: ensures /etc/subuid & /etc/subgid mappings exist for $GFL_USERNAME.
+# - `docker`: adds $GFL_USERNAME to the `docker` group once the engine package creates it.
+gfl_sync_container_access() {
+    local rt=${GFL_CONTAINER_RUNTIME:-none}
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    local subuid_file="$root_prefix/etc/subuid"
+    local subgid_file="$root_prefix/etc/subgid"
+
+    case "$rt" in
+    podman_rootless)
+        if [ -n "${GFL_USERNAME:-}" ]; then
+            mkdir -p "$root_prefix/etc"
+            touch "$subuid_file" "$subgid_file"
+            if ! grep -q "^${GFL_USERNAME}:" "$subuid_file" 2>/dev/null; then
+                if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+                    command -v usermod >/dev/null 2>&1 &&
+                    usermod --add-subuids 100000-165535 "$GFL_USERNAME" >>"$GFL_LOG" 2>&1; then
+                    :
+                else
+                    printf '%s:100000:65536\n' "$GFL_USERNAME" >>"$subuid_file"
+                fi
+            fi
+            if ! grep -q "^${GFL_USERNAME}:" "$subgid_file" 2>/dev/null; then
+                if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+                    command -v usermod >/dev/null 2>&1 &&
+                    usermod --add-subgids 100000-165535 "$GFL_USERNAME" >>"$GFL_LOG" 2>&1; then
+                    :
+                else
+                    printf '%s:100000:65536\n' "$GFL_USERNAME" >>"$subgid_file"
+                fi
+            fi
+            chmod 0644 "$subuid_file" "$subgid_file" 2>/dev/null || true
+        fi
+        ;;
+    docker)
+        if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+            getent group docker >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
+            if ! id -nG "$GFL_USERNAME" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
+                gfl_log "adding $GFL_USERNAME to docker group"
+                usermod -aG docker "$GFL_USERNAME" >>"$GFL_LOG" 2>&1 || true
+            fi
+        fi
+        ;;
+    esac
+}
+
 # Install an application-menu launcher for `gfl-ntfs-steam-helper --interactive` when gaming is enabled.
 gfl_install_ntfs_steam_shortcut() {
     [ "${GFL_GAMING:-0}" = 1 ] || return 0
