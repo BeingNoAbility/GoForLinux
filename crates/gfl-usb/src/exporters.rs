@@ -160,6 +160,8 @@ pub fn scan_ventoy_dir_isos(
         "ubuntu-"
     } else if distro_id.starts_with("fedora") {
         "fedora-"
+    } else if distro_id.starts_with("bazzite") {
+        "bazzite"
     } else {
         ""
     };
@@ -485,4 +487,28 @@ pub fn export_ventoy_bundle(
     out_dir: &Path,
 ) -> Result<Vec<String>, UsbError> {
     export_ventoy_bundle_with_options(payload, out_dir, None)
+}
+
+/// Copy a staged offline package & Flatpak OSTree cache tree into `<ventoy_root>/gfl/cache/`
+/// so Ventoy installations install direct packages and Flatpaks 100% offline.
+pub fn export_offline_cache_to_ventoy(
+    offline_cache_dir: &Path,
+    ventoy_root: &Path,
+) -> Result<(usize, u64), UsbError> {
+    let entries = crate::collect_offline_cache_entries(offline_cache_dir)?;
+    let dest_base = ventoy_root.join("gfl").join("cache");
+    std::fs::create_dir_all(&dest_base)?;
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for (rel, src_path, _) in entries {
+        let dst = dest_base.join(&rel);
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let data = std::fs::read(&src_path)?;
+        write_and_sync(&dst, &data)?;
+        files += 1;
+        bytes = bytes.saturating_add(data.len() as u64);
+    }
+    Ok((files, bytes))
 }
