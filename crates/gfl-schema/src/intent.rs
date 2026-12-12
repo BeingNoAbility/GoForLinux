@@ -236,6 +236,9 @@ pub struct ExperienceConfig {
     /// `python3-venv`, `ripgrep`, `tmux`, JetBrains Mono font, plus CN PyPI/Cargo mirrors).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev_toolchain: bool,
+    /// Optional controlled container engine (`none`, `podman_rootless`, `docker`).
+    #[serde(default, skip_serializing_if = "ContainerRuntime::is_none")]
+    pub container_runtime: ContainerRuntime,
 }
 
 impl Default for ExperienceConfig {
@@ -248,6 +251,7 @@ impl Default for ExperienceConfig {
             gaming_ready: false,
             windows_like_desktop: false,
             dev_toolchain: false,
+            container_runtime: ContainerRuntime::None,
         }
     }
 }
@@ -285,6 +289,32 @@ impl ImePreset {
             ImePreset::Pinyin => "pinyin",
             ImePreset::Mozc => "mozc",
             ImePreset::Hangul => "hangul",
+        }
+    }
+}
+
+/// Controlled container runtime choice provisioned on the installed system (Zero-RCE enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerRuntime {
+    #[default]
+    None,
+    /// Rootless Podman (`podman` + subuid/subgid + compose CLI, zero root daemon).
+    PodmanRootless,
+    /// Native Docker Engine (`docker.io` / `moby-engine` + compose, user added to `docker` group).
+    Docker,
+}
+
+impl ContainerRuntime {
+    pub fn is_none(&self) -> bool {
+        matches!(self, ContainerRuntime::None)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ContainerRuntime::None => "none",
+            ContainerRuntime::PodmanRootless => "podman_rootless",
+            ContainerRuntime::Docker => "docker",
         }
     }
 }

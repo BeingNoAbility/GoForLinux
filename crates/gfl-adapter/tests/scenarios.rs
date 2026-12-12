@@ -1005,7 +1005,7 @@ fn ventoy_and_readme_outputs() {
     );
     assert_eq!(
         v["auto_install"][0]["template"][0],
-        "/gfl/ventoy/fedora-kde-45-safe.ks"
+        "/gfl/ventoy/fedora-kde-45--lisi-safe.ks"
     );
     assert_eq!(
         v["injection"][0]["archive"],
@@ -2176,4 +2176,163 @@ fn sprint_51_mangohud_branch_gamemode_localized_desktop_and_mok_toast() {
             .file_type()
             .is_symlink()
     );
+}
+
+#[test]
+fn sprint_52_container_runtime_setup_receipt_qr_and_ntfs_fstab_helper() {
+    let mut i = intent("ubuntu-global.json");
+    i.identity.username = "labuser".into();
+    i.identity.hostname = "lab-node01".into();
+    i.experience.dev_toolchain = true;
+    i.experience.container_runtime = gfl_schema::ContainerRuntime::PodmanRootless;
+    i.identity.enable_ssh_server = true;
+    i.identity.ssh_authorized_keys = vec![
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI ta@lab"
+            .into(),
+    ];
+
+    let cat = catalog();
+    let p = generate_payload(&i, &cat).unwrap();
+
+    // 1. Multi-recipe Ventoy template slug includes username + distinct hostname
+    let vt: serde_json::Value = serde_json::from_str(&p.ventoy_json).unwrap();
+    assert_eq!(
+        vt["auto_install"][0]["template"][0],
+        "/gfl/ventoy/ubuntu-26.04-lts-desktop--labuser-lab-node01-safe.yaml"
+    );
+
+    // 2. Materialize staged payload and verify zero-secret setup-receipt.html + QR SVG
+    let tmp = tempfile::tempdir().unwrap();
+    let staged_dir = tmp.path().join("cdrom/gfl/payload");
+    std::fs::create_dir_all(&staged_dir).unwrap();
+    for f in &p.overlay_files {
+        if let Some(rel) = f.path.strip_prefix("gfl/payload/") {
+            std::fs::write(staged_dir.join(rel), &f.contents).unwrap();
+        }
+    }
+    let ud: serde_yaml::Value = serde_yaml::from_str(text(&p, "gfl/seed/user-data")).unwrap();
+    let copy_cmd = ud["autoinstall"]["late-commands"][0].as_str().unwrap();
+    let target_root = tmp.path().join("rootfs");
+    std::fs::create_dir_all(target_root.join("target")).unwrap();
+    let status = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(copy_cmd)
+        .env("GFL_CDROM_DIR", tmp.path().join("cdrom"))
+        .env("GFL_TARGET_PREFIX", &target_root)
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let installed = target_root.join("target");
+    let receipt =
+        std::fs::read_to_string(installed.join("usr/share/goforlinux/setup-receipt.html")).unwrap();
+    assert!(receipt.contains(r#"<svg xmlns="http://www.w3.org/2000/svg""#));
+    assert!(receipt.contains("https://beingnoability.github.io/GoForLinux/#r="));
+    assert!(receipt.contains("Rootless Podman"));
+    assert!(
+        !receipt.contains("$6$"),
+        "receipt must never contain password hashes"
+    );
+    assert!(
+        !receipt.contains("AAAAC3NzaC1lZDI1NTE5"),
+        "receipt must never contain SSH authorized keys"
+    );
+
+    // 3. Run offline container sync & gfl-doctor --json
+    let state_dir = installed.join("var/lib/goforlinux");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::write(state_dir.join("native.done"), b"").unwrap();
+    std::fs::write(state_dir.join("firstboot.done"), b"").unwrap();
+
+    let lib_dir = installed.join("usr/local/lib/goforlinux");
+    let sync_out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(r#"source "$GFL_LIB_DIR/gfl.env" && source "$GFL_LIB_DIR/lib.sh" && gfl_sync_container_access"#)
+        .env("GFL_LIB_DIR", &lib_dir)
+        .env("GFL_ROOT_PREFIX", &installed)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .output()
+        .unwrap();
+    assert!(sync_out.status.success());
+    let subuid = std::fs::read_to_string(installed.join("etc/subuid")).unwrap();
+    assert!(subuid.contains("labuser:100000:65536"));
+
+    let doc_out = std::process::Command::new("bash")
+        .arg(installed.join("usr/local/bin/gfl-doctor"))
+        .arg("--json")
+        .env("GFL_ROOT_PREFIX", &installed)
+        .env("GFL_LIB_DIR", &lib_dir)
+        .env("GFL_STATE_DIR", &state_dir)
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["dev_toolchain"], true);
+    assert_eq!(doc_json["container_runtime"], "podman_rootless");
+    assert_eq!(doc_json["container_ready"], true);
+    assert_eq!(doc_json["ssh_server_enabled"], true);
+    assert_eq!(doc_json["ssh_keys_count"], 1);
+    assert_eq!(doc_json["receipt_present"], true);
+    assert!(
+        doc_json["recipe_share_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://beingnoability.github.io/GoForLinux/#r=")
+    );
+
+    // 4. Verify gfl-ntfs-steam-helper --print-fstab and idempotent --setup-fstab
+    let helper = installed.join("usr/local/bin/gfl-ntfs-steam-helper");
+    let steam_lib = tmp.path().join("ntfs-drive/SteamLibrary");
+    std::fs::create_dir_all(steam_lib.join("steamapps")).unwrap();
+    let print_out = std::process::Command::new("bash")
+        .arg(&helper)
+        .arg("--print-fstab")
+        .arg(&steam_lib)
+        .env("GFL_ALLOW_ROOT_FOR_TEST", "1")
+        .env("GFL_TEST_NTFS_UUID", "A1B2-C3D4")
+        .env("GFL_TEST_NTFS_FSTYPE", "ntfs3")
+        .output()
+        .unwrap();
+    assert!(
+        print_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&print_out.stderr)
+    );
+    let line = String::from_utf8(print_out.stdout).unwrap();
+    assert!(line.contains("UUID=A1B2-C3D4 /mnt/windows-games-a1b2c3d4 ntfs3 "));
+    assert!(line.contains("windows_names,nofail,x-gvfs-show 0 0"));
+
+    let fake_fstab = tmp.path().join("etc/fstab");
+    for _ in 0..2 {
+        let setup_out = std::process::Command::new("bash")
+            .arg(&helper)
+            .arg("--setup-fstab")
+            .arg(&steam_lib)
+            .env("GFL_ALLOW_ROOT_FOR_TEST", "1")
+            .env("GFL_SKIP_MOUNT_APPLY", "1")
+            .env("GFL_TEST_NTFS_UUID", "A1B2-C3D4")
+            .env("GFL_TEST_NTFS_FSTYPE", "ntfs3")
+            .env("GFL_FSTAB_PATH", &fake_fstab)
+            .env("GFL_MNT_ROOT_PREFIX", tmp.path())
+            .env("GFL_LINUX_COMPAT_BASE", tmp.path().join("compat"))
+            .env("GFL_LINUX_SHADER_BASE", tmp.path().join("shader"))
+            .output()
+            .unwrap();
+        assert!(
+            setup_out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&setup_out.stderr)
+        );
+    }
+    let fstab_contents = std::fs::read_to_string(&fake_fstab).unwrap();
+    assert_eq!(
+        fstab_contents.matches("UUID=A1B2-C3D4").count(),
+        1,
+        "repeated --setup-fstab runs must be strictly idempotent"
+    );
+    assert!(steam_lib.join("steamapps/compatdata").is_symlink());
+    assert!(steam_lib.join("steamapps/shadercache").is_symlink());
 }
