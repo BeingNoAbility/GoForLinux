@@ -114,8 +114,14 @@ GPU_INFO=$(detect_gpu_summary)
 MAX_MAP=$(detect_max_map_count)
 NATIVE_DONE=false
 FIRSTBOOT_DONE=false
+NVIDIA_MOK_PENDING=false
 [ -e "$GFL_STATE_DIR/native.done" ] && NATIVE_DONE=true
 [ -e "$GFL_STATE_DIR/firstboot.done" ] && FIRSTBOOT_DONE=true
+if [ -e "$GFL_STATE_DIR/nvidia-mok-pending" ]; then
+    if [ -n "$GFL_ROOT_PREFIX" ] || ! command -v nvidia-smi >/dev/null 2>&1; then
+        NVIDIA_MOK_PENDING=true
+    fi
+fi
 
 FAILED_COUNT=0
 FAILED_ITEMS=""
@@ -147,6 +153,7 @@ if [ "$JSON_MODE" = 1 ]; then
     printf '  "rtc_clock": "%s",\n' "$(json_escape "$RTC_MODE")"
     printf '  "windows_boot_manager": "%s",\n' "$(json_escape "$WIN_EFI")"
     printf '  "gpu": "%s",\n' "$(json_escape "${GPU_INFO:-n/a}")"
+    printf '  "nvidia_mok_pending": %s,\n' "$NVIDIA_MOK_PENDING"
     printf '  "vm_max_map_count": %s,\n' "${MAX_MAP:-65530}"
     printf '  "native_done": %s,\n' "$NATIVE_DONE"
     printf '  "firstboot_done": %s,\n' "$FIRSTBOOT_DONE"
@@ -173,10 +180,11 @@ elif [ "$NATIVE_DONE" = "true" ]; then
 else
     echo " Status            : [IN PROGRESS] Background provisioning has not completed yet."
 fi
-if [ "${GFL_FAMILY:-}" = "fedora" ] && [ "$SB_STATE" = "enabled" ] &&
-    printf '%s' "${GPU_INFO:-}" | grep -qi 'nvidia'; then
-    if ! command -v nvidia-smi >/dev/null 2>&1; then
-        echo " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable akmod-nvidia."
-    fi
+if [ "$NVIDIA_MOK_PENDING" = "true" ] || { [ "${GFL_FAMILY:-}" = "fedora" ] && [ "$SB_STATE" = "enabled" ] &&
+    printf '%s' "${GPU_INFO:-}" | grep -qi 'nvidia' && ! command -v nvidia-smi >/dev/null 2>&1; }; then
+    echo " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable akmod-nvidia."
+fi
+if [ "${GFL_GAMING:-0}" = 1 ] && [ "$WIN_EFI" = "present" ]; then
+    echo " Steam NTFS Tip    : Sharing a Windows NTFS Steam drive? Run 'gfl-ntfs-steam-helper --interactive' first."
 fi
 echo "============================================================"

@@ -802,3 +802,106 @@ test("Sprint 4.3: expanded 30-app bilingual storefront & goforlinux:// deep-link
   );
   assert.ok(cliCmd.endsWith("--user student_01 --out intent.json"));
 });
+
+import { FEATURED_RECIPE_TEMPLATES } from "../src/data/featuredRecipes.ts";
+import { mockBridge } from "../src/lib/mockBridge.ts";
+import { getInstallerDiskStepGuidance } from "../src/lib/qrSvg.ts";
+
+test("Sprint 5.1: Web Workshop mockBridge eliminates fake hardware, Wi-Fi, USB, and fabricated speed telemetry", async () => {
+  const host = await mockBridge.getHostDefaults();
+  assert.equal(host.host_os, "browser-workshop");
+  assert.equal(host.supports_usb_flashing, false);
+  assert.equal(host.supports_wifi_import, false);
+
+  const preflight = await mockBridge.getHostPreflight();
+  assert.equal(preflight, null);
+
+  const wifi = await mockBridge.readCurrentWifi();
+  assert.equal(wifi, null);
+  const wifiDetailed = await mockBridge.readCurrentWifiDetailed();
+  assert.equal(wifiDetailed.status, "no_active_wifi");
+
+  const usbs = await mockBridge.listUsbDisks(true);
+  assert.deepEqual(usbs, []);
+
+  const cache = await mockBridge.listIsoCache();
+  assert.deepEqual(cache.entries, []);
+
+  const speed = await mockBridge.runSpeedtest("ubuntu-26.04-lts-desktop", "cn");
+  assert.equal(speed.iso.results[0].ttfb_ms, null);
+  assert.equal(speed.iso.results[0].throughput_kbps, null);
+  assert.ok(speed.iso.results[0].base_url.includes("tuna") || speed.iso.results[0].base_url.includes("ustc"));
+});
+
+test("Sprint 5.1: all 4 official Featured Starter Recipes validate cleanly across all 4 regions & languages", () => {
+  const regions = ["global", "cn", "jp", "kr"] as const;
+  const langs = ["en", "zh-CN"] as const;
+  assert.equal(FEATURED_RECIPE_TEMPLATES.length, 4);
+
+  for (const tpl of FEATURED_RECIPE_TEMPLATES) {
+    for (const r of regions) {
+      for (const l of langs) {
+        const built = tpl.build(r, l);
+        const validated = validateRecipe(built, CATALOG);
+        assert.equal(validated.region_profile, r);
+        const share = encodeRecipeShareHash(validated);
+        assert.deepEqual(decodeRecipeShareInput(share, CATALOG), validated);
+      }
+    }
+  }
+});
+
+test("Sprint 5.1: dual-boot offline QR cheat-sheet embeds exact Ubuntu & Fedora disk-picker wording within QR capacity", () => {
+  const ubStepZh = getInstallerDiskStepGuidance(
+    "ubuntu-26.04-lts-desktop",
+    "interactive_storage",
+    "zh-CN",
+  );
+  assert.ok(ubStepZh.includes("Install Ubuntu alongside Windows Boot Manager"));
+
+  const fedStepZh = getInstallerDiskStepGuidance(
+    "fedora-kde-45",
+    "interactive_storage",
+    "zh-CN",
+  );
+  assert.ok(fedStepZh.includes("Automatic"));
+
+  for (const distro of [
+    { id: "ubuntu-26.04-lts-desktop", name: "Ubuntu 26.04 LTS Desktop" },
+    { id: "fedora-kde-45", name: "Fedora KDE Plasma Desktop 45" },
+  ]) {
+    for (const lang of ["en", "zh-CN"] as const) {
+      const text = buildOfflineCheatSheetText({
+        distroId: distro.id,
+        distroName: distro.name,
+        username: "student",
+        hostname: "student-laptop",
+        safetyMode: "interactive_storage",
+        oemBrand: "Lenovo",
+        bootHotkey: "F12",
+        uiLang: lang,
+      });
+      const utf8Len = new TextEncoder().encode(text).length;
+      assert.ok(
+        utf8Len <= 271,
+        `cheat-sheet exceeded QR Version 10 capacity (${utf8Len} > 271 bytes):\n${text}`,
+      );
+      const matrix = encodeQrMatrix(text);
+      assert.ok(matrix.length >= 21 && matrix.length <= 57);
+    }
+  }
+
+  // Long 32-char username + 50-char hostname scales cleanly into QR Version 11..14 without truncation
+  const longText = buildOfflineCheatSheetText({
+    distroId: "fedora-kde-45",
+    distroName: "Fedora KDE Plasma Desktop 45",
+    username: "alexander_developer_workstation1",
+    hostname: "lenovo-legion-pro-7i-rtx4080-dualboot-linux-rig",
+    safetyMode: "interactive_storage",
+    oemBrand: "LENOVO",
+    bootHotkey: "F12 (Novo)",
+    uiLang: "zh-CN",
+  });
+  const longMatrix = encodeQrMatrix(longText);
+  assert.ok(longMatrix.length >= 61 && longMatrix.length <= 73);
+});
