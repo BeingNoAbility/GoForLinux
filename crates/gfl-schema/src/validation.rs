@@ -155,6 +155,65 @@ pub fn is_valid_ssh_public_key(line: &str) -> bool {
 
 /// Strictly validate a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
 /// including optional `user:pass@`, hostname or `[IPv6]`, and numeric port `1..=65535`.
+/// Strictly validate an HTTPS-only public Git repository URL for sandboxed read-only `~/dotfiles`
+/// cloning (e.g. `https://github.com/user/dotfiles` or `https://gitlab.com/group/dotfiles.git`).
+///
+/// Rejects non-HTTPS schemes (`http://`, `ssh://`, `git://`, `file://`, `ext::`), embedded
+/// credentials (`user:token@`), query strings (`?`), fragments (`#`), single-label/IP local hosts,
+/// leading `-` segments (git CLI option injection), and `..` traversal.
+pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
+    if u.is_empty() || u.len() > 512 || !u.starts_with("https://") || !is_safe_url(u) {
+        return false;
+    }
+    if u.contains(['?', '#']) {
+        return false;
+    }
+    let rest = &u["https://".len()..];
+    let Some((authority, raw_path)) = rest.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            let Ok(port) = port_str.parse::<u16>() else {
+                return false;
+            };
+            if port == 0 {
+                return false;
+            }
+            h
+        }
+        None => authority,
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2
+        || !labels.iter().all(|l| HOSTNAME_LABEL_RE.is_match(l))
+        || labels
+            .last()
+            .is_none_or(|tld| tld.len() < 2 || !tld.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        return false;
+    }
+    let trimmed_path = raw_path.trim_end_matches('/');
+    let segs: Vec<&str> = trimmed_path.split('/').collect();
+    if segs.len() < 2 || segs.len() > 8 {
+        return false;
+    }
+    segs.iter().all(|seg| {
+        !seg.is_empty()
+            && seg.len() <= 100
+            && *seg != "."
+            && *seg != ".."
+            && !seg.starts_with('-')
+            && !seg.starts_with('.')
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    })
+}
+
 pub fn is_valid_proxy_url(u: &str) -> bool {
     if u.len() > 1024
         || !u
@@ -452,6 +511,16 @@ impl UserIntent {
             if !is_safe_url(u) {
                 push(Err(field("mirrors", format!("invalid mirror URL `{u}`"))));
             }
+        }
+
+        // Experience: optional read-only HTTPS dotfiles repository
+        if let Some(repo_url) = &self.experience.dotfiles_repo
+            && !is_valid_dotfiles_repo_url(repo_url)
+        {
+            push(Err(field(
+                "experience.dotfiles_repo",
+                "must be an HTTPS public Git repository URL (e.g. `https://github.com/user/dotfiles`) without credentials, query parameters, or traversal",
+            )));
         }
 
         // Software
