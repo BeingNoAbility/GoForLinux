@@ -52,6 +52,10 @@ export const en = {
       hardwareIssues: "advisories",
       resetPrefs: "Reset",
       resetPrefsTitle: "Reset local preferences to defaults",
+      collapseSidebar: "Collapse sidebar (Ctrl+\\)",
+      expandSidebar: "Expand sidebar (Ctrl+\\)",
+      openNavMenu: "Open navigation menu",
+      closeNavMenu: "Close navigation menu",
     },
   },
   accountExtras: {

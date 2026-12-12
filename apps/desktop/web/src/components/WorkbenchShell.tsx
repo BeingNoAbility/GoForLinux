@@ -13,7 +13,10 @@ import {
   Eye,
   Languages,
   Loader2,
+  Menu,
   MonitorCog,
+  PanelLeftClose,
+  PanelLeftOpen,
   Rocket,
   RotateCcw,
   Share2,
@@ -132,11 +135,22 @@ function summarizePipelineProgress(
  * Isolated component subscribing to `useBuildPipeline()` so 120ms progress events
  * never re-render the rest of the sidebar or active configuration panels.
  */
-function SidebarBuildDockCard() {
+function SidebarBuildDockCard({
+  compact = false,
+  onNavigate,
+}: {
+  compact?: boolean;
+  onNavigate?: () => void;
+}) {
   const { t } = useEnvironment();
   const { section, setSection, readiness, safetyMode } = useIntentConfig();
   const { building, restoringUsb, pipelineEvents, buildResult } =
     useBuildPipeline();
+
+  const handleGoFlash = () => {
+    setSection("flash");
+    onNavigate?.();
+  };
 
   if (building || restoringUsb) {
     const info = summarizePipelineProgress(pipelineEvents, t);
@@ -145,10 +159,27 @@ function SidebarBuildDockCard() {
       ? t.usbRestore.restoring
       : (info?.label ?? t.step4.building);
 
+    if (compact) {
+      return (
+        <button
+          type="button"
+          onClick={handleGoFlash}
+          title={`${label} (${pct}%)`}
+          aria-label={`${label} (${pct}%)`}
+          className="w-10 h-10 mx-auto rounded-md bg-surface-2 hover:bg-[#1e2229] border border-emerald-500/40 flex flex-col items-center justify-center gap-0.5 text-emerald-300 transition cursor-pointer"
+        >
+          <Loader2 className="w-4 h-4 animate-spin" />
+          <span className="text-[9px] font-mono tabular-nums leading-none">
+            {pct}%
+          </span>
+        </button>
+      );
+    }
+
     return (
       <button
         type="button"
-        onClick={() => setSection("flash")}
+        onClick={handleGoFlash}
         className="w-full text-left rounded-md bg-surface-2 hover:bg-[#1e2229] border border-emerald-500/40 p-2.5 space-y-1.5 transition cursor-pointer"
       >
         <div className="flex items-center justify-between gap-2 text-xs">
@@ -177,6 +208,16 @@ function SidebarBuildDockCard() {
 
   if (section === "flash") {
     if (buildResult) {
+      if (compact) {
+        return (
+          <div
+            title={t.step4.doneTitle}
+            className="w-10 h-9 mx-auto rounded-md bg-emerald-500/[0.12] border border-emerald-500/30 flex items-center justify-center text-emerald-300"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+          </div>
+        );
+      }
       return (
         <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-2.5 py-2 flex items-center gap-2 text-xs text-emerald-300">
           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
@@ -190,10 +231,39 @@ function SidebarBuildDockCard() {
   const issueCount = readiness.issues.length;
   const isArmed = safetyMode === "full_wipe_unattended";
 
+  if (compact) {
+    return (
+      <button
+        type="button"
+        onClick={handleGoFlash}
+        title={
+          issueCount > 0
+            ? `${t.workbench.status.goToBuild} (${issueCount} ${t.workbench.status.pendingItems})`
+            : t.workbench.status.goToBuild
+        }
+        aria-label={t.workbench.status.goToBuild}
+        className={`relative w-10 h-9 mx-auto rounded-md flex items-center justify-center transition cursor-pointer ${
+          isArmed
+            ? "bg-rose-500 hover:bg-rose-400 text-white"
+            : readiness.canBuild
+              ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
+              : "bg-surface-2 hover:bg-[#1e2229] border border-white/[0.1] text-zinc-100"
+        }`}
+      >
+        <Rocket className="w-4 h-4" />
+        {issueCount > 0 && (
+          <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-500 text-zinc-950 text-[9px] font-mono font-bold flex items-center justify-center">
+            {issueCount}
+          </span>
+        )}
+      </button>
+    );
+  }
+
   return (
     <button
       type="button"
-      onClick={() => setSection("flash")}
+      onClick={handleGoFlash}
       className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-semibold transition cursor-pointer ${
         isArmed
           ? "bg-rose-500 hover:bg-rose-400 text-white"
@@ -250,9 +320,15 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   const [preflightDrawerOpen, setPreflightDrawerOpen] = useState(false);
   const [webCopiedCli, setWebCopiedCli] = useState(false);
 
+  // Mobile (< 768px): off-canvas slide-over drawer, closed by default so panels get 100% width.
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  // Desktop/Tablet (>= 768px): collapsible sidebar (240px expanded <-> 60px icon rail).
+  const [desktopCollapsed, setDesktopCollapsed] = useState(false);
+
   // Execute smooth cross-panel focus jump when user clicks a Pre-Build Readiness chip.
   useEffect(() => {
     if (!pendingFocusDomId) return;
+    setMobileDrawerOpen(false);
     const timer = window.setTimeout(() => {
       const el = document.getElementById(pendingFocusDomId);
       if (el) {
@@ -265,6 +341,26 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     }, 40);
     return () => window.clearTimeout(timer);
   }, [clearPendingFocus, pendingFocusDomId, section]);
+
+  // Keyboard shortcuts: Escape closes mobile drawer; Ctrl+\ / Cmd+\ toggles sidebar.
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && mobileDrawerOpen && !previewOpen && !recipeModalOpen) {
+        setMobileDrawerOpen(false);
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key === "\\") {
+        e.preventDefault();
+        if (typeof window !== "undefined" && window.innerWidth < 768) {
+          setMobileDrawerOpen((v) => !v);
+        } else {
+          setDesktopCollapsed((v) => !v);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mobileDrawerOpen, previewOpen, recipeModalOpen]);
 
   const currentDistro =
     catalog?.distros.find((d) => d.id === distroId) ?? catalog?.distros[0];
@@ -288,14 +384,17 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
   const navItems: {
     id: WorkbenchSection;
+    shortTitle: string;
     title: string;
     subtitle: string;
     icon: ReactNode;
     status: "ready" | "incomplete" | "error";
     badge?: ReactNode;
+    railDotClass?: string;
   }[] = [
     {
       id: "system",
+      shortTitle: t.workbench.sections.system,
       title: `1. ${t.workbench.sections.system}`,
       subtitle: `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${enabledTweaksCount} ${t.workbench.subtitles.tweaksSuffix}`,
       icon: <MonitorCog className="w-4 h-4 shrink-0" />,
@@ -303,6 +402,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     },
     {
       id: "account",
+      shortTitle: t.workbench.sections.account,
       title: `2. ${t.workbench.sections.account}`,
       subtitle:
         plainPassword.length === 0
@@ -310,6 +410,12 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           : `${username} · ${t.regions[localization.region_profile].split(" (")[0]}`,
       icon: <UserCheck className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.account,
+      railDotClass:
+        readiness.sectionStatus.account === "error"
+          ? "bg-rose-400"
+          : readiness.sectionStatus.account === "incomplete"
+            ? "bg-amber-400"
+            : "bg-emerald-400",
       badge:
         readiness.sectionStatus.account === "error" ? (
           <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
@@ -324,6 +430,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     },
     {
       id: "network",
+      shortTitle: t.workbench.sections.network,
       title: `3. ${t.workbench.sections.network}`,
       subtitle: `${
         topIsoMirror
@@ -332,6 +439,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       }${wifi?.ssid ? ` · ${wifi.ssid}` : ""}`,
       icon: <Wifi className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.network,
+      railDotClass:
+        readiness.sectionStatus.network === "error" ? "bg-rose-400" : undefined,
       badge: speedtesting ? (
         <Loader2 className="w-3.5 h-3.5 text-zinc-400 animate-spin shrink-0" />
       ) : readiness.sectionStatus.network === "error" ? (
@@ -340,6 +449,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     },
     {
       id: "apps",
+      shortTitle: t.workbench.sections.apps,
       title: `4. ${t.workbench.sections.apps}`,
       subtitle:
         selectedAppCount > 0
@@ -347,6 +457,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           : t.workbench.subtitles.appsClean,
       icon: <Boxes className="w-4 h-4 shrink-0" />,
       status: "ready",
+      railDotClass: selectedAppCount > 0 ? "bg-emerald-400" : undefined,
       badge: (
         <span
           className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
@@ -361,6 +472,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     },
     {
       id: "flash",
+      shortTitle: t.workbench.sections.flash,
       title: `5. ${t.workbench.sections.flash}`,
       subtitle: `${
         output.mode === "usb_uefi"
@@ -377,6 +489,11 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       }`,
       icon: <Disc className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.flash,
+      railDotClass:
+        safetyMode === "full_wipe_unattended" ||
+        readiness.sectionStatus.flash === "error"
+          ? "bg-rose-400"
+          : undefined,
       badge:
         safetyMode === "full_wipe_unattended" ? (
           <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
@@ -389,7 +506,11 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   ];
 
   const currentIdx = SECTION_LIST.indexOf(section);
+  const currentNav = navItems[currentIdx] ?? navItems[0];
   const firstPendingIssue = readiness.issues[0];
+
+  // When the mobile slide-over drawer is open, always render full labels even if desktop rail was collapsed.
+  const isRail = desktopCollapsed && !mobileDrawerOpen;
 
   const webLiveRecipe = !isTauri
     ? {
@@ -406,161 +527,271 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     : null;
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex bg-surface-1 text-zinc-100 select-none">
-      {/* Left Fixed Windows 11 Graphite Sidebar */}
-      <aside className="w-[240px] shrink-0 h-full bg-surface-0 border-r border-white/[0.07] flex flex-col justify-between">
-        {/* Brand & Compact Host Pre-Flight Status */}
-        <div className="px-3.5 pt-3.5 pb-2.5 border-b border-white/[0.06] space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-7 h-7 rounded-md bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0">
-                <Terminal className="w-4 h-4 stroke-[2.5]" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-semibold text-[14px] tracking-tight text-zinc-100 truncate">
-                    GoForLinux
-                  </span>
-                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 shrink-0">
-                    UEFI
-                  </span>
-                </div>
-              </div>
-            </div>
-            {!isTauri && (
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.05] text-zinc-400 shrink-0">
-                {t.demoBadge}
-              </span>
-            )}
-          </div>
+    <div className="h-dvh w-full overflow-hidden flex bg-surface-1 text-zinc-100 select-none relative">
+      {/* Mobile Slide-Over Backdrop Scrim (< md) */}
+      {mobileDrawerOpen && (
+        <div
+          onClick={() => setMobileDrawerOpen(false)}
+          aria-hidden="true"
+          className="fixed inset-0 z-30 bg-black/70 backdrop-blur-[2px] md:hidden"
+        />
+      )}
 
-          {hostPreflight && (
-            <div className="space-y-1.5">
+      {/* Left Responsive & Collapsible Windows 11 Graphite Sidebar */}
+      <aside
+        id="gfl-workbench-sidebar"
+        className={`fixed inset-y-0 left-0 z-40 w-[264px] shrink-0 h-full bg-surface-0 border-r border-white/[0.07] flex flex-col justify-between transition-all duration-200 ease-out md:static md:z-auto md:translate-x-0 ${
+          mobileDrawerOpen
+            ? "translate-x-0 shadow-2xl"
+            : "-translate-x-full md:shadow-none"
+        } ${desktopCollapsed ? "md:w-[60px]" : "md:w-[240px]"}`}
+      >
+        {/* Brand, Collapse/Close Toggle & Compact Host Pre-Flight Status */}
+        <div
+          className={`border-b border-white/[0.06] ${
+            isRail ? "p-2 space-y-2" : "px-3.5 pt-3.5 pb-2.5 space-y-2.5"
+          }`}
+        >
+          {isRail ? (
+            <div className="flex flex-col items-center gap-2">
               <button
                 type="button"
-                onClick={() => setPreflightDrawerOpen((v) => !v)}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
-                  actionableAdvisories.length > 0
-                    ? "bg-amber-500/[0.07] border-amber-500/25 text-amber-200 hover:bg-amber-500/[0.12]"
-                    : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-[#1e2229]"
-                }`}
+                onClick={() => setDesktopCollapsed(false)}
+                title={t.workbench.status.expandSidebar}
+                aria-label={t.workbench.status.expandSidebar}
+                className="w-10 h-9 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] flex items-center justify-center text-emerald-400 hover:text-emerald-300 transition cursor-pointer"
               >
-                <span className="inline-flex items-center gap-1.5 truncate">
-                  {actionableAdvisories.length > 0 ? (
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  ) : (
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  )}
-                  <span className="truncate">
-                    {actionableAdvisories.length > 0
-                      ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
-                      : t.workbench.status.hardwareOk}
-                  </span>
-                </span>
-                {preflightDrawerOpen ? (
-                  <ChevronUp className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                )}
+                <PanelLeftOpen className="w-4 h-4" />
               </button>
-
-              {preflightDrawerOpen && (
-                <div className="max-h-60 overflow-y-auto rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs select-text">
-                  <div className="flex flex-wrap gap-1 text-[11px] font-mono text-zinc-300">
-                    <span className="px-1.5 py-0.5 rounded bg-surface-3">
-                      {hostPreflight.firmware === "uefi"
-                        ? "UEFI"
-                        : hostPreflight.firmware === "legacy_bios"
-                          ? "Legacy BIOS"
-                          : "Firmware ?"}
-                    </span>
-                    {hostPreflight.secure_boot !== null && (
-                      <span className="px-1.5 py-0.5 rounded bg-surface-3">
-                        SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
-                      </span>
-                    )}
-                    {hostPreflight.boot_menu_hotkey && (
-                      <span
-                        title={`${t.flashExtras.bootHotkeyBadgePrefix} ${hostPreflight.boot_menu_hotkey}`}
-                        className="px-1.5 py-0.5 rounded bg-surface-3 text-emerald-300 truncate max-w-full"
-                      >
-                        {hostPreflight.system_manufacturer ?? "UEFI"} ·{" "}
-                        {hostPreflight.boot_menu_hotkey}
-                      </span>
-                    )}
-                    {typeof hostPreflight.max_internal_unallocated_bytes ===
-                      "number" && (
-                      <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
-                        {t.flashExtras.unallocatedBadgePrefix}{" "}
-                        {(
-                          hostPreflight.max_internal_unallocated_bytes /
-                          (1024 * 1024 * 1024)
-                        ).toFixed(1)}{" "}
-                        GiB
-                      </span>
-                    )}
-                  </div>
-                  {hostPreflight.gpus[0] && (
-                    <div className="flex items-center gap-1.5 text-zinc-400 truncate">
-                      <Cpu className="w-3 h-3 text-emerald-400 shrink-0" />
-                      <span className="truncate">
-                        {hostPreflight.gpus[0].name}
-                      </span>
-                    </div>
+              {hostPreflight && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDesktopCollapsed(false);
+                    setPreflightDrawerOpen(true);
+                  }}
+                  title={
+                    actionableAdvisories.length > 0
+                      ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
+                      : t.workbench.status.hardwareOk
+                  }
+                  className={`w-10 h-8 rounded-md border flex items-center justify-center transition cursor-pointer ${
+                    actionableAdvisories.length > 0
+                      ? "bg-amber-500/[0.08] border-amber-500/30 text-amber-300 hover:bg-amber-500/[0.14]"
+                      : "bg-surface-2 border-white/[0.07] text-emerald-400 hover:bg-[#1e2229]"
+                  }`}
+                >
+                  {actionableAdvisories.length > 0 ? (
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5" />
                   )}
-                  {hostPreflight.advisories.map((adv) => {
-                    const copy = t.preflight.advisoryCopy[adv.code];
-                    const titleText =
-                      uiLang === "en" && adv.title
-                        ? adv.title
-                        : (copy?.title ?? adv.title);
-                    const detailText =
-                      uiLang === "en" && adv.detail
-                        ? adv.detail
-                        : (copy?.detail ?? adv.detail);
-                    return (
-                      <div
-                        key={adv.code}
-                        className="pt-1.5 border-t border-white/[0.06] space-y-0.5 text-zinc-300 leading-snug"
-                      >
-                        <div
-                          className={`font-medium ${
-                            adv.severity === "blocker"
-                              ? "text-rose-300"
-                              : adv.severity === "warning"
-                                ? "text-amber-300"
-                                : "text-emerald-300"
-                          }`}
-                        >
-                          • {titleText}
-                        </div>
-                        {detailText && (
-                          <p className="text-[11px] text-zinc-400 leading-relaxed pl-2.5">
-                            {detailText}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                </button>
               )}
             </div>
+          ) : (
+            <>
+              <div className="flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-7 h-7 rounded-md bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0">
+                    <Terminal className="w-4 h-4 stroke-[2.5]" />
+                  </div>
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    <span className="font-semibold text-[14px] tracking-tight text-zinc-100 truncate">
+                      GoForLinux
+                    </span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 shrink-0">
+                      UEFI
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  {/* Desktop Collapse Toggle */}
+                  <button
+                    type="button"
+                    onClick={() => setDesktopCollapsed(true)}
+                    title={t.workbench.status.collapseSidebar}
+                    aria-label={t.workbench.status.collapseSidebar}
+                    className="hidden md:inline-flex h-7 w-7 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] items-center justify-center transition cursor-pointer"
+                  >
+                    <PanelLeftClose className="w-4 h-4" />
+                  </button>
+                  {/* Mobile Drawer Close Button */}
+                  <button
+                    type="button"
+                    onClick={() => setMobileDrawerOpen(false)}
+                    title={t.workbench.status.closeNavMenu}
+                    aria-label={t.workbench.status.closeNavMenu}
+                    className="md:hidden inline-flex h-7 w-7 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] items-center justify-center transition cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              {hostPreflight && (
+                <div className="space-y-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPreflightDrawerOpen((v) => !v)}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
+                      actionableAdvisories.length > 0
+                        ? "bg-amber-500/[0.07] border-amber-500/25 text-amber-200 hover:bg-amber-500/[0.12]"
+                        : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-[#1e2229]"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      {actionableAdvisories.length > 0 ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      ) : (
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      )}
+                      <span className="truncate">
+                        {actionableAdvisories.length > 0
+                          ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
+                          : t.workbench.status.hardwareOk}
+                      </span>
+                    </span>
+                    {preflightDrawerOpen ? (
+                      <ChevronUp className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                    )}
+                  </button>
+
+                  {preflightDrawerOpen && (
+                    <div className="max-h-60 overflow-y-auto rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs select-text">
+                      <div className="flex flex-wrap gap-1 text-[11px] font-mono text-zinc-300">
+                        <span className="px-1.5 py-0.5 rounded bg-surface-3">
+                          {hostPreflight.firmware === "uefi"
+                            ? "UEFI"
+                            : hostPreflight.firmware === "legacy_bios"
+                              ? "Legacy BIOS"
+                              : "Firmware ?"}
+                        </span>
+                        {hostPreflight.secure_boot !== null && (
+                          <span className="px-1.5 py-0.5 rounded bg-surface-3">
+                            SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
+                          </span>
+                        )}
+                        {hostPreflight.boot_menu_hotkey && (
+                          <span
+                            title={`${t.flashExtras.bootHotkeyBadgePrefix} ${hostPreflight.boot_menu_hotkey}`}
+                            className="px-1.5 py-0.5 rounded bg-surface-3 text-emerald-300 truncate max-w-full"
+                          >
+                            {hostPreflight.system_manufacturer ?? "UEFI"} ·{" "}
+                            {hostPreflight.boot_menu_hotkey}
+                          </span>
+                        )}
+                        {typeof hostPreflight.max_internal_unallocated_bytes ===
+                          "number" && (
+                          <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
+                            {t.flashExtras.unallocatedBadgePrefix}{" "}
+                            {(
+                              hostPreflight.max_internal_unallocated_bytes /
+                              (1024 * 1024 * 1024)
+                            ).toFixed(1)}{" "}
+                            GiB
+                          </span>
+                        )}
+                      </div>
+                      {hostPreflight.gpus[0] && (
+                        <div className="flex items-center gap-1.5 text-zinc-400 truncate">
+                          <Cpu className="w-3 h-3 text-emerald-400 shrink-0" />
+                          <span className="truncate">
+                            {hostPreflight.gpus[0].name}
+                          </span>
+                        </div>
+                      )}
+                      {hostPreflight.advisories.map((adv) => {
+                        const copy = t.preflight.advisoryCopy[adv.code];
+                        const titleText =
+                          uiLang === "en" && adv.title
+                            ? adv.title
+                            : (copy?.title ?? adv.title);
+                        const detailText =
+                          uiLang === "en" && adv.detail
+                            ? adv.detail
+                            : (copy?.detail ?? adv.detail);
+                        return (
+                          <div
+                            key={adv.code}
+                            className="pt-1.5 border-t border-white/[0.06] space-y-0.5 text-zinc-300 leading-snug"
+                          >
+                            <div
+                              className={`font-medium ${
+                                adv.severity === "blocker"
+                                  ? "text-rose-300"
+                                  : adv.severity === "warning"
+                                    ? "text-amber-300"
+                                    : "text-emerald-300"
+                              }`}
+                            >
+                              • {titleText}
+                            </div>
+                            {detailText && (
+                              <p className="text-[11px] text-zinc-400 leading-relaxed pl-2.5">
+                                {detailText}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </div>
 
         {/* 5 Non-Blocking Workbench Modules */}
         <nav
           aria-label="Workbench navigation"
-          className="flex-1 overflow-y-auto px-2.5 py-2.5 space-y-1"
+          className={`flex-1 overflow-y-auto py-2.5 space-y-1 ${
+            isRail ? "px-2" : "px-2.5"
+          }`}
         >
           {navItems.map((item) => {
             const active = section === item.id;
+            if (isRail) {
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  title={`${item.title} — ${item.subtitle}`}
+                  aria-label={item.title}
+                  onClick={() => setSection(item.id)}
+                  className={`w-10 h-10 mx-auto rounded-md relative flex items-center justify-center transition cursor-pointer ${
+                    active
+                      ? "bg-white/[0.08] text-emerald-400"
+                      : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+                  }`}
+                >
+                  {active && (
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[18px] rounded-r bg-emerald-400" />
+                  )}
+                  {item.icon}
+                  {item.railDotClass && (
+                    <span
+                      className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${item.railDotClass}`}
+                    />
+                  )}
+                </button>
+              );
+            }
+
             return (
               <button
                 key={item.id}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                onClick={() => setSection(item.id)}
+                onClick={() => {
+                  setSection(item.id);
+                  setMobileDrawerOpen(false);
+                }}
                 className={`w-full text-left px-3 py-2 rounded-md relative transition cursor-pointer ${
                   active
                     ? "bg-white/[0.07] text-zinc-100"
@@ -594,8 +825,12 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         </nav>
 
         {/* Bottom Dock: Active Recipe Card + Live Build Action + Utility Row */}
-        <div className="p-2.5 border-t border-white/[0.06] space-y-2 bg-surface-0">
-          {activeRecipeBanner && (
+        <div
+          className={`border-t border-white/[0.06] bg-surface-0 ${
+            isRail ? "p-2 space-y-1.5" : "p-2.5 space-y-2"
+          }`}
+        >
+          {!isRail && activeRecipeBanner && (
             <div className="rounded-md bg-emerald-500/[0.07] border border-emerald-500/25 px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs">
               <div className="min-w-0">
                 <div className="flex items-center gap-1 text-emerald-300 font-medium truncate">
@@ -618,64 +853,164 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             </div>
           )}
 
-          <SidebarBuildDockCard />
+          <SidebarBuildDockCard
+            compact={isRail}
+            onNavigate={() => setMobileDrawerOpen(false)}
+          />
 
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setRecipeModalOpen(true)}
-              disabled={isBusy}
-              title={t.recipes.button}
-              className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
-            >
-              <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              <span className="truncate">{t.recipes.button}</span>
-            </button>
+          {isRail ? (
+            <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setRecipeModalOpen(true)}
+                disabled={isBusy}
+                title={t.recipes.button}
+                aria-label={t.recipes.button}
+                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewOpen(true)}
+                title={t.nav.previewConfig}
+                aria-label={t.nav.previewConfig}
+                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
+                title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
+                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] flex items-center justify-center text-[11px] font-semibold text-zinc-200 transition cursor-pointer"
+              >
+                {uiLang === "en" ? "中" : "EN"}
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  setRecipeModalOpen(true);
+                }}
+                disabled={isBusy}
+                title={t.recipes.button}
+                className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+              >
+                <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                <span className="truncate">{t.recipes.button}</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setPreviewOpen(true)}
-              title={t.nav.previewConfig}
-              className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
-            >
-              <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              <span className="truncate">{t.nav.previewConfig}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileDrawerOpen(false);
+                  setPreviewOpen(true);
+                }}
+                title={t.nav.previewConfig}
+                className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+              >
+                <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                <span className="truncate">{t.nav.previewConfig}</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
-              title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
-              className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer shrink-0"
-            >
-              <Languages className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              <span>{uiLang === "en" ? "中" : "EN"}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
+                title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
+                className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer shrink-0"
+              >
+                <Languages className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                <span>{uiLang === "en" ? "中" : "EN"}</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={resetSavedPreferences}
-              disabled={isBusy}
-              title={t.workbench.status.resetPrefsTitle}
-              aria-label={t.workbench.status.resetPrefsTitle}
-              className="h-8 w-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-            </button>
-          </div>
+              <button
+                type="button"
+                onClick={resetSavedPreferences}
+                disabled={isBusy}
+                title={t.workbench.status.resetPrefsTitle}
+                aria-label={t.workbench.status.resetPrefsTitle}
+                className="h-8 w-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
         </div>
       </aside>
 
       {/* Right Full-Height Scrollable Workspace */}
       <div className="flex-1 min-w-0 h-full flex flex-col bg-surface-1">
+        {/* Compact Mobile Top Navigation Bar (< md) */}
+        <header className="md:hidden h-11 shrink-0 px-3.5 bg-surface-0 border-b border-white/[0.07] flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setMobileDrawerOpen(true)}
+            aria-expanded={mobileDrawerOpen}
+            aria-controls="gfl-workbench-sidebar"
+            aria-label={t.workbench.status.openNavMenu}
+            className="min-w-0 h-8 px-2 -ml-1 rounded-md hover:bg-white/[0.06] inline-flex items-center gap-2 text-zinc-100 transition cursor-pointer"
+          >
+            <Menu className="w-4 h-4 text-zinc-300 shrink-0" />
+            <span className="w-5 h-5 rounded bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0">
+              <Terminal className="w-3 h-3 stroke-[2.5]" />
+            </span>
+            <span className="text-xs font-semibold truncate">
+              {currentIdx + 1}/5 · {currentNav.shortTitle}
+            </span>
+            {firstPendingIssue && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  firstPendingIssue.kind === "invalid"
+                    ? "bg-rose-400"
+                    : "bg-amber-400"
+                }`}
+              />
+            )}
+          </button>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setRecipeModalOpen(true)}
+              disabled={isBusy}
+              title={t.recipes.button}
+              aria-label={t.recipes.button}
+              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
+            >
+              <Share2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setPreviewOpen(true)}
+              title={t.nav.previewConfig}
+              aria-label={t.nav.previewConfig}
+              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
+            >
+              <Eye className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
+              title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
+              className="h-7 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center text-[11px] font-semibold text-zinc-200 transition cursor-pointer"
+            >
+              {uiLang === "en" ? "中" : "EN"}
+            </button>
+          </div>
+        </header>
+
         {webLiveRecipe && (
-          <div className="shrink-0 px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 min-w-0">
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold shrink-0">
                 <Sparkles className="w-3 h-3" />
                 <span>{t.recipes.webHubBadge}</span>
               </span>
-              <span className="text-zinc-300 truncate">
+              <span className="hidden lg:inline text-zinc-300 truncate">
                 {t.recipes.webHubSubtitle}
               </span>
             </div>
@@ -733,20 +1068,20 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         )}
 
         {isBusy && (
-          <div className="h-8 shrink-0 px-6 bg-amber-500/[0.08] border-b border-amber-500/25 flex items-center justify-between text-xs text-amber-200">
-            <span className="inline-flex items-center gap-1.5">
+          <div className="h-8 shrink-0 px-3.5 sm:px-6 bg-amber-500/[0.08] border-b border-amber-500/25 flex items-center justify-between text-xs text-amber-200">
+            <span className="inline-flex items-center gap-1.5 truncate">
               <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>{t.workbench.status.buildingLocked}</span>
+              <span className="truncate">{t.workbench.status.buildingLocked}</span>
             </span>
           </div>
         )}
 
-        <main className="flex-1 overflow-y-auto px-6 py-5">
+        <main className="flex-1 overflow-y-auto px-3.5 sm:px-6 py-4 sm:py-5">
           <div className="max-w-[840px] mx-auto w-full">{children}</div>
         </main>
 
         {/* Slim Guided Footer Bar */}
-        <footer className="h-11 shrink-0 px-6 border-t border-white/[0.06] bg-surface-1 flex items-center justify-between gap-3">
+        <footer className="h-11 shrink-0 px-3.5 sm:px-6 border-t border-white/[0.06] bg-surface-1 flex items-center justify-between gap-2 sm:gap-3">
           <div className="min-w-0 flex items-center gap-2 text-xs">
             {firstPendingIssue ? (
               <button
@@ -777,7 +1112,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {currentIdx > 0 && (
               <button
                 type="button"
