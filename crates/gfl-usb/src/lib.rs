@@ -1646,31 +1646,110 @@ mod tests {
         hello.flush().unwrap();
     }
 
+    #[derive(Debug)]
+    struct SparseMemDisk {
+        len: u64,
+        pos: u64,
+        pages: std::collections::BTreeMap<u64, Box<[u8; 4096]>>,
+    }
+
+    impl SparseMemDisk {
+        fn new(len: u64) -> Self {
+            Self {
+                len,
+                pos: 0,
+                pages: std::collections::BTreeMap::new(),
+            }
+        }
+    }
+
+    impl Read for SparseMemDisk {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.pos >= self.len {
+                return Ok(0);
+            }
+            let max_n = (self.len - self.pos).min(buf.len() as u64) as usize;
+            let mut done = 0usize;
+            while done < max_n {
+                let cur = self.pos + done as u64;
+                let page_idx = cur / 4096;
+                let page_off = (cur % 4096) as usize;
+                let chunk = (4096 - page_off).min(max_n - done);
+                if let Some(p) = self.pages.get(&page_idx) {
+                    buf[done..done + chunk].copy_from_slice(&p[page_off..page_off + chunk]);
+                } else {
+                    buf[done..done + chunk].fill(0);
+                }
+                done += chunk;
+            }
+            self.pos += done as u64;
+            Ok(done)
+        }
+    }
+
+    impl Write for SparseMemDisk {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.pos >= self.len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write past end of virtual disk",
+                ));
+            }
+            let max_n = (self.len - self.pos).min(buf.len() as u64) as usize;
+            let mut done = 0usize;
+            while done < max_n {
+                let cur = self.pos + done as u64;
+                let page_idx = cur / 4096;
+                let page_off = (cur % 4096) as usize;
+                let chunk = (4096 - page_off).min(max_n - done);
+                let slice = &buf[done..done + chunk];
+                if slice.iter().any(|&b| b != 0) || self.pages.contains_key(&page_idx) {
+                    let page = self
+                        .pages
+                        .entry(page_idx)
+                        .or_insert_with(|| Box::new([0u8; 4096]));
+                    page[page_off..page_off + chunk].copy_from_slice(slice);
+                }
+                done += chunk;
+            }
+            self.pos += done as u64;
+            Ok(done)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SparseMemDisk {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let next: i128 = match pos {
+                SeekFrom::Start(n) => n as i128,
+                SeekFrom::Current(d) => self.pos as i128 + d as i128,
+                SeekFrom::End(d) => self.len as i128 + d as i128,
+            };
+            if next < 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "negative seek",
+                ));
+            }
+            self.pos = next as u64;
+            Ok(self.pos)
+        }
+    }
+
     #[test]
     fn restores_large_64gib_usb_device_to_spec_compliant_exfat() {
-        let tmp = tempfile::tempdir().unwrap();
-        let img_path = tmp.path().join("usb-64gib-sparse.img");
-        let size = 64 * 1024 * 1024 * 1024u64; // > 32,000 MiB -> exFAT (sparse file!)
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(&img_path)
-            .unwrap();
-        file.set_len(size).unwrap();
+        let size = 64 * 1024 * 1024 * 1024u64; // > 32,000 MiB -> exFAT (in-memory sparse!)
+        let mut file = SparseMemDisk::new(size);
 
-        let rep = restore_usb_device(&file, size, 4096, "USB_64G").unwrap();
+        let rep = restore_usb_device(&mut file, size, 4096, "USB_64G").unwrap();
         assert_eq!(rep.filesystem, "exfat");
         assert_eq!(rep.volume_label, "USB_64G");
         assert_eq!(rep.partition_first_lba, 2048);
 
-        // 1. Validate GPT header & backup GPT on 64 GiB sparse image.
-        let gpt_cfg = ::gpt::GptConfig::new().writable(false);
-        let disk = gpt_cfg.open(&img_path).unwrap();
-        assert_eq!(disk.partitions().len(), 1);
-
-        // 2. Validate Main & Backup exFAT Boot Regions and Boot Checksum.
+        // 1. Validate Main & Backup exFAT Boot Regions and Boot Checksum.
         let part_off = rep.partition_first_lba * 512;
         let mut main_boot = vec![0u8; 12 * 512];
         let mut backup_boot = vec![0u8; 12 * 512];
@@ -1705,6 +1784,12 @@ mod tests {
         assert_eq!(root_entries[32], 0x81); // Allocation Bitmap
         assert_eq!(root_entries[64], 0x82); // Up-case Table
         assert_eq!(root_entries[96], 0x00); // End-of-directory
+
+        // Validate GPT header & backup GPT on 64 GiB virtual disk.
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let gpt_cfg = ::gpt::GptConfig::new().writable(false);
+        let disk = gpt_cfg.open_from_device(Box::new(file)).unwrap();
+        assert_eq!(disk.partitions().len(), 1);
     }
 
     #[test]

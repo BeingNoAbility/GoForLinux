@@ -448,7 +448,7 @@ gfl_apply_wifi_regdom() {
         loc=${loc%%@*}
         if [[ "$loc" == *_* ]]; then
             terr=${loc#*_}
-            terr=${terr^^}
+            terr=$(printf '%s' "$terr" | tr '[:lower:]' '[:upper:]')
             if [[ "$terr" =~ ^[A-Z]{2}$ ]]; then
                 cc="$terr"
             fi
@@ -965,7 +965,9 @@ gfl_offline_direct_pkg() {
     [ -s "$pkg" ] || return 1
     if [ -n "$exp_sha" ] && command -v sha256sum >/dev/null 2>&1; then
         actual=$(sha256sum "$pkg" 2>/dev/null | awk '{print tolower($1)}')
-        if [ "$actual" != "${exp_sha,,}" ]; then
+        local exp_lower
+        exp_lower=$(printf '%s' "$exp_sha" | tr '[:upper:]' '[:lower:]')
+        if [ "$actual" != "$exp_lower" ]; then
             gfl_log "offline cache checksum mismatch for $pkg (expected $exp_sha, got $actual)"
             return 1
         fi
