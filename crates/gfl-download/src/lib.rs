@@ -5,6 +5,15 @@
 //! streaming and must match a hash from the signed catalog or the **official** checksum
 //! file; mirrors are never trusted for integrity.
 
+pub mod gunzip;
+pub mod gvariant;
+pub mod offline_cache;
+
+pub use offline_cache::{
+    OfflineCacheEvent, OfflineCacheManifest, StagedDirectPackage,
+    intent_has_offline_bundle_targets, prefetch_offline_bundle,
+};
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -77,7 +86,7 @@ pub enum DownloadEvent {
     },
 }
 
-fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
+pub(crate) fn is_cancelled(flag: Option<&AtomicBool>) -> bool {
     flag.is_some_and(|f| f.load(Ordering::Relaxed))
 }
 
