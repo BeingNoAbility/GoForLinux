@@ -2,8 +2,6 @@
 
 > 本文档与 `crates/gfl-schema` 及 `apps/desktop/web/src/types/gfl.ts` 保持 1:1 严格对齐。所有输入结构体均启用 `#[serde(deny_unknown_fields)]`，拒绝未知字段与静默拼写错误。
 
----
-
 ## 1. 用户配置意图：`UserIntent` (`schema_version = 1`)
 
 ```json
@@ -19,7 +17,11 @@
     "username": "alex",
     "password_sha512": "$6$...",
     "hostname": "alex-linux-pc",
-    "auto_login": true
+    "auto_login": true,
+    "ssh_authorized_keys": [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI alex@laptop"
+    ],
+    "enable_ssh_server": false
   },
   "localization": {
     "locale": "en_US.UTF-8",
@@ -55,7 +57,8 @@
     "auto_gpu_driver": true,
     "multimedia_codecs": true,
     "gaming_ready": true,
-    "windows_like_desktop": true
+    "windows_like_desktop": true,
+    "dev_toolchain": true
   },
   "software": {
     "preset_ids": ["everyday", "gaming"],
@@ -74,60 +77,66 @@
 ```
 
 ### 核心字段校验不变量（`gfl_schema::validation`）
+
 | 字段 | 校验规则 |
 | :--- | :--- |
 | `target.safety_mode` | `interactive_storage`（默认，仅选盘人工确认）\| `full_wipe_unattended`（零接触清盘，禁止与 `identity.auto_login = true` 同时启用；多内置硬盘主机在安装前自动降级为交互选盘） |
 | `identity.username` | `^[a-z_][a-z0-9_-]{0,31}$`，且拒绝 `root`、`admin`、`ubuntu`、`fedora`、`gdm`、`sddm`、`plasmalogin`、`wheel`、`sudo` 等 36 个系统保留账户 |
 | `identity.display_name` | 1–64 字符，禁止控制字符及 `:`、`"`、`\`、`$`、`` ` ``（保护 `/etc/passwd` GECOS 字段与 Kickstart 解析） |
 | `identity.password_sha512` | 标准加盐 SHA-512 crypt（`$6$...`）；`UserIntent::redacted()` 导出时自动脱敏为 `<redacted>` |
+| `identity.ssh_authorized_keys` | 可选本机专属 OpenSSH 公钥列表（上限 `MAX_SSH_AUTHORIZED_KEYS = 16` 条）；仅允许标准密钥算法头（`ssh-ed25519`、`sk-ssh-ed25519@openssh.com`、`ecdsa-sha2-nistp256/384/521`、`sk-ecdsa-sha2-nistp256@openssh.com`、`ssh-rsa`）+ 严格 Base64 载荷，**严禁携带 `command="..."`、`environment="..."` 等 `authorized_keys` 选项前缀**；`redacted()` 脱敏为 `<redacted-ssh-key>` |
+| `identity.enable_ssh_server` | 可选本机专属 `openssh-server`（`sshd`）启用开关；当同时配置了 `ssh_authorized_keys` 时，目标机自动写入加固版 `sshd_config.d/50-goforlinux.conf` 禁用密码 SSH 登录与 root 登录 |
 | `localization.timezone` | 支持 `UTC`、`GMT`、`Etc/UTC`、`Etc/GMT±N` 及 2–3 级标准 IANA 时区（如 `America/Los_Angeles`、`America/Argentina/Buenos_Aires`） |
 | `network.wifi` | `Option<WifiConfig>`（`null` 表示不预置 Wi-Fi）；`security` 支持 `open`、`wpa_psk`、`wpa3_sae`；WPA/WPA3 支持 8–63 位 UTF-8 口令或 64 位十六进制裸 PSK |
-| `network.proxy` | `manual` 模式下严格校验 `http://`、`https://`、`socks5://`、`socks5h://` 协议、主机名/IPv6 与端口号 `1..=65535`；仅填 `http_url` 时自动回退复用于 HTTPS 流量 |
+| `network.proxy` | `manual` 模式下严格校验 `http://`、`https://`、`socks5://`、`socks5h://` 协议、主机名/IPv6 与端口号 `1..=65535`；仅填 `http_url` 时自动回退复用于 HTTPS 流量；前端 `localStorage` 偏好持久化自动剥离含 `user:pass@` 的认证代理凭据 |
 | `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 自动映射 IBus，Fedora KDE 自动映射 Fcitx 5） |
+| `experience.dev_toolchain` | `bool`（默认 `false`，为 `false` 时序列化省略以兼容旧客户端）：安装 `git`、C/C++ 编译工具链、`cmake`、`pkg-config`、`python3-venv`、`ripgrep`、`fd`、`jq`、`tmux`、JetBrains Mono 字体，并在 `region_profile == "cn"` 时为用户预置 PyPI 与 Cargo 国内镜像 |
 | `output.mode` | `usb_uefi` \| `virtual_usb_image` \| `vm_seed` \| `ventoy_bundle` |
 
----
-
-## 2. 零机密可分享装机配方：`GflRecipe` (`.gfl.json` / `#r=<base64url>`)
+## 2. 零机密可分享装机配方：`GflRecipe` (`.gfl.json` / `#r=` / `goforlinux://`)
 
 ```json
 {
   "schema_version": 1,
-  "name": "Win10 Gaming Switcher Pack",
-  "description": "Pre-signed NVIDIA drivers, Steam Proton, Discord & Heroic.",
+  "name": "CS & AI Developer Workstation",
+  "description": "Ubuntu 26.04 LTS + Signed NVIDIA + Dev Toolchain + VS Code",
   "distro_id": "ubuntu-26.04-lts-desktop",
   "include_live_entry": true,
-  "region_profile": "global",
+  "region_profile": "cn",
   "experience": {
-    "ime_preset": "none",
-    "cjk_font_tuning": false,
+    "ime_preset": "pinyin",
+    "cjk_font_tuning": true,
     "auto_gpu_driver": true,
     "multimedia_codecs": true,
-    "gaming_ready": true,
-    "windows_like_desktop": true
+    "gaming_ready": false,
+    "windows_like_desktop": true,
+    "dev_toolchain": true
   },
   "software": {
-    "preset_ids": ["everyday", "gaming"],
-    "curated_ids": [],
-    "flatpak_ids": ["com.obsproject.Studio"]
+    "preset_ids": ["everyday", "cn_daily"],
+    "curated_ids": ["vscode"],
+    "flatpak_ids": ["com.getpostman.Postman"]
   }
 }
 ```
 
-### 配方安全不变量（`gfl_schema::recipe`）
-- **结构级零机密**：`GflRecipe` 不包含任何 `identity`（用户名/密码哈希）、`network`（Wi-Fi 口令/代理地址）、`output`（磁盘编号）或 `safety_mode` 字段；直接反序列化启用 `#[serde(deny_unknown_fields)]`，而 `parse_json_or_redacted_intent` 支持兼容导入 `gfl/intent.redacted.json` 并自动剥离全部敏感/本机字段。
-- **强制钳制安全磁盘模式**：`GflRecipe::apply_to_intent` 在导入配方或 `#r=<base64url>` 分享链接时**无条件重置 `target.safety_mode = interactive_storage`**，从根源阻断恶意分享链接诱导用户全盘擦除。
-- **体积与会员校验**：`#r=<base64url>` 解码前执行 16 KiB 硬上限检查防止内存耗尽攻击，并针对当前 `RemoteCatalog` 校验 `distro_id`、`preset_ids`、`curated_ids` 及反向域名 `flatpak_ids`。
+### 多载体分享协议与配方安全不变量（`gfl_schema::recipe`）
 
----
+- **三种无服务端分享编码（100% 互通解码）**：
+  1. **`.gfl.json` 纯文本配方文件**：供 Git 仓库归档或离线传输；
+  2. **网页锚点 / 查询参数链接**：`https://beingnoability.github.io/GoForLinux/#r=<base64url>`（同时兼容社交平台改写后的 `?r=<base64url>` 查询参数，配方载荷从不上传任何后台服务器）；
+  3. **桌面客户端唤醒深链**：`goforlinux://recipe?r=<base64url>`（支持 Windows 已安装客户端冷启动直达或通过 Tauri `single-instance` 插件热唤醒并自动校验导入）。
+- **结构级零机密与零任意代码执行（Zero-Secret & Zero-RCE）**：
+  - `GflRecipe` **绝不包含** `identity`（用户名、密码哈希、`ssh_authorized_keys`、`enable_ssh_server`）、`network`（Wi-Fi 口令、代理地址）、`output`（磁盘编号）或任何自定义 Shell 脚本 / 第三方软件源 URL。
+  - 直接反序列化启用 `#[serde(deny_unknown_fields)]`（在 `.gfl.json` 中夹带 `ssh_authorized_keys` 等字段会被直接拒绝）；而 `parse_json_or_redacted_intent` 支持兼容导入 U 盘上的 `gfl/intent.redacted.json` 并自动剥离全部本机与身份字段。
+- **强制钳制安全磁盘模式**：`GflRecipe::apply_to_intent` 在导入任何配方、网页 `#r=` 链接或 `goforlinux://` 深链时，**无条件重置 `target.safety_mode = interactive_storage`**，从根源阻断外部链接诱导用户全盘擦除。
+- **体积上限与白名单校验**：Base64URL 解码前执行 16 KiB 硬上限检查防止内存耗尽攻击，并针对当前已验签的 `RemoteCatalog` 校验 `distro_id`、`preset_ids`、`curated_ids` 及合法三段式反向域名 `flatpak_ids`。
 
 ## 3. 签名软件与镜像目录：`RemoteCatalog` (`catalog/catalog.v1.json`)
 
 - **编译期双公钥轮换环与防回滚**：客户端内置 `TRUSTED_CATALOG_PUBKEYS = [PRIMARY_CATALOG_PUBKEY, BACKUP_CATALOG_PUBKEY]` 只读 Ed25519 公钥环（Release 构建禁止通过环境变量覆盖信任根），强制要求 `catalog.v1.json.minisig` 有效签名、4 MiB 下载体积上限及 `generated_at` 时间戳单调递增校验。
 - **直链 HTTPS 强制约束**：所有 `checksum_url`、`direct_deb` 与 `direct_rpm` URL 均强制校验 `https://`，并在目标机下载阶段校验 `.deb`（`!<arch>\n`）与 `.rpm`（`0xedabeedb`）文件头魔数以防御强制门户（Captive Portal）劫持。
 - **镜像池（`mirror_pools`）**：按 `iso`、`apt`、`dnf`、`rpmfusion`、`flathub` 分类；并发测速器（`gfl-mirror`）按地区标签排序后，**末尾始终追加 `official: true` 官方源兜底**。
-
----
 
 ## 4. 适配器统一输出：`GeneratedPayload`
 

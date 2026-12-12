@@ -1934,3 +1934,246 @@ fn sprint_42_nonblocking_firstboot_ssh_gaming_doctor_and_ntfs_helper() {
         "existing Proton prefix data must migrate intact across symlink"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn sprint_51_mangohud_branch_gamemode_localized_desktop_and_mok_toast() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_bin = tmp.path().join("bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let calls_log = tmp.path().join("calls.log");
+
+    // Mock `flatpak`, `getent`, `id`, `usermod`, `notify-send`
+    std::fs::write(
+        mock_bin.join("flatpak"),
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo \"flatpak $*\" >> '{}'\n\
+             if [ \"$1\" = \"info\" ] && [ \"$3\" = \"com.heroicgameslauncher.hgl\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"info\" ] && [ \"$3\" = \"net.davidotek.pupgui2\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"info\" ]; then exit 1; fi\n\
+             if [ \"$1\" = \"list\" ]; then\n\
+               printf 'org.freedesktop.Platform\\t24.08\\norg.freedesktop.Platform\\t25.08\\norg.kde.Platform\\t6.8\\n'\n\
+               exit 0\n\
+             fi\n\
+             exit 0\n",
+            calls_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        mock_bin.join("flatpak"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    std::fs::write(
+        mock_bin.join("getent"),
+        "#!/usr/bin/env bash\n\
+         if [ \"$1\" = \"group\" ] && [ \"$2\" = \"gamemode\" ]; then echo 'gamemode:x:991:'; exit 0; fi\n\
+         exec /usr/bin/getent \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        mock_bin.join("getent"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    std::fs::write(
+        mock_bin.join("id"),
+        "#!/usr/bin/env bash\n\
+         if [ \"$1\" = \"-nG\" ]; then echo 'wheel audio video'; exit 0; fi\n\
+         exec /usr/bin/id \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(mock_bin.join("id"), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        mock_bin.join("usermod"),
+        format!(
+            "#!/usr/bin/env bash\necho \"usermod $*\" >> '{}'\nexit 0\n",
+            calls_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        mock_bin.join("usermod"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    std::fs::write(
+        mock_bin.join("notify-send"),
+        format!(
+            "#!/usr/bin/env bash\necho \"notify-send $*\" >> '{}'\nexit 0\n",
+            calls_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        mock_bin.join("notify-send"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let lib_sh = root().join("crates/gfl-adapter/assets/lib.sh");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    // Simulate step-gaming-offline ALREADY marked done before gamemode package was installed!
+    std::fs::write(state_dir.join("step-gaming-offline.done"), "").unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "source '{}' && GFL_GAMING=1 GFL_USERNAME=player1 gfl_sync_gamemode_group && GFL_GAMING=1 gfl_apply_flatpak_gaming_overrides",
+            lib_sh.display()
+        ))
+        .env("PATH", &path_env)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_LOG", tmp.path().join("gfl.log"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let calls = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(
+        calls.contains("usermod -aG gamemode player1"),
+        "must add user to gamemode group post-install:\n{calls}"
+    );
+    assert!(
+        calls.contains("org.freedesktop.Platform.VulkanLayer.MangoHud//24.08")
+            && calls.contains("org.freedesktop.Platform.VulkanLayer.MangoHud//25.08"),
+        "must install MangoHud VulkanLayer matching each installed freedesktop runtime branch:\n{calls}"
+    );
+    assert!(
+        calls.contains("--filesystem=xdg-config/MangoHud:ro"),
+        "must expose MangoHud config dir to Flatpak launchers:\n{calls}"
+    );
+
+    // Verify localized Desktop (`~/桌面`) shortcut migration + honest Fedora Secure Boot MOK toast!
+    let fake_home = tmp.path().join("home-zh");
+    std::fs::create_dir_all(fake_home.join("Desktop")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".config")).unwrap();
+    std::fs::write(
+        fake_home.join(".config/user-dirs.dirs"),
+        "XDG_DESKTOP_DIR=\"$HOME/桌面\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.join("Desktop/goforlinux-nvidia-sb.desktop"),
+        "[Desktop Entry]\nName=Setup NVIDIA\n",
+    )
+    .unwrap();
+
+    let mut i = intent("fedora-global.json");
+    i.localization.locale = "zh_CN.UTF-8".into();
+    let cat = catalog();
+    let ctx = ProvisionContext::build(&i, cat.distro(&i.target.distro_id).unwrap(), &cat).unwrap();
+    let lib_dir = tmp.path().join("gfl-lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    for f in ctx.installed_files() {
+        if let Some(rel) = f.path.strip_prefix("/usr/local/lib/goforlinux/") {
+            let dst = lib_dir.join(rel);
+            std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+            std::fs::write(&dst, &f.contents).unwrap();
+        }
+    }
+    std::fs::write(state_dir.join("native.done"), "").unwrap();
+    std::fs::write(state_dir.join("firstboot.done"), "").unwrap();
+    std::fs::write(state_dir.join("nvidia-mok-pending"), "").unwrap();
+
+    let dc = Command::new("bash")
+        .arg(lib_dir.join("provision.sh"))
+        .arg("desktop-check")
+        .env("PATH", &path_env)
+        .env("HOME", &fake_home)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_LOG", tmp.path().join("gfl.log"))
+        .output()
+        .unwrap();
+    assert!(
+        dc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dc.stderr)
+    );
+
+    assert!(
+        fake_home
+            .join("桌面/goforlinux-nvidia-sb.desktop")
+            .is_file(),
+        "shortcut must migrate from ~/Desktop to localized ~/桌面"
+    );
+    assert!(
+        !fake_home
+            .join("Desktop/goforlinux-nvidia-sb.desktop")
+            .exists(),
+        "stale ~/Desktop copy must be cleaned up"
+    );
+    let calls_after = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(
+        calls_after.contains("NVIDIA 独显待签名启用"),
+        "desktop-check must show honest Secure Boot MOK reminder instead of false success:\n{calls_after}"
+    );
+    assert!(
+        !fake_home
+            .join(".cache/goforlinux-welcome-complete.seen")
+            .exists(),
+        "welcome-complete must remain unset while nvidia-mok-pending is active"
+    );
+
+    // Verify gfl-ntfs-steam-helper rejects sudo/root and symlinks both compatdata and shadercache!
+    let helper_script = root().join("crates/gfl-adapter/assets/gfl-ntfs-steam-helper.sh");
+    let ntfs_dir = tmp.path().join("ntfs2/SteamLibrary");
+    std::fs::create_dir_all(ntfs_dir.join("steamapps/shadercache/730")).unwrap();
+    let sudo_attempt = Command::new("bash")
+        .arg(&helper_script)
+        .arg(&ntfs_dir)
+        .env("SUDO_USER", "player1")
+        .env_remove("GFL_ALLOW_ROOT_FOR_TEST")
+        .output()
+        .unwrap();
+    assert!(
+        !sudo_attempt.status.success(),
+        "gfl-ntfs-steam-helper must refuse sudo invocation"
+    );
+
+    let ok_attempt = Command::new("bash")
+        .arg(&helper_script)
+        .arg(&ntfs_dir)
+        .env("GFL_ALLOW_ROOT_FOR_TEST", "1")
+        .env("GFL_LINUX_COMPAT_BASE", tmp.path().join("compat-out"))
+        .env("GFL_LINUX_SHADER_BASE", tmp.path().join("shader-out"))
+        .output()
+        .unwrap();
+    assert!(
+        ok_attempt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok_attempt.stderr)
+    );
+    assert!(
+        ntfs_dir
+            .join("steamapps/compatdata")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        ntfs_dir
+            .join("steamapps/shadercache")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
