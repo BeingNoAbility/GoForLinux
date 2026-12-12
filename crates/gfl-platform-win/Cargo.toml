@@ -8,11 +8,11 @@ rust-version.workspace = true
 
 [dependencies]
 gfl-schema.workspace = true
-gfl-usb.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+gfl-usb.workspace = true
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

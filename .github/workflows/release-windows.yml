@@ -202,14 +202,38 @@ jobs:
           Get-Content "SHA256SUMS.txt"
 
       - name: Publish GitHub Release with installers, portable binary, CLI & SHA256SUMS.txt
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
+          FULL_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
+          $isTagPush = $env:FULL_REF.StartsWith("refs/tags/v")
+          if ($isTagPush) {
+            $tagName = $env:REF_NAME
+          } else {
+            $rootToml = Get-Content -Raw "Cargo.toml"
+            if ($rootToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+              throw "Could not parse workspace version from Cargo.toml"
+            }
+            $tagName = "v$($Matches[1])"
+          }
+
+          $releaseExists = $true
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view $tagName *> $null
+          if ($LASTEXITCODE -ne 0) { $releaseExists = $false }
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          if ((-not $isTagPush) -and $releaseExists) {
+            Write-Host "GitHub Release $tagName already exists; skipping automatic release cut on main push."
+            exit 0
+          }
+
           $assets = @(
             (Get-Item "target/release/gfl.exe").FullName,
             (Get-Item "apps/desktop/src-tauri/target/release/GoForLinux-portable-x64.exe").FullName,
@@ -229,23 +253,16 @@ jobs:
           > **Windows SmartScreen Tip / 蓝框拦截提示**: On unsigned community builds, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info -> Run anyway** (**更多信息 -> 仍要运行**).
           "@ | Set-Content -Path $notesFile -Encoding UTF8
 
-          $releaseExists = $true
-          try {
-            gh release view $env:TAG_NAME | Out-Null
-            if ($LASTEXITCODE -ne 0) { $releaseExists = $false }
-          } catch {
-            $releaseExists = $false
-          }
-
           if (-not $releaseExists) {
-            gh release create $env:TAG_NAME @assets `
-              --title "GoForLinux $($env:TAG_NAME)" `
+            gh release create $tagName @assets `
+              --target $env:COMMIT_SHA `
+              --title "GoForLinux $tagName" `
               --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with code $LASTEXITCODE" }
           } else {
-            gh release upload $env:TAG_NAME @assets --clobber
+            gh release upload $tagName @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with code $LASTEXITCODE" }
-            gh release edit $env:TAG_NAME --draft=false --notes-file $notesFile
+            gh release edit $tagName --draft=false --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with code $LASTEXITCODE" }
           }
 
