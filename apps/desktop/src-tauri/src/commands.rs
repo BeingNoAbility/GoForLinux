@@ -10,8 +10,9 @@ use gfl_adapter::generate_payload;
 use gfl_adapter::grub::render_grub_cfg;
 use gfl_catalog::flathub::{FlathubAppCard, FlathubClient};
 use gfl_download::{
-    DownloadEvent, DownloadOptions, download_iso_with_fallback_cancellable,
-    resolve_expected_sha256, sha256_file, sha256_file_cancellable,
+    DownloadEvent, DownloadOptions, OfflineCacheEvent, download_iso_with_fallback_cancellable,
+    intent_has_offline_bundle_targets, prefetch_offline_bundle, resolve_expected_sha256,
+    sha256_file, sha256_file_cancellable,
 };
 use gfl_mirror::{ProbeConfig, rank_pool};
 use gfl_platform_win::{
@@ -25,9 +26,9 @@ use gfl_schema::{
     region_tags,
 };
 use gfl_usb::{
-    UsbLayout, analyze, build_virtual_usb, check_layout, export_ventoy_bundle_with_mode,
-    export_vm_seed_iso, list_ventoy_templates_for_images, normalize_ventoy_image_path,
-    preflight_iso, scan_ventoy_dir_isos, select_usb_layout,
+    UsbLayout, analyze, build_virtual_usb_with_cache, check_layout, export_offline_cache_to_ventoy,
+    export_ventoy_bundle_with_mode, export_vm_seed_iso, list_ventoy_templates_for_images,
+    normalize_ventoy_image_path, preflight_iso, scan_ventoy_dir_isos, select_usb_layout,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -214,6 +215,13 @@ pub enum PipelineEvent {
     },
     GeneratingPayload {
         adapter_id: String,
+    },
+    DownloadingOfflinePackages {
+        label: String,
+        item_index: usize,
+        item_total: usize,
+        downloaded_bytes: u64,
+        total_bytes: u64,
     },
     FormattingUsb {
         disk_id: String,
@@ -1339,28 +1347,44 @@ pub async fn execute_build(
             .map_err(|e| e.to_string())??;
         }
 
+        let (ventoy_cache_dir, _ventoy_cache_guard) = acquire_offline_cache_stage(
+            &request.intent,
+            &cat,
+            &http_client,
+            &state.iso_cache_dir,
+            &state.cancel_flag,
+            &on_event,
+        )
+        .await?;
         let p_clone = payload.clone();
         let out_clone = out_dir.clone();
         let img_override = custom_ventoy_image.clone();
         let replace_tpls = request.replace_ventoy_templates;
-        let written = tokio::task::spawn_blocking(move || {
-            export_ventoy_bundle_with_mode(
-                &p_clone,
-                &out_clone,
-                img_override.as_deref(),
-                replace_tpls,
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        let (written, cached_files, cached_bytes) =
+            tokio::task::spawn_blocking(move || -> Result<_, gfl_usb::UsbError> {
+                let w = export_ventoy_bundle_with_mode(
+                    &p_clone,
+                    &out_clone,
+                    img_override.as_deref(),
+                    replace_tpls,
+                )?;
+                let (cf, cb) = if let Some(ref cdir) = ventoy_cache_dir {
+                    export_offline_cache_to_ventoy(cdir, &out_clone)?
+                } else {
+                    (0, 0)
+                };
+                Ok((w, cf, cb))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
         let cfg_bytes: u64 = payload.ventoy_json.len() as u64
             + payload
                 .ventoy_files
                 .iter()
                 .map(|f| f.contents.len() as u64)
                 .sum::<u64>();
-        let total_files = written.len() + usize::from(copied_iso_bytes > 0);
+        let total_files = written.len() + cached_files + usize::from(copied_iso_bytes > 0);
         let summary = if copied_iso_bytes > 0 {
             format!(
                 "Exported Ventoy auto-install bundle + official ISO ({} files)",
@@ -1376,7 +1400,9 @@ pub async fn execute_build(
             mode,
             output_location: out_dir.to_string_lossy().into_owned(),
             files_written: total_files,
-            bytes_written: cfg_bytes.saturating_add(copied_iso_bytes),
+            bytes_written: cfg_bytes
+                .saturating_add(copied_iso_bytes)
+                .saturating_add(cached_bytes),
             sha256_verified: verified_sha,
             usb_layout: None,
             summary,
@@ -1391,6 +1417,16 @@ pub async fn execute_build(
     let (iso_path, verified_sha) = acquire_verified_iso(
         &request,
         &spec,
+        &cat,
+        &http_client,
+        &state.iso_cache_dir,
+        &state.cancel_flag,
+        &on_event,
+    )
+    .await?;
+    ensure_not_cancelled(&state.cancel_flag)?;
+    let (offline_stage_dir, _offline_stage_guard) = acquire_offline_cache_stage(
+        &request.intent,
         &cat,
         &http_client,
         &state.iso_cache_dir,
@@ -1414,26 +1450,33 @@ pub async fn execute_build(
             let out_clone = out_img.clone();
             let iso_clone = iso_path.clone();
             let payload_clone = payload.clone();
+            let stage_clone = offline_stage_dir.clone();
             let ch = on_event.clone();
             let report = tokio::task::spawn_blocking(move || {
                 preflight_iso(&iso_clone, &payload_clone, None)?;
                 let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
-                build_virtual_usb(&iso_clone, &payload_clone, &out_clone, &mut |wp| {
-                    if wp.bytes_done == wp.bytes_total
-                        || last_emit.elapsed() >= Duration::from_millis(120)
-                    {
-                        let (speed_bps, eta_secs) = meter.sample(wp.bytes_done, wp.bytes_total);
-                        let _ = ch.send(PipelineEvent::WritingFiles {
-                            current_file: wp.current,
-                            bytes_done: wp.bytes_done,
-                            bytes_total: wp.bytes_total,
-                            speed_bps,
-                            eta_secs,
-                        });
-                        last_emit = Instant::now();
-                    }
-                })
+                build_virtual_usb_with_cache(
+                    &iso_clone,
+                    &payload_clone,
+                    &out_clone,
+                    stage_clone.as_deref(),
+                    &mut |wp| {
+                        if wp.bytes_done == wp.bytes_total
+                            || last_emit.elapsed() >= Duration::from_millis(120)
+                        {
+                            let (speed_bps, eta_secs) = meter.sample(wp.bytes_done, wp.bytes_total);
+                            let _ = ch.send(PipelineEvent::WritingFiles {
+                                current_file: wp.current,
+                                bytes_done: wp.bytes_done,
+                                bytes_total: wp.bytes_total,
+                                speed_bps,
+                                eta_secs,
+                            });
+                            last_emit = Instant::now();
+                        }
+                    },
+                )
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1542,6 +1585,7 @@ pub async fn execute_build(
                 expected_size: pinned_size,
                 expected_serial: pinned_serial,
                 max_single_fat32_bytes: Some(MAX_WIN_FAT32_PART_BYTES),
+                offline_cache_dir: offline_stage_dir,
             };
             let ch = on_event.clone();
             let outcome = tokio::task::spawn_blocking(move || {
