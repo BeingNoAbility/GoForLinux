@@ -22,7 +22,7 @@ use crate::catalog::{RemoteCatalog, is_safe_distro_id, is_valid_flatpak_id};
 use crate::intent::{
     ExperienceConfig, RegionProfile, SafetyMode, SoftwareSelection, TargetConfig, UserIntent,
 };
-use crate::validation::ValidationError;
+use crate::validation::{ValidationError, is_valid_dotfiles_repo_url};
 
 /// Maximum Unicode scalar count allowed in [`GflRecipe::name`].
 pub const MAX_RECIPE_NAME_CHARS: usize = 80;
@@ -153,15 +153,28 @@ impl GflRecipe {
     /// Apply this recipe onto `base` while preserving local identity, Wi-Fi/proxy, output target,
     /// and host locale/timezone/keyboard settings, and clearing stale mirror overrides.
     ///
-    /// **Security invariant**: always clamps `base.target.safety_mode` to
-    /// [`SafetyMode::InteractiveStorage`].
+    /// **Security invariants**:
+    /// - Always clamps `base.target.safety_mode` to [`SafetyMode::InteractiveStorage`].
+    /// - Strips external `experience.dotfiles_repo` by default (`allow_dotfiles = false`) so
+    ///   importing a shared recipe never passively clones a third-party Git repository unless the
+    ///   user explicitly opts in via [`Self::apply_to_intent_with_options`].
     pub fn apply_to_intent(&self, base: &mut UserIntent) {
+        self.apply_to_intent_with_options(base, false);
+    }
+
+    /// Same as [`Self::apply_to_intent`], with an explicit `allow_dotfiles` opt-in for external
+    /// read-only `~/dotfiles` repository URLs.
+    pub fn apply_to_intent_with_options(&self, base: &mut UserIntent, allow_dotfiles: bool) {
         base.target.distro_id = self.distro_id.clone();
         base.target.include_live_entry = self.include_live_entry;
         base.target.safety_mode = SafetyMode::InteractiveStorage;
         base.localization.region_profile = self.region_profile;
         base.mirrors = Default::default();
-        base.experience = self.experience.clone();
+        let mut exp = self.experience.clone();
+        if !allow_dotfiles {
+            exp.dotfiles_repo = None;
+        }
+        base.experience = exp;
         base.software = self.software.clone();
     }
 
@@ -206,6 +219,15 @@ impl GflRecipe {
             return Err(field_err(
                 "distro_id",
                 format!("invalid distro id `{}`", self.distro_id),
+            ));
+        }
+
+        if let Some(repo_url) = &self.experience.dotfiles_repo
+            && !is_valid_dotfiles_repo_url(repo_url)
+        {
+            return Err(field_err(
+                "experience.dotfiles_repo",
+                "must be an HTTPS public Git repository URL without credentials, query parameters, or traversal",
             ));
         }
 
@@ -1513,6 +1535,7 @@ mod tests {
                 windows_like_desktop: true,
                 dev_toolchain: true,
                 container_runtime: crate::ContainerRuntime::PodmanRootless,
+                dotfiles_repo: None,
             },
             software: SoftwareSelection {
                 preset_ids: vec!["gaming".to_string(), "cn_daily".to_string()],
@@ -1523,6 +1546,7 @@ mod tests {
                 mode: OutputMode::UsbUefi,
                 iso_source: Default::default(),
                 target_disk_id: Some("PhysicalDrive2".to_string()),
+                bundle_offline_packages: true,
             },
         }
     }
@@ -1860,5 +1884,64 @@ mod tests {
         assert_eq!(decoded_multi, recipe);
 
         assert!(GflRecipe::from_share_code("goforlinux://recipe?foo=bar", Some(&cat)).is_err());
+    }
+
+    #[test]
+    fn dotfiles_repo_url_enforces_https_no_creds_and_strips_on_default_import() {
+        use crate::validation::is_valid_dotfiles_repo_url;
+
+        assert!(is_valid_dotfiles_repo_url(
+            "https://github.com/alex/dotfiles"
+        ));
+        assert!(is_valid_dotfiles_repo_url(
+            "https://gitlab.com/team/sub/dotfiles.git"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "http://github.com/alex/dotfiles"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "git@github.com:alex/dotfiles.git"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "ssh://github.com/alex/dotfiles.git"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "https://user:ghp_secret@github.com/alex/dotfiles"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "https://github.com/alex/dotfiles?hook=1"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "https://github.com/alex/../etc/passwd"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "https://github.com/-upload-pack/repo"
+        ));
+        assert!(!is_valid_dotfiles_repo_url(
+            "https://localhost/alex/dotfiles"
+        ));
+
+        let mut author = sample_full_intent();
+        author.experience.dotfiles_repo = Some("https://github.com/alex/dotfiles.git".to_string());
+        let recipe = GflRecipe::from_intent(&author, Some("Dev Rig".into()), None);
+        let code = recipe.to_share_code().unwrap();
+        let decoded = GflRecipe::from_share_code(&code, None).unwrap();
+        assert_eq!(
+            decoded.experience.dotfiles_repo.as_deref(),
+            Some("https://github.com/alex/dotfiles.git")
+        );
+
+        // Default import strips external dotfiles_repo (Zero-RCE / no passive clone).
+        let mut target = sample_full_intent();
+        target.experience.dotfiles_repo = None;
+        decoded.apply_to_intent(&mut target);
+        assert_eq!(target.experience.dotfiles_repo, None);
+
+        // Explicit user opt-in preserves the validated HTTPS dotfiles_repo.
+        decoded.apply_to_intent_with_options(&mut target, true);
+        assert_eq!(
+            target.experience.dotfiles_repo.as_deref(),
+            Some("https://github.com/alex/dotfiles.git")
+        );
     }
 }
