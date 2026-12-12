@@ -1,6 +1,6 @@
 [package]
 name = "gfl-download"
-description = "Resumable multi-mirror ISO downloader with stall detection and mandatory SHA-256 verification."
+description = "Resumable multi-mirror ISO & offline package/Flatpak OSTree sideload downloader with mandatory SHA-256 verification."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,9 @@ tokio.workspace = true
 futures.workspace = true
 sha2.workspace = true
 hex.workspace = true
+crc32fast.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -91,3 +91,9 @@ cargo test --workspace
 ## 开源许可
 
 [MIT](LICENSE)
+
+### v0.3 核心升级 — `GFLCACHE` 零联网等待安装期秒装、Bazzite (`fedora-atomic-v1`)、禁 Hook 只读 `~/dotfiles` 与四语界面
+- **`GFLCACHE` 离线预打包与安装期秒装（`--bundle-packages` / `gfl prefetch-packages`）**：跨平台纯 Rust 实现 GVariant 与 Flathub OSTree `indexed-deltas` 静态增量拉取器（零 `libostree` C 依赖），在制盘阶段提前将所选 Flatpak（含 Runtime 与 GL 扩展）及官方 `.deb`/`.rpm` 直装包写入 U 盘 `GFLCACHE` FAT32 分区（或 Ventoy `gfl/cache/`），在操作系统安装落盘阶段（`curtin in-target` / Anaconda `%post`）**100% 离线一步装齐**，首次开机进桌面 `T=0s` 立即可用，彻底告别进系统后再看下载进度条。
+- **Bazzite (Fedora Atomic) `fedora-atomic-v1` 适配器（`bazzite-kde` 与 `bazzite-nvidia`）**：原生支持预烘焙 Steam、Proton、GameMode、MangoHud、解码器及 AMD/Intel 或 NVIDIA Open RTX 独显驱动的原子镜像发行版，零 `dnf` 调用，完整保留上游 `ostreecontainer` OCI 部署钩子并自动适配 `/usr/local/share` 可写回执目录。
+- **禁 Hook 非特权只读 `~/dotfiles` 克隆（`--dotfiles-repo`）**：仅允许公开无凭据 `https://` Git 仓库，强制禁用 Git Hooks、子模块与 LFS 过滤器（导入外部 `#r=` / `.gfl.json` 配方时默认剥离，需用户显式勾选确认后才启用）。
+- **四语完整本地化（`en` / `zh-CN` / `ja-JP` / `ko-KR`）**：全面覆盖英语、简体中文、日语与韩语界面、软件卡片与离线扫码装机小抄卡.
