@@ -29,7 +29,7 @@ pub mod target;
 
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gfl_adapter::grub::{extract_prefix_dir, parse_original, render_grub_cfg};
 use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
@@ -37,9 +37,9 @@ use thiserror::Error;
 
 pub use exfat::{ExfatGeometry, format_exfat, sanitize_exfat_label};
 pub use exporters::{
-    export_ventoy_bundle, export_ventoy_bundle_with_mode, export_ventoy_bundle_with_options,
-    export_vm_seed_iso, list_ventoy_templates_for_images, normalize_ventoy_image_path,
-    rewrite_ventoy_json_image, scan_ventoy_dir_isos,
+    export_offline_cache_to_ventoy, export_ventoy_bundle, export_ventoy_bundle_with_mode,
+    export_ventoy_bundle_with_options, export_vm_seed_iso, list_ventoy_templates_for_images,
+    normalize_ventoy_image_path, rewrite_ventoy_json_image, scan_ventoy_dir_isos,
 };
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
@@ -48,6 +48,8 @@ pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 
 /// Label of Partition 1 (`96 MiB` FAT32 UEFI boot volume) in [`UsbLayout::DualEspIso9660`].
 pub const DUAL_ESP_LABEL: &str = "GFLBOOT";
+/// Label of the optional offline package & Flatpak OSTree sideload partition (`GFLCACHE`).
+pub const OFFLINE_CACHE_LABEL: &str = "GFLCACHE";
 /// Byte size of Partition 1 (`96 MiB` >= 65,525 clusters @ 1 sector/cluster: valid FAT32!).
 pub const DUAL_ESP_BYTES: u64 = 96 * 1024 * 1024;
 /// Threshold (`32,000 MiB`) up to which [`restore_usb_device`] formats a single `FAT32` partition;
@@ -76,7 +78,7 @@ pub enum UsbLayout {
     DualEspIso9660,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct UsbWriteOptions {
     /// Optional cap on Partition 1 size in [`UsbLayout::SingleFat32`] (e.g. `32_000 MiB` on
     /// 64 GB / 128 GB sticks for maximum Windows FAT32 compatibility and fast FAT table writes).
@@ -85,6 +87,9 @@ pub struct UsbWriteOptions {
     pub force_layout: Option<UsbLayout>,
     /// Optional ISO 9660 Level 3 extent split threshold override (defaults to `ISO9660_MAX_EXTENT_BYTES`).
     pub iso9660_max_extent_bytes: Option<u64>,
+    /// Optional host directory containing pre-downloaded direct `.deb`/`.rpm` installers and
+    /// `.ostree/repo` Flatpak static deltas to write into a dedicated `GFLCACHE` FAT32 partition.
+    pub offline_cache_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Error)]
@@ -113,6 +118,8 @@ pub struct WriteReport {
     pub files_written: usize,
     pub bytes_written: u64,
     pub grub_cfgs_written: Vec<String>,
+    /// `(first_lba, byte_len)` of the `GFLCACHE` offline package partition when written.
+    pub offline_cache_partition: Option<(u64, u64)>,
 }
 
 /// Overlay and host-directory paths must be relative, forward-slash, without `..`, `\`, or `:`.
@@ -542,6 +549,7 @@ pub fn populate<T: TargetFs>(
         files_written: files,
         bytes_written: done,
         grub_cfgs_written: grub_written,
+        offline_cache_partition: None,
     })
 }
 
@@ -725,6 +733,133 @@ pub fn write_to_directory(
     populate(&mut t, iso_path, &analysis, &entries, payload, progress)
 }
 
+/// Walk `root` deterministically and return `(forward_slash_rel_path, full_path, size_bytes)`.
+pub(crate) fn collect_offline_cache_entries(
+    root: &Path,
+) -> Result<Vec<(String, PathBuf, u64)>, UsbError> {
+    fn walk(
+        base: &Path,
+        dir: &Path,
+        out: &mut Vec<(String, PathBuf, u64)>,
+    ) -> Result<(), UsbError> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                walk(base, &p, out)?;
+            } else if ft.is_file() {
+                let rel_os = p.strip_prefix(base).map_err(|_| {
+                    UsbError::UnsafePath(format!("cache file `{}` escaped root", p.display()))
+                })?;
+                let rel = rel_os
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                check_rel_path(&rel)?;
+                let sz = entry.metadata()?.len();
+                if sz > u64::from(u32::MAX) {
+                    return Err(UsbError::Layout(format!(
+                        "offline cache file `{rel}` ({sz} bytes) exceeds 4 GiB FAT32 single-file limit"
+                    )));
+                }
+                out.push((rel, p, sz));
+            }
+        }
+        Ok(())
+    }
+
+    if !root.is_dir() {
+        return Err(UsbError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!(
+                "offline cache directory `{}` does not exist",
+                root.display()
+            ),
+        )));
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+/// Compute a 1 MiB-aligned FAT32 partition byte size (>= `96 MiB` for valid FAT32 cluster count)
+/// sufficient to store `entries`.
+pub fn offline_cache_partition_bytes(entries: &[(String, PathBuf, u64)]) -> Result<u64, UsbError> {
+    let mib = 1024 * 1024u64;
+    let cluster = 32 * 1024u64;
+    let mut data_bytes = 0u64;
+    let mut dirs = std::collections::BTreeSet::new();
+    for (rel, _, sz) in entries {
+        data_bytes = data_bytes.saturating_add(sz.div_ceil(cluster) * cluster);
+        let mut cur = rel.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            dirs.insert(parent.to_string());
+            cur = parent;
+        }
+    }
+    let meta_slack = (entries.len() as u64 + dirs.len() as u64 * 2 + 128) * cluster;
+    let raw = data_bytes + data_bytes / 32 + meta_slack + 32 * mib;
+    let aligned = raw.div_ceil(mib).max(96) * mib;
+    if aligned > MAX_RESTORE_FAT32_BYTES {
+        return Err(UsbError::Layout(format!(
+            "offline package cache ({aligned} bytes) exceeds 32,000 MiB FAT32 partition cap"
+        )));
+    }
+    Ok(aligned)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_offline_cache_partition<W: Read + Write + Seek>(
+    dev: &mut W,
+    part_offset: u64,
+    part_len: u64,
+    distro_id: &str,
+    entries: &[(String, PathBuf, u64)],
+    progress: &mut dyn FnMut(WriteProgress),
+    base_done: u64,
+    grand_total: u64,
+) -> Result<(usize, u64), UsbError> {
+    let mut builder = Fat32Builder::new(
+        dev,
+        part_offset,
+        part_len,
+        OFFLINE_CACHE_LABEL,
+        &format!("{distro_id}:gflcache"),
+    )?;
+    let mut created_dirs = std::collections::BTreeSet::new();
+    let mut written_files = 0usize;
+    let mut written_bytes = 0u64;
+    for (rel, full_path, sz) in entries {
+        if let Some(parent) = parent_of(rel)
+            && created_dirs.insert(parent.to_string())
+        {
+            builder.create_dir_all(parent)?;
+        }
+        progress(WriteProgress {
+            bytes_done: base_done.saturating_add(written_bytes),
+            bytes_total: grand_total.max(base_done.saturating_add(written_bytes)),
+            current: format!("GFLCACHE/{rel}"),
+        });
+        let mut f = std::fs::File::open(full_path)?;
+        builder.write_file(rel, &mut f, *sz)?;
+        written_files += 1;
+        written_bytes = written_bytes.saturating_add(*sz);
+    }
+    builder.finish()?;
+    progress(WriteProgress {
+        bytes_done: grand_total.max(base_done.saturating_add(written_bytes)),
+        bytes_total: grand_total.max(base_done.saturating_add(written_bytes)),
+        current: String::new(),
+    });
+    Ok((written_files, written_bytes))
+}
+
 /// Size a disk image for the given [`UsbLayout`] (+ overlay + filesystem overhead + headroom).
 pub fn image_size_for_layout(a: &IsoAnalysis, overlay_bytes: u64, layout: UsbLayout) -> u64 {
     let mib = 1024 * 1024;
@@ -775,6 +910,7 @@ pub fn write_usb_device<D: Read + Write + Seek>(
             max_single_fat32_bytes,
             force_layout: None,
             iso9660_max_extent_bytes: None,
+            offline_cache_dir: None,
         },
         progress,
     )
@@ -817,8 +953,31 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
         options.force_layout,
     )?;
 
+    let cache_plan = if let Some(ref cache_dir) = options.offline_cache_dir {
+        let c_entries = collect_offline_cache_entries(cache_dir)?;
+        if c_entries.is_empty() {
+            None
+        } else {
+            let part_bytes = offline_cache_partition_bytes(&c_entries)?;
+            let raw_bytes: u64 = c_entries.iter().map(|(_, _, sz)| *sz).sum();
+            Some((c_entries, part_bytes, raw_bytes))
+        }
+    } else {
+        None
+    };
+
+    let overlay_bytes: u64 = payload
+        .overlay_files
+        .iter()
+        .map(|f| f.contents.len() as u64)
+        .sum();
+
     let mut aligned = AlignedSectorDevice::new(dev, usable_bytes, align)?;
     let total_lbas = usable_bytes / gpt::LBA;
+    let (_, last_usable_lba) = gpt::usable_range(total_lbas);
+    let max_aligned_last_lba = ((last_usable_lba + 1) / 2048)
+        .saturating_mul(2048)
+        .saturating_sub(1);
     let mib = 1024 * 1024u64;
 
     let report = match layout {
@@ -833,15 +992,40 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
                     }
                 }
             }
-            gpt::write_gpt(
-                &mut aligned,
-                total_lbas,
-                std::slice::from_ref(&part),
-                &payload.distro_id,
-            )?;
 
-            let start = part.first_lba * gpt::LBA;
-            let len = (part.last_lba - part.first_lba + 1) * gpt::LBA;
+            let mut parts_vec = vec![part.clone()];
+            let mut cache_part_range = None;
+            if let Some((_, cache_part_bytes, _)) = &cache_plan {
+                let p1_needed = (image_size_for_layout(&analysis, overlay_bytes, layout)
+                    + 32 * mib)
+                    .div_ceil(mib)
+                    * mib;
+                let p1_last = parts_vec[0]
+                    .first_lba
+                    .saturating_add(p1_needed / gpt::LBA)
+                    .saturating_sub(1);
+                let cache_lbas = cache_part_bytes / gpt::LBA;
+                let p2_first = p1_last + 1;
+                let p2_last = p2_first.saturating_add(cache_lbas).saturating_sub(1);
+                if p2_last > max_aligned_last_lba {
+                    return Err(UsbError::Layout(format!(
+                        "USB drive ({usable_bytes} bytes) is too small for ISO + GFLCACHE offline packages"
+                    )));
+                }
+                parts_vec[0].last_lba = p1_last;
+                parts_vec.push(gpt::GptPartition {
+                    type_guid: gpt::BASIC_DATA,
+                    name: OFFLINE_CACHE_LABEL.into(),
+                    first_lba: p2_first,
+                    last_lba: p2_last,
+                });
+                cache_part_range = Some((p2_first, *cache_part_bytes));
+            }
+
+            gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
+
+            let start = parts_vec[0].first_lba * gpt::LBA;
+            let len = (parts_vec[0].last_lba - parts_vec[0].first_lba + 1) * gpt::LBA;
             let mut builder =
                 Fat32Builder::new(&mut aligned, start, len, VOLUME_LABEL, &payload.distro_id)?;
             let mut r = populate(
@@ -854,10 +1038,30 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
             )?;
             r.layout = UsbLayout::SingleFat32;
             builder.finish()?;
+
+            if let (Some((c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
+                (&cache_plan, cache_part_range)
+            {
+                let base_done = r.bytes_written;
+                let grand_total = base_done.saturating_add(*c_raw);
+                let (cf, cb) = populate_offline_cache_partition(
+                    &mut aligned,
+                    c_first_lba * gpt::LBA,
+                    c_len,
+                    &payload.distro_id,
+                    c_entries,
+                    progress,
+                    base_done,
+                    grand_total,
+                )?;
+                r.files_written += cf;
+                r.bytes_written += cb;
+                r.offline_cache_partition = Some((c_first_lba, c_len));
+            }
             r
         }
         UsbLayout::DualEspIso9660 => {
-            let mut parts = gpt::dual_partitions(
+            let base_parts = gpt::dual_partitions(
                 total_lbas,
                 DUAL_ESP_BYTES,
                 gpt::BASIC_DATA,
@@ -865,27 +1069,43 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
                 gpt::LINUX_FILESYSTEM_DATA,
                 VOLUME_LABEL,
             )?;
-            let overlay_bytes: u64 = payload
-                .overlay_files
-                .iter()
-                .map(|f| f.contents.len() as u64)
-                .sum();
+            let mut parts_vec = base_parts.to_vec();
             let p2_target_bytes = (image_size_for_layout(&analysis, overlay_bytes, layout)
                 .saturating_sub(DUAL_ESP_BYTES)
                 + 32 * mib)
                 .div_ceil(mib)
                 * mib;
-            let p2_cap_last = parts[1]
+            let p2_cap_last = parts_vec[1]
                 .first_lba
                 .saturating_add(p2_target_bytes / gpt::LBA)
                 .saturating_sub(1);
-            if parts[1].last_lba > p2_cap_last && p2_cap_last >= parts[1].first_lba {
-                parts[1].last_lba = p2_cap_last;
+            if parts_vec[1].last_lba > p2_cap_last && p2_cap_last >= parts_vec[1].first_lba {
+                parts_vec[1].last_lba = p2_cap_last;
             }
-            gpt::write_gpt(&mut aligned, total_lbas, &parts, &payload.distro_id)?;
 
-            let p1_start = parts[0].first_lba * gpt::LBA;
-            let p1_len = (parts[0].last_lba - parts[0].first_lba + 1) * gpt::LBA;
+            let mut cache_part_range = None;
+            if let Some((_, cache_part_bytes, _)) = &cache_plan {
+                let cache_lbas = cache_part_bytes / gpt::LBA;
+                let p3_first = parts_vec[1].last_lba + 1;
+                let p3_last = p3_first.saturating_add(cache_lbas).saturating_sub(1);
+                if p3_last > max_aligned_last_lba {
+                    return Err(UsbError::Layout(format!(
+                        "USB drive ({usable_bytes} bytes) is too small for DualEspIso9660 + GFLCACHE ({cache_part_bytes} bytes)"
+                    )));
+                }
+                parts_vec.push(gpt::GptPartition {
+                    type_guid: gpt::BASIC_DATA,
+                    name: OFFLINE_CACHE_LABEL.into(),
+                    first_lba: p3_first,
+                    last_lba: p3_last,
+                });
+                cache_part_range = Some((p3_first, *cache_part_bytes));
+            }
+
+            gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
+
+            let p1_start = parts_vec[0].first_lba * gpt::LBA;
+            let p1_len = (parts_vec[0].last_lba - parts_vec[0].first_lba + 1) * gpt::LBA;
             populate_dual_esp(
                 &mut aligned,
                 p1_start,
@@ -898,8 +1118,8 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
                 &grub_plan,
             )?;
 
-            let p2_start = parts[1].first_lba * gpt::LBA;
-            let p2_len = (parts[1].last_lba - parts[1].first_lba + 1) * gpt::LBA;
+            let p2_start = parts_vec[1].first_lba * gpt::LBA;
+            let p2_len = (parts_vec[1].last_lba - parts_vec[1].first_lba + 1) * gpt::LBA;
             let mut iso_builder =
                 Iso9660Builder::new(&mut aligned, p2_start, p2_len, VOLUME_LABEL)?;
             if let Some(max_ext) = options.iso9660_max_extent_bytes {
@@ -915,6 +1135,26 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
             )?;
             r.layout = UsbLayout::DualEspIso9660;
             iso_builder.finish()?;
+
+            if let (Some((c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
+                (&cache_plan, cache_part_range)
+            {
+                let base_done = r.bytes_written;
+                let grand_total = base_done.saturating_add(*c_raw);
+                let (cf, cb) = populate_offline_cache_partition(
+                    &mut aligned,
+                    c_first_lba * gpt::LBA,
+                    c_len,
+                    &payload.distro_id,
+                    c_entries,
+                    progress,
+                    base_done,
+                    grand_total,
+                )?;
+                r.files_written += cf;
+                r.bytes_written += cb;
+                r.offline_cache_partition = Some((c_first_lba, c_len));
+            }
             r
         }
     };
@@ -1040,6 +1280,18 @@ pub fn build_virtual_usb(
     out_img: &Path,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<WriteReport, UsbError> {
+    build_virtual_usb_with_cache(iso_path, payload, out_img, None, progress)
+}
+
+/// Same as [`build_virtual_usb`], optionally appending a `GFLCACHE` offline package partition
+/// populated from `offline_cache_dir`.
+pub fn build_virtual_usb_with_cache(
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    out_img: &Path,
+    offline_cache_dir: Option<&Path>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<WriteReport, UsbError> {
     let (analysis, entries) = analyze(iso_path)?;
     let layout = select_usb_layout(&analysis)?;
     let _ = preflight_analyzed(&analysis, &entries, iso_path, payload, None, Some(layout))?;
@@ -1048,7 +1300,18 @@ pub fn build_virtual_usb(
         .iter()
         .map(|f| f.contents.len() as u64)
         .sum();
-    let size = image_size_for_layout(&analysis, overlay, layout);
+    let mib = 1024 * 1024u64;
+    let extra_cache_bytes = if let Some(dir) = offline_cache_dir {
+        let c_entries = collect_offline_cache_entries(dir)?;
+        if c_entries.is_empty() {
+            0
+        } else {
+            offline_cache_partition_bytes(&c_entries)? + 36 * mib
+        }
+    } else {
+        0
+    };
+    let size = image_size_for_layout(&analysis, overlay, layout) + extra_cache_bytes;
 
     if let Some(parent) = out_img.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -1060,7 +1323,20 @@ pub fn build_virtual_usb(
         .truncate(true)
         .open(out_img)?;
     file.set_len(size)?;
-    let report = write_usb_device(&file, size, 512, iso_path, payload, None, progress)?;
+    let report = write_usb_device_with_options(
+        &file,
+        size,
+        512,
+        iso_path,
+        payload,
+        UsbWriteOptions {
+            max_single_fat32_bytes: None,
+            force_layout: None,
+            iso9660_max_extent_bytes: None,
+            offline_cache_dir: offline_cache_dir.map(Path::to_path_buf),
+        },
+        progress,
+    )?;
     file.sync_all()?;
     Ok(report)
 }
@@ -1429,5 +1705,136 @@ mod tests {
         assert_eq!(root_entries[32], 0x81); // Allocation Bitmap
         assert_eq!(root_entries[64], 0x82); // Up-case Table
         assert_eq!(root_entries[96], 0x00); // End-of-directory
+    }
+
+    #[test]
+    fn gflcache_partition_is_created_and_readable_via_fatfs_in_dual_layout() {
+        use hadris_iso::read::PathSeparator;
+        use hadris_iso::write::options::{CreationFeatures, IsoFormatOptions};
+        use hadris_iso::write::{File as IsoFile, InputFiles, IsoImageWriter};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let iso_p = tmp.path().join("mini.iso");
+        let grub_cfg =
+            b"menuentry 'Test' {\n  linux /casper/vmlinuz quiet ---\n  initrd /casper/initrd\n}\n";
+        let files = vec![
+            IsoFile::Directory {
+                name: Arc::new("EFI".into()),
+                children: vec![IsoFile::Directory {
+                    name: Arc::new("BOOT".into()),
+                    children: vec![IsoFile::File {
+                        name: Arc::new("BOOTX64.EFI".into()),
+                        contents: b"MZ_FAKE_SHIM".to_vec(),
+                    }],
+                }],
+            },
+            IsoFile::Directory {
+                name: Arc::new("boot".into()),
+                children: vec![IsoFile::Directory {
+                    name: Arc::new("grub".into()),
+                    children: vec![IsoFile::File {
+                        name: Arc::new("grub.cfg".into()),
+                        contents: grub_cfg.to_vec(),
+                    }],
+                }],
+            },
+            IsoFile::Directory {
+                name: Arc::new("casper".into()),
+                children: vec![
+                    IsoFile::File {
+                        name: Arc::new("vmlinuz".into()),
+                        contents: b"KERNEL".to_vec(),
+                    },
+                    IsoFile::File {
+                        name: Arc::new("initrd".into()),
+                        contents: b"INITRD".to_vec(),
+                    },
+                ],
+            },
+        ];
+        let mut iso_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&iso_p)
+            .unwrap();
+        IsoImageWriter::create(
+            &mut iso_f,
+            InputFiles {
+                path_separator: PathSeparator::ForwardSlash,
+                files,
+            },
+            IsoFormatOptions {
+                volume_name: "MINI_ISO".into(),
+                system_id: None,
+                volume_set_id: None,
+                publisher_id: None,
+                preparer_id: None,
+                application_id: None,
+                sector_size: 2048,
+                path_separator: PathSeparator::ForwardSlash,
+                features: CreationFeatures::extensions(),
+                strict_charset: false,
+            },
+        )
+        .unwrap();
+        drop(iso_f);
+
+        let cache_dir = tmp.path().join("offline-stage");
+        std::fs::create_dir_all(cache_dir.join("direct")).unwrap();
+        std::fs::create_dir_all(cache_dir.join(".ostree/repo")).unwrap();
+        std::fs::write(cache_dir.join("direct/chrome.deb"), b"!<arch>\nCHROME_DEB").unwrap();
+        std::fs::write(
+            cache_dir.join(".ostree/repo/summary.idx"),
+            b"SUMMARY_IDX_BYTES",
+        )
+        .unwrap();
+
+        let out_img = tmp.path().join("dual-with-cache.img");
+        let img_size = 320 * 1024 * 1024u64;
+        let out_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_img)
+            .unwrap();
+        out_f.set_len(img_size).unwrap();
+
+        let payload = dummy_payload();
+        let report = write_usb_device_with_options(
+            &out_f,
+            img_size,
+            512,
+            &iso_p,
+            &payload,
+            UsbWriteOptions {
+                max_single_fat32_bytes: None,
+                force_layout: Some(UsbLayout::DualEspIso9660),
+                iso9660_max_extent_bytes: None,
+                offline_cache_dir: Some(cache_dir),
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        out_f.sync_all().unwrap();
+
+        let (cache_lba, cache_len) = report
+            .offline_cache_partition
+            .expect("GFLCACHE 3rd partition created");
+        let deb_back =
+            read_file_from_image(&out_img, cache_lba * 512, cache_len, "direct/chrome.deb")
+                .unwrap();
+        assert_eq!(deb_back, b"!<arch>\nCHROME_DEB");
+        let idx_back = read_file_from_image(
+            &out_img,
+            cache_lba * 512,
+            cache_len,
+            ".ostree/repo/summary.idx",
+        )
+        .unwrap();
+        assert_eq!(idx_back, b"SUMMARY_IDX_BYTES");
     }
 }

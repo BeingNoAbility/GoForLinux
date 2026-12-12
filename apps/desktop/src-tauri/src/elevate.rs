@@ -58,6 +58,8 @@ pub struct FlashUsbJob {
     pub expected_size: Option<u64>,
     pub expected_serial: Option<String>,
     pub max_single_fat32_bytes: Option<u64>,
+    #[serde(default)]
+    pub offline_cache_dir: Option<PathBuf>,
 }
 
 /// Verified outcome returned upon completion of raw USB flashing.
@@ -68,6 +70,8 @@ pub struct FlashUsbOutcome {
     pub files_written: usize,
     pub bytes_written: u64,
     pub grub_cfgs_written: Vec<String>,
+    #[serde(default)]
+    pub has_offline_cache: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -332,13 +336,18 @@ fn execute_raw_flash_job(
         )
         .map_err(|e| e.to_string())?;
     let disk_id = raw.disk_id.clone();
-    let report = gfl_usb::write_usb_device(
+    let report = gfl_usb::write_usb_device_with_options(
         &mut raw.file,
         raw.size_bytes,
         raw.sector_align,
         &req.iso_path,
         &req.payload,
-        req.max_single_fat32_bytes,
+        gfl_usb::UsbWriteOptions {
+            max_single_fat32_bytes: req.max_single_fat32_bytes,
+            force_layout: None,
+            iso9660_max_extent_bytes: None,
+            offline_cache_dir: req.offline_cache_dir.clone(),
+        },
         on_progress,
     )
     .map_err(|e| e.to_string())?;
@@ -349,6 +358,7 @@ fn execute_raw_flash_job(
         files_written: report.files_written,
         bytes_written: report.bytes_written,
         grub_cfgs_written: report.grub_cfgs_written,
+        has_offline_cache: report.offline_cache_partition.is_some(),
     })
 }
 
@@ -2114,6 +2124,7 @@ mod tests {
             expected_size: None,
             expected_serial: None,
             max_single_fat32_bytes: None,
+            offline_cache_dir: None,
         };
         let err = execute_raw_flash_job(&job, &mut |_| {}).unwrap_err();
         assert!(
@@ -2150,6 +2161,7 @@ mod tests {
             files_written: 642,
             bytes_written: 6_482_500_000,
             grub_cfgs_written: vec!["boot/grub/grub.cfg".to_string()],
+            has_offline_cache: false,
         };
         let done_ok = HelperStreamMsg::Done(HelperEnvelope::Ok {
             token: tok.to_string(),
@@ -2248,6 +2260,7 @@ mod tests {
             expected_size: None,
             expected_serial: None,
             max_single_fat32_bytes: None,
+            offline_cache_dir: None,
         };
 
         let tok_for_client = token.clone();

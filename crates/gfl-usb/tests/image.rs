@@ -411,6 +411,7 @@ fn dual_esp_iso9660_layout_streams_4k_aligned_boot_esp_and_level3_multi_extent_d
             // Split >= 32 KiB files (`casper/vmlinuz` = 70,000B, `casper/initrd` = 50,000B)
             // across multiple ISO 9660 Level 3 extents!
             iso9660_max_extent_bytes: Some(32 * 1024),
+            offline_cache_dir: None,
         },
         &mut |_| {},
     )
