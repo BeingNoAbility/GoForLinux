@@ -27,6 +27,7 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
           $openHeads = @(gh api "repos/$env:REPO/pulls?state=open&per_page=100" --jq '.[].head.ref')
           $branches = @(gh api --paginate "repos/$env:REPO/branches?per_page=100" --jq '.[].name')
           foreach ($b in $branches) {
@@ -113,7 +114,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $signDir = Join-Path $RUNNER_TEMP "gfl-signing"
+          $signDir = Join-Path $env:RUNNER_TEMP "gfl-signing"
           New-Item -ItemType Directory -Force -Path $signDir | Out-Null
           $helper = Join-Path $signDir "sign-file.ps1"
 
@@ -224,12 +225,13 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           FULL_REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
+          $PSNativeCommandUseErrorActionPreference = $false
           $isTagPush = $env:FULL_REF.StartsWith("refs/tags/v")
           if ($isTagPush) {
             $tagName = $env:REF_NAME
@@ -241,7 +243,7 @@ jobs:
             $tagName = "v$($Matches[1])"
           }
 
-          cmd /c "gh release view $tagName >nul 2>&1"
+          cmd /c "gh release view $tagName --repo $env:REPO >nul 2>&1"
           $releaseExists = ($LASTEXITCODE -eq 0)
 
           if ((-not $isTagPush) -and $releaseExists) {
@@ -256,28 +258,31 @@ jobs:
           ) + @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object { $_.FullName }) `
             + @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/msi/*.msi" | ForEach-Object { $_.FullName })
 
-          $notesFile = Join-Path $RUNNER_TEMP "release-notes.md"
-          @"
-          ## Which File Should I Download? / 下载文件选哪一个？
-
-          - **`GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数个人用户)** — Graphical Windows 10/11 desktop wizard + registers `goforlinux://` 1-click recipe links from the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/). / 图形化桌面装机向导，支持从在线配方工坊一键唤醒导入装机配方。
-          - **`GoForLinux-portable-x64.exe` (Portable GUI / 免安装单文件版)** — Zero-install graphical desktop wizard (paste `#r=` recipe links directly after launch). / 双击即用的免安装图形客户端，支持剪贴板一键粘贴 `#r=` 配方。
-          - **`GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package.
-          - **`gfl.exe` (Headless CLI Only / 仅限终端命令行)** — Command-line automation tool for PowerShell / lab deployment (no graphical window when double-clicked). / 纯命令行工具，双击无图形窗口，普通用户请下载上方 `*-setup.exe`。
-
-          > **Windows SmartScreen Tip / 蓝框拦截提示**: On unsigned community builds, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info -> Run anyway** (**更多信息 -> 仍要运行**).
-          "@ | Set-Content -Path $notesFile -Encoding UTF8
+          $tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $notesFile = Join-Path $tempDir "release-notes.md"
+          $notesLines = @(
+            '## Which File Should I Download? / 下载文件选哪一个？',
+            '',
+            '- **`GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数个人用户)** — Graphical Windows 10/11 desktop wizard + registers `goforlinux://` 1-click recipe links from the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/). / 图形化桌面装机向导，支持从在线配方工坊一键唤醒导入装机配方。',
+            '- **`GoForLinux-portable-x64.exe` (Portable GUI / 免安装单文件版)** — Zero-install graphical desktop wizard (paste `#r=` recipe links directly after launch). / 双击即用的免安装图形客户端，支持剪贴板一键粘贴 `#r=` 配方。',
+            '- **`GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package.',
+            '- **`gfl.exe` (Headless CLI Only / 仅限终端命令行)** — Command-line automation tool for PowerShell / lab deployment (no graphical window when double-clicked). / 纯命令行工具，双击无图形窗口，普通用户请下载上方 `*-setup.exe`。',
+            '',
+            '> **Windows SmartScreen Tip / 蓝框拦截提示**: On unsigned community builds, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info -> Run anyway** (**更多信息 -> 仍要运行**).'
+          )
+          [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
 
           if (-not $releaseExists) {
-            gh release create $tagName @assets `
+            & gh release create $tagName @assets `
+              --repo $env:REPO `
               --target $env:COMMIT_SHA `
               --title "GoForLinux $tagName" `
               --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with code $LASTEXITCODE" }
           } else {
-            gh release upload $tagName @assets --clobber
+            & gh release upload $tagName @assets --repo $env:REPO --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with code $LASTEXITCODE" }
-            gh release edit $tagName --draft=false --notes-file $notesFile
+            & gh release edit $tagName --repo $env:REPO --draft=false --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with code $LASTEXITCODE" }
           }
 
