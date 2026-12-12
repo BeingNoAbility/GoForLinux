@@ -697,6 +697,57 @@ impl RemoteCatalog {
         }
         Ok(out)
     }
+
+    /// Distro-aware software plan: delegates to [`Self::resolve_software`] on mutable package-managed
+    /// distros, and adapts curated native apps cleanly onto immutable `fedora-atomic-v1` (Bazzite)
+    /// systems where Steam & gaming drivers are pre-baked in `/usr` and desktop apps install as
+    /// Flatpaks (eligible for `GFLCACHE` offline sideloading, zero `dnf` invocation).
+    pub fn resolve_software_for_distro(
+        &self,
+        intent: &UserIntent,
+        distro: &DistroSpec,
+    ) -> Result<ResolvedSoftware, CatalogLookupError> {
+        let base = self.resolve_software(intent, distro.family)?;
+        if distro.adapter != "fedora-atomic-v1" {
+            return Ok(base);
+        }
+
+        let mut flatpaks = Vec::new();
+        let mut seen_fp = BTreeSet::new();
+        let mut push_fp = |fp_id: &str| {
+            if seen_fp.insert(fp_id.to_string()) {
+                flatpaks.push(fp_id.to_string());
+            }
+        };
+
+        let mut gaming = base.gaming_ready;
+        for app in &base.native {
+            match app.id.as_str() {
+                // Pre-baked natively inside every official Bazzite OCI/ISO image.
+                "steam" => {
+                    gaming = true;
+                }
+                "chrome" => push_fp("com.google.Chrome"),
+                "vscode" => push_fp("com.visualstudio.code"),
+                "wechat" => push_fp("com.tencent.WeChat"),
+                _ => {
+                    if let AppInstaller::Flatpak { app_id } = &app.installer {
+                        push_fp(app_id);
+                    }
+                }
+            }
+        }
+        for id in &base.flatpak_ids {
+            push_fp(id);
+        }
+
+        Ok(ResolvedSoftware {
+            native: Vec::new(),
+            flatpak_ids: flatpaks,
+            gaming_ready: gaming,
+            needs_rpmfusion: false,
+        })
+    }
 }
 
 #[cfg(test)]
