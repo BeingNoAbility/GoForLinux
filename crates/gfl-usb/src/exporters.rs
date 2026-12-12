@@ -229,10 +229,62 @@ pub fn scan_ventoy_dir_isos(
     exact_matches
 }
 
+fn extract_template_strings(val: Option<&serde_json::Value>) -> Vec<String> {
+    match val {
+        Some(serde_json::Value::String(s)) if !s.trim().is_empty() => vec![s.clone()],
+        Some(serde_json::Value::Array(items)) => items
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Read `ventoy/ventoy.json` under `ventoy_root` and list existing `"auto_install"` template paths
+/// associated with any of `candidate_images` (or matching `distro_id` filename prefix).
+pub fn list_ventoy_templates_for_images(
+    ventoy_root: &Path,
+    distro_id: &str,
+    candidate_images: &[String],
+) -> Vec<String> {
+    let path = ventoy_root.join("ventoy/ventoy.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return Vec::new();
+    };
+    let Some(arr) = doc.get("auto_install").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let prefix = format!("/gfl/ventoy/{distro_id}");
+    let mut out = Vec::new();
+    for entry in arr {
+        let img = entry.get("image").and_then(|v| v.as_str()).unwrap_or("");
+        let img_matches = candidate_images
+            .iter()
+            .any(|cand| cand.eq_ignore_ascii_case(img));
+        for tpl in extract_template_strings(entry.get("template")) {
+            if (img_matches || tpl.starts_with(&prefix))
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(&tpl))
+            {
+                out.push(tpl);
+            }
+        }
+    }
+    out
+}
+
 fn merge_plugin_array_by_image(
     ex_obj: &mut serde_json::Map<String, serde_json::Value>,
     incoming: &serde_json::Value,
     plugin_key: &str,
+    replace_templates: bool,
 ) -> Result<(), UsbError> {
     let Some(in_items) = incoming.get(plugin_key).and_then(|v| v.as_array()) else {
         return Ok(());
@@ -240,38 +292,87 @@ fn merge_plugin_array_by_image(
     if in_items.is_empty() {
         return Ok(());
     }
+    let arr = ex_obj
+        .entry(plugin_key.to_string())
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    let Some(list) = arr.as_array_mut() else {
+        return Err(UsbError::Layout(format!(
+            "existing ventoy/ventoy.json `{plugin_key}` field is not an array; refusing to overwrite"
+        )));
+    };
+
+    if plugin_key == "auto_install" && !replace_templates {
+        for in_item in in_items {
+            let Some(in_img) = in_item.get("image").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let in_templates = extract_template_strings(in_item.get("template"));
+            if let Some(ex_entry) = list.iter_mut().find(|item| {
+                item.get("image")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|img| img.eq_ignore_ascii_case(in_img))
+            }) {
+                let mut merged_tpls = extract_template_strings(ex_entry.get("template"));
+                for tpl in in_templates {
+                    if let Some(pos) = merged_tpls
+                        .iter()
+                        .position(|e| e.eq_ignore_ascii_case(&tpl))
+                    {
+                        merged_tpls[pos] = tpl;
+                    } else {
+                        merged_tpls.push(tpl);
+                    }
+                }
+                if let Some(map) = ex_entry.as_object_mut() {
+                    map.insert(
+                        "image".into(),
+                        serde_json::Value::String(in_img.to_string()),
+                    );
+                    map.insert(
+                        "template".into(),
+                        serde_json::Value::Array(
+                            merged_tpls
+                                .into_iter()
+                                .map(serde_json::Value::String)
+                                .collect(),
+                        ),
+                    );
+                }
+            } else {
+                list.push(in_item.clone());
+            }
+        }
+        return Ok(());
+    }
+
     let incoming_images: Vec<&str> = in_items
         .iter()
         .filter_map(|item| item.get("image").and_then(|v| v.as_str()))
         .collect();
-    let arr = ex_obj
-        .entry(plugin_key.to_string())
-        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    if let Some(list) = arr.as_array_mut() {
-        list.retain(|item| {
-            item.get("image")
-                .and_then(|v| v.as_str())
-                .is_none_or(|img| {
-                    !incoming_images
-                        .iter()
-                        .any(|in_img| img.eq_ignore_ascii_case(in_img))
-                })
-        });
-        list.extend(in_items.iter().cloned());
-        Ok(())
-    } else {
-        Err(UsbError::Layout(format!(
-            "existing ventoy/ventoy.json `{plugin_key}` field is not an array; refusing to overwrite"
-        )))
-    }
+    list.retain(|item| {
+        item.get("image")
+            .and_then(|v| v.as_str())
+            .is_none_or(|img| {
+                !incoming_images
+                    .iter()
+                    .any(|in_img| img.eq_ignore_ascii_case(in_img))
+            })
+    });
+    list.extend(in_items.iter().cloned());
+    Ok(())
 }
 
 /// Merge a newly generated `ventoy.json` document into an existing one (preserving unrelated
-/// Ventoy plugins and `auto_install` / `injection` rules for other ISOs on the stick).
+/// Ventoy plugins, rules for other ISOs, and—unless `replace_templates` is `true`—coexisting
+/// GoForLinux or user auto-install templates on the same ISO).
 ///
 /// Strips an optional UTF-8 BOM (`\u{FEFF}`, common when edited in Windows Notepad) and fails
 /// safely instead of clobbering malformed user configs.
-fn merge_ventoy_json(existing_raw: &str, incoming_raw: &str) -> Result<String, UsbError> {
+fn merge_ventoy_json(
+    existing_raw: &str,
+    incoming_raw: &str,
+    replace_templates: bool,
+) -> Result<String, UsbError> {
     let trimmed = existing_raw.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Ok(incoming_raw.to_string());
@@ -289,8 +390,8 @@ fn merge_ventoy_json(existing_raw: &str, incoming_raw: &str) -> Result<String, U
         ));
     };
 
-    merge_plugin_array_by_image(ex_obj, &incoming, "auto_install")?;
-    merge_plugin_array_by_image(ex_obj, &incoming, "injection")?;
+    merge_plugin_array_by_image(ex_obj, &incoming, "auto_install", replace_templates)?;
+    merge_plugin_array_by_image(ex_obj, &incoming, "injection", true)?;
 
     serde_json::to_string_pretty(&existing)
         .map_err(|e| UsbError::Layout(format!("failed to serialize merged ventoy.json: {e}")))
@@ -313,6 +414,18 @@ pub fn export_ventoy_bundle_with_options(
     payload: &GeneratedPayload,
     out_dir: &Path,
     custom_image_path: Option<&str>,
+) -> Result<Vec<String>, UsbError> {
+    export_ventoy_bundle_with_mode(payload, out_dir, custom_image_path, false)
+}
+
+/// Write `ventoy/ventoy.json` + profile-slugged templates for an existing Ventoy stick.
+/// When `replace_templates` is `false` (default), new templates are appended to any existing
+/// `"template"` array for the same ISO so multiple recipes coexist in Ventoy's boot menu.
+pub fn export_ventoy_bundle_with_mode(
+    payload: &GeneratedPayload,
+    out_dir: &Path,
+    custom_image_path: Option<&str>,
+    replace_templates: bool,
 ) -> Result<Vec<String>, UsbError> {
     for f in &payload.ventoy_files {
         crate::check_rel_path(&f.path)?;
@@ -346,7 +459,7 @@ pub fn export_ventoy_bundle_with_options(
     std::fs::create_dir_all(&ventoy_dir)?;
     let ventoy_json_path = ventoy_dir.join("ventoy.json");
     let final_json = match std::fs::read_to_string(&ventoy_json_path) {
-        Ok(existing) => merge_ventoy_json(&existing, &resolved_incoming_json)?,
+        Ok(existing) => merge_ventoy_json(&existing, &resolved_incoming_json, replace_templates)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => resolved_incoming_json,
         Err(e) => return Err(UsbError::Io(e)),
     };
