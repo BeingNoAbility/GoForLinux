@@ -258,7 +258,16 @@ gfl_native_apps() {
                 gfl_clear_failure "app:$id"
                 continue
             fi
+            local cached_deb=""
+            cached_deb=$(gfl_offline_direct_pkg "$id" deb "${GFL_DIRECT_SHA256[$i]}" || true)
             f="$tmpdir/gfl-pkg-$i.deb"
+            if [ -n "$cached_deb" ] && cp -f "$cached_deb" "$f" && chmod 0644 "$f" &&
+                { gfl_pm_install "$f" || dpkg -i "$f" >>"$GFL_LOG" 2>&1; }; then
+                gfl_mark "direct-$id"
+                gfl_clear_failure "app:$id"
+                rm -f "$f"
+                continue
+            fi
             if gfl_download "${GFL_DIRECT_URLS[$i]}" "$f" "${GFL_DIRECT_SHA256[$i]}" &&
                 chmod 0644 "$f" &&
                 gfl_pm_install "$f"; then

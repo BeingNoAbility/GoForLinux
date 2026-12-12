@@ -22,7 +22,7 @@ fn is_dropped_arg(a: &str) -> bool {
             | "liveinst"
             | "maybe-ubiquity"
             | "only-ubiquity"
-    ) || a.starts_with("inst.")
+    ) || (a.starts_with("inst.") && !a.starts_with("inst.stage2="))
         || a.starts_with("ds=")
         || a.starts_with("\"ds=")
 }

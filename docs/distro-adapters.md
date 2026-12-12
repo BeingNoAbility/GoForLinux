@@ -94,3 +94,9 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
    - **`/usr/share/goforlinux/setup-receipt.html`（离线装机成绩单与同款 `#r=` 二维码）**：构建期纯 Rust 离线生成内嵌 ISO/IEC 18004 SVG 二维码的零机密装机成绩单网页与应用菜单快捷方式（`goforlinux-receipt.desktop`），扫码即可在在线配方工坊复刻同款软件与驱动配置。
    - **`/usr/local/bin/gfl-doctor`**：支持人类可读终端输出与 `--json` 机房自动化验收输出（涵盖 `firstboot_done`、`nvidia_mok_pending`、`gamemode_group_member`、`dev_toolchain`、`container_runtime`、`container_ready`、`ssh_server_enabled`、`receipt_present` 与零机密 `recipe_share_url`）。
    - **`/usr/local/bin/gfl-ntfs-steam-helper`**（含应用程序菜单快捷方式 `goforlinux-ntfs-steam.desktop`）：拒绝 `sudo` / `root` 直接执行以防污染 `/root`，支持 `--interactive` 自动扫描已挂载 NTFS 分区上的 `SteamLibrary`，将 `steamapps/compatdata` 与 `steamapps/shadercache` 双目录安全软链接至 `~/.local/share/Steam/ntfs-*`，并支持 `--print-fstab` / `--setup-fstab` 幂等生成带 `nofail,windows_names` 防卡开机保护的 `/etc/fstab` (`ntfs3`) 持久化自动挂载规则。
+
+## `fedora-atomic-v1` — Bazzite (Fedora Atomic / `bootc` / OSTree)
+
+- **Variants**: `bazzite-kde` (`bazzite-stable-amd64.iso`) and `bazzite-nvidia` (`bazzite-nvidia-open-stable-amd64.iso`).
+- **Boot & Kickstart Architecture**: Preserves `inst.stage2=hd:LABEL=GOFORLINUX` on netinst/OCI ISOs (and `root=live:CDLABEL=GOFORLINUX rd.live.image` on Titanoboa Live ISOs), retains upstream `%pre` (BitLocker check), `%pre-install` (`bazzite_xboot`), `%onerror`, `ostreecontainer`, and `%include /usr/share/anaconda/post-scripts/*.ks`, and auto-discovers `/run/install/repo/*/oci-layout` when needed.
+- **Immutable Filesystem Contract**: Zero `dnf` or `rpm-ostree install` package layering. Pre-baked Steam/Proton/drivers are used directly; Chrome, VS Code, and WeChat map automatically to verified Flathub IDs (`com.google.Chrome`, `com.visualstudio.code`, `com.tencent.WeChat`) and sideload offline from `LABEL=GFLCACHE` during `%post`. `setup-receipt.html` and desktop launchers are written under `/usr/local/share/...` (`/var/usrlocal/share/...`).

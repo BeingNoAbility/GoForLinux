@@ -10,9 +10,11 @@ import rawCatalog from "../../../../../catalog/catalog.v1.json";
 import {
   PRESET_FLATPAK_SEEDS,
   buildInitialSeededFlatpaks,
+  resolveSeedText,
   type UnifiedAppCategory,
 } from "../data/presetFlatpakSeeds";
-import { dictionaries, type UiLang } from "../i18n";
+import { detectBrowserUiLang, dictionaries, type UiLang } from "../i18n";
+import { enrichBundledCatalog } from "../lib/catalogOverlay";
 import { gflApi, isTauriRuntime } from "../lib/ipc";
 import {
   clearSavedPreferences,
@@ -92,7 +94,9 @@ export {
 export type WizardStep = 0 | 1 | 2 | 3 | 4;
 type FileOutputMode = Exclude<OutputMode, "usb_uefi">;
 
-const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
+const BUNDLED_CATALOG = enrichBundledCatalog(
+  rawCatalog as unknown as RemoteCatalog,
+);
 
 const DEFAULT_PROXY: ProxyConfig = {
   mode: "none",
@@ -101,9 +105,6 @@ const DEFAULT_PROXY: ProxyConfig = {
   no_proxy: "localhost,127.0.0.1,::1",
 };
 
-// Valid `$6$` format syntactically accepted by `gfl_schema` strictly for zero-secret recipe
-// export (`GflRecipe::from_intent` drops `identity`) and unauthenticated manifest preview
-// (replaced visually by `<PASSWORD_NOT_SET_YET>` in PayloadPreviewModal).
 export const PREVIEW_UNSET_PASSWORD_SENTINEL =
   "$6$rounds=5000$PASSWORD.NOT.SET$" + "0".repeat(86);
 
@@ -208,8 +209,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [uiLang, setUiLangState] = useState<UiLang>(() => {
     if (initialSaved?.uiLang) return initialSaved.uiLang;
     if (typeof navigator !== "undefined") {
-      const lang = (navigator.language || "").toLowerCase();
-      if (lang.startsWith("zh")) return "zh-CN";
+      return detectBrowserUiLang(navigator.language);
     }
     return "en";
   });
@@ -328,6 +328,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   );
   const [gamingReadyTouchedManually, setGamingReadyTouchedManually] =
     useState<boolean>(Boolean(initialSaved?.experience?.gaming_ready));
+  const [pendingRecipeDotfilesRepo, setPendingRecipeDotfilesRepo] = useState<
+    string | null
+  >(null);
+  const [allowPendingRecipeDotfiles, setAllowPendingRecipeDotfilesState] =
+    useState<boolean>(false);
 
   const [software, setSoftware] = useState<SoftwareSelection>(
     initialMaterializedSw.software,
@@ -352,6 +357,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     mode: "usb_uefi",
     iso_source: { kind: "download", local_path: null },
     target_disk_id: null,
+    bundle_offline_packages: initialSaved?.bundleOfflinePackages ?? true,
   });
   const [outputPaths, setOutputPaths] = useState<Record<FileOutputMode, string>>(
     () => defaultOutputPathsForDistro(initialDistroId),
@@ -360,7 +366,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     null,
   );
   const [copyIsoToVentoy, setCopyIsoToVentoyState] = useState<boolean>(false);
-  const [replaceVentoyTemplates, setReplaceVentoyTemplatesState] = useState(false);
+  const [replaceVentoyTemplates, setReplaceVentoyTemplatesState] =
+    useState(false);
   const [outputPathsTouched, setOutputPathsTouched] = useState<
     Record<FileOutputMode, boolean>
   >({
@@ -419,7 +426,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     if (typeof document !== "undefined") {
       document.documentElement.lang = uiLang;
     }
-    // Refresh localized summaries on frame-0 seeded Flatpaks while preserving online `icon_url`s.
     setKnownFlatpaks((prev) => {
       const seeded = buildInitialSeededFlatpaks(uiLang);
       const next = { ...prev };
@@ -550,6 +556,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       uiLang,
       distroId,
       includeLiveEntry,
+      bundleOfflinePackages: Boolean(output.bundle_offline_packages),
       displayName,
       username,
       usernameTouched,
@@ -569,6 +576,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     hostnameTouched,
     includeLiveEntry,
     localization,
+    output.bundle_offline_packages,
     preferredAutoLogin,
     proxy,
     software,
@@ -597,7 +605,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  // Persistent Flathub search lifted to store so switching sidebar sections keeps query & results intact.
   useEffect(() => {
     let cancelled = false;
     const timer = window.setTimeout(async () => {
@@ -644,11 +651,12 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       let activeCatalog: RemoteCatalog = BUNDLED_CATALOG;
       try {
         const catRes = await gflApi.getCatalog();
+        const enriched = enrichBundledCatalog(catRes.catalog);
         if (active) {
-          setCatalog(catRes.catalog);
+          setCatalog(enriched);
           setCatalogSource(catRes.source);
         }
-        activeCatalog = catRes.catalog;
+        activeCatalog = enriched;
       } catch {
         activeCatalog = BUNDLED_CATALOG;
       }
@@ -689,11 +697,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
       setHostInfo(hostRes);
 
-      if (
-        !uiLangTouchedRef.current &&
-        hostRes.os_locale.toLowerCase().startsWith("zh")
-      ) {
-        setUiLangState("zh-CN");
+      if (!uiLangTouchedRef.current) {
+        const detected = detectBrowserUiLang(hostRes.os_locale);
+        if (detected !== "en") {
+          setUiLangState(detected);
+        }
       }
 
       if (
@@ -704,8 +712,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         setOutputState((prev) => ({ ...prev, mode: "virtual_usb_image" }));
       }
 
-      // Explicit deep-link (`goforlinux://recipe?r=...`), CLI `.gfl.json` arg, or `#r=` URL
-      // MUST override any previously saved localStorage preferences on cold start!
       if (startupRecipe) {
         if (cameFromTauriStartupArg) {
           void gflApi.ackStartupRecipe().catch(() => {});
@@ -733,10 +739,17 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           startupRecipe.region_profile,
           activeCatalog,
         );
-        setExperienceState({
+        // Security contract: strip external `dotfiles_repo` by default until user opts in!
+        const extDotfiles =
+          startupRecipe.experience.dotfiles_repo?.trim() || null;
+        setPendingRecipeDotfilesRepo(extDotfiles);
+        setAllowPendingRecipeDotfilesState(false);
+        const safeExp: ExperienceConfig = {
           ...startupRecipe.experience,
           gaming_ready: materialized.gamingReady,
-        });
+        };
+        delete safeExp.dotfiles_repo;
+        setExperienceState(safeExp);
         setGamingReadyTouchedManually(startupRecipe.experience.gaming_ready);
         setSoftware(materialized.software);
         setSoftwareAttribution(materialized.attribution);
@@ -798,7 +811,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     return () => {
       active = false;
     };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isTauri]);
 
   const resolveAppDisplayName = useCallback(
@@ -807,7 +820,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       if (curated) return curated.name;
       const seed = PRESET_FLATPAK_SEEDS[id];
       if (seed) {
-        return uiLang === "zh-CN" ? seed.shortName["zh-CN"] : seed.name;
+        return uiLang === "en"
+          ? seed.name
+          : resolveSeedText(seed.shortName, uiLang, seed.name);
       }
       return knownFlatpaks[id]?.name ?? id;
     },
@@ -976,19 +991,16 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setPreferredAutoLogin(v);
   }, []);
 
-  const setSshKeysInput = useCallback(
-    (v: string) => {
-      if (isBusyRef.current) return;
-      setSshKeysInputState(v);
-      setBackendErrors((prev) => {
-        if (!("identity.ssh_authorized_keys" in prev)) return prev;
-        const copy = { ...prev };
-        delete copy["identity.ssh_authorized_keys"];
-        return copy;
-      });
-    },
-    [],
-  );
+  const setSshKeysInput = useCallback((v: string) => {
+    if (isBusyRef.current) return;
+    setSshKeysInputState(v);
+    setBackendErrors((prev) => {
+      if (!("identity.ssh_authorized_keys" in prev)) return prev;
+      const copy = { ...prev };
+      delete copy["identity.ssh_authorized_keys"];
+      return copy;
+    });
+  }, []);
 
   const setEnableSshServer = useCallback((v: boolean) => {
     if (isBusyRef.current) return;
@@ -1093,13 +1105,43 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [clearBackendError],
   );
 
-  const setExperience = useCallback((patch: Partial<ExperienceConfig>) => {
-    if (isBusyRef.current) return;
-    if (patch.gaming_ready !== undefined) {
-      setGamingReadyTouchedManually(true);
-    }
-    setExperienceState((prev) => ({ ...prev, ...patch }));
-  }, []);
+  const setExperience = useCallback(
+    (patch: Partial<ExperienceConfig>) => {
+      if (isBusyRef.current) return;
+      if (patch.gaming_ready !== undefined) {
+        setGamingReadyTouchedManually(true);
+      }
+      if (patch.dotfiles_repo !== undefined) {
+        clearBackendError("experience.dotfiles_repo");
+        if (
+          pendingRecipeDotfilesRepo &&
+          (patch.dotfiles_repo ?? "").trim() !== pendingRecipeDotfilesRepo
+        ) {
+          setAllowPendingRecipeDotfilesState(false);
+        }
+      }
+      setExperienceState((prev) => ({ ...prev, ...patch }));
+    },
+    [clearBackendError, pendingRecipeDotfilesRepo],
+  );
+
+  const setAllowPendingRecipeDotfiles = useCallback(
+    (allow: boolean) => {
+      if (isBusyRef.current) return;
+      setAllowPendingRecipeDotfilesState(allow);
+      clearBackendError("experience.dotfiles_repo");
+      setExperienceState((prev) => {
+        const next = { ...prev };
+        if (allow && pendingRecipeDotfilesRepo) {
+          next.dotfiles_repo = pendingRecipeDotfilesRepo;
+        } else {
+          delete next.dotfiles_repo;
+        }
+        return next;
+      });
+    },
+    [clearBackendError, pendingRecipeDotfilesRepo],
+  );
 
   const toggleGamingReadyExplicit = useCallback((next?: boolean) => {
     if (isBusyRef.current) return;
@@ -1287,10 +1329,16 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         recipe.region_profile,
         catalog,
       );
-      setExperienceState({
+      // Security invariant: external `dotfiles_repo` is stripped by default until user checks opt-in!
+      const extDotfiles = recipe.experience.dotfiles_repo?.trim() || null;
+      setPendingRecipeDotfilesRepo(extDotfiles);
+      setAllowPendingRecipeDotfilesState(false);
+      const safeExp: ExperienceConfig = {
         ...recipe.experience,
         gaming_ready: materialized.gamingReady,
-      });
+      };
+      delete safeExp.dotfiles_repo;
+      setExperienceState(safeExp);
       setGamingReadyTouchedManually(recipe.experience.gaming_ready);
       setSoftware(materialized.software);
       setSoftwareAttribution(materialized.attribution);
@@ -1482,6 +1530,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         skipLocalChecksum,
         copyIsoToVentoy,
         sshAuthorizedKeys: parsedSshKeys,
+        dotfilesRepo: experience.dotfiles_repo ?? null,
       },
       {
         displayName: v.displayName,
@@ -1497,6 +1546,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         proxyInvalidUrl: (u) => `${v.proxyInvalidUrl}\`${u}\``,
         noProxyInvalid: v.noProxyInvalid,
         sshKeyInvalid: t.accountExtras.sshKeyInvalid,
+        dotfilesInvalid: t.step1.dotfilesInvalid,
         passwordPending: rm.passwordPending,
         usbTargetMissing: rm.usbTargetMissing,
         outputPathMissing: rm.outputPathMissing,
@@ -1508,8 +1558,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     if (isTauri) {
       return rawSummary;
     }
-    // Web Workshop mode exports zero-secret recipes only: ignore local-only empty password
-    // and missing physical USB drive issues so web visitors are never nagged to type passwords online.
     const webIssues = rawSummary.issues.filter(
       (iss) =>
         !(iss.field === "password" && iss.kind === "incomplete") &&
@@ -1542,6 +1590,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     isTauri,
     copyIsoToVentoy,
     displayName,
+    experience.dotfiles_repo,
     hostname,
     isoInspection,
     localization.keyboard_variant,
@@ -1550,10 +1599,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     outputPath,
     parsedSshKeys,
     plainPassword,
-    t.accountExtras.sshKeyInvalid,
     proxy,
     skipLocalChecksum,
+    t.accountExtras.sshKeyInvalid,
     t.flashExtras.readinessMsgs,
+    t.step1.dotfilesInvalid,
     t.step2.validation,
     usbDisks,
     username,
@@ -1565,7 +1615,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       if (backendErrors[field]) return backendErrors[field];
       const err = readiness.fieldErrors[field];
       if (!err) return undefined;
-      if (field === "password" && plainPassword.length === 0 && !submitAttempted) {
+      if (
+        field === "password" &&
+        plainPassword.length === 0 &&
+        !submitAttempted
+      ) {
         return undefined;
       }
       if (submitAttempted || touchedFields[field]) {
@@ -1573,7 +1627,13 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       }
       return undefined;
     },
-    [backendErrors, plainPassword.length, readiness.fieldErrors, submitAttempted, touchedFields],
+    [
+      backendErrors,
+      plainPassword.length,
+      readiness.fieldErrors,
+      submitAttempted,
+      touchedFields,
+    ],
   );
 
   const assembleIntentWithHash = useCallback(
@@ -1591,6 +1651,16 @@ export function WizardProvider({ children }: { children: ReactNode }) {
               inherited_from_windows: wifi.inherited_from_windows,
             }
           : null;
+
+      const cleanDotfiles = experience.dotfiles_repo?.trim() || "";
+      const normalizedExperience: ExperienceConfig = {
+        ...experience,
+      };
+      if (cleanDotfiles) {
+        normalizedExperience.dotfiles_repo = cleanDotfiles;
+      } else {
+        delete normalizedExperience.dotfiles_repo;
+      }
 
       return {
         schema_version: 1,
@@ -1625,7 +1695,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           },
         },
         mirrors,
-        experience,
+        experience: normalizedExperience,
         software: {
           preset_ids: [],
           curated_ids: software.curated_ids,
@@ -1637,8 +1707,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     [
       autoLogin,
       displayName,
-      enableSshServer,
       distroId,
+      enableSshServer,
       experience,
       hostname,
       includeLiveEntry,
@@ -1718,6 +1788,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setDistroIdState("ubuntu-26.04-lts-desktop");
     setSafetyModeState("interactive_storage");
     setIncludeLiveEntryState(true);
+    setOutputState((prev) => ({
+      ...prev,
+      bundle_offline_packages: true,
+    }));
     setDisplayNameState("Alex Morgan");
     setUsernameState("alex");
     setUsernameTouched(false);
@@ -1755,6 +1829,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       windows_like_desktop: true,
     });
     setGamingReadyTouchedManually(false);
+    setPendingRecipeDotfilesRepo(null);
+    setAllowPendingRecipeDotfilesState(false);
     setSoftware(freshSw.software);
     setSoftwareAttribution(freshSw.attribution);
     setActiveRecipeBanner(null);
@@ -1902,6 +1978,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     readiness.canBuild,
     readiness.issues,
     refreshIsoCache,
+    replaceVentoyTemplates,
     skipLocalChecksum,
     usbDisks,
     ventoyImagePath,
@@ -1972,6 +2049,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       experience,
       setExperience,
       toggleGamingReadyExplicit,
+      pendingRecipeDotfilesRepo,
+      allowPendingRecipeDotfiles,
+      setAllowPendingRecipeDotfiles,
       software,
       selectedAppCount,
       presetStatuses,
@@ -2008,6 +2088,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     }),
     [
       activeRecipeBanner,
+      allowPendingRecipeDotfiles,
       applyRecipe,
       autoLogin,
       buildMaterializedIntent,
@@ -2015,8 +2096,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       clearAllSelectedApps,
       clearPendingFocus,
       copyIsoToVentoy,
-      replaceVentoyTemplates,
-      setReplaceVentoyTemplates,
       dismissPreservedAppsNotice,
       dismissRecipeBanner,
       dismissRegionPrunedNotice,
@@ -2037,36 +2116,40 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       output,
       outputPath,
       pendingFocusDomId,
+      pendingRecipeDotfilesRepo,
       plainPassword,
       preservedAppsNotice,
       presetStatuses,
       proxy,
       readiness,
       regionPrunedNotice,
+      replaceVentoyTemplates,
       resetSavedPreferences,
       safetyMode,
       section,
       selectedAppCount,
+      setAllowPendingRecipeDotfiles,
       setAutoLogin,
+      setCopyIsoToVentoy,
       setDisplayName,
       setDistroId,
+      setEnableSshServer,
       setExperience,
       setHostname,
       setIncludeLiveEntry,
       setLocalization,
       setOutput,
-      setCopyIsoToVentoy,
       setOutputPath,
       setPlainPassword,
-      setVentoyImagePath,
       setProxy,
-      setEnableSshServer,
+      setReplaceVentoyTemplates,
       setSafetyMode,
       setSshKeysInput,
       setUsername,
-      sshKeysInput,
+      setVentoyImagePath,
       setWifi,
       software,
+      sshKeysInput,
       submitAttempted,
       switchRegion,
       toggleCuratedApp,

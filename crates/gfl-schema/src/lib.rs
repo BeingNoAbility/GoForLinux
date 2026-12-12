@@ -23,8 +23,8 @@ pub use payload::*;
 pub use recipe::*;
 pub use validation::{
     MAX_SSH_AUTHORIZED_KEYS, ValidationError, hash_password_sha512, is_safe_url, is_sha512_crypt,
-    is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone, validate_hostname,
-    validate_username,
+    is_valid_dotfiles_repo_url, is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone,
+    validate_hostname, validate_username,
 };
 
 /// Current schema version written by this crate.

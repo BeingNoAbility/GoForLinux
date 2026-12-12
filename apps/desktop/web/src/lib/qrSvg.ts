@@ -3,6 +3,8 @@
  * Byte mode UTF-8) + Zero-Secret Offline Boot Cheat-Sheet text formatter.
  */
 
+import type { UiLang } from "../i18n/index.ts";
+
 interface VersionSpecL {
   version: number;
   totalDataCodewords: number;
@@ -298,7 +300,7 @@ function penaltyScore(modules: boolean[][]): number {
 }
 
 /**
- * Encode a UTF-8 string (up to 271 UTF-8 bytes) into a square boolean QR module matrix.
+ * Encode a UTF-8 string (up to 458 UTF-8 bytes) into a square boolean QR module matrix.
  */
 export function encodeQrMatrix(text: string): boolean[][] {
   const rawBytes = new TextEncoder().encode(text);
@@ -308,7 +310,6 @@ export function encodeQrMatrix(text: string): boolean[][] {
     return rawBytes.length <= maxBytes;
   });
   if (!spec) {
-    // Truncate gracefully by codepoint until UTF-8 byte length fits Version 14 (<= 458 bytes).
     let trimmed = text;
     while (new TextEncoder().encode(trimmed).length > 455 && trimmed.length > 0) {
       trimmed = trimmed.slice(0, -4);
@@ -539,32 +540,50 @@ export interface OfflineCheatSheetParams {
   safetyMode: "interactive_storage" | "full_wipe_unattended";
   oemBrand?: string | null;
   bootHotkey?: string | null;
-  uiLang: "en" | "zh-CN";
+  uiLang: UiLang;
 }
 
 /**
- * Return exact installer disk-picker wording for Ubuntu Subiquity vs Fedora Anaconda Live
+ * Return exact installer disk-picker wording for Ubuntu Subiquity vs Fedora/Bazzite Anaconda
  * so dual-boot newcomers never pick "Erase disk" / "Delete all" by mistake.
  */
 export function getInstallerDiskStepGuidance(
   distroIdOrName: string,
   safetyMode: "interactive_storage" | "full_wipe_unattended",
-  uiLang: "en" | "zh-CN",
+  uiLang: UiLang,
 ): string {
   if (safetyMode === "full_wipe_unattended") {
-    return uiLang === "zh-CN"
-      ? "单硬盘自动清盘安装（多盘自动退回手动选盘）"
-      : "Unattended single-disk wipe (multi-disk pauses)";
+    switch (uiLang) {
+      case "zh-CN":
+        return "单硬盘自动清盘安装（多盘自动退回手动选盘）";
+      case "ja-JP":
+        return "単一ディスク自動消去インストール（複数時は手動確認）";
+      case "ko-KR":
+        return "단일 디스크 자동 초기화 설치 (다중 디스크는 수동 확인)";
+      default:
+        return "Unattended single-disk wipe (multi-disk pauses)";
+    }
   }
-  const isFedora = distroIdOrName.toLowerCase().includes("fedora");
-  if (uiLang === "zh-CN") {
-    return isFedora
-      ? "勾内置SSD+选Automatic(勿点释放空间!)"
-      : "选 Install Ubuntu alongside Windows Boot Manager";
+  const lower = distroIdOrName.toLowerCase();
+  const isAnaconda = lower.includes("fedora") || lower.includes("bazzite");
+  switch (uiLang) {
+    case "zh-CN":
+      return isAnaconda
+        ? "勾内置SSD+选Automatic(勿点释放空间!)"
+        : "选 Install Ubuntu alongside Windows Boot Manager";
+    case "ja-JP":
+      return isAnaconda
+        ? "内蔵SSDを選択+Automatic(領域解放は押さない!)"
+        : "Install Ubuntu alongside Windows Boot Manager を選択";
+    case "ko-KR":
+      return isAnaconda
+        ? "내장 SSD 선택 + Automatic (공간 확보 클릭 금지!)"
+        : "Install Ubuntu alongside Windows Boot Manager 선택";
+    default:
+      return isAnaconda
+        ? "Select internal SSD + Automatic (uses free space)"
+        : "Pick 'Install Ubuntu alongside Windows Boot Manager'";
   }
-  return isFedora
-    ? "Select internal SSD + Automatic (uses free space)"
-    : "Pick 'Install Ubuntu alongside Windows Boot Manager'";
 }
 
 /**
@@ -580,22 +599,49 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
     p.safetyMode,
     p.uiLang,
   );
+  const menuEntry =
+    p.safetyMode === "full_wipe_unattended"
+      ? "Full Unattended Wipe"
+      : "Safe Preconfigured Install";
+
   if (p.uiLang === "zh-CN") {
     return [
       `[GoForLinux 装机卡]`,
       `系统: ${p.distroName}`,
       `热键: ${keyHint} (或Win按Shift重启)`,
-      `菜单: ${p.safetyMode === "full_wipe_unattended" ? "Full Unattended Wipe" : "Safe Preconfigured Install"}`,
+      `菜单: ${menuEntry}`,
       `选盘: ${diskStep}`,
       `账号: ${p.username}@${p.hostname}`,
       `防坑: Win若弹"格式化"务必点取消!`,
+    ].join("\n");
+  }
+  if (p.uiLang === "ja-JP") {
+    return [
+      `[GoForLinux 起動メモ]`,
+      `OS: ${p.distroName}`,
+      `起動キー: ${keyHint} (Shift+再起動も可)`,
+      `メニュー: ${menuEntry}`,
+      `ディスク: ${diskStep}`,
+      `アカウント: ${p.username}@${p.hostname}`,
+      `注意: Windowsの「フォーマット」通知はキャンセル!`,
+    ].join("\n");
+  }
+  if (p.uiLang === "ko-KR") {
+    return [
+      `[GoForLinux 부팅 카드]`,
+      `OS: ${p.distroName}`,
+      `부팅 키: ${keyHint} (또는 Shift+다시 시작)`,
+      `메뉴: ${menuEntry}`,
+      `디스크: ${diskStep}`,
+      `계정: ${p.username}@${p.hostname}`,
+      `주의: Windows '디스크 포맷' 팝업은 반드시 취소!`,
     ].join("\n");
   }
   return [
     `[GoForLinux Boot Card]`,
     `OS: ${p.distroName}`,
     `Boot Key: ${keyHint} (or Shift+Restart)`,
-    `Menu: ${p.safetyMode === "full_wipe_unattended" ? "Full Unattended Wipe" : "Safe Preconfigured Install"}`,
+    `Menu: ${menuEntry}`,
     `Disk: ${diskStep}`,
     `User: ${p.username}@${p.hostname}`,
     `Tip: Dismiss any Windows "Format disk" popup!`,

@@ -239,6 +239,10 @@ pub struct ExperienceConfig {
     /// Optional controlled container engine (`none`, `podman_rootless`, `docker`).
     #[serde(default, skip_serializing_if = "ContainerRuntime::is_none")]
     pub container_runtime: ContainerRuntime,
+    /// Optional HTTPS-only Git repository cloned shallowly into `~/dotfiles` with hooks,
+    /// submodules, and smudge filters disabled (Zero-RCE: never executes install scripts).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dotfiles_repo: Option<String>,
 }
 
 impl Default for ExperienceConfig {
@@ -252,6 +256,7 @@ impl Default for ExperienceConfig {
             windows_like_desktop: false,
             dev_toolchain: false,
             container_runtime: ContainerRuntime::None,
+            dotfiles_repo: None,
         }
     }
 }
@@ -340,9 +345,15 @@ pub struct OutputConfig {
     pub mode: OutputMode,
     #[serde(default)]
     pub iso_source: IsoSource,
-    /// Platform disk identifier (e.g. `PhysicalDrive2` on Windows). Only for `usb_uefi`.
+    /// Platform disk identifier (e.g. `PhysicalDrive2` on Windows, `/dev/sdb` on Linux,
+    /// `/dev/disk4` on macOS). Only for `usb_uefi`.
     #[serde(default)]
     pub target_disk_id: Option<String>,
+    /// Pre-download selected Flatpaks (Flathub OSTree static deltas) and direct `.deb`/`.rpm`
+    /// vendor packages on the host PC and stage them onto the USB medium (`GFLCACHE` / `gfl/cache`)
+    /// so installation completes offline before first boot.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bundle_offline_packages: bool,
 }
 
 impl Default for OutputConfig {
@@ -351,6 +362,7 @@ impl Default for OutputConfig {
             mode: OutputMode::UsbUefi,
             iso_source: IsoSource::default(),
             target_disk_id: None,
+            bundle_offline_packages: false,
         }
     }
 }

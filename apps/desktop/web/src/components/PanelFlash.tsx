@@ -128,6 +128,19 @@ function summarizeEvent(
         telemetry: formatSpeedEtaBadge(ev.speed_bps, ev.eta_secs),
       };
     }
+    case "downloading_offline_packages": {
+      const ratio =
+        ev.item_total > 0 ? ev.item_index / ev.item_total : 0.5;
+      return {
+        label: `${p.downloadingOfflinePackages}: ${ev.label} (${ev.item_index}/${Math.max(1, ev.item_total)})`,
+        pct: Math.min(75, Math.round(ratio * 12) + 63),
+        stageIdx: 1,
+        telemetry:
+          ev.total_bytes > 0
+            ? `${formatSize(ev.downloaded_bytes)} / ${formatSize(ev.total_bytes)}`
+            : null,
+      };
+    }
     case "mirror_switched":
       return {
         label: `${p.mirrorSwitched}: ${ev.failed_url} (${ev.reason})`,
@@ -187,16 +200,18 @@ function UsbPartitionTopologyBlueprint({
   diskBytes,
   isoBytes,
   layout,
+  bundleOffline,
   t,
 }: {
   diskBytes: number;
   isoBytes: number;
   layout: UsbLayout;
+  bundleOffline: boolean;
   t: Dictionary;
 }) {
   const isoPct = Math.min(
-    72,
-    Math.max(22, Math.round((isoBytes / Math.max(diskBytes, isoBytes)) * 100)),
+    bundleOffline ? 52 : 72,
+    Math.max(20, Math.round((isoBytes / Math.max(diskBytes, isoBytes)) * 100)),
   );
 
   return (
@@ -207,8 +222,12 @@ function UsbPartitionTopologyBlueprint({
         </span>
         <span className="font-mono text-emerald-300">
           {layout === "dual_esp_iso9660"
-            ? "GPT · Dual ESP + ISO9660"
-            : "GPT · Single FAT32"}
+            ? bundleOffline
+              ? "GPT · ESP + ISO9660 + GFLCACHE"
+              : "GPT · Dual ESP + ISO9660"
+            : bundleOffline
+              ? "GPT · UEFI FAT32 + GFLCACHE"
+              : "GPT · Single FAT32"}
         </span>
       </div>
 
@@ -217,12 +236,12 @@ function UsbPartitionTopologyBlueprint({
           <>
             <div
               title={t.flashExtras.topologyEsp}
-              className="w-[18%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-500/45 flex items-center justify-center text-emerald-200 truncate px-1"
+              className="w-[16%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-500/45 flex items-center justify-center text-emerald-200 truncate px-1"
             >
               ESP FAT32
             </div>
             <div
-              style={{ width: `${Math.min(56, isoPct)}%` }}
+              style={{ width: `${Math.min(bundleOffline ? 46 : 56, isoPct)}%` }}
               title={`${t.flashExtras.topologyIso} (${formatSize(isoBytes)})`}
               className="shrink-0 rounded-[2px] bg-zinc-800 border border-white/[0.15] flex items-center justify-center text-zinc-200 truncate px-1.5 tabular-nums"
             >
@@ -231,11 +250,19 @@ function UsbPartitionTopologyBlueprint({
           </>
         ) : (
           <div
-            style={{ width: `${Math.min(72, isoPct + 12)}%` }}
+            style={{ width: `${Math.min(bundleOffline ? 54 : 72, isoPct + 10)}%` }}
             title={t.flashExtras.topologySingle}
             className="shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-500/45 flex items-center justify-center text-emerald-200 truncate px-1.5 tabular-nums"
           >
             UEFI FAT32 · {formatSize(isoBytes)}
+          </div>
+        )}
+        {bundleOffline && (
+          <div
+            title={t.flashExtras.topologyCache}
+            className="w-[20%] shrink-0 rounded-[2px] bg-emerald-500/20 border border-emerald-400/45 flex items-center justify-center text-emerald-200 truncate px-1"
+          >
+            GFLCACHE
           </div>
         )}
         <div
@@ -884,6 +911,49 @@ export function PanelFlash() {
               );
             })}
           </div>
+
+          {output.mode !== "vm_seed" && (
+            <div className="pt-2 border-t border-white/[0.07]">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={Boolean(output.bundle_offline_packages ?? true)}
+                onClick={() =>
+                  setOutput({
+                    bundle_offline_packages: !(
+                      output.bundle_offline_packages ?? true
+                    ),
+                  })
+                }
+                className={`w-full text-left rounded-md p-2.5 border flex items-start gap-2.5 transition cursor-pointer ${
+                  (output.bundle_offline_packages ?? true)
+                    ? "bg-emerald-500/[0.07] border-emerald-500/45"
+                    : "bg-surface-3 hover:bg-[#161920] border-white/[0.07]"
+                }`}
+              >
+                <span
+                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                    (output.bundle_offline_packages ?? true)
+                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                      : "bg-surface-2 border-zinc-600 text-transparent"
+                  }`}
+                >
+                  <Check className="w-3 h-3 stroke-[2.75]" />
+                </span>
+                <div className="space-y-1 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-100 leading-snug">
+                    <span>{t.flashExtras.bundleOfflineTitle}</span>
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                      {t.flashExtras.bundleOfflineBadge}
+                    </span>
+                  </div>
+                  <p className="text-[11.5px] text-zinc-400 leading-relaxed">
+                    {t.flashExtras.bundleOfflineDesc}
+                  </p>
+                </div>
+              </button>
+            </div>
+          )}
         </section>
 
         {/* Right 7 cols: ISO Source + USB Drive / File Path */}
@@ -1196,6 +1266,9 @@ export function PanelFlash() {
                               diskBytes={d.size_bytes}
                               isoBytes={expectedIsoBytes}
                               layout={effectiveUsbLayout}
+                              bundleOffline={Boolean(
+                                output.bundle_offline_packages ?? true,
+                              )}
                               t={t}
                             />
                           </div>

@@ -11,6 +11,7 @@
 
 pub mod context;
 pub mod fedora;
+pub mod fedora_atomic;
 pub mod grub;
 pub mod nm;
 pub mod receipt;
@@ -53,6 +54,7 @@ pub fn adapters() -> Vec<Box<dyn DistroAdapter>> {
     vec![
         Box::new(ubuntu::UbuntuSubiquityAdapter),
         Box::new(fedora::FedoraAnacondaLiveAdapter),
+        Box::new(fedora_atomic::FedoraAtomicAdapter),
     ]
 }
 

@@ -1,4 +1,4 @@
-import type { Dictionary } from "./en";
+import type { Dictionary } from "./en.ts";
 
 export const zhCN: Dictionary = {
   brandSub: "大白话预配置 Linux 启动盘与虚拟机工作台",
@@ -7,8 +7,8 @@ export const zhCN: Dictionary = {
   regions: {
     global: "全球通用 (Global)",
     cn: "中国大陆优化 (CN)",
-    jp: "日本 (预览 · 英文界面)",
-    kr: "韩国 (预览 · 英文界面)",
+    jp: "日本 (JP)",
+    kr: "韩国 (KR)",
   },
   steps: {
     system: "1. 选择系统",
@@ -46,7 +46,8 @@ export const zhCN: Dictionary = {
     },
     status: {
       readyToBuild: "核心配置已就绪",
-      webWorkshopReady: "装机配方已就绪 — 可一键复制链接发电脑，或下载客户端直刷 U 盘",
+      webWorkshopReady:
+        "装机配方已就绪 — 可一键复制链接发电脑，或下载客户端直刷 U 盘",
       pendingItems: "项待补充",
       errorItems: "项需修正",
       buildingLocked: "正在制作启动介质 — 配置面板已临时设为只读保护",
@@ -80,11 +81,15 @@ export const zhCN: Dictionary = {
       "切换区域将同步优选对应镜像源池、默认系统语言与中日韩输入法预设。",
     regionPrunedNotice: "已随区域切换自动移除仅限原区域提供的软件：",
     sshKeysLabel: "预置 SSH 免密登录公钥（可选 · 仅留本地绝不外泄）",
-    sshKeysPlaceholder: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation（每行一条公钥）",
-    sshKeysHint: "写入目标用户 ~/.ssh/authorized_keys (0600)，导出装机配方时自动物理剥离。",
-    sshServerToggle: "启用 OpenSSH Server 远程连接（填入公钥后将自动禁用密码登录防爆破）",
+    sshKeysPlaceholder:
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation（每行一条公钥）",
+    sshKeysHint:
+      "写入目标用户 ~/.ssh/authorized_keys (0600)，导出装机配方时自动物理剥离。",
+    sshServerToggle:
+      "启用 OpenSSH Server 远程连接（填入公钥后将自动禁用密码登录防爆破）",
     sshKeyOnlyBadge: "仅公钥免密加固",
-    sshKeyInvalid: "请输入合法的单行 OpenSSH 公钥（支持 ssh-ed25519 / ecdsa / ssh-rsa，最多 16 条，禁止附带 command= 选项）",
+    sshKeyInvalid:
+      "请输入合法的单行 OpenSSH 公钥（支持 ssh-ed25519 / ecdsa / ssh-rsa，最多 16 条，禁止附带 command= 选项）",
   },
   networkExtras: {
     sectionTitle: "预置 Wi-Fi 自动联网、多源测速与代理",
@@ -145,22 +150,33 @@ export const zhCN: Dictionary = {
     topologyEsp: "ESP · FAT32 (微软签名 Secure Boot + gfl/)",
     topologyIso: "ISO9660 系统载荷",
     topologySingle: "单分区 UEFI FAT32 (签名引导 + 系统 + gfl/)",
+    topologyCache: "GFLCACHE · FAT32 (离线 Flatpak 与直装包仓库)",
     topologyFree: "剩余空间（日后可一键恢复完整 exFAT 容量）",
+    bundleOfflineTitle:
+      "预下载所选软件与 Flatpak 离线包至 U 盘（GFLCACHE 零等待秒装）",
+    bundleOfflineDesc:
+      "制盘时在当前电脑提前拉取并校验 Flathub 静态增量包与官方 DEB/RPM 直装包写入 U 盘；安装系统时 100% 本地离线直装，进桌面第一秒全部软件已就绪，无需再看下载进度条。",
+    bundleOfflineBadge: "T=0s 进桌面即就绪",
     stages: {
       payload: "生成载荷",
-      download: "获取镜像",
+      download: "镜像与离线包",
       verify: "SHA-256 校验",
       partition: "GPT 分区",
       write: "写入同步",
     },
     eventLogToggle: "底层遥测日志",
     nvidiaAffinity: "本机 NVIDIA 独显免关 Secure Boot 开箱直驱",
+    bazziteNvidiaAffinity:
+      "镜像已预烘焙 NVIDIA RTX 独显驱动与 Steam，进桌面零编译等待",
     wireframeBottomDock: "底部任务栏",
     wireframeSideDock: "原生侧边栏",
-    fedoraNvidiaTitle: "提示：Fedora KDE 在开启 Secure Boot 时使用 NVIDIA 独显需注册一次 MOK 密钥",
-    fedoraNvidiaDetail: "Fedora 采用本地编译 NVIDIA 内核模块 (akmod-nvidia)，开启主板 Secure Boot 时首次开机默认使用开源驱动并在桌面生成一键 MOK 密钥注册向导。如果你希望不关 Secure Boot 开箱即享签名 NVIDIA 独显驱动，建议一键切换至 Ubuntu 26.04 LTS。",
+    fedoraNvidiaTitle:
+      "提示：Fedora KDE 在开启 Secure Boot 时使用 NVIDIA 独显需注册一次 MOK 密钥",
+    fedoraNvidiaDetail:
+      "Fedora 采用本地编译 NVIDIA 内核模块 (akmod-nvidia)，开启主板 Secure Boot 时首次开机默认使用开源驱动并在桌面生成一键 MOK 密钥注册向导。如果你希望开机免编译即享 NVIDIA 独显驱动，建议一键切换至 Ubuntu 26.04 LTS 或 Bazzite NVIDIA RTX。",
     enterpriseWifiPrefix: "检测到当前连接为 802.1X 校园网 / 企业级 Wi-Fi",
-    enterpriseWifiDetail: "校园网/企业网（如 eduroam、PEAP 学号工号认证）采用独立账号证书认证而非单一路由器密码，无法按家庭 WPA 密码直接导出。建议安装期间开启手机热点、USB 共享网络或插网线，进入 Linux 桌面后再点击右上角 Wi-Fi 登录校园网账号。",
+    enterpriseWifiDetail:
+      "校园网/企业网（如 eduroam、PEAP 学号工号认证）采用独立账号证书认证而非单一路由器密码，无法按家庭 WPA 密码直接导出。建议安装期间开启手机热点、USB 共享网络或插网线，进入 Linux 桌面后再点击右上角 Wi-Fi 登录校园网账号。",
     isoCacheHit: "本地已缓存官方原版镜像 — 免重复下载秒级直写",
     isoCachePartial: "本地已有未完成下载分片 — 将自动断点续传",
     isoCacheClear: "清理缓存",
@@ -168,9 +184,11 @@ export const zhCN: Dictionary = {
     ventoyRescanBtn: "扫描 Ventoy 盘",
     ventoyMatchedIso: "已自动匹配盘内镜像路径：",
     ventoyNoIsoFound: "当前 Ventoy 盘内尚未发现该发行版的官方 ISO 镜像。",
-    ventoyCopyIsoLabel: "同时将校验通过的官方原版 ISO 自动下载/拷入此 Ventoy U 盘",
+    ventoyCopyIsoLabel:
+      "同时将校验通过的官方原版 ISO 自动下载/拷入此 Ventoy U 盘",
     usbEraseModalTitle: "确认清空并写入所选物理 U 盘？",
-    usbEraseModalBody: "该 U 盘上的原有文件与分区将被永久覆盖为 GoForLinux 预配置 UEFI 启动盘（本机内置 Windows 系统盘与数据盘已严格物理隔离保护，绝不触碰）。",
+    usbEraseModalBody:
+      "该 U 盘上的原有文件与分区将被永久覆盖为 GoForLinux 预配置 UEFI 启动盘（本机内置 Windows 系统盘与数据盘已严格物理隔离保护，绝不触碰）。",
     usbEraseConfirmBtn: "确认清空 U 盘并开始制作",
     cancelBuildBtn: "取消任务",
     cancellingBuildBtn: "正在取消…",
@@ -179,11 +197,16 @@ export const zhCN: Dictionary = {
     openPowerCfgBtn: "打开电源选项 (powercfg.cpl) 关快速启动",
     unallocatedBadgePrefix: "内置未分配空间:",
     bootHotkeyBadgePrefix: "启动菜单热键:",
-    antiFormatTitle: "重要防坑提醒：若 Windows 弹出“使用驱动器中的光盘之前需要将其格式化”，请务必点击【取消】！",
-    antiFormatBody: "Windows 资源管理器无法直接识别 Linux 的 ISO 9660 系统分区，因此可能误报“需要格式化”。一旦点击格式化将直接毁掉刚做好的启动盘，直接点取消或忽略即可！",
-    shiftRestartTip: "免狂按热键技巧：在 Windows 开始菜单按住 Shift 键点击【重启】 -> 选择【使用设备 (Use a device)】 -> 选中 EFI USB Device 即可直达启动菜单。",
-    cheatSheetTitle: "重启装机离线小抄卡（建议手机拍照或微信/相机扫码留存）",
-    cheatSheetSubtitle: "100% 本地离线生成二维码（绝不含任何密码或 Wi-Fi 密钥），方便重启进 BIOS 选盘时随时低头核对。",
+    antiFormatTitle:
+      "重要防坑提醒：若 Windows 弹出“使用驱动器中的光盘之前需要将其格式化”，请务必点击【取消】！",
+    antiFormatBody:
+      "Windows 资源管理器无法直接识别 Linux 的 ISO 9660 系统分区，因此可能误报“需要格式化”。一旦点击格式化将直接毁掉刚做好的启动盘，直接点取消或忽略即可！",
+    shiftRestartTip:
+      "免狂按热键技巧：在 Windows 开始菜单按住 Shift 键点击【重启】 -> 选择【使用设备 (Use a device)】 -> 选中 EFI USB Device 即可直达启动菜单。",
+    cheatSheetTitle:
+      "重启装机离线小抄卡（建议手机拍照或微信/相机扫码留存）",
+    cheatSheetSubtitle:
+      "100% 本地离线生成二维码（绝不含任何密码或 Wi-Fi 密钥），方便重启进 BIOS 选盘时随时低头核对。",
     cheatSheetAccountLabel: "预置管理员账号",
     cheatSheetBootKeyLabel: "本机启动菜单键",
     cheatSheetEntryLabel: "GRUB 首选菜单项",
@@ -200,10 +223,9 @@ export const zhCN: Dictionary = {
     ventoyCoexistHint:
       "多配方共存菜单：按用户名/主机名生成独立模板（gfl/ventoy/<发行版>--<账号>），默认追加至 Ventoy 启动菜单，同一份官方 ISO 可并存多套不同装机配方。",
     ventoyExistingCountPrefix: "当前 ISO 已登记自动安装配方数：",
-    ventoyReplaceLabel:
-      "覆盖该 ISO 已有的自动安装配方（不勾选则并存追加）",
+    ventoyReplaceLabel: "覆盖该 ISO 已有的自动安装配方（不勾选则并存追加）",
     ventoyArchiveIsoTip:
-      "勾选自动考入官方 ISO 时，默认归档至 Ventoy U 盘标准的 /ISO/ 目录保持根目录整洁。",
+      "勾选自动拷入官方 ISO 时，默认归档至 Ventoy U 盘标准的 /ISO/ 目录保持根目录整洁。",
     webVentoyZipTitle:
       "Linux / macOS 用户或已有 Ventoy 启动盘？浏览器本地直出离线配置包 (.zip)",
     webVentoyZipBody:
@@ -251,7 +273,8 @@ export const zhCN: Dictionary = {
     copiedJson: "JSON 已复制！",
     uploadFileBtn: "选择本地 .gfl.json 文件...",
     pasteClipboardBtn: "从剪贴板粘贴配方",
-    clipboardEmptyError: "剪贴板中未检测到有效的 #r= 分享链接或 .gfl.json 配方内容。",
+    clipboardEmptyError:
+      "剪贴板中未检测到有效的 #r= 分享链接或 .gfl.json 配方内容。",
     importInputLabel: "或在此粘贴 #r=... 分享链接、完整网址或 .gfl.json 内容",
     importPlaceholder:
       '粘贴 #r=eyJzY2hlbWFfdmVyc2lvbiI6MS... 或 { "schema_version": 1, ... }',
@@ -307,7 +330,7 @@ export const zhCN: Dictionary = {
       nvidia_secure_boot: {
         title: "检测到 NVIDIA 独显且已开启 UEFI Secure Boot",
         detail:
-          "Ubuntu 26.04 LTS 内置微软/Canonical 签名 NVIDIA 驱动模块，无需关闭 Secure Boot 即可开箱驱动独显；Fedora KDE 在开启 Secure Boot 时会自动跳过未签名显卡驱动（除非手动注册 MOK 密钥）。",
+          "Ubuntu 26.04 LTS 内置微软/Canonical 签名 NVIDIA 驱动模块，无需关闭 Secure Boot 即可开箱驱动独显；Bazzite NVIDIA RTX 已预烘焙 NVIDIA Open 驱动；Fedora KDE 在开启 Secure Boot 时需注册一次 MOK 密钥。",
       },
       fast_startup_enabled: {
         title: "Windows“快速启动”（混合休眠）当前处于开启状态",
@@ -351,7 +374,7 @@ export const zhCN: Dictionary = {
     experienceTitle: "开箱即用桌面优化",
     windowsLike: "类 Windows 底部任务栏与点击最小化习惯",
     windowsLikeDesc:
-      "自动调整 Ubuntu 桌面停靠栏至屏幕底部（Fedora KDE 原生即采用熟悉的底部任务栏与开始菜单）。",
+      "自动调整 Ubuntu 桌面停靠栏至屏幕底部（Fedora KDE 与 Bazzite KDE 原生即采用熟悉的底部任务栏与开始菜单）。",
     autoGpu: "自动检测并安装 NVIDIA / AMD 显卡驱动",
     autoGpuDesc:
       "在目标电脑上通过 lspci 识别显卡；若 Fedora 开启了 Secure Boot 则安全跳过未签名模块并保留说明。",
@@ -363,13 +386,17 @@ export const zhCN: Dictionary = {
       "一次性配齐 Steam Proton 运行 Windows 游戏所需的图形与性能组件。",
     cjkFonts: "高清中日韩字体渲染优化（Noto Sans / Serif CJK）",
     cjkFontsDesc: "彻底告别浏览器与办公软件中的方块字、发虚与异体字错乱。",
-    devToolchain: "开发者编译链与终端套件（Git / C/C++ / CMake / Python / ripgrep / 编程字体）",
-    devToolchainDesc: "一次性装齐基础编译器、tmux、JetBrains Mono 等宽字体（CN 区域自动配置清华 PyPI 与 Cargo 稀疏索引镜像）。",
+    devToolchain:
+      "开发者编译链与终端套件（Git / C/C++ / CMake / Python / ripgrep / 编程字体）",
+    devToolchainDesc:
+      "一次性装齐基础编译器、tmux、JetBrains Mono 等宽字体（CN 区域自动配置清华 PyPI 与 Cargo 稀疏索引镜像）。",
     containerRuntimeLabel: "容器开发运行时（科研 / 实验课机房）",
     containerRuntimes: {
       none: "不预装容器引擎（保持轻量桌面）",
-      podman_rootless: "Rootless Podman（推荐 · 免守护进程、兼容 Docker 命令与普通用户权限）",
-      docker: "Docker Engine + Compose（自动启动服务并将当前用户加入 docker 组）",
+      podman_rootless:
+        "Rootless Podman（推荐 · 免守护进程、兼容 Docker 命令与普通用户权限）",
+      docker:
+        "Docker Engine + Compose（自动启动服务并将当前用户加入 docker 组）",
     },
     imeLabel: "中文 / 日韩输入法预设（原生兼容 Wayland）",
     imes: {
@@ -378,6 +405,17 @@ export const zhCN: Dictionary = {
       mozc: "日语 — Mozc 输入法（IBus / Fcitx 5）",
       hangul: "韩语 — Hangul 输入法（IBus / Fcitx 5）",
     },
+    dotfilesLabel:
+      "只读克隆公开 ~/dotfiles 配置仓库（可选 · 仅支持 HTTPS，禁脚本自启）",
+    dotfilesPlaceholder: "https://github.com/username/dotfiles",
+    dotfilesHint:
+      "以普通用户权限克隆至 ~/dotfiles（强制禁用 Git Hooks、子模块与 LFS 过滤器，零自动脚本执行）。",
+    dotfilesInvalid:
+      "请输入合法的公开 HTTPS Git 仓库地址（禁止携带账号密码、查询参数 ? 或锚点 #，例如 https://github.com/user/dotfiles）",
+    pendingDotfilesTitle: "导入的外部配方包含一个 ~/dotfiles 仓库地址",
+    pendingDotfilesDetail:
+      "出于安全防护，外部配方的 dotfiles 仓库默认不启用。仅在你信任该公开仓库时手动勾选（将以禁 Hook 只读模式克隆至 ~/dotfiles）：",
+    pendingDotfilesAllow: "信任并克隆该仓库至 ~/dotfiles",
   },
   step2: {
     title: "设置系统账号、语言时区与网络加速",
@@ -449,7 +487,7 @@ export const zhCN: Dictionary = {
   step3: {
     title: "场景套装与软件装机清单 — 进桌面就能直接用",
     subtitle:
-      "点击场景套装可一键勾选整组应用，也可直接在套装卡片内取消不需要的单个软件。原生包在系统安装阶段写入，Flathub 应用在首次登录前自动装齐。",
+      "点击场景套装可一键勾选整组应用，也可直接在套装卡片内取消不需要的单个软件。开启 GFLCACHE 离线预打包后，所选 Flatpak 与直装包将在安装系统阶段 100% 离线秒装到位。",
     presetsTitle: "一键场景套装（支持按需取消单品）",
     curatedTitle: "精选原生官方包",
     flathubTitle: "搜索 Flathub 海量应用（2500+ 款桌面软件）",
@@ -526,6 +564,7 @@ export const zhCN: Dictionary = {
       generatingPayload: "正在生成无人值守安装清单",
       resolvingChecksum: "正在获取官方 SHA-256 校验值",
       downloadingIso: "正在从镜像站下载官方 ISO：",
+      downloadingOfflinePackages: "正在预下载离线安装包与 Flatpak 仓库",
       mirrorSwitched: "镜像源自动故障切换",
       verifyingChecksum: "正在流式校验 ISO SHA-256 完整性",
       checksumVerified: "官方 SHA-256 校验通过",

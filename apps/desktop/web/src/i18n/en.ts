@@ -5,8 +5,8 @@ export const en = {
   regions: {
     global: "Global (Default)",
     cn: "Mainland China",
-    jp: "Japan (Preview · EN UI)",
-    kr: "Korea (Preview · EN UI)",
+    jp: "Japan (JP)",
+    kr: "Korea (KR)",
   },
   steps: {
     system: "1. Choose System",
@@ -44,7 +44,8 @@ export const en = {
     },
     status: {
       readyToBuild: "All required checks passed",
-      webWorkshopReady: "Recipe ready — copy link or launch Desktop App to flash USB",
+      webWorkshopReady:
+        "Recipe ready — copy link or launch Desktop App to flash USB",
       pendingItems: "pending",
       errorItems: "needs fix",
       buildingLocked: "Media build active — configuration locked read-only",
@@ -79,11 +80,15 @@ export const en = {
     regionPrunedNotice:
       "Automatically removed apps unavailable in the new region: ",
     sshKeysLabel: "Pre-Seed SSH Public Keys (Optional · Local-Only)",
-    sshKeysPlaceholder: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (one key per line)",
-    sshKeysHint: "Installed to ~/.ssh/authorized_keys (0600) — never exported into shared recipes.",
-    sshServerToggle: "Enable OpenSSH Server (disables password SSH login automatically when keys are set)",
+    sshKeysPlaceholder:
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (one key per line)",
+    sshKeysHint:
+      "Installed to ~/.ssh/authorized_keys (0600) — never exported into shared recipes.",
+    sshServerToggle:
+      "Enable OpenSSH Server (disables password SSH login automatically when keys are set)",
     sshKeyOnlyBadge: "Key-Only Auth Hardened",
-    sshKeyInvalid: "Enter valid single-line OpenSSH public keys (ssh-ed25519 / ecdsa / ssh-rsa, max 16, no command= options)",
+    sshKeyInvalid:
+      "Enter valid single-line OpenSSH public keys (ssh-ed25519 / ecdsa / ssh-rsa, max 16, no command= options)",
   },
   networkExtras: {
     sectionTitle: "Pre-Seeded Wi-Fi, Mirror Speedtest & Proxy",
@@ -145,10 +150,16 @@ export const en = {
     topologyEsp: "ESP · FAT32 (Signed Secure Boot + gfl/)",
     topologyIso: "ISO9660 OS Payload",
     topologySingle: "Single FAT32 (Signed Secure Boot + ISO + gfl/)",
+    topologyCache: "GFLCACHE · FAT32 (Offline Flatpaks & Packages)",
     topologyFree: "Free Space (1-click exFAT restore ready)",
+    bundleOfflineTitle:
+      "Zero-Wait Offline App & Flatpak Pre-Bundling (GFLCACHE)",
+    bundleOfflineDesc:
+      "Pre-downloads your selected Flatpaks and direct DEB/RPM installers onto the USB stick so everything installs 100% offline during OS setup — zero download progress bars on first login.",
+    bundleOfflineBadge: "T=0s Desktop Ready",
     stages: {
       payload: "Payload",
-      download: "ISO Source",
+      download: "ISO & Packages",
       verify: "SHA-256",
       partition: "GPT Layout",
       write: "Write & Sync",
@@ -156,12 +167,17 @@ export const en = {
     eventLogToggle: "Telemetry Log",
     nvidiaAffinity:
       "Signed NVIDIA kernel driver loads under Secure Boot on this PC",
+    bazziteNvidiaAffinity:
+      "Pre-baked NVIDIA Open RTX drivers & Steam ready on first login",
     wireframeBottomDock: "Bottom Taskbar",
     wireframeSideDock: "Side Dock",
-    fedoraNvidiaTitle: "Fedora KDE + NVIDIA under Secure Boot requires MOK enrollment",
-    fedoraNvidiaDetail: "Fedora compiles NVIDIA kernel modules locally (akmod-nvidia), so UEFI Secure Boot blocks them until you enroll a local MOK key after first boot (GoForLinux places a 1-click guide on your KDE Desktop). Want zero-touch Secure Boot NVIDIA drivers out of the box? Switch to Ubuntu 26.04 LTS.",
+    fedoraNvidiaTitle:
+      "Fedora KDE + NVIDIA under Secure Boot requires MOK enrollment",
+    fedoraNvidiaDetail:
+      "Fedora compiles NVIDIA kernel modules locally (akmod-nvidia), so UEFI Secure Boot blocks them until you enroll a local MOK key after first boot (GoForLinux places a 1-click guide on your KDE Desktop). Want pre-built NVIDIA drivers out of the box? Switch to Ubuntu 26.04 LTS or Bazzite NVIDIA RTX.",
     enterpriseWifiPrefix: "Detected 802.1X Enterprise / campus Wi-Fi",
-    enterpriseWifiDetail: "Enterprise networks (such as eduroam / PEAP / EAP-TLS) use per-student account logins rather than a single router password. Use USB phone tethering, a personal mobile hotspot, or Ethernet during setup, then sign into campus Wi-Fi normally on the Linux desktop.",
+    enterpriseWifiDetail:
+      "Enterprise networks (such as eduroam / PEAP / EAP-TLS) use per-student account logins rather than a single router password. Use USB phone tethering, a personal mobile hotspot, or Ethernet during setup, then sign into campus Wi-Fi normally on the Linux desktop.",
     isoCacheHit: "Official ISO cached locally — zero re-download needed",
     isoCachePartial: "Partial download cached — will resume automatically",
     isoCacheClear: "Clear Cache",
@@ -169,9 +185,11 @@ export const en = {
     ventoyRescanBtn: "Scan Ventoy Drives",
     ventoyMatchedIso: "Matched ISO on Ventoy stick:",
     ventoyNoIsoFound: "Official ISO not found on this Ventoy drive yet.",
-    ventoyCopyIsoLabel: "Automatically download / copy verified official ISO onto this Ventoy drive",
+    ventoyCopyIsoLabel:
+      "Automatically download / copy verified official ISO onto this Ventoy drive",
     usbEraseModalTitle: "Erase & Flash Selected USB Drive?",
-    usbEraseModalBody: "All existing files and partitions on this USB drive will be permanently overwritten with your pre-configured GoForLinux UEFI installer (your internal Windows disks are strictly untouched).",
+    usbEraseModalBody:
+      "All existing files and partitions on this USB drive will be permanently overwritten with your pre-configured GoForLinux UEFI installer (your internal Windows disks are strictly untouched).",
     usbEraseConfirmBtn: "Confirm Erase & Start Flashing",
     cancelBuildBtn: "Cancel",
     cancellingBuildBtn: "Cancelling…",
@@ -180,11 +198,15 @@ export const en = {
     openPowerCfgBtn: "Open Power Options (powercfg.cpl)",
     unallocatedBadgePrefix: "Internal Unallocated:",
     bootHotkeyBadgePrefix: "Boot Menu:",
-    antiFormatTitle: "Important: Dismiss any Windows 'You need to format the disk' popup!",
-    antiFormatBody: "Windows Explorer cannot read the Linux ISO 9660 system partition and may ask to format the drive letter. Click Cancel — clicking Format in Windows will erase your newly flashed Linux USB!",
-    shiftRestartTip: "Windows 11 shortcut: Hold Shift while clicking Restart -> Use a device -> EFI USB Device.",
+    antiFormatTitle:
+      "Important: Dismiss any Windows 'You need to format the disk' popup!",
+    antiFormatBody:
+      "Windows Explorer cannot read the Linux ISO 9660 system partition and may ask to format the drive letter. Click Cancel — clicking Format in Windows will erase your newly flashed Linux USB!",
+    shiftRestartTip:
+      "Windows 11 shortcut: Hold Shift while clicking Restart -> Use a device -> EFI USB Device.",
     cheatSheetTitle: "Offline Reboot & BIOS Cheat-Sheet (Scan or Snap a Photo)",
-    cheatSheetSubtitle: "100% local offline QR code (zero passwords or Wi-Fi keys included) — scan with your phone camera before rebooting.",
+    cheatSheetSubtitle:
+      "100% local offline QR code (zero passwords or Wi-Fi keys included) — scan with your phone camera before rebooting.",
     cheatSheetAccountLabel: "Pre-Configured Admin",
     cheatSheetBootKeyLabel: "UEFI Boot Menu Key",
     cheatSheetEntryLabel: "GRUB Menu Entry",
@@ -210,7 +232,8 @@ export const en = {
     webVentoyZipBody:
       "Already have a Ventoy USB stick (or running Linux/macOS)? Set your Linux username & password below — your browser hashes the password locally via 5,000-round $6$ SHA-512 crypt (zero server upload) and builds an offline GoForLinux-Ventoy-Bundle.zip.",
     webVentoyUsernamePlaceholder: "Linux username (e.g. alex)",
-    webVentoyPasswordPlaceholder: "Login password (min 4 chars, hashed locally)",
+    webVentoyPasswordPlaceholder:
+      "Login password (min 4 chars, hashed locally)",
     webVentoyDownloadBtn: "Build & Download GoForLinux-Ventoy-Bundle.zip",
     webVentoyBuildingBtn: "Hashing ($6$) & Packing ZIP…",
     webVentoyReadyPrefix: "Downloaded:",
@@ -230,8 +253,7 @@ export const en = {
     gallerySubtitle:
       "Pick a ready-made persona build to pre-select distro, desktop optimizations, and apps — then tweak anything below.",
     bannerPrefix: "Recipe:",
-    bannerMeta:
-      "Safe Mode enforced · Account, password & Wi-Fi remain local",
+    bannerMeta: "Safe Mode enforced · Account, password & Wi-Fi remain local",
     bannerAppsSuffix: "apps",
     bannerDismiss: "Dismiss",
     modalTitle: "Setup Recipes — Share or Import Pre-Configured Builds",
@@ -310,7 +332,7 @@ export const en = {
       nvidia_secure_boot: {
         title: "NVIDIA GPU + UEFI Secure Boot Enabled",
         detail:
-          "Ubuntu 26.04 LTS ships Canonical-signed NVIDIA kernel modules that load out-of-the-box under Secure Boot. Fedora KDE skips unsigned NVIDIA modules while Secure Boot is on unless you enroll a MOK key.",
+          "Ubuntu 26.04 LTS ships Canonical-signed NVIDIA kernel modules that load out-of-the-box under Secure Boot, and Bazzite NVIDIA RTX pre-bakes NVIDIA Open drivers. Fedora KDE skips unsigned NVIDIA modules while Secure Boot is on unless you enroll a MOK key.",
       },
       fast_startup_enabled: {
         title: "Windows Fast Startup (Hybrid Hibernation) Is Enabled",
@@ -354,7 +376,7 @@ export const en = {
     experienceTitle: "Out-of-the-Box Desktop Experience",
     windowsLike: "Familiar bottom taskbar & minimize-on-click",
     windowsLikeDesc:
-      "Configures Ubuntu Dock like Windows 11 (Fedora KDE already uses this layout natively).",
+      "Configures Ubuntu Dock like Windows 11 (Fedora KDE & Bazzite KDE already use this layout natively).",
     autoGpu: "Auto-detect & install NVIDIA / AMD graphics drivers",
     autoGpuDesc:
       "Detects GPUs on the target PC via lspci and skips unsigned drivers safely if Secure Boot blocks them.",
@@ -367,13 +389,15 @@ export const en = {
     cjkFonts: "Crisp CJK fonts (Noto Sans / Serif CJK)",
     cjkFontsDesc:
       "Prevents tofu boxes and blurry glyphs when browsing Chinese, Japanese, or Korean content.",
-    devToolchain: "Developer Toolchain & CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
+    devToolchain:
+      "Developer Toolchain & CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
     devToolchainDesc:
       "Installs essential compilers, terminal tools, and coding fonts (plus TUNA PyPI/Cargo mirrors in CN).",
     containerRuntimeLabel: "Container Engine (Classroom Lab & Dev)",
     containerRuntimes: {
       none: "None — No container daemon pre-installed",
-      podman_rootless: "Rootless Podman (Recommended — daemonless, Docker-CLI compatible)",
+      podman_rootless:
+        "Rootless Podman (Recommended — daemonless, Docker-CLI compatible)",
       docker: "Docker Engine + Compose (adds your user to docker group)",
     },
     imeLabel: "Non-Latin Input Method (Wayland-native)",
@@ -383,6 +407,17 @@ export const en = {
       mozc: "Japanese — Mozc (IBus / Fcitx 5)",
       hangul: "Korean — Hangul (IBus / Fcitx 5)",
     },
+    dotfilesLabel: "Read-Only ~/dotfiles Git Clone (Optional · Public HTTPS)",
+    dotfilesPlaceholder: "https://github.com/username/dotfiles",
+    dotfilesHint:
+      "Cloned unprivileged to ~/dotfiles with Git hooks, submodules, and LFS smudge disabled — zero automatic script execution.",
+    dotfilesInvalid:
+      "Enter a public HTTPS Git repository URL without credentials, query parameters, or fragments (e.g. https://github.com/user/dotfiles)",
+    pendingDotfilesTitle:
+      "Imported recipe suggests a public ~/dotfiles repository",
+    pendingDotfilesDetail:
+      "For security, external dotfiles repositories are unchecked by default. Check below only if you trust this repository (cloned read-only with Git hooks disabled):",
+    pendingDotfilesAllow: "Also clone this repository into ~/dotfiles",
   },
   step2: {
     title: "Your Linux Account, Language & Network",
@@ -454,11 +489,12 @@ export const en = {
   step3: {
     title: "Apps & Scenario Bundles — Ready Before First Login",
     subtitle:
-      "Click a bundle to check all its apps or uncheck individual items right inside the bundle. Native packages install during setup; Flatpaks install before first login.",
+      "Click a bundle to check all its apps or uncheck individual items right inside the bundle. When GFLCACHE offline pre-bundling is enabled, Flatpaks and installers are pre-loaded onto the USB for zero-network installation.",
     presetsTitle: "One-Click Scenario Bundles (Customizable)",
     curatedTitle: "Verified Native Packages",
     flathubTitle: "Search 2,500+ Apps on Flathub",
-    searchPlaceholder: "Search apps (e.g. Firefox, Telegram, Krita, Spotify, OBS)...",
+    searchPlaceholder:
+      "Search apps (e.g. Firefox, Telegram, Krita, Spotify, OBS)...",
     searching: "Searching...",
     selectedTitle: "Selected Pre-Install Queue",
     noAppsSelected: "Clean minimal desktop — no extra third-party apps selected.",
@@ -506,7 +542,8 @@ export const en = {
       "No removable USB flash drives detected. Insert a >= 8 GB USB drive (or switch to Virtual UEFI Image / VM Seed ISO for testing).",
     outputPathLabel: "Destination File / Folder Path",
     browseOutput: "Browse...",
-    idleHint: "Volume: GOFORLINUX · Microsoft-signed Secure Boot shim/GRUB intact",
+    idleHint:
+      "Volume: GOFORLINUX · Microsoft-signed Secure Boot shim/GRUB intact",
     startFlash: "Create Pre-Configured Boot Media",
     building: "Building Boot Media...",
     wipeModalTitle: "Enable Full Unattended Disk-Wipe Entry?",
@@ -530,6 +567,7 @@ export const en = {
       generatingPayload: "Rendering unattended manifest",
       resolvingChecksum: "Fetching official SHA-256 checksum",
       downloadingIso: "Downloading official ISO from",
+      downloadingOfflinePackages: "Pre-bundling offline apps & Flatpaks",
       mirrorSwitched: "Switched mirror",
       verifyingChecksum: "Verifying ISO SHA-256 integrity",
       checksumVerified: "Official SHA-256 verified",
