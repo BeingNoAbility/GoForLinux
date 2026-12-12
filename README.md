@@ -155,3 +155,9 @@ See [docs/architecture-and-mvp.md](docs/architecture-and-mvp.md), [docs/schemas.
 ## License
 
 [MIT](LICENSE)
+
+### v0.3 Highlights — Zero-Wait Offline `GFLCACHE`, Bazzite (`fedora-atomic-v1`), Sandboxed `~/dotfiles` & 4-Language UI
+- **Zero-Wait `GFLCACHE` Offline App & Flatpak Sideloading (`--bundle-packages` / `gfl prefetch-packages`)**: Pure-Rust GVariant + OSTree `indexed-deltas` static-delta fetcher pre-downloads Flathub apps, runtimes, GL drivers, and direct `.deb`/`.rpm` vendor installers onto a dedicated `GFLCACHE` FAT32 GPT partition (or `<ventoy_root>/gfl/cache/`). Everything installs **100% offline during OS setup** (`curtin in-target` / Anaconda `%post`), so your desktop is completely ready at `T=0s` on first login with zero download progress bars.
+- **Bazzite (Fedora Atomic) `fedora-atomic-v1` Adapter (`bazzite-kde` & `bazzite-nvidia`)**: Official immutable `bootc`/OSTree gaming desktops with Steam, Proton, MangoHud, GameMode, codecs, and AMD/Intel or NVIDIA Open RTX drivers pre-baked in the OCI image, zero `dnf` calls, preserved Titanoboa `%pre`/`ostreecontainer` hooks, and writable `/usr/local/share/...` receipts.
+- **Sandboxed Zero-Hook Read-Only `~/dotfiles` (`--dotfiles-repo`)**: Optional public `https://` Git repository cloned unprivileged to `~/dotfiles` with `core.hooksPath=/dev/null`, `--no-recurse-submodules`, `protocol.https.allow=always`, and `GIT_LFS_SKIP_SMUDGE=1` (stripped by default when importing external `#r=` / `.gfl.json` recipes unless explicitly opted in).
+- **4-Language UI (`en`, `zh-CN`, `ja-JP`, `ko-KR`)**: Full English, Simplified Chinese, Japanese, and Korean localization across the Desktop Workbench, Online Recipe Workshop, and offline QR boot cards.

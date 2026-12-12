@@ -7,7 +7,10 @@
 //! - [`flathub`]: a small client for Flathub's public API (search / popular apps), so the
 //!   wizard can offer the whole Flathub store without GoForLinux hosting any software.
 
+pub mod builtins;
 pub mod flathub;
+
+pub use builtins::augment_v03_builtins;
 
 use std::path::{Path, PathBuf};
 
@@ -53,8 +56,9 @@ pub enum CatalogError {
 
 /// Parse and sanity-check the bundled catalog.
 pub fn bundled_catalog() -> RemoteCatalog {
-    let cat: RemoteCatalog =
+    let mut cat: RemoteCatalog =
         serde_json::from_str(BUNDLED_CATALOG_JSON).expect("bundled catalog is valid JSON");
+    augment_v03_builtins(&mut cat);
     cat.validate().expect("bundled catalog is consistent");
     cat
 }
@@ -98,13 +102,14 @@ pub fn verify_and_parse_any(
         return Err(CatalogError::Signature(last_err));
     }
 
-    let cat: RemoteCatalog = serde_json::from_slice(json)?;
+    let mut cat: RemoteCatalog = serde_json::from_slice(json)?;
     if cat.schema_version != SCHEMA_VERSION {
         return Err(CatalogError::Rejected(format!(
             "schema_version {} unsupported (expected {SCHEMA_VERSION})",
             cat.schema_version
         )));
     }
+    augment_v03_builtins(&mut cat);
     cat.validate()
         .map_err(|e| CatalogError::Rejected(e.to_string()))?;
     Ok(cat)
@@ -491,5 +496,87 @@ mod tests {
             "{:?}",
             loaded.warnings
         );
+    }
+
+    #[test]
+    fn bazzite_builtins_and_atomic_software_resolution_work_without_breaking_minisig() {
+        let cat = bundled_catalog();
+        let bz = cat.distro("bazzite-kde").expect("bazzite-kde present");
+        let bznv = cat
+            .distro("bazzite-nvidia")
+            .expect("bazzite-nvidia present");
+        assert_eq!(bz.adapter, "fedora-atomic-v1");
+        assert_eq!(bznv.adapter, "fedora-atomic-v1");
+        assert!(bz.scene_badge_i18n.contains_key("ja-JP"));
+        assert!(bz.scene_badge_i18n.contains_key("ko-KR"));
+
+        let mut intent = gfl_schema::UserIntent {
+            schema_version: gfl_schema::SCHEMA_VERSION,
+            target: gfl_schema::TargetConfig {
+                distro_id: "bazzite-kde".into(),
+                safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
+                include_live_entry: true,
+            },
+            identity: gfl_schema::IdentityConfig {
+                display_name: "Alex".into(),
+                username: "alex".into(),
+                password_sha512: gfl_schema::hash_password_sha512("correct-horse").unwrap(),
+                hostname: "alex-bazzite".into(),
+                auto_login: false,
+                ssh_authorized_keys: Vec::new(),
+                enable_ssh_server: false,
+            },
+            localization: gfl_schema::LocalizationConfig {
+                locale: "ja_JP.UTF-8".into(),
+                timezone: "Asia/Tokyo".into(),
+                keyboard_layout: "jp".into(),
+                keyboard_variant: None,
+                region_profile: gfl_schema::RegionProfile::Cn,
+            },
+            network: Default::default(),
+            mirrors: Default::default(),
+            experience: Default::default(),
+            software: gfl_schema::SoftwareSelection {
+                preset_ids: vec!["gaming".into(), "everyday".into(), "cn_daily".into()],
+                curated_ids: vec!["vscode".into()],
+                flatpak_ids: Vec::new(),
+            },
+            output: Default::default(),
+        };
+        let resolved = cat.resolve_software_for_distro(&intent, bz).unwrap();
+        assert!(
+            resolved.native.is_empty(),
+            "fedora-atomic-v1 must not schedule native dnf/rpm apps"
+        );
+        assert!(!resolved.needs_rpmfusion);
+        assert!(resolved.gaming_ready);
+        assert!(
+            resolved
+                .flatpak_ids
+                .contains(&"com.google.Chrome".to_string())
+        );
+        assert!(
+            resolved
+                .flatpak_ids
+                .contains(&"com.visualstudio.code".to_string())
+        );
+        assert!(
+            resolved
+                .flatpak_ids
+                .contains(&"com.tencent.WeChat".to_string())
+        );
+        assert!(
+            !resolved
+                .flatpak_ids
+                .iter()
+                .any(|x| x.to_ascii_lowercase().contains("steam"))
+        );
+
+        intent.target.distro_id = "fedora-kde-45".into();
+        let fedora_spec = cat.distro("fedora-kde-45").unwrap();
+        let fedora_resolved = cat
+            .resolve_software_for_distro(&intent, fedora_spec)
+            .unwrap();
+        assert!(!fedora_resolved.native.is_empty());
     }
 }
