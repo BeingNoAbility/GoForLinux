@@ -13,10 +13,12 @@ gfl_setup_mirrors() {
     # No DNF repositories are queried on immutable `fedora-atomic-v1`; proxy settings are
     # persisted in `/etc/environment.d/` (0644 when unauthenticated; skipped if credentials
     # are embedded so secrets never leak to world-readable files).
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    local env_dir="${root_prefix}/etc/environment.d"
     local proxy_url=${GFL_PROXY_HTTPS:-${GFL_PROXY_HTTP:-}}
     if [ -n "$proxy_url" ] && [[ "$proxy_url" != *"@"* ]]; then
-        mkdir -p /etc/environment.d
-        cat >/etc/environment.d/95-goforlinux-proxy.conf <<EOF
+        mkdir -p "$env_dir"
+        cat >"$env_dir/95-goforlinux-proxy.conf" <<EOF
 # Managed by GoForLinux
 HTTPS_PROXY=$proxy_url
 https_proxy=$proxy_url
@@ -25,7 +27,7 @@ http_proxy=${GFL_PROXY_HTTP:-$proxy_url}
 NO_PROXY=${GFL_NO_PROXY:-localhost,127.0.0.1,::1}
 no_proxy=${GFL_NO_PROXY:-localhost,127.0.0.1,::1}
 EOF
-        chmod 0644 /etc/environment.d/95-goforlinux-proxy.conf 2>/dev/null || true
+        chmod 0644 "$env_dir/95-goforlinux-proxy.conf" 2>/dev/null || true
     fi
     return 0
 }
@@ -56,11 +58,12 @@ gfl_ime() {
         ;;
     esac
 
-    if command -v fcitx5 >/dev/null 2>&1 || [ -f /usr/share/applications/org.fcitx.Fcitx5.desktop ]; then
-        mkdir -p /etc/xdg
-        if ! grep -q 'org.fcitx.Fcitx5.desktop' /etc/xdg/kwinrc 2>/dev/null; then
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    if command -v fcitx5 >/dev/null 2>&1 || [ -f "${root_prefix}/usr/share/applications/org.fcitx.Fcitx5.desktop" ]; then
+        mkdir -p "${root_prefix}/etc/xdg"
+        if ! grep -q 'org.fcitx.Fcitx5.desktop' "${root_prefix}/etc/xdg/kwinrc" 2>/dev/null; then
             # shellcheck disable=SC2016 # `[$e]` is KConfig syntax
-            printf '\n[Wayland]\nInputMethod[$e]=/usr/share/applications/org.fcitx.Fcitx5.desktop\n' >>/etc/xdg/kwinrc
+            printf '\n[Wayland]\nInputMethod[$e]=/usr/share/applications/org.fcitx.Fcitx5.desktop\n' >>"${root_prefix}/etc/xdg/kwinrc"
         fi
         local layout=${GFL_KEYBOARD_LAYOUT:-us}
         [ -n "${GFL_KEYBOARD_VARIANT:-}" ] && layout="$layout-$GFL_KEYBOARD_VARIANT"
@@ -85,15 +88,17 @@ Layout=
     if command -v dconf >/dev/null 2>&1; then
         local xkb=${GFL_KEYBOARD_LAYOUT:-us}
         [ -n "${GFL_KEYBOARD_VARIANT:-}" ] && xkb="${xkb}+${GFL_KEYBOARD_VARIANT}"
-        mkdir -p /etc/dconf/profile /etc/dconf/db/local.d
-        if [ ! -f /etc/dconf/profile/user ]; then
-            printf 'user-db:user\nsystem-db:local\n' >/etc/dconf/profile/user
+        mkdir -p "${root_prefix}/etc/dconf/profile" "${root_prefix}/etc/dconf/db/local.d"
+        if [ ! -f "${root_prefix}/etc/dconf/profile/user" ]; then
+            printf 'user-db:user\nsystem-db:local\n' >"${root_prefix}/etc/dconf/profile/user"
         fi
-        cat >/etc/dconf/db/local.d/30-goforlinux-ime <<EOF
+        cat >"${root_prefix}/etc/dconf/db/local.d/30-goforlinux-ime" <<EOF
 [org/gnome/desktop/input-sources]
 sources=[('xkb', '$xkb'), ('ibus', '$ibus_engine')]
 EOF
-        dconf update 2>/dev/null || true
+        if [ -z "$root_prefix" ]; then
+            dconf update 2>/dev/null || true
+        fi
     fi
     return 0
 }
@@ -175,32 +180,36 @@ gfl_flatpak_base() {
 }
 
 gfl_windows_like() {
-    if [ -d /etc/dconf ] && command -v dconf >/dev/null 2>&1 && [ ! -f /usr/bin/startplasma-wayland ]; then
-        mkdir -p /etc/dconf/profile /etc/dconf/db/local.d
-        [ -f /etc/dconf/profile/user ] || printf 'user-db:user\nsystem-db:local\n' >/etc/dconf/profile/user
-        cat >/etc/dconf/db/local.d/20-goforlinux-layout <<'EOF'
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    if [ -d "${root_prefix}/etc/dconf" ] && command -v dconf >/dev/null 2>&1 && [ ! -f "${root_prefix}/usr/bin/startplasma-wayland" ]; then
+        mkdir -p "${root_prefix}/etc/dconf/profile" "${root_prefix}/etc/dconf/db/local.d"
+        [ -f "${root_prefix}/etc/dconf/profile/user" ] || printf 'user-db:user\nsystem-db:local\n' >"${root_prefix}/etc/dconf/profile/user"
+        cat >"${root_prefix}/etc/dconf/db/local.d/20-goforlinux-layout" <<'EOF'
 [org/gnome/desktop/wm/preferences]
 button-layout='appmenu:minimize,maximize,close'
 EOF
-        dconf update 2>/dev/null || true
+        if [ -z "$root_prefix" ]; then
+            dconf update 2>/dev/null || true
+        fi
     fi
     gfl_log "desktop layout configured for Fedora Atomic"
     return 0
 }
 
 gfl_autologin() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
     local content
     content=$(printf '[Autologin]\nUser=%s\nSession=plasma\n' "$GFL_USERNAME")
-    mkdir -p /etc/sddm.conf.d
-    printf '%s\n' "$content" >/etc/sddm.conf.d/50-goforlinux-autologin.conf
+    mkdir -p "${root_prefix}/etc/sddm.conf.d"
+    printf '%s\n' "$content" >"${root_prefix}/etc/sddm.conf.d/50-goforlinux-autologin.conf"
     if command -v plasmalogin >/dev/null 2>&1 ||
-        [ -e /usr/lib/systemd/system/plasmalogin.service ] ||
-        [ -d /etc/plasmalogin.conf.d ]; then
-        mkdir -p /etc/plasmalogin.conf.d
-        printf '%s\n' "$content" >/etc/plasmalogin.conf.d/50-goforlinux-autologin.conf
+        [ -e "${root_prefix}/usr/lib/systemd/system/plasmalogin.service" ] ||
+        [ -d "${root_prefix}/etc/plasmalogin.conf.d" ]; then
+        mkdir -p "${root_prefix}/etc/plasmalogin.conf.d"
+        printf '%s\n' "$content" >"${root_prefix}/etc/plasmalogin.conf.d/50-goforlinux-autologin.conf"
     fi
-    if [ -d /etc/gdm ] && [ ! -f /usr/bin/startplasma-wayland ]; then
-        local gdm_conf=/etc/gdm/custom.conf
+    if [ -d "${root_prefix}/etc/gdm" ] && [ ! -f "${root_prefix}/usr/bin/startplasma-wayland" ]; then
+        local gdm_conf="${root_prefix}/etc/gdm/custom.conf"
         [ -f "$gdm_conf" ] || printf '[daemon]\n' >"$gdm_conf"
         grep -q '^\[daemon\]' "$gdm_conf" || printf '[daemon]\n' >>"$gdm_conf"
         sed -i '/^AutomaticLogin\(Enable\)\?=/d' "$gdm_conf"
