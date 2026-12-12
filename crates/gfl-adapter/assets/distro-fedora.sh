@@ -429,7 +429,16 @@ gfl_native_apps() {
                 gfl_clear_failure "app:$id"
                 continue
             fi
+            local cached_rpm=""
+            cached_rpm=$(gfl_offline_direct_pkg "$id" rpm "${GFL_DIRECT_SHA256[$i]}" || true)
             f="$tmpdir/gfl-pkg-$i.rpm"
+            if [ -n "$cached_rpm" ] && cp -f "$cached_rpm" "$f" && chmod 0644 "$f" &&
+                { rpm -Uvh --replacepkgs "$f" >>"$GFL_LOG" 2>&1 || gfl_dnf install "$f"; }; then
+                gfl_mark "direct-$id"
+                gfl_clear_failure "app:$id"
+                rm -f "$f"
+                continue
+            fi
             if gfl_download "${GFL_DIRECT_URLS[$i]}" "$f" "${GFL_DIRECT_SHA256[$i]}" &&
                 chmod 0644 "$f" &&
                 gfl_dnf install "$f"; then

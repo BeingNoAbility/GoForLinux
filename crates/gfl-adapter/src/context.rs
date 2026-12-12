@@ -16,6 +16,7 @@ pub const LIB_SH: &str = include_str!("../assets/lib.sh");
 pub const PROVISION_SH: &str = include_str!("../assets/provision.sh");
 pub const DISTRO_UBUNTU_SH: &str = include_str!("../assets/distro-ubuntu.sh");
 pub const DISTRO_FEDORA_SH: &str = include_str!("../assets/distro-fedora.sh");
+pub const DISTRO_FEDORA_ATOMIC_SH: &str = include_str!("../assets/distro-fedora-atomic.sh");
 pub const DOCTOR_SH: &str = include_str!("../assets/gfl-doctor.sh");
 pub const NTFS_STEAM_SH: &str = include_str!("../assets/gfl-ntfs-steam-helper.sh");
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
@@ -106,7 +107,7 @@ impl ProvisionContext {
             Some(p) => chain(catalog, distro, p, &m.rpmfusion, &tags)?,
             None => Vec::new(),
         };
-        let software = catalog.resolve_software(intent, distro.family)?;
+        let software = catalog.resolve_software_for_distro(intent, distro)?;
         Ok(Self {
             intent: intent.clone(),
             distro: distro.clone(),
@@ -117,6 +118,11 @@ impl ProvisionContext {
             flathub_mirrors,
             software,
         })
+    }
+
+    /// `true` when targeting an immutable OSTree / `bootc` distro (`fedora-atomic-v1`, e.g. Bazzite).
+    pub fn is_atomic(&self) -> bool {
+        self.distro.adapter == "fedora-atomic-v1"
     }
 
     pub fn gaming(&self) -> bool {
@@ -192,9 +198,13 @@ impl ProvisionContext {
         e.var("GFL_VERSION", env!("CARGO_PKG_VERSION"))
             .var(
                 "GFL_FAMILY",
-                match self.family {
-                    DistroFamily::Ubuntu => "ubuntu",
-                    DistroFamily::Fedora => "fedora",
+                if self.is_atomic() {
+                    "fedora-atomic"
+                } else {
+                    match self.family {
+                        DistroFamily::Ubuntu => "ubuntu",
+                        DistroFamily::Fedora => "fedora",
+                    }
                 },
             )
             .var("GFL_DISTRO_ID", &self.distro.id)
@@ -219,6 +229,11 @@ impl ProvisionContext {
             .flag("GFL_WINDOWS_LIKE", x.windows_like_desktop)
             .flag("GFL_DEV_TOOLCHAIN", x.dev_toolchain)
             .var("GFL_CONTAINER_RUNTIME", x.container_runtime.as_str())
+            .flag("GFL_ATOMIC", self.is_atomic())
+            .var(
+                "GFL_DOTFILES_REPO",
+                x.dotfiles_repo.as_deref().unwrap_or(""),
+            )
             .var("GFL_RECIPE_SHARE_URL", &self.recipe_share_url())
             .flag("GFL_AUTOLOGIN", i.identity.auto_login)
             .flag("GFL_SSH_SERVER", i.identity.enable_ssh_server)
@@ -295,9 +310,27 @@ impl ProvisionContext {
 
     /// Files written into the target system by every adapter.
     pub fn installed_files(&self) -> Vec<InstalledFile> {
-        let distro_sh = match self.family {
-            DistroFamily::Ubuntu => ("distro-ubuntu.sh", DISTRO_UBUNTU_SH),
-            DistroFamily::Fedora => ("distro-fedora.sh", DISTRO_FEDORA_SH),
+        let distro_sh = if self.is_atomic() {
+            ("distro-fedora-atomic.sh", DISTRO_FEDORA_ATOMIC_SH)
+        } else {
+            match self.family {
+                DistroFamily::Ubuntu => ("distro-ubuntu.sh", DISTRO_UBUNTU_SH),
+                DistroFamily::Fedora => ("distro-fedora.sh", DISTRO_FEDORA_SH),
+            }
+        };
+        let (receipt_html_path, receipt_desktop_path, receipt_desktop_body) = if self.is_atomic() {
+            let html = "/usr/local/share/goforlinux/setup-receipt.html";
+            (
+                html,
+                "/usr/local/share/applications/goforlinux-receipt.desktop",
+                crate::receipt::render_setup_receipt_desktop_for_path(html),
+            )
+        } else {
+            (
+                "/usr/share/goforlinux/setup-receipt.html",
+                "/usr/share/applications/goforlinux-receipt.desktop",
+                crate::receipt::render_setup_receipt_desktop().to_string(),
+            )
         };
         let mut files = vec![
             InstalledFile::new(format!("{LIB_DIR}/gfl.env"), self.render_env(), 0o600),
@@ -317,15 +350,11 @@ impl ProvisionContext {
             InstalledFile::new("/usr/local/bin/gfl-doctor", DOCTOR_SH, 0o755),
             InstalledFile::new("/usr/local/bin/gfl-ntfs-steam-helper", NTFS_STEAM_SH, 0o755),
             InstalledFile::new(
-                "/usr/share/goforlinux/setup-receipt.html",
+                receipt_html_path,
                 crate::receipt::render_setup_receipt_html(self),
                 0o644,
             ),
-            InstalledFile::new(
-                "/usr/share/applications/goforlinux-receipt.desktop",
-                crate::receipt::render_setup_receipt_desktop(),
-                0o644,
-            ),
+            InstalledFile::new(receipt_desktop_path, receipt_desktop_body, 0o644),
         ];
         if let Some(w) = &self.intent.network.wifi {
             files.push(InstalledFile::new(

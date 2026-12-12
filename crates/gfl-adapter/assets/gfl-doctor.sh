@@ -171,8 +171,21 @@ fi
 GAMEMODE_MEMBER=$(detect_gamemode_member)
 RECIPE_URL=${GFL_RECIPE_SHARE_URL:-https://beingnoability.github.io/GoForLinux/}
 RECEIPT_HTML="$GFL_ROOT_PREFIX/usr/share/goforlinux/setup-receipt.html"
+RECEIPT_LOCAL_HTML="$GFL_ROOT_PREFIX/usr/local/share/goforlinux/setup-receipt.html"
 RECEIPT_PRESENT=false
-[ -f "$RECEIPT_HTML" ] && RECEIPT_PRESENT=true
+if [ -f "$RECEIPT_HTML" ] || [ -f "$RECEIPT_LOCAL_HTML" ]; then
+    RECEIPT_PRESENT=true
+fi
+ATOMIC_BOOL=false
+[ "${GFL_ATOMIC:-0}" = 1 ] && ATOMIC_BOOL=true
+OFFLINE_CACHE_USED=false
+[ -e "$GFL_STATE_DIR/offline-cache-used.done" ] && OFFLINE_CACHE_USED=true
+DOTFILES_CLONED=false
+if [ -e "$GFL_STATE_DIR/dotfiles.done" ]; then
+    DOTFILES_CLONED=true
+elif [ -n "${GFL_USERNAME:-}" ] && [ -d "$GFL_ROOT_PREFIX/home/$GFL_USERNAME/dotfiles/.git" ]; then
+    DOTFILES_CLONED=true
+fi
 
 NATIVE_DONE=false
 FIRSTBOOT_DONE=false
@@ -228,6 +241,9 @@ if [ "$JSON_MODE" = 1 ]; then
     printf '  "flatpak_apps_installed": %s,\n' "${FLATPAK_INSTALLED:-0}"
     printf '  "failed_count": %s,\n' "$FAILED_COUNT"
     printf '  "failed_items": "%s",\n' "$(json_escape "$FAILED_ITEMS")"
+    printf '  "atomic_immutable": %s,\n' "$ATOMIC_BOOL"
+    printf '  "offline_cache_used": %s,\n' "$OFFLINE_CACHE_USED"
+    printf '  "dotfiles_cloned": %s,\n' "$DOTFILES_CLONED"
     printf '  "receipt_present": %s,\n' "$RECEIPT_PRESENT"
     printf '  "recipe_share_url": "%s"\n' "$(json_escape "$RECIPE_URL")"
     printf '}\n'

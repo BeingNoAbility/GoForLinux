@@ -692,7 +692,11 @@ fn fedora_global_kickstart_and_live_updates_archive() {
             "%include /tmp/gfl-storage.ks",
             "%pre --log=/tmp/goforlinux-ks-pre.log",
             "%end",
+            "%post --nochroot --log=/tmp/goforlinux-ks-cache-mount.log",
+            "%end",
             "%post --log=/var/log/goforlinux-ks-post.log",
+            "%end",
+            "%post --nochroot --log=/tmp/goforlinux-ks-cache-umount.log",
             "%end"
         ]
     );
@@ -2335,4 +2339,247 @@ fn sprint_52_container_runtime_setup_receipt_qr_and_ntfs_fstab_helper() {
     );
     assert!(steam_lib.join("steamapps/compatdata").is_symlink());
     assert!(steam_lib.join("steamapps/shadercache").is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
+    let mut cat = catalog();
+    cat.mirror_pools.insert(
+        "bazzite-releases".into(),
+        gfl_schema::MirrorPool {
+            kind: gfl_schema::PoolKind::Iso,
+            probe_path: "bazzite-stable-amd64.iso-CHECKSUM".into(),
+            mirrors: vec![gfl_schema::MirrorEntry {
+                id: "official".into(),
+                name: "Bazzite".into(),
+                regions: vec!["global".into()],
+                base_url: "https://download.bazzite.gg".into(),
+                official: true,
+            }],
+        },
+    );
+    cat.distros.push(gfl_schema::DistroSpec {
+        id: "bazzite-kde".into(),
+        family: gfl_schema::DistroFamily::Fedora,
+        adapter: "fedora-atomic-v1".into(),
+        name: "Bazzite Desktop".into(),
+        version: "45".into(),
+        codename: None,
+        arch: "x86_64".into(),
+        scene_badge_i18n: Default::default(),
+        summary_i18n: Default::default(),
+        iso: gfl_schema::IsoSpec {
+            filename: "bazzite-stable-amd64.iso".into(),
+            size_bytes: 7_907_770_368,
+            sha256: None,
+            checksum_url: "https://download.bazzite.gg/bazzite-stable-amd64.iso-CHECKSUM".into(),
+            relative_path: "bazzite-stable-amd64.iso".into(),
+        },
+        pools: gfl_schema::DistroPools {
+            iso: "bazzite-releases".into(),
+            pkg: "fedora".into(),
+            rpmfusion: None,
+            flathub: "flathub".into(),
+        },
+    });
+    let bazzite = cat.distro("bazzite-kde").expect("bazzite-kde in catalog");
+
+    let mut intent = intent("fedora-cn-wipe.json");
+    intent.target.distro_id = "bazzite-kde".into();
+    intent.experience.gaming_ready = true;
+    intent.experience.dotfiles_repo = Some("https://github.com/alex/dotfiles.git".into());
+    intent.software.preset_ids = vec!["gaming".into(), "everyday".into(), "cn_daily".into()];
+    intent.software.curated_ids = vec!["vscode".into()];
+    intent.output.bundle_offline_packages = true;
+
+    let ctx = ProvisionContext::build(&intent, bazzite, &cat).unwrap();
+    assert!(ctx.is_atomic());
+    assert!(ctx.software.native.is_empty());
+    assert!(
+        ctx.software
+            .flatpak_ids
+            .contains(&"com.google.Chrome".to_string())
+    );
+    assert!(
+        ctx.software
+            .flatpak_ids
+            .contains(&"com.visualstudio.code".to_string())
+    );
+    assert!(
+        ctx.software
+            .flatpak_ids
+            .contains(&"com.tencent.WeChat".to_string())
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let lib_dir = root.join("usr/local/lib/goforlinux");
+    let state_dir = root.join("var/lib/goforlinux");
+    let home_dir = root.join("home").join(&intent.identity.username);
+    let bin_dir = tmp.path().join("mock-bin");
+    let cache_dir = tmp.path().join("gflcache");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::create_dir_all(cache_dir.join(".ostree/repo")).unwrap();
+    std::fs::write(cache_dir.join(".ostree/repo/summary.idx"), b"IDX").unwrap();
+
+    for f in ctx.installed_files() {
+        let rel = f.path.trim_start_matches('/');
+        let dst = root.join(rel);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, &f.contents).unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(f.mode)).unwrap();
+    }
+
+    // Verify Bazzite installed setup-receipt.html under writable `/usr/local/share`, NOT `/usr/share`!
+    assert!(
+        root.join("usr/local/share/goforlinux/setup-receipt.html")
+            .is_file()
+    );
+    assert!(
+        !root
+            .join("usr/share/goforlinux/setup-receipt.html")
+            .exists()
+    );
+
+    // Mock `flatpak` + `git` binaries recording exact arguments to verify 100% offline file:// sideload
+    // and hardened zero-hook git clone flags!
+    let fp_db = tmp.path().join("fp-installed");
+    std::fs::create_dir_all(&fp_db).unwrap();
+    let fp_log = tmp.path().join("flatpak.log");
+    let mock_flatpak = bin_dir.join("flatpak");
+    std::fs::write(
+        &mock_flatpak,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo \"$*\" >> '{}'\n\
+             case \"$1\" in\n\
+               remote-add|remote-modify|override) exit 0 ;;\n\
+               install)\n\
+                 app=\"${{@: -1}}\"\n\
+                 app=\"${{app%%//*}}\"\n\
+                 touch '{}/'\"$app\"\n\
+                 exit 0 ;;\n\
+               info)\n\
+                 app=\"${{@: -1}}\"\n\
+                 [ -f '{}/'\"$app\" ] && exit 0 || exit 1 ;;\n\
+               list) echo 'org.freedesktop.Platform\t24.08' ; exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+            fp_log.display(),
+            fp_db.display(),
+            fp_db.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_flatpak, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let git_log = tmp.path().join("git.log");
+    let mock_git = bin_dir.join("git");
+    std::fs::write(
+        &mock_git,
+        format!(
+            "#!/usr/bin/env bash\n\
+             echo \"PROMPT=${{GIT_TERMINAL_PROMPT:-}} SMUDGE=${{GIT_LFS_SKIP_SMUDGE:-}} ARGS=$*\" >> '{}'\n\
+             dest=\"${{@: -1}}\"\n\
+             mkdir -p \"$dest/.git\"\n\
+             exit 0\n",
+            git_log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mock_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", bin_dir.display());
+
+    // 1. Run `provision.sh install` completely OFFLINE (`GFL_FORCE_OFFLINE=1`) — Flatpaks must STILL
+    //    sideload 100% offline from `GFLCACHE` and atomic `native` stage must finish cleanly!
+    let status_install = Command::new("/usr/bin/bash")
+        .arg(lib_dir.join("provision.sh"))
+        .arg("install")
+        .env("PATH", &test_path)
+        .env("GFL_ROOT_PREFIX", &root)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_LOG", tmp.path().join("gfl.log"))
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .env("GFL_FORCE_OFFLINE", "1")
+        .env("GFL_OFFLINE_CACHE_DIR", &cache_dir)
+        .status()
+        .unwrap();
+    assert!(status_install.success());
+
+    let fp_calls = std::fs::read_to_string(&fp_log).unwrap();
+    assert!(
+        fp_calls.contains(&format!(
+            "--url=file://{}/.ostree/repo",
+            cache_dir.display()
+        )),
+        "expected file:// GFLCACHE sideload URL in:\n{fp_calls}"
+    );
+    assert!(
+        fp_calls.contains("--url=https://mirrors.ustc.edu.cn/flathub"),
+        "expected Flathub mirror restored after offline sideload in:\n{fp_calls}"
+    );
+    assert!(fp_db.join("com.google.Chrome").is_file());
+    assert!(fp_db.join("com.visualstudio.code").is_file());
+    assert!(fp_db.join("com.tencent.WeChat").is_file());
+
+    // 2. Now allow network for `dotfiles` clone during `firstboot` (or install) and verify zero-hook flags!
+    let status_fb = Command::new("/usr/bin/bash")
+        .arg(lib_dir.join("provision.sh"))
+        .arg("firstboot")
+        .env("PATH", &test_path)
+        .env("GFL_INHIBITED", "1")
+        .env("GFL_ROOT_PREFIX", &root)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_LOG", tmp.path().join("gfl.log"))
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .env("GFL_OFFLINE_CACHE_DIR", &cache_dir)
+        .status()
+        .unwrap();
+    assert!(status_fb.success());
+
+    // Simulate online git clone directly via `gfl_clone_dotfiles` (in case `gfl_wait_network` probed real HTTP in sandbox)
+    let status_df = Command::new("/usr/bin/bash")
+        .arg("-c")
+        .arg(format!(
+            ". '{}'/gfl.env && . '{}'/lib.sh && gfl_clone_dotfiles",
+            lib_dir.display(),
+            lib_dir.display()
+        ))
+        .env("PATH", &test_path)
+        .env("GFL_ROOT_PREFIX", &root)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_LOG", tmp.path().join("gfl.log"))
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .status()
+        .unwrap();
+    assert!(status_df.success());
+
+    let git_calls = std::fs::read_to_string(&git_log).unwrap();
+    assert!(git_calls.contains("PROMPT=0 SMUDGE=1"));
+    assert!(git_calls.contains("--depth 1 --no-recurse-submodules"));
+    assert!(git_calls.contains("core.hooksPath=/dev/null"));
+    assert!(git_calls.contains("protocol.allow=never"));
+
+    // 3. Verify `gfl-doctor --json` reports atomic_immutable, offline_cache_used, dotfiles_cloned, receipt_present!
+    let doc_out = Command::new("/usr/bin/bash")
+        .arg(root.join("usr/local/bin/gfl-doctor"))
+        .arg("--json")
+        .env("PATH", &test_path)
+        .env("GFL_ROOT_PREFIX", &root)
+        .env("GFL_LIB_DIR", &lib_dir)
+        .env("GFL_STATE_DIR", &state_dir)
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["atomic_immutable"], true);
+    assert_eq!(doc_json["offline_cache_used"], true);
+    assert_eq!(doc_json["dotfiles_cloned"], true);
+    assert_eq!(doc_json["receipt_present"], true);
 }

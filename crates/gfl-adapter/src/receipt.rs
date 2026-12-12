@@ -642,3 +642,11 @@ pub fn render_setup_receipt_desktop() -> &'static str {
      Terminal=false\n\
      Categories=System;Utility;\n"
 }
+
+/// Render `goforlinux-receipt.desktop` pointing `Exec=xdg-open` at `receipt_html_path`
+/// (e.g. `/usr/local/share/goforlinux/setup-receipt.html` on immutable OSTree/`bootc` systems).
+pub fn render_setup_receipt_desktop_for_path(receipt_html_path: &str) -> String {
+    format!(
+        "[Desktop Entry]\n         Type=Application\n         Name=GoForLinux Setup Receipt & Recipe QR\n         Name[zh_CN]=GoForLinux 装机成绩单与同款配方码\n         Comment=View your provisioned drivers/apps and share a zero-secret #r= clone QR code\n         Comment[zh_CN]=离线查看本机预配置清单，并扫码分享零密码泄露的同款 #r= 装机配方\n         Exec=xdg-open {receipt_html_path}\n         Icon=emblem-default\n         Terminal=false\n         Categories=System;Utility;\n"
+    )
+}

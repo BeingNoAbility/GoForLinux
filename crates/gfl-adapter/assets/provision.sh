@@ -102,10 +102,42 @@ gfl_native_stage() {
     return 1
 }
 
+gfl_try_offline_direct_only() {
+    local i id ext cached tmpdir f
+    [ "${#GFL_DIRECT_IDS[@]}" -gt 0 ] || return 0
+    case "${GFL_FAMILY:-}" in
+    ubuntu) ext=deb ;;
+    fedora) ext=rpm ;;
+    *) return 0 ;;
+    esac
+    tmpdir=$(gfl_make_pkg_tmpdir) || return 0
+    for i in "${!GFL_DIRECT_IDS[@]}"; do
+        id=${GFL_DIRECT_IDS[$i]}
+        gfl_is_done "direct-$id" && continue
+        cached=$(gfl_offline_direct_pkg "$id" "$ext" "${GFL_DIRECT_SHA256[$i]:-}" || true)
+        [ -n "$cached" ] || continue
+        f="$tmpdir/gfl-offline-$i.$ext"
+        if cp -f "$cached" "$f" && chmod 0644 "$f"; then
+            if [ "$ext" = deb ] && dpkg -i "$f" >>"$GFL_LOG" 2>&1; then
+                gfl_mark "direct-$id"
+                gfl_clear_failure "app:$id"
+            elif [ "$ext" = rpm ] && rpm -Uvh --replacepkgs "$f" >>"$GFL_LOG" 2>&1; then
+                gfl_mark "direct-$id"
+                gfl_clear_failure "app:$id"
+            fi
+        fi
+        rm -f "$f"
+    done
+    rm -rf "$tmpdir"
+}
+
 gfl_mark_deferred_items() {
     local id
     if ! gfl_is_done native; then
         gfl_fail "step:native-incomplete"
+    fi
+    if [ -n "${GFL_DOTFILES_REPO:-}" ] && ! gfl_is_done dotfiles; then
+        gfl_fail "step:dotfiles"
     fi
     for id in "${GFL_FLATPAKS[@]}"; do
         if ! command -v flatpak >/dev/null 2>&1 || ! flatpak info --system "$id" >/dev/null 2>&1; then
@@ -116,10 +148,21 @@ gfl_mark_deferred_items() {
 
 gfl_cmd_install() {
     gfl_log "=== GoForLinux install stage (${GFL_FAMILY}) ==="
-    if gfl_wait_network 8; then
+    if [ "${GFL_ATOMIC:-0}" = 1 ]; then
+        # Immutable OSTree/bootc (`fedora-atomic-v1`): zero DNF calls; native stage is 100% local!
+        gfl_native_stage || gfl_log "atomic native configuration reported partial item"
+    elif gfl_wait_network 8; then
         gfl_native_stage || gfl_log "some online steps will be retried on first boot"
     else
-        gfl_log "offline or captive portal detected during OS install; skipping online downloads so install finishes promptly"
+        gfl_log "offline or captive portal detected during OS install; checking GFLCACHE offline packages"
+        gfl_try_offline_direct_only || true
+    fi
+
+    # Sideload pre-downloaded Flatpaks from `GFLCACHE` right during OS install (0 internet needed)!
+    gfl_flatpak_offline_sideload || true
+
+    if [ -n "${GFL_DOTFILES_REPO:-}" ] && gfl_wait_network 4; then
+        gfl_clone_dotfiles || true
     fi
     gfl_offline_stage
     return 0
@@ -127,8 +170,13 @@ gfl_cmd_install() {
 
 gfl_cmd_register_firstboot() {
     gfl_install_welcome_autostart
-    if gfl_is_done native && [ "${#GFL_FLATPAKS[@]}" -eq 0 ] && ! gfl_has_failures; then
-        gfl_log "nothing left for first boot"
+    local dotfiles_done=1
+    if [ -n "${GFL_DOTFILES_REPO:-}" ] && ! gfl_is_done dotfiles; then
+        dotfiles_done=0
+    fi
+    if gfl_is_done native && gfl_all_flatpaks_installed && [ "$dotfiles_done" = 1 ] && ! gfl_has_failures; then
+        gfl_mark firstboot
+        gfl_log "all packages, Flatpaks, and settings completed during install; skipping firstboot wait"
         return 0
     fi
     gfl_register_firstboot
@@ -155,6 +203,20 @@ gfl_cmd_firstboot() {
     gfl_apply_wifi_regdom
     gfl_offline_stage
 
+    # Sideload any remaining Flatpaks/direct packages from `GFLCACHE` if the USB is still attached.
+    gfl_try_offline_direct_only || true
+    gfl_flatpak_offline_sideload || true
+    if [ "${GFL_ATOMIC:-0}" = 1 ]; then
+        gfl_native_stage || true
+    fi
+    if gfl_is_done native && gfl_all_flatpaks_installed &&
+        { [ -z "${GFL_DOTFILES_REPO:-}" ] || gfl_is_done dotfiles; } && ! gfl_has_failures; then
+        gfl_remove_retry_shortcut
+        gfl_mark firstboot
+        gfl_unregister_firstboot
+        return 0
+    fi
+
     # Fast-exit immediately if offline or behind a campus/hotel Captive Portal HTML login page
     # so the user can open a browser on the desktop, sign in, and click the Retry shortcut.
     if ! gfl_wait_network 15; then
@@ -171,6 +233,9 @@ gfl_cmd_firstboot() {
     fi
     gfl_offline_stage
     gfl_flatpak_stage "$deadline" "${GFL_FLATPAKS[@]}" || true
+    if [ -n "${GFL_DOTFILES_REPO:-}" ]; then
+        gfl_clone_dotfiles || true
+    fi
     gfl_mark firstboot
     if gfl_has_failures || ! gfl_is_done native; then
         gfl_mark_deferred_items
@@ -288,6 +353,9 @@ gfl_cmd_retry() {
     fi
     gfl_offline_stage
     gfl_flatpak_stage "$deadline" "${GFL_FLATPAKS[@]}" || true
+    if [ -n "${GFL_DOTFILES_REPO:-}" ]; then
+        gfl_clone_dotfiles || true
+    fi
     if gfl_has_failures || ! gfl_is_done native; then
         gfl_log "Still incomplete. Check your internet connection and try again."
         if [ "$is_zh" = 1 ]; then
