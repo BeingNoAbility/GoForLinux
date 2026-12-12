@@ -162,7 +162,7 @@ if [ -r "$mounts_file" ]; then
     esac
   done <"$mounts_file"
 fi
-for lbl in GOFORLINUX GFLBOOT CIDATA cidata OEMDRV oemdrv VENTOY Ventoy VTOYEFI vtoyefi; do
+for lbl in GOFORLINUX GFLBOOT GFLCACHE CIDATA cidata OEMDRV oemdrv VENTOY Ventoy VTOYEFI vtoyefi; do
   if [ -e "$by_label/$lbl" ] || [ -L "$by_label/$lbl" ]; then
     add_excluded_dev "$by_label/$lbl"
   fi
@@ -175,7 +175,7 @@ if { [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] || [ "${GFL_TEST_ENABLE_LSBLK:-0}" = 
     label=$(printf ' %s\n' "$kvline" | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
     ulbl=$(printf '%s' "${label:-}" | tr '[:lower:]' '[:upper:]')
     case "$ulbl" in
-      GOFORLINUX|GFLBOOT|CIDATA|OEMDRV|VENTOY|VTOYEFI)
+      GOFORLINUX|GFLBOOT|GFLCACHE|CIDATA|OEMDRV|VENTOY|VTOYEFI)
         [ -n "$name" ] && add_excluded_dev "$name"
         [ -n "$pkname" ] && add_excluded_dev "$pkname"
         ;;
@@ -373,12 +373,20 @@ pub fn render_user_data_with_mode(
             installed.iter().map(write_embedded_file_command).collect()
         }
     };
+    late.push(
+        r#"sh -ec 'mp=/target/run/gfl-offline-cache; mkdir -p "$mp" 2>/dev/null || true; if [ -e /dev/disk/by-label/GFLCACHE ]; then mount -o ro /dev/disk/by-label/GFLCACHE "$mp" 2>/dev/null || true; elif [ -d /cdrom/gfl/cache ]; then mount --bind /cdrom/gfl/cache "$mp" 2>/dev/null || true; elif [ -d /isodevice/gfl/cache ]; then mount --bind /isodevice/gfl/cache "$mp" 2>/dev/null || true; fi' || true"#
+            .to_string(),
+    );
     late.push(format!(
         "curtin in-target --target=/target -- /usr/bin/bash {LIB_DIR}/provision.sh install || true"
     ));
     late.push(format!(
         "curtin in-target --target=/target -- /usr/bin/bash {LIB_DIR}/provision.sh register-firstboot || true"
     ));
+    late.push(
+        "sh -ec 'umount /target/run/gfl-offline-cache 2>/dev/null || true; rmdir /target/run/gfl-offline-cache 2>/dev/null || true' || true"
+            .to_string(),
+    );
 
     let mut ai = json!({
         "version": 1,
