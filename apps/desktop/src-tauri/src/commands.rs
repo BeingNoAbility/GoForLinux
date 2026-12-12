@@ -506,12 +506,17 @@ where
 
 #[tauri::command]
 pub async fn get_startup_recipe(state: State<'_, AppState>) -> Result<Option<GflRecipe>, String> {
-    if state.startup_recipe_consumed.swap(true, Ordering::SeqCst) {
+    if state.startup_recipe_consumed.load(Ordering::SeqCst) {
         return Ok(None);
     }
     let catalog = state.catalog.read().await.catalog.clone();
     let args: Vec<String> = std::env::args().skip(1).collect();
     Ok(extract_startup_recipe_from_args(args, &catalog))
+}
+
+#[tauri::command]
+pub fn ack_startup_recipe(state: State<'_, AppState>) {
+    state.startup_recipe_consumed.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -703,6 +708,55 @@ pub fn open_disk_management() -> Result<(), String> {
     #[cfg(not(windows))]
     {
         Err("Windows Disk Management (diskmgmt.msc) is only available on Windows hosts.".into())
+    }
+}
+
+#[tauri::command]
+pub fn open_power_options() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::{OsStr, OsString};
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let mut buf = [0u16; 1024];
+        let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len == 0 || len >= buf.len() {
+            return Err("Could not resolve System32 directory.".into());
+        }
+        let sys32 = PathBuf::from(OsString::from_wide(&buf[..len]));
+        let control = sys32.join("control.exe");
+        let cpl = sys32.join("powercfg.cpl");
+        let to_wide =
+            |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+        let verb_w = to_wide(OsStr::new("open"));
+        let file_w = to_wide(control.as_os_str());
+        let param_str = format!("\"{}\"", cpl.display());
+        let params_w = to_wide(OsStr::new(&param_str));
+        let dir_w = to_wide(sys32.as_os_str());
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb_w.as_ptr(),
+                file_w.as_ptr(),
+                params_w.as_ptr(),
+                dir_w.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!(
+                "Failed to launch Windows Power Options (ShellExecuteW code {}).",
+                rc as isize
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Windows Power Options (powercfg.cpl) is only available on Windows hosts.".into())
     }
 }
 

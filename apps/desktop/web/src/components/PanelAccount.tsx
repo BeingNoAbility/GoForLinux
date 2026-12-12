@@ -42,7 +42,7 @@ const COMMON_LAYOUTS = [
 ];
 
 export function PanelAccount() {
-  const { t } = useEnvironment();
+  const { isTauri, t } = useEnvironment();
   const {
     isBusy,
     safetyMode,
@@ -107,11 +107,110 @@ export function PanelAccount() {
         </p>
       </div>
 
-      {/* Primary Administrator Account Card */}
+      {!isTauri && (
+        <div className="rounded-lg bg-emerald-500/[0.07] border border-emerald-500/30 p-3 flex items-start gap-2.5 text-xs text-emerald-100 leading-relaxed">
+          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <span>{t.accountExtras.webPrivacyNotice}</span>
+        </div>
+      )}
+
+      {/* Network Region, System Language & Timezone Card */}
       <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3.5">
-        <div className="flex items-center justify-between gap-2">
+        <div className="space-y-0.5">
           <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
-            <UserCheck className="w-4 h-4 text-emerald-400" />
+            <Globe2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <h2>{t.accountExtras.regionCardTitle}</h2>
+          </div>
+          <p className="text-xs text-zinc-400">
+            {t.accountExtras.regionSwitchDesc}
+          </p>
+        </div>
+
+        {regionPrunedNotice.length > 0 && (
+          <div className="rounded-md bg-amber-500/[0.08] border border-amber-500/25 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200">
+            <span className="inline-flex items-start gap-1.5">
+              <Info className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                {t.accountExtras.regionPrunedNotice}
+                <strong className="text-zinc-100">
+                  {regionPrunedNotice.join(", ")}
+                </strong>
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={dismissRegionPrunedNotice}
+              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <FormField htmlFor="gfl-select-region" label={t.regionLabel}>
+            <select
+              id="gfl-select-region"
+              value={localization.region_profile}
+              onChange={(e) => switchRegion(e.target.value as RegionProfile)}
+              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-[13px] text-zinc-100 cursor-pointer"
+            >
+              <option value="global">{t.regions.global}</option>
+              <option value="cn">{t.regions.cn}</option>
+              <option value="jp">{t.regions.jp}</option>
+              <option value="kr">{t.regions.kr}</option>
+            </select>
+          </FormField>
+
+          <FormField htmlFor="gfl-select-locale" label={t.step2.locale}>
+            <select
+              id="gfl-select-locale"
+              value={
+                COMMON_LOCALES.some((l) => l.value === localization.locale)
+                  ? localization.locale
+                  : "__custom__"
+              }
+              onChange={(e) => {
+                if (e.target.value !== "__custom__") {
+                  setLocalization({ locale: e.target.value });
+                }
+              }}
+              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-[13px] text-zinc-100 cursor-pointer"
+            >
+              {COMMON_LOCALES.map((l) => (
+                <option key={l.value} value={l.value}>
+                  {l.label}
+                </option>
+              ))}
+              {!COMMON_LOCALES.some((l) => l.value === localization.locale) && (
+                <option value="__custom__">{localization.locale}</option>
+              )}
+            </select>
+          </FormField>
+
+          <FormField
+            htmlFor="gfl-input-timezone"
+            label={t.step2.timezone}
+            error={visibleFieldError("localization.timezone")}
+          >
+            <input
+              id="gfl-input-timezone"
+              type="text"
+              value={localization.timezone}
+              placeholder="Asia/Shanghai"
+              onChange={(e) => setLocalization({ timezone: e.target.value })}
+              onBlur={() => markFieldTouched("localization.timezone")}
+              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-3 text-[13px] font-mono text-zinc-100 select-text"
+            />
+          </FormField>
+        </div>
+      </section>
+
+      {/* Primary Administrator Account Card (Local-Only Secrets) */}
+      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
+            <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
             <h2>{t.step2.accountCard}</h2>
           </div>
           <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-surface-3 border border-white/[0.07] text-zinc-400">
@@ -141,7 +240,7 @@ export function PanelAccount() {
             label={t.step2.password}
             error={passwordError}
             hint={
-              !passwordError && !isPasswordReady
+              !passwordError && !isPasswordReady && isTauri
                 ? t.accountExtras.passwordHint
                 : undefined
             }
@@ -151,7 +250,9 @@ export function PanelAccount() {
                 id="gfl-input-password"
                 type={showPassword ? "text" : "password"}
                 value={plainPassword}
-                placeholder="••••••••"
+                placeholder={
+                  isTauri ? "••••••••" : t.workbench.subtitles.webLocalOnly
+                }
                 onChange={(e) => setPlainPassword(e.target.value)}
                 onBlur={() => markFieldTouched("password")}
                 className={`w-full h-9 rounded-md bg-surface-3 border pl-3 pr-16 text-[13px] text-zinc-100 select-text ${
@@ -159,7 +260,9 @@ export function PanelAccount() {
                     ? "border-rose-500/60"
                     : isPasswordReady
                       ? "border-emerald-500/50"
-                      : "border-amber-500/35"
+                      : isTauri
+                        ? "border-amber-500/35"
+                        : "border-white/[0.1]"
                 }`}
               />
               <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
@@ -183,7 +286,6 @@ export function PanelAccount() {
           </FormField>
         </div>
 
-        {/* Progressive Disclosure Bar for Derived System Identity, XKB Layout & Local SSH Workstation Access */}
         <div className="rounded-md bg-surface-3 border border-white/[0.07] px-3 py-2 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -315,7 +417,6 @@ export function PanelAccount() {
                 </FormField>
               </div>
 
-              {/* Local-Only Workstation SSH Public Keys & Key-Only Hardened sshd */}
               <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
                 <FormField
                   htmlFor="gfl-input-ssh-keys"
@@ -338,16 +439,16 @@ export function PanelAccount() {
                   {t.accountExtras.sshKeysHint}
                 </p>
 
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <div className="flex flex-wrap items-start justify-between gap-2 pt-0.5">
                   <button
                     type="button"
                     role="checkbox"
                     aria-checked={enableSshServer}
                     onClick={() => setEnableSshServer(!enableSshServer)}
-                    className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer"
+                    className="text-left inline-flex items-start gap-2 text-xs text-zinc-200 cursor-pointer"
                   >
                     <span
-                      className={`w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
+                      className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
                         enableSshServer
                           ? "bg-emerald-500 border-emerald-500 text-zinc-950"
                           : "bg-surface-2 border-zinc-600 text-transparent"
@@ -355,11 +456,13 @@ export function PanelAccount() {
                     >
                       <Check className="w-3 h-3 stroke-[2.75]" />
                     </span>
-                    <span>{t.accountExtras.sshServerToggle}</span>
+                    <span className="leading-snug">
+                      {t.accountExtras.sshServerToggle}
+                    </span>
                   </button>
 
                   {enableSshServer && sshKeyCount > 0 && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                    <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
                       <ShieldCheck className="w-3 h-3" />
                       <span>{t.accountExtras.sshKeyOnlyBadge}</span>
                     </span>
@@ -376,10 +479,10 @@ export function PanelAccount() {
           aria-checked={autoLogin}
           disabled={safetyMode === "full_wipe_unattended"}
           onClick={() => setAutoLogin(!autoLogin)}
-          className="inline-flex items-center gap-2 text-xs text-zinc-300 disabled:opacity-40 cursor-pointer"
+          className="text-left inline-flex items-start gap-2 text-xs text-zinc-300 disabled:opacity-40 cursor-pointer"
         >
           <span
-            className={`w-4 h-4 rounded flex items-center justify-center border transition ${
+            className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
               autoLogin
                 ? "bg-emerald-500 border-emerald-500 text-zinc-950"
                 : "bg-surface-3 border-zinc-600 text-transparent"
@@ -387,100 +490,8 @@ export function PanelAccount() {
           >
             <Check className="w-3 h-3 stroke-[2.75]" />
           </span>
-          <span>{t.step2.autoLogin}</span>
+          <span className="leading-snug">{t.step2.autoLogin}</span>
         </button>
-      </section>
-
-      {/* Network Region, System Language & Timezone Card */}
-      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3.5">
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
-            <Globe2 className="w-4 h-4 text-emerald-400" />
-            <h2>{t.accountExtras.regionCardTitle}</h2>
-          </div>
-          <p className="text-xs text-zinc-400">
-            {t.accountExtras.regionSwitchDesc}
-          </p>
-        </div>
-
-        {regionPrunedNotice.length > 0 && (
-          <div className="rounded-md bg-amber-500/[0.08] border border-amber-500/25 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200">
-            <span className="inline-flex items-center gap-1.5">
-              <Info className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              <span>
-                {t.accountExtras.regionPrunedNotice}
-                <strong className="text-zinc-100">
-                  {regionPrunedNotice.join(", ")}
-                </strong>
-              </span>
-            </span>
-            <button
-              type="button"
-              onClick={dismissRegionPrunedNotice}
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <FormField htmlFor="gfl-select-region" label={t.regionLabel}>
-            <select
-              id="gfl-select-region"
-              value={localization.region_profile}
-              onChange={(e) => switchRegion(e.target.value as RegionProfile)}
-              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-[13px] text-zinc-100 cursor-pointer"
-            >
-              <option value="global">{t.regions.global}</option>
-              <option value="cn">{t.regions.cn}</option>
-              <option value="jp">{t.regions.jp}</option>
-              <option value="kr">{t.regions.kr}</option>
-            </select>
-          </FormField>
-
-          <FormField htmlFor="gfl-select-locale" label={t.step2.locale}>
-            <select
-              id="gfl-select-locale"
-              value={
-                COMMON_LOCALES.some((l) => l.value === localization.locale)
-                  ? localization.locale
-                  : "__custom__"
-              }
-              onChange={(e) => {
-                if (e.target.value !== "__custom__") {
-                  setLocalization({ locale: e.target.value });
-                }
-              }}
-              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-[13px] text-zinc-100 cursor-pointer"
-            >
-              {COMMON_LOCALES.map((l) => (
-                <option key={l.value} value={l.value}>
-                  {l.label}
-                </option>
-              ))}
-              {!COMMON_LOCALES.some((l) => l.value === localization.locale) && (
-                <option value="__custom__">{localization.locale}</option>
-              )}
-            </select>
-          </FormField>
-
-          <FormField
-            htmlFor="gfl-input-timezone"
-            label={t.step2.timezone}
-            error={visibleFieldError("localization.timezone")}
-          >
-            <input
-              id="gfl-input-timezone"
-              type="text"
-              value={localization.timezone}
-              placeholder="Asia/Shanghai"
-              onChange={(e) => setLocalization({ timezone: e.target.value })}
-              onBlur={() => markFieldTouched("localization.timezone")}
-              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-3 text-xs font-mono text-zinc-100 select-text"
-            />
-          </FormField>
-        </div>
       </section>
     </fieldset>
   );
@@ -489,14 +500,14 @@ export function PanelAccount() {
 function FormField({
   htmlFor,
   label,
-  error,
   hint,
+  error,
   children,
 }: {
   htmlFor: string;
   label: string;
-  error?: string;
   hint?: string;
+  error?: string;
   children: ReactNode;
 }) {
   return (
@@ -510,9 +521,9 @@ function FormField({
       {children}
       {error ? (
         <p className="text-xs text-rose-400">{error}</p>
-      ) : hint ? (
-        <p className="text-xs text-amber-300/90">{hint}</p>
-      ) : null}
+      ) : (
+        hint && <p className="text-[11px] text-zinc-400">{hint}</p>
+      )}
     </div>
   );
 }

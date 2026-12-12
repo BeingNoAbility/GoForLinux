@@ -26,6 +26,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_catalog,
             commands::get_startup_recipe,
+            commands::ack_startup_recipe,
             commands::get_host_defaults,
             commands::get_host_preflight,
             commands::read_current_wifi,
@@ -45,6 +46,7 @@ pub fn run() {
             commands::delete_cached_iso,
             commands::scan_ventoy_targets,
             commands::open_disk_management,
+            commands::open_power_options,
             commands::cancel_build,
             commands::execute_build,
         ])
