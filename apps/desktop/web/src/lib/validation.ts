@@ -570,3 +570,41 @@ export function evaluateWorkbenchReadiness(
     canBuild: issues.length === 0,
   };
 }
+
+export interface HostFlashUiCapabilities {
+  isWindowsDesktop: boolean;
+  showWindowsDiskMgmtShortcut: boolean;
+  showWindowsPowerCfgShortcut: boolean;
+  showWindowsFormatPopupWarning: boolean;
+  showWindowsShiftRestartTip: boolean;
+  localIsoPlaceholder: string;
+  ventoyRootPlaceholder: string;
+}
+
+export function getHostFlashUiCapabilities(
+  hostOs: string | null | undefined,
+  isTauri: boolean,
+  isoFilename = "ubuntu-26.04.1-desktop-amd64.iso",
+): HostFlashUiCapabilities {
+  const normalized = (hostOs ?? "").trim().toLowerCase();
+  const isWindowsDesktop = isTauri && normalized === "windows";
+  const localIsoPlaceholder =
+    normalized === "linux" || normalized === "macos"
+      ? `~/Downloads/${isoFilename}`
+      : `C:\\Downloads\\${isoFilename}`;
+  const ventoyRootPlaceholder =
+    normalized === "macos"
+      ? "/Volumes/Ventoy"
+      : normalized === "linux"
+        ? "/run/media/user/Ventoy"
+        : "E:\\";
+  return {
+    isWindowsDesktop,
+    showWindowsDiskMgmtShortcut: isWindowsDesktop,
+    showWindowsPowerCfgShortcut: isWindowsDesktop,
+    showWindowsFormatPopupWarning: isWindowsDesktop,
+    showWindowsShiftRestartTip: isWindowsDesktop,
+    localIsoPlaceholder,
+    ventoyRootPlaceholder,
+  };
+}
