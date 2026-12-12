@@ -119,6 +119,8 @@ export interface IntentConfigContextValue {
   setVentoyImagePath: (p: string | null) => void;
   copyIsoToVentoy: boolean;
   setCopyIsoToVentoy: (v: boolean) => void;
+  replaceVentoyTemplates: boolean;
+  setReplaceVentoyTemplates: (v: boolean) => void;
 
   activeRecipeBanner: ActiveRecipeBanner | null;
   dismissRecipeBanner: () => void;
