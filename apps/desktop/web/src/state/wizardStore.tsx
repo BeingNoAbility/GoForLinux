@@ -360,6 +360,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     null,
   );
   const [copyIsoToVentoy, setCopyIsoToVentoyState] = useState<boolean>(false);
+  const [replaceVentoyTemplates, setReplaceVentoyTemplatesState] = useState(false);
   const [outputPathsTouched, setOutputPathsTouched] = useState<
     Record<FileOutputMode, boolean>
   >({
@@ -1148,6 +1149,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setCopyIsoToVentoyState(v);
   }, []);
 
+  const setReplaceVentoyTemplates = useCallback((v: boolean) => {
+    if (isBusyRef.current) return;
+    setReplaceVentoyTemplatesState(v);
+  }, []);
+
   const outputPath =
     output.mode === "usb_uefi" ? "" : outputPaths[output.mode];
 
@@ -1856,6 +1862,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
             intent.output.mode === "ventoy_bundle" ? ventoyImagePath : null,
           copy_iso_to_ventoy:
             intent.output.mode === "ventoy_bundle" ? copyIsoToVentoy : false,
+          replace_ventoy_templates:
+            intent.output.mode === "ventoy_bundle"
+              ? replaceVentoyTemplates
+              : false,
         },
         (ev) => {
           setPipelineEvents((prev) => [...prev.slice(-29), ev]);
@@ -1979,6 +1989,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setVentoyImagePath,
       copyIsoToVentoy,
       setCopyIsoToVentoy,
+      replaceVentoyTemplates,
+      setReplaceVentoyTemplates,
       activeRecipeBanner,
       dismissRecipeBanner,
       applyRecipe,
@@ -2003,6 +2015,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       clearAllSelectedApps,
       clearPendingFocus,
       copyIsoToVentoy,
+      replaceVentoyTemplates,
+      setReplaceVentoyTemplates,
       dismissPreservedAppsNotice,
       dismissRecipeBanner,
       dismissRegionPrunedNotice,

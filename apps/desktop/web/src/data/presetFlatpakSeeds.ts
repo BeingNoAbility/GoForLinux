@@ -1,4 +1,4 @@
-import type { FlathubAppCard } from "../types/gfl";
+import type { FlathubAppCard } from "../types/gfl.ts";
 
 export type UnifiedAppCategory =
   | "all"
@@ -181,6 +181,34 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     developer: "Heroic Games",
     verified: true,
     monogram: "HG",
+  },
+  "dev.lizardbyte.app.Sunshine": {
+    app_id: "dev.lizardbyte.app.Sunshine",
+    name: "Sunshine",
+    shortName: { en: "Sunshine Host", "zh-CN": "Sunshine 低延迟串流" },
+    summary: {
+      en: "Self-hosted low-latency Moonlight game streaming host with VAAPI/NVENC hardware encoding.",
+      "zh-CN": "配合手机/掌机 Moonlight 实现超低延迟局域网/远程 PC 游戏串流服务端。",
+    },
+    flathubCategory: "Game",
+    unifiedCategory: "gaming",
+    developer: "LizardByte",
+    verified: true,
+    monogram: "SS",
+  },
+  "io.github.ilya_zlobintsev.LACT": {
+    app_id: "io.github.ilya_zlobintsev.LACT",
+    name: "LACT",
+    shortName: { en: "LACT GPU Control", "zh-CN": "LACT 显卡风扇与功耗" },
+    summary: {
+      en: "Linux GPU control center for AMD, NVIDIA, and Intel fan curves, power limits, and telemetry.",
+      "zh-CN": "Linux 显卡控制中心：直观调节 AMD / NVIDIA / Intel 风扇曲线、功耗墙与频率监控。",
+    },
+    flathubCategory: "System",
+    unifiedCategory: "gaming",
+    developer: "Ilya Zlobintsev",
+    verified: true,
+    monogram: "LC",
   },
   "net.davidotek.pupgui2": {
     app_id: "net.davidotek.pupgui2",

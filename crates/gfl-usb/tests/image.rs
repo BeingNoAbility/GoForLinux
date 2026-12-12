@@ -642,7 +642,7 @@ fn ventoy_bundle_merges_bom_existing_json_and_refuses_corrupt_json() {
     assert!(written.contains(&"ventoy/ventoy.json".to_string()));
     assert!(
         d.path()
-            .join("gfl/ventoy/fedora-kde-45-full-wipe.ks")
+            .join("gfl/ventoy/fedora-kde-45--lisi-full-wipe.ks")
             .exists()
     );
 
@@ -654,7 +654,59 @@ fn ventoy_bundle_merges_bom_existing_json_and_refuses_corrupt_json() {
     assert_eq!(
         merged["auto_install"].as_array().unwrap().len(),
         2,
-        "case-insensitive duplicate must be replaced rather than duplicated"
+        "case-insensitive ISO entry must be merged in-place rather than creating a second image object"
+    );
+    let fed_tpls = merged["auto_install"][1]["template"].as_array().unwrap();
+    assert!(
+        fed_tpls.iter().any(|v| v == "/old.ks"),
+        "coexistence mode must preserve existing templates on the same ISO"
+    );
+    assert!(
+        fed_tpls
+            .iter()
+            .any(|v| v == "/gfl/ventoy/fedora-kde-45--lisi-safe.ks"),
+        "coexistence mode must append the new profile-slugged template"
+    );
+
+    // Exporting a second distinct user recipe for the SAME Fedora ISO appends alongside lisi!
+    let mut second_intent: gfl_schema::UserIntent = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/fedora-global.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    second_intent.identity.username = "gamer".into();
+    second_intent.identity.hostname = "gamer-rig".into();
+    let cat: gfl_schema::RemoteCatalog = serde_json::from_str(
+        &std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../catalog/catalog.v1.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let p2 = gfl_adapter::generate_payload(&second_intent, &cat).unwrap();
+    export_ventoy_bundle(&p2, d.path()).unwrap();
+    let listed = gfl_usb::list_ventoy_templates_for_images(
+        d.path(),
+        "fedora-kde-45",
+        &["/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso".to_string()],
+    );
+    assert!(listed.contains(&"/old.ks".to_string()));
+    assert!(listed.contains(&"/gfl/ventoy/fedora-kde-45--lisi-safe.ks".to_string()));
+    assert!(listed.contains(&"/gfl/ventoy/fedora-kde-45--gamer-rig-safe.ks".to_string()));
+
+    // `replace_templates = true` replaces old templates for that ISO while keeping /archlinux.iso untouched!
+    gfl_usb::export_ventoy_bundle_with_mode(&p2, d.path(), None, true).unwrap();
+    let after_replace = gfl_usb::list_ventoy_templates_for_images(
+        d.path(),
+        "fedora-kde-45",
+        &["/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso".to_string()],
+    );
+    assert_eq!(
+        after_replace,
+        vec!["/gfl/ventoy/fedora-kde-45--gamer-rig-safe.ks".to_string()]
     );
 
     // Malformed user ventoy.json must not be silently overwritten.
