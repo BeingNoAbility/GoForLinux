@@ -1158,3 +1158,132 @@ test("Sprint 5.3: cross-platform Linux/macOS disk_id readiness & host OS UI gati
     assert.equal(readiness.canBuild, true, `expected ${hostOs} disk ${diskId} to pass readiness`);
   }
 });
+
+import { dictionaries, detectBrowserUiLang, pickI18n } from "../src/i18n/index.ts";
+import { enrichBundledCatalog } from "../src/lib/catalogOverlay.ts";
+import { isValidDotfilesRepoUrl } from "../src/lib/validation.ts";
+
+test("Sprint 5.4: 4-language UI dictionaries (en, zh-CN, ja-JP, ko-KR) have 100% key parity and locale auto-detection", () => {
+  const collectKeys = (obj: Record<string, unknown>, prefix = ""): string[] => {
+    const out: string[] = [];
+    for (const [k, v] of Object.entries(obj)) {
+      const pathKey = prefix ? `${prefix}.${k}` : k;
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        out.push(...collectKeys(v as Record<string, unknown>, pathKey));
+      } else {
+        out.push(pathKey);
+      }
+    }
+    return out.sort();
+  };
+
+  const enKeys = collectKeys(dictionaries.en as unknown as Record<string, unknown>);
+  for (const lang of ["zh-CN", "ja-JP", "ko-KR"] as const) {
+    const langKeys = collectKeys(
+      dictionaries[lang] as unknown as Record<string, unknown>,
+    );
+    assert.deepEqual(langKeys, enKeys, `Dictionary key mismatch in ${lang}`);
+    assert.ok(!dictionaries[lang].regions.jp.includes("Preview"));
+    assert.ok(!dictionaries[lang].regions.kr.includes("Preview"));
+  }
+
+  assert.equal(detectBrowserUiLang("ja-JP"), "ja-JP");
+  assert.equal(detectBrowserUiLang("ko-KR"), "ko-KR");
+  assert.equal(detectBrowserUiLang("zh-CN"), "zh-CN");
+  assert.equal(detectBrowserUiLang("en-US"), "en");
+
+  const seededJa = buildInitialSeededFlatpaks("ja-JP");
+  const seededKo = buildInitialSeededFlatpaks("ko-KR");
+  assert.ok(seededJa["org.mozilla.firefox"].summary.includes("ブラウザ"));
+  assert.ok(seededKo["org.mozilla.firefox"].summary.includes("브라우저"));
+});
+
+test("Sprint 5.4: enrichBundledCatalog preserves signed catalog.v1.json while adding Bazzite KDE & NVIDIA RTX + 4-language copy", async () => {
+  const enriched = enrichBundledCatalog(CATALOG);
+  assert.equal(CATALOG.distros.length, 2, "raw signed catalog must remain unmutated");
+  assert.equal(enriched.distros.length, 4);
+
+  const bazziteKde = enriched.distros.find((d) => d.id === "bazzite-kde")!;
+  const bazziteNvidia = enriched.distros.find((d) => d.id === "bazzite-nvidia")!;
+  assert.equal(bazziteKde.adapter, "fedora-atomic-v1");
+  assert.equal(bazziteNvidia.adapter, "fedora-atomic-v1");
+  assert.ok(pickI18n(bazziteNvidia.scene_badge_i18n, "ja-JP").includes("NVIDIA"));
+  assert.ok(pickI18n(bazziteNvidia.scene_badge_i18n, "ko-KR").includes("NVIDIA"));
+
+  // Pure-browser Ventoy Bundle ZIP for Bazzite (`fedora-atomic-v1`) emits zero `dnf` calls,
+  // writable `/usr/local/share/goforlinux`, and `ostreecontainer` OCI auto-discovery
+  const bundle = await buildBrowserVentoyBundleZip({
+    catalog: enriched,
+    distroId: "bazzite-nvidia",
+    includeLiveEntry: false,
+    displayName: "Gamer One",
+    username: "gamer",
+    plainPassword: "testpassword123",
+    hostname: "bazzite-rig",
+    autoLogin: true,
+    localization: {
+      locale: "ja_JP.UTF-8",
+      timezone: "Asia/Tokyo",
+      keyboard_layout: "jp",
+      keyboard_variant: null,
+      region_profile: "jp",
+    },
+    experience: {
+      ime_preset: "mozc",
+      cjk_font_tuning: true,
+      auto_gpu_driver: true,
+      multimedia_codecs: true,
+      gaming_ready: true,
+      windows_like_desktop: true,
+      dotfiles_repo: "https://github.com/gamer/dotfiles",
+    },
+    software: {
+      preset_ids: [],
+      curated_ids: ["steam", "chrome", "vscode"],
+      flatpak_ids: ["com.discordapp.Discord"],
+    },
+  });
+  const zipText = new TextDecoder("utf-8", { fatal: false }).decode(bundle.zipBytes);
+  assert.ok(zipText.includes("ostreecontainer --url="));
+  const b64Match = zipText.match(/printf '%s' '([A-Za-z0-9+/=]+)' \| base64 -d >\/usr\/local\/lib\/goforlinux\/ventoy-firstboot\.sh/);
+  assert.ok(b64Match, "expected base64 ventoy-firstboot.sh payload in Bazzite Kickstart");
+  const decodedFirstboot = Buffer.from(b64Match[1], "base64").toString("utf-8");
+  assert.ok(!decodedFirstboot.includes("dnf -y install"));
+  assert.ok(decodedFirstboot.includes("GFL_ATOMIC=1"));
+  assert.ok(decodedFirstboot.includes("com.google.Chrome"));
+  assert.ok(decodedFirstboot.includes("com.visualstudio.code"));
+  assert.ok(decodedFirstboot.includes("/usr/local/share/goforlinux"));
+  assert.ok(decodedFirstboot.includes("core.hooksPath=/dev/null"));
+});
+
+test("Sprint 5.4: sandboxed HTTPS dotfiles_repo validator blocks RCE / SSRF / credential vectors and persists bundleOfflinePackages", () => {
+  assert.equal(isValidDotfilesRepoUrl("https://github.com/user/dotfiles"), true);
+  assert.equal(isValidDotfilesRepoUrl("https://gitlab.com/org/team/dotfiles.git"), true);
+
+  assert.equal(isValidDotfilesRepoUrl("http://github.com/user/dotfiles"), false);
+  assert.equal(isValidDotfilesRepoUrl("ssh://git@github.com/user/dotfiles"), false);
+  assert.equal(isValidDotfilesRepoUrl("https://token:secret@github.com/user/dotfiles"), false);
+  assert.equal(isValidDotfilesRepoUrl("https://github.com/user/dotfiles?x=1"), false);
+  assert.equal(isValidDotfilesRepoUrl("https://github.com/user/dotfiles#frag"), false);
+  assert.equal(isValidDotfilesRepoUrl("https://github.com/-upload-pack/repo"), false);
+  assert.equal(isValidDotfilesRepoUrl("https://127.0.0.1/user/dotfiles"), false);
+  assert.equal(isValidDotfilesRepoUrl("https://localhost/user/dotfiles"), false);
+
+  const saved = serializeWorkbenchPreferences({
+    uiLang: "ko-KR",
+    bundleOfflinePackages: true,
+    experience: {
+      ime_preset: "hangul",
+      cjk_font_tuning: true,
+      auto_gpu_driver: true,
+      multimedia_codecs: true,
+      gaming_ready: false,
+      windows_like_desktop: true,
+      dotfiles_repo: "https://github.com/alex/dotfiles",
+    },
+  });
+  const parsed = parseWorkbenchPreferences(saved)!;
+  assert.equal(parsed.uiLang, "ko-KR");
+  assert.equal(parsed.bundleOfflinePackages, true);
+  assert.equal(parsed.experience?.dotfiles_repo, "https://github.com/alex/dotfiles");
+});
