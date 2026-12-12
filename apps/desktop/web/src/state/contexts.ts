@@ -97,6 +97,9 @@ export interface IntentConfigContextValue {
   experience: ExperienceConfig;
   setExperience: (patch: Partial<ExperienceConfig>) => void;
   toggleGamingReadyExplicit: (next?: boolean) => void;
+  pendingRecipeDotfilesRepo: string | null;
+  allowPendingRecipeDotfiles: boolean;
+  setAllowPendingRecipeDotfiles: (allow: boolean) => void;
 
   software: SoftwareSelection;
   selectedAppCount: number;

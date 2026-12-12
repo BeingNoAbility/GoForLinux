@@ -30,6 +30,7 @@ import {
   Wifi,
   X,
 } from "lucide-react";
+import { UI_LANG_LABELS, type UiLang } from "../i18n";
 import type { Dictionary } from "../i18n/en";
 import {
   buildCliInitSnippet,
@@ -54,6 +55,13 @@ const SECTION_LIST: WorkbenchSection[] = [
   "apps",
   "flash",
 ];
+
+const UI_LANG_ORDER: UiLang[] = ["en", "zh-CN", "ja-JP", "ko-KR"];
+
+function nextUiLang(cur: UiLang): UiLang {
+  const idx = UI_LANG_ORDER.indexOf(cur);
+  return UI_LANG_ORDER[(idx + 1) % UI_LANG_ORDER.length] ?? "en";
+}
 
 function formatEta(secs: number): string {
   if (secs < 60) return `${secs}s`;
@@ -92,8 +100,8 @@ function summarizePipelineProgress(
       const pct =
         last.total_bytes > 0
           ? Math.min(
-              62,
-              Math.round((last.downloaded_bytes / last.total_bytes) * 50) + 12,
+              60,
+              Math.round((last.downloaded_bytes / last.total_bytes) * 48) + 12,
             )
           : 28;
       return {
@@ -102,16 +110,26 @@ function summarizePipelineProgress(
         telemetry: formatThroughputTelemetry(last.speed_bps, last.eta_secs),
       };
     }
+    case "downloading_offline_packages": {
+      const ratio =
+        last.item_total > 0 ? last.item_index / last.item_total : 0.5;
+      const pct = Math.min(75, Math.round(ratio * 12) + 63);
+      return {
+        label: `${p.downloadingOfflinePackages} (${last.item_index}/${Math.max(1, last.item_total)})`,
+        pct,
+        telemetry: last.label || null,
+      };
+    }
     case "mirror_switched":
       return { label: p.mirrorSwitched, pct: 30, telemetry: null };
     case "verifying_checksum":
-      return { label: p.verifyingChecksum, pct: 65, telemetry: null };
+      return { label: p.verifyingChecksum, pct: 61, telemetry: null };
     case "checksum_verified":
-      return { label: p.checksumVerified, pct: 70, telemetry: null };
+      return { label: p.checksumVerified, pct: 63, telemetry: null };
     case "formatting_usb":
       return {
         label: p.formattingUsb.replace(/[:：]\s*$/, ""),
-        pct: 76,
+        pct: 77,
         telemetry: null,
       };
     case "writing_files": {
@@ -119,7 +137,7 @@ function summarizePipelineProgress(
         last.bytes_total > 0
           ? Math.min(
               99,
-              Math.round((last.bytes_done / last.bytes_total) * 23) + 76,
+              Math.round((last.bytes_done / last.bytes_total) * 22) + 77,
             )
           : 88;
       return {
@@ -323,9 +341,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     "mobileLink" | "pcDownload" | "cli" | null
   >(null);
 
-  // Mobile (< 768px): off-canvas slide-over drawer, closed by default so panels get 100% width.
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  // Desktop/Tablet (>= 768px): collapsible sidebar (240px expanded <-> 60px icon rail).
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
 
   useEffect(() => {
@@ -377,6 +393,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     experience.gaming_ready,
     experience.cjk_font_tuning,
     Boolean(experience.dev_toolchain),
+    Boolean(experience.dotfiles_repo?.trim()),
     experience.ime_preset !== "none",
   ].filter(Boolean).length;
 
@@ -405,6 +422,12 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       subtitle: `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${enabledTweaksCount} ${t.workbench.subtitles.tweaksSuffix}`,
       icon: <MonitorCog className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.system,
+      railDotClass:
+        readiness.sectionStatus.system === "error" ? "bg-rose-400" : undefined,
+      badge:
+        readiness.sectionStatus.system === "error" ? (
+          <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+        ) : null,
     },
     {
       id: "account",
@@ -550,7 +573,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="h-dvh w-full overflow-hidden flex bg-surface-1 text-zinc-100 select-none relative">
-      {/* Mobile Slide-Over Backdrop Scrim (< md) */}
       {mobileDrawerOpen && (
         <div
           onClick={() => setMobileDrawerOpen(false)}
@@ -559,14 +581,13 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         />
       )}
 
-      {/* Left Responsive & Collapsible Windows 11 Graphite Sidebar */}
       <aside
         id="gfl-workbench-sidebar"
         className={`fixed inset-y-0 left-0 z-40 w-[264px] shrink-0 h-full bg-surface-0 border-r border-white/[0.07] flex flex-col justify-between transition-all duration-200 ease-out md:static md:z-auto md:translate-x-0 ${
           mobileDrawerOpen
             ? "translate-x-0 shadow-2xl"
             : "-translate-x-full md:shadow-none"
-        } ${desktopCollapsed ? "md:w-[60px]" : "md:w-[240px]"}`}
+        } ${desktopCollapsed ? "md:w-[60px]" : "md:w-[248px]"}`}
       >
         <div
           className={`border-b border-white/[0.06] ${
@@ -783,7 +804,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           )}
         </div>
 
-        {/* 5 Non-Blocking Workbench Modules */}
         <nav
           aria-label="Workbench navigation"
           className={`flex-1 overflow-y-auto py-2.5 space-y-1 ${
@@ -841,9 +861,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 min-w-0">
                     <span
-                      className={
-                        active ? "text-emerald-400" : "text-zinc-400"
-                      }
+                      className={active ? "text-emerald-400" : "text-zinc-400"}
                     >
                       {item.icon}
                     </span>
@@ -861,7 +879,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           })}
         </nav>
 
-        {/* Bottom Dock: Active Recipe Card + Live Build Action + Utility Row */}
         <div
           className={`border-t border-white/[0.06] bg-surface-0 ${
             isRail ? "p-2 space-y-1.5" : "p-2.5 space-y-2"
@@ -918,70 +935,78 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               </button>
               <button
                 type="button"
-                onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
-                title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
+                onClick={() => setUiLang(nextUiLang(uiLang))}
+                title={`${UI_LANG_LABELS[uiLang].full} → ${UI_LANG_LABELS[nextUiLang(uiLang)].full}`}
                 className="w-10 h-8 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] flex items-center justify-center text-[11px] font-semibold text-zinc-200 transition cursor-pointer"
               >
-                {uiLang === "en" ? "中" : "EN"}
+                {UI_LANG_LABELS[uiLang].short}
               </button>
             </div>
           ) : (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileDrawerOpen(false);
-                  setRecipeModalOpen(true);
-                }}
-                disabled={isBusy}
-                title={t.recipes.button}
-                className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
-              >
-                <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                <span className="truncate">{t.recipes.button}</span>
-              </button>
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setRecipeModalOpen(true);
+                  }}
+                  disabled={isBusy}
+                  title={t.recipes.button}
+                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <span className="truncate">{t.recipes.button}</span>
+                </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileDrawerOpen(false);
-                  setPreviewOpen(true);
-                }}
-                title={t.nav.previewConfig}
-                className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
-              >
-                <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                <span className="truncate">{t.nav.previewConfig}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setPreviewOpen(true);
+                  }}
+                  title={t.nav.previewConfig}
+                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <span className="truncate">{t.nav.previewConfig}</span>
+                </button>
+              </div>
 
-              <button
-                type="button"
-                onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
-                title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
-                className="h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer shrink-0"
-              >
-                <Languages className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                <span>{uiLang === "en" ? "中" : "EN"}</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <div className="relative flex-1 min-w-0">
+                  <Languages className="w-3.5 h-3.5 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <select
+                    aria-label="UI Language"
+                    value={uiLang}
+                    onChange={(e) => setUiLang(e.target.value as UiLang)}
+                    className="w-full h-7 pl-7 pr-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] text-xs text-zinc-200 cursor-pointer"
+                  >
+                    {UI_LANG_ORDER.map((code) => (
+                      <option key={code} value={code}>
+                        {UI_LANG_LABELS[code].full}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-              <button
-                type="button"
-                onClick={resetSavedPreferences}
-                disabled={isBusy}
-                title={t.workbench.status.resetPrefsTitle}
-                aria-label={t.workbench.status.resetPrefsTitle}
-                className="h-8 w-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </button>
+                <button
+                  type="button"
+                  onClick={resetSavedPreferences}
+                  disabled={isBusy}
+                  title={t.workbench.status.resetPrefsTitle}
+                  aria-label={t.workbench.status.resetPrefsTitle}
+                  className="h-7 w-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                </button>
+              </div>
             </div>
           )}
         </div>
       </aside>
 
-      {/* Right Full-Height Scrollable Workspace */}
       <div className="flex-1 min-w-0 h-full flex flex-col bg-surface-1">
-        {/* Compact Mobile Top Navigation Bar (< md) */}
         <header className="md:hidden h-11 shrink-0 px-3.5 bg-surface-0 border-b border-white/[0.07] flex items-center justify-between gap-2">
           <button
             type="button"
@@ -1029,18 +1054,21 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             >
               <Eye className="w-3.5 h-3.5" />
             </button>
-            <button
-              type="button"
-              onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
-              title={uiLang === "en" ? "切换简体中文" : "Switch to English"}
-              className="h-7 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center text-[11px] font-semibold text-zinc-200 transition cursor-pointer"
+            <select
+              aria-label="UI Language"
+              value={uiLang}
+              onChange={(e) => setUiLang(e.target.value as UiLang)}
+              className="h-7 px-1.5 rounded-md bg-surface-2 border border-white/[0.08] text-[11px] font-semibold text-zinc-200 cursor-pointer"
             >
-              {uiLang === "en" ? "中" : "EN"}
-            </button>
+              {UI_LANG_ORDER.map((code) => (
+                <option key={code} value={code}>
+                  {UI_LANG_LABELS[code].short}
+                </option>
+              ))}
+            </select>
           </div>
         </header>
 
-        {/* Device-Aware Web Recipe Workshop Funnel Bar */}
         {webLiveRecipe && (
           <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="hidden sm:flex items-center gap-2 min-w-0">
@@ -1053,7 +1081,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               </span>
             </div>
 
-            {/* Mobile (< md): 1-Click Copy Recipe Link for PC (never a dead goforlinux:// deep link!) */}
             <div className="flex md:hidden items-center justify-between gap-2 w-full">
               <button
                 type="button"
@@ -1082,7 +1109,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               </button>
             </div>
 
-            {/* Desktop Web (>= md): Primary = Copy Recipe & Download Windows App; Secondary = Open Installed App + Copy CLI */}
             <div className="hidden md:flex flex-wrap items-center gap-1.5 shrink-0">
               <a
                 href="https://github.com/BeingNoAbility/GoForLinux/releases/latest"
@@ -1156,7 +1182,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           <div className="max-w-[840px] mx-auto w-full">{children}</div>
         </main>
 
-        {/* Slim Guided Footer Bar */}
         <footer className="h-11 shrink-0 px-3.5 sm:px-6 border-t border-white/[0.06] bg-surface-1 flex items-center justify-between gap-2 sm:gap-3">
           <div className="min-w-0 flex items-center gap-2 text-xs">
             {firstPendingIssue ? (

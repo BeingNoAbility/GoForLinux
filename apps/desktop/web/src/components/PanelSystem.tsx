@@ -6,8 +6,10 @@ import {
   Cpu,
   Film,
   Gamepad2,
+  GitBranch,
   Keyboard,
   LayoutPanelTop,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -106,21 +108,30 @@ export function PanelSystem() {
     localization,
     experience,
     setExperience,
+    pendingRecipeDotfilesRepo,
+    allowPendingRecipeDotfiles,
+    setAllowPendingRecipeDotfiles,
     activeRecipeBanner,
     applyRecipe,
+    markFieldTouched,
+    visibleFieldError,
   } = useIntentConfig();
 
   const distros = catalog?.distros ?? [];
   const ubuntuDistro = distros.find((d) => d.family === "ubuntu");
+  const bazziteNvidiaDistro = distros.find((d) => d.id === "bazzite-nvidia");
   const criticalAdvisories =
     hostPreflight?.advisories.filter((a) =>
       SYSTEM_CRITICAL_ADVISORIES.has(a.code),
     ) ?? [];
+  const hasNvidiaGpu = Boolean(
+    hostPreflight?.gpus.some((g) => g.vendor === "nvidia"),
+  );
   const hasNvidiaSecureBoot = Boolean(
     hostPreflight?.advisories.some((a) => a.code === "nvidia_secure_boot") ||
-      (hostPreflight?.secure_boot &&
-        hostPreflight.gpus.some((g) => g.vendor === "nvidia")),
+      (hostPreflight?.secure_boot && hasNvidiaGpu),
   );
+  const dotfilesError = visibleFieldError("experience.dotfiles_repo");
 
   const handleSelectFeaturedRecipe = (
     tpl: (typeof FEATURED_RECIPE_TEMPLATES)[number],
@@ -196,7 +207,7 @@ export function PanelSystem() {
         </div>
       </section>
 
-      {/* Critical Firmware/Storage Advisories (only shown on real Tauri host scan if present) */}
+      {/* Critical Firmware/Storage Advisories */}
       {criticalAdvisories.length > 0 && (
         <div className="space-y-2">
           {criticalAdvisories.map((adv) => {
@@ -269,6 +280,8 @@ export function PanelSystem() {
           const summary = pickI18n(d.summary_i18n, uiLang, "");
           const showNvidiaTag =
             hasNvidiaSecureBoot && d.family === "ubuntu";
+          const showBazziteNvidiaTag =
+            hasNvidiaGpu && d.id === "bazzite-nvidia";
 
           return (
             <button
@@ -324,6 +337,12 @@ export function PanelSystem() {
                     <span>{t.flashExtras.nvidiaAffinity}</span>
                   </div>
                 )}
+                {showBazziteNvidiaTag && (
+                  <div className="inline-flex items-center gap-1.5 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded px-2 py-1">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t.flashExtras.bazziteNvidiaAffinity}</span>
+                  </div>
+                )}
               </div>
 
               <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 font-mono tabular-nums">
@@ -340,7 +359,7 @@ export function PanelSystem() {
         })}
       </div>
 
-      {/* Explicit Fedora + NVIDIA + Secure Boot MOK Advisory */}
+      {/* Explicit Fedora KDE + NVIDIA + Secure Boot MOK Advisory */}
       {hasNvidiaSecureBoot && distroId.startsWith("fedora") && (
         <div className="rounded-lg p-3.5 border bg-amber-500/[0.07] border-amber-500/30 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
@@ -354,18 +373,30 @@ export function PanelSystem() {
               </p>
             </div>
           </div>
-          {ubuntuDistro && (
-            <button
-              type="button"
-              onClick={() => setDistroId(ubuntuDistro.id)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer shrink-0"
-            >
-              <span>
-                {t.preflight.switchToPrefix} {ubuntuDistro.name}
-              </span>
-              <ArrowRight className="w-3.5 h-3.5" />
-            </button>
-          )}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {ubuntuDistro && (
+              <button
+                type="button"
+                onClick={() => setDistroId(ubuntuDistro.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer"
+              >
+                <span>
+                  {t.preflight.switchToPrefix} {ubuntuDistro.name}
+                </span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {bazziteNvidiaDistro && (
+              <button
+                type="button"
+                onClick={() => setDistroId(bazziteNvidiaDistro.id)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-surface-3 hover:bg-[#1e232c] border border-emerald-500/40 text-emerald-300 transition cursor-pointer"
+              >
+                <span>{bazziteNvidiaDistro.name}</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -374,6 +405,45 @@ export function PanelSystem() {
         <h3 className="text-[13.5px] font-semibold text-zinc-100">
           {t.step1.experienceTitle}
         </h3>
+
+        {pendingRecipeDotfilesRepo && (
+          <div className="rounded-md bg-amber-500/[0.08] border border-amber-500/35 p-3 space-y-2 text-xs">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 min-w-0">
+                <div className="font-semibold text-zinc-100">
+                  {t.step1.pendingDotfilesTitle}
+                </div>
+                <p className="text-zinc-300 leading-relaxed">
+                  {t.step1.pendingDotfilesDetail}
+                </p>
+                <div className="font-mono text-[11px] text-amber-200 bg-surface-3 border border-white/[0.08] rounded px-2 py-1 break-all select-text">
+                  {pendingRecipeDotfilesRepo}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={allowPendingRecipeDotfiles}
+              onClick={() =>
+                setAllowPendingRecipeDotfiles(!allowPendingRecipeDotfiles)
+              }
+              className="inline-flex items-center gap-2 text-xs font-medium text-zinc-100 pl-6 cursor-pointer"
+            >
+              <span
+                className={`w-4 h-4 rounded flex items-center justify-center border ${
+                  allowPendingRecipeDotfiles
+                    ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                    : "bg-surface-3 border-zinc-500 text-transparent"
+                }`}
+              >
+                <Check className="w-3 h-3 stroke-[2.75]" />
+              </span>
+              <span>{t.step1.pendingDotfilesAllow}</span>
+            </button>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
           <ExperienceToggleCard
@@ -422,7 +492,9 @@ export function PanelSystem() {
           <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
               <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
-              <label htmlFor="gfl-select-container">{t.step1.containerRuntimeLabel}</label>
+              <label htmlFor="gfl-select-container">
+                {t.step1.containerRuntimeLabel}
+              </label>
             </div>
             <select
               id="gfl-select-container"
@@ -461,6 +533,42 @@ export function PanelSystem() {
               <option value="mozc">{t.step1.imes.mozc}</option>
               <option value="hangul">{t.step1.imes.hangul}</option>
             </select>
+          </div>
+
+          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 space-y-1.5">
+            <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
+              <GitBranch className="w-4 h-4 text-emerald-400 shrink-0" />
+              <label htmlFor="gfl-input-dotfiles-repo">
+                {t.step1.dotfilesLabel}
+              </label>
+            </div>
+            <input
+              id="gfl-input-dotfiles-repo"
+              type="url"
+              value={experience.dotfiles_repo ?? ""}
+              onBlur={() => markFieldTouched("experience.dotfiles_repo")}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setExperience({
+                  dotfiles_repo: raw.length > 0 ? raw : undefined,
+                });
+              }}
+              placeholder={t.step1.dotfilesPlaceholder}
+              className={`w-full h-8 rounded-md bg-surface-2 border px-2.5 text-xs font-mono text-zinc-100 select-text ${
+                dotfilesError
+                  ? "border-rose-500/60 focus:outline-rose-400"
+                  : "border-white/[0.1]"
+              }`}
+            />
+            {dotfilesError ? (
+              <p className="text-xs text-rose-300 leading-snug">
+                {dotfilesError}
+              </p>
+            ) : (
+              <p className="text-[11.5px] text-zinc-400 leading-relaxed">
+                {t.step1.dotfilesHint}
+              </p>
+            )}
           </div>
         </div>
       </section>
@@ -504,7 +612,11 @@ function ExperienceToggleCard({
       </span>
       <div className="space-y-1 min-w-0">
         <div className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-100 leading-snug">
-          <span className={checked ? "text-emerald-400 shrink-0" : "text-zinc-400 shrink-0"}>
+          <span
+            className={
+              checked ? "text-emerald-400 shrink-0" : "text-zinc-400 shrink-0"
+            }
+          >
             {icon}
           </span>
           <span>{title}</span>
