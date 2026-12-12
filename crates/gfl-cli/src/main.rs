@@ -17,7 +17,8 @@ use gfl_catalog::{
     verify_and_parse_any,
 };
 use gfl_download::{
-    DownloadEvent, DownloadOptions, download_iso_with_fallback, resolve_expected_sha256,
+    DownloadEvent, DownloadOptions, OfflineCacheEvent, download_iso_with_fallback,
+    intent_has_offline_bundle_targets, prefetch_offline_bundle, resolve_expected_sha256,
 };
 use gfl_mirror::{ProbeConfig, build_client, rank_pool};
 use gfl_platform_win::{native_disk_service, native_host_service, verify_disk_identity};
@@ -27,8 +28,9 @@ use gfl_schema::{
     TargetConfig, UserIntent, VOLUME_LABEL, hash_password_sha512, region_tags,
 };
 use gfl_usb::{
-    UsbLayout, analyze, build_virtual_usb, export_ventoy_bundle_with_mode, export_vm_seed_iso,
-    preflight_iso, select_usb_layout, write_to_directory, write_usb_device,
+    UsbLayout, UsbWriteOptions, analyze, build_virtual_usb_with_cache,
+    export_offline_cache_to_ventoy, export_ventoy_bundle_with_mode, export_vm_seed_iso,
+    preflight_iso, select_usb_layout, write_to_directory, write_usb_device_with_options,
 };
 use thiserror::Error;
 
@@ -246,6 +248,12 @@ enum Command {
         /// Optional controlled container engine (`none`, `podman-rootless`, `docker`).
         #[arg(long, value_enum)]
         container_runtime: Option<ContainerRuntimeArg>,
+        /// Optional HTTPS-only Git repository cloned read-only into `~/dotfiles` (zero hook/script execution).
+        #[arg(long)]
+        dotfiles_repo: Option<String>,
+        /// Explicitly allow keeping `experience.dotfiles_repo` when importing an external `--recipe`.
+        #[arg(long)]
+        allow_recipe_dotfiles: bool,
         /// Optional network/software region override (`global`, `cn`, `jp`, `kr`) for CI or cross-region USB builds.
         #[arg(long, value_enum)]
         region: Option<RegionArg>,
@@ -288,6 +296,9 @@ enum Command {
         recipe: String,
         #[arg(long)]
         base_intent: PathBuf,
+        /// Explicitly opt in to preserving `experience.dotfiles_repo` from the imported recipe.
+        #[arg(long)]
+        allow_dotfiles: bool,
         #[arg(long)]
         out: PathBuf,
     },
@@ -310,6 +321,19 @@ enum Command {
         /// Replace existing `auto_install` templates for this ISO instead of appending alongside them.
         #[arg(long)]
         replace_templates: bool,
+        /// Pre-download selected direct `.deb`/`.rpm` packages and Flatpak OSTree deltas into `<out>/gfl/cache/`.
+        #[arg(long)]
+        bundle_packages: bool,
+        /// Copy an already prefetched offline cache directory into `<out>/gfl/cache/`.
+        #[arg(long)]
+        offline_cache_dir: Option<PathBuf>,
+    },
+    /// Pre-download direct `.deb`/`.rpm` packages and Flathub OSTree static deltas into a reusable `GFLCACHE` folder.
+    PrefetchPackages {
+        #[arg(long)]
+        intent: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Download an official ISO using the fastest mirror with fallback and SHA-256 verification.
     DownloadIso {
@@ -330,6 +354,12 @@ enum Command {
         iso: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Pre-download selected direct packages & Flatpak OSTree deltas into a `GFLCACHE` partition.
+        #[arg(long)]
+        bundle_packages: bool,
+        /// Populate the `GFLCACHE` partition from an already prefetched directory.
+        #[arg(long)]
+        offline_cache_dir: Option<PathBuf>,
     },
     /// Extract an official ISO + GoForLinux overlay into an already mounted FAT32 volume directory.
     WriteDir {
@@ -354,6 +384,12 @@ enum Command {
         expected_size: Option<u64>,
         #[arg(long)]
         expected_serial: Option<String>,
+        /// Pre-download selected direct packages & Flatpak OSTree deltas into a `GFLCACHE` partition on the USB stick.
+        #[arg(long)]
+        bundle_packages: bool,
+        /// Populate the `GFLCACHE` partition from an already prefetched directory.
+        #[arg(long)]
+        offline_cache_dir: Option<PathBuf>,
         /// Required confirmation acknowledging the target USB drive will be erased.
         #[arg(long)]
         yes: bool,
@@ -440,7 +476,8 @@ fn verify_catalog_offline(
         let parsed = verify_and_parse_any(&json_bytes, &sig_text, &key_refs)?;
         Ok((parsed, Some(sig_path)))
     } else if allow_unsigned {
-        let parsed: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
+        let mut parsed: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
+        gfl_catalog::augment_v03_builtins(&mut parsed);
         parsed.validate()?;
         Ok((parsed, None))
     } else {
@@ -915,6 +952,7 @@ async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), CliError> {
 fn build_initialized_intent(
     cat: &RemoteCatalog,
     recipe_arg: Option<&str>,
+    allow_recipe_dotfiles: bool,
     distro_override: Option<&str>,
     user: &str,
     display_name: Option<&str>,
@@ -978,7 +1016,7 @@ fn build_initialized_intent(
 
     if let Some(raw_recipe) = recipe_arg {
         let parsed = parse_recipe_arg(raw_recipe, cat)?;
-        parsed.apply_to_intent(&mut intent);
+        parsed.apply_to_intent_with_options(&mut intent, allow_recipe_dotfiles);
     }
     if let Some(d) = distro_override {
         cat.distro(d)?;
@@ -1056,6 +1094,70 @@ fn print_catalog(
         println!("  - {:<12} {:<24} [{}]", a.id, a.name, a.category);
     }
     Ok(())
+}
+
+async fn resolve_cli_offline_cache(
+    intent: &UserIntent,
+    cat: &RemoteCatalog,
+    bundle_flag: bool,
+    explicit_dir: Option<PathBuf>,
+) -> Result<(Option<PathBuf>, Option<PathBuf>), CliError> {
+    if let Some(dir) = explicit_dir {
+        return Ok((Some(dir), None));
+    }
+    if !(bundle_flag || intent.output.bundle_offline_packages) {
+        return Ok((None, None));
+    }
+    if !intent_has_offline_bundle_targets(intent, cat)? {
+        return Ok((None, None));
+    }
+    let client = build_client();
+    let cache_root = cli_catalog_cache_dir()
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("offline-packages");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage_dir = std::env::temp_dir().join(format!(
+        "gfl-cli-offline-stage-{}-{nanos:x}",
+        std::process::id(),
+    ));
+    let manifest = prefetch_offline_bundle(
+        &client,
+        intent,
+        cat,
+        &cache_root,
+        &stage_dir,
+        None,
+        |ev| match ev {
+            OfflineCacheEvent::ResolvingFlathubIndex { mirror_url } => {
+                eprintln!("-> resolving Flathub OSTree index from {mirror_url}");
+            }
+            OfflineCacheEvent::DownloadingAsset {
+                label,
+                item_index,
+                item_total,
+                bytes_done,
+                bytes_total,
+            } if bytes_done == bytes_total && bytes_total > 0 => {
+                eprintln!(
+                    "   [{item_index}/{item_total}] cached {label} ({:.1} MiB)",
+                    bytes_done as f64 / (1024.0 * 1024.0)
+                );
+            }
+            _ => {}
+        },
+    )
+    .await?;
+    eprintln!(
+        "OK prefetched GFLCACHE offline bundle ({} direct pkg(s), {} OSTree ref(s), {:.1} MiB)",
+        manifest.direct_packages.len(),
+        manifest.ostree_refs.len(),
+        manifest.total_bytes as f64 / (1024.0 * 1024.0)
+    );
+    Ok((Some(stage_dir.clone()), Some(stage_dir)))
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
@@ -1272,6 +1374,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             enable_ssh_server,
             dev_toolchain,
             container_runtime,
+            dotfiles_repo,
+            allow_recipe_dotfiles,
             region,
             locale,
             timezone,
@@ -1299,6 +1403,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             let mut intent = build_initialized_intent(
                 &cat,
                 recipe.as_deref(),
+                allow_recipe_dotfiles,
                 distro.as_deref(),
                 &user,
                 display_name.as_deref(),
@@ -1324,6 +1429,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             if let Some(ct) = container_runtime {
                 intent.experience.container_runtime = ContainerRuntime::from(ct);
+            }
+            if let Some(df) = dotfiles_repo
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                intent.experience.dotfiles_repo = Some(df);
             }
             if let Some(loc) = locale
                 .map(|s| s.trim().to_string())
@@ -1422,11 +1533,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::RecipeImport {
             recipe,
             base_intent,
+            allow_dotfiles,
             out,
         } => {
             let parsed_recipe = parse_recipe_arg(&recipe, &cat)?;
             let mut intent = load_intent(&base_intent)?;
-            parsed_recipe.apply_to_intent(&mut intent);
+            parsed_recipe.apply_to_intent_with_options(&mut intent, allow_dotfiles);
             if let Err(errs) = intent.validate() {
                 return Err(CliError::Validation(
                     errs.into_iter()
@@ -1461,18 +1573,64 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             out,
             image_path,
             replace_templates,
+            bundle_packages,
+            offline_cache_dir,
         } => {
             let intent = load_intent(&intent)?;
             let payload = generate_payload(&intent, &cat)?;
+            let (cache_dir, cleanup_dir) =
+                resolve_cli_offline_cache(&intent, &cat, bundle_packages, offline_cache_dir)
+                    .await?;
             let files = export_ventoy_bundle_with_mode(
                 &payload,
                 &out,
                 image_path.as_deref(),
                 replace_templates,
             )?;
+            let mut extra_files = 0usize;
+            if let Some(ref cdir) = cache_dir {
+                let (cf, _) = export_offline_cache_to_ventoy(cdir, &out)?;
+                extra_files = cf;
+            }
+            if let Some(tmp_d) = cleanup_dir {
+                let _ = std::fs::remove_dir_all(tmp_d);
+            }
             println!(
-                "Exported Ventoy bundle ({} files) -> {}",
+                "Exported Ventoy bundle ({} files, +{} offline cached files) -> {}",
                 files.len(),
+                extra_files,
+                out.display()
+            );
+        }
+        Command::PrefetchPackages { intent, out } => {
+            let intent = load_intent(&intent)?;
+            let _ = generate_payload(&intent, &cat)?;
+            let client = build_client();
+            let cache_root = cli_catalog_cache_dir()
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("offline-packages");
+            let manifest =
+                prefetch_offline_bundle(&client, &intent, &cat, &cache_root, &out, None, |ev| {
+                    if let OfflineCacheEvent::DownloadingAsset {
+                        label,
+                        item_index,
+                        item_total,
+                        bytes_done,
+                        bytes_total,
+                    } = ev
+                        && bytes_done == bytes_total
+                        && bytes_total > 0
+                    {
+                        eprintln!("   [{item_index}/{item_total}] {label}");
+                    }
+                })
+                .await?;
+            println!(
+                "Prefetched offline GFLCACHE ({} direct packages, {} OSTree refs, {:.1} MiB) -> {}",
+                manifest.direct_packages.len(),
+                manifest.ostree_refs.len(),
+                manifest.total_bytes as f64 / (1024.0 * 1024.0),
                 out.display()
             );
         }
@@ -1544,10 +1702,28 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             .await?;
             println!("Saved verified ISO -> {}", path.display());
         }
-        Command::BuildVirtualUsb { intent, iso, out } => {
+        Command::BuildVirtualUsb {
+            intent,
+            iso,
+            out,
+            bundle_packages,
+            offline_cache_dir,
+        } => {
             let intent = load_intent(&intent)?;
             let payload = generate_payload(&intent, &cat)?;
-            let report = build_virtual_usb(&iso, &payload, &out, &mut |_| {})?;
+            let (cache_dir, cleanup_dir) =
+                resolve_cli_offline_cache(&intent, &cat, bundle_packages, offline_cache_dir)
+                    .await?;
+            let report = build_virtual_usb_with_cache(
+                &iso,
+                &payload,
+                &out,
+                cache_dir.as_deref(),
+                &mut |_| {},
+            )?;
+            if let Some(tmp_d) = cleanup_dir {
+                let _ = std::fs::remove_dir_all(tmp_d);
+            }
             println!(
                 "Built UEFI {:?} virtual USB ({} files, {} MiB, GRUB: {:?}) -> {}",
                 report.layout,
@@ -1575,6 +1751,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             allow_fixed_usb,
             expected_size,
             expected_serial,
+            bundle_packages,
+            offline_cache_dir,
             yes,
         } => {
             if !yes {
@@ -1603,6 +1781,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             };
             preflight_iso(&iso, &payload, Some(effective_cap))?;
 
+            let (cache_dir, cleanup_dir) =
+                resolve_cli_offline_cache(&intent, &cat, bundle_packages, offline_cache_dir)
+                    .await?;
+
             let pinned_serial = expected_serial.as_deref().or(found.serial.as_deref());
             let mut raw = svc.open_raw_usb_verified(
                 &disk,
@@ -1612,13 +1794,18 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             )?;
             let disk_id = raw.disk_id.clone();
             let mut last_pct = 101u64;
-            let report = write_usb_device(
+            let write_res = write_usb_device_with_options(
                 &mut raw.file,
                 raw.size_bytes,
                 raw.sector_align,
                 &iso,
                 &payload,
-                Some(MAX_WIN_FAT32_PART_BYTES),
+                UsbWriteOptions {
+                    max_single_fat32_bytes: Some(MAX_WIN_FAT32_PART_BYTES),
+                    force_layout: None,
+                    iso9660_max_extent_bytes: None,
+                    offline_cache_dir: cache_dir,
+                },
                 &mut |p| {
                     if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total)
                         && pct != last_pct
@@ -1628,7 +1815,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         last_pct = pct;
                     }
                 },
-            )?;
+            );
+            if let Some(tmp_d) = cleanup_dir {
+                let _ = std::fs::remove_dir_all(tmp_d);
+            }
+            let report = write_res?;
             raw.finish()?;
             println!(
                 "Flashed {} ({}, layout={:?}, {} files, GRUB: {:?})",
@@ -1867,6 +2058,7 @@ mod tests {
         let intent = build_initialized_intent(
             &cat,
             Some(&share),
+            false,
             None,
             "student",
             Some("Lab Student"),
