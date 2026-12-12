@@ -47,7 +47,13 @@ jobs:
         run: cargo clippy --workspace --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
       - name: Run full Rust test suite (Linux)
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          if ! CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
+             SUMMARY=$(grep -E "FAILED|panicked at|assertion|error\[" -C 2 "$RUNNER_TEMP/cargo-test.log" | tail -n 30 | tr '\n' '; ')
+            echo "::error title=cargo test failed::${SUMMARY}"
+            exit 101
+          fi
 
   qemu-uefi-secure-boot:
     name: QEMU + OVMF Microsoft UEFI Secure Boot Smoke
@@ -128,7 +134,13 @@ jobs:
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests on macOS
-        run: cargo test --workspace
+        run: |
+          set -o pipefail
+          if ! CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
+            SUMMARY=$(grep -E "FAILED|panicked at|assertion|error\[" -C 2 "$RUNNER_TEMP/cargo-test.log" | tail -n 30 | tr '\n' '; ')
+            echo "::error title=cargo test failed (macOS)::${SUMMARY}"
+            exit 101
+          fi
 
       - name: Run Tauri v2 backend unit tests on macOS
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
@@ -168,7 +180,19 @@ jobs:
         run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests on Windows
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          $log = Join-Path $RUNNER_TEMP "cargo-test.log"
+          $env:CARGO_TERM_COLOR = "never"; cmd /c "cargo test --workspace > `"$log`" 2>&1"
+          $code = $LASTEXITCODE
+          Get-Content $log
+          if ($code -ne 0) {
+            $lines = Select-String -Path $log -Pattern "FAILED|panicked at|assertion|error\[" -Context 2,2 |
+              ForEach-Object { $_.ToString() } | Select-Object -Last 25
+            $msg = ($lines -join " | ") -replace "[`r`n]+", " ; "
+            Write-Host "::error title=cargo test failed (Windows)::$msg"
+            exit $code
+          }
 
       - name: Run Tauri v2 backend unit tests on Windows
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
