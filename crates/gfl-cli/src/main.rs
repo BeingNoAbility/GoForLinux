@@ -226,6 +226,18 @@ enum Command {
         /// Enable the developer compiler & CLI toolchain (`git`, C/C++, Python, `ripgrep`, `tmux`, JetBrains Mono).
         #[arg(long)]
         dev_toolchain: bool,
+        /// Optional network/software region override (`global`, `cn`, `jp`, `kr`) for CI or cross-region USB builds.
+        #[arg(long, value_enum)]
+        region: Option<RegionArg>,
+        /// Optional POSIX locale override (e.g. `zh_CN.UTF-8`, `en_US.UTF-8`).
+        #[arg(long)]
+        locale: Option<String>,
+        /// Optional IANA timezone override (e.g. `Asia/Shanghai`, `UTC`).
+        #[arg(long)]
+        timezone: Option<String>,
+        /// Optional XKB keyboard layout override (e.g. `us`, `jp`, `de`).
+        #[arg(long)]
+        keyboard: Option<String>,
         /// Output file path for the generated `intent.json`.
         #[arg(long)]
         out: PathBuf,
@@ -1233,6 +1245,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             ssh_keys,
             enable_ssh_server,
             dev_toolchain,
+            region,
+            locale,
+            timezone,
+            keyboard,
             out,
         } => {
             let plain = match password {
@@ -1253,7 +1269,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     }
                 }
             }
-            let intent = build_initialized_intent(
+            let mut intent = build_initialized_intent(
                 &cat,
                 recipe.as_deref(),
                 distro.as_deref(),
@@ -1265,6 +1281,43 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 enable_ssh_server,
                 dev_toolchain,
             )?;
+            if let Some(r) = region {
+                let rp = RegionProfile::from(r);
+                intent.localization.region_profile = rp;
+                if recipe.is_none() {
+                    let keep_dev = intent.experience.dev_toolchain;
+                    intent.experience = ExperienceConfig {
+                        dev_toolchain: keep_dev,
+                        windows_like_desktop: true,
+                        ..ExperienceConfig::for_region(rp)
+                    };
+                }
+            }
+            if let Some(loc) = locale
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                intent.localization.locale = loc;
+            }
+            if let Some(tz) = timezone
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                intent.localization.timezone = tz;
+            }
+            if let Some(kb) = keyboard
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                intent.localization.keyboard_layout = kb;
+            }
+            if let Err(errs) = intent.validate() {
+                return Err(CliError::Validation(
+                    errs.into_iter()
+                        .next()
+                        .expect("non-empty validation errors"),
+                ));
+            }
             if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent)?;
             }

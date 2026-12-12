@@ -8,8 +8,10 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Copy,
   Cpu,
   Disc,
+  Download,
   Eye,
   Languages,
   Loader2,
@@ -43,7 +45,7 @@ import {
 } from "../state/wizardStore";
 import type { PipelineEvent } from "../types/gfl";
 import { PayloadPreviewModal } from "./PayloadPreviewModal";
-import { RecipeModal } from "./RecipeModal";
+import { RecipeModal, copyTextToClipboard } from "./RecipeModal";
 
 const SECTION_LIST: WorkbenchSection[] = [
   "system",
@@ -131,10 +133,6 @@ function summarizePipelineProgress(
   }
 }
 
-/**
- * Isolated component subscribing to `useBuildPipeline()` so 120ms progress events
- * never re-render the rest of the sidebar or active configuration panels.
- */
 function SidebarBuildDockCard({
   compact = false,
   onNavigate,
@@ -142,7 +140,7 @@ function SidebarBuildDockCard({
   compact?: boolean;
   onNavigate?: () => void;
 }) {
-  const { t } = useEnvironment();
+  const { isTauri, t } = useEnvironment();
   const { section, setSection, readiness, safetyMode } = useIntentConfig();
   const { building, restoringUsb, pipelineEvents, buildResult } =
     useBuildPipeline();
@@ -229,7 +227,10 @@ function SidebarBuildDockCard({
   }
 
   const issueCount = readiness.issues.length;
-  const isArmed = safetyMode === "full_wipe_unattended";
+  const isArmed = isTauri && safetyMode === "full_wipe_unattended";
+  const ctaLabel = isTauri
+    ? t.workbench.status.goToBuild
+    : t.workbench.status.webGoToExport;
 
   if (compact) {
     return (
@@ -238,10 +239,10 @@ function SidebarBuildDockCard({
         onClick={handleGoFlash}
         title={
           issueCount > 0
-            ? `${t.workbench.status.goToBuild} (${issueCount} ${t.workbench.status.pendingItems})`
-            : t.workbench.status.goToBuild
+            ? `${ctaLabel} (${issueCount} ${t.workbench.status.pendingItems})`
+            : ctaLabel
         }
-        aria-label={t.workbench.status.goToBuild}
+        aria-label={ctaLabel}
         className={`relative w-10 h-9 mx-auto rounded-md flex items-center justify-center transition cursor-pointer ${
           isArmed
             ? "bg-rose-500 hover:bg-rose-400 text-white"
@@ -274,7 +275,7 @@ function SidebarBuildDockCard({
     >
       <span className="inline-flex items-center gap-1.5 truncate">
         <Rocket className="w-3.5 h-3.5 shrink-0" />
-        <span className="truncate">{t.workbench.status.goToBuild}</span>
+        <span className="truncate">{ctaLabel}</span>
       </span>
       {issueCount > 0 ? (
         <span className="text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">
@@ -318,14 +319,15 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
   const [preflightDrawerOpen, setPreflightDrawerOpen] = useState(false);
-  const [webCopiedCli, setWebCopiedCli] = useState(false);
+  const [webCopiedKind, setWebCopiedKind] = useState<
+    "mobileLink" | "pcDownload" | "cli" | null
+  >(null);
 
   // Mobile (< 768px): off-canvas slide-over drawer, closed by default so panels get 100% width.
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   // Desktop/Tablet (>= 768px): collapsible sidebar (240px expanded <-> 60px icon rail).
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
 
-  // Execute smooth cross-panel focus jump when user clicks a Pre-Build Readiness chip.
   useEffect(() => {
     if (!pendingFocusDomId) return;
     setMobileDrawerOpen(false);
@@ -342,10 +344,14 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [clearPendingFocus, pendingFocusDomId, section]);
 
-  // Keyboard shortcuts: Escape closes mobile drawer; Ctrl+\ / Cmd+\ toggles sidebar.
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && mobileDrawerOpen && !previewOpen && !recipeModalOpen) {
+      if (
+        e.key === "Escape" &&
+        mobileDrawerOpen &&
+        !previewOpen &&
+        !recipeModalOpen
+      ) {
         setMobileDrawerOpen(false);
         return;
       }
@@ -406,7 +412,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       title: `2. ${t.workbench.sections.account}`,
       subtitle:
         plainPassword.length === 0
-          ? `${username || "linux"} · ${t.workbench.subtitles.passwordPending}`
+          ? isTauri
+            ? `${username || "linux"} · ${t.workbench.subtitles.passwordPending}`
+            : `${t.regions[localization.region_profile].split(" (")[0]} · ${t.workbench.subtitles.webLocalOnly}`
           : `${username} · ${t.regions[localization.region_profile].split(" (")[0]}`,
       icon: <UserCheck className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.account,
@@ -436,7 +444,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         topIsoMirror
           ? topIsoMirror.name.split(" (")[0]
           : t.workbench.subtitles.mirrorDefault
-      }${wifi?.ssid ? ` · ${wifi.ssid}` : ""}`,
+      }${isTauri && wifi?.ssid ? ` · ${wifi.ssid}` : ""}`,
       icon: <Wifi className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.network,
       railDotClass:
@@ -474,28 +482,31 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       id: "flash",
       shortTitle: t.workbench.sections.flash,
       title: `5. ${t.workbench.sections.flash}`,
-      subtitle: `${
-        output.mode === "usb_uefi"
-          ? (selectedUsb?.model.split(" ").slice(0, 2).join(" ") ?? "UEFI USB")
-          : output.mode === "vm_seed"
-            ? "VM Seed ISO"
-            : output.mode === "ventoy_bundle"
-              ? "Ventoy"
-              : "UEFI .img"
-      } · ${
-        safetyMode === "full_wipe_unattended"
-          ? t.workbench.subtitles.wipeArmed
-          : t.workbench.subtitles.safeInstall
-      }`,
+      subtitle: !isTauri
+        ? t.workbench.subtitles.webExportReady
+        : `${
+            output.mode === "usb_uefi"
+              ? (selectedUsb?.model.split(" ").slice(0, 2).join(" ") ??
+                "UEFI USB")
+              : output.mode === "vm_seed"
+                ? "VM Seed ISO"
+                : output.mode === "ventoy_bundle"
+                  ? "Ventoy"
+                  : "UEFI .img"
+          } · ${
+            safetyMode === "full_wipe_unattended"
+              ? t.workbench.subtitles.wipeArmed
+              : t.workbench.subtitles.safeInstall
+          }`,
       icon: <Disc className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.flash,
       railDotClass:
-        safetyMode === "full_wipe_unattended" ||
+        (isTauri && safetyMode === "full_wipe_unattended") ||
         readiness.sectionStatus.flash === "error"
           ? "bg-rose-400"
           : undefined,
       badge:
-        safetyMode === "full_wipe_unattended" ? (
+        isTauri && safetyMode === "full_wipe_unattended" ? (
           <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
             WIPE
           </span>
@@ -509,7 +520,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   const currentNav = navItems[currentIdx] ?? navItems[0];
   const firstPendingIssue = readiness.issues[0];
 
-  // When the mobile slide-over drawer is open, always render full labels even if desktop rail was collapsed.
   const isRail = desktopCollapsed && !mobileDrawerOpen;
 
   const webLiveRecipe = !isTauri
@@ -525,6 +535,18 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         software,
       }
     : null;
+
+  const buildCurrentWebShareUrl = (): string => {
+    if (!webLiveRecipe) return "https://beingnoability.github.io/GoForLinux/";
+    const shareHash = encodeRecipeShareHash(webLiveRecipe);
+    if (
+      typeof window !== "undefined" &&
+      /^https?:$/i.test(window.location.protocol)
+    ) {
+      return `${window.location.origin}${window.location.pathname}${shareHash}`;
+    }
+    return `https://beingnoability.github.io/GoForLinux/${shareHash}`;
+  };
 
   return (
     <div className="h-dvh w-full overflow-hidden flex bg-surface-1 text-zinc-100 select-none relative">
@@ -546,7 +568,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             : "-translate-x-full md:shadow-none"
         } ${desktopCollapsed ? "md:w-[60px]" : "md:w-[240px]"}`}
       >
-        {/* Brand, Collapse/Close Toggle & Compact Host Pre-Flight Status */}
         <div
           className={`border-b border-white/[0.06] ${
             isRail ? "p-2 space-y-2" : "px-3.5 pt-3.5 pb-2.5 space-y-2.5"
@@ -563,7 +584,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               >
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
-              {hostPreflight && (
+              {isTauri && hostPreflight ? (
                 <button
                   type="button"
                   onClick={() => {
@@ -587,6 +608,15 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     <ShieldCheck className="w-3.5 h-3.5" />
                   )}
                 </button>
+              ) : (
+                !isTauri && (
+                  <div
+                    title={t.workbench.status.webWorkshopSidebarBadge}
+                    className="w-10 h-8 rounded-md bg-emerald-500/[0.09] border border-emerald-500/30 flex items-center justify-center text-emerald-400"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                  </div>
+                )
               )}
             </div>
           ) : (
@@ -601,13 +631,12 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                       GoForLinux
                     </span>
                     <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 shrink-0">
-                      UEFI
+                      {isTauri ? "UEFI" : "WEB"}
                     </span>
                   </div>
                 </div>
 
                 <div className="flex items-center gap-1 shrink-0">
-                  {/* Desktop Collapse Toggle */}
                   <button
                     type="button"
                     onClick={() => setDesktopCollapsed(true)}
@@ -617,7 +646,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   >
                     <PanelLeftClose className="w-4 h-4" />
                   </button>
-                  {/* Mobile Drawer Close Button */}
                   <button
                     type="button"
                     onClick={() => setMobileDrawerOpen(false)}
@@ -630,117 +658,126 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 </div>
               </div>
 
-              {hostPreflight && (
-                <div className="space-y-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setPreflightDrawerOpen((v) => !v)}
-                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
-                      actionableAdvisories.length > 0
-                        ? "bg-amber-500/[0.07] border-amber-500/25 text-amber-200 hover:bg-amber-500/[0.12]"
-                        : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-[#1e2229]"
-                    }`}
-                  >
-                    <span className="inline-flex items-center gap-1.5 truncate">
-                      {actionableAdvisories.length > 0 ? (
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                      ) : (
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {actionableAdvisories.length > 0
-                          ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
-                          : t.workbench.status.hardwareOk}
-                      </span>
-                    </span>
-                    {preflightDrawerOpen ? (
-                      <ChevronUp className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                    ) : (
-                      <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                    )}
-                  </button>
-
-                  {preflightDrawerOpen && (
-                    <div className="max-h-60 overflow-y-auto rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs select-text">
-                      <div className="flex flex-wrap gap-1 text-[11px] font-mono text-zinc-300">
-                        <span className="px-1.5 py-0.5 rounded bg-surface-3">
-                          {hostPreflight.firmware === "uefi"
-                            ? "UEFI"
-                            : hostPreflight.firmware === "legacy_bios"
-                              ? "Legacy BIOS"
-                              : "Firmware ?"}
-                        </span>
-                        {hostPreflight.secure_boot !== null && (
-                          <span className="px-1.5 py-0.5 rounded bg-surface-3">
-                            SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
-                          </span>
-                        )}
-                        {hostPreflight.boot_menu_hotkey && (
-                          <span
-                            title={`${t.flashExtras.bootHotkeyBadgePrefix} ${hostPreflight.boot_menu_hotkey}`}
-                            className="px-1.5 py-0.5 rounded bg-surface-3 text-emerald-300 truncate max-w-full"
-                          >
-                            {hostPreflight.system_manufacturer ?? "UEFI"} ·{" "}
-                            {hostPreflight.boot_menu_hotkey}
-                          </span>
-                        )}
-                        {typeof hostPreflight.max_internal_unallocated_bytes ===
-                          "number" && (
-                          <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
-                            {t.flashExtras.unallocatedBadgePrefix}{" "}
-                            {(
-                              hostPreflight.max_internal_unallocated_bytes /
-                              (1024 * 1024 * 1024)
-                            ).toFixed(1)}{" "}
-                            GiB
-                          </span>
-                        )}
-                      </div>
-                      {hostPreflight.gpus[0] && (
-                        <div className="flex items-center gap-1.5 text-zinc-400 truncate">
-                          <Cpu className="w-3 h-3 text-emerald-400 shrink-0" />
-                          <span className="truncate">
-                            {hostPreflight.gpus[0].name}
-                          </span>
-                        </div>
-                      )}
-                      {hostPreflight.advisories.map((adv) => {
-                        const copy = t.preflight.advisoryCopy[adv.code];
-                        const titleText =
-                          uiLang === "en" && adv.title
-                            ? adv.title
-                            : (copy?.title ?? adv.title);
-                        const detailText =
-                          uiLang === "en" && adv.detail
-                            ? adv.detail
-                            : (copy?.detail ?? adv.detail);
-                        return (
-                          <div
-                            key={adv.code}
-                            className="pt-1.5 border-t border-white/[0.06] space-y-0.5 text-zinc-300 leading-snug"
-                          >
-                            <div
-                              className={`font-medium ${
-                                adv.severity === "blocker"
-                                  ? "text-rose-300"
-                                  : adv.severity === "warning"
-                                    ? "text-amber-300"
-                                    : "text-emerald-300"
-                              }`}
-                            >
-                              • {titleText}
-                            </div>
-                            {detailText && (
-                              <p className="text-[11px] text-zinc-400 leading-relaxed pl-2.5">
-                                {detailText}
-                              </p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+              {!isTauri ? (
+                <div className="px-2.5 py-1.5 rounded-md bg-emerald-500/[0.08] border border-emerald-500/25 flex items-center gap-1.5 text-xs text-emerald-200">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="truncate font-medium">
+                    {t.workbench.status.webWorkshopSidebarBadge}
+                  </span>
                 </div>
+              ) : (
+                hostPreflight && (
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setPreflightDrawerOpen((v) => !v)}
+                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
+                        actionableAdvisories.length > 0
+                          ? "bg-amber-500/[0.07] border-amber-500/25 text-amber-200 hover:bg-amber-500/[0.12]"
+                          : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-[#1e2229]"
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5 truncate">
+                        {actionableAdvisories.length > 0 ? (
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        ) : (
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {actionableAdvisories.length > 0
+                            ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
+                            : t.workbench.status.hardwareOk}
+                        </span>
+                      </span>
+                      {preflightDrawerOpen ? (
+                        <ChevronUp className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      )}
+                    </button>
+
+                    {preflightDrawerOpen && (
+                      <div className="max-h-60 overflow-y-auto rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs select-text">
+                        <div className="flex flex-wrap gap-1 text-[11px] font-mono text-zinc-300">
+                          <span className="px-1.5 py-0.5 rounded bg-surface-3">
+                            {hostPreflight.firmware === "uefi"
+                              ? "UEFI"
+                              : hostPreflight.firmware === "legacy_bios"
+                                ? "Legacy BIOS"
+                                : "Firmware ?"}
+                          </span>
+                          {hostPreflight.secure_boot !== null && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface-3">
+                              SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
+                            </span>
+                          )}
+                          {hostPreflight.boot_menu_hotkey && (
+                            <span
+                              title={`${t.flashExtras.bootHotkeyBadgePrefix} ${hostPreflight.boot_menu_hotkey}`}
+                              className="px-1.5 py-0.5 rounded bg-surface-3 text-emerald-300 truncate max-w-full"
+                            >
+                              {hostPreflight.system_manufacturer ?? "UEFI"} ·{" "}
+                              {hostPreflight.boot_menu_hotkey}
+                            </span>
+                          )}
+                          {typeof hostPreflight.max_internal_unallocated_bytes ===
+                            "number" && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
+                              {t.flashExtras.unallocatedBadgePrefix}{" "}
+                              {(
+                                hostPreflight.max_internal_unallocated_bytes /
+                                (1024 * 1024 * 1024)
+                              ).toFixed(1)}{" "}
+                              GiB
+                            </span>
+                          )}
+                        </div>
+                        {hostPreflight.gpus[0] && (
+                          <div className="flex items-center gap-1.5 text-zinc-400 truncate">
+                            <Cpu className="w-3 h-3 text-emerald-400 shrink-0" />
+                            <span className="truncate">
+                              {hostPreflight.gpus[0].name}
+                            </span>
+                          </div>
+                        )}
+                        {hostPreflight.advisories.map((adv) => {
+                          const copy = t.preflight.advisoryCopy[adv.code];
+                          const titleText =
+                            uiLang === "en" && adv.title
+                              ? adv.title
+                              : (copy?.title ?? adv.title);
+                          const detailText =
+                            uiLang === "en" && adv.detail
+                              ? adv.detail
+                              : (copy?.detail ?? adv.detail);
+                          return (
+                            <div
+                              key={adv.code}
+                              className="pt-1.5 border-t border-white/[0.06] space-y-0.5 text-zinc-300 leading-snug"
+                            >
+                              <div
+                                className={`font-medium ${
+                                  adv.severity === "blocker"
+                                    ? "text-rose-300"
+                                    : adv.severity === "warning"
+                                      ? "text-amber-300"
+                                      : "text-emerald-300"
+                                }`}
+                              >
+                                • {titleText}
+                              </div>
+                              {detailText && (
+                                <p className="text-[11px] text-zinc-400 leading-relaxed pl-2.5">
+                                  {detailText}
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )
               )}
             </>
           )}
@@ -1003,9 +1040,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           </div>
         </header>
 
+        {/* Device-Aware Web Recipe Workshop Funnel Bar */}
         {webLiveRecipe && (
           <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
+            <div className="hidden sm:flex items-center gap-2 min-w-0">
               <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold shrink-0">
                 <Sparkles className="w-3 h-3" />
                 <span>{t.recipes.webHubBadge}</span>
@@ -1014,44 +1052,82 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 {t.recipes.webHubSubtitle}
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-              <a
-                href={encodeRecipeDeepLink(webLiveRecipe)}
-                className="h-7 px-2.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 transition"
+
+            {/* Mobile (< md): 1-Click Copy Recipe Link for PC (never a dead goforlinux:// deep link!) */}
+            <div className="flex md:hidden items-center justify-between gap-2 w-full">
+              <button
+                type="button"
+                onClick={() => {
+                  void copyTextToClipboard(buildCurrentWebShareUrl());
+                  setWebCopiedKind("mobileLink");
+                  window.setTimeout(() => setWebCopiedKind(null), 2200);
+                }}
+                className="flex-1 h-8 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
               >
-                <Rocket className="w-3 h-3" />
-                <span>{t.recipes.openInDesktopBtn}</span>
-              </a>
+                {webCopiedKind === "mobileLink" ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {t.flashExtras.webMobileCopiedLink}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {t.flashExtras.webMobileCopyLinkBtn}
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* Desktop Web (>= md): Primary = Copy Recipe & Download Windows App; Secondary = Open Installed App + Copy CLI */}
+            <div className="hidden md:flex flex-wrap items-center gap-1.5 shrink-0">
               <a
                 href="https://github.com/BeingNoAbility/GoForLinux/releases/latest"
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={() => {
+                  void copyTextToClipboard(buildCurrentWebShareUrl());
+                  setWebCopiedKind("pcDownload");
+                  window.setTimeout(() => setWebCopiedKind(null), 2600);
+                }}
+                className="h-7 px-2.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 transition"
+              >
+                {webCopiedKind === "pcDownload" ? (
+                  <>
+                    <Check className="w-3 h-3" />
+                    <span>{t.flashExtras.webCopiedAndDownloading}</span>
+                  </>
+                ) : (
+                  <>
+                    <Download className="w-3 h-3" />
+                    <span>{t.recipes.downloadWindowsBtn}</span>
+                  </>
+                )}
+              </a>
+              <a
+                href={encodeRecipeDeepLink(webLiveRecipe)}
                 className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.1] text-zinc-200 font-medium inline-flex items-center gap-1 transition"
               >
-                <span>{t.recipes.downloadWindowsBtn}</span>
+                <Rocket className="w-3 h-3 text-emerald-400" />
+                <span>{t.recipes.openInDesktopBtn}</span>
               </a>
               <button
                 type="button"
                 onClick={() => {
-                  const shareHash = encodeRecipeShareHash(webLiveRecipe);
-                  const shareUrl =
-                    typeof window !== "undefined" &&
-                    /^https?:$/i.test(window.location.protocol)
-                      ? `${window.location.origin}${window.location.pathname}${shareHash}`
-                      : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
-                  const cliCmd = buildCliInitSnippet(shareUrl, username);
-                  if (
-                    typeof navigator !== "undefined" &&
-                    navigator.clipboard?.writeText
-                  ) {
-                    void navigator.clipboard.writeText(cliCmd);
-                  }
-                  setWebCopiedCli(true);
-                  window.setTimeout(() => setWebCopiedCli(false), 1800);
+                  const cliCmd = buildCliInitSnippet(
+                    buildCurrentWebShareUrl(),
+                    username,
+                  );
+                  void copyTextToClipboard(cliCmd);
+                  setWebCopiedKind("cli");
+                  window.setTimeout(() => setWebCopiedKind(null), 1800);
                 }}
                 className="h-7 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.09] text-zinc-300 inline-flex items-center gap-1 transition cursor-pointer"
               >
-                {webCopiedCli ? (
+                {webCopiedKind === "cli" ? (
                   <>
                     <Check className="w-3 h-3 text-emerald-400" />
                     <span>{t.recipes.copiedCliCmd}</span>
@@ -1107,7 +1183,11 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             ) : (
               <span className="inline-flex items-center gap-1.5 text-zinc-400 truncate">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span className="truncate">{t.workbench.status.readyToBuild}</span>
+                <span className="truncate">
+                  {isTauri
+                    ? t.workbench.status.readyToBuild
+                    : t.workbench.status.webWorkshopReady}
+                </span>
               </span>
             )}
           </div>

@@ -343,7 +343,7 @@ export function PanelApps() {
                   key={`sel-cur-${id}`}
                   type="button"
                   onClick={() => toggleCuratedApp(id)}
-                  className="h-6 px-2 rounded bg-emerald-500/[0.09] hover:bg-emerald-500/15 border border-emerald-500/35 text-xs text-zinc-100 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  className="min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.09] hover:bg-emerald-500/15 border border-emerald-500/35 text-xs text-zinc-100 inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <span>{getMemberLabel("curated", id)}</span>
                   <X className="w-3 h-3 text-zinc-400 hover:text-zinc-100" />
@@ -354,7 +354,7 @@ export function PanelApps() {
                   key={`sel-fp-${id}`}
                   type="button"
                   onClick={() => toggleFlatpakApp(id)}
-                  className="h-6 px-2 rounded bg-emerald-500/[0.09] hover:bg-emerald-500/15 border border-emerald-500/35 text-xs text-zinc-100 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  className="min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.09] hover:bg-emerald-500/15 border border-emerald-500/35 text-xs text-zinc-100 inline-flex items-center gap-1.5 transition cursor-pointer"
                 >
                   <span>{getMemberLabel("flatpak", id)}</span>
                   <X className="w-3 h-3 text-zinc-400 hover:text-zinc-100" />
@@ -447,7 +447,7 @@ export function PanelApps() {
                     </span>
                   </div>
 
-                  <p className="text-xs text-zinc-400 truncate pl-6">
+                  <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed pl-6">
                     {pickI18n(preset.description_i18n, uiLang, "")}
                   </p>
                 </button>
@@ -472,7 +472,7 @@ export function PanelApps() {
                           role="checkbox"
                           aria-checked={member.selected}
                           onClick={handleMemberClick}
-                          className={`h-6 px-2 rounded text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
+                          className={`min-h-7 py-1 px-2.5 rounded text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
                             member.selected
                               ? "bg-surface-3 hover:bg-[#191e26] border border-emerald-500/35 text-zinc-100"
                               : isPartial
@@ -583,7 +583,7 @@ export function PanelApps() {
           <div
             role="tablist"
             aria-label={t.bundleExtras.libraryTitle}
-            className="flex flex-wrap items-center gap-1"
+            className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-1 sm:pb-0 sm:flex-wrap sm:overflow-visible"
           >
             {CATEGORY_ORDER.map((cat) => {
               const active = flathubCategory === cat;
@@ -594,7 +594,7 @@ export function PanelApps() {
                   role="tab"
                   aria-selected={active}
                   onClick={() => setFlathubCategory(cat)}
-                  className={`h-7 px-2.5 rounded-md text-xs font-medium transition cursor-pointer ${
+                  className={`h-8 sm:h-7 px-3 sm:px-2.5 rounded-md text-xs font-medium transition cursor-pointer shrink-0 ${
                     active
                       ? "bg-emerald-500 text-zinc-950 font-semibold"
                       : "bg-surface-3 hover:bg-[#191c22] text-zinc-400 hover:text-zinc-200 border border-white/[0.06]"
@@ -628,6 +628,13 @@ export function PanelApps() {
             )}
           </div>
         </div>
+
+        {unifiedEntries.some((e) => e.id === "com.valvesoftware.Steam") && (
+          <div className="rounded-md bg-emerald-500/[0.07] border border-emerald-500/30 px-3 py-2 flex items-start gap-2 text-xs text-emerald-100 leading-relaxed">
+            <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+            <span>{t.bundleExtras.nativeSteamTip}</span>
+          </div>
+        )}
 
         {/* Unified App Cards Grid */}
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">

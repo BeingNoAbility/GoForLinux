@@ -189,11 +189,12 @@ gfl_preseed_steam() {
     done
 }
 
-# Unlock Variable Refresh Rate (FreeSync / G-Sync Compatible) & fractional scaling in GNOME Mutter.
+# Unlock Variable Refresh Rate (FreeSync / G-Sync Compatible), fractional scaling, and crisp
+# XWayland game rendering on 2K/4K HiDPI displays in GNOME Mutter.
 gfl_distro_gaming_offline() {
     [ -z "${GFL_ROOT_PREFIX:-}" ] || return 0
     gfl_dconf_write 25-goforlinux-gaming "[org/gnome/mutter]
-experimental-features=['variable-refresh-rate', 'scale-monitor-framebuffer']" || true
+experimental-features=['variable-refresh-rate', 'scale-monitor-framebuffer', 'xwayland-native-scaling']" || true
     return 0
 }
 

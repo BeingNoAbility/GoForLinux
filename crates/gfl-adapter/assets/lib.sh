@@ -229,6 +229,44 @@ gfl_dualboot_tuning() {
     return 0
 }
 
+# Idempotent post-package group check: `gfl_offline_stage` runs once before `gamemode` is installed
+# and once after `gfl_native_stage`; keeping this unlocked ensures `$GFL_USERNAME` joins `gamemode`
+# as soon as the package creates the group.
+gfl_sync_gamemode_group() {
+    if [ "${GFL_GAMING:-0}" = 1 ] && [ -z "${GFL_ROOT_PREFIX:-}" ] &&
+        [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+        getent group gamemode >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
+        if ! id -nG "$GFL_USERNAME" 2>/dev/null | tr ' ' '\n' | grep -qx 'gamemode'; then
+            gfl_log "adding $GFL_USERNAME to gamemode group"
+            usermod -aG gamemode "$GFL_USERNAME" >>"$GFL_LOG" 2>&1 || true
+        fi
+    fi
+}
+
+# Install an application-menu launcher for `gfl-ntfs-steam-helper --interactive` when gaming is enabled.
+gfl_install_ntfs_steam_shortcut() {
+    [ "${GFL_GAMING:-0}" = 1 ] || return 0
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    local helper_bin="$root_prefix/usr/local/bin/gfl-ntfs-steam-helper"
+    local app_dir="$root_prefix/usr/share/applications"
+    [ -f "$helper_bin" ] || [ -f /usr/local/bin/gfl-ntfs-steam-helper ] || return 0
+    mkdir -p "$app_dir"
+    cat >"$app_dir/goforlinux-ntfs-steam.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Windows NTFS Steam Library Helper (GoForLinux)
+Name[zh_CN]=挂载共享 Windows NTFS Steam 游戏库
+Comment=Safely link Proton compatdata & shadercache so Steam runs games from Windows NTFS drives
+Comment[zh_CN]=安全重定向 Proton 兼容层与着色器缓存目录，免重下畅玩 Windows NTFS 分区里的 Steam 游戏
+Exec=/usr/local/bin/gfl-ntfs-steam-helper --interactive
+Icon=utilities-terminal
+Terminal=true
+Categories=Game;Utility;
+EOF
+    chmod 0644 "$app_dir/goforlinux-ntfs-steam.desktop" 2>/dev/null || true
+    return 0
+}
+
 # Offline gaming readiness: raise vm.max_map_count for modern AAA Steam Proton titles,
 # add user to `gamemode` group if present, and configure MangoHud Right_Shift+F12 toggle.
 gfl_gaming_offline_tuning() {
@@ -245,10 +283,7 @@ EOF
         command -v sysctl >/dev/null 2>&1; then
         sysctl --system >>"$GFL_LOG" 2>&1 || true
     fi
-    if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
-        getent group gamemode >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
-        usermod -aG gamemode "$GFL_USERNAME" >>"$GFL_LOG" 2>&1 || true
-    fi
+    gfl_sync_gamemode_group
     if [ -z "$root_prefix" ]; then
         gfl_write_user_file ".config/MangoHud/MangoHud.conf" "# Managed by GoForLinux (press Right Shift + F12 in-game to toggle FPS overlay)
 toggle_hud=Shift_R+F12
@@ -517,6 +552,43 @@ gfl_user_desktop_dir() {
     fi
 }
 
+# Unprivileged helper invoked on graphical login (`provision.sh desktop-check`):
+# `gfl-firstboot.service` runs before the user's first GNOME/KDE login creates localized XDG folders
+# (such as `~/桌面`), so shortcuts written to `~/Desktop` would otherwise stay hidden. Migrate any
+# active GoForLinux shortcuts into the real localized desktop folder cleanly.
+gfl_sync_localized_desktop_shortcuts() {
+    local home=${HOME:-} actual="" f base dst
+    [ -n "$home" ] && [ -d "$home" ] || return 0
+    if command -v xdg-user-dir >/dev/null 2>&1; then
+        actual=$(xdg-user-dir DESKTOP 2>/dev/null || true)
+    fi
+    if [ -z "$actual" ] || [ "$actual" = "$home" ]; then
+        actual=$(gfl_user_desktop_dir "$home")
+    fi
+    [ -n "$actual" ] || return 0
+
+    if [ "$actual" != "$home/Desktop" ] && [ -d "$home/Desktop" ]; then
+        mkdir -p "$actual" 2>/dev/null || return 0
+        for f in "$home/Desktop"/goforlinux-*.desktop; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            dst="$actual/$base"
+            cp -f "$f" "$dst" 2>/dev/null || continue
+            chmod 0755 "$dst" 2>/dev/null || true
+            if command -v gio >/dev/null 2>&1; then
+                gio set "$dst" metadata::trusted true 2>/dev/null || true
+            fi
+            rm -f "$f" 2>/dev/null || true
+        done
+        rmdir "$home/Desktop" 2>/dev/null || true
+    elif [ -d "$actual" ] && command -v gio >/dev/null 2>&1; then
+        for f in "$actual"/goforlinux-*.desktop; do
+            [ -f "$f" ] || continue
+            gio set "$f" metadata::trusted true 2>/dev/null || true
+        done
+    fi
+}
+
 # Write a file into the primary user's home (and /etc/skel), ensuring every created
 # parent directory under $home (e.g. ~/.config) is owned by the user, never root:root.
 gfl_write_user_file() {
@@ -698,31 +770,55 @@ gfl_flatpak_install() {
     return 1
 }
 
-# Apply safe sandbox overrides so Flatpak game launchers can see mounted secondary game drives
-# and ProtonUp-Qt can manage GE-Proton inside native `~/.steam` / `~/.local/share/Steam`.
+# Apply safe sandbox overrides so Flatpak game launchers can see mounted secondary game drives,
+# read `~/.config/MangoHud/MangoHud.conf`, and install matching branch(es) of MangoHud VulkanLayer.
 gfl_apply_flatpak_gaming_overrides() {
-    local launcher has_gaming_launcher=0
+    local launcher has_gaming_launcher=0 br
+    local branches=()
     command -v flatpak >/dev/null 2>&1 || return 0
 
-    for launcher in com.heroicgameslauncher.hgl net.lutris.Lutris com.usebottles.bottles org.prismlauncher.PrismLauncher; do
+    for launcher in \
+        com.valvesoftware.Steam \
+        com.heroicgameslauncher.hgl \
+        net.lutris.Lutris \
+        com.usebottles.bottles \
+        org.prismlauncher.PrismLauncher; do
         if flatpak info --system "$launcher" >/dev/null 2>&1; then
             has_gaming_launcher=1
             flatpak override --system "$launcher" \
                 --filesystem=/mnt \
                 --filesystem=/media \
-                --filesystem=/run/media >>"$GFL_LOG" 2>&1 || true
+                --filesystem=/run/media \
+                --filesystem=xdg-config/MangoHud:ro >>"$GFL_LOG" 2>&1 || true
         fi
     done
 
     if flatpak info --system net.davidotek.pupgui2 >/dev/null 2>&1; then
         flatpak override --system net.davidotek.pupgui2 \
             --filesystem=xdg-data/Steam \
-            --filesystem='~/.steam' >>"$GFL_LOG" 2>&1 || true
+            --filesystem='~/.steam' \
+            --filesystem='~/.var/app/com.valvesoftware.Steam/data/Steam' \
+            --filesystem='~/.var/app/com.heroicgameslauncher.hgl/config/heroic/tools' \
+            --filesystem=xdg-data/lutris >>"$GFL_LOG" 2>&1 || true
     fi
 
     if [ "${GFL_GAMING:-0}" = 1 ] && [ "$has_gaming_launcher" = 1 ]; then
-        timeout 180 flatpak install --system -y --noninteractive flathub \
-            org.freedesktop.Platform.VulkanLayer.MangoHud >>"$GFL_LOG" 2>&1 || true
+        while IFS= read -r br; do
+            [ -n "$br" ] && branches+=("$br")
+        done < <(flatpak list --system --runtime --columns=application,branch 2>/dev/null |
+            awk '$1 == "org.freedesktop.Platform" && $2 != "" { print $2 }' | sort -u)
+
+        if [ "${#branches[@]}" -eq 0 ]; then
+            br=$(flatpak remote-ls --system --runtime --columns=application,branch flathub 2>/dev/null |
+                awk '$1 == "org.freedesktop.Platform.VulkanLayer.MangoHud" && $2 != "" { print $2 }' |
+                sort -V | tail -n 1)
+            [ -n "$br" ] && branches+=("$br")
+        fi
+
+        for br in "${branches[@]}"; do
+            timeout 180 flatpak install --system -y --noninteractive flathub \
+                "org.freedesktop.Platform.VulkanLayer.MangoHud//${br}" >>"$GFL_LOG" 2>&1 || true
+        done
     fi
     return 0
 }

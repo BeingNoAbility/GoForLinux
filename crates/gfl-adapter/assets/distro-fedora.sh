@@ -225,8 +225,12 @@ gfl_gpu_drivers() {
         ;;
     disabled)
         gfl_rpmfusion || return 1
-        gfl_pm_install akmod-nvidia xorg-x11-drv-nvidia-cuda
-        return $?
+        gfl_pm_install akmod-nvidia xorg-x11-drv-nvidia-cuda || return 1
+        rm -f "$GFL_STATE_DIR/nvidia-mok-pending" 2>/dev/null || true
+        if ! gfl_in_chroot && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && command -v akmods >/dev/null 2>&1; then
+            akmods --force >>"$GFL_LOG" 2>&1 || true
+        fi
+        return 0
         ;;
     enabled)
         doc_dir="$root_prefix/usr/share/goforlinux"
@@ -234,7 +238,10 @@ gfl_gpu_drivers() {
         bin_dir="$root_prefix/usr/local/bin"
         guide="$doc_dir/NVIDIA-SECURE-BOOT.txt"
         helper="$bin_dir/gfl-setup-nvidia-mok"
-        mkdir -p "$doc_dir" "$app_dir" "$bin_dir"
+        mkdir -p "$doc_dir" "$app_dir" "$bin_dir" "$GFL_STATE_DIR"
+        if ! command -v nvidia-smi >/dev/null 2>&1; then
+            : >"$GFL_STATE_DIR/nvidia-mok-pending"
+        fi
         cat >"$guide" <<'EOF'
 GoForLinux detected an NVIDIA GPU with UEFI Secure Boot enabled.
 检测到本机配备 NVIDIA 独立显卡且主板开启了 UEFI Secure Boot。
@@ -302,8 +309,10 @@ if mokutil --test-key "$CERT" 2>/dev/null | grep -qi 'already enrolled'; then
     echo " [OK] MOK signing key is already enrolled in UEFI firmware!"
     echo " [中] 检测到本机主板已成功注册 MOK 密钥，正在安装 NVIDIA 闭源驱动 (akmod-nvidia)..."
     dnf -y install akmod-nvidia xorg-x11-drv-nvidia-cuda
+    akmods --force || true
+    rm -f /var/lib/goforlinux/nvidia-mok-pending 2>/dev/null || true
     echo
-    echo " [OK] Driver installed! Wait ~2 minutes for akmods build, then reboot."
+    echo " [OK] Driver installed! Reboot once to activate your signed NVIDIA kernel module."
     read -r -p "Press Enter to close / 按回车键退出..." _ || true
     exit 0
 fi
@@ -318,9 +327,10 @@ mokutil --import "$CERT"
 
 echo
 echo " [EN] Installing akmod-nvidia now so your signed module builds automatically..."
-echo " [中] 正在预装 akmod-nvidia 驱动包并签名编译，完成后重启完成蓝屏Enroll MOK即可生效..."
+echo " [中] 正在预装 akmod-nvidia 驱动包并签名编译，完成后重启完成蓝屏 Enroll MOK 即可生效..."
 dnf -y install akmod-nvidia xorg-x11-drv-nvidia-cuda
 akmods --force || true
+rm -f /var/lib/goforlinux/nvidia-mok-pending 2>/dev/null || true
 
 echo
 echo " [OK] Ready! Reboot your PC now and complete 'Enroll MOK' at startup."
@@ -362,6 +372,7 @@ gfl_distro_gaming_offline() {
 
 gfl_gaming() {
     gfl_pm_install gamemode mangohud vulkan-loader.i686 mesa-vulkan-drivers.i686 || return 1
+    gfl_rpmfusion || true
     gfl_pm_install_each steam-devices || true
     return 0
 }

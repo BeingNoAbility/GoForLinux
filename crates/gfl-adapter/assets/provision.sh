@@ -31,6 +31,9 @@ gfl_offline_stage() {
     if [ "${GFL_GAMING:-0}" = 1 ]; then
         gfl_step gaming-offline "Applying gaming kernel & VRR tuning" gfl_gaming_offline_tuning || true
         gfl_step distro-gaming-offline "Applying desktop VRR configuration" gfl_distro_gaming_offline || true
+        # Always re-check after package installation so newly created `gamemode` group is picked up.
+        gfl_sync_gamemode_group || true
+        gfl_install_ntfs_steam_shortcut || true
     fi
     if [ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ] && [ "${GFL_REGION:-}" = "cn" ]; then
         gfl_step dev-cn-mirrors "Configuring CN PyPI & Cargo mirrors" gfl_dev_cn_mirrors || true
@@ -190,11 +193,17 @@ gfl_cmd_finalize_firstboot() {
 
 # Unprivileged XDG autostart notification run inside the user's graphical session.
 gfl_cmd_desktop_check() {
-    local seen_file="${XDG_CACHE_HOME:-$HOME/.cache}/goforlinux-welcome-complete.seen"
+    local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}"
+    local seen_file="$cache_dir/goforlinux-welcome-complete.seen"
+    local mok_seen_file="$cache_dir/goforlinux-nvidia-mok-reminder.seen"
     local is_zh=0
     case "${GFL_LOCALE:-${LANG:-}}" in
     zh_*) is_zh=1 ;;
     esac
+
+    # Ensure shortcuts created before localized XDG user dirs existed (`~/Desktop` vs `~/桌面`)
+    # are visible on the user's actual localized Desktop.
+    gfl_sync_localized_desktop_shortcuts || true
 
     [ -f "$seen_file" ] && return 0
 
@@ -228,7 +237,26 @@ gfl_cmd_desktop_check() {
         return 0
     fi
 
-    mkdir -p "$(dirname "$seen_file")" 2>/dev/null || true
+    # Do NOT claim NVIDIA drivers are installed when Fedora Secure Boot deferred unsigned akmod-nvidia
+    # to the interactive MOK enrollment wizard.
+    if [ -e "$GFL_STATE_DIR/nvidia-mok-pending" ] && ! command -v nvidia-smi >/dev/null 2>&1; then
+        if [ ! -f "$mok_seen_file" ]; then
+            mkdir -p "$cache_dir" 2>/dev/null || true
+            : >"$mok_seen_file" 2>/dev/null || true
+            if [ "$is_zh" = 1 ]; then
+                notify-send -u critical -a "GoForLinux" -i dialog-information \
+                    "软件与输入法已就绪 · NVIDIA 独显待签名启用" \
+                    "主板已开启 Secure Boot：请双击桌面上的「一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)」完成一次蓝屏密钥注册。" 2>/dev/null || true
+            else
+                notify-send -u critical -a "GoForLinux" -i dialog-information \
+                    "Apps Ready · NVIDIA Driver Needs Secure Boot MOK" \
+                    "UEFI Secure Boot is enabled: open 'Setup NVIDIA Driver (Secure Boot Guide)' on your Desktop to enroll your local signing key." 2>/dev/null || true
+            fi
+        fi
+        return 0
+    fi
+
+    mkdir -p "$cache_dir" 2>/dev/null || true
     : >"$seen_file" 2>/dev/null || true
     if [ "$is_zh" = 1 ]; then
         notify-send -a "GoForLinux" -i emblem-default \
@@ -265,7 +293,9 @@ gfl_cmd_retry() {
         return 1
     fi
     gfl_remove_retry_shortcut
-    gfl_remove_welcome_autostart
+    if [ ! -e "$GFL_STATE_DIR/nvidia-mok-pending" ]; then
+        gfl_remove_welcome_autostart
+    fi
     if [ "$is_zh" = 1 ]; then
         echo "GoForLinux 驱动与软件已全部安装完成！按回车键关闭窗口。"
     else

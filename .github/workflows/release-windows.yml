@@ -201,7 +201,7 @@ jobs:
           $lines | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
           Get-Content "SHA256SUMS.txt"
 
-      - name: Publish draft GitHub Release with installers, portable binary, CLI & SHA256SUMS.txt
+      - name: Publish GitHub Release with installers, portable binary, CLI & SHA256SUMS.txt
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         shell: pwsh
         env:
@@ -217,6 +217,18 @@ jobs:
           ) + @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object { $_.FullName }) `
             + @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/msi/*.msi" | ForEach-Object { $_.FullName })
 
+          $notesFile = Join-Path $RUNNER_TEMP "release-notes.md"
+          @"
+          ## Which File Should I Download? / 下载文件选哪一个？
+
+          - **`GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数个人用户)** — Graphical Windows 10/11 desktop wizard + registers `goforlinux://` 1-click recipe links from the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/). / 图形化桌面装机向导，支持从在线配方工坊一键唤醒导入装机配方。
+          - **`GoForLinux-portable-x64.exe` (Portable GUI / 免安装单文件版)** — Zero-install graphical desktop wizard (paste `#r=` recipe links directly after launch). / 双击即用的免安装图形客户端，支持剪贴板一键粘贴 `#r=` 配方。
+          - **`GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package.
+          - **`gfl.exe` (Headless CLI Only / 仅限终端命令行)** — Command-line automation tool for PowerShell / lab deployment (no graphical window when double-clicked). / 纯命令行工具，双击无图形窗口，普通用户请下载上方 `*-setup.exe`。
+
+          > **Windows SmartScreen Tip / 蓝框拦截提示**: On unsigned community builds, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info -> Run anyway** (**更多信息 -> 仍要运行**).
+          "@ | Set-Content -Path $notesFile -Encoding UTF8
+
           $releaseExists = $true
           try {
             gh release view $env:TAG_NAME | Out-Null
@@ -227,13 +239,14 @@ jobs:
 
           if (-not $releaseExists) {
             gh release create $env:TAG_NAME @assets `
-              --draft `
               --title "GoForLinux $($env:TAG_NAME)" `
-              --notes "Windows x86_64 NSIS/MSI installers, standalone portable executable, headless CLI (gfl.exe), and SHA-256 checksums."
+              --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { throw "gh release create failed with code $LASTEXITCODE" }
           } else {
             gh release upload $env:TAG_NAME @assets --clobber
             if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with code $LASTEXITCODE" }
+            gh release edit $env:TAG_NAME --draft=false --notes-file $notesFile
+            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with code $LASTEXITCODE" }
           }
 
       - name: Upload Windows artifacts

@@ -205,9 +205,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     return loadSavedPreferences();
   }, []);
 
-  const [uiLang, setUiLangState] = useState<UiLang>(
-    initialSaved?.uiLang ?? "en",
-  );
+  const [uiLang, setUiLangState] = useState<UiLang>(() => {
+    if (initialSaved?.uiLang) return initialSaved.uiLang;
+    if (typeof navigator !== "undefined") {
+      const lang = (navigator.language || "").toLowerCase();
+      if (lang.startsWith("zh")) return "zh-CN";
+    }
+    return "en";
+  });
   const uiLangTouchedRef = useRef<boolean>(Boolean(initialSaved?.uiLang));
   const regionTouchedRef = useRef<boolean>(Boolean(initialSaved?.localization));
   const distroTouchedRef = useRef<boolean>(Boolean(initialSaved?.distroId));
@@ -621,28 +626,34 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     let active = true;
 
-    void gflApi
-      .getCatalog()
-      .then((catRes) => {
-        if (!active) return;
-        setCatalog(catRes.catalog);
-        setCatalogSource(catRes.source);
-      })
-      .catch(() => {});
+    if (isTauri) {
+      void gflApi
+        .getHostPreflight()
+        .then((pf) => {
+          if (active) setHostPreflight(pf);
+        })
+        .catch(() => {});
 
-    void gflApi
-      .getHostPreflight()
-      .then((pf) => {
-        if (active) setHostPreflight(pf);
-      })
-      .catch(() => {});
-
-    void refreshUsbDisks(false);
-    void refreshIsoCache();
-    void refreshVentoyTargets(null);
+      void refreshUsbDisks(false);
+      void refreshIsoCache();
+      void refreshVentoyTargets(null);
+    }
 
     (async () => {
+      let activeCatalog: RemoteCatalog = BUNDLED_CATALOG;
+      try {
+        const catRes = await gflApi.getCatalog();
+        if (active) {
+          setCatalog(catRes.catalog);
+          setCatalogSource(catRes.source);
+        }
+        activeCatalog = catRes.catalog;
+      } catch {
+        activeCatalog = BUNDLED_CATALOG;
+      }
+
       let startupRecipe: GflRecipe | null = null;
+      let cameFromTauriStartupArg = false;
       if (
         typeof window !== "undefined" &&
         (window.location.hash.includes("r=") ||
@@ -654,8 +665,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         try {
           const imported = await gflApi
             .importRecipe(rawUrlToken)
-            .catch(() => decodeRecipeShareInput(rawUrlToken, BUNDLED_CATALOG));
-          startupRecipe = validateRecipe(imported, BUNDLED_CATALOG);
+            .catch(() => decodeRecipeShareInput(rawUrlToken, activeCatalog));
+          startupRecipe = validateRecipe(imported, activeCatalog);
         } catch {
           startupRecipe = null;
         }
@@ -664,7 +675,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         try {
           const fromCliOrProtocol = await gflApi.getStartupRecipe();
           if (fromCliOrProtocol) {
-            startupRecipe = validateRecipe(fromCliOrProtocol, BUNDLED_CATALOG);
+            startupRecipe = validateRecipe(fromCliOrProtocol, activeCatalog);
+            cameFromTauriStartupArg = true;
           }
         } catch {
           startupRecipe = null;
@@ -691,25 +703,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         setOutputState((prev) => ({ ...prev, mode: "virtual_usb_image" }));
       }
 
-      if (regionTouchedRef.current || distroTouchedRef.current) {
-        if (speedtestReqIdRef.current === 0) {
-          void runSpeedtestFor(
-            distroIdRef.current,
-            localization.region_profile,
-            localization.timezone,
-            proxy,
-          );
-        }
-        return;
-      }
-
-      let effectiveDistroId = distroIdRef.current;
-      let effectiveRegion: RegionProfile = hostRes.region_profile;
-      const effectiveTimezone = hostRes.timezone;
-
+      // Explicit deep-link (`goforlinux://recipe?r=...`), CLI `.gfl.json` arg, or `#r=` URL
+      // MUST override any previously saved localStorage preferences on cold start!
       if (startupRecipe) {
-        effectiveDistroId = startupRecipe.distro_id;
-        effectiveRegion = startupRecipe.region_profile;
+        if (cameFromTauriStartupArg) {
+          void gflApi.ackStartupRecipe().catch(() => {});
+        }
+        regionTouchedRef.current = true;
+        distroTouchedRef.current = true;
         distroIdRef.current = startupRecipe.distro_id;
         setDistroIdState(startupRecipe.distro_id);
         setOutputPaths(defaultOutputPathsForDistro(startupRecipe.distro_id));
@@ -729,7 +730,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           startupRecipe.software,
           startupRecipe.experience.gaming_ready,
           startupRecipe.region_profile,
-          BUNDLED_CATALOG,
+          activeCatalog,
         );
         setExperienceState({
           ...startupRecipe.experience,
@@ -742,23 +743,46 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           buildRecipeBanner(
             startupRecipe,
             materialized.software,
-            BUNDLED_CATALOG,
+            activeCatalog,
           ),
         );
-      } else {
-        setLocalizationState({
-          locale: hostRes.posix_locale,
-          timezone: hostRes.timezone,
-          keyboard_layout: hostRes.keyboard_layout,
-          keyboard_variant: hostRes.keyboard_variant,
-          region_profile: hostRes.region_profile,
-        });
-        setExperienceState((prev) => ({
-          ...prev,
-          ime_preset: defaultImeForRegion(hostRes.region_profile),
-          cjk_font_tuning: hostRes.region_profile !== "global",
-        }));
+        void runSpeedtestFor(
+          startupRecipe.distro_id,
+          startupRecipe.region_profile,
+          hostRes.timezone,
+          proxy,
+        );
+        return;
       }
+
+      if (regionTouchedRef.current || distroTouchedRef.current) {
+        if (speedtestReqIdRef.current === 0) {
+          void runSpeedtestFor(
+            distroIdRef.current,
+            localization.region_profile,
+            localization.timezone,
+            proxy,
+          );
+        }
+        return;
+      }
+
+      const effectiveDistroId = distroIdRef.current;
+      const effectiveRegion: RegionProfile = hostRes.region_profile;
+      const effectiveTimezone = hostRes.timezone;
+
+      setLocalizationState({
+        locale: hostRes.posix_locale,
+        timezone: hostRes.timezone,
+        keyboard_layout: hostRes.keyboard_layout,
+        keyboard_variant: hostRes.keyboard_variant,
+        region_profile: hostRes.region_profile,
+      });
+      setExperienceState((prev) => ({
+        ...prev,
+        ime_preset: defaultImeForRegion(hostRes.region_profile),
+        cjk_font_tuning: hostRes.region_profile !== "global",
+      }));
 
       if (speedtestReqIdRef.current === 0) {
         void runSpeedtestFor(
@@ -1435,7 +1459,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const readiness = useMemo(() => {
     const v = t.step2.validation;
     const rm = t.flashExtras.readinessMsgs;
-    return evaluateWorkbenchReadiness(
+    const rawSummary = evaluateWorkbenchReadiness(
       {
         displayName,
         username,
@@ -1475,7 +1499,41 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         localIsoChecksumMismatch: rm.localIsoChecksumMismatch,
       },
     );
+    if (isTauri) {
+      return rawSummary;
+    }
+    // Web Workshop mode exports zero-secret recipes only: ignore local-only empty password
+    // and missing physical USB drive issues so web visitors are never nagged to type passwords online.
+    const webIssues = rawSummary.issues.filter(
+      (iss) =>
+        !(iss.field === "password" && iss.kind === "incomplete") &&
+        iss.field !== "output.target_disk_id",
+    );
+    const webStatus: Record<
+      WorkbenchSection,
+      "ready" | "incomplete" | "error"
+    > = {
+      system: "ready",
+      account: "ready",
+      network: "ready",
+      apps: "ready",
+      flash: "ready",
+    };
+    for (const iss of webIssues) {
+      if (iss.kind === "invalid") {
+        webStatus[iss.section] = "error";
+      } else if (webStatus[iss.section] === "ready") {
+        webStatus[iss.section] = "incomplete";
+      }
+    }
+    return {
+      ...rawSummary,
+      issues: webIssues,
+      sectionStatus: webStatus,
+      canBuild: webIssues.length === 0,
+    };
   }, [
+    isTauri,
     copyIsoToVentoy,
     displayName,
     hostname,

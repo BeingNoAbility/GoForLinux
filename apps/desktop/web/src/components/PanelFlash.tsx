@@ -3,6 +3,9 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Copy,
+  Download,
+  Terminal,
   ChevronDown,
   ChevronUp,
   Disc,
@@ -24,7 +27,18 @@ import {
 } from "lucide-react";
 import type { Dictionary } from "../i18n/en";
 import { gflApi } from "../lib/ipc";
-import { buildOfflineCheatSheetText, renderQrSvgPath } from "../lib/qrSvg";
+import {
+  buildOfflineCheatSheetText,
+  getInstallerDiskStepGuidance,
+  renderQrSvgPath,
+} from "../lib/qrSvg";
+import {
+  buildCliInitSnippet,
+  encodeRecipeDeepLink,
+  encodeRecipeShareHash,
+  serializeRecipeJson,
+} from "../lib/recipe";
+import { copyTextToClipboard, makeSafeRecipeFilename } from "./RecipeModal";
 import {
   useBuildPipeline,
   useDiagnostics,
@@ -244,6 +258,10 @@ export function PanelFlash() {
     setIncludeLiveEntry,
     username,
     hostname,
+    localization,
+    experience,
+    software,
+    activeRecipeBanner,
     output,
     setOutput,
     outputPath,
@@ -300,6 +318,9 @@ export function PanelFlash() {
   const [showEventLog, setShowEventLog] = useState(false);
   const [showAdvisories, setShowAdvisories] = useState(true);
   const [diskMgmtError, setDiskMgmtError] = useState<string | null>(null);
+  const [webCopiedKind, setWebCopiedKind] = useState<
+    "pcDownload" | "mobileLink" | "link" | "cli" | null
+  >(null);
 
   const needsIso =
     output.mode === "usb_uefi" ||
@@ -428,6 +449,15 @@ export function PanelFlash() {
     }
   };
 
+  const handleOpenPowerCfg = async () => {
+    setDiskMgmtError(null);
+    try {
+      await gflApi.openPowerOptions();
+    } catch (err: unknown) {
+      setDiskMgmtError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handlePrimaryStartClick = () => {
     if (isBusy) return;
     if (!readiness.canBuild) {
@@ -490,6 +520,7 @@ export function PanelFlash() {
   const cheatSheetQr = useMemo(() => {
     if (!buildResult) return null;
     const text = buildOfflineCheatSheetText({
+      distroId,
       distroName: currentDistro?.name ?? distroId,
       username: username.trim() || "linux",
       hostname: hostname.trim() || "linux-pc",
@@ -526,6 +557,23 @@ export function PanelFlash() {
         </p>
       </div>
 
+      {!isTauri ? (
+        <WebWorkshopHandoffPanel
+          distroId={distroId}
+          distroName={currentDistro?.name ?? distroId}
+          includeLiveEntry={includeLiveEntry}
+          setIncludeLiveEntry={setIncludeLiveEntry}
+          regionProfile={localization.region_profile}
+          experience={experience}
+          software={software}
+          recipeTitle={activeRecipeBanner?.title}
+          username={username}
+          webCopiedKind={webCopiedKind}
+          setWebCopiedKind={setWebCopiedKind}
+          t={t}
+        />
+      ) : (
+        <>
       {/* Pre-Build Readiness Checklist with 1-Click Focus Jump */}
       <section className="rounded-lg bg-surface-2 border border-white/[0.08] px-3.5 py-2.5 space-y-2">
         <div className="flex items-center justify-between gap-2 text-xs">
@@ -694,7 +742,12 @@ export function PanelFlash() {
                 const isBlocker = adv.severity === "blocker";
                 const showDiskMgmtBtn =
                   adv.code === "low_unallocated_disk_space" &&
-                  (hostInfo?.supports_usb_flashing || !isTauri);
+                  isTauri &&
+                  Boolean(hostInfo?.supports_usb_flashing);
+                const showPowerCfgBtn =
+                  adv.code === "fast_startup_enabled" &&
+                  isTauri &&
+                  Boolean(hostInfo?.supports_usb_flashing);
 
                 return (
                   <div
@@ -723,6 +776,16 @@ export function PanelFlash() {
                         >
                           <ExternalLink className="w-3 h-3" />
                           <span>{t.flashExtras.openDiskMgmtBtn}</span>
+                        </button>
+                      )}
+                      {showPowerCfgBtn && (
+                        <button
+                          type="button"
+                          onClick={() => void handleOpenPowerCfg()}
+                          className="h-7 px-2.5 rounded bg-surface-3 hover:bg-[#1e222a] border border-amber-400/35 text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>{t.flashExtras.openPowerCfgBtn}</span>
                         </button>
                       )}
                     </div>
@@ -894,7 +957,7 @@ export function PanelFlash() {
 
               {output.iso_source.kind === "local" && (
                 <div className="space-y-2 pt-1">
-                  <div className="flex gap-2">
+                  <div className="flex flex-col sm:flex-row gap-2">
                     <input
                       id="gfl-input-local-iso"
                       type="text"
@@ -1317,7 +1380,7 @@ export function PanelFlash() {
       {/* Signature Moment #1B: 5-Stage Pipeline Telemetry Console */}
       <section className="rounded-lg bg-surface-3 border border-white/[0.09] p-4 space-y-3.5">
         {/* 5-Stage Pipeline Stepper */}
-        <div className="grid grid-cols-5 gap-1.5">
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
           {stages.map((label, idx) => {
             const done = activeStageIdx > idx;
             const current = activeStageIdx === idx;
@@ -1372,7 +1435,7 @@ export function PanelFlash() {
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto sm:shrink-0">
             {pipelineEvents.length > 0 && (
               <button
                 type="button"
@@ -1572,10 +1635,12 @@ export function PanelFlash() {
                       <div className="text-[10px] text-zinc-400">
                         {t.flashExtras.cheatSheetDiskTipLabel}
                       </div>
-                      <div className="text-zinc-200 truncate">
-                        {isArmed
-                          ? t.flashExtras.cheatSheetDiskTipWipe
-                          : t.flashExtras.cheatSheetDiskTipSafe}
+                      <div className="text-zinc-200 leading-snug break-words">
+                        {getInstallerDiskStepGuidance(
+                          distroId,
+                          safetyMode,
+                          uiLang,
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1585,6 +1650,9 @@ export function PanelFlash() {
           </div>
         )}
       </section>
+
+        </>
+      )}
 
       {/* Physical USB Erase Confirmation Modal */}
       {usbEraseModalOpen && selectedUsbDisk && (
@@ -1783,6 +1851,250 @@ export function PanelFlash() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+
+function WebWorkshopHandoffPanel({
+  distroId,
+  distroName,
+  includeLiveEntry,
+  setIncludeLiveEntry,
+  regionProfile,
+  experience,
+  software,
+  recipeTitle,
+  username,
+  webCopiedKind,
+  setWebCopiedKind,
+  t,
+}: {
+  distroId: string;
+  distroName: string;
+  includeLiveEntry: boolean;
+  setIncludeLiveEntry: (v: boolean) => void;
+  regionProfile: import("../types/gfl").RegionProfile;
+  experience: import("../types/gfl").ExperienceConfig;
+  software: import("../types/gfl").SoftwareSelection;
+  recipeTitle?: string;
+  username: string;
+  webCopiedKind: "pcDownload" | "mobileLink" | "link" | "cli" | null;
+  setWebCopiedKind: (
+    v: "pcDownload" | "mobileLink" | "link" | "cli" | null,
+  ) => void;
+  t: Dictionary;
+}) {
+  const recipe = {
+    schema_version: 1,
+    ...(recipeTitle ? { name: recipeTitle } : {}),
+    distro_id: distroId,
+    include_live_entry: includeLiveEntry,
+    region_profile: regionProfile,
+    experience,
+    software,
+  };
+  const shareHash = encodeRecipeShareHash(recipe);
+  const shareUrl =
+    typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol)
+      ? `${window.location.origin}${window.location.pathname}${shareHash}`
+      : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
+  const deepLink = encodeRecipeDeepLink(recipe);
+  const cliSnippet = buildCliInitSnippet(shareUrl, username);
+
+  const handleDownloadRecipeJson = () => {
+    if (typeof document === "undefined") return;
+    const json = serializeRecipeJson(recipe);
+    const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = makeSafeRecipeFilename(recipeTitle ?? "", distroId);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  return (
+    <div className="space-y-4">
+      {/* Safe Disk Policy Summary (Always enforced on shared recipes) */}
+      <section className="rounded-lg p-3.5 border bg-surface-2 border-emerald-500/30 space-y-2.5">
+        <div className="flex items-start gap-2.5">
+          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="space-y-1 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                {t.flashExtras.armingSafeBadge}
+              </span>
+              <span className="text-[13px] font-semibold text-zinc-100">
+                {t.step4.safeModeTitle}
+              </span>
+            </div>
+            <p className="text-xs text-zinc-300 leading-relaxed">
+              {t.flashExtras.armingSafeSummary}
+            </p>
+          </div>
+        </div>
+
+        <div className="pt-2 border-t border-white/[0.07]">
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={includeLiveEntry}
+            onClick={() => setIncludeLiveEntry(!includeLiveEntry)}
+            className="text-left inline-flex items-start gap-2 text-xs text-zinc-300 cursor-pointer"
+          >
+            <span
+              className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                includeLiveEntry
+                  ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                  : "bg-surface-3 border-zinc-600 text-transparent"
+              }`}
+            >
+              <Check className="w-3 h-3 stroke-[2.75]" />
+            </span>
+            <span className="leading-snug">{t.step4.includeLive}</span>
+          </button>
+        </div>
+      </section>
+
+      {/* Honest Device-Aware Web Recipe Handoff Card */}
+      <section className="rounded-lg bg-surface-2 border border-emerald-500/40 p-4 sm:p-5 space-y-4">
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <Rocket className="w-4 h-4 text-emerald-400 shrink-0" />
+            <h2 className="text-[14.5px] font-semibold text-zinc-100">
+              {t.flashExtras.webHandoffTitle}
+            </h2>
+          </div>
+          <p className="text-xs text-zinc-300 leading-relaxed">
+            {t.flashExtras.webHandoffBody}
+          </p>
+        </div>
+
+        {/* Mobile Primary CTA (< md) */}
+        <div className="md:hidden">
+          <button
+            type="button"
+            onClick={() => {
+              void copyTextToClipboard(shareUrl);
+              setWebCopiedKind("mobileLink");
+              window.setTimeout(() => setWebCopiedKind(null), 2400);
+            }}
+            className="w-full h-10 px-4 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs inline-flex items-center justify-center gap-2 transition cursor-pointer"
+          >
+            {webCopiedKind === "mobileLink" ? (
+              <>
+                <Check className="w-4 h-4 shrink-0" />
+                <span>{t.flashExtras.webMobileCopiedLink}</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-4 h-4 shrink-0" />
+                <span>{t.flashExtras.webMobileCopyLinkBtn}</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        {/* Desktop Primary CTA (>= md) */}
+        <div className="hidden md:flex flex-wrap items-center gap-2.5">
+          <a
+            href="https://github.com/BeingNoAbility/GoForLinux/releases/latest"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={() => {
+              void copyTextToClipboard(shareUrl);
+              setWebCopiedKind("pcDownload");
+              window.setTimeout(() => setWebCopiedKind(null), 2800);
+            }}
+            className="h-10 px-4 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-[13px] inline-flex items-center gap-2 transition"
+          >
+            {webCopiedKind === "pcDownload" ? (
+              <>
+                <Check className="w-4 h-4" />
+                <span>{t.flashExtras.webCopiedAndDownloading}</span>
+              </>
+            ) : (
+              <>
+                <Download className="w-4 h-4" />
+                <span>{t.flashExtras.webCopyAndDownloadBtn}</span>
+              </>
+            )}
+          </a>
+
+          <a
+            href={deepLink}
+            className="h-10 px-3.5 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.12] text-zinc-100 font-medium text-xs inline-flex items-center gap-1.5 transition"
+          >
+            <Rocket className="w-3.5 h-3.5 text-emerald-400" />
+            <span>{t.recipes.openInDesktopBtn}</span>
+          </a>
+        </div>
+
+        {/* Universal Secondary Export Actions (.gfl.json / #r= Link / Headless CLI) */}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleDownloadRecipeJson}
+            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5 text-emerald-400" />
+            <span>
+              {t.recipes.downloadJson} ({distroName.split(" ")[0]})
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void copyTextToClipboard(shareUrl);
+              setWebCopiedKind("link");
+              window.setTimeout(() => setWebCopiedKind(null), 2000);
+            }}
+            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
+          >
+            {webCopiedKind === "link" ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{t.recipes.copiedShareLink}</span>
+              </>
+            ) : (
+              <>
+                <Copy className="w-3.5 h-3.5 text-zinc-400" />
+                <span>{t.recipes.copyShareLink}</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void copyTextToClipboard(cliSnippet);
+              setWebCopiedKind("cli");
+              window.setTimeout(() => setWebCopiedKind(null), 2000);
+            }}
+            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
+          >
+            {webCopiedKind === "cli" ? (
+              <>
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                <span>{t.recipes.copiedCliCmd}</span>
+              </>
+            ) : (
+              <>
+                <Terminal className="w-3.5 h-3.5 text-zinc-400" />
+                <span>{t.recipes.copyCliCmd}</span>
+              </>
+            )}
+          </button>
+        </div>
+
+        <p className="text-[11.5px] text-zinc-400 leading-relaxed pt-2 border-t border-white/[0.07] select-text">
+          {t.flashExtras.webDownloadGuideNote}
+        </p>
+      </section>
     </div>
   );
 }

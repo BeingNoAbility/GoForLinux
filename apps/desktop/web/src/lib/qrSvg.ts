@@ -1,5 +1,5 @@
 /**
- * Zero-dependency ISO/IEC 18004 QR Code Matrix & SVG Path encoder (Versions 1..10, ECC Level L,
+ * Zero-dependency ISO/IEC 18004 QR Code Matrix & SVG Path encoder (Versions 1..14, ECC Level L,
  * Byte mode UTF-8) + Zero-Secret Offline Boot Cheat-Sheet text formatter.
  */
 
@@ -115,6 +115,46 @@ const VERSION_SPECS_L: VersionSpecL[] = [
     group2DataCodewords: 69,
     alignmentCenters: [6, 28, 50],
   },
+  {
+    version: 11,
+    totalDataCodewords: 324,
+    ecCodewordsPerBlock: 20,
+    group1Blocks: 4,
+    group1DataCodewords: 81,
+    group2Blocks: 0,
+    group2DataCodewords: 0,
+    alignmentCenters: [6, 30, 54],
+  },
+  {
+    version: 12,
+    totalDataCodewords: 370,
+    ecCodewordsPerBlock: 24,
+    group1Blocks: 2,
+    group1DataCodewords: 92,
+    group2Blocks: 2,
+    group2DataCodewords: 93,
+    alignmentCenters: [6, 32, 58],
+  },
+  {
+    version: 13,
+    totalDataCodewords: 428,
+    ecCodewordsPerBlock: 26,
+    group1Blocks: 4,
+    group1DataCodewords: 107,
+    group2Blocks: 0,
+    group2DataCodewords: 0,
+    alignmentCenters: [6, 34, 62],
+  },
+  {
+    version: 14,
+    totalDataCodewords: 461,
+    ecCodewordsPerBlock: 30,
+    group1Blocks: 3,
+    group1DataCodewords: 115,
+    group2Blocks: 1,
+    group2DataCodewords: 116,
+    alignmentCenters: [6, 26, 46, 66],
+  },
 ];
 
 const GF_EXP = new Uint8Array(512);
@@ -174,7 +214,6 @@ function pushBits(bits: number[], val: number, len: number): void {
 }
 
 function computeFormatBitsL(mask: number): number {
-  // ECC Level L = 0b01; 5-bit format data = (0b01 << 3) | mask
   const data = (0b01 << 3) | (mask & 0b111);
   let rem = data << 10;
   for (let i = 14; i >= 10; i--) {
@@ -269,8 +308,12 @@ export function encodeQrMatrix(text: string): boolean[][] {
     return rawBytes.length <= maxBytes;
   });
   if (!spec) {
-    // Truncate gracefully at UTF-8 char boundary if text exceeds Version 10 capacity (271 bytes).
-    return encodeQrMatrix(text.slice(0, 220));
+    // Truncate gracefully by codepoint until UTF-8 byte length fits Version 14 (<= 458 bytes).
+    let trimmed = text;
+    while (new TextEncoder().encode(trimmed).length > 455 && trimmed.length > 0) {
+      trimmed = trimmed.slice(0, -4);
+    }
+    return encodeQrMatrix(trimmed);
   }
 
   const countBits = spec.version <= 9 ? 8 : 16;
@@ -384,7 +427,6 @@ export function encodeQrMatrix(text: string): boolean[][] {
     }
   }
 
-  // Reserve format info bits & dark module
   for (let i = 0; i <= 8; i++) {
     if (i !== 6) {
       setFunc(8, i, false);
@@ -395,7 +437,7 @@ export function encodeQrMatrix(text: string): boolean[][] {
     setFunc(8, size - 1 - i, false);
     setFunc(size - 1 - i, 8, false);
   }
-  setFunc(size - 8, 8, true); // Dark module
+  setFunc(size - 8, 8, true);
 
   if (spec.version >= 7) {
     const vbits = computeVersionBits(spec.version);
@@ -490,6 +532,7 @@ export function renderQrSvgPath(text: string): {
 }
 
 export interface OfflineCheatSheetParams {
+  distroId?: string;
   distroName: string;
   username: string;
   hostname: string;
@@ -500,6 +543,31 @@ export interface OfflineCheatSheetParams {
 }
 
 /**
+ * Return exact installer disk-picker wording for Ubuntu Subiquity vs Fedora Anaconda Live
+ * so dual-boot newcomers never pick "Erase disk" / "Delete all" by mistake.
+ */
+export function getInstallerDiskStepGuidance(
+  distroIdOrName: string,
+  safetyMode: "interactive_storage" | "full_wipe_unattended",
+  uiLang: "en" | "zh-CN",
+): string {
+  if (safetyMode === "full_wipe_unattended") {
+    return uiLang === "zh-CN"
+      ? "单硬盘自动清盘安装（多盘自动退回手动选盘）"
+      : "Unattended single-disk wipe (multi-disk pauses)";
+  }
+  const isFedora = distroIdOrName.toLowerCase().includes("fedora");
+  if (uiLang === "zh-CN") {
+    return isFedora
+      ? "勾内置SSD+选Automatic(勿点释放空间!)"
+      : "选 Install Ubuntu alongside Windows Boot Manager";
+  }
+  return isFedora
+    ? "Select internal SSD + Automatic (uses free space)"
+    : "Pick 'Install Ubuntu alongside Windows Boot Manager'";
+}
+
+/**
  * Build a compact, 100% secret-free offline plain-text cheat-sheet encoded into the local QR code.
  * Never includes passwords, Wi-Fi keys, or proxy credentials.
  */
@@ -507,14 +575,20 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
   const keyHint = p.bootHotkey
     ? `${p.oemBrand ? `${p.oemBrand}: ` : ""}${p.bootHotkey}`
     : "F12 / F11 / F8 / F9 / Esc";
+  const diskStep = getInstallerDiskStepGuidance(
+    p.distroId ?? p.distroName,
+    p.safetyMode,
+    p.uiLang,
+  );
   if (p.uiLang === "zh-CN") {
     return [
-      `[GoForLinux 装机小抄]`,
+      `[GoForLinux 装机卡]`,
       `系统: ${p.distroName}`,
-      `启动键: ${keyHint} (或 Win按住Shift点重启)`,
+      `热键: ${keyHint} (或Win按Shift重启)`,
       `菜单: ${p.safetyMode === "full_wipe_unattended" ? "Full Unattended Wipe" : "Safe Preconfigured Install"}`,
+      `选盘: ${diskStep}`,
       `账号: ${p.username}@${p.hostname}`,
-      `提示: Windows若弹出"需要格式化"请点取消!`,
+      `防坑: Win若弹"格式化"务必点取消!`,
     ].join("\n");
   }
   return [
@@ -522,6 +596,7 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
     `OS: ${p.distroName}`,
     `Boot Key: ${keyHint} (or Shift+Restart)`,
     `Menu: ${p.safetyMode === "full_wipe_unattended" ? "Full Unattended Wipe" : "Safe Preconfigured Install"}`,
+    `Disk: ${diskStep}`,
     `User: ${p.username}@${p.hostname}`,
     `Tip: Dismiss any Windows "Format disk" popup!`,
   ].join("\n");
