@@ -24,9 +24,9 @@ use gfl_schema::{
     region_tags,
 };
 use gfl_usb::{
-    UsbLayout, analyze, build_virtual_usb, check_layout, export_ventoy_bundle_with_options,
-    export_vm_seed_iso, normalize_ventoy_image_path, preflight_iso, scan_ventoy_dir_isos,
-    select_usb_layout,
+    UsbLayout, analyze, build_virtual_usb, check_layout, export_ventoy_bundle_with_mode,
+    export_vm_seed_iso, list_ventoy_templates_for_images, normalize_ventoy_image_path,
+    preflight_iso, scan_ventoy_dir_isos, select_usb_layout,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -123,6 +123,7 @@ pub struct VentoyTargetCandidate {
     pub free_bytes: u64,
     pub total_bytes: u64,
     pub matching_isos: Vec<String>,
+    pub existing_templates: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -149,6 +150,9 @@ pub struct BuildRequest {
     /// Optional: also copy the verified official ISO onto the Ventoy stick if not already present.
     #[serde(default)]
     pub copy_iso_to_ventoy: bool,
+    /// Optional: replace existing Ventoy `auto_install` templates for the target ISO instead of appending.
+    #[serde(default)]
+    pub replace_ventoy_templates: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -648,12 +652,20 @@ pub async fn scan_ventoy_targets(
             .map(|vol| {
                 let matching_isos =
                     scan_ventoy_dir_isos(&vol.root_path, &distro_id, &expected_filename);
+                let mut probe_imgs = matching_isos.clone();
+                if !expected_filename.is_empty() {
+                    probe_imgs.push(format!("/{expected_filename}"));
+                    probe_imgs.push(format!("/ISO/{expected_filename}"));
+                }
+                let existing_templates =
+                    list_ventoy_templates_for_images(&vol.root_path, &distro_id, &probe_imgs);
                 VentoyTargetCandidate {
                     root_path: vol.root_path.to_string_lossy().into_owned(),
                     volume_label: vol.volume_label,
                     free_bytes: vol.free_bytes,
                     total_bytes: vol.total_bytes,
                     matching_isos,
+                    existing_templates,
                 }
             })
             .collect()
@@ -1290,9 +1302,13 @@ pub async fn execute_build(
             )
             .await?;
             verified_sha = sha;
-            let rel_target = custom_ventoy_image
-                .clone()
-                .unwrap_or_else(|| format!("/{}", spec.iso.filename));
+            let rel_target = custom_ventoy_image.clone().unwrap_or_else(|| {
+                if out_dir.join(&spec.iso.filename).is_file() {
+                    format!("/{}", spec.iso.filename)
+                } else {
+                    format!("/ISO/{}", spec.iso.filename)
+                }
+            });
             custom_ventoy_image = Some(rel_target.clone());
             let dest_iso = rel_target
                 .trim_start_matches('/')
@@ -1325,8 +1341,14 @@ pub async fn execute_build(
         let p_clone = payload.clone();
         let out_clone = out_dir.clone();
         let img_override = custom_ventoy_image.clone();
+        let replace_tpls = request.replace_ventoy_templates;
         let written = tokio::task::spawn_blocking(move || {
-            export_ventoy_bundle_with_options(&p_clone, &out_clone, img_override.as_deref())
+            export_ventoy_bundle_with_mode(
+                &p_clone,
+                &out_clone,
+                img_override.as_deref(),
+                replace_tpls,
+            )
         })
         .await
         .map_err(|e| e.to_string())?
