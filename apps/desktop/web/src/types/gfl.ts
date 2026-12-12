@@ -180,6 +180,7 @@ export interface ExperienceConfig {
   windows_like_desktop: boolean;
   dev_toolchain?: boolean;
   container_runtime?: ContainerRuntime;
+  dotfiles_repo?: string | null;
 }
 
 export interface SoftwareSelection {
@@ -197,6 +198,7 @@ export interface OutputConfig {
   mode: OutputMode;
   iso_source: IsoSource;
   target_disk_id: string | null;
+  bundle_offline_packages?: boolean;
 }
 
 export interface UserIntent {
@@ -418,6 +420,14 @@ export type PipelineEvent =
   | { phase: "verifying_checksum"; path: string }
   | { phase: "checksum_verified"; sha256: string }
   | { phase: "generating_payload"; adapter_id: string }
+  | {
+      phase: "downloading_offline_packages";
+      label: string;
+      item_index: number;
+      item_total: number;
+      downloaded_bytes: number;
+      total_bytes: number;
+    }
   | { phase: "formatting_usb"; disk_id: string }
   | {
       phase: "writing_files";

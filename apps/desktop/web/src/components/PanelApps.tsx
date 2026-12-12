@@ -19,6 +19,7 @@ import {
   deriveMonogram,
   mapCuratedCategoryToUnified,
   mapFlathubCategoryToUnified,
+  resolveSeedText,
   type UnifiedAppCategory,
 } from "../data/presetFlatpakSeeds";
 import { pickI18n } from "../i18n";
@@ -144,11 +145,11 @@ export function PanelApps() {
   const getMemberLabel = (kind: "curated" | "flatpak", id: string): string => {
     if (kind === "curated") {
       const meta = CURATED_NATIVE_META[id];
-      if (meta) return meta.shortName[uiLang];
+      if (meta) return resolveSeedText(meta.shortName, uiLang);
       return catalog?.curated_apps.find((a) => a.id === id)?.name ?? id;
     }
     const seed = PRESET_FLATPAK_SEEDS[id];
-    if (seed) return seed.shortName[uiLang];
+    if (seed) return resolveSeedText(seed.shortName, uiLang, seed.name);
     return knownFlatpaks[id]?.name ?? id;
   };
 
@@ -203,8 +204,11 @@ export function PanelApps() {
         candidateFlatpaks.push(
           hydrated ?? {
             app_id: seed.app_id,
-            name: uiLang === "zh-CN" ? seed.shortName["zh-CN"] : seed.name,
-            summary: seed.summary[uiLang],
+            name:
+              uiLang === "en"
+                ? seed.name
+                : resolveSeedText(seed.shortName, uiLang, seed.name),
+            summary: resolveSeedText(seed.summary, uiLang, seed.summary.en),
             icon_url: null,
             category: seed.flathubCategory,
             developer: seed.developer,
@@ -220,11 +224,13 @@ export function PanelApps() {
 
       const seed = PRESET_FLATPAK_SEEDS[card.app_id];
       const displayName =
-        seed && uiLang === "zh-CN" && !card.icon_url
-          ? seed.shortName["zh-CN"]
+        seed && uiLang !== "en" && !card.icon_url
+          ? resolveSeedText(seed.shortName, uiLang, card.name)
           : card.name;
       const displaySummary =
-        seed && uiLang === "zh-CN" ? seed.summary["zh-CN"] : card.summary;
+        seed && uiLang !== "en"
+          ? resolveSeedText(seed.summary, uiLang, card.summary)
+          : card.summary;
       const cat = mapFlathubCategoryToUnified(card.app_id, card.category);
       const matchesQuery =
         !q ||
