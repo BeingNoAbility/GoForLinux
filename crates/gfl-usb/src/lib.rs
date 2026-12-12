@@ -7,6 +7,9 @@
 //!   ISO 9660 Level 3 + Rock Ridge `GOFORLINUX` data partition when any file is `>= 4 GiB`)
 //!   directly into any `Read + Write + Seek` block device or image file through
 //!   [`AlignedSectorDevice`].
+//! - [`restore_usb_device`]: reclaim 100% of a USB drive's capacity as a single clean GPT
+//!   partition (`FAT32` up to `32,000 MiB`, or pure-Rust Microsoft `exFAT` above `32,000 MiB`)
+//!   with zero external `mkfs.vfat` / `mkfs.exfat` binary dependencies.
 //! - [`build_virtual_usb`]: build a complete GPT UEFI disk image in user space
 //!   (no root, no `mount`, no `mcopy`) — for QEMU/OVMF testing, CI and `dd`.
 //! - [`write_to_directory`]: populate an already mounted FAT32 volume (`< 4 GiB` ISOs only).
@@ -16,6 +19,7 @@
 //! The official, Microsoft-signed `shim`/`grub` binaries are copied byte-for-byte, so
 //! Secure Boot keeps working; only the plain-text `grub.cfg` is regenerated.
 
+pub mod exfat;
 pub mod exporters;
 pub mod fat32;
 pub mod gpt;
@@ -24,13 +28,14 @@ pub mod iso9660;
 pub mod target;
 
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use gfl_adapter::grub::{extract_prefix_dir, parse_original, render_grub_cfg};
 use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
 use thiserror::Error;
 
+pub use exfat::{ExfatGeometry, format_exfat, sanitize_exfat_label};
 pub use exporters::{
     export_ventoy_bundle, export_ventoy_bundle_with_mode, export_ventoy_bundle_with_options,
     export_vm_seed_iso, list_ventoy_templates_for_images, normalize_ventoy_image_path,
@@ -45,9 +50,21 @@ pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 pub const DUAL_ESP_LABEL: &str = "GFLBOOT";
 /// Byte size of Partition 1 (`96 MiB` >= 65,525 clusters @ 1 sector/cluster: valid FAT32!).
 pub const DUAL_ESP_BYTES: u64 = 96 * 1024 * 1024;
+/// Threshold (`32,000 MiB`) up to which [`restore_usb_device`] formats a single `FAT32` partition;
+/// drives larger than `32,000 MiB` are formatted as a single full-capacity `exFAT` partition.
+pub const MAX_RESTORE_FAT32_BYTES: u64 = 32_000 * 1024 * 1024;
 
 const MAX_ESP_BOOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ESP_BOOT_TOTAL_BYTES: u64 = 80 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreReport {
+    /// `"fat32"` (`<= 32,000 MiB`) or `"exfat"` (`> 32,000 MiB`).
+    pub filesystem: &'static str,
+    pub volume_label: String,
+    pub partition_first_lba: u64,
+    pub partition_bytes: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -906,6 +923,116 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
     Ok(report)
 }
 
+fn sanitize_fat32_restore_label(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_uppercase())
+        .take(11)
+        .collect();
+    if cleaned.is_empty() {
+        "USB_DRIVE".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Reclaim 100% of a physical USB drive or disk image as a single clean GPT Basic Data partition:
+/// - `FAT32` when `device_bytes <= 32,000 MiB` ([`MAX_RESTORE_FAT32_BYTES`])
+/// - Pure-Rust Microsoft `exFAT` when `device_bytes > 32,000 MiB`
+///
+/// Also scrubs stale `DualEspIso9660` (`96 MiB` Partition 1 + ISO 9660 PVD at `97 MiB` + `32 KiB`)
+/// filesystem signatures so `blkid` / `udevd` / Finder / Windows Mount Manager never see ghost
+/// dual-partition superblocks.
+pub fn restore_usb_device<D: Read + Write + Seek>(
+    dev: D,
+    device_bytes: u64,
+    sector_align: usize,
+    label: &str,
+) -> Result<RestoreReport, UsbError> {
+    let align = sector_align.max(512);
+    if !align.is_power_of_two() {
+        return Err(UsbError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("sector_align ({sector_align}) must be a power of two"),
+        )));
+    }
+    let usable_bytes = (device_bytes / align as u64) * (align as u64);
+    let mib = 1024 * 1024u64;
+    if usable_bytes < 64 * mib {
+        return Err(UsbError::Layout(format!(
+            "device size ({usable_bytes} bytes) is too small to restore"
+        )));
+    }
+
+    let use_exfat = usable_bytes > MAX_RESTORE_FAT32_BYTES;
+    let clean_label = if use_exfat {
+        sanitize_exfat_label(label)
+    } else {
+        sanitize_fat32_restore_label(label)
+    };
+
+    let mut aligned = AlignedSectorDevice::new(dev, usable_bytes, align)?;
+    let total_lbas = usable_bytes / gpt::LBA;
+    let part = gpt::single_partition(total_lbas, gpt::BASIC_DATA, &clean_label);
+    let seed = format!("gfl-restore:{clean_label}:{usable_bytes}");
+
+    // Clear LBA 34..2048 gap (between primary GPT entry array and Partition 1) so stale hybrid
+    // ISO9660 / MBR bootloaders at 32 KiB (LBA 64) are completely erased.
+    let pre_part_start = 34 * gpt::LBA;
+    let pre_part_end = part.first_lba * gpt::LBA;
+    if pre_part_end > pre_part_start {
+        let zeros = vec![0u8; (pre_part_end - pre_part_start) as usize];
+        aligned.seek(SeekFrom::Start(pre_part_start))?;
+        aligned.write_all(&zeros)?;
+    }
+
+    // Scrub potential prior `DualEspIso9660` Partition 2 ISO 9660 descriptors (`1 MiB + 96 MiB`).
+    let dual_p2_offset = mib + DUAL_ESP_BYTES;
+    let wipe_span = 128 * 1024u64;
+    if usable_bytes >= dual_p2_offset + wipe_span + mib {
+        let zeros = vec![0u8; wipe_span as usize];
+        aligned.seek(SeekFrom::Start(dual_p2_offset))?;
+        aligned.write_all(&zeros)?;
+    }
+
+    gpt::write_gpt(&mut aligned, total_lbas, std::slice::from_ref(&part), &seed)?;
+
+    let part_start_bytes = part.first_lba * gpt::LBA;
+    let part_bytes = (part.last_lba - part.first_lba + 1) * gpt::LBA;
+
+    let filesystem = if use_exfat {
+        let (_, lbl) = format_exfat(
+            &mut aligned,
+            part.first_lba,
+            part_bytes,
+            &clean_label,
+            &seed,
+        )?;
+        debug_assert_eq!(lbl, clean_label);
+        "exfat"
+    } else {
+        let builder = Fat32Builder::new(
+            &mut aligned,
+            part_start_bytes,
+            part_bytes,
+            &clean_label,
+            &seed,
+        )?;
+        builder.finish()?;
+        "fat32"
+    };
+
+    aligned.flush()?;
+    Ok(RestoreReport {
+        filesystem,
+        volume_label: clean_label,
+        partition_first_lba: part.first_lba,
+        partition_bytes: part_bytes,
+    })
+}
+
 /// Build a complete GPT UEFI disk image (`SingleFat32` or `DualEspIso9660`) without root privileges.
 pub fn build_virtual_usb(
     iso_path: &Path,
@@ -1117,8 +1244,6 @@ mod tests {
         let payload = dummy_payload();
         let analysis = dummy_analysis();
         let entries = vec![
-            // Appears before `EFI/` in directory order, with VFAT-prohibited characters:
-            // must be skipped cleanly without aborting!
             IsoEntry {
                 path: "boot/weird:dir".into(),
                 is_dir: true,
@@ -1189,5 +1314,120 @@ mod tests {
             .unwrap();
         assert_eq!(font_out, &blob[..6]);
         assert!(fs.root_dir().open_file("boot/trailing.").is_err());
+    }
+
+    #[test]
+    fn restores_usb_device_to_full_capacity_fat32_and_clears_dual_partition_signatures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img_path = tmp.path().join("usb-128mib.img");
+        let size = 128 * 1024 * 1024u64;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&img_path)
+            .unwrap();
+        file.set_len(size).unwrap();
+
+        // Plant fake stale ISO 9660 signatures at both LBA 64 (hybrid ISO) and 97 MiB + 32 KiB
+        // (DualEspIso9660 Partition 2 PVD) to ensure `restore_usb_device` scrubs both!
+        let dual_pvd_off = 1024 * 1024 + DUAL_ESP_BYTES + 32 * 1024;
+        file.seek(SeekFrom::Start(32 * 1024)).unwrap();
+        file.write_all(b"\x01CD001\x01").unwrap();
+        file.seek(SeekFrom::Start(dual_pvd_off)).unwrap();
+        file.write_all(b"\x01CD001\x01").unwrap();
+
+        let rep = restore_usb_device(&file, size, 4096, "my_usb!").unwrap();
+        assert_eq!(rep.filesystem, "fat32");
+        assert_eq!(rep.volume_label, "MY_USB");
+        assert_eq!(rep.partition_first_lba, 2048);
+        assert_eq!(rep.partition_bytes, 126 * 1024 * 1024);
+
+        // Both stale ISO 9660 signatures must be wiped to zero.
+        let mut check_sig = [0u8; 7];
+        file.seek(SeekFrom::Start(32 * 1024)).unwrap();
+        file.read_exact(&mut check_sig).unwrap();
+        assert_eq!(&check_sig, &[0u8; 7]);
+        file.seek(SeekFrom::Start(dual_pvd_off)).unwrap();
+        file.read_exact(&mut check_sig).unwrap();
+        assert_eq!(&check_sig, &[0u8; 7]);
+
+        // Verify GPT table via external `gpt` crate and mount FAT32 partition via `fatfs`.
+        let gpt_cfg = ::gpt::GptConfig::new().writable(false);
+        let disk = gpt_cfg.open(&img_path).unwrap();
+        assert_eq!(disk.partitions().len(), 1);
+        let p1 = disk.partitions().get(&1).unwrap();
+        assert_eq!(p1.first_lba, 2048);
+
+        let fs = fatfs::FileSystem::new(
+            PartitionSlice::new(&file, rep.partition_first_lba * 512, rep.partition_bytes),
+            fatfs::FsOptions::new(),
+        )
+        .unwrap();
+        let mut hello = fs.root_dir().create_file("RESTORED.TXT").unwrap();
+        hello.write_all(b"full capacity reclaimed").unwrap();
+        hello.flush().unwrap();
+    }
+
+    #[test]
+    fn restores_large_64gib_usb_device_to_spec_compliant_exfat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img_path = tmp.path().join("usb-64gib-sparse.img");
+        let size = 64 * 1024 * 1024 * 1024u64; // > 32,000 MiB -> exFAT (sparse file!)
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&img_path)
+            .unwrap();
+        file.set_len(size).unwrap();
+
+        let rep = restore_usb_device(&file, size, 4096, "USB_64G").unwrap();
+        assert_eq!(rep.filesystem, "exfat");
+        assert_eq!(rep.volume_label, "USB_64G");
+        assert_eq!(rep.partition_first_lba, 2048);
+
+        // 1. Validate GPT header & backup GPT on 64 GiB sparse image.
+        let gpt_cfg = ::gpt::GptConfig::new().writable(false);
+        let disk = gpt_cfg.open(&img_path).unwrap();
+        assert_eq!(disk.partitions().len(), 1);
+
+        // 2. Validate Main & Backup exFAT Boot Regions and Boot Checksum.
+        let part_off = rep.partition_first_lba * 512;
+        let mut main_boot = vec![0u8; 12 * 512];
+        let mut backup_boot = vec![0u8; 12 * 512];
+        file.seek(SeekFrom::Start(part_off)).unwrap();
+        file.read_exact(&mut main_boot).unwrap();
+        file.read_exact(&mut backup_boot).unwrap();
+        assert_eq!(
+            main_boot, backup_boot,
+            "main and backup exFAT boot regions must match"
+        );
+        assert_eq!(&main_boot[3..11], b"EXFAT   ");
+        assert_eq!(&main_boot[11..64], &[0u8; 53]);
+        assert_eq!(
+            u64::from_le_bytes(main_boot[64..72].try_into().unwrap()),
+            2048
+        );
+        let expected_boot_crc = exfat::compute_boot_checksum(&main_boot[0..11 * 512]);
+        for chunk in main_boot[11 * 512..12 * 512].as_chunks::<4>().0 {
+            assert_eq!(u32::from_le_bytes(*chunk), expected_boot_crc);
+        }
+
+        // 3. Validate Root Directory entries (`0x83` label, `0x81` bitmap, `0x82` up-case).
+        let heap_off = u32::from_le_bytes(main_boot[88..92].try_into().unwrap()) as u64;
+        let root_clu = u32::from_le_bytes(main_boot[96..100].try_into().unwrap()) as u64;
+        let spc = 1u64 << main_boot[109];
+        let root_byte_off = part_off + (heap_off + (root_clu - 2) * spc) * 512;
+        let mut root_entries = [0u8; 128];
+        file.seek(SeekFrom::Start(root_byte_off)).unwrap();
+        file.read_exact(&mut root_entries).unwrap();
+        assert_eq!(root_entries[0], 0x83); // Volume Label
+        assert_eq!(root_entries[1], 7); // "USB_64G".len()
+        assert_eq!(root_entries[32], 0x81); // Allocation Bitmap
+        assert_eq!(root_entries[64], 0x82); // Up-case Table
+        assert_eq!(root_entries[96], 0x00); // End-of-directory
     }
 }
