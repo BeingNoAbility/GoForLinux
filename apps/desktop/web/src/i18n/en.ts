@@ -1,6 +1,6 @@
 export const en = {
   brandSub: "Plain-English Linux Pre-Configured USB & VM Wizard",
-  demoBadge: "Browser Preview",
+  demoBadge: "Online Recipe Workshop",
   regionLabel: "Network Region",
   regions: {
     global: "Global (Default)",
@@ -30,6 +30,7 @@ export const en = {
     subtitles: {
       tweaksSuffix: "tweaks",
       passwordPending: "Password needed",
+      webLocalOnly: "Set locally on PC",
       accountReady: "Account ready",
       mirrorReady: "Mirrors ranked",
       mirrorDefault: "Official mirrors",
@@ -38,18 +39,22 @@ export const en = {
       appsUnit: "apps",
       appsClean: "Clean desktop",
       safeInstall: "Safe disk picker",
+      webExportReady: "Recipe ready to export",
       wipeArmed: "WIPE ARMED",
     },
     status: {
       readyToBuild: "All required checks passed",
+      webWorkshopReady: "Recipe ready — copy link or launch Desktop App to flash USB",
       pendingItems: "pending",
       errorItems: "needs fix",
       buildingLocked: "Media build active — configuration locked read-only",
       goToBuild: "Go to Build",
+      webGoToExport: "Export & Flash on PC",
       prevSection: "Previous",
       nextSection: "Continue",
       hardwareOk: "Host UEFI Ready",
       hardwareIssues: "advisories",
+      webWorkshopSidebarBadge: "Online Workshop · Zero Secrets",
       resetPrefs: "Reset",
       resetPrefsTitle: "Reset local preferences to defaults",
       collapseSidebar: "Collapse sidebar (Ctrl+\\)",
@@ -62,6 +67,8 @@ export const en = {
     sectionTitle: "Admin Account, Network Region & Localization",
     sectionSubtitle:
       "Your password is salted and hashed locally via SHA-512 ($6$) — plain-text passwords are never stored or transmitted.",
+    webPrivacyNotice:
+      "Web Workshop privacy guarantee: Account usernames, passwords, and SSH keys are entered locally inside the Desktop App when creating your USB — they are never included in #r= share links or .gfl.json recipes. You can still configure your Region, Language, and Keyboard below.",
     derivedSummaryLabel: "System Identity & Keyboard",
     editAdvanced: "Customize",
     collapseAdvanced: "Collapse",
@@ -82,6 +89,9 @@ export const en = {
     sectionTitle: "Pre-Seeded Wi-Fi, Mirror Speedtest & Proxy",
     sectionSubtitle:
       "All fields here are optional. Pre-seeding Wi-Fi lets your new Linux PC pull GPU drivers and apps automatically before first login.",
+    webMirrorNotice:
+      "Browsers cannot read your PC's saved Wi-Fi key or probe cross-origin mirrors directly. Shown below is the curated regional mirror chain for your selected Region Profile — real latency & throughput probing runs automatically in the Desktop App.",
+    mirrorPoolPreviewBadge: "Regional Mirror Pool",
   },
   bundleExtras: {
     stateAll: "All Selected",
@@ -93,6 +103,8 @@ export const en = {
     libraryTitle: "Unified Software Library",
     librarySubtitle:
       "Toggle any app card below or any chip inside a bundle above — selections stay deduplicated and synchronized in real time.",
+    nativeSteamTip:
+      "Tip: Prefer the verified native 'Steam' (DEB/RPM) card above over Flatpak Steam for seamless GPU driver, GameMode, and controller udev access.",
     manageQueue: "Manage List",
     collapseQueue: "Hide List",
     clearAll: "Clear All",
@@ -165,6 +177,7 @@ export const en = {
     cancellingBuildBtn: "Cancelling…",
     rawWriteLockHint: "Writing raw USB sectors — do not unplug",
     openDiskMgmtBtn: "Open Windows Disk Management (diskmgmt.msc)",
+    openPowerCfgBtn: "Open Power Options (powercfg.cpl)",
     unallocatedBadgePrefix: "Internal Unallocated:",
     bootHotkeyBadgePrefix: "Boot Menu:",
     antiFormatTitle: "Important: Dismiss any Windows 'You need to format the disk' popup!",
@@ -178,6 +191,15 @@ export const en = {
     cheatSheetDiskTipLabel: "Dual-Boot Disk Step",
     cheatSheetDiskTipSafe: "Confirm target disk / free unallocated space",
     cheatSheetDiskTipWipe: "Unattended single-disk wipe armed",
+    webHandoffTitle: "Your Setup Recipe Is Ready — Flash It on Your PC",
+    webHandoffBody:
+      "Web browsers run in a security sandbox and cannot scan motherboard UEFI state or write raw sectors to a physical USB stick. Carry this zero-secret recipe into the Desktop App (or headless CLI) in one click:",
+    webCopyAndDownloadBtn: "Copy Recipe & Download Windows App",
+    webCopiedAndDownloading: "Recipe Copied! Opening GitHub Release…",
+    webMobileCopyLinkBtn: "Copy Recipe Link (Send to Your PC)",
+    webMobileCopiedLink: "Link Copied! Send It to Your PC Browser",
+    webDownloadGuideNote:
+      "On the GitHub Releases page, download GoForLinux_*_x64-setup.exe (Graphical Wizard Installer) or GoForLinux-portable-x64.exe (gfl.exe is the command-line CLI). After launching the app, click 'Recipes & Share -> Paste from Clipboard' (or click 'Already Installed? Open App' below).",
   },
   previewExtras: {
     unsetPasswordBanner:
@@ -185,6 +207,9 @@ export const en = {
   },
   recipes: {
     button: "Recipes & Share",
+    galleryTitle: "1-Click Starter Recipes (Customizable)",
+    gallerySubtitle:
+      "Pick a ready-made persona build to pre-select distro, desktop optimizations, and apps — then tweak anything below.",
     bannerPrefix: "Recipe:",
     bannerMeta:
       "Safe Mode enforced · Account, password & Wi-Fi remain local",
@@ -208,6 +233,8 @@ export const en = {
     copyJson: "Copy JSON",
     copiedJson: "JSON Copied!",
     uploadFileBtn: "Open .gfl.json File...",
+    pasteClipboardBtn: "Paste from Clipboard",
+    clipboardEmptyError: "No #r= link or .gfl.json recipe found in clipboard.",
     importInputLabel:
       "Or paste a #r=... share link, URL, or .gfl.json content",
     importPlaceholder:
@@ -225,11 +252,11 @@ export const en = {
     copiedDeepLink: "App Link Copied!",
     copyCliCmd: "Copy CLI Command",
     copiedCliCmd: "CLI Copied!",
-    webHubBadge: "Web Recipe Preview",
+    webHubBadge: "Online Recipe Workshop",
     webHubSubtitle:
-      "Customize your Linux distro & apps online (zero secrets), then launch straight into the Windows app or export .gfl.json.",
-    openInDesktopBtn: "Open in Desktop App",
-    downloadWindowsBtn: "Download for Windows",
+      "Customize your Linux distro & apps online (zero secrets), then copy & download the Windows app or export .gfl.json.",
+    openInDesktopBtn: "Already Installed? Open App",
+    downloadWindowsBtn: "Copy Recipe & Download Windows App",
     close: "Close",
   },
   preflight: {
@@ -269,7 +296,7 @@ export const en = {
       fast_startup_enabled: {
         title: "Windows Fast Startup (Hybrid Hibernation) Is Enabled",
         detail:
-          "Before dual-booting alongside Windows, disable Fast Startup in Control Panel -> Power Options (or hold Shift while clicking Shut down) so Windows unlocks shared NTFS partitions and Wi-Fi/Bluetooth firmware.",
+          "Before dual-booting alongside Windows, disable Fast Startup in Control Panel -> Power Options -> 'Choose what the power buttons do' (or hold Shift while clicking Shut down) so Windows unlocks shared NTFS partitions and Wi-Fi/Bluetooth firmware.",
       },
       bit_locker_enabled: {
         title: "BitLocker Drive Encryption Is Active on C:",
@@ -284,7 +311,7 @@ export const en = {
       low_unallocated_disk_space: {
         title: "Less Than 25 GiB of Unallocated Space on Internal Disks",
         detail:
-          "If dual-booting on this PC, open Windows Disk Management (diskmgmt.msc) and shrink an unencrypted NTFS partition by 40–60 GiB first so the Linux installer has clean unallocated space (never resize BitLocker drives from outside Windows).",
+          "If dual-booting on this PC, open Windows Disk Management (diskmgmt.msc), right-click C: or D:, and 'Shrink Volume' by 50–80 GiB. IMPORTANT: Leave the freed black bar as 'Unallocated' — do NOT click 'New Simple Volume' or format it! (Never resize BitLocker drives from outside Windows.)",
       },
     },
   },

@@ -1,4 +1,4 @@
-import rawCatalog from "../../../../../catalog/catalog.v1.json";
+import rawCatalog from "../../../../../catalog/catalog.v1.json" with { type: "json" };
 import type {
   BuildRequest,
   BuildResult,
@@ -6,7 +6,6 @@ import type {
   FieldValidationError,
   FlathubAppCard,
   GflRecipe,
-  CachedIsoEntry,
   HostInfoResponse,
   HostPreflightReport,
   IsoCacheStatus,
@@ -22,18 +21,17 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
-  UsbLayout,
   UserIntent,
   VentoyTargetCandidate,
   WifiConfig,
   WifiImportOutcome,
-} from "../types/gfl";
+} from "../types/gfl.ts";
 import {
   encodeRecipeShareHash,
   importRecipeTextOrShare,
   serializeRecipeJson,
   validateRecipe,
-} from "./recipe";
+} from "./recipe.ts";
 import {
   RESERVED_USERNAMES,
   hasControlChars,
@@ -45,22 +43,9 @@ import {
   isValidUsernameFormat,
   isValidWpaPassphrase,
   utf8ByteLength,
-} from "./validation";
+} from "./validation.ts";
 
 const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
-const FOUR_GIB = 4 * 1024 * 1024 * 1024;
-const THIRTY_TWO_GIB = 32 * 1024 * 1024 * 1024;
-
-let mockCancelRequested = false;
-let mockCachedEntries: CachedIsoEntry[] = [
-  {
-    filename: BUNDLED_CATALOG.distros[0].iso.filename,
-    distro_id: BUNDLED_CATALOG.distros[0].id,
-    size_bytes: BUNDLED_CATALOG.distros[0].iso.size_bytes,
-    expected_bytes: BUNDLED_CATALOG.distros[0].iso.size_bytes,
-    is_partial: false,
-  },
-];
 
 const SAMPLE_FLATHUB_APPS: FlathubAppCard[] = [
   {
@@ -251,29 +236,22 @@ function mockRankPool(
   pool: MirrorPool,
   region: RegionProfile,
 ): MirrorSpeedReport {
-  const regionTags =
-    region === "global" ? ["global"] : [region, "global"];
+  const regionTags = region === "global" ? ["global"] : [region, "global"];
   const results = pool.mirrors
-    .map((m) => {
+    .map((m, idx) => {
       const matchesRegion =
         m.regions.includes(region) ||
         (region === "global" && m.regions.includes("global"));
-      const ttfb = matchesRegion
-        ? 24 + ((m.id.length * 7) % 35)
-        : 145 + ((m.id.length * 13) % 90);
-      const bw = matchesRegion
-        ? 46_000 - ((m.id.length * 1900) % 12_000)
-        : 11_500;
-      const score = Number(((bw / 1024) * 2.2 - ttfb * 0.12).toFixed(1));
+      const score = (matchesRegion ? 100 : 20) - idx;
       return {
         mirror_id: m.id,
         name: m.name,
         base_url: m.base_url,
         official: Boolean(m.official),
         reachable: true,
-        http_status: 206,
-        ttfb_ms: ttfb,
-        throughput_kbps: bw,
+        http_status: null,
+        ttfb_ms: null,
+        throughput_kbps: null,
         score,
         error: null,
       };
@@ -312,7 +290,7 @@ export const mockBridge = {
     const lower = navLang.toLowerCase();
     let region_profile: RegionProfile = "global";
     let posix_locale = "en_US.UTF-8";
-    if (lower === "zh-cn" || lower === "zh-hans-cn") {
+    if (lower === "zh-cn" || lower === "zh-hans-cn" || lower === "zh-hans") {
       region_profile = "cn";
       posix_locale = "zh_CN.UTF-8";
     } else if (lower.startsWith("ja")) {
@@ -329,172 +307,63 @@ export const mockBridge = {
       keyboard_layout: "us",
       keyboard_variant: null,
       region_profile,
-      host_os: "browser-preview",
-      supports_usb_flashing: true,
-      supports_wifi_import: true,
+      host_os: "browser-workshop",
+      supports_usb_flashing: false,
+      supports_wifi_import: false,
     };
   },
 
-  async getHostPreflight(): Promise<HostPreflightReport> {
-    return {
-      firmware: "uefi",
-      secure_boot: true,
-      gpus: [
-        {
-          name: "NVIDIA GeForce RTX 4060 Laptop GPU",
-          vendor: "nvidia",
-          pnp_id: "PCI\\VEN_10DE&DEV_28E0",
-        },
-      ],
-      intel_rst_vmd_active: false,
-      fast_startup_enabled: true,
-      bitlocker_active: false,
-      wifi_adapters: [
-        {
-          name: "Intel(R) Wi-Fi 6E AX211 160MHz",
-          pnp_id: "PCI\\VEN_8086&DEV_51F0",
-          support: "supported",
-        },
-      ],
-      system_manufacturer: "Lenovo",
-      boot_menu_hotkey: "F12",
-      max_internal_unallocated_bytes: 64 * 1024 * 1024 * 1024,
-      advisories: [
-        {
-          code: "nvidia_secure_boot",
-          severity: "info",
-          title: "NVIDIA GPU + UEFI Secure Boot Enabled",
-          detail:
-            "Ubuntu 26.04 LTS ships Canonical-signed NVIDIA kernel modules that load smoothly under Secure Boot without BIOS changes. Fedora KDE skips unsigned NVIDIA modules while Secure Boot is active unless you enroll a MOK key.",
-          recommended_distro_id: "ubuntu-26.04-lts-desktop",
-        },
-        {
-          code: "fast_startup_enabled",
-          severity: "warning",
-          title: "Windows Fast Startup (Hybrid Hibernation) Is Active",
-          detail:
-            "Before dual-booting alongside Windows, disable Fast Startup in Control Panel -> Power Options (or hold Shift while clicking Shut down) so Windows unlocks shared NTFS partitions and Wi-Fi/Bluetooth firmware.",
-          recommended_distro_id: null,
-        },
-      ],
-    };
+  async getHostPreflight(): Promise<HostPreflightReport | null> {
+    // Web browsers run inside an unprivileged origin sandbox and cannot inspect
+    // motherboard UEFI, Secure Boot, BitLocker, GPUs, or raw disk partitions.
+    return null;
   },
 
   async readCurrentWifi(): Promise<WifiConfig | null> {
-    await sleep(180);
-    return {
-      ssid: "Home-Fiber-5G",
-      psk: "GoForLinux2026!",
-      security: "wpa_psk",
-      hidden: false,
-      inherited_from_windows: true,
-    };
+    return null;
   },
 
   async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {
-    const wifi = await mockBridge.readCurrentWifi();
-    return wifi ? { status: "imported", wifi } : { status: "no_active_wifi" };
+    return { status: "no_active_wifi" };
   },
 
   async listIsoCache(): Promise<IsoCacheStatus> {
-    const total_bytes = mockCachedEntries.reduce((acc, e) => acc + e.size_bytes, 0);
     return {
-      cache_dir: "C:\\Users\\Alex\\AppData\\Local\\GoForLinux\\isos",
-      total_bytes,
-      entries: [...mockCachedEntries],
+      cache_dir: "",
+      total_bytes: 0,
+      entries: [],
     };
   },
 
-  async deleteCachedIso(filename: string): Promise<IsoCacheStatus> {
-    mockCachedEntries = mockCachedEntries.filter((e) => e.filename !== filename);
+  async deleteCachedIso(_filename: string): Promise<IsoCacheStatus> {
     return mockBridge.listIsoCache();
   },
 
   async scanVentoyTargets(
-    distroId: string,
+    _distroId: string,
     _customDir?: string | null,
   ): Promise<VentoyTargetCandidate[]> {
-    const spec =
-      BUNDLED_CATALOG.distros.find((d) => d.id === distroId) ??
-      BUNDLED_CATALOG.distros[0];
-    return [
-      {
-        root_path: "E:\\",
-        volume_label: "Ventoy",
-        free_bytes: 58 * 1024 * 1024 * 1024,
-        total_bytes: 128 * 1024 * 1024 * 1024,
-        matching_isos: [`/ISO/${spec.iso.filename}`],
-      },
-    ];
+    return [];
   },
 
   async openDiskManagement(): Promise<void> {
-    await sleep(40);
+    throw new Error("Windows Disk Management (diskmgmt.msc) requires the Windows Desktop App.");
+  },
+
+  async openPowerOptions(): Promise<void> {
+    throw new Error("Windows Power Options (powercfg.cpl) requires the Windows Desktop App.");
   },
 
   async cancelBuild(): Promise<boolean> {
-    mockCancelRequested = true;
-    return true;
+    return false;
   },
 
-  async listUsbDisks(includeFixedUsb: boolean): Promise<PhysicalDisk[]> {
-    const sticks: PhysicalDisk[] = [
-      {
-        disk_number: 2,
-        disk_id: "PhysicalDrive2",
-        model: "SanDisk Extreme Pro USB 3.2",
-        serial: "4C530001290815114293",
-        size_bytes: 128 * 1024 * 1024 * 1024,
-        bus: "usb",
-        removable: true,
-        is_system_disk: false,
-      },
-      {
-        disk_number: 4,
-        disk_id: "PhysicalDrive4",
-        model: "Kingston DataTraveler USB 3.2",
-        serial: "001A4D5E9982F1042718",
-        size_bytes: 32 * 1024 * 1024 * 1024,
-        bus: "usb",
-        removable: true,
-        is_system_disk: false,
-      },
-    ];
-    if (includeFixedUsb) {
-      sticks.push({
-        disk_number: 3,
-        disk_id: "PhysicalDrive3",
-        model: "Samsung PSSD T7 Shield",
-        serial: "S6XPNJ0W408921",
-        size_bytes: 1000 * 1024 * 1024 * 1024,
-        bus: "usb",
-        removable: false,
-        is_system_disk: false,
-      });
-    }
-    return sticks;
+  async listUsbDisks(_includeFixedUsb: boolean): Promise<PhysicalDisk[]> {
+    return [];
   },
 
-  async restoreUsbDisk(request: RestoreUsbRequest): Promise<RestoredUsb> {
-    await sleep(320);
-    const disks = await mockBridge.listUsbDisks(request.allow_fixed_usb);
-    const matched = disks.find((d) => d.disk_id === request.disk_id);
-    if (!matched) {
-      throw new Error(`USB disk \`${request.disk_id}\` is no longer attached.`);
-    }
-    const cleanLabel = (request.label ?? "")
-      .trim()
-      .replace(/[^A-Za-z0-9_-]/g, "")
-      .slice(0, 11)
-      .toUpperCase();
-    const filesystem = matched.size_bytes > THIRTY_TWO_GIB ? "exfat" : "fat32";
-    return {
-      disk_id: matched.disk_id,
-      mount_root: "E:\\",
-      filesystem,
-      volume_label: cleanLabel || "USB_DRIVE",
-      size_bytes: matched.size_bytes,
-    };
+  async restoreUsbDisk(_request: RestoreUsbRequest): Promise<RestoredUsb> {
+    throw new Error("Physical USB disk formatting requires the GoForLinux Desktop App.");
   },
 
   async exportRecipe(
@@ -523,7 +392,7 @@ export const mockBridge = {
     distroId: string,
     region: RegionProfile,
   ): Promise<SpeedtestBundle> {
-    await sleep(260);
+    await sleep(60);
     const spec =
       BUNDLED_CATALOG.distros.find((d) => d.id === distroId) ??
       BUNDLED_CATALOG.distros[0];
@@ -570,7 +439,6 @@ export const mockBridge = {
     if (utf8ByteLength(plain) > 1024) {
       throw new Error("field `password`: is unreasonably long");
     }
-    // Deterministic 86-char `./A-Za-z0-9` SHA-512 crypt format compatible with schema regex in preview mode.
     const alphabet =
       "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let body = "";
@@ -657,8 +525,7 @@ export const mockBridge = {
       ) {
         errs.push({
           field: "network.wifi.psk",
-          reason:
-            "must be 8-63 printable UTF-8 bytes or 64 hex digits",
+          reason: "must be 8-63 printable UTF-8 bytes or 64 hex digits",
         });
       }
     }
@@ -827,132 +694,19 @@ export const mockBridge = {
   },
 
   async inspectLocalIso(
-    path: string,
-    distroId: string,
-    verifyChecksum = false,
+    _path: string,
+    _distroId: string,
+    _verifyChecksum = false,
   ): Promise<IsoInspectResult> {
-    await sleep(200);
-    const distro =
-      BUNDLED_CATALOG.distros.find((d) => d.id === distroId) ??
-      BUNDLED_CATALOG.distros[0];
-    const hasOversized = distro.iso.size_bytes >= FOUR_GIB;
-    const usb_layout: UsbLayout = hasOversized
-      ? "dual_esp_iso9660"
-      : "single_fat32";
-    return {
-      path,
-      volume_label: distro.name,
-      file_count: 412,
-      total_file_bytes: distro.iso.size_bytes,
-      has_uefi_x64_loader: true,
-      oversized_files: hasOversized
-        ? ["casper/minimal.standard.live.squashfs"]
-        : [],
-      usb_layout,
-      layout_valid: true,
-      layout_error: null,
-      sha256: verifyChecksum ? (distro.iso.sha256 ?? null) : null,
-      expected_sha256: distro.iso.sha256 ?? null,
-      checksum_matched: verifyChecksum ? true : null,
-    };
+    throw new Error("Local ISO SHA-256 inspection requires the GoForLinux Desktop App.");
   },
 
   async executeBuild(
-    request: BuildRequest,
-    onEvent: (ev: PipelineEvent) => void,
+    _request: BuildRequest,
+    _onEvent: (ev: PipelineEvent) => void,
   ): Promise<BuildResult> {
-    mockCancelRequested = false;
-    await mockBridge.validateIntent(request.intent);
-    const distro =
-      BUNDLED_CATALOG.distros.find(
-        (d) => d.id === request.intent.target.distro_id,
-      ) ?? BUNDLED_CATALOG.distros[0];
-    onEvent({ phase: "generating_payload", adapter_id: distro.adapter });
-    await sleep(140);
-
-    const mode = request.intent.output.mode;
-    const usb_layout: UsbLayout | null =
-      mode === "usb_uefi" || mode === "virtual_usb_image"
-        ? distro.iso.size_bytes >= FOUR_GIB
-          ? "dual_esp_iso9660"
-          : "single_fat32"
-        : null;
-
-    if (mode === "usb_uefi" || mode === "virtual_usb_image") {
-      onEvent({ phase: "resolving_checksum", distro_id: distro.id });
-      await sleep(120);
-      if (request.intent.output.iso_source.kind === "download") {
-        const mirror =
-          request.intent.mirrors.iso[0] ?? "https://releases.ubuntu.com";
-        for (const frac of [0.25, 0.6, 1.0]) {
-          if (mockCancelRequested) {
-            throw new Error("Build cancelled.");
-          }
-          const dl = Math.round(distro.iso.size_bytes * frac);
-          const speed = 54 * 1024 * 1024;
-          const eta = Math.max(0, Math.round((distro.iso.size_bytes - dl) / speed));
-          onEvent({
-            phase: "downloading_iso",
-            mirror_url: mirror,
-            downloaded_bytes: dl,
-            total_bytes: distro.iso.size_bytes,
-            speed_bps: speed,
-            eta_secs: eta,
-          });
-          await sleep(140);
-        }
-      }
-      onEvent({
-        phase: "checksum_verified",
-        sha256:
-          distro.iso.sha256 ??
-          "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f",
-      });
-      await sleep(120);
-      if (mode === "usb_uefi") {
-        onEvent({
-          phase: "formatting_usb",
-          disk_id: request.intent.output.target_disk_id ?? "PhysicalDrive2",
-        });
-        await sleep(160);
-      }
-      for (const [frac, file] of [
-        [0.35, "EFI/BOOT/BOOTX64.EFI"],
-        [
-          0.75,
-          usb_layout === "dual_esp_iso9660"
-            ? "Partition 2 (ISO 9660 + gfl/payload)"
-            : "LiveOS/squashfs.img",
-        ],
-        [1.0, "boot/grub/grub.cfg"],
-      ] as const) {
-        const done = Math.round(distro.iso.size_bytes * frac);
-        const wrSpeed = 78 * 1024 * 1024;
-        onEvent({
-          phase: "writing_files",
-          current_file: file,
-          bytes_done: done,
-          bytes_total: distro.iso.size_bytes,
-          speed_bps: wrSpeed,
-          eta_secs: Math.max(0, Math.round((distro.iso.size_bytes - done) / wrSpeed)),
-        });
-        await sleep(140);
-      }
-    }
-
-    const result: BuildResult = {
-      mode,
-      output_location:
-        mode === "usb_uefi"
-          ? "E:\\ (GOFORLINUX)"
-          : request.output_path || "goforlinux-output.img",
-      files_written: mode === "vm_seed" ? 2 : 418,
-      bytes_written: mode === "vm_seed" ? 524_288 : distro.iso.size_bytes,
-      sha256_verified: distro.iso.sha256 ?? null,
-      usb_layout,
-      summary: `Ready (${distro.name} · ${mode}${usb_layout === "dual_esp_iso9660" ? " · Dual ESP+ISO9660" : ""})`,
-    };
-    onEvent({ phase: "completed", result });
-    return result;
+    throw new Error(
+      "Direct USB flashing and disk image creation require the GoForLinux Desktop App or CLI.",
+    );
   },
 };

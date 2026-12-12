@@ -2,7 +2,7 @@ import type { Dictionary } from "./en";
 
 export const zhCN: Dictionary = {
   brandSub: "大白话预配置 Linux 启动盘与虚拟机工作台",
-  demoBadge: "浏览器预览",
+  demoBadge: "在线配方工坊",
   regionLabel: "网络与软件区域",
   regions: {
     global: "全球通用 (Global)",
@@ -32,6 +32,7 @@ export const zhCN: Dictionary = {
     subtitles: {
       tweaksSuffix: "项优化",
       passwordPending: "待设密码",
+      webLocalOnly: "在客户端本地设密",
       accountReady: "账号已就绪",
       mirrorReady: "镜像已优选",
       mirrorDefault: "官方源兜底",
@@ -40,18 +41,22 @@ export const zhCN: Dictionary = {
       appsUnit: "款应用",
       appsClean: "纯净原版桌面",
       safeInstall: "安全选盘模式",
+      webExportReady: "配方可一键带走",
       wipeArmed: "高危清盘已上膛",
     },
     status: {
       readyToBuild: "核心配置已就绪",
+      webWorkshopReady: "装机配方已就绪 — 可一键复制链接发电脑，或下载客户端直刷 U 盘",
       pendingItems: "项待补充",
       errorItems: "项需修正",
       buildingLocked: "正在制作启动介质 — 配置面板已临时设为只读保护",
       goToBuild: "前往制作启动盘",
+      webGoToExport: "带走配方去电脑刷盘",
       prevSection: "上一项",
       nextSection: "继续下一项",
       hardwareOk: "本机 UEFI 预检通过",
       hardwareIssues: "项硬件提示",
+      webWorkshopSidebarBadge: "在线配方工坊 · 零密码上传",
       resetPrefs: "重置",
       resetPrefsTitle: "重置本地保存的装机偏好设置",
       collapseSidebar: "收起侧边栏 (Ctrl+\\)",
@@ -64,6 +69,8 @@ export const zhCN: Dictionary = {
     sectionTitle: "管理员账号、软件区域与语言时区",
     sectionSubtitle:
       "登录密码在本地即时转换为加盐 SHA-512 ($6$) 哈希，绝不存储或传输明文密码。",
+    webPrivacyNotice:
+      "在线工坊隐私保护说明：个人用户名、登录密码与 SSH 公钥绝不会写入 #r= 分享链接或 .gfl.json 配方文件（在电脑端运行客户端实际刷写 U 盘时再于本机离线填写即可）。你可在下方预先选好目标区域、语言与键盘。",
     derivedSummaryLabel: "系统标识与键盘",
     editAdvanced: "修改高级项",
     collapseAdvanced: "收起高级项",
@@ -83,6 +90,9 @@ export const zhCN: Dictionary = {
     sectionTitle: "预置 Wi-Fi 自动联网、多源测速与代理",
     sectionSubtitle:
       "本页均为可选项。预置 Wi-Fi 可让新系统在安装阶段与首次进桌面前自动连网装齐显卡驱动和软件。",
+    webMirrorNotice:
+      "浏览器沙箱无法读取本机已保存的 Wi-Fi 密码或直接跨站探测镜像吞吐；下方展示所选区域对应的官方认证镜像源池，真实并发测速将在桌面客户端刷盘前自动执行。",
+    mirrorPoolPreviewBadge: "区域优选源池",
   },
   bundleExtras: {
     stateAll: "已全选",
@@ -94,6 +104,8 @@ export const zhCN: Dictionary = {
     libraryTitle: "统一装机软件库",
     librarySubtitle:
       "直接在上方套装内点掉不需要的单个软件，或在下方按分类/搜索增删，全局自动去重并实时同步勾选状态。",
+    nativeSteamTip:
+      "玩家提示：建议优先勾选标记为「官方直装包」的原生 Steam（而非 Flathub 沙箱版），可获得更完整的独显驱动、GameMode、手柄 udev 与多硬盘挂载兼容性。",
     manageQueue: "管理已选",
     collapseQueue: "收起清单",
     clearAll: "清空已选",
@@ -146,7 +158,7 @@ export const zhCN: Dictionary = {
     wireframeBottomDock: "底部任务栏",
     wireframeSideDock: "原生侧边栏",
     fedoraNvidiaTitle: "提示：Fedora KDE 在开启 Secure Boot 时使用 NVIDIA 独显需注册一次 MOK 密钥",
-    fedoraNvidiaDetail: "Fedora 采用本地编译 NVIDIA 内核模块 (akmod-nvidia)，开启主板 Secure Boot 时首次开机默认使用开源驱动并在桌面生成图文 MOK 密钥注册指引。如果你希望不关 Secure Boot 开箱即享签名 NVIDIA 独显驱动，建议一键切换至 Ubuntu 26.04 LTS。",
+    fedoraNvidiaDetail: "Fedora 采用本地编译 NVIDIA 内核模块 (akmod-nvidia)，开启主板 Secure Boot 时首次开机默认使用开源驱动并在桌面生成一键 MOK 密钥注册向导。如果你希望不关 Secure Boot 开箱即享签名 NVIDIA 独显驱动，建议一键切换至 Ubuntu 26.04 LTS。",
     enterpriseWifiPrefix: "检测到当前连接为 802.1X 校园网 / 企业级 Wi-Fi",
     enterpriseWifiDetail: "校园网/企业网（如 eduroam、PEAP 学号工号认证）采用独立账号证书认证而非单一路由器密码，无法按家庭 WPA 密码直接导出。建议安装期间开启手机热点、USB 共享网络或插网线，进入 Linux 桌面后再点击右上角 Wi-Fi 登录校园网账号。",
     isoCacheHit: "本地已缓存官方原版镜像 — 免重复下载秒级直写",
@@ -163,7 +175,8 @@ export const zhCN: Dictionary = {
     cancelBuildBtn: "取消任务",
     cancellingBuildBtn: "正在取消…",
     rawWriteLockHint: "正在写入底层分区扇区 — 请勿拔出 U 盘",
-    openDiskMgmtBtn: "打开 Windows 磁盘管理 (diskmgmt.msc) 压缩空闲卷",
+    openDiskMgmtBtn: "打开 Windows 磁盘管理 (diskmgmt.msc)",
+    openPowerCfgBtn: "打开电源选项 (powercfg.cpl) 关快速启动",
     unallocatedBadgePrefix: "内置未分配空间:",
     bootHotkeyBadgePrefix: "启动菜单热键:",
     antiFormatTitle: "重要防坑提醒：若 Windows 弹出“使用驱动器中的光盘之前需要将其格式化”，请务必点击【取消】！",
@@ -174,16 +187,28 @@ export const zhCN: Dictionary = {
     cheatSheetAccountLabel: "预置管理员账号",
     cheatSheetBootKeyLabel: "本机启动菜单键",
     cheatSheetEntryLabel: "GRUB 首选菜单项",
-    cheatSheetDiskTipLabel: "双系统选盘提示",
+    cheatSheetDiskTipLabel: "双系统选盘原词提示",
     cheatSheetDiskTipSafe: "在磁盘页选中留好的空闲空间 / 与 Windows 共存",
     cheatSheetDiskTipWipe: "已启用单内置硬盘全自动清盘",
+    webHandoffTitle: "你的专属装机配方已配齐 — 一键带到电脑制作启动盘",
+    webHandoffBody:
+      "网页运行在浏览器安全沙箱中，不会伪造硬件检测，也无法直接读写物理 U 盘扇区。请选择最顺手的方式将当前零机密配方带入桌面客户端或命令行完成制盘：",
+    webCopyAndDownloadBtn: "复制配方并下载 Windows 客户端",
+    webCopiedAndDownloading: "配方已复制！正在打开下载页…",
+    webMobileCopyLinkBtn: "一键复制装机配方链接（发到电脑打开）",
+    webMobileCopiedLink: "已复制链接！请发送到电脑浏览器打开",
+    webDownloadGuideNote:
+      "下载提示：在 GitHub Releases 页面请下载 GoForLinux_*_x64-setup.exe（图形安装包，推荐）或 GoForLinux-portable-x64.exe 免安装版（注：gfl.exe 仅为无界面命令行工具）。打开客户端后点击左下角「装机配方 -> 从剪贴板粘贴配方」（或直接点下方“已装客户端？直接唤起”）即可秒导入。",
   },
   previewExtras: {
     unsetPasswordBanner:
-      "提示：你尚未在「账号与区域」设置登录密码，下方配置预览临时使用 <PASSWORD_NOT_SET_YET> 占位符展示；开始制作前系统会引导你填写密码。",
+      "提示：尚未填写本地管理员登录密码，下方无人值守清单预览使用 <PASSWORD_NOT_SET_YET> 占位符展示；在桌面客户端开始制作前填写密码即可。",
   },
   recipes: {
     button: "装机配方",
+    galleryTitle: "一键套用精选装机方案（套用后仍可自由增删）",
+    gallerySubtitle:
+      "针对双系统开发、高刷 Steam 游戏、轻薄本办公与高校机房预调了最佳组合，点选即可实时预览。",
     bannerPrefix: "当前配方：",
     bannerMeta: "已强制启用安全选盘 · 账号密码与 Wi-Fi 仅留本地",
     bannerAppsSuffix: "款应用",
@@ -206,6 +231,8 @@ export const zhCN: Dictionary = {
     copyJson: "复制 JSON",
     copiedJson: "JSON 已复制！",
     uploadFileBtn: "选择本地 .gfl.json 文件...",
+    pasteClipboardBtn: "从剪贴板粘贴配方",
+    clipboardEmptyError: "剪贴板中未检测到有效的 #r= 分享链接或 .gfl.json 配方内容。",
     importInputLabel: "或在此粘贴 #r=... 分享链接、完整网址或 .gfl.json 内容",
     importPlaceholder:
       '粘贴 #r=eyJzY2hlbWFfdmVyc2lvbiI6MS... 或 { "schema_version": 1, ... }',
@@ -222,11 +249,11 @@ export const zhCN: Dictionary = {
     copiedDeepLink: "唤起链接已复制！",
     copyCliCmd: "复制 CLI 命令",
     copiedCliCmd: "CLI 命令已复制！",
-    webHubBadge: "在线配方预览台",
+    webHubBadge: "在线配方工坊",
     webHubSubtitle:
-      "在浏览器中自由定制发行版与软件清单（零密码与隐私），一键唤起 Windows 客户端刷盘或下载 .gfl.json。",
-    openInDesktopBtn: "在桌面客户端中打开",
-    downloadWindowsBtn: "下载 Windows 客户端",
+      "在浏览器中免安装定制发行版与软件清单（零密码与隐私），一键复制并下载 Windows 客户端刷盘。",
+    openInDesktopBtn: "已装客户端？直接唤起",
+    downloadWindowsBtn: "复制配方并下载客户端",
     close: "关闭",
   },
   preflight: {
@@ -266,7 +293,7 @@ export const zhCN: Dictionary = {
       fast_startup_enabled: {
         title: "Windows“快速启动”（混合休眠）当前处于开启状态",
         detail:
-          "若计划与 Windows 组成双系统，请先在“控制面板 -> 电源选项”中关闭快速启动（或按住 Shift 点击关机），以免 Windows 锁死共享磁盘分区及 Wi-Fi/蓝牙固件。",
+          "若计划与 Windows 组成双系统，请点击右侧按钮打开“电源选项 -> 选择电源按钮的功能”关闭快速启动（或按住 Shift 点击关机），以免 Windows 锁死共享 NTFS 分区及 Wi-Fi/蓝牙固件。",
       },
       bit_locker_enabled: {
         title: "检测到系统盘已启用 BitLocker 磁盘加密",
@@ -281,7 +308,7 @@ export const zhCN: Dictionary = {
       low_unallocated_disk_space: {
         title: "本机内置硬盘当前未分配空闲空间不足 25 GiB",
         detail:
-          "若打算在本机与 Windows 组成双系统，建议先打开 Windows 自带的“磁盘管理 (diskmgmt.msc)”将 C 盘或 D 盘压缩出 40–60 GiB 未分配空闲空间（切勿在外部工具强行缩放已开启 BitLocker 加密的分区）。若为其他电脑制作启动盘可忽略。",
+          "若打算在本机与 Windows 组成双系统，请打开 Windows“磁盘管理 (diskmgmt.msc)”右键 C 盘或 D 盘选择【压缩卷】腾出 50–80 GiB 空间。重要防呆：压缩出黑色【未分配 (Unallocated)】空间后到此为止，切勿右键新建简单卷或格式化！（切勿在外部工具强行缩放 BitLocker 加密分区；若为其他电脑制盘可忽略。）",
       },
     },
   },

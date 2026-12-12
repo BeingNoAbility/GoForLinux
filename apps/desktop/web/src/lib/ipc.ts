@@ -44,12 +44,17 @@ export const gflApi = {
     return invoke<GflRecipe | null>("get_startup_recipe");
   },
 
+  async ackStartupRecipe(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    await invoke<void>("ack_startup_recipe");
+  },
+
   async getHostDefaults(): Promise<HostInfoResponse> {
     if (!isTauriRuntime()) return mockBridge.getHostDefaults();
     return invoke<HostInfoResponse>("get_host_defaults");
   },
 
-  async getHostPreflight(): Promise<HostPreflightReport> {
+  async getHostPreflight(): Promise<HostPreflightReport | null> {
     if (!isTauriRuntime()) return mockBridge.getHostPreflight();
     return invoke<HostPreflightReport>("get_host_preflight");
   },
@@ -95,6 +100,11 @@ export const gflApi = {
   async openDiskManagement(): Promise<void> {
     if (!isTauriRuntime()) return mockBridge.openDiskManagement();
     return invoke<void>("open_disk_management");
+  },
+
+  async openPowerOptions(): Promise<void> {
+    if (!isTauriRuntime()) return mockBridge.openPowerOptions();
+    return invoke<void>("open_power_options");
   },
 
   async cancelBuild(): Promise<boolean> {
@@ -201,9 +211,7 @@ export const gflApi = {
   },
 
   async pickIsoFile(): Promise<string | null> {
-    if (!isTauriRuntime()) {
-      return "/Downloads/ubuntu-26.04.1-desktop-amd64.iso";
-    }
+    if (!isTauriRuntime()) return null;
     const picked = await open({
       multiple: false,
       directory: false,
@@ -213,9 +221,7 @@ export const gflApi = {
   },
 
   async pickSavePath(defaultName: string, ext: string): Promise<string | null> {
-    if (!isTauriRuntime()) {
-      return `/tmp/${defaultName}`;
-    }
+    if (!isTauriRuntime()) return null;
     const picked = await save({
       defaultPath: defaultName,
       filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
@@ -224,9 +230,7 @@ export const gflApi = {
   },
 
   async pickDirectory(): Promise<string | null> {
-    if (!isTauriRuntime()) {
-      return "E:\\";
-    }
+    if (!isTauriRuntime()) return null;
     const picked = await open({
       multiple: false,
       directory: true,
