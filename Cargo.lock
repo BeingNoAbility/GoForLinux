@@ -2563,7 +2563,7 @@ dependencies = [
 name = "zerovec-derive"
 version = "0.11.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3743ddbf47738d929cd1ae2e199d44d0162979dfe31aef8ae646d2bf00bf97a"
+checksum = "c3743ddbf47738d929cd1ae2e199d40d0162979dfe31aef8ae646d2bf00bf97a"
 dependencies = [
  "proc-macro2",
  "quote",
