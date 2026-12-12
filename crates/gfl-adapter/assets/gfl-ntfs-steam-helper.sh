@@ -136,7 +136,9 @@ build_fstab_plan() {
     local target_path=$1 info src fstype uuid short_id mount_point
     info=$(resolve_ntfs_volume_info "$target_path")
     IFS='|' read -r src fstype uuid <<<"$info"
-    case "${fstype,,}" in
+    local fstype_lower
+    fstype_lower=$(printf '%s' "$fstype" | tr '[:upper:]' '[:lower:]')
+    case "$fstype_lower" in
     ntfs | ntfs3 | ntfs-3g | fuseblk) ;;
     "")
         echo "error: Could not detect filesystem type for '$target_path' (is findmnt installed?)." >&2

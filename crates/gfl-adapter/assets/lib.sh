@@ -448,7 +448,7 @@ gfl_apply_wifi_regdom() {
         loc=${loc%%@*}
         if [[ "$loc" == *_* ]]; then
             terr=${loc#*_}
-            terr=${terr^^}
+            terr=$(printf '%s' "$terr" | tr '[:lower:]' '[:upper:]')
             if [[ "$terr" =~ ^[A-Z]{2}$ ]]; then
                 cc="$terr"
             fi
@@ -616,12 +616,17 @@ gfl_user_desktop_dir() {
 # (such as `~/桌面`), so shortcuts written to `~/Desktop` would otherwise stay hidden. Migrate any
 # active GoForLinux shortcuts into the real localized desktop folder cleanly.
 gfl_sync_localized_desktop_shortcuts() {
-    local home=${HOME:-} actual="" f base dst
+    local home=${HOME:-} xdg_cfg="" actual="" f base dst
     [ -n "$home" ] && [ -d "$home" ] || return 0
+    xdg_cfg=${XDG_CONFIG_HOME:-$home/.config}
+    case "$xdg_cfg" in
+        "$home"/*) ;;
+        *) xdg_cfg="$home/.config" ;;
+    esac
     if command -v xdg-user-dir >/dev/null 2>&1; then
-        actual=$(xdg-user-dir DESKTOP 2>/dev/null || true)
+        actual=$(HOME="$home" XDG_CONFIG_HOME="$xdg_cfg" xdg-user-dir DESKTOP 2>/dev/null || true)
     fi
-    if [ -z "$actual" ] || [ "$actual" = "$home" ]; then
+    if [ -z "$actual" ] || [ "$actual" = "$home" ] || [ "$actual" = "$home/Desktop" ]; then
         actual=$(gfl_user_desktop_dir "$home")
     fi
     [ -n "$actual" ] || return 0
@@ -965,7 +970,9 @@ gfl_offline_direct_pkg() {
     [ -s "$pkg" ] || return 1
     if [ -n "$exp_sha" ] && command -v sha256sum >/dev/null 2>&1; then
         actual=$(sha256sum "$pkg" 2>/dev/null | awk '{print tolower($1)}')
-        if [ "$actual" != "${exp_sha,,}" ]; then
+        local exp_lower
+        exp_lower=$(printf '%s' "$exp_sha" | tr '[:upper:]' '[:lower:]')
+        if [ "$actual" != "$exp_lower" ]; then
             gfl_log "offline cache checksum mismatch for $pkg (expected $exp_sha, got $actual)"
             return 1
         fi

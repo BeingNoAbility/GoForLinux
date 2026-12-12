@@ -19,6 +19,24 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Prune merged historical branches on main
+        if: ${{ github.ref == 'refs/heads/main' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $openHeads = @(gh api "repos/$env:REPO/pulls?state=open&per_page=100" --jq '.[].head.ref')
+          $branches = @(gh api --paginate "repos/$env:REPO/branches?per_page=100" --jq '.[].name')
+          foreach ($b in $branches) {
+            if ([string]::IsNullOrWhiteSpace($b) -or $b -eq "main") { continue }
+            if ($b -notmatch '^(feat|sync|release|fix)/') { continue }
+            if ($openHeads -contains $b) { continue }
+            Write-Host "Pruning merged historical branch: $b"
+            cmd /c "gh api -X DELETE repos/$env:REPO/git/refs/heads/$b >nul 2>&1"
+          }
+
       - name: Verify release tag matches Cargo.toml version
         if: ${{ startsWith(github.ref, 'refs/tags/v') }}
         shell: pwsh
@@ -223,11 +241,8 @@ jobs:
             $tagName = "v$($Matches[1])"
           }
 
-          $releaseExists = $true
-          $PSNativeCommandUseErrorActionPreference = $false
-          gh release view $tagName *> $null
-          if ($LASTEXITCODE -ne 0) { $releaseExists = $false }
-          $PSNativeCommandUseErrorActionPreference = $true
+          cmd /c "gh release view $tagName >nul 2>&1"
+          $releaseExists = ($LASTEXITCODE -eq 0)
 
           if ((-not $isTagPush) -and $releaseExists) {
             Write-Host "GitHub Release $tagName already exists; skipping automatic release cut on main push."
