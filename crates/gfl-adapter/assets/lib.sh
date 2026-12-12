@@ -290,12 +290,24 @@ gfl_sync_container_access() {
     esac
 }
 
+# Writable system `.desktop` applications directory (`/usr/local/share/applications` on immutable
+# OSTree/`bootc` systems where `/usr/share` is read-only; `/usr/share/applications` elsewhere).
+gfl_app_launcher_dir() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    if [ "${GFL_ATOMIC:-0}" = 1 ]; then
+        printf '%s/usr/local/share/applications' "$root_prefix"
+    else
+        printf '%s/usr/share/applications' "$root_prefix"
+    fi
+}
+
 # Install an application-menu launcher for `gfl-ntfs-steam-helper --interactive` when gaming is enabled.
 gfl_install_ntfs_steam_shortcut() {
     [ "${GFL_GAMING:-0}" = 1 ] || return 0
     local root_prefix=${GFL_ROOT_PREFIX:-}
     local helper_bin="$root_prefix/usr/local/bin/gfl-ntfs-steam-helper"
-    local app_dir="$root_prefix/usr/share/applications"
+    local app_dir
+    app_dir=$(gfl_app_launcher_dir)
     [ -f "$helper_bin" ] || [ -f /usr/local/bin/gfl-ntfs-steam-helper ] || return 0
     mkdir -p "$app_dir"
     cat >"$app_dir/goforlinux-ntfs-steam.desktop" <<'EOF'
@@ -722,9 +734,11 @@ Exec=pkexec /usr/bin/bash $GFL_LIB_DIR/provision.sh retry
 Icon=system-software-install
 Terminal=true
 Categories=System;"
-    mkdir -p "$root_prefix/usr/share/applications"
-    printf '%s\n' "$entry" >"$root_prefix/usr/share/applications/goforlinux-retry.desktop"
-    chmod 0644 "$root_prefix/usr/share/applications/goforlinux-retry.desktop"
+    local app_dir
+    app_dir=$(gfl_app_launcher_dir)
+    mkdir -p "$app_dir"
+    printf '%s\n' "$entry" >"$app_dir/goforlinux-retry.desktop"
+    chmod 0644 "$app_dir/goforlinux-retry.desktop"
     if [ -n "$root_prefix" ]; then
         home="$root_prefix/home/$GFL_USERNAME"
     else
@@ -744,7 +758,7 @@ Categories=System;"
 gfl_remove_retry_shortcut() {
     local root_prefix=${GFL_ROOT_PREFIX:-}
     local home desktop_dir
-    rm -f "$root_prefix/usr/share/applications/goforlinux-retry.desktop"
+    rm -f "$root_prefix/usr/share/applications/goforlinux-retry.desktop" "$root_prefix/usr/local/share/applications/goforlinux-retry.desktop"
     if [ -n "$root_prefix" ]; then
         home="$root_prefix/home/$GFL_USERNAME"
     else
@@ -903,4 +917,190 @@ gfl_flatpak_stage() {
     done
     gfl_apply_flatpak_gaming_overrides
     return 0
+}
+
+# ---------------------------------------------------------------------------
+# Offline Package & Flatpak OSTree Sideload (`GFLCACHE`) + Sandboxed Dotfiles
+# ---------------------------------------------------------------------------
+
+# Locate the `GFLCACHE` directory mounted by `%post --nochroot` / `late-commands`, or mount
+# `LABEL=GFLCACHE` on demand during `firstboot` / `retry` when the USB stick is still inserted.
+gfl_locate_offline_cache() {
+    local cand cdev
+    if [ -n "${GFL_OFFLINE_CACHE_DIR:-}" ] && [ -d "$GFL_OFFLINE_CACHE_DIR" ]; then
+        printf '%s' "$GFL_OFFLINE_CACHE_DIR"
+        return 0
+    fi
+    for cand in         /run/gfl-offline-cache         /cdrom/gfl/cache         /run/initramfs/live/gfl/cache         /run/install/repo/gfl/cache         /run/install/source/gfl/cache         /isodevice/gfl/cache; do
+        if [ -d "$cand/direct" ] || [ -f "$cand/.ostree/repo/summary.idx" ] || [ -f "$cand/gfl-cache-manifest.json" ]; then
+            printf '%s' "$cand"
+            return 0
+        fi
+    done
+
+    if [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
+        cdev=""
+        if [ -e /dev/disk/by-label/GFLCACHE ]; then
+            cdev=/dev/disk/by-label/GFLCACHE
+        elif command -v blkid >/dev/null 2>&1; then
+            cdev=$(blkid -L GFLCACHE 2>/dev/null || true)
+        fi
+        if [ -n "$cdev" ] && [ -b "$cdev" ]; then
+            mkdir -p /run/gfl-offline-cache 2>/dev/null || true
+            if mount -o ro "$cdev" /run/gfl-offline-cache 2>/dev/null; then
+                printf '/run/gfl-offline-cache'
+                return 0
+            fi
+        fi
+    fi
+    return 1
+}
+
+# Echo the path to a pre-downloaded direct `.deb`/`.rpm` inside `GFLCACHE/direct/` after
+# verifying optional SHA-256 (`$3`).
+gfl_offline_direct_pkg() {
+    local id=$1 ext=$2 exp_sha=${3:-} cache_dir pkg actual
+    cache_dir=$(gfl_locate_offline_cache) || return 1
+    pkg="$cache_dir/direct/${id}.${ext}"
+    [ -s "$pkg" ] || return 1
+    if [ -n "$exp_sha" ] && command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$pkg" 2>/dev/null | awk '{print tolower($1)}')
+        if [ "$actual" != "${exp_sha,,}" ]; then
+            gfl_log "offline cache checksum mismatch for $pkg (expected $exp_sha, got $actual)"
+            return 1
+        fi
+    fi
+    gfl_mark offline-cache-used
+    printf '%s' "$pkg"
+    return 0
+}
+
+# `0` when every configured `GFL_FLATPAKS` entry is already installed in `--system`.
+gfl_all_flatpaks_installed() {
+    local id
+    [ "${#GFL_FLATPAKS[@]}" -eq 0 ] && return 0
+    command -v flatpak >/dev/null 2>&1 || return 1
+    for id in "${GFL_FLATPAKS[@]}"; do
+        flatpak info --system "$id" >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
+# Install `GFL_FLATPAKS` (and matching `MangoHud` VulkanLayer when `GFL_GAMING=1`) 100% offline
+# from `<GFLCACHE>/.ostree/repo` with Flathub's official GPG verification intact, then restore
+# the online Flathub mirror URL for future desktop updates.
+gfl_flatpak_offline_sideload() {
+    local cache_dir repo_dir id br restore_url
+    local branches=()
+    [ "${#GFL_FLATPAKS[@]}" -gt 0 ] || return 0
+    gfl_all_flatpaks_installed && return 0
+    cache_dir=$(gfl_locate_offline_cache) || return 1
+    repo_dir="$cache_dir/.ostree/repo"
+    [ -f "$repo_dir/summary.idx" ] || return 1
+
+    if ! command -v flatpak >/dev/null 2>&1; then
+        gfl_log "flatpak binary not yet installed; deferring GFLCACHE sideload until flatpak is ready"
+        return 1
+    fi
+
+    flatpak remote-add --system --if-not-exists flathub "$GFL_LIB_DIR/flathub.flatpakrepo" 2>>"$GFL_LOG" || return 1
+    flatpak remote-modify --system --enable flathub 2>/dev/null || true
+    flatpak remote-modify --system --no-filter flathub 2>/dev/null || true
+    flatpak remote-modify --system --collection-id=org.flathub.Stable --url="file://$repo_dir" flathub 2>>"$GFL_LOG" || return 1
+
+    gfl_log "sideloading ${#GFL_FLATPAKS[@]} Flatpak app(s) offline from $repo_dir"
+    for id in "${GFL_FLATPAKS[@]}"; do
+        if flatpak info --system "$id" >/dev/null 2>&1; then
+            gfl_clear_failure "flatpak:$id"
+            continue
+        fi
+        gfl_progress "Installing pre-downloaded Flatpak offline: $id"
+        if flatpak install --system -y --noninteractive flathub "$id" >>"$GFL_LOG" 2>&1; then
+            gfl_clear_failure "flatpak:$id"
+            gfl_mark offline-cache-used
+        else
+            gfl_log "offline sideload missed or deferred for $id; will fall back to online mirror if needed"
+        fi
+    done
+
+    if [ "${GFL_GAMING:-0}" = 1 ]; then
+        while IFS= read -r br; do
+            [ -n "$br" ] && branches+=("$br")
+        done < <(flatpak list --system --runtime --columns=application,branch 2>/dev/null |
+            awk '$1 == "org.freedesktop.Platform" && $2 != "" { print $2 }' | sort -u)
+        for br in "${branches[@]}"; do
+            flatpak install --system -y --noninteractive flathub                 "org.freedesktop.Platform.VulkanLayer.MangoHud//${br}" >>"$GFL_LOG" 2>&1 || true
+        done
+    fi
+
+    restore_url="${GFL_FLATHUB_MIRRORS[0]:-https://dl.flathub.org/repo}"
+    flatpak remote-modify --system --url="$restore_url" flathub 2>>"$GFL_LOG" || true
+    gfl_apply_flatpak_gaming_overrides || true
+    gfl_all_flatpaks_installed
+}
+
+# Sandboxed Zero-RCE read-only `~/dotfiles` clone:
+# - Enforces HTTPS-only URL without `@`, `?`, `#`, `..`, or whitespace.
+# - Clones strictly as unprivileged `$GFL_USERNAME` with `--depth 1 --no-recurse-submodules`,
+#   `core.hooksPath=/dev/null`, `protocol.allow=never`, `protocol.https.allow=always`, and
+#   `GIT_LFS_SKIP_SMUDGE=1`.
+# - Never executes any script inside the cloned repository.
+gfl_clone_dotfiles() {
+    local repo=${GFL_DOTFILES_REPO:-} root_prefix=${GFL_ROOT_PREFIX:-} home dest
+    [ -n "$repo" ] || return 0
+    gfl_is_done dotfiles && return 0
+
+    case "$repo" in
+    https://*) ;;
+    *)
+        gfl_log "refusing non-HTTPS dotfiles repository: $repo"
+        return 1
+        ;;
+    esac
+    if [[ "$repo" == *"@"* ]] || [[ "$repo" == *"?"* ]] || [[ "$repo" == *"#"* ]] ||
+        [[ "$repo" == *".."* ]] || [[ "$repo" =~ [[:space:]] ]]; then
+        gfl_log "refusing unsafe dotfiles repository URL: $repo"
+        return 1
+    fi
+
+    command -v git >/dev/null 2>&1 || {
+        gfl_log "git binary not yet available for ~/dotfiles clone"
+        return 1
+    }
+
+    if [ -n "$root_prefix" ]; then
+        home="$root_prefix/home/$GFL_USERNAME"
+    else
+        home=$(gfl_user_home)
+    fi
+    [ -n "$home" ] && [ -d "$home" ] || return 1
+    dest="$home/dotfiles"
+    if [ -e "$dest" ]; then
+        gfl_log "$dest already exists; leaving untouched"
+        gfl_mark dotfiles
+        gfl_clear_failure "step:dotfiles"
+        return 0
+    fi
+
+    gfl_progress "Cloning read-only ~/dotfiles (hooks & submodules disabled)"
+    if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && command -v runuser >/dev/null 2>&1; then
+        if runuser -u "$GFL_USERNAME" -- env             GIT_TERMINAL_PROMPT=0             GIT_LFS_SKIP_SMUDGE=1             git clone --depth 1 --no-recurse-submodules             -c core.hooksPath=/dev/null             -c protocol.allow=never             -c protocol.https.allow=always             -- "$repo" "$dest" >>"$GFL_LOG" 2>&1; then
+            gfl_mark dotfiles
+            gfl_clear_failure "step:dotfiles"
+            return 0
+        fi
+    else
+        if env GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1             git clone --depth 1 --no-recurse-submodules             -c core.hooksPath=/dev/null             -c protocol.allow=never             -c protocol.https.allow=always             -- "$repo" "$dest" >>"$GFL_LOG" 2>&1; then
+            if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
+                chown -R "$GFL_USERNAME:" "$dest" 2>/dev/null || true
+            fi
+            gfl_mark dotfiles
+            gfl_clear_failure "step:dotfiles"
+            return 0
+        fi
+    fi
+
+    rm -rf "$dest" 2>/dev/null || true
+    gfl_fail "step:dotfiles"
+    return 1
 }
