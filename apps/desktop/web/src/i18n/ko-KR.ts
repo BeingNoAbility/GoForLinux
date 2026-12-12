@@ -1,0 +1,590 @@
+import type { Dictionary } from "./en.ts";
+
+export const koKR: Dictionary = {
+  brandSub: "쉬운 설명으로 완성하는 사전 설정 Linux 부팅 USB & VM 워크벤치",
+  demoBadge: "온라인 레시피 공방",
+  regionLabel: "네트워크 지역",
+  regions: {
+    global: "글로벌 (기본값)",
+    cn: "중국 본토 (CN)",
+    jp: "일본 (JP)",
+    kr: "대한민국 (KR)",
+  },
+  steps: {
+    system: "1. 시스템 선택",
+    setup: "2. 계정 및 네트워크",
+    apps: "3. 필수 앱 설치",
+    flash: "4. 부팅 미디어 제작",
+  },
+  nav: {
+    back: "이전",
+    next: "계속",
+    previewConfig: "설정 미리보기",
+  },
+  workbench: {
+    sections: {
+      system: "시스템 및 데스크톱",
+      account: "계정 및 지역",
+      network: "네트워크 및 미러",
+      apps: "앱 및 번들",
+      flash: "미디어 및 플래시",
+    },
+    subtitles: {
+      tweaksSuffix: "개 최적화",
+      passwordPending: "비밀번호 필요",
+      webLocalOnly: "PC 앱에서 로컬 설정",
+      accountReady: "계정 준비됨",
+      mirrorReady: "최적 미러 선택됨",
+      mirrorDefault: "공식 미러",
+      wifiConfigured: "Wi-Fi 설정됨",
+      appsSelected: "선택됨",
+      appsUnit: "개 앱",
+      appsClean: "클린 데스크톱",
+      safeInstall: "안전 디스크 선택",
+      webExportReady: "레시피 내보내기 준비됨",
+      wipeArmed: "전체 초기화 활성화됨",
+    },
+    status: {
+      readyToBuild: "모든 필수 확인을 통과했습니다",
+      webWorkshopReady:
+        "레시피 준비 완료 — 링크를 복사하거나 데스크톱 앱에서 USB를 제작하세요",
+      pendingItems: "개 입력 필요",
+      errorItems: "개 수정 필요",
+      buildingLocked: "미디어 제작 중 — 설정 패널이 읽기 전용으로 잠겼습니다",
+      goToBuild: "미디어 제작으로 이동",
+      webGoToExport: "레시피 내보내기 및 PC 제작",
+      prevSection: "이전",
+      nextSection: "다음 단계",
+      hardwareOk: "호스트 UEFI 준비 완료",
+      hardwareIssues: "개 하드웨어 안내",
+      webWorkshopSidebarBadge: "온라인 공방 · 민감 정보 제로",
+      resetPrefs: "초기화",
+      resetPrefsTitle: "저장된 로컬 환경설정을 기본값으로 초기화",
+      collapseSidebar: "사이드바 접기 (Ctrl+\\)",
+      expandSidebar: "사이드바 펼치기 (Ctrl+\\)",
+      openNavMenu: "탐색 메뉴 열기",
+      closeNavMenu: "탐색 메뉴 닫기",
+    },
+  },
+  accountExtras: {
+    sectionTitle: "관리자 계정, 네트워크 지역 및 언어·시간대",
+    sectionSubtitle:
+      "비밀번호는 로컬에서 솔트된 SHA-512 ($6$)로 즉시 해시되며, 평문 비밀번호는 절대 저장되거나 전송되지 않습니다.",
+    webPrivacyNotice:
+      "웹 공방 개인정보 보호 보장: 사용자 이름, 비밀번호 및 SSH 공개 키는 #r= 공유 링크나 .gfl.json 레시피에 절대 포함되지 않습니다(USB 제작 시 데스크톱 앱에서 로컬로 입력). 지역, 언어, 키보드 레이아웃은 아래에서 미리 설정할 수 있습니다.",
+    derivedSummaryLabel: "시스템 식별자 및 키보드",
+    editAdvanced: "고급 설정",
+    collapseAdvanced: "접기",
+    passwordHint: "로그인 및 sudo 권한 승격에 필수 (최소 4자)",
+    regionCardTitle: "지역 프로필, 시스템 언어 및 시간대",
+    regionSwitchDesc:
+      "지역을 변경하면 미러 서버 풀, 기본 시스템 언어, 한국어(Hangul) 등 입력기 프리셋이 함께 최적화됩니다.",
+    regionPrunedNotice:
+      "새 지역에서 제공되지 않는 앱이 자동으로 제외되었습니다: ",
+    sshKeysLabel: "SSH 공개 키 사전 등록 (선택 · 로컬 전용)",
+    sshKeysPlaceholder:
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (줄당 하나의 키)",
+    sshKeysHint:
+      "~/.ssh/authorized_keys (0600)에 설치되며 공유 레시피 내보내기 시 자동으로 제거됩니다.",
+    sshServerToggle:
+      "OpenSSH 서버 활성화 (공개 키 설정 시 비밀번호 SSH 로그인 자동 비활성화)",
+    sshKeyOnlyBadge: "공개 키 전용 인증 강화됨",
+    sshKeyInvalid:
+      "유효한 단일 줄 OpenSSH 공개 키를 입력하세요 (ssh-ed25519 / ecdsa / ssh-rsa, 최대 16개, command= 옵션 불가)",
+  },
+  networkExtras: {
+    sectionTitle: "사전 Wi-Fi 자동 연결, 미러 속도 테스트 및 프록시",
+    sectionSubtitle:
+      "모든 항목은 선택 사항입니다. Wi-Fi를 미리 설정하면 설치 및 첫 로그인 전에 그래픽 드라이버와 앱을 자동으로 구성합니다.",
+    webMirrorNotice:
+      "브라우저 샌드박스는 PC에 저장된 Wi-Fi 암호를 읽거나 교차 출처 미러 속도를 직접 측정할 수 없습니다. 아래는 선택된 지역의 공식 미러 풀이며, 실제 속도 측정은 데스크톱 앱에서 자동 실행됩니다.",
+    mirrorPoolPreviewBadge: "지역 추천 미러 풀",
+  },
+  bundleExtras: {
+    stateAll: "전체 선택됨",
+    statePartial: "사용자 지정",
+    stateNonePrefix: "포함",
+    stateNoneSuffix: "개 앱",
+    gamingEnvChip: "게이밍 런타임 (32-bit Vulkan / GameMode / MangoHud)",
+    preservedNotice: "다른 번들이나 개별 선택에서도 사용 중인 앱을 유지했습니다: ",
+    libraryTitle: "통합 소프트웨어 라이브러리",
+    librarySubtitle:
+      "위의 번들 칩이나 아래 앱 카드를 클릭해 자유롭게 선택/해제하세요. 중복 없이 실시간 동기화됩니다.",
+    nativeSteamTip:
+      "팁: 원활한 GPU 드라이버, GameMode, 컨트롤러 udev 접근 및 NTFS 공유를 위해 Flatpak 대신 검증된 공식 네이티브 'Steam'(DEB/RPM)을 권장합니다.",
+    manageQueue: "목록 관리",
+    collapseQueue: "목록 접기",
+    clearAll: "전체 해제",
+    sourceNative: "공식 패키지",
+    sourceFlatpak: "Flathub",
+    categories: {
+      all: "추천 및 전체",
+      browser: "브라우저",
+      social_office: "소셜 및 오피스",
+      media: "미디어",
+      gaming: "게이밍",
+      dev_creator: "개발 및 창작",
+    },
+  },
+  flashExtras: {
+    readinessTitle: "제작 전 준비 상태 점검",
+    readinessFixAction: "지금 입력하기 →",
+    readinessPass: "모든 필수 설정과 대상 미디어가 준비되었습니다",
+    readinessMsgs: {
+      passwordPending: "Linux 관리자 로그인 비밀번호가 아직 설정되지 않았습니다",
+      usbTargetMissing:
+        "대상 USB 플래시 드라이브를 선택하세요 (또는 출력 모드 변경)",
+      outputPathMissing: "대상 파일 또는 폴더 경로를 지정하세요",
+      localIsoMissing: "로컬 공식 Linux ISO 파일을 선택하세요",
+      localIsoLayoutInvalid:
+        "로컬 ISO가 UEFI x86_64 부팅 레이아웃 검증에 실패했습니다",
+      localIsoChecksumMismatch:
+        "로컬 ISO의 SHA-256 해시가 공식 릴리스와 일치하지 않습니다",
+    },
+    armingSafeBadge: "안전 보호 모드",
+    armingSafeSummary:
+      "안전 사전 설정 설치: 계정, Wi-Fi, 미러, 드라이버 및 앱을 자동 구성하며, Windows 드라이브 보호를 위해 디스크 선택 화면에서만 멈춥니다.",
+    armingUnlockBtn: "전체 디스크 초기화 잠금 해제…",
+    armingArmedBadge: "전체 초기화 활성화됨",
+    armingArmedSummary:
+      "ERASES ENTIRE DISK 부팅 메뉴를 추가합니다(내장 디스크 1개 PC는 무인 초기화, 다중 디스크 PC는 수동 디스크 선택으로 자동 전환). 자동 로그인은 비활성화됩니다.",
+    armingDisarmBtn: "안전 모드로 되돌리기",
+    startFlashArmed: "전체 초기화 부팅 미디어 제작 (ERASES DISK)",
+    topologyTitle: "적응형 UEFI 파티션 토폴로지 설계도",
+    topologyEsp: "ESP · FAT32 (서명된 Secure Boot + gfl/)",
+    topologyIso: "ISO9660 OS 페이로드",
+    topologySingle: "단일 FAT32 (서명된 Secure Boot + ISO + gfl/)",
+    topologyCache: "GFLCACHE · FAT32 (오프라인 Flatpak 및 패키지)",
+    topologyFree: "여유 공간 (원클릭 exFAT 전체 용량 복원 가능)",
+    bundleOfflineTitle:
+      "선택한 앱 및 Flatpak 오프라인 USB 사전 번들링 (GFLCACHE 대기 시간 제로)",
+    bundleOfflineDesc:
+      "선택한 Flatpak 및 공식 DEB/RPM 설치 파일을 USB 제작 시 미리 다운로드하여 USB에 함께 담습니다. OS 설치 단계에서 100% 오프라인으로 즉시 설치되어 첫 부팅 후 다운로드 진행률 표시줄을 기다릴 필요가 없습니다.",
+    bundleOfflineBadge: "첫 부팅 T=0초 즉시 완료",
+    stages: {
+      payload: "페이로드",
+      download: "ISO 및 오프라인 앱",
+      verify: "SHA-256 검증",
+      partition: "GPT 파티션",
+      write: "쓰기 및 동기화",
+    },
+    eventLogToggle: "상세 로그",
+    nvidiaAffinity:
+      "이 PC에서 Secure Boot를 켠 상태로 서명된 NVIDIA 드라이버가 작동합니다",
+    bazziteNvidiaAffinity:
+      "사전 빌드된 NVIDIA Open RTX 드라이버와 Steam 내장 (첫 로그인 즉시 사용)",
+    wireframeBottomDock: "하단 작업 표시줄",
+    wireframeSideDock: "측면 독",
+    fedoraNvidiaTitle:
+      "Fedora KDE + NVIDIA를 Secure Boot 환경에서 사용하려면 MOK 키 등록이 필요합니다",
+    fedoraNvidiaDetail:
+      "Fedora는 NVIDIA 커널 모듈을 로컬에서 컴파일(akmod-nvidia)하므로 Secure Boot가 켜져 있으면 첫 부팅 후 로컬 MOK 키 등록이 필요합니다(KDE 바탕화면에 원클릭 가이드 제공). 별도 설정 없이 즉시 NVIDIA 드라이버를 사용하려면 Ubuntu 26.04 LTS 또는 Bazzite NVIDIA RTX로 전환하세요.",
+    enterpriseWifiPrefix: "802.1X 엔터프라이즈 / 캠퍼스 Wi-Fi 감지됨",
+    enterpriseWifiDetail:
+      "eduroam / PEAP 등 학교·기업 네트워크는 개별 계정 인증을 사용하므로 단일 공유기 암호로 내보낼 수 없습니다. 설치 중에는 스마트폰 USB 테더링, 핫스팟 또는 유선 랜을 사용하고 데스크톱 진입 후 캠퍼스 Wi-Fi에 로그인하세요.",
+    isoCacheHit: "공식 ISO 로컬 캐시 완료 — 재다운로드 없이 즉시 기록",
+    isoCachePartial: "이전 다운로드 조각 감지됨 — 자동으로 이어받습니다",
+    isoCacheClear: "캐시 삭제",
+    ventoyDetectedTitle: "감지된 Ventoy 드라이브",
+    ventoyRescanBtn: "Ventoy 스캔",
+    ventoyMatchedIso: "Ventoy 내 일치하는 ISO:",
+    ventoyNoIsoFound: "이 Ventoy 드라이브에서 공식 ISO를 아직 찾지 못했습니다.",
+    ventoyCopyIsoLabel:
+      "검증된 공식 ISO를 이 Ventoy 드라이브에 자동으로 다운로드/복사",
+    usbEraseModalTitle: "선택한 USB 드라이브를 지우고 플래시하시겠습니까?",
+    usbEraseModalBody:
+      "이 USB 드라이브의 기존 파일과 파티션이 사전 설정된 GoForLinux UEFI 설치 미디어로 덮어쓰여집니다 (내장 Windows 시스템 디스크는 물리적으로 엄격히 분리·보호됩니다).",
+    usbEraseConfirmBtn: "삭제 확인 및 플래시 시작",
+    cancelBuildBtn: "취소",
+    cancellingBuildBtn: "취소 중…",
+    rawWriteLockHint: "USB 원시 섹터 기록 중 — 분리하지 마세요",
+    openDiskMgmtBtn: "Windows 디스크 관리 열기 (diskmgmt.msc)",
+    openPowerCfgBtn: "전원 옵션 열기 (powercfg.cpl)",
+    unallocatedBadgePrefix: "내장 할당되지 않은 공간:",
+    bootHotkeyBadgePrefix: "부팅 메뉴 키:",
+    antiFormatTitle:
+      "중요: Windows에서 '디스크를 포맷해야 합니다' 팝업이 뜨면 반드시 [취소]를 누르세요!",
+    antiFormatBody:
+      "Windows 탐색기는 Linux ISO 9660 시스템 파티션을 읽지 못해 포맷을 요청할 수 있습니다. 포맷을 누르면 방금 제작한 Linux 부팅 USB가 지워집니다!",
+    shiftRestartTip:
+      "Windows 11 단축 팁: Shift 키를 누른 채 [다시 시작] -> [장치 사용] -> [EFI USB Device]를 선택하면 바로 부팅됩니다.",
+    cheatSheetTitle:
+      "오프라인 재부팅 & BIOS 요약 카드 (스마트폰 촬영 또는 QR 스캔)",
+    cheatSheetSubtitle:
+      "100% 로컬 오프라인 생성 QR 코드(비밀번호나 Wi-Fi 암호 미포함) — 재부팅 전에 스마트폰 카메라로 스캔해 두세요.",
+    cheatSheetAccountLabel: "사전 설정 관리자",
+    cheatSheetBootKeyLabel: "UEFI 부팅 메뉴 키",
+    cheatSheetEntryLabel: "GRUB 메뉴 항목",
+    cheatSheetDiskTipLabel: "듀얼 부팅 디스크 선택",
+    cheatSheetDiskTipSafe: "대상 디스크 / 할당되지 않은 빈 공간 확인",
+    cheatSheetDiskTipWipe: "단일 내장 디스크 자동 초기화 활성화됨",
+    webHandoffTitle: "설치 레시피가 준비되었습니다 — PC에서 USB를 제작하세요",
+    webHandoffBody:
+      "웹 브라우저는 보안 샌드박스에서 실행되므로 메인보드 UEFI 상태를 검사하거나 물리적 USB 섹터에 직접 쓸 수 없습니다. 민감 정보가 없는 이 레시피를 원클릭으로 데스크톱 앱이나 CLI로 가져오세요:",
+    webCopyAndDownloadBtn: "레시피 복사 및 Windows 앱 다운로드",
+    webCopiedAndDownloading: "레시피 복사됨! GitHub Releases 여는 중…",
+    webMobileCopyLinkBtn: "레시피 링크 복사 (내 PC로 전송)",
+    webMobileCopiedLink: "링크 복사됨! PC 브라우저에서 열어주세요",
+    ventoyCoexistHint:
+      "다중 레시피 공존: 프로필별 템플릿(gfl/ventoy/<distro>--<user>.yaml/.ks)을 생성하여 하나의 공식 ISO에 여러 자동 설치 메뉴를 함께 사용할 수 있습니다.",
+    ventoyExistingCountPrefix: "이 ISO에 등록된 자동 설치 레시피 수:",
+    ventoyReplaceLabel:
+      "기존 레시피에 추가하지 않고 이 ISO의 자동 설치 설정을 덮어쓰기",
+    ventoyArchiveIsoTip:
+      "복사된 공식 ISO는 Ventoy 드라이브의 /ISO/ 폴더에 깔끔하게 정리됩니다.",
+    webVentoyZipTitle:
+      "Linux / macOS 사용자이거나 이미 Ventoy USB가 있으신가요? 압축만 풀면 되는 Ventoy 번들 (.zip)",
+    webVentoyZipBody:
+      "데스크톱 앱 설치 없이도 아래에 Linux 사용자 이름과 비밀번호를 입력하면 브라우저가 로컬에서 5,000라운드 $6$ SHA-512 해싱(서버 전송 제로)을 수행하여 오프라인 GoForLinux-Ventoy-Bundle.zip을 생성합니다.",
+    webVentoyUsernamePlaceholder: "Linux 사용자 이름 (예: alex)",
+    webVentoyPasswordPlaceholder: "로그인 비밀번호 (최소 4자, 로컬 해시)",
+    webVentoyDownloadBtn: "GoForLinux-Ventoy-Bundle.zip 생성 및 다운로드",
+    webVentoyBuildingBtn: "해싱 ($6$) 및 ZIP 패키징 중…",
+    webVentoyReadyPrefix: "다운로드됨:",
+    webVentoyUnzipHint:
+      "Ventoy USB 루트에 압축을 풀고 원본 공식 ISO를 /ISO/ (또는 루트)에 넣으세요.",
+    nativeSteamRecommendedBadge: "NTFS 공유 및 Proton 권장",
+    webDownloadGuideNote:
+      "GitHub Releases 페이지에서 GoForLinux_*_x64-setup.exe(설치형) 또는 GoForLinux-portable-x64.exe(무설치형)를 다운로드하세요(gfl.exe는 명령줄 CLI입니다). 앱 실행 후 '레시피 공유 -> 클립보드에서 붙여넣기'를 클릭하세요.",
+  },
+  previewExtras: {
+    unsetPasswordBanner:
+      "관리자 비밀번호가 아직 입력되지 않아 미리보기에 <PASSWORD_NOT_SET_YET> 자리 표시자가 표시됩니다. 제작 전 '계정 및 지역'에서 비밀번호를 설정하세요.",
+  },
+  recipes: {
+    button: "레시피 공유",
+    galleryTitle: "원클릭 추천 스타터 레시피 (자유롭게 수정 가능)",
+    gallerySubtitle:
+      "개발 워크스테이션, 고주사율 Steam 게이밍, 일상 노트북, 실습실 환경을 원클릭으로 불러온 뒤 원하는 대로 조정하세요.",
+    bannerPrefix: "적용된 레시피:",
+    bannerMeta: "안전 모드 강제 적용 · 계정, 비밀번호 및 Wi-Fi는 로컬 유지",
+    bannerAppsSuffix: "개 앱",
+    bannerDismiss: "닫기",
+    modalTitle: "설치 레시피 — 사전 설정 빌드 공유 및 가져오기",
+    modalSubtitle:
+      "레시피에는 배포판, 지역, 데스크톱 최적화 및 앱 목록만 포함됩니다. 계정 이름, 비밀번호 해시, Wi-Fi 암호, 프록시 및 디스크 초기화 설정은 자동으로 제거됩니다.",
+    zeroSecretsBadge: "민감 정보 제로 · 안전 모드 강제",
+    tabExport: "현재 설정 공유",
+    tabImport: "레시피 가져오기",
+    nameLabel: "레시피 이름 (선택)",
+    namePlaceholder: "예: 개발 & Steam 게이밍 워크스테이션",
+    descLabel: "간단한 설명 (선택)",
+    descPlaceholder: "예: Ubuntu 26.04 LTS + NVIDIA + 한글 입력기 + 필수 앱",
+    shareCodeLabel: "컴팩트 공유 링크 / 코드 (#r=)",
+    copyShareLink: "#r= 공유 링크 복사",
+    copiedShareLink: "클립보드에 복사됨!",
+    downloadJson: ".gfl.json 다운로드",
+    copyJson: "JSON 복사",
+    copiedJson: "JSON 복사됨!",
+    uploadFileBtn: ".gfl.json 파일 열기...",
+    pasteClipboardBtn: "클립보드에서 붙여넣기",
+    clipboardEmptyError:
+      "클립보드에서 유효한 #r= 링크나 .gfl.json 레시피를 찾지 못했습니다.",
+    importInputLabel: "또는 #r=... 공유 링크, URL, .gfl.json 내용을 붙여넣기",
+    importPlaceholder:
+      '#r=eyJzY2hlbWFfdmVyc2lvbiI6MS... 또는 { "schema_version": 1, ... } 붙여넣기',
+    applyBtn: "검증 및 레시피 적용",
+    applying: "검증 중...",
+    importSuccess:
+      "레시피가 적용되었습니다! 안전 모드가 강제 적용되었으며 로컬 계정과 네트워크를 확인하세요.",
+    jumpToPasswordBtn: "관리자 비밀번호 설정하러 가기 →",
+    clipboardDetectedPrefix: "클립보드에서 레시피 감지됨:",
+    clipboardImportBtn: "클립보드 레시피 적용",
+    copyRawCode: "#r= 토큰만 복사",
+    copiedRawCode: "토큰 복사됨!",
+    copyDeepLink: "앱 실행 링크 복사 (goforlinux://)",
+    copiedDeepLink: "앱 링크 복사됨!",
+    copyCliCmd: "CLI 명령 복사",
+    copiedCliCmd: "CLI 복사됨!",
+    webHubBadge: "온라인 레시피 공방",
+    webHubSubtitle:
+      "온라인에서 배포판과 앱을 안전하게 구성(민감 정보 제로)한 뒤 Windows 앱으로 바로 가져가세요.",
+    openInDesktopBtn: "앱이 설치되어 있나요? 바로 열기",
+    downloadWindowsBtn: "레시피 복사 및 Windows 앱 다운로드",
+    close: "닫기",
+  },
+  preflight: {
+    step1Title: "호스트 하드웨어 호환성 스캔",
+    step4Title: "호스트 듀얼 부팅 및 펌웨어 안내",
+    step4Subtitle:
+      "이 PC에서 감지된 항목입니다 — 현재 PC에 Linux를 설치하거나 듀얼 부팅할 계획이라면 아래 내용을 확인하세요.",
+    firmwareUefi: "UEFI 펌웨어",
+    firmwareLegacy: "레거시 BIOS",
+    firmwareUnknown: "펌웨어 알 수 없음",
+    secureBootOn: "Secure Boot: 켜짐",
+    secureBootOff: "Secure Boot: 꺼짐",
+    wifiReady: "Wi-Fi 드라이버 준비됨",
+    allClear: "이 호스트에서 듀얼 부팅이나 펌웨어 방해 요소가 감지되지 않았습니다.",
+    severity: {
+      info: "팁",
+      warning: "권장 조치",
+      blocker: "조치 필요",
+    },
+    switchToPrefix: "전환:",
+    advisoryCopy: {
+      legacy_bios_detected: {
+        title: "레거시 BIOS 모드 감지됨 (비-UEFI)",
+        detail:
+          "UEFI 부팅 USB는 UEFI 부팅 모드가 필요합니다. 메인보드 펌웨어를 UEFI로 전환하거나 구형 BIOS 호환을 위해 Ventoy 자동 설치 번들을 선택하세요.",
+      },
+      intel_rst_vmd_active: {
+        title: "Intel RST / VMD 스토리지 컨트롤러가 활성화되어 있습니다",
+        detail:
+          "Intel RST/VMD RAID 모드에서는 Linux 설치 프로그램이 내장 NVMe SSD를 인식할 수 없습니다. Windows 안전 부팅 설정 후 BIOS에서 AHCI 모드로 변경(또는 VMD 비활성화)하세요.",
+      },
+      nvidia_secure_boot: {
+        title: "NVIDIA GPU + UEFI Secure Boot 켜짐",
+        detail:
+          "Ubuntu 26.04 LTS는 서명된 NVIDIA 커널 모듈을 포함해 Secure Boot 환경에서 즉시 작동하며, Bazzite NVIDIA RTX도 NVIDIA Open 드라이버가 사전 내장되어 있습니다. Fedora KDE는 첫 부팅 후 MOK 키 등록이 필요합니다.",
+      },
+      fast_startup_enabled: {
+        title: "Windows '빠른 시작 켜기'(하이브리드 최대 절전)가 활성화됨",
+        detail:
+          "Windows와 듀얼 부팅하기 전에 '전원 옵션 -> 전원 단추 작동 설정'에서 빠른 시작을 끄거나 Shift를 누른 채 시스템 종료를 클릭하여 공유 NTFS 파티션 및 Wi-Fi/Bluetooth 잠금을 해제하세요.",
+      },
+      bit_locker_enabled: {
+        title: "C: 드라이브에 BitLocker 암호화가 활성화되어 있습니다",
+        detail:
+          "Windows 파티션 크기를 줄이거나 UEFI 부팅 순서를 변경하기 전에 48자리 BitLocker 복구 키를 Microsoft 계정이나 별도 메모에 반드시 백업하세요.",
+      },
+      unsupported_wifi_chipset: {
+        title: "설치 중 스마트폰 USB 테더링 또는 유선 랜이 필요할 수 있음",
+        detail:
+          "감지된 무선 칩셋 중 일부가 기본 커널 드라이버를 포함하지 않습니다. 첫 부팅 시 추가 드라이버 다운로드를 위해 USB 테더링이나 랜선을 준비해 주세요.",
+      },
+      low_unallocated_disk_space: {
+        title: "내장 디스크의 할당되지 않은 공간이 25 GiB 미만입니다",
+        detail:
+          "이 PC에 듀얼 부팅하려면 Windows 디스크 관리(diskmgmt.msc)에서 C: 또는 D:를 우클릭해 '볼륨 축소'로 50~80 GiB를 확보하세요. 중요: 확보된 검은색 '할당되지 않음' 공간을 그대로 두고 새 단순 볼륨 만들기나 포맷을 하지 마세요!",
+      },
+    },
+  },
+  usbRestore: {
+    button: "전체 용량 복원",
+    restoring: "USB 복원 중...",
+    modalTitle: "USB 드라이브를 전체 용량 일반 저장소로 복원하시겠습니까?",
+    modalBody:
+      "선택한 USB의 모든 Linux 부팅/ISO 파티션을 지우고 일상용 단일 전체 용량 드라이브(>32 GiB는 exFAT, <=32 GiB는 FAT32)로 다시 포맷합니다.",
+    labelInput: "볼륨 레이블 (영문, 숫자, _, - · 최대 11자)",
+    confirmBtn: "지우고 전체 용량 복원",
+    cancelBtn: "취소",
+    successTitle: "USB 드라이브가 전체 용량으로 복원되었습니다",
+  },
+  step1: {
+    title: "Linux 시스템 및 데스크톱 환경 선택",
+    subtitle:
+      "Microsoft 서명 공식 UEFI Secure Boot 로더를 바이트 단위로 그대로 보존하며, 선택한 모든 최적화와 드라이버를 자동으로 구성합니다.",
+    isoSize: "공식 ISO",
+    arch: "아키텍처",
+    experienceTitle: "설치 직후 바로 쓰는 데스크톱 최적화",
+    windowsLike: "익숙한 하단 작업 표시줄 및 클릭 최소화",
+    windowsLikeDesc:
+      "Ubuntu Dock을 Windows 11처럼 하단에 배치합니다 (Fedora KDE 및 Bazzite KDE는 기본으로 이 레이아웃을 사용합니다).",
+    autoGpu: "NVIDIA / AMD 그래픽 드라이버 자동 감지 및 설치",
+    autoGpuDesc:
+      "대상 PC의 GPU를 lspci로 식별하며 Secure Boot가 미서명 모듈을 차단할 경우 안전하게 건너뜁니다.",
+    codecs: "MP4 / H.264 / HEVC 동영상 및 음악 코덱 기본 설치",
+    codecsDesc:
+      "대화형 글꼴 약관 팝업에 멈추지 않고 멀티미디어 코덱을 자동 설치합니다.",
+    gamingReady: "PC 게이밍 준비 완료 (32-bit Vulkan, GameMode, MangoHud)",
+    gamingReadyDesc:
+      "Steam Proton으로 Windows 게임을 부드럽게 실행하는 데 필요한 런타임을 모두 준비합니다.",
+    cjkFonts: "선명한 한중일 글꼴 렌더링 (Noto Sans / Serif CJK)",
+    cjkFontsDesc:
+      "한국어, 중국어, 일본어 웹페이지와 문서에서 글자 깨짐(두부 상자)과 흐릿함을 방지합니다.",
+    devToolchain:
+      "개발자 툴체인 & CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
+    devToolchainDesc:
+      "필수 컴파일러, 터미널 도구 및 코딩용 고정폭 글꼴을 한 번에 설치합니다.",
+    containerRuntimeLabel: "컨테이너 엔진 (실습실 및 개발용)",
+    containerRuntimes: {
+      none: "없음 — 컨테이너 데몬 사전 설치 안 함",
+      podman_rootless:
+        "Rootless Podman (권장 — 데몬 없음, Docker CLI 호환)",
+      docker: "Docker Engine + Compose (사용자를 docker 그룹에 자동 추가)",
+    },
+    imeLabel: "한국어 / 중·일 입력기 프리셋 (Wayland 네이티브)",
+    imes: {
+      none: "없음 (영문 / 유럽 키보드)",
+      pinyin: "중국어 간체 — Pinyin (IBus / Fcitx 5)",
+      mozc: "일본어 — Mozc (IBus / Fcitx 5)",
+      hangul: "한국어 — Hangul 한글 입력기 (IBus / Fcitx 5)",
+    },
+    dotfilesLabel:
+      "읽기 전용 ~/dotfiles Git 클론 (선택 · 공개 HTTPS 전용)",
+    dotfilesPlaceholder: "https://github.com/username/dotfiles",
+    dotfilesHint:
+      "일반 사용자 권한으로 ~/dotfiles에 복제합니다 (Git hooks, 서브모듈 및 LFS smudge 강제 비활성화 — 자동 스크립트 실행 제로).",
+    dotfilesInvalid:
+      "자격 증명이나 쿼리 문자열이 없는 공개 HTTPS Git 저장소 URL을 입력하세요 (예: https://github.com/user/dotfiles)",
+    pendingDotfilesTitle:
+      "가져온 외부 레시피에 공개 ~/dotfiles 저장소가 포함되어 있습니다",
+    pendingDotfilesDetail:
+      "보안을 위해 외부 레시피의 dotfiles 저장소는 기본적으로 해제되어 있습니다. 신뢰할 수 있는 저장소인 경우에만 아래를 체크하세요 (Hook 비활성화 읽기 전용 복제):",
+    pendingDotfilesAllow: "이 저장소를 ~/dotfiles에 함께 복제",
+  },
+  step2: {
+    title: "Linux 계정, 언어 및 네트워크",
+    subtitle:
+      "비밀번호는 설정 파일에 기록되기 전 로컬에서 솔트된 SHA-512 ($6$)로 해시되며 평문은 절대 저장되지 않습니다.",
+    accountCard: "기본 관리자 계정",
+    displayName: "표시 이름",
+    username: "Linux 사용자 이름 (소문자 시작)",
+    password: "로그인 비밀번호 (최소 4자)",
+    hostname: "컴퓨터 이름 (Hostname)",
+    autoLogin: "시작 시 자동 로그인 (전체 초기화 모드에서는 안전상 비활성화)",
+    localeCard: "언어, 시간대 및 키보드",
+    locale: "시스템 언어",
+    timezone: "시간대 (IANA)",
+    keyboard: "키보드 레이아웃 (XKB)",
+    keyboardVariant: "변형 (선택, 예: nodeadkeys, intl)",
+    wifiCard: "사전 Wi-Fi 자동 연결 (선택)",
+    wifiDesc:
+      "설치 및 첫 부팅 중에 자동으로 Wi-Fi에 연결하여 데스크톱 진입 전에 드라이버와 앱을 완성합니다.",
+    importWifi: "현재 Wi-Fi 가져오기",
+    importingWifi: "WLAN 읽는 중...",
+    noActiveWifi: "이 PC에서 활성 Wi-Fi 연결이 감지되지 않았습니다.",
+    clearWifi: "Wi-Fi 지우기",
+    ssid: "Wi-Fi 네트워크 이름 (SSID)",
+    wifiSecurity: "보안 방식",
+    wifiSecOptions: {
+      wpa_psk: "WPA2 / WPA3 호환",
+      wpa3_sae: "WPA3-Personal (SAE / 6 GHz)",
+      open: "개방형 (비밀번호 없음)",
+    },
+    wifiPsk: "Wi-Fi 비밀번호",
+    wifiHidden: "숨겨진 네트워크 (SSID 브로드캐스트 안 함)",
+    wifiUsbNote:
+      "보안 안내: Wi-Fi를 사전 등록하면 암호가 USB 설치 설정(Linux 권한 0600)에 저장됩니다. USB를 타인에게 빌려줄 때는 전체 용량 복원으로 초기화하세요.",
+    mirrorCard: "동시 미러 속도 측정 및 프록시",
+    mirrorDesc:
+      "ISO, 시스템 패키지, RPM Fusion 및 Flathub 미러를 동시에 측정하고 공식 폴백을 유지합니다.",
+    runSpeedtest: "최고 속도 미러 측정",
+    testingMirrors: "측정 중...",
+    fastestMirror: "최고 속도",
+    officialFallback: "공식 폴백",
+    poolIso: "ISO 이미지",
+    poolPkg: "시스템 패키지",
+    poolFlathub: "Flathub",
+    poolRpmfusion: "RPM Fusion",
+    proxyToggle: "수동 HTTP / SOCKS5 프록시 사용",
+    proxyHttp: "HTTP 프록시 URL (예: http://192.168.1.2:7890)",
+    proxyHttps: "HTTPS 프록시 URL (선택, 비워두면 HTTP 프록시 사용)",
+    noProxy: "프록시 제외 호스트 (쉼표로 구분)",
+    validation: {
+      displayName: ":, \", \\, $, ` 문자를 제외한 1~64자를 입력하세요",
+      usernameFormat:
+        "영문 소문자, 숫자, `_`, `-`만 허용 (a-z 또는 `_`로 시작, 최대 32자)",
+      usernameReserved: "시스템 예약 계정 이름은 사용할 수 없습니다: ",
+      passwordShort: "비밀번호는 최소 4자 이상이어야 합니다",
+      hostname:
+        "RFC 1123 호스트 이름 형식만 허용됩니다 (영문, 숫자, `-`, 앞뒤 `-` 불가)",
+      timezone: "유효한 IANA 시간대를 입력하세요 (예: Asia/Seoul, UTC)",
+      keyboardVariant: "영문 소문자, 숫자, `_`, `-`만 허용 (최대 32자)",
+      wifiSsid: "Wi-Fi SSID는 제어 문자 없는 1~32 UTF-8 바이트여야 합니다",
+      wifiPsk: "WPA/WPA3 암호는 8~63 UTF-8 바이트 또는 64자리 16진수여야 합니다",
+      proxyEmpty: "수동 프록시 모드에서는 HTTP 또는 HTTPS/SOCKS5 URL을 입력하세요",
+      proxyInvalidUrl:
+        "잘못된 프록시 URL 형식입니다 (http/https/socks5://host:port): ",
+      noProxyInvalid: "쉼표로 구분된 호스트만 입력하세요 (공백 및 따옴표 불가)",
+    },
+  },
+  step3: {
+    title: "앱 및 시나리오 번들 — 첫 로그인 전에 준비 완료",
+    subtitle:
+      "번들을 클릭해 전체 앱을 한 번에 선택하거나 번들 안에서 개별 항목만 해제할 수 있습니다. GFLCACHE 오프라인 번들링을 켜면 OS 설치 중 인터넷 없이 즉시 설치됩니다.",
+    presetsTitle: "원클릭 시나리오 번들 (개별 조정 가능)",
+    curatedTitle: "검증된 공식 네이티브 패키지",
+    flathubTitle: "Flathub의 2,500개 이상 앱 검색",
+    searchPlaceholder:
+      "앱 검색 (예: Firefox, Telegram, Krita, Spotify, OBS)...",
+    searching: "검색 중...",
+    selectedTitle: "선택된 사전 설치 대기열",
+    noAppsSelected: "깨끗한 기본 데스크톱 — 추가 타사 앱이 선택되지 않았습니다.",
+    verified: "공식 인증",
+  },
+  step4: {
+    title: "디스크 안전 정책 및 부팅 미디어 제작",
+    subtitle:
+      "기본 안전 모드는 '어느 디스크에 설치할지' 선택하는 마지막 단계만 제외하고 모두 자동화하여 듀얼 부팅 Windows 드라이브를 안전하게 보호합니다.",
+    safetyTitle: "대상 PC 디스크 안전 정책",
+    safeModeTitle: "안전 사전 설정 설치 (권장)",
+    safeModeDesc:
+      "언어, 계정, Wi-Fi, 미러, 드라이버 및 앱을 자동 설정하며 설치할 디스크 확인 화면에서만 멈춥니다.",
+    wipeModeTitle:
+      "완전 무인 디스크 전체 초기화 (고급 — 디스크 전체 삭제)",
+    wipeModeDesc:
+      "내장 디스크가 1개인 PC를 무인으로 초기화하는 ERASES ENTIRE DISK 부팅 항목을 추가합니다(다중 디스크 PC는 보조 드라이브 보호를 위해 수동 확인으로 자동 전환). 자동 로그인은 비활성화됩니다.",
+    includeLive:
+      "'Live 데스크톱 체험 (PC 변경 없음)' 부팅 메뉴 항목 유지",
+    outputTitle: "출력 대상 미디어",
+    modes: {
+      usb_uefi:
+        "부팅 가능한 UEFI USB 메모리 (적응형 FAT32 / 듀얼 ESP + ISO 9660)",
+      virtual_usb_image: "가상 UEFI 디스크 이미지 (QEMU / dd용 .img)",
+      vm_seed: "초경량 VM 시드 ISO (CIDATA / OEMDRV, 약 1 MiB)",
+      ventoy_bundle: "Ventoy 자동 설치 번들 (레거시 BIOS 호환)",
+    },
+    isoSourceTitle: "공식 Linux ISO 원본",
+    isoDownload: "최고 속도 미러에서 자동 다운로드 및 공식 SHA-256 검증",
+    isoLocal: "이미 다운로드한 공식 ISO 파일 사용",
+    browseIso: "ISO 선택...",
+    inspectIso: "SHA-256 검증",
+    inspectingIso: "확인 중...",
+    layoutReady: "준비됨 (UEFI x64 · 적응형 FAT32 / 듀얼 파티션)",
+    layoutSingleFat32: "단일 파티션 UEFI FAT32 (< 4 GiB)",
+    layoutDualEsp: "적응형 듀얼 파티션 (FAT32 ESP + ISO 9660 >= 4 GiB)",
+    shaVerified: "공식 SHA-256 해시 일치",
+    shaMismatch: "SHA-256이 공식 릴리스와 일치하지 않습니다!",
+    skipChecksumLabel: "사용자 지정 / 수정된 ISO 허용 (공식 SHA-256 검증 건너뛰기)",
+    usbPickerTitle: "대상 USB 플래시 드라이브 (내장 시스템 디스크 자동 차단)",
+    refreshUsb: "새로고침",
+    fixedUsbBadge: "외장 USB SSD/HDD",
+    includeFixedUsb: "외장 USB SSD / HDD 표시 (주의해서 선택하세요!)",
+    noUsbFound:
+      "이동식 USB 플래시 드라이브가 감지되지 않았습니다. 8 GB 이상의 USB를 삽입하세요 (테스트 시 가상 UEFI 이미지 / VM 시드 ISO로 전환 가능).",
+    outputPathLabel: "대상 파일 / 폴더 경로",
+    browseOutput: "찾아보기...",
+    idleHint: "볼륨: GOFORLINUX · Microsoft 서명 Secure Boot shim/GRUB 원본 보존",
+    startFlash: "사전 설정 부팅 미디어 제작",
+    building: "부팅 미디어 제작 중...",
+    wipeModalTitle: "완전 무인 디스크 초기화 항목을 활성화하시겠습니까?",
+    wipeModalBody:
+      "내장 디스크가 1개인 PC에서 이 USB로 부팅해 'ERASES ENTIRE DISK' 항목을 선택하면 추가 확인 없이 내장 드라이브 전체를 초기화합니다(다중 디스크 PC는 보조 드라이브 보호를 위해 수동 디스크 확인에서 일시 중지). 확인하려면 아래에 대문자로 WIPE를 입력하세요.",
+    wipeConfirmPlaceholder: "확인하려면 WIPE 입력",
+    cancel: "취소",
+    confirmWipe: "전체 초기화 모드 활성화",
+    doneTitle: "GoForLinux 부팅 미디어가 준비되었습니다!",
+    nextBootGuide:
+      "대상 PC에 USB를 꽂고 전원을 켠 직후 UEFI 부팅 메뉴 키(Dell/Lenovo F12, MSI/ASRock F11, ASUS F8/Esc, HP F9)를 눌러 'GoForLinux: Safe Preconfigured Install'을 선택하세요.",
+    nextFileGuide: {
+      virtual_usb_image:
+        "이 UEFI GPT 디스크 이미지(.img)를 QEMU/KVM(OVMF) 가상 머신에 연결하거나 dd로 물리 USB에 직접 기록하세요.",
+      vm_seed:
+        "VMware, VirtualBox, Proxmox 또는 QEMU/KVM에서 공식 Linux 설치 ISO와 함께 이 시드 ISO(CIDATA / OEMDRV)를 보조 CD-ROM 드라이브로 마운트하세요.",
+      ventoy_bundle:
+        "생성된 Ventoy 폴더 내용물(ventoy/ventoy.json 및 gfl/)을 공식 Linux ISO와 함께 Ventoy USB 데이터 파티션 루트에 복사하세요.",
+    },
+    phases: {
+      generatingPayload: "무인 설치 매니페스트 생성 중",
+      resolvingChecksum: "공식 SHA-256 체크섬 확인 중",
+      downloadingIso: "미러에서 공식 ISO 다운로드 중:",
+      downloadingOfflinePackages: "오프라인 앱 및 Flatpak 사전 번들링 중",
+      mirrorSwitched: "미러 자동 전환됨",
+      verifyingChecksum: "ISO SHA-256 무결성 검증 중",
+      checksumVerified: "공식 SHA-256 검증 완료",
+      formattingUsb: "UEFI GPT (GOFORLINUX) 포맷 중:",
+      writingFiles: "파일 기록 중:",
+    },
+  },
+  preview: {
+    title: "생성된 무인 매니페스트 및 UEFI GRUB 메뉴 미리보기",
+    subtitle:
+      "비밀번호는 솔트 해시($6$) 처리되며 모든 셸 값은 안전하게 이스케이프되고 공식 Secure Boot 바이너리는 원본 그대로 유지됩니다.",
+    tabManifest: "무인 매니페스트",
+    tabGrub: "UEFI GRUB 메뉴 (grub.cfg)",
+    tabFiles: "오버레이 파일 트리",
+    rendering: "미리보기 렌더링 중...",
+    close: "미리보기 닫기",
+  },
+};
