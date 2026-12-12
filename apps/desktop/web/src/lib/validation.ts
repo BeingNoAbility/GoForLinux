@@ -147,6 +147,72 @@ export function parseSshAuthorizedKeysInput(raw: string): string[] {
     .filter((l) => l.length > 0 && !l.startsWith("#"));
 }
 
+/**
+ * Mirror `gfl_schema::is_valid_dotfiles_repo_url`: HTTPS-only public Git URL
+ * without credentials, query strings, fragments, leading `-` option injection, or `..` traversal.
+ */
+export function isValidDotfilesRepoUrl(u: string): boolean {
+  if (!u || u.length > 512 || !u.startsWith("https://")) {
+    return false;
+  }
+  for (let i = 0; i < u.length; i++) {
+    const ch = u[i];
+    const code = u.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code >= 0x7f ||
+      "\"'`$\\;|&<>(){}*!?#".includes(ch)
+    ) {
+      return false;
+    }
+  }
+  const rest = u.slice("https://".length);
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx <= 0) return false;
+  const authority = rest.slice(0, slashIdx);
+  const rawPath = rest.slice(slashIdx + 1);
+  if (
+    !authority ||
+    authority.includes("@") ||
+    authority.startsWith("[")
+  ) {
+    return false;
+  }
+  let host = authority;
+  const colonIdx = authority.indexOf(":");
+  if (colonIdx !== -1) {
+    host = authority.slice(0, colonIdx);
+    const portStr = authority.slice(colonIdx + 1);
+    if (!/^[0-9]{1,5}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    if (port < 1 || port > 65535) return false;
+  }
+  const labels = host.split(".");
+  if (labels.length < 2 || !labels.every((l) => HOSTNAME_LABEL_RE.test(l))) {
+    return false;
+  }
+  const tld = labels[labels.length - 1] ?? "";
+  if (tld.length < 2 || !/^[A-Za-z]+$/.test(tld)) {
+    return false;
+  }
+  const trimmedPath = rawPath.replace(/\/+$/, "");
+  if (!trimmedPath) return false;
+  const segs = trimmedPath.split("/");
+  if (segs.length < 2 || segs.length > 8) {
+    return false;
+  }
+  return segs.every(
+    (seg) =>
+      seg.length >= 1 &&
+      seg.length <= 100 &&
+      seg !== "." &&
+      seg !== ".." &&
+      !seg.startsWith("-") &&
+      !seg.startsWith(".") &&
+      /^[A-Za-z0-9._-]+$/.test(seg),
+  );
+}
+
 /** Mirror `gfl_schema::is_valid_proxy_url` (`http`, `https`, `socks5`, `socks5h`, port 1..65535). */
 export function isValidProxyUrl(u: string): boolean {
   if (!u || u.length > 1024) return false;
@@ -238,6 +304,7 @@ export interface ValidationMessages {
   proxyInvalidUrl: (u: string) => string;
   noProxyInvalid: string;
   sshKeyInvalid?: string;
+  dotfilesInvalid?: string;
 }
 
 export function validateStep2Fields(
@@ -251,6 +318,7 @@ export function validateStep2Fields(
     wifi: WifiConfig | null;
     proxy: ProxyConfig;
     sshAuthorizedKeys?: string[];
+    dotfilesRepo?: string | null;
   },
   msg: ValidationMessages,
 ): Record<string, string> {
@@ -292,6 +360,13 @@ export function validateStep2Fields(
         msg.sshKeyInvalid ??
         "Invalid OpenSSH public key (expected ssh-ed25519 / ecdsa / ssh-rsa single-line key)";
     }
+  }
+
+  const dotfilesTrimmed = input.dotfilesRepo?.trim() ?? "";
+  if (dotfilesTrimmed && !isValidDotfilesRepoUrl(dotfilesTrimmed)) {
+    errs["experience.dotfiles_repo"] =
+      msg.dotfilesInvalid ??
+      "Enter a public HTTPS Git repository URL without credentials or query strings (e.g. https://github.com/user/dotfiles)";
   }
 
   if (!isValidTimezone(input.timezone.trim())) {
@@ -378,6 +453,10 @@ export const FIELD_SECTION_MAP: Record<
   string,
   { section: WorkbenchSection; domId: string }
 > = {
+  "experience.dotfiles_repo": {
+    section: "system",
+    domId: "gfl-input-dotfiles-repo",
+  },
   "identity.display_name": {
     section: "account",
     domId: "gfl-input-display-name",
@@ -453,6 +532,7 @@ export function evaluateWorkbenchReadiness(
     skipLocalChecksum: boolean;
     copyIsoToVentoy?: boolean;
     sshAuthorizedKeys?: string[];
+    dotfilesRepo?: string | null;
   },
   msg: ReadinessMessages,
 ): WorkbenchReadinessSummary {

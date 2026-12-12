@@ -6,7 +6,7 @@ import type {
   RemoteCatalog,
   SoftwareSelection,
 } from "../types/gfl";
-import { hasControlChars } from "./validation.ts";
+import { hasControlChars, isValidDotfilesRepoUrl } from "./validation.ts";
 
 export interface GflRecipe {
   schema_version: number;
@@ -30,7 +30,11 @@ const MAX_FLATPAK_IDS = 256;
 
 const VALID_REGIONS: RegionProfile[] = ["global", "cn", "jp", "kr"];
 const VALID_IMES: ImePreset[] = ["none", "pinyin", "mozc", "hangul"];
-const VALID_CONTAINER_RUNTIMES: ContainerRuntime[] = ["none", "podman_rootless", "docker"];
+const VALID_CONTAINER_RUNTIMES: ContainerRuntime[] = [
+  "none",
+  "podman_rootless",
+  "docker",
+];
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -54,6 +58,7 @@ const ALLOWED_EXPERIENCE_KEYS = new Set([
   "windows_like_desktop",
   "dev_toolchain",
   "container_runtime",
+  "dotfiles_repo",
 ]);
 
 const ALLOWED_SOFTWARE_KEYS = new Set([
@@ -303,7 +308,23 @@ export function validateRecipe(
     throw new Error(`Invalid container_runtime: ${String(ctRaw)}`);
   }
   const containerRuntime = ctRaw as ContainerRuntime;
-  // Match Rust `ExperienceConfig::default()` (`skip_serializing_if` omits `dev_toolchain: false` & `container_runtime: "none"`).
+
+  let dotfilesRepo: string | undefined;
+  if (rawExp.dotfiles_repo !== undefined && rawExp.dotfiles_repo !== null) {
+    if (typeof rawExp.dotfiles_repo !== "string") {
+      throw new Error("Invalid string field `experience.dotfiles_repo` in recipe.");
+    }
+    const trimmedRepo = rawExp.dotfiles_repo.trim();
+    if (trimmedRepo.length > 0) {
+      if (!isValidDotfilesRepoUrl(trimmedRepo)) {
+        throw new Error(
+          `Invalid HTTPS dotfiles repository URL \`${trimmedRepo}\` in recipe.`,
+        );
+      }
+      dotfilesRepo = trimmedRepo;
+    }
+  }
+
   const experience: ExperienceConfig = {
     ime_preset: imeRaw as ImePreset,
     cjk_font_tuning: resolveOptionalBoolean(
@@ -335,6 +356,7 @@ export function validateRecipe(
     ...(containerRuntime !== "none"
       ? { container_runtime: containerRuntime }
       : {}),
+    ...(dotfilesRepo ? { dotfiles_repo: dotfilesRepo } : {}),
   };
 
   if (
@@ -459,6 +481,7 @@ export function parseRecipeJson(
 }
 
 export function encodeRecipeShareHash(recipe: GflRecipe): string {
+  const cleanDotfiles = recipe.experience.dotfiles_repo?.trim() || "";
   const normalized: GflRecipe = {
     ...recipe,
     experience: {
@@ -472,6 +495,9 @@ export function encodeRecipeShareHash(recipe: GflRecipe): string {
       ...(recipe.experience.container_runtime &&
       recipe.experience.container_runtime !== "none"
         ? { container_runtime: recipe.experience.container_runtime }
+        : {}),
+      ...(cleanDotfiles && isValidDotfilesRepoUrl(cleanDotfiles)
+        ? { dotfiles_repo: cleanDotfiles }
         : {}),
     },
   };

@@ -19,6 +19,7 @@ import { sha512Crypt } from "./sha512Crypt.ts";
 import {
   RESERVED_USERNAMES,
   hasControlChars,
+  isValidDotfilesRepoUrl,
   isValidHostname,
   isValidUsernameFormat,
 } from "./validation.ts";
@@ -138,8 +139,9 @@ export function buildZipArchive(entries: ZipFileEntry[]): Uint8Array {
 }
 
 const FEDORA_VENTOY_DRACUT_HOOK = `#!/bin/sh
-# GoForLinux Ventoy Live Kickstart Bridge for Fedora Live (dracut pre-pivot)
+# GoForLinux Ventoy Live Kickstart Bridge for Fedora Live / Bazzite Live (dracut pre-pivot)
 if [ -s /ventoy/autoinstall ] && [ -d /sysroot/usr/share/anaconda ] && [ -x /sysroot/usr/bin/liveinst ]; then
+  cp /sysroot/usr/share/anaconda/interactive-defaults.ks /sysroot/usr/share/anaconda/gfl-orig-interactive-defaults.ks 2>/dev/null || true
   cp /ventoy/autoinstall /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
   chmod 0644 /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
   mkdir -p /sysroot/etc/xdg/autostart 2>/dev/null || true
@@ -196,7 +198,6 @@ async function buildFedoraVentoyBridgeTarGz(): Promise<Uint8Array> {
   writeOctalTarField(tar, 116, 8, 0);
   writeOctalTarField(tar, 124, 12, body.length);
   writeOctalTarField(tar, 136, 12, 1735689600);
-  // Checksum field filled with spaces before summing
   for (let i = 148; i < 156; i++) tar[i] = 0x20;
   tar[156] = "0".charCodeAt(0); // Regular file
   tar.set(enc.encode("ustar\0"), 257);
@@ -260,6 +261,7 @@ function collectSelectedSoftware(
   dnfPkgs: string[];
   flatpakIds: string[];
 } {
+  const isAtomic = distro.adapter === "fedora-atomic-v1";
   const aptSet = new Set<string>();
   const dnfSet = new Set<string>();
   const fpSet = new Set<string>(software.flatpak_ids);
@@ -274,6 +276,16 @@ function collectSelectedSoftware(
   }
 
   for (const cid of curatedIds) {
+    if (isAtomic) {
+      // On Bazzite (`fedora-atomic-v1`), Steam & Proton are pre-baked in the OCI image,
+      // and Chrome / VS Code / WeChat route cleanly through Flathub without `rpm-ostree`.
+      if (cid === "steam") continue;
+      if (cid === "chrome") fpSet.add("com.google.Chrome");
+      else if (cid === "vscode") fpSet.add("com.visualstudio.code");
+      else if (cid === "wechat") fpSet.add("com.tencent.WeChat");
+      continue;
+    }
+
     const app = catalog.curated_apps.find((a) => a.id === cid);
     if (!app) continue;
     const inst = app.installers[distro.family] as
@@ -304,6 +316,7 @@ function collectSelectedSoftware(
 
 function buildFirstbootProvisionScript(params: {
   family: "ubuntu" | "fedora";
+  isAtomic: boolean;
   username: string;
   region: string;
   experience: ExperienceConfig;
@@ -316,6 +329,7 @@ function buildFirstbootProvisionScript(params: {
 }): string {
   const {
     family,
+    isAtomic,
     username,
     region,
     experience,
@@ -330,69 +344,71 @@ function buildFirstbootProvisionScript(params: {
   const extraApt: string[] = [...aptPkgs];
   const extraDnf: string[] = [...dnfPkgs];
 
-  if (experience.cjk_font_tuning) {
-    if (family === "ubuntu") extraApt.push("fonts-noto-cjk");
-    else extraDnf.push("google-noto-sans-cjk-fonts", "google-noto-serif-cjk-fonts");
-  }
-  if (experience.ime_preset === "pinyin") {
-    if (family === "ubuntu") extraApt.push("ibus-libpinyin");
-    else extraDnf.push("fcitx5", "fcitx5-chinese-addons", "fcitx5-configtool");
-  } else if (experience.ime_preset === "mozc") {
-    if (family === "ubuntu") extraApt.push("ibus-mozc");
-    else extraDnf.push("fcitx5", "fcitx5-mozc", "fcitx5-configtool");
-  } else if (experience.ime_preset === "hangul") {
-    if (family === "ubuntu") extraApt.push("ibus-hangul");
-    else extraDnf.push("fcitx5", "fcitx5-hangul", "fcitx5-configtool");
-  }
-  if (experience.multimedia_codecs && family === "ubuntu") {
-    extraApt.push("ubuntu-restricted-addons");
-  }
-  if (experience.gaming_ready) {
-    if (family === "ubuntu") extraApt.push("gamemode", "mangohud", "steam-devices");
-    else extraDnf.push("gamemode", "mangohud");
-  }
-  if (experience.dev_toolchain) {
-    if (family === "ubuntu") {
-      extraApt.push(
-        "build-essential",
-        "git",
-        "curl",
-        "wget",
-        "cmake",
-        "pkg-config",
-        "python3-venv",
-        "python3-pip",
-        "ripgrep",
-        "tmux",
-        "fonts-jetbrains-mono",
-      );
-    } else {
-      extraDnf.push(
-        "gcc",
-        "gcc-c++",
-        "make",
-        "git",
-        "curl",
-        "wget",
-        "cmake",
-        "pkgconf-pkg-config",
-        "python3-pip",
-        "ripgrep",
-        "tmux",
-        "jetbrains-mono-fonts-all",
-      );
+  if (!isAtomic) {
+    if (experience.cjk_font_tuning) {
+      if (family === "ubuntu") extraApt.push("fonts-noto-cjk");
+      else extraDnf.push("google-noto-sans-cjk-fonts", "google-noto-serif-cjk-fonts");
     }
-  }
-  if (containerRuntime === "podman_rootless") {
-    if (family === "ubuntu") extraApt.push("podman", "uidmap", "slirp4netns");
-    else extraDnf.push("podman", "shadow-utils");
-  } else if (containerRuntime === "docker") {
-    if (family === "ubuntu") extraApt.push("docker.io");
-    else extraDnf.push("moby-engine");
-  }
-  if (flatpakIds.length > 0) {
-    if (family === "ubuntu") extraApt.push("flatpak");
-    else extraDnf.push("flatpak");
+    if (experience.ime_preset === "pinyin") {
+      if (family === "ubuntu") extraApt.push("ibus-libpinyin");
+      else extraDnf.push("fcitx5", "fcitx5-chinese-addons", "fcitx5-configtool");
+    } else if (experience.ime_preset === "mozc") {
+      if (family === "ubuntu") extraApt.push("ibus-mozc");
+      else extraDnf.push("fcitx5", "fcitx5-mozc", "fcitx5-configtool");
+    } else if (experience.ime_preset === "hangul") {
+      if (family === "ubuntu") extraApt.push("ibus-hangul");
+      else extraDnf.push("fcitx5", "fcitx5-hangul", "fcitx5-configtool");
+    }
+    if (experience.multimedia_codecs && family === "ubuntu") {
+      extraApt.push("ubuntu-restricted-addons");
+    }
+    if (experience.gaming_ready) {
+      if (family === "ubuntu") extraApt.push("gamemode", "mangohud", "steam-devices");
+      else extraDnf.push("gamemode", "mangohud");
+    }
+    if (experience.dev_toolchain) {
+      if (family === "ubuntu") {
+        extraApt.push(
+          "build-essential",
+          "git",
+          "curl",
+          "wget",
+          "cmake",
+          "pkg-config",
+          "python3-venv",
+          "python3-pip",
+          "ripgrep",
+          "tmux",
+          "fonts-jetbrains-mono",
+        );
+      } else {
+        extraDnf.push(
+          "gcc",
+          "gcc-c++",
+          "make",
+          "git",
+          "curl",
+          "wget",
+          "cmake",
+          "pkgconf-pkg-config",
+          "python3-pip",
+          "ripgrep",
+          "tmux",
+          "jetbrains-mono-fonts-all",
+        );
+      }
+    }
+    if (containerRuntime === "podman_rootless") {
+      if (family === "ubuntu") extraApt.push("podman", "uidmap", "slirp4netns");
+      else extraDnf.push("podman", "shadow-utils");
+    } else if (containerRuntime === "docker") {
+      if (family === "ubuntu") extraApt.push("docker.io");
+      else extraDnf.push("moby-engine");
+    }
+    if (flatpakIds.length > 0) {
+      if (family === "ubuntu") extraApt.push("flatpak");
+      else extraDnf.push("flatpak");
+    }
   }
 
   const lines: string[] = [
@@ -401,8 +417,8 @@ function buildFirstbootProvisionScript(params: {
     "LOG=/var/log/goforlinux-ventoy-firstboot.log",
     "exec >>\"$LOG\" 2>&1",
     `GFL_USER=${shellSingleQuote(username)}`,
+    `GFL_ATOMIC=${isAtomic ? "1" : "0"}`,
     `GFL_SHARE_URL=${shellSingleQuote(shareUrl)}`,
-    // Dual-boot local RTC clock alignment
     "timedatectl set-local-rtc 1 --adjust-system-clock 2>/dev/null || true",
   ];
 
@@ -413,23 +429,24 @@ function buildFirstbootProvisionScript(params: {
     );
   }
 
-  // Wait up to 25s for network
   lines.push(
     "if command -v nm-online >/dev/null 2>&1; then nm-online -q -t 25 || true; fi",
   );
 
-  if (family === "ubuntu") {
-    if (experience.auto_gpu_driver) {
-      lines.push(
-        "if lspci 2>/dev/null | grep -qi nvidia; then apt-get update -y && apt-get install -y ubuntu-drivers-common && ubuntu-drivers install || true; fi",
-      );
-    }
-    if (extraApt.length > 0) {
-      const quoted = [...new Set(extraApt)].map(shellSingleQuote).join(" ");
-      lines.push(`DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y ${quoted} || true`);
-    }
-  } else {
-    if (extraDnf.length > 0) {
+  if (!isAtomic) {
+    if (family === "ubuntu") {
+      if (experience.auto_gpu_driver) {
+        lines.push(
+          "if lspci 2>/dev/null | grep -qi nvidia; then apt-get update -y && apt-get install -y ubuntu-drivers-common && ubuntu-drivers install || true; fi",
+        );
+      }
+      if (extraApt.length > 0) {
+        const quoted = [...new Set(extraApt)].map(shellSingleQuote).join(" ");
+        lines.push(
+          `DEBIAN_FRONTEND=noninteractive apt-get update -y && DEBIAN_FRONTEND=noninteractive apt-get install -y ${quoted} || true`,
+        );
+      }
+    } else if (extraDnf.length > 0) {
       const quoted = [...new Set(extraDnf)].map(shellSingleQuote).join(" ");
       lines.push(`dnf -y install ${quoted} || true`);
     }
@@ -462,6 +479,16 @@ function buildFirstbootProvisionScript(params: {
     );
   }
 
+  const dotfilesRepo = experience.dotfiles_repo?.trim() || "";
+  if (dotfilesRepo && isValidDotfilesRepoUrl(dotfilesRepo)) {
+    lines.push(
+      "UHOME=$(getent passwd \"$GFL_USER\" | cut -d: -f6)",
+      "if command -v git >/dev/null 2>&1 && [ -n \"$UHOME\" ] && [ -d \"$UHOME\" ] && [ ! -e \"$UHOME/dotfiles\" ]; then",
+      `  runuser -u "$GFL_USER" -- env GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 git -c core.hooksPath=/dev/null -c protocol.allow=never -c protocol.https.allow=always -c submodule.recurse=false clone --depth 1 --no-recurse-submodules -- ${shellSingleQuote(dotfilesRepo)} "$UHOME/dotfiles" 2>/dev/null || true`,
+      "fi",
+    );
+  }
+
   if (flatpakIds.length > 0) {
     lines.push(
       "if command -v flatpak >/dev/null 2>&1; then",
@@ -480,9 +507,13 @@ function buildFirstbootProvisionScript(params: {
     lines.push("fi");
   }
 
+  // On Fedora Atomic / OSTree (`bazzite-*`), `/usr/share` is read-only whereas `/usr/local/share` -> `/var/usrlocal/share` is writable.
+  const shareReceiptDir = isAtomic
+    ? "/usr/local/share/goforlinux"
+    : "/usr/share/goforlinux";
   lines.push(
-    "mkdir -p /usr/share/goforlinux",
-    "printf 'Clone Recipe URL: %s\\n' \"$GFL_SHARE_URL\" >/usr/share/goforlinux/RECIPE-URL.txt",
+    `mkdir -p ${shareReceiptDir}`,
+    `printf 'Clone Recipe URL: %s\\n' "$GFL_SHARE_URL" >${shareReceiptDir}/RECIPE-URL.txt`,
     "systemctl disable gfl-ventoy-firstboot.service 2>/dev/null || true",
     "rm -f /etc/systemd/system/gfl-ventoy-firstboot.service",
     "exit 0",
@@ -549,6 +580,7 @@ export async function buildBrowserVentoyBundleZip(
   const distro =
     input.catalog.distros.find((d) => d.id === input.distroId) ??
     input.catalog.distros[0];
+  const isAtomic = distro.adapter === "fedora-atomic-v1";
 
   const validatedRecipe = validateRecipe(
     {
@@ -592,6 +624,7 @@ export async function buildBrowserVentoyBundleZip(
 
   const firstbootScript = buildFirstbootProvisionScript({
     family: distro.family,
+    isAtomic,
     username,
     region,
     experience: input.experience,
@@ -717,16 +750,45 @@ WantedBy=multi-user.target
       "out_upstream=/tmp/gfl-upstream-defaults.ks",
       ": >\"$out_upstream\"",
       "pct=$(printf '\\045')",
-      "if [ -r /run/rootfsbase/usr/share/anaconda/interactive-defaults.ks ]; then",
+      "src_ks=\"\"",
+      "for cand in /usr/share/anaconda/gfl-orig-interactive-defaults.ks /run/rootfsbase/usr/share/anaconda/interactive-defaults.ks /usr/share/anaconda/interactive-defaults.ks; do",
+      "  if [ -r \"$cand\" ] && ! grep -q 'Generated by GoForLinux' \"$cand\" 2>/dev/null; then src_ks=\"$cand\"; break; fi",
+      "done",
+      "if [ -n \"$src_ks\" ]; then",
+      "  in_skip=0",
       "  while IFS= read -r line || [ -n \"$line\" ]; do",
       "    trimmed=\"${line#\"${line%%[![:space:]]*}\"}\"",
+      "    if [ \"$in_skip\" -eq 1 ]; then",
+      "      case \"$trimmed\" in \"${pct}end\"*) in_skip=0 ;; esac",
+      "      continue",
+      "    fi",
       "    case \"$trimmed\" in",
-      "      \"$pct\"*) break ;;",
+      "      \"${pct}packages\"*) in_skip=1; continue ;;",
+      "      \"${pct}include\"*|\"${pct}pre\"*|\"${pct}post\"*|\"${pct}onerror\"*|\"${pct}end\"*) printf \"${pct}s\\n\" \"$line\" >>\"$out_upstream\"; continue ;;",
+      "      \"$pct\"*) continue ;;",
       "      graphical*|text*|lang*|keyboard*|timezone*|rootpw*|user*|network*|firstboot*|reboot*|clearpart*|autopart*|ignoredisk*|zerombr*) continue ;;",
       "    esac",
       "    printf \"${pct}s\\n\" \"$line\" >>\"$out_upstream\"",
-      "  done </run/rootfsbase/usr/share/anaconda/interactive-defaults.ks",
+      "  done <\"$src_ks\"",
       "fi",
+      ...(isAtomic
+        ? [
+            "if ! grep -q '^ostreecontainer' \"$out_upstream\" 2>/dev/null; then",
+            "  for layout in /run/install/repo/*/oci-layout /run/install/source/*/oci-layout; do",
+            "    if [ -f \"$layout\" ]; then",
+            "      oci_dir=$(dirname \"$layout\")",
+            "      printf 'ostreecontainer --url=%s --transport=oci --no-signature-verification\\n' \"$oci_dir\" >>\"$out_upstream\"",
+            "      break",
+            "    fi",
+            "  done",
+            "fi",
+            "for post_ks in /usr/share/anaconda/post-scripts/*.ks; do",
+            "  if [ -r \"$post_ks\" ] && ! grep -Fq \"$post_ks\" \"$out_upstream\" 2>/dev/null; then",
+            "    printf \"${pct}include ${pct}s\\n\" \"$post_ks\" >>\"$out_upstream\"",
+            "  fi",
+            "done",
+          ]
+        : []),
       "%end",
       "",
       "%post --log=/var/log/goforlinux-ks-post.log",

@@ -1,10 +1,11 @@
-import type { UiLang } from "../i18n";
+import type { UiLang } from "../i18n/index.ts";
 import type {
   ExperienceConfig,
   LocalizationConfig,
   ProxyConfig,
   SoftwareSelection,
-} from "../types/gfl";
+} from "../types/gfl.ts";
+import { isValidDotfilesRepoUrl } from "./validation.ts";
 
 export const PREFS_STORAGE_KEY = "gfl.workbench.prefs.v1";
 
@@ -13,6 +14,7 @@ export interface SavedWorkbenchPreferences {
   uiLang?: UiLang;
   distroId?: string;
   includeLiveEntry?: boolean;
+  bundleOfflinePackages?: boolean;
   displayName?: string;
   username?: string;
   usernameTouched?: boolean;
@@ -59,6 +61,24 @@ export function sanitizeProxyForStorage(proxy: ProxyConfig): ProxyConfig {
   };
 }
 
+function sanitizeExperienceForStorage(
+  exp: ExperienceConfig | undefined,
+): ExperienceConfig | undefined {
+  if (!exp) return undefined;
+  const repo = exp.dotfiles_repo?.trim() || "";
+  if (!repo) {
+    const rest = { ...exp };
+    delete rest.dotfiles_repo;
+    return rest;
+  }
+  if (!isValidDotfilesRepoUrl(repo)) {
+    const rest = { ...exp };
+    delete rest.dotfiles_repo;
+    return rest;
+  }
+  return { ...exp, dotfiles_repo: repo };
+}
+
 export function serializeWorkbenchPreferences(
   prefs: Omit<SavedWorkbenchPreferences, "schema_version">,
 ): string {
@@ -67,6 +87,7 @@ export function serializeWorkbenchPreferences(
     uiLang: prefs.uiLang,
     distroId: prefs.distroId,
     includeLiveEntry: prefs.includeLiveEntry,
+    bundleOfflinePackages: prefs.bundleOfflinePackages,
     displayName: prefs.displayName,
     username: prefs.username,
     usernameTouched: prefs.usernameTouched,
@@ -74,7 +95,7 @@ export function serializeWorkbenchPreferences(
     hostnameTouched: prefs.hostnameTouched,
     preferredAutoLogin: prefs.preferredAutoLogin,
     localization: prefs.localization,
-    experience: prefs.experience,
+    experience: sanitizeExperienceForStorage(prefs.experience),
     software: prefs.software
       ? {
           preset_ids: [],
@@ -87,6 +108,8 @@ export function serializeWorkbenchPreferences(
   return JSON.stringify(payload);
 }
 
+const VALID_UI_LANGS = new Set<string>(["en", "zh-CN", "ja-JP", "ko-KR"]);
+
 export function parseWorkbenchPreferences(
   raw: string | null | undefined,
 ): SavedWorkbenchPreferences | null {
@@ -97,8 +120,8 @@ export function parseWorkbenchPreferences(
       return null;
     }
     const uiLang =
-      parsed.uiLang === "en" || parsed.uiLang === "zh-CN"
-        ? parsed.uiLang
+      typeof parsed.uiLang === "string" && VALID_UI_LANGS.has(parsed.uiLang)
+        ? (parsed.uiLang as UiLang)
         : undefined;
     const distroId =
       typeof parsed.distroId === "string" && parsed.distroId.length <= 64
@@ -149,6 +172,10 @@ export function parseWorkbenchPreferences(
         typeof parsed.includeLiveEntry === "boolean"
           ? parsed.includeLiveEntry
           : undefined,
+      bundleOfflinePackages:
+        typeof parsed.bundleOfflinePackages === "boolean"
+          ? parsed.bundleOfflinePackages
+          : undefined,
       displayName,
       username,
       usernameTouched:
@@ -170,7 +197,7 @@ export function parseWorkbenchPreferences(
           : undefined,
       experience:
         parsed.experience && typeof parsed.experience === "object"
-          ? (parsed.experience as ExperienceConfig)
+          ? sanitizeExperienceForStorage(parsed.experience as ExperienceConfig)
           : undefined,
       software,
       proxy,
