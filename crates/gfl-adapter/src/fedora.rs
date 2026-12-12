@@ -666,7 +666,8 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
 
         let vm_ks = wipe_ks.clone().unwrap_or_else(|| safe_ks.clone());
         let vm_updates = wipe_updates.unwrap_or(safe_updates);
-        let safe_vt = format!("gfl/ventoy/{}-safe.ks", distro.id);
+        let vt_slug = ctx.ventoy_profile_slug();
+        let safe_vt = format!("gfl/ventoy/{}--{vt_slug}-safe.ks", distro.id);
         let bridge_vt = format!("gfl/ventoy/{}-live-bridge.tar.gz", distro.id);
         let mut ventoy_files = vec![
             OverlayFile::text(safe_vt.clone(), safe_ks),
@@ -674,7 +675,7 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
         ];
         let mut templates = vec![json!(format!("/{safe_vt}"))];
         if let Some(w) = wipe_ks {
-            let wipe_vt = format!("gfl/ventoy/{}-full-wipe.ks", distro.id);
+            let wipe_vt = format!("gfl/ventoy/{}--{vt_slug}-full-wipe.ks", distro.id);
             ventoy_files.push(OverlayFile::text(wipe_vt.clone(), w));
             templates.push(json!(format!("/{wipe_vt}")));
         }

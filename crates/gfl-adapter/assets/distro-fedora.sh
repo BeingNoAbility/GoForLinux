@@ -377,6 +377,28 @@ gfl_gaming() {
     return 0
 }
 
+gfl_container_runtime() {
+    case "${GFL_CONTAINER_RUNTIME:-none}" in
+    none | "")
+        return 0
+        ;;
+    podman_rootless)
+        gfl_pm_install podman shadow-utils || return 1
+        gfl_pm_install_each passt slirp4netns podman-compose || true
+        return 0
+        ;;
+    docker)
+        gfl_pm_install moby-engine || gfl_pm_install docker-cli containerd || return 1
+        gfl_pm_install_each docker-compose || true
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl enable docker.service >>"$GFL_LOG" 2>&1 || true
+        fi
+        return 0
+        ;;
+    esac
+    return 0
+}
+
 gfl_dev_toolchain() {
     gfl_pm_install gcc gcc-c++ make git curl wget cmake pkgconf-pkg-config python3-pip || return 1
     gfl_pm_install_each ripgrep tmux jetbrains-mono-fonts || true

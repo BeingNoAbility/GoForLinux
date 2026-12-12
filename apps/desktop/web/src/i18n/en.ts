@@ -198,6 +198,25 @@ export const en = {
     webCopiedAndDownloading: "Recipe Copied! Opening GitHub Release…",
     webMobileCopyLinkBtn: "Copy Recipe Link (Send to Your PC)",
     webMobileCopiedLink: "Link Copied! Send It to Your PC Browser",
+    ventoyCoexistHint:
+      "Multi-Recipe Coexistence: GoForLinux writes profile-slugged templates (gfl/ventoy/<distro>--<user>.yaml/.ks) and appends them to Ventoy's boot menu so multiple setups share one ISO.",
+    ventoyExistingCountPrefix: "Existing auto-install recipes on this ISO:",
+    ventoyReplaceLabel:
+      "Replace existing auto-install recipes for this ISO instead of adding alongside them",
+    ventoyArchiveIsoTip:
+      "Copied ISOs are organized cleanly under /ISO/ on your Ventoy drive.",
+    webVentoyZipTitle:
+      "Linux / macOS / Existing Ventoy USB? Download Ready-to-Unzip Ventoy Bundle (.zip)",
+    webVentoyZipBody:
+      "Already have a Ventoy USB stick (or running Linux/macOS)? Set your Linux username & password below — your browser hashes the password locally via 5,000-round $6$ SHA-512 crypt (zero server upload) and builds an offline GoForLinux-Ventoy-Bundle.zip.",
+    webVentoyUsernamePlaceholder: "Linux username (e.g. alex)",
+    webVentoyPasswordPlaceholder: "Login password (min 4 chars, hashed locally)",
+    webVentoyDownloadBtn: "Build & Download GoForLinux-Ventoy-Bundle.zip",
+    webVentoyBuildingBtn: "Hashing ($6$) & Packing ZIP…",
+    webVentoyReadyPrefix: "Downloaded:",
+    webVentoyUnzipHint:
+      "Unzip to the root of your Ventoy USB drive and drop the untouched official ISO into /ISO/ (or root).",
+    nativeSteamRecommendedBadge: "Recommended for NTFS & Proton",
     webDownloadGuideNote:
       "On the GitHub Releases page, download GoForLinux_*_x64-setup.exe (Graphical Wizard Installer) or GoForLinux-portable-x64.exe (gfl.exe is the command-line CLI). After launching the app, click 'Recipes & Share -> Paste from Clipboard' (or click 'Already Installed? Open App' below).",
   },
@@ -351,6 +370,12 @@ export const en = {
     devToolchain: "Developer Toolchain & CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
     devToolchainDesc:
       "Installs essential compilers, terminal tools, and coding fonts (plus TUNA PyPI/Cargo mirrors in CN).",
+    containerRuntimeLabel: "Container Engine (Classroom Lab & Dev)",
+    containerRuntimes: {
+      none: "None — No container daemon pre-installed",
+      podman_rootless: "Rootless Podman (Recommended — daemonless, Docker-CLI compatible)",
+      docker: "Docker Engine + Compose (adds your user to docker group)",
+    },
     imeLabel: "Non-Latin Input Method (Wayland-native)",
     imes: {
       none: "None (Latin / European keyboards)",

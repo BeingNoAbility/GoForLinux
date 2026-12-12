@@ -38,6 +38,9 @@ gfl_offline_stage() {
     if [ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ] && [ "${GFL_REGION:-}" = "cn" ]; then
         gfl_step dev-cn-mirrors "Configuring CN PyPI & Cargo mirrors" gfl_dev_cn_mirrors || true
     fi
+    if [ "${GFL_CONTAINER_RUNTIME:-none}" != "none" ]; then
+        gfl_sync_container_access || true
+    fi
     if [ "${#GFL_SSH_KEYS[@]}" -gt 0 ] || [ "${GFL_SSH_SERVER:-0}" = 1 ]; then
         gfl_step ssh-keys "Installing SSH authorized keys" gfl_setup_ssh_keys || true
     fi
@@ -81,6 +84,9 @@ gfl_native_stage() {
     fi
     if [ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ]; then
         gfl_step dev-toolchain "Installing developer toolchain" gfl_dev_toolchain || ok=0
+    fi
+    if [ "${GFL_CONTAINER_RUNTIME:-none}" != "none" ]; then
+        gfl_step container-runtime "Installing container runtime" gfl_container_runtime || ok=0
     fi
     if [ "${GFL_SSH_SERVER:-0}" = 1 ]; then
         gfl_step ssh-server "Enabling OpenSSH server" gfl_ssh_server || ok=0

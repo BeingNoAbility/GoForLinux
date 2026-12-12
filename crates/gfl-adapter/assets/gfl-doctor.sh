@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # GoForLinux read-only post-install health & environment verifier (`gfl-doctor`).
 # Usage:
-#   gfl-doctor          # human-readable scorecard
-#   gfl-doctor --json   # structured JSON report for scripts / classroom TAs
+#   gfl-doctor          # human-readable scorecard + shareable #r= clone URL
+#   gfl-doctor --json   # structured JSON report for scripts / classroom lab TAs
 set -euo pipefail
 
 GFL_ROOT_PREFIX=${GFL_ROOT_PREFIX:-}
@@ -105,6 +105,52 @@ detect_max_map_count() {
     printf '65530'
 }
 
+detect_container_ready() {
+    local rt=${GFL_CONTAINER_RUNTIME:-none}
+    local subuid_file="$GFL_ROOT_PREFIX/etc/subuid"
+    case "$rt" in
+    none | "")
+        printf 'true'
+        ;;
+    podman_rootless)
+        if { [ -n "$GFL_ROOT_PREFIX" ] || command -v podman >/dev/null 2>&1; } &&
+            [ -r "$subuid_file" ] &&
+            grep -q "^${GFL_USERNAME:-}:" "$subuid_file" 2>/dev/null; then
+            printf 'true'
+        else
+            printf 'false'
+        fi
+        ;;
+    docker)
+        if [ -n "$GFL_ROOT_PREFIX" ]; then
+            if [ -e "$GFL_STATE_DIR/step-container-runtime.done" ]; then
+                printf 'true'
+            else
+                printf 'false'
+            fi
+        elif command -v docker >/dev/null 2>&1 &&
+            id -nG "${GFL_USERNAME:-}" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
+            printf 'true'
+        else
+            printf 'false'
+        fi
+        ;;
+    *)
+        printf 'false'
+        ;;
+    esac
+}
+
+detect_gamemode_member() {
+    if [ -z "$GFL_ROOT_PREFIX" ] && [ -n "${GFL_USERNAME:-}" ] && command -v id >/dev/null 2>&1; then
+        if id -nG "$GFL_USERNAME" 2>/dev/null | tr ' ' '\n' | grep -qx 'gamemode'; then
+            printf 'true'
+            return 0
+        fi
+    fi
+    printf 'false'
+}
+
 OS_NAME=$(detect_os_pretty)
 KERNEL_VER=$(uname -r 2>/dev/null || printf 'unknown')
 SB_STATE=$(detect_secure_boot)
@@ -112,6 +158,22 @@ RTC_MODE=$(detect_rtc_mode)
 WIN_EFI=$(detect_windows_efi)
 GPU_INFO=$(detect_gpu_summary)
 MAX_MAP=$(detect_max_map_count)
+CONTAINER_RT=${GFL_CONTAINER_RUNTIME:-none}
+CONTAINER_READY=$(detect_container_ready)
+DEV_TOOLCHAIN_BOOL=false
+[ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ] && DEV_TOOLCHAIN_BOOL=true
+SSH_SERVER_BOOL=false
+[ "${GFL_SSH_SERVER:-0}" = 1 ] && SSH_SERVER_BOOL=true
+SSH_KEYS_COUNT=0
+if declare -p GFL_SSH_KEYS >/dev/null 2>&1; then
+    SSH_KEYS_COUNT=${#GFL_SSH_KEYS[@]}
+fi
+GAMEMODE_MEMBER=$(detect_gamemode_member)
+RECIPE_URL=${GFL_RECIPE_SHARE_URL:-https://beingnoability.github.io/GoForLinux/}
+RECEIPT_HTML="$GFL_ROOT_PREFIX/usr/share/goforlinux/setup-receipt.html"
+RECEIPT_PRESENT=false
+[ -f "$RECEIPT_HTML" ] && RECEIPT_PRESENT=true
+
 NATIVE_DONE=false
 FIRSTBOOT_DONE=false
 NVIDIA_MOK_PENDING=false
@@ -155,11 +217,19 @@ if [ "$JSON_MODE" = 1 ]; then
     printf '  "gpu": "%s",\n' "$(json_escape "${GPU_INFO:-n/a}")"
     printf '  "nvidia_mok_pending": %s,\n' "$NVIDIA_MOK_PENDING"
     printf '  "vm_max_map_count": %s,\n' "${MAX_MAP:-65530}"
+    printf '  "gamemode_group_member": %s,\n' "$GAMEMODE_MEMBER"
+    printf '  "dev_toolchain": %s,\n' "$DEV_TOOLCHAIN_BOOL"
+    printf '  "container_runtime": "%s",\n' "$(json_escape "$CONTAINER_RT")"
+    printf '  "container_ready": %s,\n' "$CONTAINER_READY"
+    printf '  "ssh_server_enabled": %s,\n' "$SSH_SERVER_BOOL"
+    printf '  "ssh_keys_count": %s,\n' "$SSH_KEYS_COUNT"
     printf '  "native_done": %s,\n' "$NATIVE_DONE"
     printf '  "firstboot_done": %s,\n' "$FIRSTBOOT_DONE"
     printf '  "flatpak_apps_installed": %s,\n' "${FLATPAK_INSTALLED:-0}"
     printf '  "failed_count": %s,\n' "$FAILED_COUNT"
-    printf '  "failed_items": "%s"\n' "$(json_escape "$FAILED_ITEMS")"
+    printf '  "failed_items": "%s",\n' "$(json_escape "$FAILED_ITEMS")"
+    printf '  "receipt_present": %s,\n' "$RECEIPT_PRESENT"
+    printf '  "recipe_share_url": "%s"\n' "$(json_escape "$RECIPE_URL")"
     printf '}\n'
     exit 0
 fi
@@ -170,7 +240,8 @@ echo "============================================================"
 echo " OS / Kernel       : ${OS_NAME} (${KERNEL_VER})"
 echo " Profile / Locale  : region=${GFL_REGION:-n/a} | locale=${GFL_LOCALE:-${LANG:-n/a}} | ime=${GFL_IME:-none}"
 echo " Firmware / Boot   : SecureBoot=${SB_STATE} | RTC=${RTC_MODE} | WindowsEFI=${WIN_EFI}"
-echo " GPU / Gaming      : ${GPU_INFO:-n/a} | vm.max_map_count=${MAX_MAP:-65530}"
+echo " GPU / Gaming      : ${GPU_INFO:-n/a} | vm.max_map_count=${MAX_MAP:-65530} | gamemode_group=${GAMEMODE_MEMBER}"
+echo " Dev / Containers  : toolchain=${DEV_TOOLCHAIN_BOOL} | container=${CONTAINER_RT} (ready=${CONTAINER_READY}) | sshd=${SSH_SERVER_BOOL} (keys=${SSH_KEYS_COUNT})"
 echo " Provisioning      : native=${NATIVE_DONE} | firstboot=${FIRSTBOOT_DONE} | flatpaks=${FLATPAK_INSTALLED}"
 if [ "$FAILED_COUNT" -gt 0 ]; then
     echo " Pending / Failed  : ${FAILED_COUNT} item(s) -> ${FAILED_ITEMS}"
@@ -187,4 +258,8 @@ fi
 if [ "${GFL_GAMING:-0}" = 1 ] && [ "$WIN_EFI" = "present" ]; then
     echo " Steam NTFS Tip    : Sharing a Windows NTFS Steam drive? Run 'gfl-ntfs-steam-helper --interactive' first."
 fi
+if [ "$RECEIPT_PRESENT" = "true" ]; then
+    echo " Setup Receipt QR  : xdg-open /usr/share/goforlinux/setup-receipt.html"
+fi
+echo " Clone Recipe URL  : ${RECIPE_URL}"
 echo "============================================================"

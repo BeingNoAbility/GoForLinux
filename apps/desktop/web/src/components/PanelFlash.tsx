@@ -38,6 +38,7 @@ import {
   encodeRecipeShareHash,
   serializeRecipeJson,
 } from "../lib/recipe";
+import { buildBrowserVentoyBundleZip } from "../lib/ventoyBundleZip";
 import { copyTextToClipboard, makeSafeRecipeFilename } from "./RecipeModal";
 import {
   useBuildPipeline,
@@ -270,6 +271,13 @@ export function PanelFlash() {
     setVentoyImagePath,
     copyIsoToVentoy,
     setCopyIsoToVentoy,
+    replaceVentoyTemplates,
+    setReplaceVentoyTemplates,
+    displayName,
+    setUsername,
+    plainPassword,
+    setPlainPassword,
+    autoLogin,
     readiness,
     jumpToField,
   } = useIntentConfig();
@@ -559,15 +567,22 @@ export function PanelFlash() {
 
       {!isTauri ? (
         <WebWorkshopHandoffPanel
+          catalog={catalog}
           distroId={distroId}
           distroName={currentDistro?.name ?? distroId}
           includeLiveEntry={includeLiveEntry}
           setIncludeLiveEntry={setIncludeLiveEntry}
-          regionProfile={localization.region_profile}
+          localization={localization}
           experience={experience}
           software={software}
           recipeTitle={activeRecipeBanner?.title}
+          displayName={displayName}
           username={username}
+          setUsername={setUsername}
+          plainPassword={plainPassword}
+          setPlainPassword={setPlainPassword}
+          hostname={hostname}
+          autoLogin={autoLogin}
           webCopiedKind={webCopiedKind}
           setWebCopiedKind={setWebCopiedKind}
           t={t}
@@ -1369,6 +1384,51 @@ export function PanelFlash() {
                       </span>
                       <span>{t.flashExtras.ventoyCopyIsoLabel}</span>
                     </button>
+
+                    {copyIsoToVentoy && (
+                      <div className="text-[11px] text-zinc-400 pl-5">
+                        {t.flashExtras.ventoyArchiveIsoTip}
+                      </div>
+                    )}
+
+                    <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
+                      <div className="text-[11px] text-zinc-300 leading-relaxed">
+                        {t.flashExtras.ventoyCoexistHint}
+                      </div>
+                      {activeVentoyTarget?.existing_templates &&
+                        activeVentoyTarget.existing_templates.length > 0 && (
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] text-emerald-300 font-mono">
+                              {t.flashExtras.ventoyExistingCountPrefix}{" "}
+                              {activeVentoyTarget.existing_templates.length} (
+                              {activeVentoyTarget.existing_templates
+                                .map((p) => p.split("/").pop())
+                                .join(", ")}
+                              )
+                            </div>
+                            <button
+                              type="button"
+                              role="checkbox"
+                              aria-checked={replaceVentoyTemplates}
+                              onClick={() =>
+                                setReplaceVentoyTemplates(!replaceVentoyTemplates)
+                              }
+                              className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer"
+                            >
+                              <span
+                                className={`w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0 ${
+                                  replaceVentoyTemplates
+                                    ? "bg-amber-500 border-amber-500 text-zinc-950"
+                                    : "bg-surface-2 border-zinc-600 text-transparent"
+                                }`}
+                              >
+                                <Check className="w-2.5 h-2.5 stroke-[3]" />
+                              </span>
+                              <span>{t.flashExtras.ventoyReplaceLabel}</span>
+                            </button>
+                          </div>
+                        )}
+                    </div>
                   </div>
                 )}
               </section>
@@ -1857,34 +1917,56 @@ export function PanelFlash() {
 
 
 function WebWorkshopHandoffPanel({
+  catalog,
   distroId,
   distroName,
   includeLiveEntry,
   setIncludeLiveEntry,
-  regionProfile,
+  localization,
   experience,
   software,
   recipeTitle,
+  displayName,
   username,
+  setUsername,
+  plainPassword,
+  setPlainPassword,
+  hostname,
+  autoLogin,
   webCopiedKind,
   setWebCopiedKind,
   t,
 }: {
+  catalog: import("../types/gfl").RemoteCatalog | null;
   distroId: string;
   distroName: string;
   includeLiveEntry: boolean;
   setIncludeLiveEntry: (v: boolean) => void;
-  regionProfile: import("../types/gfl").RegionProfile;
+  localization: import("../types/gfl").LocalizationConfig;
   experience: import("../types/gfl").ExperienceConfig;
   software: import("../types/gfl").SoftwareSelection;
   recipeTitle?: string;
+  displayName: string;
   username: string;
+  setUsername: (u: string) => void;
+  plainPassword: string;
+  setPlainPassword: (p: string) => void;
+  hostname: string;
+  autoLogin: boolean;
   webCopiedKind: "pcDownload" | "mobileLink" | "link" | "cli" | null;
   setWebCopiedKind: (
     v: "pcDownload" | "mobileLink" | "link" | "cli" | null,
   ) => void;
   t: Dictionary;
 }) {
+  const [buildingZip, setBuildingZip] = useState(false);
+  const [zipError, setZipError] = useState<string | null>(null);
+  const [lastZipInfo, setLastZipInfo] = useState<{
+    filename: string;
+    isoFilename: string;
+  } | null>(null);
+
+  const regionProfile = localization.region_profile;
   const recipe = {
     schema_version: 1,
     ...(recipeTitle ? { name: recipeTitle } : {}),
@@ -1893,6 +1975,47 @@ function WebWorkshopHandoffPanel({
     region_profile: regionProfile,
     experience,
     software,
+  };
+
+  const handleDownloadVentoyZip = async () => {
+    if (!catalog || buildingZip || typeof document === "undefined") return;
+    setZipError(null);
+    setBuildingZip(true);
+    try {
+      const built = await buildBrowserVentoyBundleZip({
+        catalog,
+        distroId,
+        includeLiveEntry,
+        displayName,
+        username,
+        plainPassword,
+        hostname,
+        autoLogin,
+        localization,
+        experience,
+        software,
+        recipeName: recipeTitle ?? null,
+      });
+      const blob = new Blob([built.zipBytes as unknown as BlobPart], {
+        type: "application/zip",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = built.filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setLastZipInfo({
+        filename: built.filename,
+        isoFilename: built.isoFilename,
+      });
+    } catch (err: unknown) {
+      setZipError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBuildingZip(false);
+    }
   };
   const shareHash = encodeRecipeShareHash(recipe);
   const shareUrl =
@@ -2095,6 +2218,79 @@ function WebWorkshopHandoffPanel({
           {t.flashExtras.webDownloadGuideNote}
         </p>
       </section>
+
+      {/* Pure-Frontend Offline Ventoy-Bundle.zip Generator (Linux / macOS / Existing Ventoy Stick) */}
+      {catalog && (
+        <section className="rounded-lg bg-surface-2 border border-white/[0.1] p-4 sm:p-5 space-y-3.5">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Usb className="w-4 h-4 text-emerald-400 shrink-0" />
+              <h2 className="text-[13.5px] sm:text-[14px] font-semibold text-zinc-100">
+                {t.flashExtras.webVentoyZipTitle}
+              </h2>
+            </div>
+            <p className="text-xs text-zinc-300 leading-relaxed">
+              {t.flashExtras.webVentoyZipBody}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder={t.flashExtras.webVentoyUsernamePlaceholder}
+              aria-label={t.flashExtras.webVentoyUsernamePlaceholder}
+              className="h-9 rounded-md bg-surface-3 border border-white/[0.12] px-3 text-xs font-mono text-zinc-100 select-text"
+            />
+            <input
+              type="password"
+              value={plainPassword}
+              onChange={(e) => setPlainPassword(e.target.value)}
+              placeholder={t.flashExtras.webVentoyPasswordPlaceholder}
+              aria-label={t.flashExtras.webVentoyPasswordPlaceholder}
+              className="h-9 rounded-md bg-surface-3 border border-white/[0.12] px-3 text-xs text-zinc-100 select-text"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              disabled={buildingZip || [...plainPassword].length < 4}
+              onClick={() => void handleDownloadVentoyZip()}
+              className="h-9 px-4 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-500/45 text-emerald-200 font-semibold text-xs inline-flex items-center gap-2 transition cursor-pointer disabled:cursor-not-allowed"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>
+                {buildingZip
+                  ? t.flashExtras.webVentoyBuildingBtn
+                  : t.flashExtras.webVentoyDownloadBtn}
+              </span>
+            </button>
+          </div>
+
+          {zipError && (
+            <div className="rounded-md bg-rose-500/[0.08] border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
+              {zipError}
+            </div>
+          )}
+
+          {lastZipInfo && (
+            <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-3 py-2.5 space-y-1 text-xs">
+              <div className="font-mono font-semibold text-emerald-300 break-all">
+                {t.flashExtras.webVentoyReadyPrefix} {lastZipInfo.filename}
+              </div>
+              <div className="text-zinc-300 leading-relaxed">
+                {t.flashExtras.webVentoyUnzipHint} (
+                <code className="font-mono text-zinc-100">
+                  /ISO/{lastZipInfo.isoFilename}
+                </code>
+                )
+              </div>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 }

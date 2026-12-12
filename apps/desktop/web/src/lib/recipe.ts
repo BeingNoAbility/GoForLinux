@@ -1,4 +1,5 @@
 import type {
+  ContainerRuntime,
   ExperienceConfig,
   ImePreset,
   RegionProfile,
@@ -29,6 +30,7 @@ const MAX_FLATPAK_IDS = 256;
 
 const VALID_REGIONS: RegionProfile[] = ["global", "cn", "jp", "kr"];
 const VALID_IMES: ImePreset[] = ["none", "pinyin", "mozc", "hangul"];
+const VALID_CONTAINER_RUNTIMES: ContainerRuntime[] = ["none", "podman_rootless", "docker"];
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -51,6 +53,7 @@ const ALLOWED_EXPERIENCE_KEYS = new Set([
   "gaming_ready",
   "windows_like_desktop",
   "dev_toolchain",
+  "container_runtime",
 ]);
 
 const ALLOWED_SOFTWARE_KEYS = new Set([
@@ -292,7 +295,15 @@ export function validateRecipe(
     false,
     "experience.dev_toolchain",
   );
-  // Match Rust `ExperienceConfig::default()` for omitted booleans (`skip_serializing_if = "is_false"` on `dev_toolchain`).
+  const ctRaw = rawExp.container_runtime ?? "none";
+  if (
+    typeof ctRaw !== "string" ||
+    !VALID_CONTAINER_RUNTIMES.includes(ctRaw as ContainerRuntime)
+  ) {
+    throw new Error(`Invalid container_runtime: ${String(ctRaw)}`);
+  }
+  const containerRuntime = ctRaw as ContainerRuntime;
+  // Match Rust `ExperienceConfig::default()` (`skip_serializing_if` omits `dev_toolchain: false` & `container_runtime: "none"`).
   const experience: ExperienceConfig = {
     ime_preset: imeRaw as ImePreset,
     cjk_font_tuning: resolveOptionalBoolean(
@@ -321,6 +332,9 @@ export function validateRecipe(
       "experience.windows_like_desktop",
     ),
     ...(devToolchain ? { dev_toolchain: true } : {}),
+    ...(containerRuntime !== "none"
+      ? { container_runtime: containerRuntime }
+      : {}),
   };
 
   if (
@@ -455,6 +469,10 @@ export function encodeRecipeShareHash(recipe: GflRecipe): string {
       gaming_ready: recipe.experience.gaming_ready,
       windows_like_desktop: recipe.experience.windows_like_desktop,
       ...(recipe.experience.dev_toolchain ? { dev_toolchain: true } : {}),
+      ...(recipe.experience.container_runtime &&
+      recipe.experience.container_runtime !== "none"
+        ? { container_runtime: recipe.experience.container_runtime }
+        : {}),
     },
   };
   const bytes = new TextEncoder().encode(JSON.stringify(normalized));

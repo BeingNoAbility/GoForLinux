@@ -13,6 +13,7 @@ pub mod context;
 pub mod fedora;
 pub mod grub;
 pub mod nm;
+pub mod receipt;
 pub mod shell;
 pub mod ubuntu;
 

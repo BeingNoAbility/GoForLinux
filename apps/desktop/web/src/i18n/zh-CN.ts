@@ -197,6 +197,25 @@ export const zhCN: Dictionary = {
     webCopiedAndDownloading: "配方已复制！正在打开下载页…",
     webMobileCopyLinkBtn: "一键复制装机配方链接（发到电脑打开）",
     webMobileCopiedLink: "已复制链接！请发送到电脑浏览器打开",
+    ventoyCoexistHint:
+      "多配方共存菜单：按用户名/主机名生成独立模板（gfl/ventoy/<发行版>--<账号>），默认追加至 Ventoy 启动菜单，同一份官方 ISO 可并存多套不同装机配方。",
+    ventoyExistingCountPrefix: "当前 ISO 已登记自动安装配方数：",
+    ventoyReplaceLabel:
+      "覆盖该 ISO 已有的自动安装配方（不勾选则并存追加）",
+    ventoyArchiveIsoTip:
+      "勾选自动考入官方 ISO 时，默认归档至 Ventoy U 盘标准的 /ISO/ 目录保持根目录整洁。",
+    webVentoyZipTitle:
+      "Linux / macOS 用户或已有 Ventoy 启动盘？浏览器本地直出离线配置包 (.zip)",
+    webVentoyZipBody:
+      "无需安装桌面客户端！在下方设定 Linux 用户名与开机密码，浏览器将在本地通过标准 5000 轮 $6$ SHA-512 算法完成加盐哈希（零网络上传），一键打包生成 GoForLinux-Ventoy-Bundle.zip。",
+    webVentoyUsernamePlaceholder: "Linux 用户名（如 alex）",
+    webVentoyPasswordPlaceholder: "设置开机密码（至少 4 位，纯本地哈希）",
+    webVentoyDownloadBtn: "本地生成并下载 GoForLinux-Ventoy-Bundle.zip",
+    webVentoyBuildingBtn: "正在本地哈希并打包 ZIP…",
+    webVentoyReadyPrefix: "已生成并下载：",
+    webVentoyUnzipHint:
+      "将压缩包直接解压至 Ventoy U 盘根目录，并将未修改的官方原版 ISO 放入 /ISO/（或根目录）即可在启动时选择该配方。",
+    nativeSteamRecommendedBadge: "共享 NTFS 游戏盘推荐",
     webDownloadGuideNote:
       "下载提示：在 GitHub Releases 页面请下载 GoForLinux_*_x64-setup.exe（图形安装包，推荐）或 GoForLinux-portable-x64.exe 免安装版（注：gfl.exe 仅为无界面命令行工具）。打开客户端后点击左下角「装机配方 -> 从剪贴板粘贴配方」（或直接点下方“已装客户端？直接唤起”）即可秒导入。",
   },
@@ -346,6 +365,12 @@ export const zhCN: Dictionary = {
     cjkFontsDesc: "彻底告别浏览器与办公软件中的方块字、发虚与异体字错乱。",
     devToolchain: "开发者编译链与终端套件（Git / C/C++ / CMake / Python / ripgrep / 编程字体）",
     devToolchainDesc: "一次性装齐基础编译器、tmux、JetBrains Mono 等宽字体（CN 区域自动配置清华 PyPI 与 Cargo 稀疏索引镜像）。",
+    containerRuntimeLabel: "容器开发运行时（科研 / 实验课机房）",
+    containerRuntimes: {
+      none: "不预装容器引擎（保持轻量桌面）",
+      podman_rootless: "Rootless Podman（推荐 · 免守护进程、兼容 Docker 命令与普通用户权限）",
+      docker: "Docker Engine + Compose（自动启动服务并将当前用户加入 docker 组）",
+    },
     imeLabel: "中文 / 日韩输入法预设（原生兼容 Wayland）",
     imes: {
       none: "不预装额外输入法（纯英文 / 欧洲键盘）",

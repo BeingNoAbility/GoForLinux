@@ -211,6 +211,28 @@ gfl_dev_toolchain() {
     return 0
 }
 
+gfl_container_runtime() {
+    case "${GFL_CONTAINER_RUNTIME:-none}" in
+    none | "")
+        return 0
+        ;;
+    podman_rootless)
+        gfl_pm_install podman uidmap || return 1
+        gfl_pm_install_each slirp4netns passt podman-compose || true
+        return 0
+        ;;
+    docker)
+        gfl_pm_install docker.io || return 1
+        gfl_pm_install_each docker-compose-v2 docker-compose docker-buildx || true
+        if command -v systemctl >/dev/null 2>&1; then
+            systemctl enable docker.service >>"$GFL_LOG" 2>&1 || true
+        fi
+        return 0
+        ;;
+    esac
+    return 0
+}
+
 gfl_ssh_server() {
     gfl_pm_install openssh-server || return 1
     if command -v systemctl >/dev/null 2>&1; then

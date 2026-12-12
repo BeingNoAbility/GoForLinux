@@ -32,6 +32,7 @@ import {
   serializeRecipeJson,
   validateRecipe,
 } from "./recipe.ts";
+import { sha512Crypt } from "./sha512Crypt.ts";
 import {
   RESERVED_USERNAMES,
   hasControlChars,
@@ -168,6 +169,28 @@ const SAMPLE_FLATHUB_APPS: FlathubAppCard[] = [
     developer: "Heroic Games",
     verified: true,
     installs_last_month: 185000,
+    is_free_license: true,
+  },
+  {
+    app_id: "dev.lizardbyte.app.Sunshine",
+    name: "Sunshine",
+    summary: "Self-hosted low-latency Moonlight game streaming host",
+    icon_url: null,
+    category: "Game",
+    developer: "LizardByte",
+    verified: true,
+    installs_last_month: 138000,
+    is_free_license: true,
+  },
+  {
+    app_id: "io.github.ilya_zlobintsev.LACT",
+    name: "LACT",
+    summary: "Linux GPU fan curve, power limit, and overclocking control center",
+    icon_url: null,
+    category: "System",
+    developer: "Ilya Zlobintsev",
+    verified: true,
+    installs_last_month: 115000,
     is_free_license: true,
   },
   {
@@ -433,22 +456,7 @@ export const mockBridge = {
   },
 
   async hashPassword(plain: string): Promise<string> {
-    if ([...plain].length < 4) {
-      throw new Error("field `password`: must be at least 4 characters");
-    }
-    if (utf8ByteLength(plain) > 1024) {
-      throw new Error("field `password`: is unreasonably long");
-    }
-    const alphabet =
-      "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-    let body = "";
-    let h = 2166136261;
-    for (let i = 0; i < 86; i++) {
-      const ch = plain.charCodeAt(i % plain.length) ^ (i * 37);
-      h = Math.imul(h ^ ch, 16777619) >>> 0;
-      body += alphabet[h % 64];
-    }
-    return `$6$gflpreview123456$${body}`;
+    return sha512Crypt(plain);
   },
 
   async validateIntent(intent: UserIntent): Promise<void> {

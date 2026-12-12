@@ -1,3 +1,4 @@
+import type { ContainerRuntime } from "../types/gfl";
 import {
   AlertTriangle,
   ArrowRight,
@@ -417,6 +418,30 @@ export function PanelSystem() {
             checked={experience.cjk_font_tuning}
             onChange={(v) => setExperience({ cjk_font_tuning: v })}
           />
+
+          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
+              <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+              <label htmlFor="gfl-select-container">{t.step1.containerRuntimeLabel}</label>
+            </div>
+            <select
+              id="gfl-select-container"
+              value={experience.container_runtime ?? "none"}
+              onChange={(e) => {
+                const next = e.target.value as ContainerRuntime;
+                setExperience({
+                  container_runtime: next === "none" ? undefined : next,
+                });
+              }}
+              className="w-full sm:w-96 h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+            >
+              <option value="none">{t.step1.containerRuntimes.none}</option>
+              <option value="podman_rootless">
+                {t.step1.containerRuntimes.podman_rootless}
+              </option>
+              <option value="docker">{t.step1.containerRuntimes.docker}</option>
+            </select>
+          </div>
 
           <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">

@@ -58,7 +58,8 @@
     "multimedia_codecs": true,
     "gaming_ready": true,
     "windows_like_desktop": true,
-    "dev_toolchain": true
+    "dev_toolchain": true,
+    "container_runtime": "podman_rootless"
   },
   "software": {
     "preset_ids": ["everyday", "gaming"],
@@ -90,6 +91,7 @@
 | `network.wifi` | `Option<WifiConfig>`（`null` 表示不预置 Wi-Fi）；`security` 支持 `open`、`wpa_psk`、`wpa3_sae`；WPA/WPA3 支持 8–63 位 UTF-8 口令或 64 位十六进制裸 PSK |
 | `network.proxy` | `manual` 模式下严格校验 `http://`、`https://`、`socks5://`、`socks5h://` 协议、主机名/IPv6 与端口号 `1..=65535`；仅填 `http_url` 时自动回退复用于 HTTPS 流量；前端 `localStorage` 偏好持久化自动剥离含 `user:pass@` 的认证代理凭据 |
 | `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 自动映射 IBus，Fedora KDE 自动映射 Fcitx 5） |
+| `experience.container_runtime` | `"none"`（默认，序列化省略）\| `"podman_rootless"`（预装 `podman` 并自动配置 `/etc/subuid` 与 `/etc/subgid` 无守护进程普通用户容器）\| `"docker"`（预装 Docker Engine + Compose 并自动将目标用户加入 `docker` 组）；严格三选一枚举，零远程脚本执行面，可安全随 `GflRecipe` 分享 |
 | `experience.dev_toolchain` | `bool`（默认 `false`，为 `false` 时序列化省略以兼容旧客户端）：安装 `git`、C/C++ 编译工具链、`cmake`、`pkg-config`、`python3-venv`、`ripgrep`、`fd`、`jq`、`tmux`、JetBrains Mono 字体，并在 `region_profile == "cn"` 时为用户预置 PyPI 与 Cargo 国内镜像 |
 | `output.mode` | `usb_uefi` \| `virtual_usb_image` \| `vm_seed` \| `ventoy_bundle` |
 
@@ -110,7 +112,8 @@
     "multimedia_codecs": true,
     "gaming_ready": false,
     "windows_like_desktop": true,
-    "dev_toolchain": true
+    "dev_toolchain": true,
+    "container_runtime": "podman_rootless"
   },
   "software": {
     "preset_ids": ["everyday", "cn_daily"],

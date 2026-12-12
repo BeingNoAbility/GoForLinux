@@ -1512,6 +1512,7 @@ mod tests {
                 gaming_ready: true,
                 windows_like_desktop: true,
                 dev_toolchain: true,
+                container_runtime: crate::ContainerRuntime::PodmanRootless,
             },
             software: SoftwareSelection {
                 preset_ids: vec!["gaming".to_string(), "cn_daily".to_string()],

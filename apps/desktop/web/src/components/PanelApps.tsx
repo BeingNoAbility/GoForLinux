@@ -684,12 +684,17 @@ export function PanelApps() {
                     <p className="text-xs text-zinc-400 line-clamp-2 leading-snug">
                       {entry.summary}
                     </p>
-                    <div className="pt-1 flex items-center gap-1.5">
+                    <div className="pt-1 flex flex-wrap items-center gap-1.5">
                       <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-surface-2 border border-white/[0.06] text-zinc-400">
                         {entry.kind === "curated"
                           ? t.bundleExtras.sourceNative
                           : t.bundleExtras.sourceFlatpak}
                       </span>
+                      {entry.kind === "curated" && entry.id === "steam" && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
+                          {t.flashExtras.nativeSteamRecommendedBadge}
+                        </span>
+                      )}
                     </div>
                   </div>
                 </div>
