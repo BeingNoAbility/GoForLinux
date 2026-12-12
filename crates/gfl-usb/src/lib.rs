@@ -32,8 +32,9 @@ use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
 use thiserror::Error;
 
 pub use exporters::{
-    export_ventoy_bundle, export_ventoy_bundle_with_options, export_vm_seed_iso,
-    normalize_ventoy_image_path, rewrite_ventoy_json_image, scan_ventoy_dir_isos,
+    export_ventoy_bundle, export_ventoy_bundle_with_mode, export_ventoy_bundle_with_options,
+    export_vm_seed_iso, list_ventoy_templates_for_images, normalize_ventoy_image_path,
+    rewrite_ventoy_json_image, scan_ventoy_dir_isos,
 };
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};

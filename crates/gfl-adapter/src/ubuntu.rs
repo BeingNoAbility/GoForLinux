@@ -561,13 +561,15 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ));
         }
 
-        // Ventoy auto-install plugin bundle (self-contained YAML templates namespaced by distro.id).
-        let safe_vt = format!("gfl/ventoy/{}-safe.yaml", distro.id);
+        // Ventoy auto-install plugin bundle (profile-slugged YAML templates so multiple recipes
+        // for the same Ubuntu ISO can coexist side-by-side in Ventoy's boot template menu).
+        let vt_slug = ctx.ventoy_profile_slug();
+        let safe_vt = format!("gfl/ventoy/{}--{vt_slug}-safe.yaml", distro.id);
         let safe_vt_ud = render_user_data_with_mode(&ctx, false, DeliveryMode::EmbeddedForVentoy)?;
         let mut ventoy_files = vec![OverlayFile::text(safe_vt.clone(), safe_vt_ud)];
         let mut templates = vec![json!(format!("/{safe_vt}"))];
         if wipe_enabled {
-            let wipe_vt = format!("gfl/ventoy/{}-full-wipe.yaml", distro.id);
+            let wipe_vt = format!("gfl/ventoy/{}--{vt_slug}-full-wipe.yaml", distro.id);
             let wipe_vt_ud =
                 render_user_data_with_mode(&ctx, true, DeliveryMode::EmbeddedForVentoy)?;
             ventoy_files.push(OverlayFile::text(wipe_vt.clone(), wipe_vt_ud));
