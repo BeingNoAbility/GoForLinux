@@ -123,6 +123,62 @@ impl ProvisionContext {
         self.software.gaming_ready || self.intent.experience.gaming_ready
     }
 
+    /// Deterministic, path-safe `[a-z0-9-]` slug identifying this setup profile on a multi-recipe
+    /// Ventoy stick (for example `"alex"` or `"alex-devrig"`).
+    pub fn ventoy_profile_slug(&self) -> String {
+        fn clean_token(raw: &str) -> String {
+            let mut out = String::new();
+            let mut prev_dash = false;
+            for c in raw.chars() {
+                let lc = c.to_ascii_lowercase();
+                if lc.is_ascii_alphanumeric() {
+                    out.push(lc);
+                    prev_dash = false;
+                } else if !prev_dash && !out.is_empty() {
+                    out.push('-');
+                    prev_dash = true;
+                }
+            }
+            out.trim_matches('-').to_string()
+        }
+
+        let u = clean_token(&self.intent.identity.username);
+        let h = clean_token(&self.intent.identity.hostname);
+        let base_u = if u.is_empty() {
+            "profile".to_string()
+        } else {
+            u
+        };
+        let default_hosts = [
+            format!("{base_u}-pc"),
+            format!("{base_u}-linux"),
+            format!("{base_u}-linux-pc"),
+            base_u.clone(),
+        ];
+        let combined = if h.is_empty() || default_hosts.contains(&h) {
+            base_u
+        } else if let Some(rest) = h.strip_prefix(&format!("{base_u}-")) {
+            format!("{base_u}-{rest}")
+        } else {
+            format!("{base_u}-{h}")
+        };
+        if combined.len() <= 36 {
+            combined
+        } else {
+            combined[..36].trim_end_matches('-').to_string()
+        }
+    }
+
+    /// Zero-secret `#r=<base64url>` Online Recipe Workshop URL representing this exact distro,
+    /// region, experience, and software stack.
+    pub fn recipe_share_url(&self) -> String {
+        let recipe = gfl_schema::GflRecipe::from_intent(&self.intent, None, None);
+        match recipe.to_share_code() {
+            Ok(code) => format!("https://beingnoability.github.io/GoForLinux/#r={code}"),
+            Err(_) => "https://beingnoability.github.io/GoForLinux/".to_string(),
+        }
+    }
+
     /// `gfl.env`: the only file carrying user-specific values into the scripts.
     pub fn render_env(&self) -> String {
         let i = &self.intent;
@@ -162,6 +218,8 @@ impl ProvisionContext {
             .flag("GFL_GAMING", self.gaming())
             .flag("GFL_WINDOWS_LIKE", x.windows_like_desktop)
             .flag("GFL_DEV_TOOLCHAIN", x.dev_toolchain)
+            .var("GFL_CONTAINER_RUNTIME", x.container_runtime.as_str())
+            .var("GFL_RECIPE_SHARE_URL", &self.recipe_share_url())
             .flag("GFL_AUTOLOGIN", i.identity.auto_login)
             .flag("GFL_SSH_SERVER", i.identity.enable_ssh_server)
             .flag(
@@ -258,6 +316,16 @@ impl ProvisionContext {
             ),
             InstalledFile::new("/usr/local/bin/gfl-doctor", DOCTOR_SH, 0o755),
             InstalledFile::new("/usr/local/bin/gfl-ntfs-steam-helper", NTFS_STEAM_SH, 0o755),
+            InstalledFile::new(
+                "/usr/share/goforlinux/setup-receipt.html",
+                crate::receipt::render_setup_receipt_html(self),
+                0o644,
+            ),
+            InstalledFile::new(
+                "/usr/share/applications/goforlinux-receipt.desktop",
+                crate::receipt::render_setup_receipt_desktop(),
+                0o644,
+            ),
         ];
         if let Some(w) = &self.intent.network.wifi {
             files.push(InstalledFile::new(

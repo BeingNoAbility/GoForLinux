@@ -7,6 +7,7 @@ export type RegionProfile = "global" | "cn" | "jp" | "kr";
 export type WifiSecurity = "open" | "wpa_psk" | "wpa3_sae";
 export type ProxyMode = "none" | "manual";
 export type ImePreset = "none" | "pinyin" | "mozc" | "hangul";
+export type ContainerRuntime = "none" | "podman_rootless" | "docker";
 export type OutputMode =
   | "usb_uefi"
   | "virtual_usb_image"
@@ -94,6 +95,7 @@ export interface VentoyTargetCandidate {
   free_bytes: number;
   total_bytes: number;
   matching_isos: string[];
+  existing_templates?: string[];
 }
 
 export interface RestoreUsbRequest {
@@ -177,6 +179,7 @@ export interface ExperienceConfig {
   gaming_ready: boolean;
   windows_like_desktop: boolean;
   dev_toolchain?: boolean;
+  container_runtime?: ContainerRuntime;
 }
 
 export interface SoftwareSelection {
@@ -388,6 +391,7 @@ export interface BuildRequest {
   skip_local_checksum: boolean;
   ventoy_image_path?: string | null;
   copy_iso_to_ventoy?: boolean;
+  replace_ventoy_templates?: boolean;
 }
 
 export interface BuildResult {

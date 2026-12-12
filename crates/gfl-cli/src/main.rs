@@ -22,13 +22,13 @@ use gfl_download::{
 use gfl_mirror::{ProbeConfig, build_client, rank_pool};
 use gfl_platform_win::{native_disk_service, native_host_service, verify_disk_identity};
 use gfl_schema::{
-    AppInstaller, ExperienceConfig, GflRecipe, IdentityConfig, LocalizationConfig, MirrorPool,
-    RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig, UserIntent,
-    VOLUME_LABEL, hash_password_sha512, region_tags,
+    AppInstaller, ContainerRuntime, ExperienceConfig, GflRecipe, IdentityConfig,
+    LocalizationConfig, MirrorPool, RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection,
+    TargetConfig, UserIntent, VOLUME_LABEL, hash_password_sha512, region_tags,
 };
 use gfl_usb::{
-    UsbLayout, analyze, build_virtual_usb, export_ventoy_bundle, export_vm_seed_iso, preflight_iso,
-    select_usb_layout, write_to_directory, write_usb_device,
+    UsbLayout, analyze, build_virtual_usb, export_ventoy_bundle_with_mode, export_vm_seed_iso,
+    preflight_iso, select_usb_layout, write_to_directory, write_usb_device,
 };
 use thiserror::Error;
 
@@ -57,6 +57,23 @@ enum CliError {
     Platform(#[from] gfl_platform_win::PlatformError),
     #[error(transparent)]
     Validation(#[from] gfl_schema::ValidationError),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ContainerRuntimeArg {
+    None,
+    PodmanRootless,
+    Docker,
+}
+
+impl From<ContainerRuntimeArg> for ContainerRuntime {
+    fn from(v: ContainerRuntimeArg) -> Self {
+        match v {
+            ContainerRuntimeArg::None => ContainerRuntime::None,
+            ContainerRuntimeArg::PodmanRootless => ContainerRuntime::PodmanRootless,
+            ContainerRuntimeArg::Docker => ContainerRuntime::Docker,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -226,6 +243,9 @@ enum Command {
         /// Enable the developer compiler & CLI toolchain (`git`, C/C++, Python, `ripgrep`, `tmux`, JetBrains Mono).
         #[arg(long)]
         dev_toolchain: bool,
+        /// Optional controlled container engine (`none`, `podman-rootless`, `docker`).
+        #[arg(long, value_enum)]
+        container_runtime: Option<ContainerRuntimeArg>,
         /// Optional network/software region override (`global`, `cn`, `jp`, `kr`) for CI or cross-region USB builds.
         #[arg(long, value_enum)]
         region: Option<RegionArg>,
@@ -284,6 +304,12 @@ enum Command {
         intent: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Optional custom ISO path on the Ventoy stick (e.g. `/ISO/ubuntu-26.04.1-desktop-amd64.iso`).
+        #[arg(long)]
+        image_path: Option<String>,
+        /// Replace existing `auto_install` templates for this ISO instead of appending alongside them.
+        #[arg(long)]
+        replace_templates: bool,
     },
     /// Download an official ISO using the fastest mirror with fallback and SHA-256 verification.
     DownloadIso {
@@ -1245,6 +1271,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             ssh_keys,
             enable_ssh_server,
             dev_toolchain,
+            container_runtime,
             region,
             locale,
             timezone,
@@ -1286,12 +1313,17 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 intent.localization.region_profile = rp;
                 if recipe.is_none() {
                     let keep_dev = intent.experience.dev_toolchain;
+                    let keep_ct = intent.experience.container_runtime;
                     intent.experience = ExperienceConfig {
                         dev_toolchain: keep_dev,
+                        container_runtime: keep_ct,
                         windows_like_desktop: true,
                         ..ExperienceConfig::for_region(rp)
                     };
                 }
+            }
+            if let Some(ct) = container_runtime {
+                intent.experience.container_runtime = ContainerRuntime::from(ct);
             }
             if let Some(loc) = locale
                 .map(|s| s.trim().to_string())
@@ -1424,10 +1456,20 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 payload.vm_seed_kernel_args.join(" ")
             );
         }
-        Command::ExportVentoy { intent, out } => {
+        Command::ExportVentoy {
+            intent,
+            out,
+            image_path,
+            replace_templates,
+        } => {
             let intent = load_intent(&intent)?;
             let payload = generate_payload(&intent, &cat)?;
-            let files = export_ventoy_bundle(&payload, &out)?;
+            let files = export_ventoy_bundle_with_mode(
+                &payload,
+                &out,
+                image_path.as_deref(),
+                replace_templates,
+            )?;
             println!(
                 "Exported Ventoy bundle ({} files) -> {}",
                 files.len(),
