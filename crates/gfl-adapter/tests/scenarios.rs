@@ -931,7 +931,7 @@ fn fedora_kickstart_embeds_files_losslessly() {
     #[cfg(unix)]
     {
         let out = bash_ok(&format!(
-            "{env}\nprintf '%s\\n' \"$GFL_FAMILY\" \"$GFL_FEDORA_VERSION\" \"$GFL_DNF_OVERRIDE\" \"${{GFL_RPMFUSION_MIRRORS[0]}}\" \"${{GFL_RPMFUSION_MIRRORS[-1]}}\""
+            "{env}\nprintf '%s\\n' \"$GFL_FAMILY\" \"$GFL_FEDORA_VERSION\" \"$GFL_DNF_OVERRIDE\" \"${{GFL_RPMFUSION_MIRRORS[0]}}\" \"${{GFL_RPMFUSION_MIRRORS[${{#GFL_RPMFUSION_MIRRORS[@]}}-1]}}\""
         ));
         let l: Vec<&str> = out.lines().collect();
         assert_eq!(
@@ -2459,12 +2459,12 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
              case \"$1\" in\n\
                remote-add|remote-modify|override) exit 0 ;;\n\
                install)\n\
-                 app=\"${{@: -1}}\"\n\
+                 for app; do :; done\n\
                  app=\"${{app%%//*}}\"\n\
                  touch '{}/'\"$app\"\n\
                  exit 0 ;;\n\
                info)\n\
-                 app=\"${{@: -1}}\"\n\
+                 for app; do :; done\n\
                  [ -f '{}/'\"$app\" ] && exit 0 || exit 1 ;;\n\
                list) echo 'org.freedesktop.Platform\t24.08' ; exit 0 ;;\n\
              esac\n\
@@ -2477,6 +2477,10 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
     .unwrap();
     std::fs::set_permissions(&mock_flatpak, std::fs::Permissions::from_mode(0o755)).unwrap();
 
+    let mock_dconf = bin_dir.join("dconf");
+    std::fs::write(&mock_dconf, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    std::fs::set_permissions(&mock_dconf, std::fs::Permissions::from_mode(0o755)).unwrap();
+
     let git_log = tmp.path().join("git.log");
     let mock_git = bin_dir.join("git");
     std::fs::write(
@@ -2484,7 +2488,7 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
         format!(
             "#!/usr/bin/env bash\n\
              echo \"PROMPT=${{GIT_TERMINAL_PROMPT:-}} SMUDGE=${{GIT_LFS_SKIP_SMUDGE:-}} ARGS=$*\" >> '{}'\n\
-             dest=\"${{@: -1}}\"\n\
+             for dest; do :; done\n\
              mkdir -p \"$dest/.git\"\n\
              exit 0\n",
             git_log.display()
@@ -2498,7 +2502,7 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
 
     // 1. Run `provision.sh install` completely OFFLINE (`GFL_FORCE_OFFLINE=1`) — Flatpaks must STILL
     //    sideload 100% offline from `GFLCACHE` and atomic `native` stage must finish cleanly!
-    let status_install = Command::new("/usr/bin/bash")
+    let status_install = Command::new("bash")
         .arg(lib_dir.join("provision.sh"))
         .arg("install")
         .env("PATH", &test_path)
@@ -2529,7 +2533,7 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
     assert!(fp_db.join("com.tencent.WeChat").is_file());
 
     // 2. Now allow network for `dotfiles` clone during `firstboot` (or install) and verify zero-hook flags!
-    let status_fb = Command::new("/usr/bin/bash")
+    let status_fb = Command::new("bash")
         .arg(lib_dir.join("provision.sh"))
         .arg("firstboot")
         .env("PATH", &test_path)
@@ -2538,13 +2542,14 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
         .env("GFL_STATE_DIR", &state_dir)
         .env("GFL_LOG", tmp.path().join("gfl.log"))
         .env("GFL_SKIP_HOST_PROBES", "1")
+        .env("GFL_FORCE_OFFLINE", "1")
         .env("GFL_OFFLINE_CACHE_DIR", &cache_dir)
         .status()
         .unwrap();
     assert!(status_fb.success());
 
     // Simulate online git clone directly via `gfl_clone_dotfiles` (in case `gfl_wait_network` probed real HTTP in sandbox)
-    let status_df = Command::new("/usr/bin/bash")
+    let status_df = Command::new("bash")
         .arg("-c")
         .arg(format!(
             ". '{}'/gfl.env && . '{}'/lib.sh && gfl_clone_dotfiles",
@@ -2567,7 +2572,7 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
     assert!(git_calls.contains("protocol.allow=never"));
 
     // 3. Verify `gfl-doctor --json` reports atomic_immutable, offline_cache_used, dotfiles_cloned, receipt_present!
-    let doc_out = Command::new("/usr/bin/bash")
+    let doc_out = Command::new("bash")
         .arg(root.join("usr/local/bin/gfl-doctor"))
         .arg("--json")
         .env("PATH", &test_path)
