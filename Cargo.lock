@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-adapter"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gfl-schema",
  "hex",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-catalog"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "getrandom 0.3.4",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "gfl-adapter",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-download"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "futures",
@@ -691,7 +691,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-mirror"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "futures",
  "gfl-schema",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-platform-win"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gfl-schema",
  "gfl-usb",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-schema"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "regex",
@@ -728,14 +728,14 @@ dependencies = [
 
 [[package]]
 name = "gfl-testkit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "gfl-usb"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "crc32fast",
  "fatfs",
