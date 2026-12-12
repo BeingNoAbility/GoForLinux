@@ -1,6 +1,9 @@
-//! Non-Windows fallback implementation (used on Linux/macOS during development & CI).
+//! Unix host detection (`UnixHostInfoService`) and fallback `StubDiskService` for non-Linux/macOS
+//! Unix targets.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+use std::path::PathBuf;
 
 use gfl_schema::WifiConfig;
 
@@ -8,16 +11,22 @@ use crate::mapping::{
     evaluate_preflight_advisories_with_storage, infer_oem_boot_hotkey, windows_locale_to_posix,
 };
 use crate::{
-    DiskService, FirmwareMode, FormattedUsb, HostDefaults, HostInfoService, HostPreflightReport,
-    MountedVentoyVolume, PhysicalDisk, PlatformError, RawUsbDevice, RestoredUsb,
+    DetectedGpu, FirmwareMode, GpuVendor, HostDefaults, HostInfoService, HostPreflightReport,
+    PlatformError,
+};
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+use crate::{
+    DiskService, FormattedUsb, MountedVentoyVolume, PhysicalDisk, RawUsbDevice, RestoredUsb,
 };
 
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub struct StubDiskService;
 
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 impl DiskService for StubDiskService {
     fn list_usb_disks(&self, _include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>, PlatformError> {
         Err(PlatformError::Unsupported(
-            "USB physical disk enumeration is Windows-only; on Linux use `build-virtual-usb` or `write-dir`",
+            "USB physical disk enumeration is supported on Windows, Linux, and macOS",
         ))
     }
 
@@ -67,7 +76,7 @@ impl DiskService for StubDiskService {
         _expected_serial: Option<&str>,
     ) -> Result<FormattedUsb, PlatformError> {
         Err(PlatformError::Unsupported(
-            "USB formatting is Windows-only; on Linux use `build-virtual-usb`",
+            "USB formatting is supported on Windows, Linux, and macOS",
         ))
     }
 
@@ -79,7 +88,7 @@ impl DiskService for StubDiskService {
         _expected_serial: Option<&str>,
     ) -> Result<RawUsbDevice, PlatformError> {
         Err(PlatformError::Unsupported(
-            "raw Win32 physical USB writing is Windows-only; on Linux use `build-virtual-usb`",
+            "raw physical USB writing is supported on Windows, Linux, and macOS",
         ))
     }
 
@@ -92,7 +101,7 @@ impl DiskService for StubDiskService {
         _expected_serial: Option<&str>,
     ) -> Result<RestoredUsb, PlatformError> {
         Err(PlatformError::Unsupported(
-            "USB full-capacity restore via diskpart is Windows-only",
+            "USB full-capacity restore is supported on Windows, Linux, and macOS",
         ))
     }
 }
@@ -119,53 +128,177 @@ fn timezone_from_localtime_symlink() -> Option<String> {
     is_safe_iana_tz(&tz).then_some(tz)
 }
 
-fn detect_linux_efi_and_secure_boot() -> (FirmwareMode, Option<bool>) {
-    let efi_dir = Path::new("/sys/firmware/efi");
-    if !efi_dir.exists() {
-        let mode = if Path::new("/sys/firmware/acpi").exists()
-            || Path::new("/sys/firmware/dmi").exists()
-        {
-            FirmwareMode::LegacyBios
-        } else {
-            FirmwareMode::Unknown
-        };
-        return (mode, None);
+fn detect_unix_xkb_layout() -> (String, Option<String>) {
+    if let Ok(kb) = std::fs::read_to_string("/etc/default/keyboard") {
+        let mut layout = None;
+        let mut variant = None;
+        for line in kb.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("XKBLAYOUT=") {
+                let val = rest
+                    .trim_matches('"')
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !val.is_empty()
+                    && val.len() <= 16
+                    && val
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    layout = Some(val.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("XKBVARIANT=") {
+                let val = rest
+                    .trim_matches('"')
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !val.is_empty()
+                    && val.len() <= 24
+                    && val
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    variant = Some(val.to_string());
+                }
+            }
+        }
+        if let Some(l) = layout {
+            return (l, variant);
+        }
     }
-
-    let efivars = efi_dir.join("efivars");
-    let mut secure_boot = None;
-    if let Ok(entries) = std::fs::read_dir(efivars) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with("SecureBoot-")
-                && let Ok(bytes) = std::fs::read(entry.path())
-                && bytes.len() >= 5
-            {
-                // First 4 bytes are EFI variable attributes; 5th byte is the boolean value.
-                secure_boot = Some(bytes[4] == 1);
-                break;
+    if let Ok(vc) = std::fs::read_to_string("/etc/vconsole.conf") {
+        for line in vc.lines() {
+            if let Some(rest) = line.trim().strip_prefix("KEYMAP=") {
+                let val = rest
+                    .trim_matches('"')
+                    .split('-')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !val.is_empty() && val.len() <= 8 && val.chars().all(|c| c.is_ascii_alphabetic())
+                {
+                    return (val.to_ascii_lowercase(), None);
+                }
             }
         }
     }
-    (FirmwareMode::Uefi, secure_boot)
+    ("us".to_string(), None)
+}
+
+fn detect_unix_efi_and_secure_boot() -> (FirmwareMode, Option<bool>) {
+    #[cfg(target_os = "macos")]
+    {
+        return (FirmwareMode::Uefi, None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let efi_dir = Path::new("/sys/firmware/efi");
+        if !efi_dir.exists() {
+            let mode = if Path::new("/sys/firmware/acpi").exists()
+                || Path::new("/sys/firmware/dmi").exists()
+            {
+                FirmwareMode::LegacyBios
+            } else {
+                FirmwareMode::Unknown
+            };
+            return (mode, None);
+        }
+
+        let efivars = efi_dir.join("efivars");
+        let mut secure_boot = None;
+        if let Ok(entries) = std::fs::read_dir(efivars) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("SecureBoot-")
+                    && let Ok(bytes) = std::fs::read(entry.path())
+                    && bytes.len() >= 5
+                {
+                    // First 4 bytes are EFI variable attributes; 5th byte is the boolean value.
+                    secure_boot = Some(bytes[4] == 1);
+                    break;
+                }
+            }
+        }
+        (FirmwareMode::Uefi, secure_boot)
+    }
+}
+
+fn detect_linux_pci_gpus() -> Vec<DetectedGpu> {
+    let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let Ok(class_hex) = std::fs::read_to_string(dir.join("class")) else {
+            continue;
+        };
+        let class_trimmed = class_hex.trim();
+        // PCI Base Class `0x03` = Display controller (`0x0300xx` VGA, `0x0302xx` 3D, `0x0380xx` Display).
+        if !class_trimmed.starts_with("0x03") {
+            continue;
+        }
+        let vendor_hex = std::fs::read_to_string(dir.join("vendor"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let device_hex = std::fs::read_to_string(dir.join("device"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let (vendor, label) = match vendor_hex.as_str() {
+            "0x10de" => (GpuVendor::Nvidia, "NVIDIA PCI Graphics Adapter"),
+            "0x1002" => (GpuVendor::Amd, "AMD Radeon PCI Graphics Adapter"),
+            "0x8086" => (GpuVendor::Intel, "Intel Graphics Adapter"),
+            _ => (GpuVendor::Other, "PCI Display Controller"),
+        };
+        let bdf = entry.file_name().to_string_lossy().into_owned();
+        let pnp = if !vendor_hex.is_empty() && !device_hex.is_empty() {
+            Some(format!("PCI\\{bdf}:{vendor_hex}:{device_hex}"))
+        } else {
+            Some(bdf)
+        };
+        out.push(DetectedGpu {
+            name: format!("{label} ({device_hex})"),
+            vendor,
+            pnp_id: pnp,
+        });
+    }
+    out
 }
 
 fn detect_linux_dmi_oem_hotkey() -> (Option<String>, Option<String>) {
-    let read_dmi = |name: &str| -> Option<String> {
-        std::fs::read_to_string(Path::new("/sys/class/dmi/id").join(name))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    };
-    let vendor = read_dmi("sys_vendor").or_else(|| read_dmi("board_vendor"));
-    let product = read_dmi("product_name");
-    let Some(raw_vendor) = vendor else {
-        return (None, None);
-    };
-    if let Some((brand, key)) = infer_oem_boot_hotkey(&raw_vendor, product.as_deref()) {
-        (Some(brand.to_string()), Some(key.to_string()))
-    } else {
-        (Some(raw_vendor), None)
+    #[cfg(target_os = "macos")]
+    {
+        return (
+            Some("Apple".to_string()),
+            Some("Option (Alt) / Power Hold".to_string()),
+        );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let read_dmi = |name: &str| -> Option<String> {
+            std::fs::read_to_string(Path::new("/sys/class/dmi/id").join(name))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let vendor = read_dmi("sys_vendor").or_else(|| read_dmi("board_vendor"));
+        let product = read_dmi("product_name");
+        let Some(raw_vendor) = vendor else {
+            return (None, None);
+        };
+        if let Some((brand, key)) = infer_oem_boot_hotkey(&raw_vendor, product.as_deref()) {
+            (Some(brand.to_string()), Some(key.to_string()))
+        } else {
+            (Some(raw_vendor), None)
+        }
     }
 }
 
@@ -198,12 +331,14 @@ impl HostInfoService for UnixHostInfoService {
             .or_else(timezone_from_localtime_symlink)
             .unwrap_or_else(|| "UTC".to_string());
 
+        let (keyboard_layout, keyboard_variant) = detect_unix_xkb_layout();
+
         HostDefaults {
             os_locale: bcp,
             posix_locale,
             timezone,
-            keyboard_layout: "us".to_string(),
-            keyboard_variant: None,
+            keyboard_layout,
+            keyboard_variant,
             region_profile,
         }
     }
@@ -213,9 +348,9 @@ impl HostInfoService for UnixHostInfoService {
     }
 
     fn run_preflight_scan(&self) -> HostPreflightReport {
-        let (firmware, secure_boot) = detect_linux_efi_and_secure_boot();
+        let (firmware, secure_boot) = detect_unix_efi_and_secure_boot();
         let (system_manufacturer, boot_menu_hotkey) = detect_linux_dmi_oem_hotkey();
-        let gpus = Vec::new();
+        let gpus = detect_linux_pci_gpus();
         let wifi_adapters = Vec::new();
         let advisories = evaluate_preflight_advisories_with_storage(
             firmware,

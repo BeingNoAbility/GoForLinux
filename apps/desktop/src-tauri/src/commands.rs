@@ -16,7 +16,8 @@ use gfl_download::{
 use gfl_mirror::{ProbeConfig, rank_pool};
 use gfl_platform_win::{
     HostDefaults, HostPreflightReport, PhysicalDisk, PlatformError, RestoredUsb, WifiImportOutcome,
-    native_disk_service, native_host_service, parse_disk_number, verify_disk_identity,
+    disk_ids_match, native_disk_service, native_host_service, normalize_disk_id,
+    verify_disk_identity,
 };
 use gfl_schema::{
     DistroSpec, GflRecipe, IsoSourceKind, MirrorSpeedReport, OutputMode, ProxyConfig, ProxyMode,
@@ -539,7 +540,7 @@ pub fn get_host_defaults() -> HostInfoResponse {
     HostInfoResponse {
         defaults,
         host_os: std::env::consts::OS,
-        supports_usb_flashing: cfg!(windows),
+        supports_usb_flashing: cfg!(any(windows, target_os = "linux", target_os = "macos")),
         supports_wifi_import: cfg!(windows),
     }
 }
@@ -1483,8 +1484,7 @@ pub async fn execute_build(
             let exp_serial_for_preflight = expected_serial.clone();
             let (pinned_size, pinned_serial) =
                 tokio::task::spawn_blocking(move || -> Result<_, String> {
-                    let target_num =
-                        parse_disk_number(&disk_for_preflight).map_err(|e| e.to_string())?;
+                    let _ = normalize_disk_id(&disk_for_preflight).map_err(|e| e.to_string())?;
                     let (a, _) = analyze(&iso_for_preflight).map_err(|e| e.to_string())?;
                     let planned_layout = select_usb_layout(&a).map_err(|e| e.to_string())?;
                     let effective_avail = |sz: u64| match planned_layout {
@@ -1497,7 +1497,7 @@ pub async fn execute_build(
                             Ok(disks) => {
                                 let found = disks
                                     .iter()
-                                    .find(|d| d.disk_number == target_num)
+                                    .find(|d| disk_ids_match(&d.disk_id, &disk_for_preflight))
                                     .ok_or_else(|| {
                                         format!("USB drive `{disk_for_preflight}` not found")
                                     })?;

@@ -2,7 +2,7 @@
 
 **English** | **[简体中文](README.zh-CN.md)**
 
-**The Raspberry Pi Imager for PCs** — a Global-First, plain-language desktop workbench (Windows GUI + Online Recipe Workshop + headless CLI) that turns an untouched official Linux ISO into a preconfigured, ready-to-use UEFI desktop installation USB stick, VM seed ISO, or Ventoy bundle.
+**The Raspberry Pi Imager for PCs** — a Global-First, plain-language desktop workbench (Windows, Linux & macOS native physical USB engine + Online Recipe Workshop + headless CLI) that turns an untouched official Linux ISO into a preconfigured, ready-to-use UEFI desktop installation USB stick, VM seed ISO, or Ventoy bundle.
 
 - **Online Recipe Workshop (No Install Needed)**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — browse Official Starter Recipes, customize your software stack on phone or desktop, and share zero-secret `#r=` or `goforlinux://` setup links.
 - **Download Windows Desktop App**: [Latest GitHub Release](https://github.com/BeingNoAbility/GoForLinux/releases/latest)
@@ -47,7 +47,7 @@ GoForLinux solves all three without repacking official ISOs or breaking Secure B
 - **Safe by default**: every step is automated *except* disk selection (`interactive_storage`), with a Live Desktop entry preserved; opt-in `full_wipe_unattended` mode enforces a hardware single-internal-disk guard (automatically falling back to interactive disk confirmation if multiple internal drives are present) and automatically corrects Windows dual-boot RTC clock drift (`timedatectl set-local-rtc 1`).
 - **Adaptive `< 4 GiB` / `>= 4 GiB` raw streaming USB engine + 1-click USB restore**:
   - Automatically streams GPT + single FAT32 (`GOFORLINUX`) when all ISO files are `< 4 GiB`, or GPT + `96 MiB` FAT32 ESP (`GFLBOOT`) + pure-Rust streaming ISO 9660 Level 3 multi-extent + Rock Ridge (`GOFORLINUX`) when any file is `>= 4 GiB` — keeping Microsoft-signed `shimx64.efi`/`grubx64.efi` byte-for-byte intact.
-  - Direct 4 KiB-aligned raw Win32 `\\.\PhysicalDriveN` streaming bypasses per-file `WdFilter.sys` scan amplification, paired with a 1-click **Restore USB to Full Capacity (`exFAT` / `FAT32`)** utility.
+  - Native cross-platform physical USB flashing & 1-click **Restore USB to Full Capacity (`FAT32` `<= 32,000 MiB` / pure-Rust `exFAT` `> 32,000 MiB`)** across **Windows** (`\\.\PhysicalDriveN` aligned raw streaming), **Linux** (Fail-Closed `/proc/self/mountinfo` + `/sys/class/block/*/slaves` LVM/LUKS/Live-USB root guard + `UDisks2` Polkit `OwnedFd` / `BLKRRPART`), and **macOS** (`diskutil -plist` + `APFSPhysicalStores` Fail-Closed boot guard + `/dev/rdiskN`).
 - **Non-blocking First-Boot & Built-in Post-Install Helpers**:
   - `gfl-firstboot.service` installs Flatpak apps in the background *after* network bring-up without blocking `display-manager.service`, syncs localized desktop shortcuts (including `~/桌面`), and warns cleanly if Secure Boot MOK enrollment is pending.
   - Pre-installs **`gfl-doctor`** (`gfl-doctor --json` health verification) and **`gfl-ntfs-steam-helper`** (safe non-root ext4/btrfs `compatdata` + `shadercache` symlinking so Linux Steam can run Windows NTFS `SteamLibrary` games without Proton corruption).
@@ -72,7 +72,7 @@ GoForLinux solves all three without repacking official ISOs or breaking Secure B
 │   ├── gfl-download/                # Resumable multi-mirror ISO downloader + official SHA-256 check
 │   ├── gfl-adapter/                 # Ubuntu Subiquity & Fedora Anaconda Live adapters + provisioning scripts
 │   ├── gfl-usb/                     # Pure-Rust ISO 9660 reader/Level-3 writer, FAT32 & aligned raw USB
-│   ├── gfl-platform-win/            # Windows pre-flight hardware scanner, raw USB & host info
+│   ├── gfl-platform-win/            # Windows/Linux/macOS physical USB engine & host pre-flight scanner
 │   ├── gfl-cli/                     # Headless CLI (`gfl`) driving the full core engine
 │   └── gfl-testkit/                 # Local programmable HTTP mock server for deterministic tests
 ├── docs/                            # Architecture blueprint, schemas & distro adapter specs

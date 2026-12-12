@@ -2,7 +2,7 @@
 
 **[English](README.md)** | **简体中文**
 
-**面向 PC 的“树莓派官方刷机向导”** — 一款大白话、默认防误删硬盘的 Linux 装机工作台（Windows 桌面客户端 + 在线配方工坊 + 命令行自动化引擎），无需魔改官方 ISO 镜像、无需关闭主板 Secure Boot，即可将原版 Linux 镜像一键制作为**配好国内高速源、显卡驱动、中文输入法与常用软件**的 UEFI 安装 U 盘、虚拟机种子或 Ventoy 自动应答包。
+**面向 PC 的“树莓派官方刷机向导”** — 一款大白话、默认防误删硬盘的跨平台 Linux 装机工作台（Windows / Linux / macOS 原生物理刷盘引擎 + 在线配方工坊 + 命令行自动化引擎），无需魔改官方 ISO 镜像、无需关闭主板 Secure Boot，即可将原版 Linux 镜像一键制作为**配好国内高速源、显卡驱动、中文输入法与常用软件**的 UEFI 安装 U 盘、虚拟机种子或 Ventoy 自动应答包。
 
 - **在线装机配方工坊（免安装网页版）**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 手机刷视频或电脑网页打开即可一键套用 4 套官方精选配方、自选软件清单，并生成零密码泄露的 `#r=` 或 `goforlinux://` 同款装机链接。
 - **下载 Windows 桌面客户端**：[前往 GitHub Releases 下载最新版](https://github.com/BeingNoAbility/GoForLinux/releases/latest)
@@ -58,6 +58,10 @@ gfl init-intent \
   --ssh-key-file ~/.ssh/id_ed25519.pub \
   --enable-sshd \
   --out lab-intent.json
+
+# 在 Windows / Linux / macOS 上直接刷写物理 UEFI U 盘，或一键还原 U 盘完整容量（纯 Rust FAT32 / exFAT）
+gfl flash-usb --intent lab-intent.json --iso ./ubuntu-26.04.1-desktop-amd64.iso --disk /dev/sdb --yes
+gfl restore-usb --disk /dev/sdb --label USB_DRIVE --yes
 
 # 生成 Ventoy 免格盘自动应答包或 KVM/VirtualBox 极小体积种子 ISO
 gfl export-ventoy --intent lab-intent.json --out ./ventoy-bundle

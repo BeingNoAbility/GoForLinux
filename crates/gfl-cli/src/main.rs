@@ -183,7 +183,7 @@ enum Command {
         #[arg(long)]
         preflight: bool,
     },
-    /// List removable USB drives eligible for flashing (Windows).
+    /// List removable USB drives eligible for flashing (Windows, Linux & macOS).
     Disks {
         /// Also list fixed external USB drives (HDD/SSD).
         #[arg(long)]
@@ -1584,12 +1584,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             }
             let intent = load_intent(&intent)?;
             let payload = generate_payload(&intent, &cat)?;
+            let _ = gfl_platform_win::normalize_disk_id(&disk)?;
             let svc = native_disk_service();
-            let target_num = gfl_platform_win::parse_disk_number(&disk)?;
             let disks = svc.list_usb_disks(allow_fixed_usb)?;
             let found = disks
                 .iter()
-                .find(|d| d.disk_number == target_num)
+                .find(|d| gfl_platform_win::disk_ids_match(&d.disk_id, &disk))
                 .ok_or_else(|| gfl_platform_win::PlatformError::DiskNotFound(disk.clone()))?;
             verify_disk_identity(found, expected_size, expected_serial.as_deref())?;
 

@@ -1068,3 +1068,93 @@ test("Sprint 5.2: pure-frontend buildBrowserVentoyBundleZip builds valid PKZIP +
     }
   }
 });
+
+import { getHostFlashUiCapabilities } from "../src/lib/validation.ts";
+
+test("Sprint 5.3: cross-platform Linux/macOS disk_id readiness & host OS UI gating", () => {
+  const baseMsgs = {
+    displayName: "bad display name",
+    usernameFormat: "bad username",
+    usernameReserved: (u: string) => `reserved ${u}`,
+    passwordShort: "password too short",
+    hostname: "bad hostname",
+    timezone: "bad tz",
+    keyboardVariant: "bad variant",
+    wifiSsid: "bad ssid",
+    wifiPsk: "bad psk",
+    proxyEmpty: "empty proxy",
+    proxyInvalidUrl: (u: string) => `bad proxy ${u}`,
+    noProxyInvalid: "bad no_proxy",
+    sshKeyInvalid: "invalid ssh key",
+    passwordPending: "password pending",
+    usbTargetMissing: "usb missing",
+    outputPathMissing: "path missing",
+    localIsoMissing: "iso missing",
+    localIsoLayoutInvalid: "layout bad",
+    localIsoChecksumMismatch: "sha mismatch",
+  };
+
+  for (const [hostOs, diskId] of [
+    ["linux", "/dev/sdb"],
+    ["macos", "/dev/disk5"],
+    ["windows", "PhysicalDrive2"],
+  ] as const) {
+    const caps = getHostFlashUiCapabilities(hostOs, true, "fedora-kde-45.iso");
+    if (hostOs === "windows") {
+      assert.equal(caps.showWindowsDiskMgmtShortcut, true);
+      assert.equal(caps.showWindowsPowerCfgShortcut, true);
+      assert.equal(caps.showWindowsFormatPopupWarning, true);
+      assert.equal(caps.ventoyRootPlaceholder, "E:\\");
+    } else {
+      assert.equal(caps.showWindowsDiskMgmtShortcut, false);
+      assert.equal(caps.showWindowsPowerCfgShortcut, false);
+      assert.equal(caps.showWindowsFormatPopupWarning, false);
+      assert.equal(caps.showWindowsShiftRestartTip, false);
+      assert.equal(caps.localIsoPlaceholder, "~/Downloads/fedora-kde-45.iso");
+      assert.equal(
+        caps.ventoyRootPlaceholder,
+        hostOs === "macos" ? "/Volumes/Ventoy" : "/run/media/user/Ventoy",
+      );
+    }
+
+    const readiness = evaluateWorkbenchReadiness(
+      {
+        displayName: "Alex",
+        username: "alex",
+        plainPassword: "strongpassword",
+        hostname: "alex-pc",
+        timezone: "UTC",
+        keyboardVariant: null,
+        wifi: null,
+        proxy: {
+          mode: "none",
+          http_url: null,
+          https_url: null,
+          no_proxy: "localhost",
+        },
+        output: {
+          mode: "usb_uefi",
+          iso_source: { kind: "download", local_path: null },
+          target_disk_id: diskId,
+        },
+        outputPath: "",
+        usbDisks: [
+          {
+            disk_number: 1,
+            disk_id: diskId,
+            model: "SanDisk Ultra Fit",
+            serial: "SN-53",
+            size_bytes: 64 * 1024 * 1024 * 1024,
+            bus: "usb",
+            removable: true,
+            is_system_disk: false,
+          },
+        ],
+        isoInspection: null,
+        skipLocalChecksum: false,
+      },
+      baseMsgs,
+    );
+    assert.equal(readiness.canBuild, true, `expected ${hostOs} disk ${diskId} to pass readiness`);
+  }
+});
