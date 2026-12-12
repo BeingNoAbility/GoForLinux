@@ -184,7 +184,7 @@ if [ -r "$mounts_file" ]; then
     esac
   done <"$mounts_file"
 fi
-for lbl in GOFORLINUX GFLBOOT OEMDRV oemdrv CIDATA cidata VENTOY Ventoy VTOYEFI vtoyefi; do
+for lbl in GOFORLINUX GFLBOOT GFLCACHE OEMDRV oemdrv CIDATA cidata VENTOY Ventoy VTOYEFI vtoyefi; do
   if [ -e "$by_label/$lbl" ] || [ -L "$by_label/$lbl" ]; then
     add_excluded_dev "$by_label/$lbl"
   fi
@@ -197,7 +197,7 @@ if { [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] || [ "${GFL_TEST_ENABLE_LSBLK:-0}" = 
     label=$(printf " ${pct}s\n" "$kvline" | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
     ulbl=$(printf "${pct}s" "${label:-}" | tr '[:lower:]' '[:upper:]')
     case "$ulbl" in
-      GOFORLINUX|GFLBOOT|OEMDRV|CIDATA|VENTOY|VTOYEFI)
+      GOFORLINUX|GFLBOOT|GFLCACHE|OEMDRV|CIDATA|VENTOY|VTOYEFI)
         [ -n "$name" ] && add_excluded_dev "$name"
         [ -n "$pkname" ] && add_excluded_dev "$pkname"
         ;;
@@ -333,6 +333,223 @@ fi
     pre
 }
 
+/// Extract the shared Single-Internal-Disk Wipe Guard shell snippet for Anaconda `%pre`.
+pub(crate) fn render_single_disk_wipe_guard_ks() -> &'static str {
+    r##"sys_block="${GFL_SYS_BLOCK_DIR:-/sys/block}"
+sys_class_block="${GFL_SYS_CLASS_BLOCK_DIR:-/sys/class/block}"
+mounts_file="${GFL_PROCMOUNTS:-/proc/mounts}"
+by_label="${GFL_BY_LABEL_DIR:-/dev/disk/by-label}"
+excluded_devs=" "
+add_excluded_dev() {
+  raw_dev=$1
+  [ -n "$raw_dev" ] || return 0
+  resolved=""
+  case "$raw_dev" in
+    /*) resolved=$(readlink -f "$raw_dev" 2>/dev/null || true) ;;
+  esac
+  if [ -n "$resolved" ]; then
+    b=${resolved##*/}
+  else
+    b=${raw_dev##*/}
+  fi
+  [ -n "$b" ] || return 0
+  case "$excluded_devs" in
+    *" $b "*) ;;
+    *) excluded_devs="$excluded_devs$b " ;;
+  esac
+}
+if [ -r "$mounts_file" ]; then
+  while read -r dev mp _rest; do
+    case "$mp" in
+      /run/initramfs/live|/run/initramfs/live/*|/run/install/repo|/run/install/repo/*|/run/install/source|/run/install/source/*|/cdrom|/cdrom/*|/isodevice|/isodevice/*|/media/*)
+        case "$dev" in
+          /dev/*|/*) add_excluded_dev "$dev" ;;
+        esac
+        ;;
+    esac
+  done <"$mounts_file"
+fi
+for lbl in GOFORLINUX GFLBOOT GFLCACHE OEMDRV oemdrv CIDATA cidata VENTOY Ventoy VTOYEFI vtoyefi; do
+  if [ -e "$by_label/$lbl" ] || [ -L "$by_label/$lbl" ]; then
+    add_excluded_dev "$by_label/$lbl"
+  fi
+done
+if { [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] || [ "${GFL_TEST_ENABLE_LSBLK:-0}" = 1 ]; } && command -v lsblk >/dev/null 2>&1; then
+  while IFS= read -r kvline; do
+    [ -n "$kvline" ] || continue
+    name=$(printf " ${pct}s
+" "$kvline" | sed -n 's/.* NAME="\([^"]*\)".*//p')
+    pkname=$(printf " ${pct}s
+" "$kvline" | sed -n 's/.* PKNAME="\([^"]*\)".*//p')
+    label=$(printf " ${pct}s
+" "$kvline" | sed -n 's/.* LABEL="\([^"]*\)".*//p')
+    ulbl=$(printf "${pct}s" "${label:-}" | tr '[:lower:]' '[:upper:]')
+    case "$ulbl" in
+      GOFORLINUX|GFLBOOT|GFLCACHE|OEMDRV|CIDATA|VENTOY|VTOYEFI)
+        [ -n "$name" ] && add_excluded_dev "$name"
+        [ -n "$pkname" ] && add_excluded_dev "$pkname"
+        ;;
+    esac
+  done <<EOF_LSBLK
+$(lsblk -Ppo NAME,PKNAME,LABEL 2>/dev/null || true)
+EOF_LSBLK
+fi
+for loop_dir in "$sys_block"/loop* "$sys_class_block"/loop*; do
+  [ -r "$loop_dir/loop/backing_file" ] || continue
+  loop_name=${loop_dir##*/}
+  case "$excluded_devs" in
+    *" $loop_name "*) ;;
+    *) continue ;;
+  esac
+  bf=$(cat "$loop_dir/loop/backing_file" 2>/dev/null || true)
+  if [ -n "$bf" ] && [ -r "$mounts_file" ]; then
+    best_mp=""
+    best_dev=""
+    while read -r mdev mmp _mrest; do
+      [ "$mmp" = "/" ] && continue
+      case "$mdev" in
+        /*) ;;
+        *) continue ;;
+      esac
+      case "$bf" in
+        "$mmp"|"$mmp"/*)
+          if [ "${#mmp}" -gt "${#best_mp}" ]; then
+            best_mp="$mmp"
+            best_dev="$mdev"
+          fi
+          ;;
+      esac
+    done <"$mounts_file"
+    [ -n "$best_dev" ] && add_excluded_dev "$best_dev"
+  fi
+done
+pass=0
+while [ "$pass" -lt 4 ]; do
+  pass=$((pass + 1))
+  for ex in $excluded_devs; do
+    for sdir in "$sys_class_block/$ex/slaves" "$sys_block/$ex/slaves"; do
+      [ -d "$sdir" ] || continue
+      for slave in "$sdir"/*; do
+        [ -e "$slave" ] || continue
+        add_excluded_dev "${slave##*/}"
+      done
+    done
+  done
+done
+is_excluded_disk() {
+  disk=$1
+  for ex in $excluded_devs; do
+    if [ "$ex" = "$disk" ] || [ -d "$sys_block/$disk/$ex" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+candidates=""
+count=0
+for entry in "$sys_block"/*; do
+  [ -e "$entry" ] || continue
+  d=${entry##*/}
+  case "$d" in
+    loop*|ram*|zram*|sr*|fd*|dm-*|md*|mtdblock*|mmcblk*boot*|mmcblk*rpmb*|nbd*|zd*)
+      continue
+      ;;
+  esac
+  if is_excluded_disk "$d"; then
+    echo "[goforlinux-storage-guard] skip $d: backs live or OEMDRV medium"
+    continue
+  fi
+  ro=$(cat "$entry/ro" 2>/dev/null || echo 0)
+  if [ "$ro" = "1" ]; then
+    echo "[goforlinux-storage-guard] skip $d: read-only"
+    continue
+  fi
+  dev_link=$(readlink -f "$entry/device" 2>/dev/null || readlink -f "$entry" 2>/dev/null || true)
+  case "$dev_link" in
+    */usb*)
+      echo "[goforlinux-storage-guard] skip $d: USB sysfs transport ($dev_link)"
+      continue
+      ;;
+  esac
+  if [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && [ -b "/dev/$d" ] && command -v udevadm >/dev/null 2>&1; then
+    if udevadm info --query=property --name="/dev/$d" 2>/dev/null | grep -q '^ID_BUS=usb$'; then
+      echo "[goforlinux-storage-guard] skip $d: udev ID_BUS=usb"
+      continue
+    fi
+  fi
+  rem=$(cat "$entry/removable" 2>/dev/null || echo 0)
+  if [ "$rem" = "1" ]; then
+    case "$d" in
+      mmcblk*|sr*|fd*)
+        echo "[goforlinux-storage-guard] skip $d: removable external media (removable=1)"
+        continue
+        ;;
+      *)
+        echo "[goforlinux-storage-guard] note $d: non-USB internal disk reports removable=1 (AHCI hot-plug); counting as internal disk"
+        ;;
+    esac
+  fi
+  sectors=$(cat "$entry/size" 2>/dev/null || echo 0)
+  case "$sectors" in
+    ''|*[!0-9]*) sectors=0 ;;
+  esac
+  if [ "$sectors" -lt 16777216 ]; then
+    echo "[goforlinux-storage-guard] skip $d: smaller than 8 GiB ($sectors sectors)"
+    continue
+  fi
+  candidates="${candidates:+$candidates }$d"
+  count=$((count + 1))
+done
+if [ "$count" -eq 1 ]; then
+  echo "[goforlinux-storage-guard] selected single internal disk /dev/$candidates for unattended wipe"
+  cat >"$out_storage" <<EOF_GFL_STORAGE
+zerombr
+ignoredisk --only-use=$candidates
+clearpart --drives=$candidates --all --initlabel --disklabel=gpt
+autopart --type=btrfs
+EOF_GFL_STORAGE
+else
+  echo "[goforlinux-storage-guard] falling back to interactive Installation Destination spoke: found $count qualifying internal disk(s) (${candidates:-none})"
+  echo "# Fallback to interactive storage selection: found $count internal disk(s) (${candidates:-none})" >"$out_storage"
+fi
+"##
+}
+
+/// Anaconda `%post --nochroot` helper that exposes `LABEL=GFLCACHE` (or `/gfl/cache` on the live /
+/// Ventoy medium) at `<sysroot>/run/gfl-offline-cache` before chrooted `%post` runs.
+pub(crate) fn render_offline_cache_nochroot_mount() -> &'static str {
+    r#"sysroot="${ANA_INSTALL_PATH:-/mnt/sysroot}"
+[ -d "$sysroot" ] || sysroot="/mnt/sysimage"
+target_mp="$sysroot/run/gfl-offline-cache"
+mkdir -p "$target_mp" 2>/dev/null || true
+mounted=0
+if [ -e /dev/disk/by-label/GFLCACHE ]; then
+  mount -o ro /dev/disk/by-label/GFLCACHE "$target_mp" 2>/dev/null && mounted=1 || true
+fi
+if [ "$mounted" = 0 ] && command -v blkid >/dev/null 2>&1; then
+  cdev=$(blkid -L GFLCACHE 2>/dev/null || true)
+  if [ -n "$cdev" ] && [ -b "$cdev" ]; then
+    mount -o ro "$cdev" "$target_mp" 2>/dev/null && mounted=1 || true
+  fi
+fi
+if [ "$mounted" = 0 ]; then
+  for d in /run/initramfs/live/gfl/cache /run/install/repo/gfl/cache /run/install/source/gfl/cache /isodevice/gfl/cache; do
+    if [ -d "$d" ]; then
+      mount --bind "$d" "$target_mp" 2>/dev/null && mounted=1 && break || true
+    fi
+  done
+fi
+"#
+}
+
+pub(crate) fn render_offline_cache_nochroot_umount() -> &'static str {
+    r#"sysroot="${ANA_INSTALL_PATH:-/mnt/sysroot}"
+[ -d "$sysroot" ] || sysroot="/mnt/sysimage"
+umount "$sysroot/run/gfl-offline-cache" 2>/dev/null || true
+rmdir "$sysroot/run/gfl-offline-cache" 2>/dev/null || true
+"#
+}
+
 /// Render a Kickstart file.
 pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
     let i = &ctx.intent;
@@ -388,6 +605,10 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
     ks.push_str(&render_pre_script(wipe));
     ks.push_str("%end\n\n");
 
+    ks.push_str("%post --nochroot --log=/tmp/goforlinux-ks-cache-mount.log\n");
+    ks.push_str(render_offline_cache_nochroot_mount());
+    ks.push_str("%end\n\n");
+
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
     for f in ctx.installed_files() {
@@ -403,6 +624,9 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
     ks.push_str(&format!(
         "/usr/bin/bash {LIB_DIR}/provision.sh register-firstboot || true\n"
     ));
+    ks.push_str("%end\n\n");
+    ks.push_str("%post --nochroot --log=/tmp/goforlinux-ks-cache-umount.log\n");
+    ks.push_str(render_offline_cache_nochroot_umount());
     ks.push_str("%end\n");
     ks
 }
