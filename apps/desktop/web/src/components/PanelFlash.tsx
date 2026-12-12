@@ -38,6 +38,7 @@ import {
   encodeRecipeShareHash,
   serializeRecipeJson,
 } from "../lib/recipe";
+import { getHostFlashUiCapabilities } from "../lib/validation";
 import { buildBrowserVentoyBundleZip } from "../lib/ventoyBundleZip";
 import { copyTextToClipboard, makeSafeRecipeFilename } from "./RecipeModal";
 import {
@@ -340,6 +341,15 @@ export function PanelFlash() {
   );
   const currentDistro =
     catalog?.distros.find((d) => d.id === distroId) ?? catalog?.distros[0];
+  const hostFlashCaps = useMemo(
+    () =>
+      getHostFlashUiCapabilities(
+        hostInfo?.host_os,
+        isTauri,
+        currentDistro?.iso.filename ?? "ubuntu-26.04.1-desktop-amd64.iso",
+      ),
+    [currentDistro?.iso.filename, hostInfo?.host_os, isTauri],
+  );
 
   const cachedIsoEntry = useMemo(() => {
     if (!isoCache) return null;
@@ -757,12 +767,10 @@ export function PanelFlash() {
                 const isBlocker = adv.severity === "blocker";
                 const showDiskMgmtBtn =
                   adv.code === "low_unallocated_disk_space" &&
-                  isTauri &&
-                  Boolean(hostInfo?.supports_usb_flashing);
+                  hostFlashCaps.showWindowsDiskMgmtShortcut;
                 const showPowerCfgBtn =
                   adv.code === "fast_startup_enabled" &&
-                  isTauri &&
-                  Boolean(hostInfo?.supports_usb_flashing);
+                  hostFlashCaps.showWindowsPowerCfgShortcut;
 
                 return (
                   <div
@@ -987,7 +995,7 @@ export function PanelFlash() {
                           },
                         });
                       }}
-                      placeholder="C:\Downloads\ubuntu-26.04.1-desktop-amd64.iso"
+                      placeholder={hostFlashCaps.localIsoPlaceholder}
                       className="flex-1 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
                     />
                     <button
@@ -1307,7 +1315,7 @@ export function PanelFlash() {
                     onChange={(e) => setOutputPath(e.target.value)}
                     placeholder={
                       output.mode === "ventoy_bundle"
-                        ? "E:\\"
+                        ? hostFlashCaps.ventoyRootPlaceholder
                         : output.mode === "vm_seed"
                           ? `${distroId}-seed.iso`
                           : `${distroId}-usb.img`
@@ -1603,7 +1611,7 @@ export function PanelFlash() {
             </p>
 
             {/* Anti-"Windows Format Disk" Warning Banner for Physical UEFI USB */}
-            {buildResult.mode === "usb_uefi" && (
+            {buildResult.mode === "usb_uefi" && hostFlashCaps.showWindowsFormatPopupWarning && (
               <div className="rounded-md bg-amber-500/[0.11] border border-amber-500/45 p-3 space-y-1">
                 <div className="flex items-start gap-2 text-xs font-semibold text-amber-200">
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
@@ -1622,7 +1630,8 @@ export function PanelFlash() {
             </p>
 
             {(buildResult.mode === "usb_uefi" ||
-              buildResult.mode === "ventoy_bundle") && (
+              buildResult.mode === "ventoy_bundle") &&
+              hostFlashCaps.showWindowsShiftRestartTip && (
               <p className="text-xs text-emerald-200/90 leading-relaxed">
                 {t.flashExtras.shiftRestartTip}
               </p>
