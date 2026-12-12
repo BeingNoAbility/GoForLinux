@@ -1,23 +1,24 @@
 //! # gfl-platform-win
 //!
-//! Isolates all Windows-specific disk and host-detection calls behind small cross-platform
-//! traits so the rest of GoForLinux compiles and tests cleanly on Linux/CI while still
-//! cross-compiling every Win32 call for `x86_64-pc-windows-gnu` and MSVC.
-//!
-//! Safety invariants enforced for USB flashing and raw block writing:
-//! 1. Only `BusTypeUsb` drives are ever eligible.
-//! 2. Every physical disk backing the Windows system volume (resolved via `GetSystemDirectoryW`,
-//!    never spoofable environment variables) is **always** blocked (even on Windows To Go or
-//!    multi-extent spanned/RAID system volumes), failing closed if the system volume cannot be
-//!    resolved.
-//! 3. Non-removable USB disks (external SSDs/HDDs) are hidden unless the caller explicitly
-//!    opts in with `include_fixed_usb = true` and passes `allow_fixed_usb = true`.
-//! 4. Immediately before formatting, restoring, or opening a raw physical USB handle, the target
-//!    disk is re-probed and checked against any expected byte size and hardware serial number to
-//!    eliminate TOCTOU device swaps, and `diskpart.exe` receives its script over piped stdin
-//!    (zero `%TEMP%` script files).
+//! Cross-platform physical USB disk enumeration, raw UEFI sector flashing, full-capacity USB
+//! restoration, and host locale/keyboard/timezone/hardware pre-flight detection across:
+//! - **Windows** (`win_disks`, `win_host`): Win32 `IOCTL_STORAGE_QUERY_PROPERTY`, `GetSystemDirectoryW`
+//!   multi-extent system disk guard, volume lock/dismount, and `diskpart.exe` stdin restore.
+//! - **Linux** (`linux_disks`, `udisks2_dbus`): `/proc/self/mountinfo` + `/sys/class/block/*/slaves`
+//!   recursive Fail-Closed root/live-boot guard, `/sys/block` USB bus topology filter, `UDisks2`
+//!   D-Bus `OpenDevice("rw", O_EXCL)` Polkit `OwnedFd` / direct root raw opening, `BLKRRPART`
+//!   refresh, and pure-Rust `gfl_usb::restore_usb_device` (`FAT32` / `exFAT`).
+//! - **macOS** (`macos_disks`): `diskutil -plist` + `APFSPhysicalStores` Fail-Closed boot-disk
+//!   guard, `system_profiler SPUSBDataType` USB serial cross-check, `diskutil unmountDisk`,
+//!   `/dev/rdiskN` `O_EXCL` raw streaming, and pure-Rust `gfl_usb::restore_usb_device`.
 
+#[cfg(any(target_os = "linux", test))]
+pub mod linux_disks;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos_disks;
 pub mod mapping;
+#[cfg(any(target_os = "linux", test))]
+pub mod udisks2_dbus;
 
 #[cfg(not(windows))]
 mod non_windows;
@@ -49,7 +50,7 @@ pub enum PlatformError {
     Io(#[from] std::io::Error),
 }
 
-/// Bus type reported by Windows `STORAGE_BUS_TYPE`.
+/// Bus type reported by OS storage subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StorageBus {
@@ -61,12 +62,12 @@ pub enum StorageBus {
     Other(u32),
 }
 
-/// Metadata for one physical drive.
+/// Metadata for one physical whole drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalDisk {
-    /// Windows physical drive number (`\\.\PhysicalDrive{disk_number}`).
+    /// Platform drive index (`PhysicalDrive{N}` on Windows, `disk{N}` on macOS, enumerator index on Linux).
     pub disk_number: u32,
-    /// Stable identifier used in `UserIntent.output.target_disk_id` (e.g. `PhysicalDrive2`).
+    /// Canonical whole-disk identifier (`PhysicalDrive2`, `/dev/sdb`, `/dev/disk4`).
     pub disk_id: String,
     pub model: String,
     pub serial: Option<String>,
@@ -80,7 +81,7 @@ pub struct PhysicalDisk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FormattedUsb {
     pub disk_id: String,
-    /// Root directory of the mounted FAT32 volume (e.g. `E:\`).
+    /// Root directory or partition path of the formatted FAT32 volume (e.g. `E:\`, `/dev/sdb1`).
     pub mount_root: PathBuf,
     pub volume_label: String,
     pub partition_size_bytes: u64,
@@ -90,7 +91,7 @@ pub struct FormattedUsb {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoredUsb {
     pub disk_id: String,
-    /// Root directory of the restored mounted volume (e.g. `E:\`).
+    /// Root directory or partition node of the restored volume (e.g. `E:\`, `/Volumes/USB_DRIVE`, `/dev/sdb1`).
     pub mount_root: PathBuf,
     /// Filesystem formatted onto the restored partition (`"fat32"` or `"exfat"`).
     pub filesystem: String,
@@ -154,8 +155,28 @@ impl RawUsbDevice {
         }
     }
 
-    /// Flush pending writes, ask Windows Partition/Mount Manager to re-read the newly written
-    /// partition table via `IOCTL_DISK_UPDATE_PROPERTIES`, and drop all locked volume guards.
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
+    pub(crate) fn new_unix(
+        disk_id: String,
+        disk_number: u32,
+        size_bytes: u64,
+        sector_align: usize,
+        file: std::fs::File,
+        is_physical_disk: bool,
+    ) -> Self {
+        Self {
+            disk_id,
+            disk_number,
+            size_bytes,
+            sector_align,
+            file,
+            locked_volumes: Vec::new(),
+            is_physical_disk,
+        }
+    }
+
+    /// Flush pending writes, ask the OS partition manager to re-read the newly written GPT table
+    /// (`IOCTL_DISK_UPDATE_PROPERTIES` on Windows, `BLKRRPART` on Linux), and drop locked guards.
     pub fn finish(mut self) -> Result<(), PlatformError> {
         self.file.flush()?;
         let _ = self.file.sync_all();
@@ -173,7 +194,12 @@ impl RawUsbDevice {
             return Ok(());
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if is_phys {
+            linux_disks::refresh_linux_partition_table(&self.file);
+        }
+
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = is_phys;
 
         drop(self.locked_volumes);
@@ -366,7 +392,8 @@ pub fn filter_safe_usb_disks(
         .collect()
 }
 
-/// Parse `PhysicalDrive2` (case-insensitive) or `"2"` into a drive number.
+/// Parse a Windows physical drive identifier (`PhysicalDrive2`, `\\.\PhysicalDrive2`, or `"2"`)
+/// into its numeric drive index.
 pub fn parse_disk_number(disk_id: &str) -> Result<u32, PlatformError> {
     let trimmed = disk_id.trim();
     let num_str = trimmed.strip_prefix(r"\\.\").unwrap_or(trimmed);
@@ -380,6 +407,94 @@ pub fn parse_disk_number(disk_id: &str) -> Result<u32, PlatformError> {
         .map_err(|_| PlatformError::DiskNotFound(disk_id.to_string()))
 }
 
+fn is_valid_linux_whole_disk_kname(kname: &str) -> bool {
+    if kname.is_empty()
+        || kname.len() > 32
+        || !kname
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        return false;
+    }
+    if kname.starts_with("sd")
+        || kname.starts_with("hd")
+        || kname.starts_with("vd")
+        || kname.starts_with("xvd")
+    {
+        let suffix = &kname[2..];
+        let suffix = suffix
+            .strip_prefix('d')
+            .filter(|_| kname.starts_with("xvd"))
+            .unwrap_or(suffix);
+        !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_lowercase())
+    } else if let Some(rest) = kname.strip_prefix("mmcblk") {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+    } else if let Some(rest) = kname.strip_prefix("nvme") {
+        let Some((ctrl, ns)) = rest.split_once('n') else {
+            return false;
+        };
+        !ctrl.is_empty()
+            && ctrl.chars().all(|c| c.is_ascii_digit())
+            && !ns.is_empty()
+            && ns.chars().all(|c| c.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+/// Normalize a cross-platform whole-disk identifier into its canonical form:
+/// - Windows: `PhysicalDrive2` / `\\.\PhysicalDrive2` / `"2"` -> `"PhysicalDrive2"`
+/// - macOS: `/dev/disk4` / `/dev/rdisk4` / `disk4` / `rdisk4` -> `"/dev/disk4"`
+/// - Linux: `/dev/sdb` / `sdb` / `/dev/mmcblk1` / `/dev/nvme1n1` -> `"/dev/sdb"` (etc.)
+///
+/// Rejects partition/slice identifiers (`sdb1`, `nvme0n1p1`, `disk4s1`, `C:`) and unsafe paths.
+pub fn normalize_disk_id(disk_id: &str) -> Result<String, PlatformError> {
+    let trimmed = disk_id.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.chars().any(char::is_control) {
+        return Err(PlatformError::DiskNotFound(disk_id.to_string()));
+    }
+
+    // 1. Windows `PhysicalDriveN` / `\\.\PhysicalDriveN` / bare integer `"N"`
+    if let Ok(win_num) = parse_disk_number(trimmed) {
+        return Ok(format!("PhysicalDrive{win_num}"));
+    }
+
+    let unix_name = trimmed.strip_prefix("/dev/").unwrap_or(trimmed);
+    if unix_name.contains('/') || unix_name.contains('\\') || unix_name.contains(':') {
+        return Err(PlatformError::DiskNotFound(disk_id.to_string()));
+    }
+
+    // 2. macOS whole disk (`diskN` / `rdiskN`, rejecting slice `diskNsM`)
+    if let Some(num_str) = unix_name
+        .strip_prefix("rdisk")
+        .or_else(|| unix_name.strip_prefix("disk"))
+    {
+        if !num_str.is_empty() && num_str.chars().all(|c| c.is_ascii_digit()) {
+            let num = num_str
+                .parse::<u32>()
+                .map_err(|_| PlatformError::DiskNotFound(disk_id.to_string()))?;
+            return Ok(format!("/dev/disk{num}"));
+        }
+        return Err(PlatformError::DiskNotFound(disk_id.to_string()));
+    }
+
+    // 3. Linux whole disk (`sdb`, `mmcblk1`, `nvme1n1`, rejecting partitions `sdb1`, `nvme1n1p1`)
+    if is_valid_linux_whole_disk_kname(unix_name) {
+        return Ok(format!("/dev/{unix_name}"));
+    }
+
+    Err(PlatformError::DiskNotFound(disk_id.to_string()))
+}
+
+/// Compare two whole-disk identifiers across user shorthand and canonical OS forms
+/// (e.g. `"/dev/sdb"` == `"sdb"`, `"/dev/disk4"` == `"rdisk4"`, `"PhysicalDrive2"` == `"2"`).
+pub fn disk_ids_match(a: &str, b: &str) -> bool {
+    match (normalize_disk_id(a), normalize_disk_id(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
 pub trait DiskService: Send + Sync {
     /// List physical USB disks that pass safety checks.
     fn list_usb_disks(&self, include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>, PlatformError>;
@@ -390,8 +505,7 @@ pub trait DiskService: Send + Sync {
     }
 
     /// Wipe and format the specified USB disk as GPT + FAT32 (`VOLUME_LABEL`), atomically
-    /// verifying `expected_size` and `expected_serial` against the freshly re-probed device
-    /// before executing `diskpart.exe`.
+    /// verifying `expected_size` and `expected_serial` against the freshly re-probed device.
     fn format_usb_verified(
         &self,
         disk_id: &str,
@@ -411,9 +525,9 @@ pub trait DiskService: Send + Sync {
         self.format_usb_verified(disk_id, label, allow_fixed_usb, None, None)
     }
 
-    /// Lock and dismount all mounted logical volumes on `disk_id`, verify safety and identity
-    /// (`expected_size` / `expected_serial`), clear Windows Partition Manager write guards, and
-    /// open `\\.\PhysicalDrive{N}` for direct sector-aligned raw USB writing.
+    /// Unmount/lock all mounted volumes on `disk_id`, verify safety and TOCTOU identity
+    /// (`expected_size` / `expected_serial`), and open the whole physical USB device for direct
+    /// sector-aligned raw writing.
     fn open_raw_usb_verified(
         &self,
         disk_id: &str,
@@ -462,7 +576,15 @@ pub fn native_disk_service() -> Box<dyn DiskService> {
     {
         Box::new(win_disks::WindowsDiskService)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        Box::new(linux_disks::LinuxDiskService)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Box::new(macos_disks::MacOsDiskService)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Box::new(non_windows::StubDiskService)
     }
@@ -537,7 +659,7 @@ mod tests {
         let all = vec![
             disk(0, StorageBus::Nvme, false, true, 1000),
             disk(1, StorageBus::Sata, false, false, 2000),
-            disk(2, StorageBus::Usb, true, true, 64), // Windows To Go: MUST be blocked
+            disk(2, StorageBus::Usb, true, true, 64), // OS on USB: MUST be blocked
             disk(3, StorageBus::Usb, false, false, 512), // External USB SSD
             disk(4, StorageBus::Usb, true, false, 32), // Normal USB stick
             disk(5, StorageBus::Usb, true, false, 2), // Too small
@@ -563,12 +685,44 @@ mod tests {
     }
 
     #[test]
-    fn parses_disk_ids() {
+    fn parses_and_normalizes_cross_platform_disk_ids_while_rejecting_partitions() {
         assert_eq!(parse_disk_number("PhysicalDrive2").unwrap(), 2);
         assert_eq!(parse_disk_number("PHYSICALDRIVE10").unwrap(), 10);
         assert_eq!(parse_disk_number(r"\\.\PhysicalDrive3").unwrap(), 3);
         assert_eq!(parse_disk_number("4").unwrap(), 4);
         assert!(parse_disk_number("C:").is_err());
+
+        // Cross-platform `normalize_disk_id` & `disk_ids_match`
+        assert!(disk_ids_match("PhysicalDrive2", "2"));
+        assert!(disk_ids_match(r"\\.\physicaldrive2", "PhysicalDrive2"));
+        assert!(disk_ids_match("/dev/sdb", "sdb"));
+        assert!(disk_ids_match("/dev/sdaa", "sdaa"));
+        assert!(disk_ids_match("/dev/mmcblk1", "mmcblk1"));
+        assert!(disk_ids_match("/dev/nvme1n1", "nvme1n1"));
+        assert!(disk_ids_match("/dev/disk4", "disk4"));
+        assert!(disk_ids_match("/dev/disk4", "/dev/rdisk4"));
+        assert!(disk_ids_match("disk4", "rdisk4"));
+
+        // Must reject partitions, slices, drive letters, and path traversal!
+        for bad in [
+            "",
+            "C:",
+            "/dev/sdb1",
+            "sdb1",
+            "/dev/nvme0n1p1",
+            "/dev/mmcblk0p1",
+            "/dev/mmcblk0boot0",
+            "/dev/disk4s1",
+            "disk4s2",
+            "rdisk0s1",
+            "/dev/../sdb",
+            "loop0",
+        ] {
+            assert!(
+                normalize_disk_id(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -595,6 +749,21 @@ mod tests {
         raw.file.write_all(&[0xAA; 4096]).unwrap();
         raw.finish().unwrap();
         assert_eq!(std::fs::metadata(&tmp_path).unwrap().len(), 4096);
+
+        let file_unix = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp_path)
+            .unwrap();
+        let raw_unix = RawUsbDevice::new_unix(
+            "/dev/sdb".into(),
+            1,
+            32 * 1024 * 1024 * 1024,
+            4096,
+            file_unix,
+            false,
+        );
+        raw_unix.finish().unwrap();
 
         #[cfg(windows)]
         {

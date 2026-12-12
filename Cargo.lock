@@ -703,7 +703,10 @@ name = "gfl-platform-win"
 version = "0.2.0"
 dependencies = [
  "gfl-schema",
+ "gfl-usb",
+ "libc",
  "serde",
+ "tempfile",
  "thiserror",
  "windows-sys 0.61.2",
 ]
