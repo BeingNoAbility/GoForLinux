@@ -8,10 +8,13 @@ import {
   Keyboard,
   LayoutPanelTop,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Type,
 } from "lucide-react";
+import { FEATURED_RECIPE_TEMPLATES } from "../data/featuredRecipes";
 import { pickI18n } from "../i18n";
+import { validateRecipe } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
 import type { AdvisoryCode, DistroFamily, ImePreset } from "../types/gfl";
 
@@ -24,11 +27,6 @@ const SYSTEM_CRITICAL_ADVISORIES = new Set<AdvisoryCode>([
   "intel_rst_vmd_active",
 ]);
 
-/**
- * Signature Moment #2: Live Mini Desktop Chrome Wireframe (`96×60px`).
- * Smoothly animates Ubuntu's left vertical dock down into a familiar bottom taskbar
- * when `windows_like_desktop` is toggled on.
- */
 function MiniDesktopWireframe({
   family,
   windowsLike,
@@ -47,7 +45,7 @@ function MiniDesktopWireframe({
     <div className="shrink-0 flex flex-col items-end gap-1">
       <div
         aria-hidden="true"
-        className={`w-24 h-[56px] rounded-md bg-surface-3 border relative overflow-hidden transition ${
+        className={`w-20 sm:w-24 h-[52px] sm:h-[56px] rounded-md bg-surface-3 border relative overflow-hidden transition ${
           selected ? "border-emerald-500/45" : "border-white/[0.08]"
         }`}
       >
@@ -91,7 +89,7 @@ function MiniDesktopWireframe({
           )}
         </div>
       </div>
-      <span className="text-[11px] font-mono text-zinc-500">
+      <span className="text-[10px] sm:text-[11px] font-mono text-zinc-500">
         {isBottomTaskbar ? bottomLabel : sideLabel}
       </span>
     </div>
@@ -104,8 +102,11 @@ export function PanelSystem() {
     isBusy,
     distroId,
     setDistroId,
+    localization,
     experience,
     setExperience,
+    activeRecipeBanner,
+    applyRecipe,
   } = useIntentConfig();
 
   const distros = catalog?.distros ?? [];
@@ -119,6 +120,14 @@ export function PanelSystem() {
       (hostPreflight?.secure_boot &&
         hostPreflight.gpus.some((g) => g.vendor === "nvidia")),
   );
+
+  const handleSelectFeaturedRecipe = (
+    tpl: (typeof FEATURED_RECIPE_TEMPLATES)[number],
+  ) => {
+    const built = tpl.build(localization.region_profile, uiLang);
+    const validated = validateRecipe(built, catalog);
+    applyRecipe(validated);
+  };
 
   return (
     <fieldset
@@ -134,7 +143,59 @@ export function PanelSystem() {
         </p>
       </div>
 
-      {/* Critical Firmware/Storage Advisories (only shown if present) */}
+      {/* 1-Click Starter Recipes Gallery */}
+      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-1.5 text-[13px] font-semibold text-zinc-100">
+            <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <h2>{t.recipes.galleryTitle}</h2>
+          </div>
+          <p className="text-xs text-zinc-400 leading-relaxed">
+            {t.recipes.gallerySubtitle}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+          {FEATURED_RECIPE_TEMPLATES.map((tpl) => {
+            const candidateName = tpl.build(
+              localization.region_profile,
+              uiLang,
+            ).name;
+            const isActive =
+              Boolean(activeRecipeBanner?.title) &&
+              activeRecipeBanner?.title === candidateName;
+            return (
+              <button
+                key={tpl.id}
+                type="button"
+                onClick={() => handleSelectFeaturedRecipe(tpl)}
+                className={`text-left rounded-md p-2.5 border transition space-y-1 cursor-pointer ${
+                  isActive
+                    ? "bg-emerald-500/[0.08] border-emerald-500/50"
+                    : "bg-surface-3 hover:bg-[#161a22] border-white/[0.07]"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                    {tpl.badge[uiLang]}
+                  </span>
+                  {isActive && (
+                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  )}
+                </div>
+                <div className="text-[13px] font-semibold text-zinc-100 leading-snug">
+                  {tpl.title[uiLang]}
+                </div>
+                <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
+                  {tpl.subtitle[uiLang]}
+                </p>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* Critical Firmware/Storage Advisories (only shown on real Tauri host scan if present) */}
       {criticalAdvisories.length > 0 && (
         <div className="space-y-2">
           {criticalAdvisories.map((adv) => {
@@ -215,18 +276,18 @@ export function PanelSystem() {
               role="radio"
               aria-checked={selected}
               onClick={() => setDistroId(d.id)}
-              className={`text-left rounded-lg p-4 border transition flex flex-col justify-between gap-3 cursor-pointer ${
+              className={`text-left rounded-lg p-3.5 sm:p-4 border transition flex flex-col justify-between gap-3 cursor-pointer ${
                 selected
                   ? "bg-emerald-500/[0.07] border-emerald-500/55"
                   : "bg-surface-2 hover:bg-[#1e2229] border-white/[0.08]"
               }`}
             >
               <div className="space-y-2.5">
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start justify-between gap-2.5">
                   <div className="space-y-1.5 min-w-0">
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-start gap-2">
                       <span
-                        className={`w-4 h-4 rounded-full flex items-center justify-center border shrink-0 ${
+                        className={`mt-0.5 w-4 h-4 rounded-full flex items-center justify-center border shrink-0 ${
                           selected
                             ? "bg-emerald-500 border-emerald-500 text-zinc-950"
                             : "bg-surface-3 border-zinc-600 text-transparent"
@@ -234,7 +295,7 @@ export function PanelSystem() {
                       >
                         <Check className="w-2.5 h-2.5 stroke-[3]" />
                       </span>
-                      <h2 className="text-[15px] font-semibold text-zinc-100 truncate">
+                      <h2 className="text-[14.5px] sm:text-[15px] font-semibold text-zinc-100 leading-snug">
                         {d.name}
                       </h2>
                     </div>
@@ -308,7 +369,7 @@ export function PanelSystem() {
       )}
 
       {/* Out-of-the-Box Desktop Experience Tweaks */}
-      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3">
+      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 sm:p-4 space-y-3">
         <h3 className="text-[13.5px] font-semibold text-zinc-100">
           {t.step1.experienceTitle}
         </h3>
@@ -357,7 +418,6 @@ export function PanelSystem() {
             onChange={(v) => setExperience({ cjk_font_tuning: v })}
           />
 
-          {/* Wayland-native Input Method Preset */}
           <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
               <Keyboard className="w-4 h-4 text-zinc-400 shrink-0" />
@@ -369,7 +429,7 @@ export function PanelSystem() {
               onChange={(e) =>
                 setExperience({ ime_preset: e.target.value as ImePreset })
               }
-              className="sm:w-80 h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+              className="w-full sm:w-80 h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
             >
               <option value="none">{t.step1.imes.none}</option>
               <option value="pinyin">{t.step1.imes.pinyin}</option>
@@ -418,8 +478,8 @@ function ExperienceToggleCard({
         <Check className="w-3 h-3 stroke-[2.75]" />
       </span>
       <div className="space-y-1 min-w-0">
-        <div className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-100">
-          <span className={checked ? "text-emerald-400" : "text-zinc-400"}>
+        <div className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-100 leading-snug">
+          <span className={checked ? "text-emerald-400 shrink-0" : "text-zinc-400 shrink-0"}>
             {icon}
           </span>
           <span>{title}</span>
