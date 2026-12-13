@@ -39,7 +39,8 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::mapping::{
     build_diskpart_script, build_restore_diskpart_script, clamp_sector_alignment,
-    compute_largest_unallocated_extent, sanitize_volume_label, sanitize_volume_label_or,
+    compute_largest_unallocated_extent, ensure_512b_logical_sector, sanitize_volume_label,
+    sanitize_volume_label_or,
 };
 use crate::{
     DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, FormattedUsb, MountedVentoyVolume, PhysicalDisk,
@@ -721,7 +722,9 @@ fn lock_and_dismount_usb_volumes(
 /// Query physical sector alignment via `IOCTL_STORAGE_QUERY_PROPERTY`, clamping to a safe
 /// power of two in `4096..=1_048_576` so buffer sizes satisfy both 512e and 4Kn USB storage
 /// bridges while rejecting bogus descriptors.
-fn query_sector_alignment(handle: HANDLE) -> usize {
+/// Query `(logical_sector_bytes, clamped_io_align)` from `StorageAccessAlignmentProperty`,
+/// falling back to `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` for `BytesPerSector` when needed.
+fn query_sector_geometry(handle: HANDLE) -> (usize, usize) {
     let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
     query.PropertyId = StorageAccessAlignmentProperty;
     query.QueryType = PropertyStandardQuery;
@@ -739,13 +742,36 @@ fn query_sector_alignment(handle: HANDLE) -> usize {
             std::ptr::null_mut(),
         )
     };
-    let raw_align =
-        if ok != 0 && (returned as usize) >= size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() {
-            desc.BytesPerPhysicalSector.max(desc.BytesPerLogicalSector) as usize
-        } else {
-            4096
+    let mut logical = 0usize;
+    let mut raw_align = 4096usize;
+    if ok != 0 && (returned as usize) >= size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() {
+        logical = desc.BytesPerLogicalSector as usize;
+        raw_align = desc.BytesPerPhysicalSector.max(desc.BytesPerLogicalSector) as usize;
+    }
+    if logical == 0 {
+        let mut geo_buf = [0u8; 256];
+        let mut geo_ret = 0u32;
+        let geo_ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+                std::ptr::null(),
+                0,
+                geo_buf.as_mut_ptr().cast(),
+                geo_buf.len() as u32,
+                &raw mut geo_ret,
+                std::ptr::null_mut(),
+            )
         };
-    clamp_sector_alignment(raw_align)
+        if geo_ok != 0 && (geo_ret as usize) >= size_of::<DISK_GEOMETRY_EX>() {
+            let geo = unsafe { &*(geo_buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+            logical = geo.Geometry.BytesPerSector as usize;
+        }
+    }
+    if logical == 0 {
+        logical = 512;
+    }
+    (logical, clamp_sector_alignment(raw_align))
 }
 
 /// Win32 `FVE_E_LOCKED_VOLUME` (`0x80310000`) returned when querying a locked BitLocker volume.
@@ -1076,9 +1102,14 @@ impl DiskService for WindowsDiskService {
         check_disk_safety(&disk, allow_fixed_usb)?;
         verify_disk_identity(&disk, expected_size, expected_serial)?;
 
+        let dev_path = format!(r"\\.\PhysicalDrive{num}");
+        if let Some(meta_h) = open_metadata_handle(&dev_path) {
+            let (logical_bytes, _) = query_sector_geometry(meta_h.0);
+            ensure_512b_logical_sector(&disk.disk_id, logical_bytes)?;
+        }
+
         let locked_volumes = lock_and_dismount_usb_volumes(num, &disk.disk_id)?;
 
-        let dev_path = format!(r"\\.\PhysicalDrive{num}");
         let dev_w = wide_nul(&dev_path);
         let raw_h = unsafe {
             CreateFileW(
@@ -1140,7 +1171,8 @@ impl DiskService for WindowsDiskService {
         }
         update_disk_properties(&phys_file)?;
 
-        let sector_align = query_sector_alignment(phys_handle);
+        let (logical_bytes, sector_align) = query_sector_geometry(phys_handle);
+        ensure_512b_logical_sector(&disk.disk_id, logical_bytes)?;
 
         Ok(RawUsbDevice::new(
             disk.disk_id,
@@ -1208,11 +1240,15 @@ impl DiskService for WindowsDiskService {
         check_disk_safety(&disk, allow_fixed_usb)?;
         verify_disk_identity(&disk, expected_size, expected_serial)?;
 
+        let dev_path = format!(r"\\.\PhysicalDrive{num}");
+        if let Some(meta_h) = open_metadata_handle(&dev_path) {
+            let (logical_bytes, _) = query_sector_geometry(meta_h.0);
+            ensure_512b_logical_sector(&disk.disk_id, logical_bytes)?;
+        }
+
         // Lock volumes exclusively during the 1s read-save-write-restore test WITHOUT calling
         // `IOCTL_DISK_CREATE_DISK`, preserving the existing partition table and files 100%!
         let _locked_volumes = lock_and_dismount_usb_volumes(num, &disk.disk_id)?;
-
-        let dev_path = format!(r"\\.\PhysicalDrive{num}");
         let dev_w = wide_nul(&dev_path);
         let raw_h = unsafe {
             CreateFileW(
