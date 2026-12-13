@@ -104,7 +104,7 @@ cleanup() {
     if mountpoint -q "$ESP_MNT" 2>/dev/null; then
         umount -R "$ESP_MNT" 2>/dev/null || true
     fi
-    for sub in dev/pts dev proc sys boot/efi; do
+    for sub in dev/pts dev proc sys run boot/efi; do
         if mountpoint -q "$WORK_MNT/$sub" 2>/dev/null; then
             umount -R "$WORK_MNT/$sub" 2>/dev/null || true
         fi
@@ -217,6 +217,7 @@ if [ "$FAMILY" = "ubuntu" ]; then
     debootstrap --arch=amd64 resolute "$WORK_MNT" https://archive.ubuntu.com/ubuntu "$DEBOOTSTRAP_SCRIPT"
 
     mkdir -p "$WORK_MNT/etc/apt" "$WORK_MNT/usr/sbin" "$WORK_MNT/dev/pts"
+    rm -f "$WORK_MNT/etc/resolv.conf"
     cp -Lf /etc/resolv.conf "$WORK_MNT/etc/resolv.conf"
     cat > "$WORK_MNT/etc/apt/sources.list" << 'EOF'
 deb https://archive.ubuntu.com/ubuntu resolute main restricted universe multiverse
@@ -315,6 +316,9 @@ configfile $prefix/grub.cfg
 EOCFG
         cp -f /boot/efi/EFI/ubuntu/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
         apt-get clean
+        if [ -f /usr/lib/systemd/system/systemd-resolved.service ]; then
+            ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+        fi
         rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* /etc/machine-id
         printf "uninitialized\n" > /etc/machine-id
         chmod 0444 /etc/machine-id
@@ -329,6 +333,13 @@ elif [ "$FAMILY" = "fedora" ]; then
         -v "$WORK_MNT:/target" \
         registry.fedoraproject.org/fedora:45 \
         bash -euo pipefail -c '
+            mkdir -p /target/dev /target/dev/pts /target/proc /target/sys /target/run
+            mount --bind /dev /target/dev
+            mount -t devpts devpts /target/dev/pts
+            mount -t proc proc /target/proc
+            mount -t sysfs sysfs /target/sys
+            trap "umount -R /target/dev/pts /target/dev /target/proc /target/sys 2>/dev/null || true" EXIT
+
             dnf --installroot=/target --releasever=45 --use-host-config \
                 --setopt=install_weak_deps=False --setopt=keepcache=False -y \
                 install \
@@ -345,8 +356,11 @@ elif [ "$FAMILY" = "fedora" ]; then
     podman image prune -af >/dev/null 2>&1 || true
 
     install_gfl_togo_hooks "$WORK_MNT"
+    # `systemd-resolved` creates `/etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf`
+    # (a dangling symlink while offline); unlink first before copying build-time DNS config.
+    rm -f "$WORK_MNT/etc/resolv.conf"
     cp -Lf /etc/resolv.conf "$WORK_MNT/etc/resolv.conf"
-    mkdir -p "$WORK_MNT/dev/pts"
+    mkdir -p "$WORK_MNT/dev/pts" "$WORK_MNT/run"
     mount --bind /dev "$WORK_MNT/dev"
     mount -t devpts devpts "$WORK_MNT/dev/pts"
     mount --bind /proc "$WORK_MNT/proc"
@@ -356,6 +370,7 @@ elif [ "$FAMILY" = "fedora" ]; then
     # self-contained `menuentry` blocks while `/boot/efi/EFI/{fedora,BOOT}/grub.cfg` forward by label.
     # shellcheck disable=SC2016 # variables expand inside target chroot shell and target grub.cfg
     chroot "$WORK_MNT" bash -euo pipefail -c '
+        systemd-hwdb update >/dev/null 2>&1 || true
         systemctl set-default graphical.target >/dev/null 2>&1 || true
         if [ -f /usr/lib/systemd/system/plasmalogin.service ]; then
             systemctl enable -f plasmalogin.service >/dev/null 2>&1 || true
@@ -365,9 +380,13 @@ elif [ "$FAMILY" = "fedora" ]; then
         # gfl-togo-early.service provisions user/locale/keyboard before login; suppress duplicate wizard.
         ln -sfn /dev/null /etc/systemd/system/plasma-setup.service
 
-        KVER=$(find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | sort -V | tail -n 1)
-        if [ -f /lib/modules/"$KVER"/vmlinuz ] && [ ! -f /boot/vmlinuz-"$KVER" ]; then
-            cp -f /lib/modules/"$KVER"/vmlinuz /boot/vmlinuz-"$KVER"
+        KVER=$( { find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true; } | sort -V | tail -n 1 )
+        if [ -z "$KVER" ]; then
+            echo "error: no installed kernel modules directory found under /lib/modules/" >&2
+            exit 1
+        fi
+        if [ -f "/lib/modules/${KVER}/vmlinuz" ] && [ ! -f "/boot/vmlinuz-${KVER}" ]; then
+            cp -f "/lib/modules/${KVER}/vmlinuz" "/boot/vmlinuz-${KVER}"
         fi
         dracut --force --no-hostonly "/boot/initramfs-${KVER}.img" "$KVER"
         mkdir -p /etc/default /boot/grub2 /boot/efi/EFI/BOOT /boot/efi/EFI/fedora
@@ -384,9 +403,9 @@ GRUB_ENABLE_BLSCFG=false
 EOGRUB
         grub2-mkconfig -o /boot/grub2/grub.cfg
 
-        SHIM_BIN=$(find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "shimx64*.efi" 2>/dev/null | head -n 1)
-        GRUB_BIN=$(find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "grubx64*.efi" 2>/dev/null | head -n 1)
-        MOK_BIN=$(find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "mmx64*.efi" 2>/dev/null | head -n 1)
+        SHIM_BIN=$( { find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "shimx64*.efi" 2>/dev/null || true; } | head -n 1 )
+        GRUB_BIN=$( { find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "grubx64*.efi" 2>/dev/null || true; } | head -n 1 )
+        MOK_BIN=$( { find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "mmx64*.efi" 2>/dev/null || true; } | head -n 1 )
         if [ -z "$SHIM_BIN" ] || [ -z "$GRUB_BIN" ]; then
             echo "error: failed to locate Fedora shimx64.efi ($SHIM_BIN) or grubx64.efi ($GRUB_BIN)" >&2
             exit 1
@@ -413,6 +432,9 @@ export $prefix
 configfile $prefix/grub.cfg
 EOFWD
         cp -f /boot/efi/EFI/fedora/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
+        if [ -f /usr/lib/systemd/system/systemd-resolved.service ]; then
+            ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+        fi
         rm -f /etc/ssh/ssh_host_* /etc/machine-id
         printf "uninitialized\n" > /etc/machine-id
         chmod 0444 /etc/machine-id
@@ -478,10 +500,10 @@ EOCF
     mount "$ESP_PART" "$ESP_MNT"
 
     mkdir -p "$ESP_MNT/EFI/BOOT"
-    FALLBACK_SHIM="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'shimx64*.efi' | head -n 1)"
-    FALLBACK_GRUB="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grubx64*.efi' | head -n 1)"
-    FALLBACK_MOK="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'mmx64*.efi' | head -n 1)"
-    FALLBACK_CFG="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grub.cfg' ! -path "$ESP_MNT/EFI/BOOT/*" | head -n 1)"
+    FALLBACK_SHIM="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'shimx64*.efi' 2>/dev/null || true; } | head -n 1 )"
+    FALLBACK_GRUB="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grubx64*.efi' 2>/dev/null || true; } | head -n 1 )"
+    FALLBACK_MOK="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'mmx64*.efi' 2>/dev/null || true; } | head -n 1 )"
+    FALLBACK_CFG="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grub.cfg' ! -path "$ESP_MNT/EFI/BOOT/*" 2>/dev/null || true; } | head -n 1 )"
     if [ ! -s "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ] && [ -n "$FALLBACK_SHIM" ]; then
         cp -f "$FALLBACK_SHIM" "$ESP_MNT/EFI/BOOT/BOOTX64.EFI"
     fi
@@ -509,7 +531,7 @@ if [ -d "$WORK_MNT/boot/efi" ] && mountpoint -q "$WORK_MNT/boot/efi"; then
 fi
 
 sync
-for sub in dev/pts dev proc sys boot/efi; do
+for sub in dev/pts dev proc sys run boot/efi; do
     if mountpoint -q "$WORK_MNT/$sub" 2>/dev/null; then
         umount -R "$WORK_MNT/$sub" 2>/dev/null || true
     fi
@@ -518,8 +540,8 @@ umount -R "$WORK_MNT"
 losetup -d "$LOOP_DEV"
 LOOP_DEV=""
 
-echo "[gfl-togo] Compressing $RAW_PATH -> $ZST_PATH (Zstandard level 15, multi-threaded)..."
-zstd -T0 -15 --rm -f "$RAW_PATH" -o "$ZST_PATH"
+echo "[gfl-togo] Compressing $RAW_PATH -> $ZST_PATH (Zstandard level 9, multi-threaded)..."
+zstd -T0 -9 --rm -f "$RAW_PATH" -o "$ZST_PATH"
 
 (
     cd "$OUT_DIR_ABS"
