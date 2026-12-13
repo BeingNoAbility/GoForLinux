@@ -1,6 +1,6 @@
-//! Minimal GPT writer (protective MBR + primary/backup headers + entry arrays).
+//! Minimal GPT writer & verifier (protective MBR + primary/backup headers + entry arrays).
 
-use std::io::{self, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha256};
 
@@ -27,6 +27,24 @@ pub struct GptPartition {
     pub name: String,
     pub first_lba: u64,
     pub last_lba: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedGptPartition {
+    pub type_guid: [u8; 16],
+    pub name: String,
+    pub first_lba: u64,
+    pub last_lba: u64,
+}
+
+impl VerifiedGptPartition {
+    pub fn byte_offset(&self) -> u64 {
+        self.first_lba * LBA
+    }
+
+    pub fn byte_len(&self) -> u64 {
+        (self.last_lba - self.first_lba + 1) * LBA
+    }
 }
 
 /// GUID string → on-disk mixed-endian bytes.
@@ -246,6 +264,248 @@ pub fn write_gpt<W: Write + Seek>(
     dev.flush()
 }
 
+#[derive(Debug, Clone)]
+struct ParsedGptHeader {
+    my_lba: u64,
+    alternate_lba: u64,
+    first_usable_lba: u64,
+    last_usable_lba: u64,
+    disk_guid: [u8; 16],
+    entries_lba: u64,
+    num_entries: u32,
+    entry_size: u32,
+    entries_crc: u32,
+}
+
+fn parse_and_verify_gpt_header(raw: &[u8; 512], label: &str) -> io::Result<ParsedGptHeader> {
+    if &raw[0..8] != b"EFI PART" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} GPT header missing `EFI PART` signature"),
+        ));
+    }
+    let rev = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+    if rev != 0x0001_0000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} GPT header has unsupported revision {rev:#x}"),
+        ));
+    }
+    let hdr_size = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+    if !(92..=512).contains(&hdr_size) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} GPT header size {hdr_size} out of bounds"),
+        ));
+    }
+    let stored_crc = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+    let mut zeroed = *raw;
+    zeroed[16..20].fill(0);
+    let actual_crc = crc32fast::hash(&zeroed[..hdr_size]);
+    if actual_crc != stored_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} GPT header CRC32 mismatch (expected {stored_crc:#x}, got {actual_crc:#x})"
+            ),
+        ));
+    }
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&raw[56..72]);
+    Ok(ParsedGptHeader {
+        my_lba: u64::from_le_bytes(raw[24..32].try_into().unwrap()),
+        alternate_lba: u64::from_le_bytes(raw[32..40].try_into().unwrap()),
+        first_usable_lba: u64::from_le_bytes(raw[40..48].try_into().unwrap()),
+        last_usable_lba: u64::from_le_bytes(raw[48..56].try_into().unwrap()),
+        disk_guid,
+        entries_lba: u64::from_le_bytes(raw[72..80].try_into().unwrap()),
+        num_entries: u32::from_le_bytes(raw[80..84].try_into().unwrap()),
+        entry_size: u32::from_le_bytes(raw[84..88].try_into().unwrap()),
+        entries_crc: u32::from_le_bytes(raw[88..92].try_into().unwrap()),
+    })
+}
+
+/// Validate Protective MBR, Primary GPT header & partition entry array, and Backup GPT header &
+/// partition entry array (including all CRC32 checksums and Primary==Backup symmetry), returning
+/// all non-empty GPT partitions ordered by `first_lba`.
+pub fn verify_gpt<R: Read + Seek>(
+    dev: &mut R,
+    device_len: u64,
+) -> io::Result<Vec<VerifiedGptPartition>> {
+    let total_lbas = device_len / LBA;
+    if total_lbas < MIN_GPT_LBAS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("device too small for GPT ({total_lbas} LBAs)"),
+        ));
+    }
+
+    // 1. Protective MBR at LBA 0.
+    let mut mbr = [0u8; 512];
+    dev.seek(SeekFrom::Start(0))?;
+    dev.read_exact(&mut mbr)?;
+    if mbr[510] != 0x55 || mbr[511] != 0xAA {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "missing Protective MBR 0x55AA signature",
+        ));
+    }
+    let has_protective_record = (0..4).any(|i| mbr[446 + i * 16 + 4] == 0xEE);
+    if !has_protective_record {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Protective MBR lacks type 0xEE GPT partition record",
+        ));
+    }
+
+    // 2. Primary GPT Header at LBA 1.
+    let mut pri_raw = [0u8; 512];
+    dev.seek(SeekFrom::Start(LBA))?;
+    dev.read_exact(&mut pri_raw)?;
+    let pri = parse_and_verify_gpt_header(&pri_raw, "primary")?;
+    if pri.my_lba != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("primary GPT header my_lba is {} (expected 1)", pri.my_lba),
+        ));
+    }
+    if pri.alternate_lba >= total_lbas || pri.alternate_lba <= pri.last_usable_lba {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "primary GPT alternate_lba ({}) out of bounds for {total_lbas} LBAs",
+                pri.alternate_lba
+            ),
+        ));
+    }
+    if pri.first_usable_lba > pri.last_usable_lba {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GPT first_usable_lba > last_usable_lba",
+        ));
+    }
+    if !(1..=1024).contains(&pri.num_entries)
+        || pri.entry_size < 128
+        || !pri.entry_size.is_multiple_of(128)
+        || pri.entry_size > 4096
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "invalid GPT partition entry layout ({} x {} bytes)",
+                pri.num_entries, pri.entry_size
+            ),
+        ));
+    }
+
+    let array_bytes = (pri.num_entries as usize) * (pri.entry_size as usize);
+    let array_lbas = (array_bytes as u64).div_ceil(LBA);
+    if pri.entries_lba < 2 || pri.entries_lba + array_lbas > pri.first_usable_lba {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "primary GPT partition entry array overlaps header or usable LBA range",
+        ));
+    }
+
+    let mut pri_entries = vec![0u8; array_bytes];
+    dev.seek(SeekFrom::Start(pri.entries_lba * LBA))?;
+    dev.read_exact(&mut pri_entries)?;
+    let pri_entries_crc = crc32fast::hash(&pri_entries);
+    if pri_entries_crc != pri.entries_crc {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "primary GPT partition array CRC32 mismatch (expected {:#x}, got {pri_entries_crc:#x})",
+                pri.entries_crc
+            ),
+        ));
+    }
+
+    // 3. Backup GPT Header & Partition Array at `pri.alternate_lba`.
+    let mut bak_raw = [0u8; 512];
+    dev.seek(SeekFrom::Start(pri.alternate_lba * LBA))?;
+    dev.read_exact(&mut bak_raw)?;
+    let bak = parse_and_verify_gpt_header(&bak_raw, "backup")?;
+    if bak.my_lba != pri.alternate_lba
+        || bak.alternate_lba != 1
+        || bak.disk_guid != pri.disk_guid
+        || bak.first_usable_lba != pri.first_usable_lba
+        || bak.last_usable_lba != pri.last_usable_lba
+        || bak.num_entries != pri.num_entries
+        || bak.entry_size != pri.entry_size
+        || bak.entries_crc != pri.entries_crc
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup GPT header fields do not match primary GPT header",
+        ));
+    }
+    if bak.entries_lba <= pri.last_usable_lba || bak.entries_lba + array_lbas > bak.my_lba {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup GPT partition entry array out of bounds",
+        ));
+    }
+    let mut bak_entries = vec![0u8; array_bytes];
+    dev.seek(SeekFrom::Start(bak.entries_lba * LBA))?;
+    dev.read_exact(&mut bak_entries)?;
+    let bak_entries_crc = crc32fast::hash(&bak_entries);
+    if bak_entries_crc != bak.entries_crc || bak_entries != pri_entries {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup GPT partition entry array does not match primary GPT entry array",
+        ));
+    }
+
+    // 4. Decode non-empty partitions and verify bounds & non-overlap.
+    let mut parts = Vec::new();
+    let esz = pri.entry_size as usize;
+    for i in 0..pri.num_entries as usize {
+        let e = &pri_entries[i * esz..(i + 1) * esz];
+        let mut type_guid = [0u8; 16];
+        type_guid.copy_from_slice(&e[0..16]);
+        if type_guid == [0u8; 16] {
+            continue;
+        }
+        let first_lba = u64::from_le_bytes(e[32..40].try_into().unwrap());
+        let last_lba = u64::from_le_bytes(e[40..48].try_into().unwrap());
+        if first_lba < pri.first_usable_lba
+            || last_lba > pri.last_usable_lba
+            || first_lba > last_lba
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("GPT partition {i} range {first_lba}..={last_lba} outside usable bounds"),
+            ));
+        }
+        let mut u16_name = Vec::with_capacity(36);
+        for &chunk in e[56..128].as_chunks::<2>().0 {
+            let u = u16::from_le_bytes(chunk);
+            if u == 0 {
+                break;
+            }
+            u16_name.push(u);
+        }
+        let name = String::from_utf16_lossy(&u16_name);
+        parts.push(VerifiedGptPartition {
+            type_guid,
+            name,
+            first_lba,
+            last_lba,
+        });
+    }
+    parts.sort_by_key(|p| p.first_lba);
+    for pair in parts.windows(2) {
+        if pair[1].first_lba <= pair[0].last_lba {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "overlapping GPT partitions detected",
+            ));
+        }
+    }
+    Ok(parts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +567,24 @@ mod tests {
     fn rejects_undersized_gpt_without_panicking() {
         let mut cur = io::Cursor::new(vec![0u8; 4096]);
         assert!(write_gpt(&mut cur, 8, &[], "seed").is_err());
+    }
+
+    #[test]
+    fn verify_gpt_validates_primary_and_backup_crc_and_catches_corruption() {
+        let size = 4 * 1024 * 1024u64;
+        let total_lbas = size / LBA;
+        let mut buf = io::Cursor::new(vec![0u8; size as usize]);
+        let part = single_partition(total_lbas, BASIC_DATA, "GOFORLINUX");
+        write_gpt(&mut buf, total_lbas, &[part], "test-seed").unwrap();
+
+        let verified = verify_gpt(&mut buf, size).unwrap();
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].name, "GOFORLINUX");
+        assert_eq!(verified[0].first_lba, 2048);
+
+        // Corrupt 1 bit in the backup GPT header at the very end of the disk.
+        let last_off = ((total_lbas - 1) * LBA) as usize + 28;
+        buf.get_mut()[last_off] ^= 0x01;
+        assert!(verify_gpt(&mut buf, size).is_err());
     }
 }
