@@ -8,7 +8,7 @@ use gfl_schema::{RegionProfile, WifiConfig, WifiSecurity};
 
 use crate::{
     AdvisoryCode, AdvisorySeverity, DetectedGpu, DetectedWifiAdapter, FirmwareMode, GpuVendor,
-    PreflightAdvisory, WifiSupportLevel,
+    PlatformError, PreflightAdvisory, WifiSupportLevel,
 };
 
 /// Maximum FAT32 partition size that Windows `diskpart format fs=fat32 quick` accepts.
@@ -25,6 +25,31 @@ pub const MAX_SECTOR_ALIGN_BYTES: usize = 1024 * 1024;
 
 /// Clamp a raw physical/logical sector alignment value reported by a USB bridge descriptor into
 /// a safe power of two in `4096..=1_048_576` (`4 KiB..=1 MiB`).
+/// Required logical LBA size (`512` bytes) for GoForLinux's pure-Rust GPT, FAT32, and exFAT writers.
+pub const REQUIRED_LOGICAL_SECTOR_BYTES: usize = 512;
+
+/// Fail-closed guard rejecting native 4Kn (`logical_sector_bytes != 512`) external enclosures
+/// before any raw sector write, restore, or 4K benchmark can corrupt LBA geometry.
+pub fn ensure_512b_logical_sector(
+    disk_id: &str,
+    logical_sector_bytes: usize,
+) -> Result<(), PlatformError> {
+    let logical = if logical_sector_bytes == 0 {
+        REQUIRED_LOGICAL_SECTOR_BYTES
+    } else {
+        logical_sector_bytes
+    };
+    if logical != REQUIRED_LOGICAL_SECTOR_BYTES {
+        return Err(PlatformError::UnsafeDisk {
+            disk_id: disk_id.to_string(),
+            reason: format!(
+                "drive reports {logical}-byte native logical sectors (4Kn); GoForLinux UEFI GPT/FAT32 images require 512-byte logical sector (512n/512e) USB drives"
+            ),
+        });
+    }
+    Ok(())
+}
+
 pub fn clamp_sector_alignment(raw_align: usize) -> usize {
     if raw_align == 0 || raw_align > MAX_SECTOR_ALIGN_BYTES {
         4096
@@ -1390,5 +1415,17 @@ mod tests {
             false,
         );
         assert!(advs_8g.is_empty());
+    }
+
+    #[test]
+    fn rejects_native_4kn_logical_sectors_and_allows_512n_512e() {
+        assert!(ensure_512b_logical_sector("/dev/sdb", 512).is_ok());
+        assert!(ensure_512b_logical_sector("PhysicalDrive2", 0).is_ok());
+        let err = ensure_512b_logical_sector("/dev/sdc", 4096).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("4096-byte native logical sectors (4Kn)"),
+            "{err}"
+        );
     }
 }
