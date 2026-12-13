@@ -1,7 +1,8 @@
 import { createContext, useContext } from "react";
+import type { UnifiedAppCategory } from "../data/presetFlatpakSeeds";
 import type { UiLang } from "../i18n";
 import type { Dictionary } from "../i18n/en";
-import type { UnifiedAppCategory } from "../data/presetFlatpakSeeds";
+import type { DesktopDownloadOs } from "../lib/hostPlatform";
 import type { PresetStatusSummary } from "../lib/softwareModel";
 import type {
   WorkbenchReadinessSummary,
@@ -18,6 +19,7 @@ import type {
   IsoInspectResult,
   LocalizationConfig,
   MirrorSelection,
+  OfflineCacheStatus,
   OutputConfig,
   PhysicalDisk,
   PipelineEvent,
@@ -29,7 +31,9 @@ import type {
   SafetyMode,
   SoftwareSelection,
   SpeedtestBundle,
+  UsbSpeedBenchmarkReport,
   UserIntent,
+  VentoyInstalledRecipe,
   VentoyTargetCandidate,
   WifiConfig,
 } from "../types/gfl";
@@ -49,6 +53,8 @@ export interface EnvironmentContextValue {
   catalogSource: string;
   hostInfo: HostInfoResponse | null;
   hostPreflight: HostPreflightReport | null;
+  webDownloadOs: DesktopDownloadOs;
+  setWebDownloadOs: (os: DesktopDownloadOs) => void;
 }
 
 export interface IntentConfigContextValue {
@@ -160,12 +166,29 @@ export interface DiagnosticsContextValue {
   usbDisks: PhysicalDisk[];
   refreshUsbDisks: (includeFixed?: boolean) => Promise<void>;
 
+  usbBenchmarks: Record<string, UsbSpeedBenchmarkReport>;
+  benchmarkingDiskId: string | null;
+  benchmarkError: string | null;
+  runUsbBenchmark: (diskId: string) => Promise<UsbSpeedBenchmarkReport | null>;
+
   isoCache: IsoCacheStatus | null;
   refreshIsoCache: () => Promise<void>;
   deleteCachedIsoFile: (filename: string) => Promise<void>;
 
+  offlineCache: OfflineCacheStatus | null;
+  clearingOfflineCache: boolean;
+  refreshOfflineCache: () => Promise<void>;
+  clearOfflineCacheFiles: () => Promise<void>;
+
   ventoyTargets: VentoyTargetCandidate[];
   refreshVentoyTargets: (customDir?: string | null) => Promise<void>;
+  ventoyRecipes: VentoyInstalledRecipe[];
+  loadingVentoyRecipes: boolean;
+  refreshVentoyRecipes: (ventoyRoot?: string | null) => Promise<void>;
+  removeVentoyRecipeEntry: (
+    ventoyRoot: string,
+    templatePath: string,
+  ) => Promise<void>;
 
   isoInspection: IsoInspectResult | null;
   setIsoInspection: (r: IsoInspectResult | null) => void;
