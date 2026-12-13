@@ -349,7 +349,7 @@ fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCacheS
             };
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
-            };
+            }
             let filename = item.file_name().to_string_lossy().into_owned();
             if !is_safe_cached_iso_filename(&filename) {
                 continue;
