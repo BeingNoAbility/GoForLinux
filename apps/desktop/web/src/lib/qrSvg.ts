@@ -159,6 +159,9 @@ const VERSION_SPECS_L: VersionSpecL[] = [
   },
 ];
 
+/** Maximum UTF-8 payload byte capacity of Version 14 ECC Level L Byte-mode QR codes. */
+export const QR_MAX_UTF8_BYTES = 458;
+
 const GF_EXP = new Uint8Array(512);
 const GF_LOG = new Uint8Array(256);
 (() => {
@@ -538,20 +541,36 @@ export interface OfflineCheatSheetParams {
   username: string;
   hostname: string;
   safetyMode: "interactive_storage" | "full_wipe_unattended";
+  isLinuxToGo?: boolean;
   oemBrand?: string | null;
   bootHotkey?: string | null;
+  biosSetupKey?: string | null;
+  vmdTip?: string | null;
   uiLang: UiLang;
 }
 
 /**
  * Return exact installer disk-picker wording for Ubuntu Subiquity vs Fedora/Bazzite Anaconda
- * so dual-boot newcomers never pick "Erase disk" / "Delete all" by mistake.
+ * (or zero-installer roaming guidance for Linux To Go portable SSDs).
  */
 export function getInstallerDiskStepGuidance(
   distroIdOrName: string,
   safetyMode: "interactive_storage" | "full_wipe_unattended",
   uiLang: UiLang,
+  isLinuxToGo = false,
 ): string {
+  if (isLinuxToGo) {
+    switch (uiLang) {
+      case "zh-CN":
+        return "免安装随身系统(自动扩容SSD,零触碰本机硬盘)";
+      case "ja-JP":
+        return "インストール不要・SSD自動拡張(内蔵ドライブ保護)";
+      case "ko-KR":
+        return "설치 불필요·외장 SSD 자동 확장(내장 디스크 미접촉)";
+      default:
+        return "Plug & boot portable SSD (host disks untouched)";
+    }
+  }
   if (safetyMode === "full_wipe_unattended") {
     switch (uiLang) {
       case "zh-CN":
@@ -588,7 +607,7 @@ export function getInstallerDiskStepGuidance(
 
 /**
  * Build a compact, 100% secret-free offline plain-text cheat-sheet encoded into the local QR code.
- * Never includes passwords, Wi-Fi keys, or proxy credentials.
+ * Never includes passwords, Wi-Fi keys, or proxy credentials, and stays strictly within QR byte capacity.
  */
 export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
   const keyHint = p.bootHotkey
@@ -598,17 +617,21 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
     p.distroId ?? p.distroName,
     p.safetyMode,
     p.uiLang,
+    Boolean(p.isLinuxToGo),
   );
-  const menuEntry =
-    p.safetyMode === "full_wipe_unattended"
+  const menuEntry = p.isLinuxToGo
+    ? "Linux To Go Portable SSD"
+    : p.safetyMode === "full_wipe_unattended"
       ? "Full Unattended Wipe"
       : "Safe Preconfigured Install";
+  const cleanVmd = p.vmdTip?.trim() || null;
 
   if (p.uiLang === "zh-CN") {
     return [
       `[GoForLinux 装机卡]`,
       `系统: ${p.distroName}`,
-      `热键: ${keyHint} (或Win按Shift重启)`,
+      `热键: ${keyHint}${p.biosSetupKey ? ` (BIOS: ${p.biosSetupKey})` : " (或Win按Shift重启)"}`,
+      ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
       `菜单: ${menuEntry}`,
       `选盘: ${diskStep}`,
       `账号: ${p.username}@${p.hostname}`,
@@ -619,7 +642,8 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
     return [
       `[GoForLinux 起動メモ]`,
       `OS: ${p.distroName}`,
-      `起動キー: ${keyHint} (Shift+再起動も可)`,
+      `起動キー: ${keyHint}${p.biosSetupKey ? ` (BIOS: ${p.biosSetupKey})` : " (Shift+再起動も可)"}`,
+      ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
       `メニュー: ${menuEntry}`,
       `ディスク: ${diskStep}`,
       `アカウント: ${p.username}@${p.hostname}`,
@@ -630,7 +654,8 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
     return [
       `[GoForLinux 부팅 카드]`,
       `OS: ${p.distroName}`,
-      `부팅 키: ${keyHint} (또는 Shift+다시 시작)`,
+      `부팅 키: ${keyHint}${p.biosSetupKey ? ` (BIOS: ${p.biosSetupKey})` : " (또는 Shift+다시 시작)"}`,
+      ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
       `메뉴: ${menuEntry}`,
       `디스크: ${diskStep}`,
       `계정: ${p.username}@${p.hostname}`,
@@ -640,7 +665,8 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
   return [
     `[GoForLinux Boot Card]`,
     `OS: ${p.distroName}`,
-    `Boot Key: ${keyHint} (or Shift+Restart)`,
+    `Boot Key: ${keyHint}${p.biosSetupKey ? ` (BIOS: ${p.biosSetupKey})` : " (or Shift+Restart)"}`,
+    ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
     `Menu: ${menuEntry}`,
     `Disk: ${diskStep}`,
     `User: ${p.username}@${p.hostname}`,

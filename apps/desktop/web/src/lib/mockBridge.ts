@@ -1,5 +1,6 @@
 import rawCatalog from "../../../../../catalog/catalog.v1.json" with { type: "json" };
 import type {
+  BenchmarkUsbRequest,
   BuildRequest,
   BuildResult,
   CatalogResponse,
@@ -12,6 +13,7 @@ import type {
   IsoInspectResult,
   MirrorPool,
   MirrorSpeedReport,
+  OfflineCacheStatus,
   PayloadPreview,
   PhysicalDisk,
   PipelineEvent,
@@ -21,7 +23,9 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
+  UsbSpeedBenchmarkReport,
   UserIntent,
+  VentoyInstalledRecipe,
   VentoyTargetCandidate,
   WifiConfig,
   WifiImportOutcome,
@@ -121,6 +125,17 @@ const SAMPLE_FLATHUB_APPS: FlathubAppCard[] = [
     is_free_license: true,
   },
   {
+    app_id: "org.onlyoffice.desktopeditors",
+    name: "ONLYOFFICE Desktop Editors",
+    summary: "Office suite with high OOXML Word, Excel, and PowerPoint fidelity",
+    icon_url: null,
+    category: "Office",
+    developer: "Ascensio System SIA",
+    verified: true,
+    installs_last_month: 160000,
+    is_free_license: true,
+  },
+  {
     app_id: "com.obsproject.Studio",
     name: "OBS Studio",
     summary: "Live streaming and screen recording studio",
@@ -177,6 +192,29 @@ const SAMPLE_FLATHUB_APPS: FlathubAppCard[] = [
     is_free_license: true,
   },
   {
+    app_id: "net.lutris.Lutris",
+    name: "Lutris",
+    summary:
+      "Open gaming platform for Battle.net, EA App, Ubisoft Connect, and Windows games",
+    icon_url: null,
+    category: "Game",
+    developer: "Lutris Team",
+    verified: true,
+    installs_last_month: 175000,
+    is_free_license: true,
+  },
+  {
+    app_id: "com.usebottles.bottles",
+    name: "Bottles",
+    summary: "Clean sandboxed Wine/Proton environments for Windows software",
+    icon_url: null,
+    category: "Game",
+    developer: "Bottles Developers",
+    verified: true,
+    installs_last_month: 168000,
+    is_free_license: true,
+  },
+  {
     app_id: "dev.lizardbyte.app.Sunshine",
     name: "Sunshine",
     summary: "Self-hosted low-latency Moonlight game streaming host",
@@ -208,6 +246,17 @@ const SAMPLE_FLATHUB_APPS: FlathubAppCard[] = [
     verified: true,
     installs_last_month: 142000,
     is_free_license: true,
+  },
+  {
+    app_id: "com.getpostman.Postman",
+    name: "Postman",
+    summary: "API development, testing, and HTTP request workspace",
+    icon_url: null,
+    category: "Development",
+    developer: "Postman",
+    verified: false,
+    installs_last_month: 130000,
+    is_free_license: false,
   },
   {
     app_id: "org.gimp.GIMP",
@@ -366,11 +415,46 @@ export const mockBridge = {
     return mockBridge.listIsoCache();
   },
 
+  async inspectOfflineCache(): Promise<OfflineCacheStatus> {
+    return {
+      cache_dir: "",
+      total_bytes: 0,
+      direct_packages: [],
+      ostree_objects_count: 0,
+      ostree_bytes: 0,
+    };
+  },
+
+  async clearOfflineCache(): Promise<number> {
+    return 0;
+  },
+
   async scanVentoyTargets(
     _distroId: string,
     _customDir?: string | null,
   ): Promise<VentoyTargetCandidate[]> {
     return [];
+  },
+
+  async listVentoyRecipes(
+    _ventoyRoot: string,
+  ): Promise<VentoyInstalledRecipe[]> {
+    return [];
+  },
+
+  async removeVentoyRecipe(
+    _ventoyRoot: string,
+    _templatePath: string,
+  ): Promise<boolean> {
+    return false;
+  },
+
+  async benchmarkUsbForToGo(
+    _req: BenchmarkUsbRequest,
+  ): Promise<UsbSpeedBenchmarkReport> {
+    throw new Error(
+      "Direct 4K random-write USB SSD benchmarking requires the GoForLinux Desktop App.",
+    );
   },
 
   async openDiskManagement(): Promise<void> {
@@ -589,6 +673,50 @@ export const mockBridge = {
     const distro =
       BUNDLED_CATALOG.distros.find((d) => d.id === intent.target.distro_id) ??
       BUNDLED_CATALOG.distros[0];
+
+    if (intent.output.mode === "linux_to_go") {
+      return {
+        adapter_id: `${distro.adapter}+togo-v1`,
+        distro_id: distro.id,
+        volume_label: "GFLSEED",
+        overlay_paths: [
+          "gfl/togo/gfl.env",
+          "gfl/togo/password.sha512",
+          "gfl/togo/gfl-togo-init.sh",
+          "gfl/togo/gfl-togo-early.service",
+          "gfl/togo/provision.sh",
+          "gfl/togo/gfl-firstboot.service",
+          "gfl/togo/intent.redacted.json",
+        ],
+        grub_cfg_preview: [
+          `# Linux To Go Portable SSD Workstation (${distro.name})`,
+          "# Standalone UEFI Removable Media Path: /EFI/BOOT/BOOTX64.EFI (Zero host NVRAM / Windows EFI pollution)",
+          "set default=0",
+          "set timeout=2",
+          `menuentry "${distro.name} — GoForLinux Portable SSD Workstation" {`,
+          "    # Rootfs: btrfs (compress=zstd:1, noatime, ssd) + zram + journald SystemMaxUse=64M",
+          "    # First boot (<3s): gfl-togo-early.service auto-expands rootfs, imports GFLSEED & GFLCACHE, and wipes GFLSEED",
+          "}",
+        ].join("\n"),
+        primary_manifest_path: "gfl/togo/gfl.env",
+        primary_manifest_preview: [
+          "# Generated by GoForLinux 0.4.0 — Linux To Go Portable SSD Seed (GFLSEED)",
+          "GFL_TOGO='1'",
+          "GFL_DUALBOOT_SAFE='0'",
+          `GFL_DISTRO_ID='${distro.id}'`,
+          `GFL_USERNAME='${intent.identity.username}'`,
+          `GFL_DISPLAY_NAME='${intent.identity.display_name}'`,
+          `GFL_HOSTNAME='${intent.identity.hostname}'`,
+          `GFL_PASSWORD_SHA512='${intent.identity.password_sha512}'`,
+          `GFL_LOCALE='${intent.localization.locale}'`,
+          `GFL_TIMEZONE='${intent.localization.timezone}'`,
+          `GFL_KEYBOARD_LAYOUT='${intent.localization.keyboard_layout}'`,
+          "# Iron Law 1: btrfs compress=zstd:1,noatime,ssd + zram + journald 64M flash wear protection",
+          "# Iron Law 4: Cross-PC KMS GPU roaming + host internal Windows/macOS disks isolated from auto-mount",
+        ].join("\n"),
+      };
+    }
+
     const isFedora = distro.family === "fedora";
     const isAtomic = distro.adapter === "fedora-atomic-v1";
     const wipe = intent.target.safety_mode === "full_wipe_unattended";
@@ -603,7 +731,7 @@ export const mockBridge = {
 
     const primary_manifest_preview = isFedora
       ? [
-          `# Generated by GoForLinux 0.3.0 for ${distro.id} (${distro.adapter})`,
+          `# Generated by GoForLinux 0.4.0 for ${distro.id} (${distro.adapter})`,
           ...(isAtomic
             ? [
                 "# Immutable Fedora Atomic (bootc / OSTree): preserves upstream ostreecontainer & post-scripts, zero dnf calls",
@@ -639,7 +767,7 @@ export const mockBridge = {
         ].join("\n")
       : [
           "#cloud-config",
-          "# Generated by GoForLinux 0.3.0 (Staged Payload + GFLCACHE Offline Sideload Architecture)",
+          "# Generated by GoForLinux 0.4.0 (Staged Payload + GFLCACHE Offline Sideload Architecture)",
           "autoinstall:",
           "  version: 1",
           "  refresh-installer: { update: false }",

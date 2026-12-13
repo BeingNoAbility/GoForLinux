@@ -6,6 +6,10 @@ import type {
   RemoteCatalog,
   SoftwareSelection,
 } from "../types/gfl";
+import {
+  getReleaseDownloadProfile,
+  type DesktopDownloadOs,
+} from "./hostPlatform.ts";
 import { hasControlChars, isValidDotfilesRepoUrl } from "./validation.ts";
 
 export interface GflRecipe {
@@ -513,10 +517,12 @@ export function encodeRecipeDeepLink(recipe: GflRecipe): string {
 export function buildCliInitSnippet(
   shareUrlOrHash: string,
   username = "alex",
+  os?: DesktopDownloadOs,
 ): string {
   const safeUser = /^[a-z_][a-z0-9_-]{0,31}$/.test(username) ? username : "alex";
   const safeShare = shareUrlOrHash.replace(/["`\\$\n\r]/g, "");
-  return `gfl init-intent --recipe "${safeShare}" --user ${safeUser} --out intent.json`;
+  const bin = os ? getReleaseDownloadProfile(os).cliBinary : "gfl";
+  return `${bin} init-intent --recipe "${safeShare}" --user ${safeUser} --out intent.json`;
 }
 
 export function decodeRecipeShareInput(
