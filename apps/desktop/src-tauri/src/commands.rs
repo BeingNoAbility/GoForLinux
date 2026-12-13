@@ -1,41 +1,49 @@
 //! Typed Tauri v2 IPC commands exposing the GoForLinux core engine to the wizard UI.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gfl_adapter::generate_payload;
 use gfl_adapter::grub::render_grub_cfg;
+use gfl_adapter::{
+    generate_payload, generate_payload_with_pinned_hashes, generate_togo_seed_files,
+};
 use gfl_catalog::flathub::{FlathubAppCard, FlathubClient};
 use gfl_download::{
-    DownloadEvent, DownloadOptions, OfflineCacheEvent, download_iso_with_fallback_cancellable,
+    DownloadEvent, DownloadOptions, OfflineCacheEvent, OfflineCacheStatus, clear_offline_cache_dir,
+    download_iso_with_fallback_cancellable, inspect_offline_cache_dir,
     intent_has_offline_bundle_targets, prefetch_offline_bundle, resolve_expected_sha256,
     sha256_file, sha256_file_cancellable,
 };
-use gfl_mirror::{ProbeConfig, rank_pool};
+use gfl_mirror::{ProbeConfig, rank_pool, safe_redirect_policy};
 use gfl_platform_win::{
-    HostDefaults, HostPreflightReport, PhysicalDisk, PlatformError, RestoredUsb, WifiImportOutcome,
-    disk_ids_match, native_disk_service, native_host_service, normalize_disk_id,
-    verify_disk_identity,
+    HostDefaults, HostPreflightReport, MIN_LINUX_TO_GO_DISK_BYTES, PhysicalDisk, PlatformError,
+    RestoredUsb, UsbSpeedBenchmarkReport, WifiImportOutcome, disk_ids_match, native_disk_service,
+    native_host_service, normalize_disk_id, verify_disk_identity,
 };
 use gfl_schema::{
-    DistroSpec, GflRecipe, IsoSourceKind, MirrorSpeedReport, OutputMode, ProxyConfig, ProxyMode,
-    RegionProfile, RemoteCatalog, UserIntent, VOLUME_LABEL, ValidationError, hash_password_sha512,
-    region_tags,
+    DistroSpec, GflRecipe, IsoSourceKind, IsoSpec, MirrorSpeedReport, OutputMode, ProxyConfig,
+    ProxyMode, RegionProfile, RemoteCatalog, ToGoImageSpec, UserIntent, VOLUME_LABEL,
+    ValidationError, hash_password_sha512, region_tags,
 };
 use gfl_usb::{
-    UsbLayout, analyze, build_virtual_usb_with_cache, check_layout, export_offline_cache_to_ventoy,
-    export_ventoy_bundle_with_mode, export_vm_seed_iso, list_ventoy_templates_for_images,
-    normalize_ventoy_image_path, preflight_iso, scan_ventoy_dir_isos, select_usb_layout,
+    TOGO_ROOT_LABEL, TOGO_SEED_LABEL, UsbLayout, VentoyInstalledRecipe, analyze,
+    build_virtual_usb_with_cache, check_layout, export_offline_cache_to_ventoy,
+    export_ventoy_bundle_with_mode, export_vm_seed_iso, inspect_ventoy_recipes,
+    list_ventoy_templates_for_images, normalize_ventoy_image_path, preflight_iso,
+    remove_ventoy_recipe as remove_ventoy_recipe_entry, scan_ventoy_dir_isos, select_usb_layout,
+    verify_usb_image,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::elevate::{
-    FlashUsbJob, flash_usb_raw_privileged, read_wifi_detailed_privileged, read_wifi_privileged,
+    FlashToGoJob, FlashUsbJob, benchmark_usb_privileged, flash_togo_raw_privileged,
+    flash_usb_raw_privileged, read_wifi_detailed_privileged, read_wifi_privileged,
     restore_usb_privileged,
 };
 use crate::state::AppState;
@@ -129,6 +137,17 @@ pub struct VentoyTargetCandidate {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct BenchmarkUsbRequest {
+    pub disk_id: String,
+    #[serde(default)]
+    pub allow_fixed_usb: bool,
+    #[serde(default)]
+    pub expected_disk_size: Option<u64>,
+    #[serde(default)]
+    pub expected_disk_serial: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct BuildRequest {
     pub intent: UserIntent,
     /// Destination file or directory path for `virtual_usb_image`, `vm_seed`, or `ventoy_bundle`.
@@ -143,7 +162,7 @@ pub struct BuildRequest {
     /// Expected USB hardware serial captured when the user selected the drive (TOCTOU protection).
     #[serde(default)]
     pub expected_disk_serial: Option<String>,
-    /// Skip SHA-256 verification for custom/modified local ISOs if user explicitly chose to.
+    /// Skip SHA-256 verification for custom/modified local ISOs/images if user explicitly chose to.
     #[serde(default)]
     pub skip_local_checksum: bool,
     /// Optional explicit Ventoy ISO path on the Ventoy stick (e.g. `"/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"`).
@@ -311,7 +330,12 @@ fn is_safe_cached_iso_filename(name: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.ends_with(".iso") || lower.ends_with(".iso.part")
+    lower.ends_with(".iso")
+        || lower.ends_with(".iso.part")
+        || lower.ends_with(".raw.zst")
+        || lower.ends_with(".raw.zst.part")
+        || lower.ends_with(".img.zst")
+        || lower.ends_with(".img.zst.part")
 }
 
 fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCacheStatus {
@@ -320,10 +344,10 @@ fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCacheS
 
     if let Ok(rd) = std::fs::read_dir(cache_dir) {
         for item in rd.flatten() {
-            let Ok(meta) = item.metadata() else {
+            let Ok(meta) = std::fs::symlink_metadata(item.path()) else {
                 continue;
             };
-            if !meta.is_file() {
+            if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
             }
             let filename = item.file_name().to_string_lossy().into_owned();
@@ -331,18 +355,30 @@ fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCacheS
                 continue;
             }
             let is_partial = filename.to_ascii_lowercase().ends_with(".part");
-            let base_iso_name = filename.strip_suffix(".part").unwrap_or(&filename);
-            let matched_distro = catalog
-                .distros
-                .iter()
-                .find(|d| d.iso.filename.eq_ignore_ascii_case(base_iso_name));
+            let base_name = filename.strip_suffix(".part").unwrap_or(&filename);
+            let mut distro_id = None;
+            let mut expected_bytes = None;
+            for d in &catalog.distros {
+                if d.iso.filename.eq_ignore_ascii_case(base_name) {
+                    distro_id = Some(d.id.clone());
+                    expected_bytes = (d.iso.size_bytes > 0).then_some(d.iso.size_bytes);
+                    break;
+                }
+                if let Some(tg) = &d.togo
+                    && tg.filename.eq_ignore_ascii_case(base_name)
+                {
+                    distro_id = Some(d.id.clone());
+                    expected_bytes = (tg.compressed_bytes > 0).then_some(tg.compressed_bytes);
+                    break;
+                }
+            }
             let size_bytes = meta.len();
             total_bytes = total_bytes.saturating_add(size_bytes);
             entries.push(CachedIsoEntry {
                 filename,
-                distro_id: matched_distro.map(|d| d.id.clone()),
+                distro_id,
                 size_bytes,
-                expected_bytes: matched_distro.map(|d| d.iso.size_bytes).filter(|&b| b > 0),
+                expected_bytes,
                 is_partial,
             });
         }
@@ -423,7 +459,8 @@ fn copy_file_cancellable(
     Ok(copied)
 }
 
-/// Build an HTTP client honoring an explicit `ProxyConfig` if `Manual` mode is active.
+/// Build an HTTP client honoring an explicit `ProxyConfig` if `Manual` mode is active, while
+/// enforcing `safe_redirect_policy(5)` (`https -> http` downgrade protection).
 fn client_for_proxy(
     default_client: &reqwest::Client,
     proxy: &ProxyConfig,
@@ -442,6 +479,7 @@ fn client_for_proxy(
     }
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("GoForLinux/{}", env!("CARGO_PKG_VERSION")))
+        .redirect(safe_redirect_policy(5))
         .connect_timeout(Duration::from_secs(10));
     let no_proxy = reqwest::NoProxy::from_string(&proxy.no_proxy);
     if let Some(u) = http {
@@ -588,6 +626,41 @@ pub async fn list_usb_disks(include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>
 }
 
 #[tauri::command]
+pub async fn benchmark_usb_disk(
+    request: BenchmarkUsbRequest,
+    state: State<'_, AppState>,
+) -> Result<UsbSpeedBenchmarkReport, String> {
+    let _build_guard = state.build_lock.try_lock().map_err(|_| {
+        "Another build, download, or USB task is currently running. Please wait for it to finish."
+            .to_string()
+    })?;
+    let disk_id = request.disk_id.trim().to_string();
+    if disk_id.is_empty() {
+        return Err("Please select a target USB SSD to benchmark.".to_string());
+    }
+    let allow_fixed = request.allow_fixed_usb;
+    let expected_size = request.expected_disk_size;
+    let expected_serial = request.expected_disk_serial;
+    let raw_key = disk_id.clone();
+
+    let report = tokio::task::spawn_blocking(move || {
+        benchmark_usb_privileged(
+            &disk_id,
+            allow_fixed,
+            expected_size,
+            expected_serial.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut cache = state.togo_benchmarks.lock().await;
+    cache.insert(raw_key, report.clone());
+    cache.insert(report.disk_id.clone(), report.clone());
+    Ok(report)
+}
+
+#[tauri::command]
 pub async fn list_iso_cache(state: State<'_, AppState>) -> Result<IsoCacheStatus, String> {
     let cache_dir = state.iso_cache_dir.clone();
     let cat = state.catalog.read().await.catalog.clone();
@@ -602,11 +675,11 @@ pub async fn delete_cached_iso(
     state: State<'_, AppState>,
 ) -> Result<IsoCacheStatus, String> {
     let _build_guard = state.build_lock.try_lock().map_err(|_| {
-        "Cannot delete cached ISO files while a media build or download is active.".to_string()
+        "Cannot delete cached image files while a media build or download is active.".to_string()
     })?;
     let clean = filename.trim().to_string();
     if !is_safe_cached_iso_filename(&clean) {
-        return Err(format!("Refusing unsafe cached ISO filename `{clean}`."));
+        return Err(format!("Refusing unsafe cached image filename `{clean}`."));
     }
     let cache_dir = state.iso_cache_dir.clone();
     let cat = state.catalog.read().await.catalog.clone();
@@ -618,6 +691,31 @@ pub async fn delete_cached_iso(
             Err(e) => return Err(format!("Failed to delete `{clean}`: {e}")),
         }
         Ok(inspect_iso_cache_dir(&cache_dir, &cat))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn inspect_offline_cache(
+    state: State<'_, AppState>,
+) -> Result<OfflineCacheStatus, String> {
+    let cache_root = state.offline_cache_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        inspect_offline_cache_dir(&cache_root).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_offline_cache(state: State<'_, AppState>) -> Result<u64, String> {
+    let _build_guard = state.build_lock.try_lock().map_err(|_| {
+        "Cannot clear GFLCACHE while a media build or download is active.".to_string()
+    })?;
+    let cache_root = state.offline_cache_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        clear_offline_cache_dir(&cache_root).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -681,6 +779,44 @@ pub async fn scan_ventoy_targets(
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn list_ventoy_recipes(
+    ventoy_root: String,
+) -> Result<Vec<VentoyInstalledRecipe>, String> {
+    let trimmed = ventoy_root.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        inspect_ventoy_recipes(Path::new(&trimmed)).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn remove_ventoy_recipe(
+    ventoy_root: String,
+    template_path: String,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let _build_guard = state
+        .build_lock
+        .try_lock()
+        .map_err(|_| "Cannot modify Ventoy recipes while a media build is active.".to_string())?;
+    let root_trimmed = ventoy_root.trim().to_string();
+    let tpl_trimmed = template_path.trim().to_string();
+    if root_trimmed.is_empty() || tpl_trimmed.is_empty() {
+        return Err("Both Ventoy root path and template path are required.".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        remove_ventoy_recipe_entry(Path::new(&root_trimmed), &tpl_trimmed)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -825,10 +961,6 @@ pub async fn restore_usb_disk(
 }
 
 /// Export a shareable secret-free [`GflRecipe`] JSON + `#r=` share code from a [`UserIntent`].
-///
-/// Intentionally validates only the secret-free [`GflRecipe`] (not `intent.validate()`), so the
-/// wizard UI can pass a placeholder password hash when previewing or exporting recipes without
-/// running 5,000-round SHA-512 hashing.
 #[tauri::command]
 pub async fn export_recipe(
     intent: UserIntent,
@@ -890,7 +1022,6 @@ pub async fn run_speedtest(
         None => None,
     };
 
-    // Probe all pools concurrently so the entire multi-pool speedtest completes in < 3s.
     let iso_fut = rank_pool(
         &client,
         &spec.pools.iso,
@@ -976,15 +1107,62 @@ pub fn validate_intent(intent: UserIntent) -> Result<(), Vec<FieldValidationErro
     })
 }
 
+fn render_togo_preview(
+    intent: &UserIntent,
+    spec: &DistroSpec,
+    cat: &RemoteCatalog,
+) -> Result<PayloadPreview, String> {
+    let seed_files =
+        generate_togo_seed_files(intent, spec, cat, &BTreeMap::new()).map_err(|e| e.to_string())?;
+    let primary = seed_files
+        .iter()
+        .find(|f| f.path == "gfl.env" || f.path.ends_with("/gfl.env"))
+        .and_then(|f| f.as_str().map(|txt| (f.path.clone(), txt.to_string())))
+        .or_else(|| {
+            seed_files
+                .iter()
+                .find_map(|f| f.as_str().map(|txt| (f.path.clone(), txt.to_string())))
+        })
+        .unwrap_or_default();
+    let img_note = spec
+        .togo
+        .as_ref()
+        .map(|tg| format!("{} ({})", tg.filename, tg.root_fs))
+        .unwrap_or_else(|| "Custom local .raw.zst portable image".to_string());
+    let boot_preview = format!(
+        "# GoForLinux — Linux To Go Portable SSD Workstation ({})\n\
+         # Golden Image : {}\n\
+         # Partition 1  : ESP (FAT32) -> /EFI/BOOT/BOOTX64.EFI (Microsoft-signed UEFI removable loader, zero host NVRAM edits)\n\
+         # Partition 2  : {} -> Auto-expanded across full USB SSD capacity + Backup GPT relocated to physical end of disk\n\
+         # Partition 3  : {} (32 MiB FAT32) -> First-boot < 3s seed imported by gfl-togo-early.service, then cryptographically wiped\n\
+         # Partition 4  : GFLCACHE (optional FAT32) -> Local USB 3.2 SSD speed Flatpak & direct package sideload\n",
+        spec.name, img_note, TOGO_ROOT_LABEL, TOGO_SEED_LABEL
+    );
+    Ok(PayloadPreview {
+        adapter_id: format!("linux-togo ({})", spec.adapter),
+        distro_id: spec.id.clone(),
+        volume_label: TOGO_SEED_LABEL.to_string(),
+        overlay_paths: seed_files.iter().map(|f| f.path.clone()).collect(),
+        grub_cfg_preview: boot_preview,
+        primary_manifest_path: primary.0,
+        primary_manifest_preview: primary.1,
+    })
+}
+
 #[tauri::command]
 pub async fn preview_payload(
     intent: UserIntent,
     state: State<'_, AppState>,
 ) -> Result<PayloadPreview, String> {
     let cat = state.catalog.read().await.catalog.clone();
+    if intent.output.mode == OutputMode::LinuxToGo {
+        let spec = cat
+            .distro(&intent.target.distro_id)
+            .map_err(|e| e.to_string())?;
+        return render_togo_preview(&intent, spec, &cat);
+    }
     let payload = generate_payload(&intent, &cat).map_err(|e| e.to_string())?;
     let grub_cfg_preview = render_grub_cfg(&payload.boot_menu, None, None);
-    // Prefer the first UTF-8 text manifest (skipping binary archives like `updates-safe.img`).
     let primary = payload
         .overlay_files
         .iter()
@@ -1062,6 +1240,16 @@ pub async fn inspect_local_iso(
         expected_sha256,
         checksum_matched,
     })
+}
+
+fn togo_as_iso_spec(tg: &ToGoImageSpec) -> IsoSpec {
+    IsoSpec {
+        filename: tg.filename.clone(),
+        size_bytes: tg.compressed_bytes,
+        sha256: tg.sha256.clone(),
+        checksum_url: tg.checksum_url.clone(),
+        relative_path: tg.relative_path.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1213,11 +1401,180 @@ async fn acquire_verified_iso(
     }
 }
 
-struct OfflineCacheStageGuard(PathBuf);
+#[allow(clippy::too_many_arguments)]
+async fn acquire_verified_togo_image(
+    request: &BuildRequest,
+    spec: &DistroSpec,
+    cat: &RemoteCatalog,
+    http_client: &reqwest::Client,
+    iso_cache_dir: &Path,
+    cancel_flag: &Arc<AtomicBool>,
+    on_event: &Channel<PipelineEvent>,
+) -> Result<(PathBuf, Option<String>), String> {
+    ensure_not_cancelled(cancel_flag)?;
+    match request.intent.output.iso_source.kind {
+        IsoSourceKind::Local => {
+            let raw = request
+                .intent
+                .output
+                .iso_source
+                .local_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "Please select a local Linux To Go golden image (.raw.zst / .img.zst / .raw)."
+                        .to_string()
+                })?;
+            let p = PathBuf::from(raw);
+            if !p.exists() {
+                return Err(format!(
+                    "Local Linux To Go image not found: {}",
+                    p.display()
+                ));
+            }
+            if request.skip_local_checksum {
+                return Ok((p, None));
+            }
+            // If `spec.togo` defines a pinned hash (or matching official filename), verify SHA-256;
+            // for custom local `.raw.zst` builds built via `scripts/build-togo-image.sh`, compute
+            // and pin the local SHA-256 so the elevated flasher verifies TOCTOU stream integrity!
+            let expected_opt = match spec.togo.as_ref() {
+                Some(tg) => {
+                    if tg.sha256.is_some() {
+                        tg.sha256.clone()
+                    } else if p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(&tg.filename))
+                    {
+                        let _ = on_event.send(PipelineEvent::ResolvingChecksum {
+                            distro_id: spec.id.clone(),
+                        });
+                        resolve_expected_sha256(http_client, &togo_as_iso_spec(tg))
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            ensure_not_cancelled(cancel_flag)?;
+            let _ = on_event.send(PipelineEvent::VerifyingChecksum {
+                path: p.to_string_lossy().into_owned(),
+            });
+            let p_hash = p.clone();
+            let cancel_clone = cancel_flag.clone();
+            let actual = tokio::task::spawn_blocking(move || {
+                sha256_file_cancellable(&p_hash, Some(cancel_clone.as_ref()))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| match e {
+                gfl_download::DownloadError::Cancelled => BUILD_CANCELLED_MSG.to_string(),
+                other => other.to_string(),
+            })?;
+            if let Some(expected) = expected_opt
+                && !actual.eq_ignore_ascii_case(&expected)
+            {
+                return Err(format!(
+                    "Linux To Go image SHA-256 mismatch (expected {expected}, got {actual}). Re-download the official golden image or explicitly allow custom image."
+                ));
+            }
+            let _ = on_event.send(PipelineEvent::ChecksumVerified {
+                sha256: actual.clone(),
+            });
+            Ok((p, Some(actual)))
+        }
+        IsoSourceKind::Download => {
+            let tg = spec.togo.as_ref().ok_or_else(|| {
+                format!(
+                    "Distribution `{}` does not define an official `.raw.zst` Linux To Go golden image in the catalog; choose a local `.raw.zst` image built with `scripts/build-togo-image.sh`.",
+                    spec.id
+                )
+            })?;
+            let dl_spec = togo_as_iso_spec(tg);
+            let _ = on_event.send(PipelineEvent::ResolvingChecksum {
+                distro_id: spec.id.clone(),
+            });
+            let expected = resolve_expected_sha256(http_client, &dl_spec)
+                .await
+                .map_err(|e| e.to_string())?;
+            ensure_not_cancelled(cancel_flag)?;
+            let dest = iso_cache_dir.join(&tg.filename);
 
-impl Drop for OfflineCacheStageGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+            let tags = region_tags(
+                request.intent.localization.region_profile,
+                &request.intent.localization.timezone,
+            );
+            let togo_pool = cat.pool(spec, &tg.pool).map_err(|e| e.to_string())?;
+            let mirrors = rank_pool(
+                http_client,
+                &tg.pool,
+                togo_pool,
+                Some(&tg.relative_path),
+                &tags,
+                &ProbeConfig::default(),
+            )
+            .await
+            .ordered_fallback_urls;
+            ensure_not_cancelled(cancel_flag)?;
+
+            let mut current_mirror = mirrors.first().cloned().unwrap_or_default();
+            let ch = on_event.clone();
+            let mut verified_digest = expected.clone();
+            let path = download_iso_with_fallback_cancellable(
+                http_client,
+                &dl_spec,
+                &mirrors,
+                &dest,
+                &expected,
+                &DownloadOptions::default(),
+                Some(cancel_flag.clone()),
+                |ev| match ev {
+                    DownloadEvent::MirrorStarted { url, resume_from } => {
+                        current_mirror = url.clone();
+                        let _ = ch.send(PipelineEvent::DownloadingIso {
+                            mirror_url: url,
+                            downloaded_bytes: resume_from,
+                            total_bytes: tg.compressed_bytes,
+                            speed_bps: None,
+                            eta_secs: None,
+                        });
+                    }
+                    DownloadEvent::Progress {
+                        downloaded,
+                        total,
+                        speed_bps,
+                        eta_secs,
+                    } => {
+                        let _ = ch.send(PipelineEvent::DownloadingIso {
+                            mirror_url: current_mirror.clone(),
+                            downloaded_bytes: downloaded,
+                            total_bytes: total,
+                            speed_bps,
+                            eta_secs,
+                        });
+                    }
+                    DownloadEvent::MirrorFailed { url, reason } => {
+                        let _ = ch.send(PipelineEvent::MirrorSwitched {
+                            failed_url: url,
+                            reason,
+                        });
+                    }
+                    DownloadEvent::Verified { sha256 } => {
+                        verified_digest = sha256.clone();
+                        let _ = ch.send(PipelineEvent::ChecksumVerified { sha256 });
+                    }
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                gfl_download::DownloadError::Cancelled => BUILD_CANCELLED_MSG.to_string(),
+                other => other.to_string(),
+            })?;
+            Ok((path, Some(verified_digest)))
+        }
     }
 }
 
@@ -1225,36 +1582,35 @@ async fn acquire_offline_cache_stage(
     intent: &UserIntent,
     cat: &RemoteCatalog,
     http_client: &reqwest::Client,
-    iso_cache_dir: &Path,
+    offline_cache_root: &Path,
     cancel_flag: &Arc<AtomicBool>,
     on_event: &Channel<PipelineEvent>,
-) -> Result<(Option<PathBuf>, Option<OfflineCacheStageGuard>), String> {
+) -> Result<
+    (
+        Option<PathBuf>,
+        BTreeMap<String, String>,
+        Option<tempfile::TempDir>,
+    ),
+    String,
+> {
     if !intent.output.bundle_offline_packages {
-        return Ok((None, None));
+        return Ok((None, BTreeMap::new(), None));
     }
     if !intent_has_offline_bundle_targets(intent, cat).map_err(|e| e.to_string())? {
-        return Ok((None, None));
+        return Ok((None, BTreeMap::new(), None));
     }
-    let cache_root = iso_cache_dir
-        .parent()
-        .unwrap_or(iso_cache_dir)
-        .join("offline-packages");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let stage_dir = std::env::temp_dir().join(format!(
-        "gfl-offline-stage-{}-{nanos:x}",
-        std::process::id(),
-    ));
-    let guard = OfflineCacheStageGuard(stage_dir.clone());
+    let temp_guard = tempfile::Builder::new()
+        .prefix("gfl-offline-stage-")
+        .tempdir()
+        .map_err(|e| format!("failed to allocate secure 0700 staging directory: {e}"))?;
+    let stage_dir = temp_guard.path().to_path_buf();
     let ch = on_event.clone();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    prefetch_offline_bundle(
+    let manifest = prefetch_offline_bundle(
         http_client,
         intent,
         cat,
-        &cache_root,
+        offline_cache_root,
         &stage_dir,
         Some(cancel_flag.as_ref()),
         |ev| match ev {
@@ -1296,7 +1652,13 @@ async fn acquire_offline_cache_stage(
         gfl_download::DownloadError::Cancelled => BUILD_CANCELLED_MSG.to_string(),
         other => other.to_string(),
     })?;
-    Ok((Some(stage_dir), Some(guard)))
+
+    let pinned_direct_shas: BTreeMap<String, String> = manifest
+        .direct_packages
+        .into_iter()
+        .map(|p| (p.app_id, p.sha256))
+        .collect();
+    Ok((Some(stage_dir), pinned_direct_shas, Some(temp_guard)))
 }
 
 #[tauri::command]
@@ -1318,16 +1680,26 @@ pub async fn execute_build(
         .map_err(|e| e.to_string())?
         .clone();
 
-    let payload = generate_payload(&request.intent, &cat).map_err(|e| e.to_string())?;
-    let _ = on_event.send(PipelineEvent::GeneratingPayload {
-        adapter_id: payload.adapter_id.clone(),
-    });
-    ensure_not_cancelled(&state.cancel_flag)?;
-
     let mode = request.intent.output.mode;
 
-    // Modes that do NOT require an ISO file (tiny VM seed ISO or Ventoy config bundle):
+    // Fast pre-flight validation before any network download:
+    if mode == OutputMode::LinuxToGo {
+        let _ = generate_togo_seed_files(&request.intent, &spec, &cat, &BTreeMap::new())
+            .map_err(|e| e.to_string())?;
+        let _ = on_event.send(PipelineEvent::GeneratingPayload {
+            adapter_id: format!("linux-togo ({})", spec.adapter),
+        });
+    } else {
+        let initial_payload = generate_payload(&request.intent, &cat).map_err(|e| e.to_string())?;
+        let _ = on_event.send(PipelineEvent::GeneratingPayload {
+            adapter_id: initial_payload.adapter_id.clone(),
+        });
+    }
+    ensure_not_cancelled(&state.cancel_flag)?;
+
+    // 1. Tiny VM seed ISO (no base ISO or GFLCACHE download needed):
     if mode == OutputMode::VmSeed {
+        let payload = generate_payload(&request.intent, &cat).map_err(|e| e.to_string())?;
         let out_path = PathBuf::from(
             request
                 .output_path
@@ -1363,6 +1735,7 @@ pub async fn execute_build(
         return Ok(result);
     }
 
+    // 2. Ventoy Auto-Install Bundle:
     if mode == OutputMode::VentoyBundle {
         let out_dir = PathBuf::from(
             request
@@ -1433,15 +1806,19 @@ pub async fn execute_build(
             .map_err(|e| e.to_string())??;
         }
 
-        let (ventoy_cache_dir, _ventoy_cache_guard) = acquire_offline_cache_stage(
-            &request.intent,
-            &cat,
-            &http_client,
-            &state.iso_cache_dir,
-            &state.cancel_flag,
-            &on_event,
-        )
-        .await?;
+        let (ventoy_cache_dir, pinned_direct_shas, _ventoy_cache_guard) =
+            acquire_offline_cache_stage(
+                &request.intent,
+                &cat,
+                &http_client,
+                &state.offline_cache_dir,
+                &state.cancel_flag,
+                &on_event,
+            )
+            .await?;
+        let payload =
+            generate_payload_with_pinned_hashes(&request.intent, &cat, &pinned_direct_shas)
+                .map_err(|e| e.to_string())?;
         let p_clone = payload.clone();
         let out_clone = out_dir.clone();
         let img_override = custom_ventoy_image.clone();
@@ -1499,7 +1876,176 @@ pub async fn execute_build(
         return Ok(result);
     }
 
-    // Modes requiring a verified official ISO (`UsbUefi` and `VirtualUsbImage`):
+    // 3. Linux To Go Portable SSD Workstation (`.raw.zst` streaming + 4 Engineering Iron Laws):
+    if mode == OutputMode::LinuxToGo {
+        let disk_id = request
+            .intent
+            .output
+            .target_disk_id
+            .clone()
+            .filter(|d| !d.trim().is_empty())
+            .ok_or_else(|| "Please select a target USB 3.2 SSD / NVMe Portable SSD.".to_string())?;
+        let allow_fixed = request.allow_fixed_usb;
+        let expected_size = request.expected_disk_size;
+        let expected_serial = request.expected_disk_serial.clone();
+
+        // Iron Law 1 pre-flight BEFORE downloading multi-GiB image: verify disk identity & >= 32 GB
+        // capacity + 5.0 MB/s 4K random-write qualification!
+        let disk_for_check = disk_id.clone();
+        let serial_for_check = expected_serial.clone();
+        let (canonical_disk_id, pinned_size, pinned_serial) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let _ = normalize_disk_id(&disk_for_check).map_err(|e| e.to_string())?;
+                let disks = native_disk_service()
+                    .list_usb_disks(allow_fixed)
+                    .map_err(|e| e.to_string())?;
+                let found = disks
+                    .iter()
+                    .find(|d| disk_ids_match(&d.disk_id, &disk_for_check))
+                    .ok_or_else(|| format!("USB drive `{disk_for_check}` not found"))?;
+                verify_disk_identity(found, expected_size, serial_for_check.as_deref())
+                    .map_err(|e| e.to_string())?;
+                if found.size_bytes < MIN_LINUX_TO_GO_DISK_BYTES {
+                    return Err(format!(
+                        "Linux To Go requires a >= 32 GB USB SSD (selected drive `{}` is {:.1} GB).",
+                        found.disk_id,
+                        found.size_bytes as f64 / 1_000_000_000.0
+                    ));
+                }
+                Ok((
+                    found.disk_id.clone(),
+                    Some(found.size_bytes),
+                    serial_for_check.or_else(|| found.serial.clone()),
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+
+        let cached_bench = {
+            let guard = state.togo_benchmarks.lock().await;
+            guard
+                .get(&canonical_disk_id)
+                .or_else(|| guard.get(&disk_id))
+                .cloned()
+        };
+        let bench_report = match cached_bench {
+            Some(rep) if Some(rep.size_bytes) == pinned_size => rep,
+            _ => {
+                let d_id = canonical_disk_id.clone();
+                let p_ser = pinned_serial.clone();
+                let fresh = tokio::task::spawn_blocking(move || {
+                    benchmark_usb_privileged(&d_id, allow_fixed, pinned_size, p_ser.as_deref())
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+                let mut guard = state.togo_benchmarks.lock().await;
+                guard.insert(canonical_disk_id.clone(), fresh.clone());
+                guard.insert(disk_id.clone(), fresh.clone());
+                fresh
+            }
+        };
+        if !bench_report.qualified_for_linux_to_go {
+            return Err(bench_report.rejection_reason.unwrap_or_else(|| {
+                format!(
+                    "Target drive `{}` failed the Linux To Go 5.0 MB/s 4K random-write SSD qualification gate ({:.2} MB/s).",
+                    canonical_disk_id, bench_report.random_4k_write_mbps
+                )
+            }));
+        }
+
+        let (togo_image_path, verified_sha) = acquire_verified_togo_image(
+            &request,
+            &spec,
+            &cat,
+            &http_client,
+            &state.iso_cache_dir,
+            &state.cancel_flag,
+            &on_event,
+        )
+        .await?;
+        ensure_not_cancelled(&state.cancel_flag)?;
+
+        let (offline_stage_dir, pinned_direct_shas, _offline_stage_guard) =
+            acquire_offline_cache_stage(
+                &request.intent,
+                &cat,
+                &http_client,
+                &state.offline_cache_dir,
+                &state.cancel_flag,
+                &on_event,
+            )
+            .await?;
+        ensure_not_cancelled(&state.cancel_flag)?;
+
+        let seed_files =
+            generate_togo_seed_files(&request.intent, &spec, &cat, &pinned_direct_shas)
+                .map_err(|e| e.to_string())?;
+
+        let _ = on_event.send(PipelineEvent::FormattingUsb {
+            disk_id: canonical_disk_id.clone(),
+        });
+
+        let job = FlashToGoJob {
+            disk_id: canonical_disk_id.clone(),
+            image_path: togo_image_path,
+            seed_files,
+            allow_fixed_usb: allow_fixed,
+            expected_size: pinned_size,
+            expected_serial: pinned_serial,
+            expected_compressed_sha256: verified_sha.clone(),
+            offline_cache_dir: offline_stage_dir,
+        };
+        let ch = on_event.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let mut meter = ThroughputMeter::new();
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            flash_togo_raw_privileged(job, &mut |wp| {
+                if wp.bytes_done == wp.bytes_total
+                    || last_emit.elapsed() >= Duration::from_millis(120)
+                {
+                    let (speed_bps, eta_secs) = meter.sample(wp.bytes_done, wp.bytes_total);
+                    let _ = ch.send(PipelineEvent::WritingFiles {
+                        current_file: wp.current,
+                        bytes_done: wp.bytes_done,
+                        bytes_total: wp.bytes_total,
+                        speed_bps,
+                        eta_secs,
+                    });
+                    last_emit = Instant::now();
+                }
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let expanded_gib = outcome.report.expanded_root_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let summary = format!(
+            "Streamed Linux To Go Portable SSD on {} ({:.1} GiB Btrfs rootfs + {} seed files, 4K {:.1} MB/s)",
+            outcome.disk_id,
+            expanded_gib,
+            outcome.seed_files_written,
+            bench_report.random_4k_write_mbps
+        );
+        let result = BuildResult {
+            mode,
+            output_location: format!("{} ({})", outcome.disk_id, TOGO_ROOT_LABEL),
+            files_written: outcome.seed_files_written,
+            bytes_written: outcome
+                .report
+                .raw_image_bytes
+                .saturating_add(outcome.report.seed_partition_bytes)
+                .saturating_add(outcome.report.cache_partition_bytes),
+            sha256_verified: verified_sha,
+            usb_layout: None,
+            summary,
+        };
+        let _ = on_event.send(PipelineEvent::Completed {
+            result: result.clone(),
+        });
+        return Ok(result);
+    }
+
+    // 4. Modes requiring a verified official ISO (`UsbUefi` and `VirtualUsbImage`):
     let (iso_path, verified_sha) = acquire_verified_iso(
         &request,
         &spec,
@@ -1511,16 +2057,19 @@ pub async fn execute_build(
     )
     .await?;
     ensure_not_cancelled(&state.cancel_flag)?;
-    let (offline_stage_dir, _offline_stage_guard) = acquire_offline_cache_stage(
-        &request.intent,
-        &cat,
-        &http_client,
-        &state.iso_cache_dir,
-        &state.cancel_flag,
-        &on_event,
-    )
-    .await?;
+    let (offline_stage_dir, pinned_direct_shas, _offline_stage_guard) =
+        acquire_offline_cache_stage(
+            &request.intent,
+            &cat,
+            &http_client,
+            &state.offline_cache_dir,
+            &state.cancel_flag,
+            &on_event,
+        )
+        .await?;
     ensure_not_cancelled(&state.cancel_flag)?;
+    let payload = generate_payload_with_pinned_hashes(&request.intent, &cat, &pinned_direct_shas)
+        .map_err(|e| e.to_string())?;
 
     match mode {
         OutputMode::VirtualUsbImage => {
@@ -1538,11 +2087,11 @@ pub async fn execute_build(
             let payload_clone = payload.clone();
             let stage_clone = offline_stage_dir.clone();
             let ch = on_event.clone();
-            let report = tokio::task::spawn_blocking(move || {
+            let report = tokio::task::spawn_blocking(move || -> Result<_, gfl_usb::UsbError> {
                 preflight_iso(&iso_clone, &payload_clone, None)?;
                 let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
-                build_virtual_usb_with_cache(
+                let rep = build_virtual_usb_with_cache(
                     &iso_clone,
                     &payload_clone,
                     &out_clone,
@@ -1562,7 +2111,11 @@ pub async fn execute_build(
                             last_emit = Instant::now();
                         }
                     },
-                )
+                )?;
+                let mut verify_f = std::fs::File::open(&out_clone)?;
+                let verify_len = verify_f.metadata()?.len();
+                let _ = verify_usb_image(&mut verify_f, verify_len)?;
+                Ok(rep)
             })
             .await
             .map_err(|e| e.to_string())?
@@ -1570,11 +2123,11 @@ pub async fn execute_build(
 
             let summary = match report.layout {
                 UsbLayout::SingleFat32 => format!(
-                    "Created bootable GPT+FAT32 UEFI image ({} files)",
+                    "Created & verified bootable GPT+FAT32 UEFI image ({} files)",
                     report.files_written
                 ),
                 UsbLayout::DualEspIso9660 => format!(
-                    "Created bootable Dual-Partition (FAT32 ESP + ISO9660 >=4GiB) UEFI image ({} files)",
+                    "Created & verified Dual-Partition (FAT32 ESP + ISO9660 >=4GiB) UEFI image ({} files)",
                     report.files_written
                 ),
             };
@@ -1605,8 +2158,6 @@ pub async fn execute_build(
             let expected_size = request.expected_disk_size;
             let expected_serial = request.expected_disk_serial.clone();
 
-            // Pre-flight ISO layout, distro kernel/initrd match, and USB capacity BEFORE
-            // triggering UAC or locking/wiping the physical USB drive!
             let iso_for_preflight = iso_path.clone();
             let payload_for_preflight = payload.clone();
             let disk_for_preflight = disk_id.clone();
@@ -1656,7 +2207,6 @@ pub async fn execute_build(
                 .await
                 .map_err(|e| e.to_string())??;
 
-            // Final safe cancellation gate BEFORE locking/wiping raw sectors on the physical USB stick.
             ensure_not_cancelled(&state.cancel_flag)?;
 
             let _ = on_event.send(PipelineEvent::FormattingUsb {
@@ -1698,12 +2248,12 @@ pub async fn execute_build(
 
             let summary = match outcome.layout {
                 UsbLayout::SingleFat32 => format!(
-                    "Flashed bootable GPT+FAT32 UEFI USB on {} ({} files)",
-                    outcome.disk_id, outcome.files_written
+                    "Flashed & verified GPT+FAT32 UEFI USB on {} ({} files, {} verified)",
+                    outcome.disk_id, outcome.files_written, outcome.verified_files_count
                 ),
                 UsbLayout::DualEspIso9660 => format!(
-                    "Flashed bootable Dual-Partition (FAT32 ESP + ISO9660 >=4GiB) UEFI USB on {} ({} files)",
-                    outcome.disk_id, outcome.files_written
+                    "Flashed & verified Dual-Partition (FAT32 ESP + ISO9660 >=4GiB) UEFI USB on {} ({} files, {} verified)",
+                    outcome.disk_id, outcome.files_written, outcome.verified_files_count
                 ),
             };
             let result = BuildResult {
@@ -1720,7 +2270,7 @@ pub async fn execute_build(
             });
             Ok(result)
         }
-        OutputMode::VmSeed | OutputMode::VentoyBundle => unreachable!(),
+        OutputMode::VmSeed | OutputMode::VentoyBundle | OutputMode::LinuxToGo => unreachable!(),
     }
 }
 
@@ -1728,14 +2278,24 @@ pub async fn execute_build(
 mod tests {
     use super::*;
     use gfl_catalog::bundled_catalog;
+    use gfl_schema::{
+        ExperienceConfig, IdentityConfig, IsoSource, LocalizationConfig, OutputConfig, SafetyMode,
+        SoftwareSelection, TargetConfig,
+    };
 
     #[test]
-    fn cached_iso_filename_guard_blocks_traversal_and_non_iso_files() {
+    fn cached_iso_filename_guard_allows_isos_and_togo_zst_and_blocks_traversal() {
         assert!(is_safe_cached_iso_filename(
             "ubuntu-26.04.1-desktop-amd64.iso"
         ));
         assert!(is_safe_cached_iso_filename(
             "Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso.part"
+        ));
+        assert!(is_safe_cached_iso_filename(
+            "gfl-togo-ubuntu-26.04-amd64.raw.zst"
+        ));
+        assert!(is_safe_cached_iso_filename(
+            "gfl-togo-fedora-kde-45-x86_64.raw.zst.part"
         ));
         assert!(!is_safe_cached_iso_filename("../ubuntu.iso"));
         assert!(!is_safe_cached_iso_filename("sub/ubuntu.iso"));
@@ -1744,22 +2304,21 @@ mod tests {
     }
 
     #[test]
-    fn inspect_iso_cache_dir_matches_catalog_distros_and_partials() {
+    fn inspect_iso_cache_dir_matches_catalog_isos_togo_images_and_partials() {
         let cat = bundled_catalog();
         let ub_file = &cat.distros[0].iso.filename;
         let fed_part = format!("{}.part", cat.distros[1].iso.filename);
-        let tmp = std::env::temp_dir().join(format!("gfl-cache-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join(ub_file), vec![0xAA; 1024]).unwrap();
-        std::fs::write(tmp.join(&fed_part), vec![0xBB; 512]).unwrap();
-        std::fs::write(tmp.join("unrelated.txt"), b"ignore").unwrap();
+        let togo_file = &cat.distros[0].togo.as_ref().unwrap().filename;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(ub_file), vec![0xAA; 1024]).unwrap();
+        std::fs::write(tmp.path().join(&fed_part), vec![0xBB; 512]).unwrap();
+        std::fs::write(tmp.path().join(togo_file), vec![0xCC; 2048]).unwrap();
+        std::fs::write(tmp.path().join("unrelated.txt"), b"ignore").unwrap();
 
-        let status = inspect_iso_cache_dir(&tmp, &cat);
-        let _ = std::fs::remove_dir_all(&tmp);
+        let status = inspect_iso_cache_dir(tmp.path(), &cat);
 
-        assert_eq!(status.total_bytes, 1536);
-        assert_eq!(status.entries.len(), 2);
+        assert_eq!(status.total_bytes, 3584);
+        assert_eq!(status.entries.len(), 3);
         let full = status
             .entries
             .iter()
@@ -1767,6 +2326,17 @@ mod tests {
             .unwrap();
         assert!(!full.is_partial);
         assert_eq!(full.distro_id.as_deref(), Some(cat.distros[0].id.as_str()));
+
+        let togo_hit = status
+            .entries
+            .iter()
+            .find(|e| e.filename == *togo_file)
+            .unwrap();
+        assert!(!togo_hit.is_partial);
+        assert_eq!(
+            togo_hit.distro_id.as_deref(),
+            Some(cat.distros[0].id.as_str())
+        );
 
         let part = status
             .entries
@@ -1778,12 +2348,68 @@ mod tests {
     }
 
     #[test]
+    fn render_togo_preview_generates_gflseed_files_and_removable_efi_summary() {
+        let cat = bundled_catalog();
+        let spec = cat.distro("ubuntu-26.04-lts-desktop").unwrap();
+        let intent = UserIntent {
+            schema_version: 1,
+            target: TargetConfig {
+                distro_id: spec.id.clone(),
+                safety_mode: SafetyMode::InteractiveStorage,
+                include_live_entry: true,
+            },
+            identity: IdentityConfig {
+                display_name: "Alex".into(),
+                username: "alex".into(),
+                password_sha512: hash_password_sha512("secret123").unwrap(),
+                hostname: "alex-togo".into(),
+                auto_login: true,
+                ssh_authorized_keys: Vec::new(),
+                enable_ssh_server: false,
+            },
+            localization: LocalizationConfig {
+                locale: "en_US.UTF-8".into(),
+                timezone: "UTC".into(),
+                keyboard_layout: "us".into(),
+                keyboard_variant: None,
+                region_profile: RegionProfile::Global,
+            },
+            network: Default::default(),
+            mirrors: Default::default(),
+            experience: ExperienceConfig::default(),
+            software: SoftwareSelection::default(),
+            output: OutputConfig {
+                mode: OutputMode::LinuxToGo,
+                iso_source: IsoSource {
+                    kind: IsoSourceKind::Download,
+                    local_path: None,
+                },
+                target_disk_id: Some("PhysicalDrive2".into()),
+                bundle_offline_packages: false,
+            },
+        };
+        let preview = render_togo_preview(&intent, spec, &cat).unwrap();
+        assert_eq!(preview.volume_label, "GFLSEED");
+        assert_eq!(preview.primary_manifest_path, "gfl/togo/gfl.env");
+        assert!(
+            preview
+                .overlay_paths
+                .contains(&"gfl/togo/gfl.env".to_string())
+        );
+        assert!(
+            preview
+                .overlay_paths
+                .contains(&"gfl/togo/gfl-togo-init.sh".to_string())
+        );
+        assert!(preview.grub_cfg_preview.contains("BOOTX64.EFI"));
+        assert!(preview.primary_manifest_preview.contains("GFL_TOGO='1'"));
+    }
+
+    #[test]
     fn copy_file_cancellable_cleans_up_temp_file_on_cancel() {
-        let tmp = std::env::temp_dir().join(format!("gfl-copy-cancel-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let src = tmp.join("source.iso");
-        let dst = tmp.join("dest.iso");
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("source.iso");
+        let dst = tmp.path().join("dest.iso");
         std::fs::write(&src, vec![0x55; 3 * 1024 * 1024]).unwrap();
 
         let cancel = AtomicBool::new(false);
@@ -1795,8 +2421,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, BUILD_CANCELLED_MSG);
         assert!(!dst.exists());
-        assert!(!tmp.join("dest.iso.gfl-copy.part").exists());
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!tmp.path().join("dest.iso.gfl-copy.part").exists());
     }
 
     #[test]
