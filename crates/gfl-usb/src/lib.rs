@@ -57,7 +57,8 @@ pub use iso9660::{ISO_SECTOR, ISO9660_MAX_EXTENT_BYTES, Iso9660Builder};
 pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 pub use togo::{
     LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, TOGO_ROOT_LABEL, TOGO_SEED_BYTES, TOGO_SEED_LABEL,
-    ToGoWriteOptions, ZSTD_FRAME_MAGIC, write_linux_togo_device, write_linux_togo_from_reader,
+    ToGoPreflightReport, ToGoWriteOptions, ZSTD_FRAME_MAGIC, preflight_linux_togo_image,
+    verify_linux_togo_device, write_linux_togo_device, write_linux_togo_from_reader,
 };
 
 /// Label of Partition 1 (`96 MiB` FAT32 UEFI boot volume) in [`UsbLayout::DualEspIso9660`].
@@ -571,6 +572,137 @@ pub fn preflight_iso(
     Ok(analysis)
 }
 
+/// Pre-flight an ISO + [`GeneratedPayload`] + [`UsbWriteOptions`] (including optional `GFLCACHE`
+/// offline package/Flatpak partition sizing) against `raw_device_bytes` **before** opening or
+/// erasing a physical USB drive.
+pub fn preflight_iso_with_options(
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    raw_device_bytes: Option<u64>,
+    options: &UsbWriteOptions,
+) -> Result<IsoAnalysis, UsbError> {
+    let (analysis, entries) = analyze(iso_path)?;
+    let candidate_layout = options
+        .force_layout
+        .unwrap_or(select_usb_layout(&analysis)?);
+
+    let usable_opt = raw_device_bytes.map(|b| (b / gpt::LBA) * gpt::LBA);
+    let effective_avail =
+        usable_opt.map(
+            |usable| match (candidate_layout, options.max_single_fat32_bytes) {
+                (UsbLayout::SingleFat32, Some(cap)) => usable.min(cap),
+                _ => usable,
+            },
+        );
+
+    let (layout, _, _) = preflight_analyzed(
+        &analysis,
+        &entries,
+        iso_path,
+        payload,
+        effective_avail,
+        options.force_layout,
+    )?;
+
+    let cache_part_bytes = if let Some(ref cache_dir) = options.offline_cache_dir {
+        let c_entries = collect_offline_cache_entries(cache_dir)?;
+        if c_entries.is_empty() {
+            None
+        } else {
+            Some(offline_cache_partition_bytes(&c_entries)?)
+        }
+    } else {
+        None
+    };
+
+    if let (Some(usable_bytes), Some(c_bytes)) = (usable_opt, cache_part_bytes) {
+        let mib = 1024 * 1024u64;
+        let total_lbas = usable_bytes / gpt::LBA;
+        if total_lbas < 128 {
+            return Err(UsbError::Layout(format!(
+                "target USB capacity ({usable_bytes} bytes) is too small for GPT partition table"
+            )));
+        }
+        let (_, last_usable_lba) = gpt::usable_range(total_lbas);
+        let max_aligned_last_lba = ((last_usable_lba + 1) / 2048)
+            .saturating_mul(2048)
+            .saturating_sub(1);
+        let overlay_bytes: u64 = payload
+            .overlay_files
+            .iter()
+            .map(|f| f.contents.len() as u64)
+            .sum::<u64>()
+            .saturating_add(64 * 1024);
+        let cache_lbas = c_bytes / gpt::LBA;
+        let gib = 1024.0 * 1024.0 * 1024.0;
+
+        match layout {
+            UsbLayout::SingleFat32 => {
+                let mut p1 = gpt::single_partition(total_lbas, gpt::BASIC_DATA, VOLUME_LABEL);
+                let p1_need_bytes = (image_size_for_layout(&analysis, overlay_bytes, layout)
+                    + 64 * mib)
+                    .div_ceil(mib)
+                    * mib;
+                let effective_cap = options
+                    .max_single_fat32_bytes
+                    .map_or(p1_need_bytes, |cap| cap.min(p1_need_bytes));
+                let cap_last = p1
+                    .first_lba
+                    .saturating_add(effective_cap / gpt::LBA)
+                    .saturating_sub(1);
+                if p1.last_lba > cap_last && cap_last >= p1.first_lba {
+                    p1.last_lba = cap_last;
+                }
+                let p2_first = p1.last_lba + 1;
+                let p2_last = p2_first.saturating_add(cache_lbas).saturating_sub(1);
+                if p2_last > max_aligned_last_lba {
+                    let needed_bytes = (p2_last + 35) * gpt::LBA;
+                    return Err(UsbError::Layout(format!(
+                        "target USB capacity ({:.2} GiB) is too small for ISO + GFLCACHE offline packages ({:.2} GiB required)",
+                        usable_bytes as f64 / gib,
+                        needed_bytes as f64 / gib
+                    )));
+                }
+            }
+            UsbLayout::DualEspIso9660 => {
+                let base_parts = gpt::dual_partitions(
+                    total_lbas,
+                    DUAL_ESP_BYTES,
+                    gpt::BASIC_DATA,
+                    DUAL_ESP_LABEL,
+                    gpt::LINUX_FILESYSTEM_DATA,
+                    VOLUME_LABEL,
+                )?;
+                let mut p2_last = base_parts[1].last_lba;
+                let p2_target_bytes = (image_size_for_layout(&analysis, overlay_bytes, layout)
+                    .saturating_sub(DUAL_ESP_BYTES)
+                    + 32 * mib)
+                    .div_ceil(mib)
+                    * mib;
+                let p2_cap_last = base_parts[1]
+                    .first_lba
+                    .saturating_add(p2_target_bytes / gpt::LBA)
+                    .saturating_sub(1);
+                if p2_last > p2_cap_last && p2_cap_last >= base_parts[1].first_lba {
+                    p2_last = p2_cap_last;
+                }
+                let p3_first = p2_last + 1;
+                let p3_last = p3_first.saturating_add(cache_lbas).saturating_sub(1);
+                if p3_last > max_aligned_last_lba {
+                    let needed_bytes = (p3_last + 35) * gpt::LBA;
+                    return Err(UsbError::Layout(format!(
+                        "target USB capacity ({:.2} GiB) is too small for ISO + GFLCACHE offline packages ({:.2} GiB required)",
+                        usable_bytes as f64 / gib,
+                        needed_bytes as f64 / gib
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(analysis)
+}
+
 /// Copy the ISO tree + overlay into `target` and write the regenerated GRUB configs.
 pub fn populate<T: TargetFs>(
     target: &mut T,
@@ -992,6 +1124,32 @@ fn sha256_hex_reader(r: &mut dyn Read) -> io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Stream-compute the lowercase hex SHA-256 of `r`, emitting [`WriteProgress`] callbacks.
+pub fn sha256_reader_with_progress(
+    r: &mut dyn Read,
+    total_hint: u64,
+    label: &str,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = 0u64;
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        done += n as u64;
+        progress(WriteProgress {
+            bytes_done: done,
+            bytes_total: total_hint.max(done).max(1),
+            current: label.to_string(),
+        });
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_flash_digest_manifest(
     iso_path: &Path,
@@ -1143,7 +1301,7 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
             format!("sector_align ({sector_align}) must be a power of two"),
         )));
     }
-    let usable_bytes = (device_bytes / align as u64) * (align as u64);
+    let usable_bytes = (device_bytes / gpt::LBA) * gpt::LBA;
 
     let (analysis, entries) = analyze(iso_path)?;
     let candidate_layout = options
@@ -1442,9 +1600,10 @@ impl<T> Write for ReadOnlyFatSlice<T> {
     }
 }
 
-/// Sector-aligned read-only wrapper so [`verify_usb_image`] works transparently on both regular
-/// image files and raw Windows `\\.\PhysicalDriveN` 4K/512B handles requiring aligned `SeekFrom::Start`.
-struct AlignedReadDevice<'a, T: Read + Seek> {
+/// Sector-aligned read-only wrapper so [`verify_usb_image`] and [`verify_linux_togo_device`] work
+/// transparently on both regular image files and raw physical disk handles requiring aligned
+/// `SeekFrom::Start` and 512B-aligned end-of-disk tail transfers.
+pub(crate) struct AlignedReadDevice<'a, T: Read + Seek> {
     inner: &'a mut T,
     device_len: u64,
     align: usize,
@@ -1455,21 +1614,29 @@ struct AlignedReadDevice<'a, T: Read + Seek> {
 }
 
 impl<'a, T: Read + Seek> AlignedReadDevice<'a, T> {
-    fn new(inner: &'a mut T, device_len: u64) -> Self {
-        let align = if device_len >= 4096 && device_len.is_multiple_of(4096) {
-            4096
-        } else {
-            512
-        };
-        Self {
+    pub(crate) fn with_align(
+        inner: &'a mut T,
+        device_len: u64,
+        sector_align: usize,
+    ) -> Result<Self, UsbError> {
+        let align = sector_align.max(512);
+        if !align.is_power_of_two() {
+            return Err(UsbError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("sector_align ({sector_align}) must be a power of two"),
+            )));
+        }
+        let usable_len = (device_len / gpt::LBA) * gpt::LBA;
+        let win_cap = (64 * 1024).max(align);
+        Ok(Self {
             inner,
-            device_len,
+            device_len: usable_len,
             align,
             pos: 0,
             win_start: 0,
             win_len: 0,
-            buf: vec![0u8; 64 * 1024],
-        }
+            buf: vec![0u8; win_cap],
+        })
     }
 }
 
@@ -1501,7 +1668,7 @@ impl<T: Read + Seek> Read for AlignedReadDevice<'_, T> {
             let aligned_window = if want_window >= self.align {
                 (want_window / self.align) * self.align
             } else {
-                want_window
+                (want_window / (gpt::LBA as usize)) * (gpt::LBA as usize)
             };
             if aligned_window == 0 {
                 break;
@@ -1569,7 +1736,7 @@ fn is_os_automount_noise(name: &str) -> bool {
 
 /// Walk root entries of a mounted FAT32 filesystem (ignoring Windows/macOS auto-mount metadata
 /// folders) to confirm directory cluster chains are readable and free of structural corruption.
-fn sanity_walk_fat_root<T: fatfs::ReadWriteSeek>(
+pub(crate) fn sanity_walk_fat_root<T: fatfs::ReadWriteSeek>(
     fs: &fatfs::FileSystem<T>,
 ) -> Result<(), UsbError> {
     for item in fs.root_dir().iter() {
@@ -1662,8 +1829,20 @@ pub fn verify_usb_image<T: Read + Seek>(
     device: &mut T,
     device_len: u64,
 ) -> Result<UsbVerifyReport, UsbError> {
-    let mut reader = AlignedReadDevice::new(device, device_len);
-    let parts = gpt::verify_gpt(&mut reader, device_len)
+    verify_usb_image_aligned(device, device_len, 4096)
+}
+
+/// Same as [`verify_usb_image`], with an explicit physical I/O `sector_align` (e.g. from
+/// `RawUsbDevice.sector_align`) so 512e drives with non-4K-multiple sector counts and USB bridges
+/// with `> 4 KiB` transfer granularity verify cleanly without seek/length misalignment.
+pub fn verify_usb_image_aligned<T: Read + Seek>(
+    device: &mut T,
+    device_len: u64,
+    sector_align: usize,
+) -> Result<UsbVerifyReport, UsbError> {
+    let usable_len = (device_len / gpt::LBA) * gpt::LBA;
+    let mut reader = AlignedReadDevice::with_align(device, usable_len, sector_align)?;
+    let parts = gpt::verify_gpt(&mut reader, usable_len)
         .map_err(|e| UsbError::Layout(format!("GPT verification failed: {e}")))?;
     if parts.is_empty() {
         return Err(UsbError::Layout(
@@ -1884,7 +2063,7 @@ pub fn restore_usb_device<D: Read + Write + Seek>(
             format!("sector_align ({sector_align}) must be a power of two"),
         )));
     }
-    let usable_bytes = (device_bytes / align as u64) * (align as u64);
+    let usable_bytes = (device_bytes / gpt::LBA) * gpt::LBA;
     let mib = 1024 * 1024u64;
     if usable_bytes < 64 * mib {
         return Err(UsbError::Layout(format!(
