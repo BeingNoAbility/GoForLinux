@@ -1,17 +1,17 @@
-//! Built-in v0.3 catalog enrichments applied idempotently after cryptographic verification of
-//! `catalog/catalog.v1.json` + `catalog/catalog.v1.json.minisig`.
+//! Built-in v0.3 & v0.4 catalog enrichments applied idempotently after cryptographic verification
+//! of `catalog/catalog.v1.json` + `catalog/catalog.v1.json.minisig`.
 //!
 //! Keeping these enrichments post-verification preserves byte-for-byte signature validity of the
 //! cold-key-signed `catalog.v1.json` against [`crate::TRUSTED_CATALOG_PUBKEYS`] while making
-//! **Bazzite (Fedora Atomic)** (`fedora-atomic-v1`) and `ja-JP` / `ko-KR` catalog localizations
-//! available offline at frame 0. Any entry explicitly defined in a newer remote signed catalog
-//! takes precedence automatically.
+//! **Bazzite (Fedora Atomic)** (`fedora-atomic-v1`), **Linux To Go** (`.raw.zst` Golden Portable SSD
+//! Workstation specs), redundant CN Flathub mirrors, expanded curated apps, and 4-language
+//! (`en`/`zh-CN`/`ja-JP`/`ko-KR`) catalog localizations available offline at frame 0.
 
 use std::collections::BTreeMap;
 
 use gfl_schema::{
-    DistroFamily, DistroPools, DistroSpec, IsoSpec, MirrorEntry, MirrorPool, PoolKind,
-    RemoteCatalog,
+    AppInstaller, CuratedApp, DistroFamily, DistroPools, DistroSpec, IsoSpec, MirrorEntry,
+    MirrorPool, PoolKind, RemoteCatalog, ToGoImageSpec,
 };
 
 fn i18n_map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -29,9 +29,38 @@ fn fill_missing_i18n(target: &mut BTreeMap<String, String>, pairs: &[(&str, &str
     }
 }
 
-/// Idempotently enrich a parsed [`RemoteCatalog`] with built-in v0.3 Bazzite (`fedora-atomic-v1`)
-/// variants and `ja-JP` / `ko-KR` translations, then re-run [`RemoteCatalog::validate`].
+fn regions_vec(tags: &[&str]) -> Vec<String> {
+    tags.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn default_togo_spec(
+    filename: &str,
+    compressed_bytes: u64,
+    uncompressed_bytes: u64,
+) -> ToGoImageSpec {
+    ToGoImageSpec {
+        filename: filename.to_string(),
+        compressed_bytes,
+        uncompressed_bytes,
+        sha256: None,
+        checksum_url:
+            "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS"
+                .to_string(),
+        relative_path: filename.to_string(),
+        pool: "gfl-togo-images".to_string(),
+        root_fs: "btrfs (compress=zstd:1, noatime, ssd) + zram".to_string(),
+    }
+}
+
+/// Idempotently enrich a parsed [`RemoteCatalog`] with built-in v0.3 + v0.4 entries.
 pub fn augment_v03_builtins(cat: &mut RemoteCatalog) {
+    augment_v04_builtins(cat);
+}
+
+/// Idempotently enrich a parsed [`RemoteCatalog`] with all built-in v0.3 & v0.4 entries:
+/// Bazzite (`fedora-atomic-v1`), `gfl-togo-images` `.raw.zst` portable SSD golden image specs,
+/// SJTUG CN Flathub mirror redundancy, new curated apps, and `ja-JP` / `ko-KR` copy.
+pub fn augment_v04_builtins(cat: &mut RemoteCatalog) {
     cat.mirror_pools
         .entry("bazzite-releases".to_string())
         .or_insert_with(|| MirrorPool {
@@ -40,16 +69,44 @@ pub fn augment_v03_builtins(cat: &mut RemoteCatalog) {
             mirrors: vec![MirrorEntry {
                 id: "official".to_string(),
                 name: "Bazzite Official (Cloudflare Global CDN)".to_string(),
-                regions: [
+                regions: regions_vec(&[
                     "global", "na", "sa", "eu", "apac", "cn", "jp", "kr", "oc", "af",
-                ]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+                ]),
                 base_url: "https://download.bazzite.gg".to_string(),
                 official: true,
             }],
         });
+
+    cat.mirror_pools
+        .entry("gfl-togo-images".to_string())
+        .or_insert_with(|| MirrorPool {
+            kind: PoolKind::Iso,
+            probe_path: "SHA256SUMS".to_string(),
+            mirrors: vec![MirrorEntry {
+                id: "official".to_string(),
+                name: "GoForLinux Reproducible To-Go Images (GitHub Releases CDN)".to_string(),
+                regions: regions_vec(&[
+                    "global", "na", "sa", "eu", "apac", "cn", "jp", "kr", "oc", "af",
+                ]),
+                base_url:
+                    "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1"
+                        .to_string(),
+                official: true,
+            }],
+        });
+
+    // Redundant CN academic Flathub mirror alongside USTC so CN failover doesn't drop straight to Fastly.
+    if let Some(fh_pool) = cat.mirror_pools.get_mut("flathub")
+        && !fh_pool.mirrors.iter().any(|m| m.id == "sjtu")
+    {
+        fh_pool.mirrors.push(MirrorEntry {
+            id: "sjtu".to_string(),
+            name: "SJTUG (Shanghai Jiao Tong Univ., China)".to_string(),
+            regions: regions_vec(&["cn"]),
+            base_url: "https://mirror.sjtu.edu.cn/flathub".to_string(),
+            official: false,
+        });
+    }
 
     if !cat.distros.iter().any(|d| d.id == "bazzite-kde") {
         cat.distros.push(DistroSpec {
@@ -92,6 +149,11 @@ pub fn augment_v03_builtins(cat: &mut RemoteCatalog) {
                     .to_string(),
                 relative_path: "bazzite-stable-amd64.iso".to_string(),
             },
+            togo: Some(default_togo_spec(
+                "gfl-togo-bazzite-kde-45-x86_64.raw.zst",
+                6_442_450_944,
+                19_327_352_832,
+            )),
             pools: DistroPools {
                 iso: "bazzite-releases".to_string(),
                 pkg: "fedora".to_string(),
@@ -143,6 +205,11 @@ pub fn augment_v03_builtins(cat: &mut RemoteCatalog) {
                         .to_string(),
                 relative_path: "bazzite-nvidia-open-stable-amd64.iso".to_string(),
             },
+            togo: Some(default_togo_spec(
+                "gfl-togo-bazzite-nvidia-45-x86_64.raw.zst",
+                6_979_321_856,
+                21_474_836_480,
+            )),
             pools: DistroPools {
                 iso: "bazzite-releases".to_string(),
                 pkg: "fedora".to_string(),
@@ -175,6 +242,13 @@ pub fn augment_v03_builtins(cat: &mut RemoteCatalog) {
                         ),
                     ],
                 );
+                if d.togo.is_none() {
+                    d.togo = Some(default_togo_spec(
+                        "gfl-togo-ubuntu-26.04-amd64.raw.zst",
+                        4_187_593_113,
+                        15_032_385_536,
+                    ));
+                }
             }
             "fedora-kde-45" => {
                 fill_missing_i18n(
@@ -197,6 +271,13 @@ pub fn augment_v03_builtins(cat: &mut RemoteCatalog) {
                         ),
                     ],
                 );
+                if d.togo.is_none() {
+                    d.togo = Some(default_togo_spec(
+                        "gfl-togo-fedora-kde-45-x86_64.raw.zst",
+                        3_543_348_019,
+                        13_958_643_712,
+                    ));
+                }
             }
             _ => {}
         }
@@ -327,6 +408,103 @@ pub fn augment_v03_builtins(cat: &mut RemoteCatalog) {
                 ],
             ),
             _ => {}
+        }
+    }
+
+    let extra_apps = [
+        (
+            "firefox",
+            "Mozilla Firefox (No-Snap)",
+            "browser",
+            &[
+                (
+                    "en",
+                    "Fast, privacy-first Mozilla Firefox via pure Flathub/native build (no Snap startup lag).",
+                ),
+                (
+                    "zh-CN",
+                    "纯净无 Snap 版 Mozilla Firefox 浏览器（秒开无卡顿，支持硬件视频加速）。",
+                ),
+                (
+                    "ja-JP",
+                    "Snapなし高速起動のMozilla Firefoxブラウザ（ハードウェア動画再生対応）。",
+                ),
+                (
+                    "ko-KR",
+                    "Snap 없는 빠른 실행의 Mozilla Firefox 브라우저 (하드웨어 비디오 가속 지원).",
+                ),
+            ][..],
+            "org.mozilla.firefox",
+        ),
+        (
+            "lutris",
+            "Lutris",
+            "gaming",
+            &[
+                (
+                    "en",
+                    "Open gaming platform for Battle.net, EA App, Ubisoft Connect, and classic Windows games.",
+                ),
+                (
+                    "zh-CN",
+                    "全能 Linux 游戏管理器：一键运行暴雪战网、EA、育碧与经典单机 Windows 游戏。",
+                ),
+                (
+                    "ja-JP",
+                    "Battle.net、EA、Ubisoft、Windows名作ゲームを統合管理するオープンゲーミングランチャー。",
+                ),
+                (
+                    "ko-KR",
+                    "Battle.net, EA, Ubisoft 및 클래식 Windows 게임을 통합 실행하는 오픈 게이밍 런처.",
+                ),
+            ][..],
+            "net.lutris.Lutris",
+        ),
+        (
+            "bottles",
+            "Bottles",
+            "gaming",
+            &[
+                (
+                    "en",
+                    "Clean sandboxed Wine/Proton environments for running Windows apps and game launchers.",
+                ),
+                (
+                    "zh-CN",
+                    "清爽现代的 Wine/Proton 容器管理器，轻松隔离运行各类 Windows 独立软件与游戏。",
+                ),
+                (
+                    "ja-JP",
+                    "Windowsアプリやゲームをクリーンな独立環境で動かせるモダンなWine/Proton管理ツール。",
+                ),
+                (
+                    "ko-KR",
+                    "Windows 앱과 게임을 깔끔하게 격리된 Wine/Proton 환경에서 실행하는 관리 도구.",
+                ),
+            ][..],
+            "com.usebottles.bottles",
+        ),
+    ];
+
+    for (id, name, cat_name, desc_pairs, fp_id) in extra_apps {
+        if !cat.curated_apps.iter().any(|a| a.id == id) {
+            let mut installers = BTreeMap::new();
+            for fam in [DistroFamily::Ubuntu, DistroFamily::Fedora] {
+                installers.insert(
+                    fam,
+                    AppInstaller::Flatpak {
+                        app_id: fp_id.to_string(),
+                    },
+                );
+            }
+            cat.curated_apps.push(CuratedApp {
+                id: id.to_string(),
+                name: name.to_string(),
+                category: cat_name.to_string(),
+                regions: regions_vec(&["*"]),
+                description_i18n: i18n_map(desc_pairs),
+                installers,
+            });
         }
     }
 }

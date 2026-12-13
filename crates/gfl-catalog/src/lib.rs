@@ -10,7 +10,7 @@
 pub mod builtins;
 pub mod flathub;
 
-pub use builtins::augment_v03_builtins;
+pub use builtins::{augment_v03_builtins, augment_v04_builtins};
 
 use std::path::{Path, PathBuf};
 
