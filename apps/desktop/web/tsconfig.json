@@ -15,7 +15,10 @@
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    "paths": {
+      "@gfl/ipc-bridge": ["./src/lib/ipcBridge.desktop.ts"]
+    }
   },
   "include": ["src"]
 }

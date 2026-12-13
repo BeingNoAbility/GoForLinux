@@ -1,12 +1,24 @@
-import type { ContainerRuntime } from "../types/gfl";
+import { useState } from "react";
+import type {
+  AdvisoryCode,
+  ContainerRuntime,
+  DistroFamily,
+  ImePreset,
+  OutputMode,
+  RegionProfile,
+} from "../types/gfl";
 import {
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronUp,
   Cpu,
+  Disc,
   Film,
   Gamepad2,
   GitBranch,
+  Globe2,
   HardDrive,
   Info,
   Keyboard,
@@ -16,12 +28,19 @@ import {
   Sparkles,
   Terminal,
   Type,
+  Usb,
 } from "lucide-react";
 import { FEATURED_RECIPE_TEMPLATES } from "../data/featuredRecipes";
 import { pickI18n } from "../i18n";
 import { validateRecipe } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
-import type { AdvisoryCode, DistroFamily, ImePreset } from "../types/gfl";
+
+const DESKTOP_PRIMARY_MODES: OutputMode[] = [
+  "usb_uefi",
+  "linux_to_go",
+  "ventoy_bundle",
+  "vm_seed",
+];
 
 function formatGiB(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
@@ -110,7 +129,9 @@ export function PanelSystem() {
     distroId,
     setDistroId,
     output,
+    setOutput,
     localization,
+    switchRegion,
     experience,
     setExperience,
     pendingRecipeDotfilesRepo,
@@ -138,6 +159,16 @@ export function PanelSystem() {
       (hostPreflight?.secure_boot && hasNvidiaGpu),
   );
   const dotfilesError = visibleFieldError("experience.dotfiles_repo");
+  const [devDrawerOpen, setDevDrawerOpen] = useState(
+    () =>
+      Boolean(experience.dev_toolchain) ||
+      Boolean(
+        experience.container_runtime && experience.container_runtime !== "none",
+      ) ||
+      Boolean(experience.dotfiles_repo?.trim()),
+  );
+  const effectiveDevDrawerOpen =
+    devDrawerOpen || Boolean(dotfilesError) || Boolean(pendingRecipeDotfilesRepo);
 
   const handleSelectFeaturedRecipe = (
     tpl: (typeof FEATURED_RECIPE_TEMPLATES)[number],
@@ -160,6 +191,90 @@ export function PanelSystem() {
           {t.step1.subtitle}
         </p>
       </div>
+
+      {/* Desktop Step 0: Goal / Output Mode Selector */}
+      {isTauri && (
+        <section
+          aria-label={t.studio.modeSelectorTitle}
+          className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5"
+        >
+          <div className="space-y-0.5">
+            <h2 className="text-[13px] font-semibold text-zinc-100">
+              {t.studio.modeSelectorTitle}
+            </h2>
+            <p className="text-xs text-zinc-400">
+              {t.studio.modeSelectorSubtitle}
+            </p>
+          </div>
+          <div
+            role="radiogroup"
+            aria-label={t.studio.modeSelectorTitle}
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2"
+          >
+            {DESKTOP_PRIMARY_MODES.map((m) => {
+              const selected = output.mode === m;
+              const card = t.studio.modeCards[m as keyof typeof t.studio.modeCards];
+              const ModeIcon =
+                m === "usb_uefi"
+                  ? Usb
+                  : m === "linux_to_go"
+                    ? HardDrive
+                    : m === "ventoy_bundle"
+                      ? Sparkles
+                      : Disc;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  onClick={() => setOutput({ mode: m })}
+                  className={`text-left rounded-md p-2.5 border transition space-y-1 cursor-pointer ${
+                    selected
+                      ? "bg-emerald-500/[0.08] border-emerald-500/50"
+                      : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                    <ModeIcon
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        selected ? "text-emerald-400" : "text-zinc-400"
+                      }`}
+                    />
+                    <span className="truncate">{card.title}</span>
+                  </div>
+                  <p className="text-[11px] text-zinc-400 leading-snug line-clamp-2">
+                    {card.desc}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Web Recipe Studio: Inline Region & Mirror Strategy Picker */}
+      {!isTauri && (
+        <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-zinc-100">
+            <Globe2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <label htmlFor="gfl-web-select-region">
+              {t.studio.webRegionLabel}
+            </label>
+          </div>
+          <select
+            id="gfl-web-select-region"
+            value={localization.region_profile}
+            onChange={(e) => switchRegion(e.target.value as RegionProfile)}
+            className="w-full sm:w-80 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+          >
+            <option value="global">{t.regions.global}</option>
+            <option value="cn">{t.regions.cn}</option>
+            <option value="jp">{t.regions.jp}</option>
+            <option value="kr">{t.regions.kr}</option>
+          </select>
+        </section>
+      )}
 
       {/* Linux To Go Active Mode Clarification Banner */}
       {isToGoMode && (
@@ -205,7 +320,7 @@ export function PanelSystem() {
                 className={`text-left rounded-md p-2.5 border transition space-y-1 cursor-pointer ${
                   isActive
                     ? "bg-emerald-500/[0.08] border-emerald-500/50"
-                    : "bg-surface-3 hover:bg-[#161a22] border-white/[0.07]"
+                    : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -321,7 +436,7 @@ export function PanelSystem() {
               className={`text-left rounded-lg p-3.5 sm:p-4 border transition flex flex-col justify-between gap-3 cursor-pointer ${
                 selected
                   ? "bg-emerald-500/[0.07] border-emerald-500/55"
-                  : "bg-surface-2 hover:bg-[#1e2229] border-white/[0.08]"
+                  : "bg-surface-2 hover:bg-surface-hover border-white/[0.08]"
               }`}
             >
               <div className="space-y-2.5">
@@ -427,7 +542,7 @@ export function PanelSystem() {
               <button
                 type="button"
                 onClick={() => setDistroId(bazziteNvidiaDistro.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-surface-3 hover:bg-[#1e232c] border border-emerald-500/40 text-emerald-300 transition cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-surface-3 hover:bg-surface-hover border border-emerald-500/40 text-emerald-300 transition cursor-pointer"
               >
                 <span>{bazziteNvidiaDistro.name}</span>
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -512,45 +627,12 @@ export function PanelSystem() {
             onChange={(v) => setExperience({ gaming_ready: v })}
           />
           <ExperienceToggleCard
-            icon={<Terminal className="w-4 h-4" />}
-            title={t.step1.devToolchain}
-            desc={t.step1.devToolchainDesc}
-            checked={Boolean(experience.dev_toolchain)}
-            onChange={(v) => setExperience({ dev_toolchain: v })}
-          />
-          <ExperienceToggleCard
             icon={<Type className="w-4 h-4" />}
             title={t.step1.cjkFonts}
             desc={t.step1.cjkFontsDesc}
             checked={experience.cjk_font_tuning}
             onChange={(v) => setExperience({ cjk_font_tuning: v })}
           />
-
-          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
-              <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
-              <label htmlFor="gfl-select-container">
-                {t.step1.containerRuntimeLabel}
-              </label>
-            </div>
-            <select
-              id="gfl-select-container"
-              value={experience.container_runtime ?? "none"}
-              onChange={(e) => {
-                const next = e.target.value as ContainerRuntime;
-                setExperience({
-                  container_runtime: next === "none" ? undefined : next,
-                });
-              }}
-              className="w-full sm:w-96 h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
-            >
-              <option value="none">{t.step1.containerRuntimes.none}</option>
-              <option value="podman_rootless">
-                {t.step1.containerRuntimes.podman_rootless}
-              </option>
-              <option value="docker">{t.step1.containerRuntimes.docker}</option>
-            </select>
-          </div>
 
           <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
             <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
@@ -572,39 +654,104 @@ export function PanelSystem() {
             </select>
           </div>
 
-          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 space-y-1.5">
-            <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
-              <GitBranch className="w-4 h-4 text-emerald-400 shrink-0" />
-              <label htmlFor="gfl-input-dotfiles-repo">
-                {t.step1.dotfilesLabel}
-              </label>
-            </div>
-            <input
-              id="gfl-input-dotfiles-repo"
-              type="url"
-              value={experience.dotfiles_repo ?? ""}
-              onBlur={() => markFieldTouched("experience.dotfiles_repo")}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setExperience({
-                  dotfiles_repo: raw.length > 0 ? raw : undefined,
-                });
-              }}
-              placeholder={t.step1.dotfilesPlaceholder}
-              className={`w-full h-8 rounded-md bg-surface-2 border px-2.5 text-xs font-mono text-zinc-100 select-text ${
-                dotfilesError
-                  ? "border-rose-500/60 focus:outline-rose-400"
-                  : "border-white/[0.1]"
-              }`}
-            />
-            {dotfilesError ? (
-              <p className="text-xs text-rose-300 leading-snug">
-                {dotfilesError}
-              </p>
-            ) : (
-              <p className="text-[11.5px] text-zinc-400 leading-relaxed">
-                {t.step1.dotfilesHint}
-              </p>
+          {/* Collapsible Developer & Advanced Provisioning Drawer */}
+          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.08] overflow-hidden">
+            <button
+              type="button"
+              aria-expanded={effectiveDevDrawerOpen}
+              onClick={() => setDevDrawerOpen((v) => !v)}
+              className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-surface-hover-soft transition cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
+                  <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>{t.studio.devDrawerTitle}</span>
+                </div>
+                <p className="text-[11.5px] text-zinc-400 mt-0.5 truncate">
+                  {t.studio.devDrawerSubtitle}
+                </p>
+              </div>
+              {effectiveDevDrawerOpen ? (
+                <ChevronUp className="w-4 h-4 text-zinc-400 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-zinc-400 shrink-0" />
+              )}
+            </button>
+
+            {effectiveDevDrawerOpen && (
+              <div className="p-3 pt-2 border-t border-white/[0.07] space-y-2.5">
+                <ExperienceToggleCard
+                  icon={<Terminal className="w-4 h-4" />}
+                  title={t.step1.devToolchain}
+                  desc={t.step1.devToolchainDesc}
+                  checked={Boolean(experience.dev_toolchain)}
+                  onChange={(v) => setExperience({ dev_toolchain: v })}
+                />
+
+                <div className="rounded-md bg-surface-2 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
+                    <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <label htmlFor="gfl-select-container">
+                      {t.step1.containerRuntimeLabel}
+                    </label>
+                  </div>
+                  <select
+                    id="gfl-select-container"
+                    value={experience.container_runtime ?? "none"}
+                    onChange={(e) => {
+                      const next = e.target.value as ContainerRuntime;
+                      setExperience({
+                        container_runtime: next === "none" ? undefined : next,
+                      });
+                    }}
+                    className="w-full sm:w-96 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+                  >
+                    <option value="none">{t.step1.containerRuntimes.none}</option>
+                    <option value="podman_rootless">
+                      {t.step1.containerRuntimes.podman_rootless}
+                    </option>
+                    <option value="docker">
+                      {t.step1.containerRuntimes.docker}
+                    </option>
+                  </select>
+                </div>
+
+                <div className="rounded-md bg-surface-2 border border-white/[0.07] p-3 space-y-1.5">
+                  <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
+                    <GitBranch className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <label htmlFor="gfl-input-dotfiles-repo">
+                      {t.step1.dotfilesLabel}
+                    </label>
+                  </div>
+                  <input
+                    id="gfl-input-dotfiles-repo"
+                    type="url"
+                    value={experience.dotfiles_repo ?? ""}
+                    onBlur={() => markFieldTouched("experience.dotfiles_repo")}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setExperience({
+                        dotfiles_repo: raw.length > 0 ? raw : undefined,
+                      });
+                    }}
+                    placeholder={t.step1.dotfilesPlaceholder}
+                    className={`w-full h-8 rounded-md bg-surface-3 border px-2.5 text-xs font-mono text-zinc-100 select-text ${
+                      dotfilesError
+                        ? "border-rose-500/60 focus:outline-rose-400"
+                        : "border-white/[0.1]"
+                    }`}
+                  />
+                  {dotfilesError ? (
+                    <p className="text-xs text-rose-300 leading-snug">
+                      {dotfilesError}
+                    </p>
+                  ) : (
+                    <p className="text-[11.5px] text-zinc-400 leading-relaxed">
+                      {t.step1.dotfilesHint}
+                    </p>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -635,7 +782,7 @@ function ExperienceToggleCard({
       className={`text-left rounded-md p-3 border flex items-start gap-2.5 transition cursor-pointer ${
         checked
           ? "bg-emerald-500/[0.06] border-emerald-500/40"
-          : "bg-surface-3 hover:bg-[#14171d] border-white/[0.07]"
+          : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
       }`}
     >
       <span

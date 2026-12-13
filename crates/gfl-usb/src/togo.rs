@@ -617,7 +617,11 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
         )));
     }
     let base_array_bytes = base_num_entries * base_entry_size;
-    if base_entries_lba != 2 || base_first_usable < 2 + GPT_ENTRY_LBAS {
+    let base_array_lbas = (base_array_bytes as u64).div_ceil(LBA);
+    if base_entries_lba < 2
+        || base_entries_lba.saturating_add(base_array_lbas) > base_first_usable
+        || base_first_usable < 2 + GPT_ENTRY_LBAS
+    {
         return Err(UsbError::Layout(format!(
             "unsupported base GPT primary entry layout (entries_lba={base_entries_lba}, first_usable={base_first_usable})"
         )));
@@ -705,40 +709,26 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     }
 
     // Mount the ESP read-only via `fatfs` to guarantee removable-media `/EFI/BOOT/BOOTX64.EFI`
-    // is present (no host UEFI NVRAM modification required).
+    // is present and has a valid PE/COFF `MZ` header (no host UEFI NVRAM modification required).
     {
         let esp_byte_off = esp_first_lba * LBA;
         let esp_byte_len = (esp_last_lba - esp_first_lba + 1) * LBA;
-        let esp_fs = fatfs::FileSystem::new(
-            ReadOnlyFatSlice::new(&mut aligned, esp_byte_off, esp_byte_len),
-            fatfs::FsOptions::new(),
-        )
-        .map_err(|e| {
-            UsbError::Layout(format!(
-                "base Linux To Go ESP is not a readable FAT filesystem: {e}"
-            ))
-        })?;
-        let mut loader = esp_fs
-            .root_dir()
-            .open_file("EFI/BOOT/BOOTX64.EFI")
-            .map_err(|_| {
-                UsbError::Layout(
-                    "base Linux To Go ESP is missing `/EFI/BOOT/BOOTX64.EFI` removable UEFI bootloader"
-                        .into(),
-                )
-            })?;
-        let mut mz = [0u8; 2];
-        if loader.read_exact(&mut mz).is_err() {
-            return Err(UsbError::Layout(
-                "base Linux To Go `/EFI/BOOT/BOOTX64.EFI` is empty or truncated".into(),
-            ));
-        }
+        verify_esp_has_removable_bootx64(ReadOnlyFatSlice::new(
+            &mut aligned,
+            esp_byte_off,
+            esp_byte_len,
+        ))?;
     }
 
     // -------------------------------------------------------------------------
     // Step 3: Scrub Stale Base Backup GPT + Populate `GFLSEED` & `GFLCACHE`
     // -------------------------------------------------------------------------
     check_cancel(cancel_flag)?;
+    if old_alternate_lba >= raw_image_lbas || old_alternate_lba <= p2_old_last_lba {
+        return Err(UsbError::Layout(format!(
+            "base Linux To Go GPT alternate_lba ({old_alternate_lba}) is out of bounds (root ends at LBA {p2_old_last_lba}, raw image has {raw_image_lbas} LBAs)"
+        )));
+    }
     let wipe_start_lba = (p2_old_last_lba + 1).max(
         old_alternate_lba
             .saturating_sub(GPT_ENTRY_LBAS)
@@ -748,10 +738,15 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
         .max(old_alternate_lba.saturating_add(1))
         .min(gflseed_start_lba);
     if wipe_end_lba > wipe_start_lba {
-        let wipe_bytes = ((wipe_end_lba - wipe_start_lba) * LBA) as usize;
-        let zeros = vec![0u8; wipe_bytes];
+        let mut remaining = (wipe_end_lba - wipe_start_lba) * LBA;
+        let zeros = vec![0u8; STREAM_WRITE_CHUNK];
         aligned.seek(SeekFrom::Start(wipe_start_lba * LBA))?;
-        aligned.write_all(&zeros)?;
+        while remaining > 0 {
+            check_cancel(cancel_flag)?;
+            let n = remaining.min(zeros.len() as u64) as usize;
+            aligned.write_all(&zeros[..n])?;
+            remaining -= n as u64;
+        }
     }
 
     progress(WriteProgress {
@@ -1080,13 +1075,31 @@ fn validate_base_gpt_prefix_bytes(
         )));
     }
     let base_array_bytes = base_num_entries * base_entry_size;
-    if base_entries_lba != 2 || base_first_usable < 2 + GPT_ENTRY_LBAS {
+    let base_array_lbas = (base_array_bytes as u64).div_ceil(LBA);
+    if base_entries_lba < 2
+        || base_entries_lba.saturating_add(base_array_lbas) > base_first_usable
+        || base_first_usable < 2 + GPT_ENTRY_LBAS
+    {
         return Err(UsbError::Layout(format!(
             "unsupported base GPT primary entry layout (entries_lba={base_entries_lba}, first_usable={base_first_usable})"
         )));
     }
-    let arr_start = (base_entries_lba * LBA) as usize;
-    let base_entries_raw = &prefix[arr_start..arr_start + base_array_bytes];
+    let arr_start = usize::try_from(base_entries_lba.saturating_mul(LBA)).map_err(|_| {
+        UsbError::Layout(format!(
+            "base GPT entries_lba ({base_entries_lba}) out of range"
+        ))
+    })?;
+    let arr_end = arr_start
+        .checked_add(base_array_bytes)
+        .ok_or_else(|| UsbError::Layout("base GPT entry array offset overflow".into()))?;
+    if arr_end > prefix.len() {
+        return Err(UsbError::Layout(format!(
+            "base GPT primary entry array (LBAs {base_entries_lba}..{}) exceeds captured prefix ({} bytes)",
+            base_entries_lba + base_array_lbas,
+            prefix.len()
+        )));
+    }
+    let base_entries_raw = &prefix[arr_start..arr_end];
     if crc32fast::hash(base_entries_raw) != base_entries_crc {
         return Err(UsbError::Layout(
             "base Linux To Go GPT partition entry array CRC32 mismatch".into(),
@@ -1181,9 +1194,10 @@ fn verify_esp_has_removable_bootx64<T: fatfs::ReadWriteSeek>(esp_slice: T) -> Re
             )
         })?;
     let mut mz = [0u8; 2];
-    if loader.read_exact(&mut mz).is_err() {
+    if loader.read_exact(&mut mz).is_err() || &mz != b"MZ" {
         return Err(UsbError::Layout(
-            "base Linux To Go `/EFI/BOOT/BOOTX64.EFI` is empty or truncated".into(),
+            "base Linux To Go `/EFI/BOOT/BOOTX64.EFI` is empty, truncated, or lacks PE/COFF `MZ` header"
+                .into(),
         ));
     }
     Ok(())
@@ -2116,5 +2130,68 @@ mod tests {
         let verified_parts = verify_linux_togo_device(&mut ssd, odd_ssd_bytes, 4096, &seeds, false)
             .expect("post-flash To-Go verification must pass at exact physical disk length");
         assert_eq!(verified_parts.len(), 3);
+    }
+
+    #[test]
+    fn rejects_non_mz_bootx64_efi_and_malicious_old_alternate_lba() {
+        // 1. Corrupt BOOTX64.EFI magic (`MZ` -> `XX`) must fail both preflight and write!
+        let mut bad_efi_raw = build_synthetic_base_raw_image();
+        let needle = b"MZ\x90\x00_SIGNED_SHIM_X64";
+        let pos = bad_efi_raw
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .unwrap();
+        bad_efi_raw[pos] = b'X';
+        bad_efi_raw[pos + 1] = b'X';
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_efi_path = tmp.path().join("bad-efi.raw");
+        std::fs::write(&bad_efi_path, &bad_efi_raw).unwrap();
+        let pre_err = preflight_linux_togo_image(
+            &bad_efi_path,
+            &[],
+            &ToGoWriteOptions {
+                min_target_bytes: 256 * MIB,
+                ..ToGoWriteOptions::default()
+            },
+            Some(512 * MIB),
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            pre_err.to_string().contains("MZ"),
+            "expected MZ check failure, got: {pre_err}"
+        );
+
+        // 2. Malicious huge `old_alternate_lba` (with valid Primary GPT header CRC32) must be
+        //    rejected cleanly instead of causing an OOM wipe allocation!
+        let mut bad_alt_raw = build_synthetic_base_raw_image();
+        let huge_alt: u64 = 0x0000_0001_0000_0000;
+        bad_alt_raw[512 + 32..512 + 40].copy_from_slice(&huge_alt.to_le_bytes());
+        bad_alt_raw[512 + 16..512 + 20].fill(0);
+        let crc = crc32fast::hash(&bad_alt_raw[512..512 + 92]);
+        bad_alt_raw[512 + 16..512 + 20].copy_from_slice(&crc.to_le_bytes());
+
+        let mut ssd = SparseMemDisk::new(512 * MIB);
+        let err = write_linux_togo_from_reader(
+            &mut ssd,
+            512 * MIB,
+            4096,
+            &bad_alt_raw[..],
+            bad_alt_raw.len() as u64,
+            &[],
+            ToGoWriteOptions {
+                min_target_bytes: 256 * MIB,
+                ..ToGoWriteOptions::default()
+            },
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("alternate_lba"),
+            "expected out-of-bounds alternate_lba error, got: {err}"
+        );
     }
 }

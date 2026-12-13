@@ -133,6 +133,8 @@ export interface BenchmarkUsbRequest {
   expected_disk_serial?: string | null;
 }
 
+export type BenchmarkMethod = "raw_direct_write" | "mounted_file_direct_sync";
+
 export interface UsbSpeedBenchmarkReport {
   disk_id: string;
   size_bytes: number;
@@ -140,6 +142,7 @@ export interface UsbSpeedBenchmarkReport {
   iops_4k: number;
   samples_written: number;
   elapsed_ms: number;
+  benchmark_method?: BenchmarkMethod;
   is_usb_ssd_candidate: boolean;
   passes_capacity_gate: boolean;
   passes_speed_gate: boolean;
@@ -327,13 +330,22 @@ export interface CuratedPreset {
   flatpak_ids: string[];
 }
 
+export type CuratedInstaller =
+  | { kind: "apt"; packages: string[] }
+  | { kind: "dnf"; packages: string[]; needs_rpmfusion?: boolean }
+  | { kind: "direct_deb"; url: string; sha256?: string | null }
+  | { kind: "direct_rpm"; url: string; sha256?: string | null }
+  | { kind: "flatpak"; app_id: string }
+  | { kind: "pre_baked"; enables_gaming_ready?: boolean };
+
 export interface CuratedApp {
   id: string;
   name: string;
   category: string;
   regions: string[];
   description_i18n: Record<string, string>;
-  installers: Record<string, unknown>;
+  installers: Partial<Record<DistroFamily, CuratedInstaller>>;
+  immutable_installer?: CuratedInstaller | null;
 }
 
 export interface RemoteCatalog {
@@ -369,7 +381,14 @@ export interface PhysicalDisk {
   model: string;
   serial: string | null;
   size_bytes: number;
-  bus: "usb" | "sata" | "nvme" | "scsi" | "virtual" | { other: number };
+  bus:
+    | "usb"
+    | "thunderbolt"
+    | "sata"
+    | "nvme"
+    | "scsi"
+    | "virtual"
+    | { other: number };
   removable: boolean;
   is_system_disk: boolean;
   is_ssd_like?: boolean | null;

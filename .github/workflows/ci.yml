@@ -12,19 +12,56 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  rust-and-shell:
-    name: Rust Core, ShellCheck & Windows Cross-Check
+  build-gfl-agent:
+    name: Build Static Linux x86_64 musl `gfl-agent`
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static PIE musl `gfl-agent` binary
+        run: |
+          cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+          ls -lh target/x86_64-unknown-linux-musl/release-agent/gfl-agent
+          file target/x86_64-unknown-linux-musl/release-agent/gfl-agent | grep -qiE "statically linked|static-pie linked"
+
+      - name: Upload static `gfl-agent` artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: gfl-agent-linux-musl
+          path: target/x86_64-unknown-linux-musl/release-agent/gfl-agent
+          if-no-files-found: error
+
+  rust-and-shell:
+    name: Rust Core, FS/ISO Audits, Docker E2E & Windows Cross-Check
+    needs: [build-gfl-agent]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download prebuilt static `gfl-agent`
+        uses: actions/download-artifact@v8
+        with:
+          name: gfl-agent-linux-musl
+          path: gfl-agent-bin
+
+      - name: Export `GFL_AGENT_BIN`
+        run: |
+          chmod +x "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
+          echo "GFL_AGENT_BIN=${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent" >> "$GITHUB_ENV"
 
       - name: Install system verification & Linux Tauri v2 dev libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cpio dosfstools gcc-mingw-w64-x86-64 libayatana-appindicator3-dev \
+            cpio dosfstools exfatprogs gcc-mingw-w64-x86-64 libayatana-appindicator3-dev \
             librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev \
-            mtools patchelf pkg-config shellcheck
+            mtools patchelf pkg-config shellcheck xorriso
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -43,11 +80,13 @@ jobs:
       - name: Check Tauri backend Rust formatting
         run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
 
-      - name: Lint provisioning, QEMU & To-Go builder shell scripts
-        run: shellcheck crates/gfl-adapter/assets/*.sh tests/e2e-qemu/run.sh scripts/build-togo-image.sh
+      - name: Lint To-Go builder, QEMU & Docker E2E shell scripts
+        run: shellcheck scripts/build-togo-image.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
 
-      - name: Clippy workspace (Linux all-targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy workspace (Linux all-targets & maintainer-tools)
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p gfl-cli --features maintainer-tools --all-targets -- -D warnings
 
       - name: Clippy workspace (Windows GNU cross-target all-targets)
         run: cargo clippy --workspace --target x86_64-pc-windows-gnu --all-targets -- -D warnings
@@ -63,21 +102,39 @@ jobs:
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
-      - name: Run full Rust test suite (Linux workspace + Tauri v2 backend)
+      - name: Run full Rust test suite (Linux workspace + maintainer-tools + Tauri v2 backend)
+        env:
+          CI: "true"
         run: |
           set -o pipefail
           if ! CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
-             SUMMARY=$(grep -E "FAILED|panicked at|assertion|error\[" -C 2 "$RUNNER_TEMP/cargo-test.log" | tail -n 30 | tr '\n' '; ')
+            SUMMARY=$(grep -E "FAILED|panicked at|assertion|error\[" -C 2 "$RUNNER_TEMP/cargo-test.log" | tail -n 30 | tr '\n' '; ')
             echo "::error title=cargo test failed::${SUMMARY}"
             exit 101
           fi
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
+          cargo test -p gfl-cli --features maintainer-tools
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Run real Ubuntu 24.04 + Fedora 41 Docker E2E `gfl-agent` suite
+        run: ./tests/e2e-docker/run-agent-tests.sh
 
   qemu-uefi-secure-boot:
-    name: QEMU + OVMF Microsoft UEFI Secure Boot Smoke
+    name: QEMU + OVMF Microsoft UEFI Secure Boot (FAT32 & Dual ISO9660)
+    needs: [build-gfl-agent]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Download prebuilt static `gfl-agent`
+        uses: actions/download-artifact@v8
+        with:
+          name: gfl-agent-linux-musl
+          path: gfl-agent-bin
+
+      - name: Export `GFL_AGENT_BIN`
+        run: |
+          chmod +x "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
+          echo "GFL_AGENT_BIN=${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent" >> "$GITHUB_ENV"
 
       - name: Install QEMU, OVMF Secure Boot firmware & Microsoft-signed shim/GRUB
         run: |
@@ -89,11 +146,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Boot pure-Rust GPT+FAT32 UEFI USB image under OVMF Microsoft Secure Boot
+      - name: Boot SingleFat32 & DualEspIso9660 UEFI USB images under OVMF Microsoft Secure Boot
         run: cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 
   frontend:
-    name: Desktop Wizard Frontend (TypeScript + Vite)
+    name: Desktop Workbench & Web Recipe Studio (TypeScript + Vitest + Vite)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -123,17 +180,37 @@ jobs:
       - name: Typecheck frontend
         run: npm run typecheck
 
-      - name: Run frontend unit tests
+      - name: Run frontend unit, cross-stack parity & UI/A11y tests
         run: npm test
 
-      - name: Build production frontend bundle
-        run: npm run build
+      - name: Build Desktop bundle & assert zero mock/web bridge leakage
+        run: |
+          npm run build:desktop
+          if grep -riE "mockBridge|web-recipe-studio|ipcBridge\.web" dist/; then
+            echo "::error::Desktop production bundle contains forbidden web/mock bridge code!"
+            exit 1
+          fi
+
+      - name: Build Web Recipe Studio bundle
+        run: npm run build:web
 
   desktop-macos-check:
     name: Tauri v2 Desktop & macOS USB Engine (Apple Silicon)
+    needs: [build-gfl-agent]
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Download prebuilt static `gfl-agent`
+        uses: actions/download-artifact@v8
+        with:
+          name: gfl-agent-linux-musl
+          path: gfl-agent-bin
+
+      - name: Export `GFL_AGENT_BIN`
+        run: |
+          chmod +x "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
+          echo "GFL_AGENT_BIN=${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -165,9 +242,9 @@ jobs:
             sleep 5
           done
 
-      - name: Build frontend dist for Tauri asset embedding
+      - name: Build desktop frontend dist for Tauri asset embedding
         working-directory: apps/desktop/web
-        run: npm run build
+        run: npm run build:desktop
 
       - name: Clippy workspace on macOS (all-targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
@@ -189,9 +266,22 @@ jobs:
 
   desktop-windows-check:
     name: Tauri v2 Desktop & Win32 Engine (Windows MSVC)
+    needs: [build-gfl-agent]
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Download prebuilt static `gfl-agent`
+        uses: actions/download-artifact@v8
+        with:
+          name: gfl-agent-linux-musl
+          path: gfl-agent-bin
+
+      - name: Export `GFL_AGENT_BIN`
+        shell: pwsh
+        run: |
+          $agentPath = Join-Path $env:GITHUB_WORKSPACE "gfl-agent-bin\gfl-agent"
+          "GFL_AGENT_BIN=$agentPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -224,9 +314,9 @@ jobs:
             sleep 5
           done
 
-      - name: Build frontend dist for Tauri asset embedding
+      - name: Build desktop frontend dist for Tauri asset embedding
         working-directory: apps/desktop/web
-        run: npm run build
+        run: npm run build:desktop
 
       - name: Clippy workspace on Windows (all-targets)
         run: cargo clippy --workspace --all-targets -- -D warnings

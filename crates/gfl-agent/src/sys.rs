@@ -1,0 +1,946 @@
+//! Low-level OS, filesystem, PCI/UEFI hardware probes, network probes, and RAII mount guards.
+
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use gfl_schema::{DistroFamily, TargetPlanMeta, TargetPlanSecrets};
+use sha2::{Digest, Sha256};
+
+pub const DEFAULT_LIB_DIR: &str = "/usr/local/lib/goforlinux";
+pub const DEFAULT_STATE_DIR: &str = "/var/lib/goforlinux";
+pub const DEFAULT_LOG_PATH: &str = "/var/log/goforlinux.log";
+pub const PLAN_META_FILENAME: &str = "plan-meta.json";
+pub const PLAN_SECRETS_FILENAME: &str = "plan-secrets.json";
+
+/// Runtime path configuration (supports chroot / sandboxed `--root-prefix` for unit & Docker tests).
+#[derive(Debug, Clone)]
+pub struct AgentPaths {
+    pub root_prefix: PathBuf,
+    pub lib_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub log_path: PathBuf,
+}
+
+impl AgentPaths {
+    pub fn resolve(
+        root_prefix: Option<PathBuf>,
+        plan_dir: Option<PathBuf>,
+        state_dir: Option<PathBuf>,
+    ) -> Self {
+        let root = root_prefix.unwrap_or_default();
+        let lib_dir = plan_dir.unwrap_or_else(|| join_root(&root, DEFAULT_LIB_DIR));
+        let state_dir = state_dir.unwrap_or_else(|| join_root(&root, DEFAULT_STATE_DIR));
+        let log_path = join_root(&root, DEFAULT_LOG_PATH);
+        Self {
+            root_prefix: root,
+            lib_dir,
+            state_dir,
+            log_path,
+        }
+    }
+
+    pub fn is_sandboxed(&self) -> bool {
+        !self.root_prefix.as_os_str().is_empty()
+    }
+
+    pub fn root_path(&self, abs: &str) -> PathBuf {
+        join_root(&self.root_prefix, abs)
+    }
+
+    pub fn plan_meta_path(&self) -> PathBuf {
+        self.lib_dir.join(PLAN_META_FILENAME)
+    }
+
+    pub fn plan_secrets_path(&self) -> PathBuf {
+        self.lib_dir.join(PLAN_SECRETS_FILENAME)
+    }
+
+    pub fn load_meta(&self) -> io::Result<TargetPlanMeta> {
+        let raw = fs::read_to_string(self.plan_meta_path())?;
+        serde_json::from_str(&raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid {}: {e}", self.plan_meta_path().display()),
+            )
+        })
+    }
+
+    pub fn load_secrets_optional(&self) -> io::Result<TargetPlanSecrets> {
+        let p = self.plan_secrets_path();
+        if !p.exists() {
+            return Ok(TargetPlanSecrets::default());
+        }
+        let raw = fs::read_to_string(&p)?;
+        serde_json::from_str(&raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid {}: {e}", p.display()),
+            )
+        })
+    }
+
+    pub fn log(&self, msg: &str) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let line = format!("[{secs}] [gfl-agent] {msg}\n");
+        if let Some(parent) = self.log_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.log_path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+        let _ = io::stderr().write_all(line.as_bytes());
+    }
+
+    pub fn progress(&self, msg: &str) {
+        self.log(msg);
+        if !self.is_sandboxed()
+            && command_exists("plymouth")
+            && Command::new("plymouth")
+                .arg("--ping")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            let _ = Command::new("plymouth")
+                .args(["display-message", &format!("--text=GoForLinux: {msg}")])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+    pub fn mark_done(&self, name: &str) {
+        let _ = fs::create_dir_all(&self.state_dir);
+        let _ = fs::write(self.state_dir.join(format!("{name}.done")), b"");
+    }
+
+    pub fn is_done(&self, name: &str) -> bool {
+        self.state_dir.join(format!("{name}.done")).exists()
+    }
+
+    pub fn record_failure(&self, item: &str) {
+        let _ = fs::create_dir_all(&self.state_dir);
+        let path = self.state_dir.join("failed");
+        let mut set = read_lines_set(&path);
+        set.insert(item.to_string());
+        let _ = write_lines_set(&path, &set);
+        self.log(&format!("FAILED: {item}"));
+    }
+
+    pub fn clear_failure(&self, item: &str) {
+        let path = self.state_dir.join("failed");
+        if !path.exists() {
+            return;
+        }
+        let mut set = read_lines_set(&path);
+        if set.remove(item) {
+            let _ = write_lines_set(&path, &set);
+        }
+    }
+
+    pub fn failures(&self) -> Vec<String> {
+        read_lines_set(&self.state_dir.join("failed"))
+            .into_iter()
+            .collect()
+    }
+
+    pub fn has_failures(&self) -> bool {
+        !self.failures().is_empty()
+    }
+}
+
+pub fn join_root(root: &Path, abs: &str) -> PathBuf {
+    if root.as_os_str().is_empty() {
+        PathBuf::from(abs)
+    } else {
+        root.join(abs.trim_start_matches('/'))
+    }
+}
+
+fn read_lines_set(path: &Path) -> BTreeSet<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn write_lines_set(path: &Path, items: &BTreeSet<String>) -> io::Result<()> {
+    let mut body = String::new();
+    for item in items {
+        body.push_str(item);
+        body.push('\n');
+    }
+    write_file_mode(path, body.as_bytes(), 0o644)
+}
+
+/// Write `data` atomically (temp file + rename) with explicit POSIX permissions (no race window
+/// where a `0600` secret file briefly inherits a permissive umask).
+pub fn write_file_mode(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("gfl-tmp-{}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        fs::write(&tmp, data)?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Read effective UID from `/proc/self/status` (pure Rust, zero libc dependency).
+pub fn current_euid() -> u32 {
+    if let Ok(raw) = fs::read_to_string("/proc/self/status") {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut parts = rest.split_whitespace();
+                let _real = parts.next();
+                if let Some(eff) = parts.next()
+                    && let Ok(v) = eff.parse::<u32>()
+                {
+                    return v;
+                }
+            }
+        }
+    }
+    u32::MAX
+}
+
+pub fn current_uid_gid() -> (u32, u32) {
+    let mut uid = u32::MAX;
+    let mut gid = u32::MAX;
+    if let Ok(raw) = fs::read_to_string("/proc/self/status") {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:")
+                && let Some(first) = rest.split_whitespace().next()
+                && let Ok(v) = first.parse::<u32>()
+            {
+                uid = v;
+            } else if let Some(rest) = line.strip_prefix("Gid:")
+                && let Some(first) = rest.split_whitespace().next()
+                && let Ok(v) = first.parse::<u32>()
+            {
+                gid = v;
+            }
+        }
+    }
+    (uid, gid)
+}
+
+pub fn command_exists(bin: &str) -> bool {
+    if bin.contains('/') {
+        return Path::new(bin).is_file();
+    }
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_env) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&cand)
+                    && (meta.permissions().mode() & 0o111) != 0
+                {
+                    return true;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect whether we are currently running inside an installer chroot (`curtin in-target` / Anaconda `%post`).
+pub fn is_in_chroot() -> bool {
+    let detect_virt = command_exists("systemd-detect-virt")
+        && Command::new("systemd-detect-virt")
+            .arg("--chroot")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+    #[cfg(unix)]
+    {
+        if detect_virt {
+            return true;
+        }
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(root_m), Ok(init_m)) = (fs::metadata("/"), fs::metadata("/proc/1/root/."))
+            && (root_m.dev() != init_m.dev() || root_m.ino() != init_m.ino())
+        {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        detect_virt
+    }
+}
+
+/// Look up `(uid, gid, home_dir)` for `username` from `<root>/etc/passwd`.
+pub fn lookup_passwd_user(root_prefix: &Path, username: &str) -> Option<(u32, u32, PathBuf)> {
+    let raw = fs::read_to_string(join_root(root_prefix, "/etc/passwd")).ok()?;
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split(':').collect();
+        if fields.len() >= 6 && fields[0] == username {
+            let uid = fields[2].parse::<u32>().ok()?;
+            let gid = fields[3].parse::<u32>().ok()?;
+            let home = if root_prefix.as_os_str().is_empty() {
+                PathBuf::from(fields[5])
+            } else {
+                join_root(root_prefix, fields[5])
+            };
+            return Some((uid, gid, home));
+        }
+    }
+    None
+}
+
+/// Recursively chown a path inside the target root to `(uid, gid)` when running as root.
+pub fn chown_recursive_if_root(path: &Path, uid: u32, gid: u32) {
+    #[cfg(unix)]
+    {
+        if current_euid() != 0 {
+            return;
+        }
+        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
+        if path.is_dir()
+            && let Ok(entries) = fs::read_dir(path)
+        {
+            for entry in entries.flatten() {
+                chown_recursive_if_root(&entry.path(), uid, gid);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, uid, gid);
+    }
+}
+
+/// Write a file into `/etc/skel/<rel>` and `<home>/<rel>` with proper ownership.
+pub fn write_user_file(
+    paths: &AgentPaths,
+    username: &str,
+    rel_path: &str,
+    content: &str,
+) -> io::Result<()> {
+    let rel = rel_path.trim_start_matches('/');
+    if rel.is_empty() || rel.contains("..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsafe user relative path `{rel_path}`"),
+        ));
+    }
+    let skel_dst = paths.root_path(&format!("/etc/skel/{rel}"));
+    write_file_mode(&skel_dst, format!("{content}\n").as_bytes(), 0o644)?;
+
+    if let Some((uid, gid, home)) = lookup_passwd_user(&paths.root_prefix, username)
+        && home.is_dir()
+    {
+        let dst = home.join(rel);
+        write_file_mode(&dst, format!("{content}\n").as_bytes(), 0o644)?;
+        if let Some(top) = rel.split('/').next() {
+            chown_recursive_if_root(&home.join(top), uid, gid);
+        }
+    }
+    Ok(())
+}
+
+/// Safely resolve a user's localized Desktop directory without sourcing `user-dirs.dirs` as shell.
+pub fn resolve_user_desktop_dir(home: &Path) -> PathBuf {
+    let dirs_file = home.join(".config/user-dirs.dirs");
+    if let Ok(raw) = fs::read_to_string(&dirs_file) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("XDG_DESKTOP_DIR=\"$HOME/")
+                && let Some(rel) = rest.strip_suffix('"')
+                && !rel.is_empty()
+                && !rel.contains("..")
+                && !rel.starts_with('/')
+            {
+                return home.join(rel);
+            }
+        }
+    }
+    home.join("Desktop")
+}
+
+/// Run an external command, appending stdout+stderr to `paths.log_path`, returning exit status.
+pub fn run_logged(paths: &AgentPaths, program: &str, args: &[&str], env: &[(&str, &str)]) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for &(k, v) in env {
+        cmd.env(k, v);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            append_output_to_log(paths, program, args, &out);
+            out.status.success()
+        }
+        Err(e) => {
+            paths.log(&format!("spawn failed: {program} {args:?}: {e}"));
+            false
+        }
+    }
+}
+
+pub fn run_logged_capture(
+    paths: &AgentPaths,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Option<Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for &(k, v) in env {
+        cmd.env(k, v);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            append_output_to_log(paths, program, args, &out);
+            Some(out)
+        }
+        Err(e) => {
+            paths.log(&format!("spawn failed: {program} {args:?}: {e}"));
+            None
+        }
+    }
+}
+
+fn append_output_to_log(paths: &AgentPaths, program: &str, args: &[&str], out: &Output) {
+    if let Some(parent) = paths.log_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&paths.log_path)
+    {
+        let _ = writeln!(f, "$ {program} {}", args.join(" "));
+        if !out.stdout.is_empty() {
+            let _ = f.write_all(&out.stdout);
+        }
+        if !out.stderr.is_empty() {
+            let _ = f.write_all(&out.stderr);
+        }
+    }
+}
+
+pub fn proxy_env_pairs(secrets: &TargetPlanSecrets) -> Vec<(&'static str, String)> {
+    let mut envs = Vec::new();
+    if let Some(ref http) = secrets.proxy_http
+        && !http.is_empty()
+    {
+        envs.push(("http_proxy", http.clone()));
+        envs.push(("HTTP_PROXY", http.clone()));
+    }
+    if let Some(ref https) = secrets.proxy_https
+        && !https.is_empty()
+    {
+        envs.push(("https_proxy", https.clone()));
+        envs.push(("HTTPS_PROXY", https.clone()));
+    }
+    if !envs.is_empty() && !secrets.no_proxy.is_empty() {
+        envs.push(("no_proxy", secrets.no_proxy.clone()));
+        envs.push(("NO_PROXY", secrets.no_proxy.clone()));
+    }
+    envs
+}
+
+/// Detect HTML captive-portal login/interception bodies cleanly in pure Rust.
+pub fn is_html_snippet(bytes: &[u8]) -> bool {
+    let trimmed_bom = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = String::from_utf8_lossy(trimmed_bom);
+    let lower = text.trim_start().to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<!doctype\thtml")
+}
+
+/// Probe a URL via `curl` or `wget` with strict timeouts, rejecting HTML captive portals.
+pub fn probe_url(url: &str, secrets: &TargetPlanSecrets) -> bool {
+    let envs = proxy_env_pairs(secrets);
+    let run_probe = |bin: &str, args: &[&str]| -> Option<Vec<u8>> {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        for (k, v) in &envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().ok()?;
+        let code = out.status.code().unwrap_or(1);
+        let ok_status =
+            out.status.success() || ((code == 23 || code == 141) && !out.stdout.is_empty());
+        if ok_status && !out.stdout.is_empty() {
+            Some(out.stdout)
+        } else {
+            None
+        }
+    };
+
+    if command_exists("curl") {
+        let sample = run_probe(
+            "curl",
+            &[
+                "-g",
+                "-fsSL",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "12",
+                "-r",
+                "0-255",
+                url,
+            ],
+        )
+        .or_else(|| {
+            run_probe(
+                "curl",
+                &[
+                    "-g",
+                    "-fsSL",
+                    "--connect-timeout",
+                    "5",
+                    "--max-time",
+                    "12",
+                    url,
+                ],
+            )
+        });
+        return match sample {
+            Some(bytes) => !is_html_snippet(&bytes[..bytes.len().min(512)]),
+            None => false,
+        };
+    }
+    if command_exists("wget") {
+        let sample = run_probe("wget", &["-q", "--tries=1", "--timeout=10", "-O", "-", url]);
+        return match sample {
+            Some(bytes) => !is_html_snippet(&bytes[..bytes.len().min(512)]),
+            None => false,
+        };
+    }
+    false
+}
+
+/// Check real internet reachability (rejecting captive portals).
+///
+/// **P0 Fix**: Skips `nm-online` when inside an installer chroot (`curtin in-target` / Anaconda `%post`),
+/// because chroot has no running NetworkManager D-Bus socket and `nm-online` would falsely fail!
+pub fn wait_network(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    secrets: &TargetPlanSecrets,
+    timeout_secs: u32,
+) -> bool {
+    if !paths.is_sandboxed() && !is_in_chroot() && command_exists("nm-online") {
+        let ok = Command::new("nm-online")
+            .args(["-q", "-t", &timeout_secs.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return false;
+        }
+    }
+    if !command_exists("curl") && !command_exists("wget") {
+        return true;
+    }
+    // Probe primary package repo metadata or Flathub summary.idx.
+    if let Some(m) = meta.pkg_mirrors.first() {
+        let base = m.trim_end_matches('/');
+        let probe = match meta.family {
+            DistroFamily::Ubuntu => meta
+                .ubuntu_codename
+                .as_deref()
+                .map(|c| format!("{base}/dists/{c}/InRelease")),
+            DistroFamily::Fedora => Some(format!(
+                "{base}/releases/{}/Everything/x86_64/os/repodata/repomd.xml",
+                meta.fedora_version
+            )),
+        };
+        if let Some(url) = probe
+            && probe_url(&url, secrets)
+        {
+            return true;
+        }
+    }
+    if let Some(fh) = meta.flathub_mirrors.first() {
+        let url = format!("{}/summary.idx", fh.trim_end_matches('/'));
+        if probe_url(&url, secrets) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Download `url` to `dest`, enforcing low-speed abort, optional SHA-256, and `.deb`/`.rpm` magic.
+pub fn download_verified_file(
+    paths: &AgentPaths,
+    url: &str,
+    dest: &Path,
+    expected_sha256: Option<&str>,
+    secrets: &TargetPlanSecrets,
+) -> bool {
+    let envs = proxy_env_pairs(secrets);
+    let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let dest_s = dest.to_string_lossy().into_owned();
+    let ok = if command_exists("curl") {
+        run_logged(
+            paths,
+            "curl",
+            &[
+                "-g",
+                "-fL",
+                "--retry",
+                "2",
+                "--connect-timeout",
+                "10",
+                "--speed-limit",
+                "30720",
+                "--speed-time",
+                "20",
+                "-o",
+                &dest_s,
+                url,
+            ],
+            &env_refs,
+        )
+    } else if command_exists("wget") {
+        run_logged(
+            paths,
+            "wget",
+            &["-q", "--tries=2", "--timeout=20", "-O", &dest_s, url],
+            &env_refs,
+        )
+    } else {
+        paths.log("neither curl nor wget available for download");
+        false
+    };
+    if !ok {
+        let _ = fs::remove_file(dest);
+        return false;
+    }
+    if !verify_package_file(paths, dest, expected_sha256) {
+        let _ = fs::remove_file(dest);
+        return false;
+    }
+    true
+}
+
+/// Verify binary magic bytes (`.deb` = `!<arch>\n`, `.rpm` = `ed ab ee db`) + optional SHA-256.
+pub fn verify_package_file(paths: &AgentPaths, path: &Path, expected_sha256: Option<&str>) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 8];
+    let n = f.read(&mut head).unwrap_or(0);
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("deb") && (n < 7 || &head[..7] != b"!<arch>") {
+            paths.log(&format!("invalid .deb magic bytes in {}", path.display()));
+            return false;
+        }
+        if ext.eq_ignore_ascii_case("rpm") && (n < 4 || head[..4] != [0xED, 0xAB, 0xEE, 0xDB]) {
+            paths.log(&format!("invalid .rpm magic bytes in {}", path.display()));
+            return false;
+        }
+    }
+    if let Some(exp) = expected_sha256.filter(|s| !s.is_empty()) {
+        let Ok(actual) = sha256_file_hex(path) else {
+            return false;
+        };
+        if !actual.eq_ignore_ascii_case(exp) {
+            paths.log(&format!(
+                "SHA-256 mismatch for {}: expected {}, got {actual}",
+                path.display(),
+                exp.to_ascii_lowercase()
+            ));
+            return false;
+        }
+    }
+    true
+}
+
+pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
+    let mut f = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// PCI GPU device record discovered directly from `/sys/bus/pci/devices/*` (zero `lspci | grep` SIGPIPE).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct PciGpuInfo {
+    pub bdf: String,
+    pub class: String,
+    pub vendor: String,
+    pub device: String,
+    pub driver: String,
+    #[serde(skip_serializing)]
+    pub vendor_label: String,
+}
+
+pub fn pci_vendor_label(vendor: &str) -> &'static str {
+    match vendor {
+        "0x10de" => "NVIDIA",
+        "0x1002" => "AMD/ATI",
+        "0x8086" => "Intel",
+        "0x1af4" => "VirtIO",
+        "0x1234" => "QEMU",
+        "0x15ad" => "VMware",
+        _ => "PCI",
+    }
+}
+
+pub fn detect_pci_gpus(sys_pci_dir: &Path) -> Vec<PciGpuInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(sys_pci_dir) else {
+        return out;
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dev_dir in dirs {
+        let Ok(cls_raw) = fs::read_to_string(dev_dir.join("class")) else {
+            continue;
+        };
+        let cls = cls_raw.trim().to_ascii_lowercase();
+        // 0x0300xx = VGA controller, 0x0302xx = 3D controller (Optimus dGPU)
+        if !cls.starts_with("0x0300") && !cls.starts_with("0x0302") {
+            continue;
+        }
+        let bdf = dev_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let vendor = fs::read_to_string(dev_dir.join("vendor"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let device = fs::read_to_string(dev_dir.join("device"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let driver = fs::read_link(dev_dir.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unbound".to_string());
+        let vendor_label = pci_vendor_label(&vendor).to_string();
+        out.push(PciGpuInfo {
+            bdf,
+            class: cls,
+            vendor,
+            device,
+            driver,
+            vendor_label,
+        });
+    }
+    out
+}
+
+pub fn has_pci_vendor(sys_pci_dir: &Path, vendor_hex: &str) -> bool {
+    detect_pci_gpus(sys_pci_dir)
+        .iter()
+        .any(|g| g.vendor.eq_ignore_ascii_case(vendor_hex))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureBootState {
+    Enabled,
+    Disabled,
+    LegacyBios,
+    Unknown,
+}
+
+impl SecureBootState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Disabled => "disabled",
+            Self::LegacyBios => "legacy_bios",
+            Self::Unknown => "uefi_unknown_sb",
+        }
+    }
+}
+
+pub fn detect_secure_boot(sys_efi_dir: &Path) -> SecureBootState {
+    let sb_var = sys_efi_dir.join("efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c");
+    if let Ok(bytes) = fs::read(&sb_var)
+        && bytes.len() >= 5
+    {
+        return match bytes[4] {
+            1 => SecureBootState::Enabled,
+            0 => SecureBootState::Disabled,
+            _ => SecureBootState::Unknown,
+        };
+    }
+    if command_exists("mokutil")
+        && let Ok(out) = Command::new("mokutil").arg("--sb-state").output()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+        if txt.contains("secureboot disabled")
+            || txt.contains("doesn't support secure boot")
+            || txt.contains("does not support secure boot")
+        {
+            return SecureBootState::Disabled;
+        }
+        if txt.contains("secureboot enabled") {
+            return SecureBootState::Enabled;
+        }
+    }
+    if !is_in_chroot() {
+        if !sys_efi_dir.is_dir() {
+            return SecureBootState::LegacyBios;
+        }
+        let efivars = sys_efi_dir.join("efivars");
+        if efivars.is_dir()
+            && !sb_var.exists()
+            && fs::read_dir(&efivars)
+                .ok()
+                .is_some_and(|mut it| it.next().is_some())
+        {
+            return SecureBootState::Disabled;
+        }
+    }
+    SecureBootState::Unknown
+}
+
+/// RAII guard for `/run/gfl-offline-cache` mounts: guarantees `umount` + `rmdir` on Drop!
+pub struct OfflineCacheGuard {
+    pub dir: PathBuf,
+    mounted_by_us: bool,
+}
+
+impl OfflineCacheGuard {
+    pub fn locate_or_mount(paths: &AgentPaths) -> Option<Self> {
+        let candidates = [
+            paths.root_path("/run/gfl-offline-cache"),
+            PathBuf::from("/cdrom/gfl/cache"),
+            PathBuf::from("/hd-media/gfl/cache"),
+            PathBuf::from("/media/gfl/cache"),
+            PathBuf::from("/run/initramfs/live/gfl/cache"),
+            PathBuf::from("/run/install/repo/gfl/cache"),
+            PathBuf::from("/run/install/source/gfl/cache"),
+            PathBuf::from("/isodevice/gfl/cache"),
+        ];
+        for cand in candidates {
+            if is_valid_offline_cache_dir(&cand) {
+                return Some(Self {
+                    dir: cand,
+                    mounted_by_us: false,
+                });
+            }
+        }
+        if paths.is_sandboxed() {
+            return None;
+        }
+        let dev = find_block_by_label("GFLCACHE")?;
+        let mp = PathBuf::from("/run/gfl-offline-cache");
+        let _ = fs::create_dir_all(&mp);
+        let ok = Command::new("mount")
+            .args([
+                "-o",
+                "ro,nosuid,nodev,noexec",
+                &dev.to_string_lossy(),
+                &mp.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && is_valid_offline_cache_dir(&mp) {
+            Some(Self {
+                dir: mp,
+                mounted_by_us: true,
+            })
+        } else {
+            if ok {
+                let _ = Command::new("umount").arg(&mp).status();
+            }
+            let _ = fs::remove_dir(&mp);
+            None
+        }
+    }
+}
+
+impl Drop for OfflineCacheGuard {
+    fn drop(&mut self) {
+        if self.mounted_by_us {
+            let _ = Command::new("umount")
+                .arg(&self.dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = fs::remove_dir(&self.dir);
+        }
+    }
+}
+
+pub fn is_valid_offline_cache_dir(dir: &Path) -> bool {
+    dir.join("direct").is_dir()
+        || dir.join(".ostree/repo/summary.idx").is_file()
+        || dir.join("gfl-cache-manifest.json").is_file()
+}
+
+pub fn find_block_by_label(label: &str) -> Option<PathBuf> {
+    for variant in [label.to_string(), label.to_ascii_lowercase()] {
+        let p = Path::new("/dev/disk/by-label").join(&variant);
+        if p.exists() {
+            return Some(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    if command_exists("blkid")
+        && let Ok(out) = Command::new("blkid").args(["-L", label]).output()
+        && out.status.success()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return Some(PathBuf::from(s));
+        }
+    }
+    None
+}

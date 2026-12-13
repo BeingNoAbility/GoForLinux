@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -31,7 +31,6 @@ import {
   X,
 } from "lucide-react";
 import { UI_LANG_LABELS, type UiLang } from "../i18n";
-import type { Dictionary } from "../i18n/en";
 import {
   DESKTOP_DOWNLOAD_OS_ORDER,
   getReleaseDownloadProfile,
@@ -48,11 +47,12 @@ import {
   useEnvironment,
   useIntentConfig,
 } from "../state/wizardStore";
-import type { PipelineEvent } from "../types/gfl";
 import { PayloadPreviewModal } from "./PayloadPreviewModal";
 import { RecipeModal, copyTextToClipboard } from "./RecipeModal";
+import { Modal } from "./ui/Modal";
+import { summarizePipelineProgress } from "../stores/pipelineProgress";
 
-const SECTION_LIST: WorkbenchSection[] = [
+const DESKTOP_SECTION_LIST: WorkbenchSection[] = [
   "system",
   "account",
   "network",
@@ -60,99 +60,13 @@ const SECTION_LIST: WorkbenchSection[] = [
   "flash",
 ];
 
+const WEB_SECTION_LIST: WorkbenchSection[] = ["system", "apps", "flash"];
+
 const UI_LANG_ORDER: UiLang[] = ["en", "zh-CN", "ja-JP", "ko-KR"];
 
 function nextUiLang(cur: UiLang): UiLang {
   const idx = UI_LANG_ORDER.indexOf(cur);
   return UI_LANG_ORDER[(idx + 1) % UI_LANG_ORDER.length] ?? "en";
-}
-
-function formatEta(secs: number): string {
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  return `${String(mins).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
-}
-
-function formatThroughputTelemetry(
-  speedBps?: number | null,
-  etaSecs?: number | null,
-): string | null {
-  const parts: string[] = [];
-  if (speedBps && speedBps > 0) {
-    parts.push(`${(speedBps / (1024 * 1024)).toFixed(1)} MB/s`);
-  }
-  if (etaSecs !== null && etaSecs !== undefined && etaSecs >= 0) {
-    parts.push(`ETA ${formatEta(etaSecs)}`);
-  }
-  return parts.length > 0 ? parts.join(" · ") : null;
-}
-
-function summarizePipelineProgress(
-  events: PipelineEvent[],
-  t: Dictionary,
-): { label: string; pct: number; telemetry: string | null } | null {
-  const last = events[events.length - 1];
-  if (!last) return null;
-  const p = t.step4.phases;
-  switch (last.phase) {
-    case "generating_payload":
-      return { label: p.generatingPayload, pct: 8, telemetry: null };
-    case "resolving_checksum":
-      return { label: p.resolvingChecksum, pct: 12, telemetry: null };
-    case "downloading_iso": {
-      const pct =
-        last.total_bytes > 0
-          ? Math.min(
-              60,
-              Math.round((last.downloaded_bytes / last.total_bytes) * 48) + 12,
-            )
-          : 28;
-      return {
-        label: p.downloadingIso.replace(/[:：]\s*$/, ""),
-        pct,
-        telemetry: formatThroughputTelemetry(last.speed_bps, last.eta_secs),
-      };
-    }
-    case "downloading_offline_packages": {
-      const ratio =
-        last.item_total > 0 ? last.item_index / last.item_total : 0.5;
-      const pct = Math.min(75, Math.round(ratio * 12) + 63);
-      return {
-        label: `${p.downloadingOfflinePackages} (${last.item_index}/${Math.max(1, last.item_total)})`,
-        pct,
-        telemetry: last.label || null,
-      };
-    }
-    case "mirror_switched":
-      return { label: p.mirrorSwitched, pct: 30, telemetry: null };
-    case "verifying_checksum":
-      return { label: p.verifyingChecksum, pct: 61, telemetry: null };
-    case "checksum_verified":
-      return { label: p.checksumVerified, pct: 63, telemetry: null };
-    case "formatting_usb":
-      return {
-        label: p.formattingUsb.replace(/[:：]\s*$/, ""),
-        pct: 77,
-        telemetry: null,
-      };
-    case "writing_files": {
-      const pct =
-        last.bytes_total > 0
-          ? Math.min(
-              99,
-              Math.round((last.bytes_done / last.bytes_total) * 22) + 77,
-            )
-          : 88;
-      return {
-        label: `${p.writingFiles} ${last.current_file || "grub.cfg"}`,
-        pct,
-        telemetry: formatThroughputTelemetry(last.speed_bps, last.eta_secs),
-      };
-    }
-    case "completed":
-      return { label: t.step4.doneTitle, pct: 100, telemetry: null };
-  }
 }
 
 function SidebarBuildDockCard({
@@ -165,7 +79,7 @@ function SidebarBuildDockCard({
   const { isTauri, t } = useEnvironment();
   const { section, setSection, readiness, safetyMode, output } =
     useIntentConfig();
-  const { building, restoringUsb, pipelineEvents, buildResult } =
+  const { building, restoringUsb, pipelineEvents, maxProgressPct, buildResult } =
     useBuildPipeline();
 
   const handleGoFlash = () => {
@@ -174,7 +88,7 @@ function SidebarBuildDockCard({
   };
 
   if (building || restoringUsb) {
-    const info = summarizePipelineProgress(pipelineEvents, t);
+    const info = summarizePipelineProgress(pipelineEvents, t, maxProgressPct);
     const pct = restoringUsb ? 55 : (info?.pct ?? 18);
     const label = restoringUsb
       ? t.usbRestore.restoring
@@ -187,7 +101,7 @@ function SidebarBuildDockCard({
           onClick={handleGoFlash}
           title={`${label} (${pct}%)`}
           aria-label={`${label} (${pct}%)`}
-          className="w-10 h-10 mx-auto rounded-md bg-surface-2 hover:bg-[#1e2229] border border-emerald-500/40 flex flex-col items-center justify-center gap-0.5 text-emerald-300 transition cursor-pointer"
+          className="w-10 h-10 mx-auto rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/40 flex flex-col items-center justify-center gap-0.5 text-emerald-300 transition cursor-pointer"
         >
           <Loader2 className="w-4 h-4 animate-spin" />
           <span className="text-[9px] font-mono tabular-nums leading-none">
@@ -201,7 +115,7 @@ function SidebarBuildDockCard({
       <button
         type="button"
         onClick={handleGoFlash}
-        className="w-full text-left rounded-md bg-surface-2 hover:bg-[#1e2229] border border-emerald-500/40 p-2.5 space-y-1.5 transition cursor-pointer"
+        className="w-full text-left rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/40 p-2.5 space-y-1.5 transition cursor-pointer"
       >
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium text-emerald-300 truncate">
@@ -274,7 +188,7 @@ function SidebarBuildDockCard({
             ? "bg-rose-500 hover:bg-rose-400 text-white"
             : readiness.canBuild
               ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
-              : "bg-surface-2 hover:bg-[#1e2229] border border-white/[0.1] text-zinc-100"
+              : "bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-zinc-100"
         }`}
       >
         <Rocket className="w-4 h-4" />
@@ -296,7 +210,7 @@ function SidebarBuildDockCard({
           ? "bg-rose-500 hover:bg-rose-400 text-white"
           : readiness.canBuild
             ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
-            : "bg-surface-2 hover:bg-[#1e2229] border border-white/[0.1] text-zinc-100"
+            : "bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-zinc-100"
       }`}
     >
       <span className="inline-flex items-center gap-1.5 truncate">
@@ -350,8 +264,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   } = useIntentConfig();
   const { speedtest, speedtesting, usbDisks } = useDiagnostics();
 
+  const resetTitleId = useId();
   const [previewOpen, setPreviewOpen] = useState(false);
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
   const [preflightDrawerOpen, setPreflightDrawerOpen] = useState(false);
   const [webCopiedKind, setWebCopiedKind] = useState<
     "mobileLink" | "pcDownload" | "cli" | null
@@ -382,7 +298,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         e.key === "Escape" &&
         mobileDrawerOpen &&
         !previewOpen &&
-        !recipeModalOpen
+        !recipeModalOpen &&
+        !resetModalOpen
       ) {
         setMobileDrawerOpen(false);
         return;
@@ -398,7 +315,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileDrawerOpen, previewOpen, recipeModalOpen]);
+  }, [mobileDrawerOpen, previewOpen, recipeModalOpen, resetModalOpen]);
 
   const currentDistro =
     catalog?.distros.find((d) => d.id === distroId) ?? catalog?.distros[0];
@@ -425,7 +342,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   const isWipeArmed =
     isTauri && !isToGoMode && safetyMode === "full_wipe_unattended";
 
-  const navItems: {
+  const sectionList = isTauri ? DESKTOP_SECTION_LIST : WEB_SECTION_LIST;
+  const allNavItems: {
     id: WorkbenchSection;
     shortTitle: string;
     title: string;
@@ -437,8 +355,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   }[] = [
     {
       id: "system",
-      shortTitle: t.workbench.sections.system,
-      title: `1. ${t.workbench.sections.system}`,
+      shortTitle: isTauri
+        ? t.workbench.sections.system
+        : t.studio.webSteps.system,
+      title: `1. ${isTauri ? t.workbench.sections.system : t.studio.webSteps.system}`,
       subtitle: `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${enabledTweaksCount} ${t.workbench.subtitles.tweaksSuffix}`,
       icon: <MonitorCog className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.system,
@@ -455,9 +375,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       title: `2. ${t.workbench.sections.account}`,
       subtitle:
         plainPassword.length === 0
-          ? isTauri
-            ? `${username || "linux"} · ${t.workbench.subtitles.passwordPending}`
-            : `${t.regions[localization.region_profile].split(" (")[0]} · ${t.workbench.subtitles.webLocalOnly}`
+          ? `${username || "linux"} · ${t.workbench.subtitles.passwordPending}`
           : `${username} · ${t.regions[localization.region_profile].split(" (")[0]}`,
       icon: <UserCheck className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.account,
@@ -500,8 +418,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     },
     {
       id: "apps",
-      shortTitle: t.workbench.sections.apps,
-      title: `4. ${t.workbench.sections.apps}`,
+      shortTitle: isTauri ? t.workbench.sections.apps : t.studio.webSteps.apps,
+      title: isTauri
+        ? `4. ${t.workbench.sections.apps}`
+        : `2. ${t.studio.webSteps.apps}`,
       subtitle:
         selectedAppCount > 0
           ? `${t.workbench.subtitles.appsSelected} ${selectedAppCount} ${t.workbench.subtitles.appsUnit}`
@@ -523,8 +443,12 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     },
     {
       id: "flash",
-      shortTitle: t.workbench.sections.flash,
-      title: `5. ${t.workbench.sections.flash}`,
+      shortTitle: isTauri
+        ? t.workbench.sections.flash
+        : t.studio.webSteps.flash,
+      title: isTauri
+        ? `5. ${t.workbench.sections.flash}`
+        : `3. ${t.studio.webSteps.flash}`,
       subtitle: !isTauri
         ? t.workbench.subtitles.webExportReady
         : isToGoMode
@@ -564,8 +488,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       ) : null,
     },
   ];
-
-  const currentIdx = SECTION_LIST.indexOf(section);
+  const navItems = allNavItems.filter((item) => sectionList.includes(item.id));
+  const currentIdx = Math.max(0, sectionList.indexOf(section));
   const currentNav = navItems[currentIdx] ?? navItems[0];
   const firstPendingIssue = readiness.issues[0];
 
@@ -629,7 +553,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 onClick={() => setDesktopCollapsed(false)}
                 title={t.workbench.status.expandSidebar}
                 aria-label={t.workbench.status.expandSidebar}
-                className="w-10 h-9 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] flex items-center justify-center text-emerald-400 hover:text-emerald-300 transition cursor-pointer"
+                className="w-10 h-9 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] flex items-center justify-center text-emerald-400 hover:text-emerald-300 transition cursor-pointer"
               >
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
@@ -648,7 +572,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   className={`w-10 h-8 rounded-md border flex items-center justify-center transition cursor-pointer ${
                     actionableAdvisories.length > 0
                       ? "bg-amber-500/[0.08] border-amber-500/30 text-amber-300 hover:bg-amber-500/[0.14]"
-                      : "bg-surface-2 border-white/[0.07] text-emerald-400 hover:bg-[#1e2229]"
+                      : "bg-surface-2 border-white/[0.07] text-emerald-400 hover:bg-surface-hover"
                   }`}
                 >
                   {actionableAdvisories.length > 0 ? (
@@ -723,7 +647,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                       className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
                         actionableAdvisories.length > 0
                           ? "bg-amber-500/[0.07] border-amber-500/25 text-amber-200 hover:bg-amber-500/[0.12]"
-                          : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-[#1e2229]"
+                          : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-surface-hover"
                       }`}
                     >
                       <span className="inline-flex items-center gap-1.5 truncate">
@@ -963,7 +887,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 disabled={isBusy}
                 title={t.recipes.button}
                 aria-label={t.recipes.button}
-                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
+                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
               >
                 <Share2 className="w-3.5 h-3.5" />
               </button>
@@ -972,7 +896,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 onClick={() => setPreviewOpen(true)}
                 title={t.nav.previewConfig}
                 aria-label={t.nav.previewConfig}
-                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
+                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
               >
                 <Eye className="w-3.5 h-3.5" />
               </button>
@@ -980,7 +904,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={() => setUiLang(nextUiLang(uiLang))}
                 title={`${UI_LANG_LABELS[uiLang].full} → ${UI_LANG_LABELS[nextUiLang(uiLang)].full}`}
-                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] flex items-center justify-center text-[11px] font-semibold text-zinc-200 transition cursor-pointer"
+                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] flex items-center justify-center text-[11px] font-semibold text-zinc-200 transition cursor-pointer"
               >
                 {UI_LANG_LABELS[uiLang].short}
               </button>
@@ -996,7 +920,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   }}
                   disabled={isBusy}
                   title={t.recipes.button}
-                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
                 >
                   <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   <span className="truncate">{t.recipes.button}</span>
@@ -1009,7 +933,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     setPreviewOpen(true);
                   }}
                   title={t.nav.previewConfig}
-                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                   <span className="truncate">{t.nav.previewConfig}</span>
@@ -1023,7 +947,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     aria-label="UI Language"
                     value={uiLang}
                     onChange={(e) => setUiLang(e.target.value as UiLang)}
-                    className="w-full h-7 pl-7 pr-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] text-xs text-zinc-200 cursor-pointer"
+                    className="w-full h-7 pl-7 pr-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] text-xs text-zinc-200 cursor-pointer"
                   >
                     {UI_LANG_ORDER.map((code) => (
                       <option key={code} value={code}>
@@ -1035,11 +959,11 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
                 <button
                   type="button"
-                  onClick={resetSavedPreferences}
+                  onClick={() => setResetModalOpen(true)}
                   disabled={isBusy}
                   title={t.workbench.status.resetPrefsTitle}
                   aria-label={t.workbench.status.resetPrefsTitle}
-                  className="h-7 w-8 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
+                  className="h-7 w-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
@@ -1064,7 +988,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               <Terminal className="w-3 h-3 stroke-[2.5]" />
             </span>
             <span className="text-xs font-semibold truncate">
-              {currentIdx + 1}/5 · {currentNav.shortTitle}
+              {currentIdx + 1}/{sectionList.length} · {currentNav.shortTitle}
             </span>
             {firstPendingIssue && (
               <span
@@ -1084,7 +1008,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               disabled={isBusy}
               title={t.recipes.button}
               aria-label={t.recipes.button}
-              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-[#1e2229] disabled:opacity-40 border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
+              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
             >
               <Share2 className="w-3.5 h-3.5" />
             </button>
@@ -1093,7 +1017,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               onClick={() => setPreviewOpen(true)}
               title={t.nav.previewConfig}
               aria-label={t.nav.previewConfig}
-              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
+              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
             >
               <Eye className="w-3.5 h-3.5" />
             </button>
@@ -1208,7 +1132,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               </a>
               <a
                 href={encodeRecipeDeepLink(webLiveRecipe)}
-                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.1] text-zinc-200 font-medium inline-flex items-center gap-1 transition"
+                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-zinc-200 font-medium inline-flex items-center gap-1 transition"
               >
                 <Rocket className="w-3 h-3 text-emerald-400" />
                 <span>{t.recipes.openInDesktopBtn}</span>
@@ -1226,7 +1150,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   window.setTimeout(() => setWebCopiedKind(null), 1800);
                 }}
                 title={`${downloadProfile.cliBinary} init-intent`}
-                className="h-7 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.09] text-zinc-300 inline-flex items-center gap-1 transition cursor-pointer"
+                className="h-7 px-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.09] text-zinc-300 inline-flex items-center gap-1 transition cursor-pointer"
               >
                 {webCopiedKind === "cli" ? (
                   <>
@@ -1296,17 +1220,17 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             {currentIdx > 0 && (
               <button
                 type="button"
-                onClick={() => setSection(SECTION_LIST[currentIdx - 1])}
-                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.08] inline-flex items-center gap-1 text-xs text-zinc-300 transition cursor-pointer"
+                onClick={() => setSection(sectionList[currentIdx - 1])}
+                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] inline-flex items-center gap-1 text-xs text-zinc-300 transition cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 <span>{t.workbench.status.prevSection}</span>
               </button>
             )}
-            {currentIdx < SECTION_LIST.length - 1 && (
+            {currentIdx < sectionList.length - 1 && (
               <button
                 type="button"
-                onClick={() => setSection(SECTION_LIST[currentIdx + 1])}
+                onClick={() => setSection(sectionList[currentIdx + 1])}
                 className="h-7 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 text-xs transition cursor-pointer"
               >
                 <span>{t.workbench.status.nextSection}</span>
@@ -1323,6 +1247,41 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       {recipeModalOpen && (
         <RecipeModal onClose={() => setRecipeModalOpen(false)} />
       )}
+      <Modal
+        open={resetModalOpen}
+        onClose={() => setResetModalOpen(false)}
+        labelledBy={resetTitleId}
+        lockClose={isBusy}
+      >
+        <div className="rounded-xl bg-surface-elevated border border-white/[0.12] p-5 space-y-3.5 shadow-2xl">
+          <div className="flex items-center gap-2 text-zinc-100 font-semibold text-sm">
+            <RotateCcw className="w-4 h-4 text-amber-400 shrink-0" />
+            <h3 id={resetTitleId}>{t.studio.resetModalTitle}</h3>
+          </div>
+          <p className="text-xs text-zinc-300 leading-relaxed">
+            {t.studio.resetModalBody}
+          </p>
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setResetModalOpen(false)}
+              className="h-8 px-3.5 rounded-md bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.09] text-xs font-medium text-zinc-200 transition cursor-pointer"
+            >
+              {t.step4.cancel}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                resetSavedPreferences();
+                setResetModalOpen(false);
+              }}
+              className="h-8 px-3.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold transition cursor-pointer"
+            >
+              {t.studio.resetModalConfirm}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 }

@@ -21,6 +21,7 @@ import {
 } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
 import type { GflRecipe, RecipeExportResponse } from "../types/gfl";
+import { Modal } from "./ui/Modal";
 
 const CANONICAL_RECIPE_WEB_BASE = "https://beingnoability.github.io/GoForLinux/";
 
@@ -101,16 +102,6 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     raw: string;
     recipe: GflRecipe;
   } | null>(null);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
 
   // Only auto-sniff clipboard inside the native Desktop App (`isTauri`) so mobile iOS Safari /
   // WeChat browsers never trigger an unsolicited system paste-permission popup on modal open!
@@ -284,13 +275,13 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+    <Modal
+      open={true}
+      onClose={onClose}
+      labelledBy={titleId}
+      maxWidthClass="max-w-2xl"
     >
-      <div className="max-w-2xl w-full max-h-[88vh] flex flex-col rounded-xl bg-surface-elevated border border-white/[0.12] shadow-2xl overflow-hidden">
+      <div className="w-full max-h-[88vh] flex flex-col rounded-xl bg-surface-elevated border border-white/[0.12] shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.07] flex items-start justify-between gap-3">
           <div className="space-y-1 min-w-0">
@@ -479,7 +470,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                     type="button"
                     disabled={!exportData}
                     onClick={() => void handleCopyRawCode()}
-                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
+                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     {copiedKind === "raw" ? (
                       <>
@@ -494,7 +485,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                     type="button"
                     disabled={!exportData}
                     onClick={() => void handleCopyDeepLink()}
-                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
+                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     {copiedKind === "deep" ? (
                       <>
@@ -512,7 +503,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                     type="button"
                     disabled={!exportData}
                     onClick={() => void handleCopyCli()}
-                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
+                    className="h-8 px-2.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong disabled:opacity-40 border border-white/[0.08] text-zinc-300 inline-flex items-center gap-1.5 transition cursor-pointer"
                   >
                     {copiedKind === "cli" ? (
                       <>
@@ -539,7 +530,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                       type="button"
                       disabled={!exportData}
                       onClick={() => void handleCopyJson()}
-                      className="h-8 px-3 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] border border-white/[0.09] disabled:opacity-40 text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
+                      className="h-8 px-3 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.09] disabled:opacity-40 text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
                     >
                       {copiedKind === "json" ? (
                         <>
@@ -592,7 +583,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
                   type="button"
                   disabled={importing}
                   onClick={() => fileInputRef.current?.click()}
-                  className="h-9 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] border border-white/[0.1] text-zinc-100 inline-flex items-center gap-2 transition cursor-pointer"
+                  className="h-9 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.1] text-zinc-100 inline-flex items-center gap-2 transition cursor-pointer"
                 >
                   <FileUp className="w-4 h-4 text-emerald-400" />
                   <span>{t.recipes.uploadFileBtn}</span>
@@ -670,12 +661,12 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
           <button
             type="button"
             onClick={onClose}
-            className="h-8 px-4 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] border border-white/[0.09] text-zinc-100 cursor-pointer"
+            className="h-8 px-4 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.09] text-zinc-100 cursor-pointer"
           >
             {t.recipes.close}
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

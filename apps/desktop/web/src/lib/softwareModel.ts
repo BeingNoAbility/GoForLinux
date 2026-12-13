@@ -1,5 +1,7 @@
 import type {
+  CuratedApp,
   CuratedPreset,
+  DistroSpec,
   RegionProfile,
   RemoteCatalog,
   SoftwareSelection,
@@ -551,3 +553,146 @@ export function cleanSoftwareOnRegionSwitch(params: {
     removedAppIds,
   };
 }
+
+export type AppInstallBadgeKind = "deb" | "rpm" | "flatpak" | "pre_baked" | "native";
+
+/**
+ * Determine the exact delivery format badge for a curated app on the currently selected distro
+ * (preventing Flatpak-delivered curated apps or immutable Bazzite apps from being mislabeled as DEB/RPM).
+ */
+export function resolveAppInstallBadge(
+  app: CuratedApp,
+  distro: DistroSpec | undefined,
+): AppInstallBadgeKind {
+  const isImmutable = distro?.adapter === "fedora-atomic-v1";
+  const installer =
+    isImmutable && app.immutable_installer
+      ? app.immutable_installer
+      : distro
+        ? app.installers[distro.family]
+        : (app.installers.ubuntu ?? app.installers.fedora);
+
+  if (!installer) return "native";
+  switch (installer.kind) {
+    case "pre_baked":
+      return "pre_baked";
+    case "flatpak":
+      return "flatpak";
+    case "apt":
+    case "direct_deb":
+      return "deb";
+    case "dnf":
+    case "direct_rpm":
+      return "rpm";
+  }
+}
+
+export interface ResolvedDistroSoftware {
+  aptPkgs: string[];
+  dnfPkgs: string[];
+  directDebIds: string[];
+  directRpmIds: string[];
+  needsRpmfusion: boolean;
+  gamingReady: boolean;
+  flatpakIds: string[];
+}
+
+/**
+ * Resolve a `SoftwareSelection` (with or without unexpanded `preset_ids`) for a specific `DistroSpec`,
+ * mirroring Rust `gfl_adapter::resolve_software` 1:1 for cross-stack parity verification.
+ */
+export function resolveSoftwareForDistro(
+  catalog: RemoteCatalog,
+  distro: DistroSpec,
+  selection: SoftwareSelection,
+): ResolvedDistroSoftware {
+  const curatedIds: string[] = [];
+  const flatpakIds: string[] = [];
+  let gamingReady = false;
+
+  const pushUniq = (arr: string[], v: string) => {
+    if (!arr.includes(v)) arr.push(v);
+  };
+
+  for (const pid of selection.preset_ids) {
+    const preset = catalog.curated_presets.find((p) => p.id === pid);
+    if (!preset) continue;
+    if (preset.enables_gaming_ready) gamingReady = true;
+    for (const cid of preset.curated_ids) pushUniq(curatedIds, cid);
+    for (const fid of preset.flatpak_ids) pushUniq(flatpakIds, fid);
+  }
+  for (const cid of selection.curated_ids) pushUniq(curatedIds, cid);
+  for (const fid of selection.flatpak_ids) pushUniq(flatpakIds, fid);
+
+  const isImmutable = distro.adapter === "fedora-atomic-v1";
+  const aptPkgs: string[] = [];
+  const dnfPkgs: string[] = [];
+  const directDebIds: string[] = [];
+  const directRpmIds: string[] = [];
+  const nativeCuratedApps: CuratedApp[] = [];
+  let needsRpmfusion = false;
+
+  for (const cid of curatedIds) {
+    const app = catalog.curated_apps.find((a) => a.id === cid);
+    if (!app) continue;
+    const baseInstaller = app.installers[distro.family];
+    if (!baseInstaller) continue;
+    if (baseInstaller.kind === "flatpak") {
+      pushUniq(flatpakIds, baseInstaller.app_id);
+    } else {
+      nativeCuratedApps.push(app);
+      switch (baseInstaller.kind) {
+        case "apt":
+          for (const p of baseInstaller.packages) pushUniq(aptPkgs, p);
+          break;
+        case "dnf":
+          for (const p of baseInstaller.packages) pushUniq(dnfPkgs, p);
+          if (baseInstaller.needs_rpmfusion) needsRpmfusion = true;
+          break;
+        case "direct_deb":
+          pushUniq(directDebIds, app.id);
+          break;
+        case "direct_rpm":
+          pushUniq(directRpmIds, app.id);
+          break;
+        case "pre_baked":
+          if (baseInstaller.enables_gaming_ready) gamingReady = true;
+          break;
+      }
+    }
+  }
+
+  if (isImmutable) {
+    const immutableFlatpaks: string[] = [];
+    for (const app of nativeCuratedApps) {
+      const imm = app.immutable_installer;
+      if (!imm) continue;
+      if (imm.kind === "pre_baked" && imm.enables_gaming_ready) {
+        gamingReady = true;
+      } else if (imm.kind === "flatpak") {
+        pushUniq(immutableFlatpaks, imm.app_id);
+      }
+    }
+    for (const fid of flatpakIds) pushUniq(immutableFlatpaks, fid);
+    return {
+      aptPkgs: [],
+      dnfPkgs: [],
+      directDebIds: [],
+      directRpmIds: [],
+      needsRpmfusion: false,
+      gamingReady,
+      flatpakIds: immutableFlatpaks,
+    };
+  }
+
+  return {
+    aptPkgs,
+    dnfPkgs,
+    directDebIds,
+    directRpmIds,
+    needsRpmfusion,
+    gamingReady,
+    flatpakIds,
+  };
+}
+

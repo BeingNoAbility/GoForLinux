@@ -1,30 +1,32 @@
-//! Distro-independent provisioning context: resolved mirrors and software, plus the
-//! files installed into the target system (`/usr/local/lib/goforlinux/...` and `/usr/local/bin/...`).
+//! Distro-independent provisioning context: resolved mirrors and software, typed JSON plans
+//! (`0644 plan-meta.json` + `0600 plan-secrets.json`), and the static pure-Rust `gfl-agent` binary.
 
 use std::collections::BTreeMap;
 
 use gfl_schema::{
-    AppInstaller, DistroFamily, DistroSpec, OutputMode, ProxyMode, RegionProfile, RemoteCatalog,
-    ResolvedSoftware, UserIntent, region_tags,
+    AppInstaller, DirectPackagePlan, DistroFamily, DistroSpec, OutputMode, ProxyMode,
+    RegionProfile, RemoteCatalog, ResolvedSoftware, SafetyMode, TargetPlanMeta, TargetPlanSecrets,
+    UserIntent, region_tags,
 };
 
 use crate::AdapterError;
 use crate::nm::{NM_CONNECTION_PATH, render_wifi_keyfile};
-use crate::shell::EnvFile;
 
 pub const LIB_DIR: &str = "/usr/local/lib/goforlinux";
+pub const GFL_AGENT_PATH: &str = "/usr/local/bin/gfl-agent";
+pub const PLAN_META_PATH: &str = "/usr/local/lib/goforlinux/plan-meta.json";
+pub const PLAN_SECRETS_PATH: &str = "/usr/local/lib/goforlinux/plan-secrets.json";
 
-pub const LIB_SH: &str = include_str!("../assets/lib.sh");
-pub const PROVISION_SH: &str = include_str!("../assets/provision.sh");
-pub const DISTRO_UBUNTU_SH: &str = include_str!("../assets/distro-ubuntu.sh");
-pub const DISTRO_FEDORA_SH: &str = include_str!("../assets/distro-fedora.sh");
-pub const DISTRO_FEDORA_ATOMIC_SH: &str = include_str!("../assets/distro-fedora-atomic.sh");
-pub const DOCTOR_SH: &str = include_str!("../assets/gfl-doctor.sh");
-pub const NTFS_STEAM_SH: &str = include_str!("../assets/gfl-ntfs-steam-helper.sh");
+/// Embedded static pure-Rust `x86_64-unknown-linux-musl` `gfl-agent` ELF binary built by `build.rs`.
+pub const GFL_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfl-agent.bin"));
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
 pub const FLATHUB_REPO: &str = include_str!("../assets/flathub.flatpakrepo");
-pub const TOGO_INIT_SH: &str = include_str!("../assets/gfl-togo-init.sh");
 pub const TOGO_EARLY_UNIT: &str = include_str!("../assets/gfl-togo-early.service");
+
+pub const DOCTOR_WRAPPER: &str = "#!/bin/sh\nexec /usr/local/bin/gfl-agent doctor \"$@\"\n";
+pub const NTFS_STEAM_WRAPPER: &str = "#!/bin/sh\nexec /usr/local/bin/gfl-agent ntfs-steam \"$@\"\n";
+pub const NVIDIA_MOK_WRAPPER: &str =
+    "#!/bin/sh\nexec /usr/local/bin/gfl-agent setup-nvidia-mok \"$@\"\n";
 
 /// A file written into the installed system.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +38,7 @@ pub struct InstalledFile {
 }
 
 impl InstalledFile {
-    fn new(path: impl Into<String>, contents: impl Into<Vec<u8>>, mode: u32) -> Self {
+    pub(crate) fn new(path: impl Into<String>, contents: impl Into<Vec<u8>>, mode: u32) -> Self {
         Self {
             path: path.into(),
             contents: contents.into(),
@@ -65,8 +67,7 @@ pub struct ProvisionContext {
     pub flathub_mirrors: Vec<String>,
     pub software: ResolvedSoftware,
     /// Host-side SHA-256 hashes computed when pre-downloading direct `.deb`/`.rpm` packages
-    /// into `GFLCACHE/direct/`, pinned into `0600 gfl.env` (`GFL_DIRECT_SHA256`) so the target
-    /// Linux installer verifies exact package integrity even when the catalog omits static hashes.
+    /// into `GFLCACHE/direct/`, pinned into `plan-meta.json` (`direct_packages[].sha256`).
     pub pinned_direct_shas: BTreeMap<String, String>,
 }
 
@@ -129,14 +130,11 @@ impl ProvisionContext {
         })
     }
 
-    /// Attach host-pinned SHA-256 digests (`app_id -> hex_sha256`) for `DirectDeb` / `DirectRpm`
-    /// packages staged into `GFLCACHE`.
     pub fn with_pinned_direct_shas(mut self, pinned_direct_shas: BTreeMap<String, String>) -> Self {
         self.pinned_direct_shas = pinned_direct_shas;
         self
     }
 
-    /// `true` when targeting an immutable OSTree / `bootc` distro (`fedora-atomic-v1`, e.g. Bazzite).
     pub fn is_atomic(&self) -> bool {
         self.distro.adapter == "fedora-atomic-v1"
     }
@@ -145,8 +143,6 @@ impl ProvisionContext {
         self.software.gaming_ready || self.intent.experience.gaming_ready
     }
 
-    /// Deterministic, path-safe `[a-z0-9-]` slug identifying this setup profile on a multi-recipe
-    /// Ventoy stick (for example `"alex"` or `"alex-devrig"`).
     pub fn ventoy_profile_slug(&self) -> String {
         compute_ventoy_profile_slug(
             &self.intent.identity.username,
@@ -154,8 +150,6 @@ impl ProvisionContext {
         )
     }
 
-    /// Zero-secret `#r=<base64url>` Online Recipe Workshop URL representing this exact distro,
-    /// region, experience, and software stack.
     pub fn recipe_share_url(&self) -> String {
         let recipe = gfl_schema::GflRecipe::from_intent(&self.intent, None, None);
         match recipe.to_share_code() {
@@ -164,160 +158,142 @@ impl ProvisionContext {
         }
     }
 
-    /// Distro provisioning backend script `(filename, contents)`.
-    pub fn distro_script(&self) -> (&'static str, &'static str) {
-        if self.is_atomic() {
-            ("distro-fedora-atomic.sh", DISTRO_FEDORA_ATOMIC_SH)
-        } else {
-            match self.family {
-                DistroFamily::Ubuntu => ("distro-ubuntu.sh", DISTRO_UBUNTU_SH),
-                DistroFamily::Fedora => ("distro-fedora.sh", DISTRO_FEDORA_SH),
-            }
-        }
-    }
-
-    /// `gfl.env`: the only file carrying user-specific values into the scripts.
-    pub fn render_env(&self) -> String {
+    /// Build the strictly secret-free `0644` `TargetPlanMeta` JSON contract.
+    pub fn build_plan_meta(&self) -> TargetPlanMeta {
         let i = &self.intent;
         let x = &i.experience;
         let is_togo = i.output.mode == OutputMode::LinuxToGo;
-        let mut e = EnvFile::new(&format!(
-            "GoForLinux provisioning values (generated; sourced by provision.sh).\n\
-             distro: {} | region: {}",
-            self.distro.id,
-            i.localization.region_profile.as_str()
-        ));
-        e.var("GFL_VERSION", env!("CARGO_PKG_VERSION"))
-            .var(
-                "GFL_FAMILY",
-                if self.is_atomic() {
-                    "fedora-atomic"
-                } else {
-                    match self.family {
-                        DistroFamily::Ubuntu => "ubuntu",
-                        DistroFamily::Fedora => "fedora",
-                    }
-                },
-            )
-            .var("GFL_DISTRO_ID", &self.distro.id)
-            .var(
-                "GFL_UBUNTU_CODENAME",
-                self.distro.codename.as_deref().unwrap_or(""),
-            )
-            .var("GFL_FEDORA_VERSION", &self.distro.version)
-            .var("GFL_REGION", i.localization.region_profile.as_str())
-            .var("GFL_USERNAME", &i.identity.username)
-            .var("GFL_DISPLAY_NAME", &i.identity.display_name)
-            .var("GFL_HOSTNAME", &i.identity.hostname)
-            .var("GFL_LOCALE", &i.localization.locale)
-            .var("GFL_TIMEZONE", &i.localization.timezone)
-            .var("GFL_KEYBOARD_LAYOUT", &i.localization.keyboard_layout)
-            .var(
-                "GFL_KEYBOARD_VARIANT",
-                i.localization.keyboard_variant.as_deref().unwrap_or(""),
-            )
-            .var("GFL_IME", x.ime_preset.as_str())
-            .flag("GFL_CJK_FONTS", x.cjk_font_tuning)
-            .flag("GFL_CODECS", x.multimedia_codecs)
-            .flag("GFL_AUTO_GPU", x.auto_gpu_driver)
-            .flag("GFL_GAMING", self.gaming())
-            .flag("GFL_WINDOWS_LIKE", x.windows_like_desktop)
-            .flag("GFL_DEV_TOOLCHAIN", x.dev_toolchain)
-            .var("GFL_CONTAINER_RUNTIME", x.container_runtime.as_str())
-            .flag("GFL_ATOMIC", self.is_atomic())
-            .flag("GFL_TOGO", is_togo)
-            .var(
-                "GFL_DOTFILES_REPO",
-                x.dotfiles_repo.as_deref().unwrap_or(""),
-            )
-            .var("GFL_RECIPE_SHARE_URL", &self.recipe_share_url())
-            .flag("GFL_AUTOLOGIN", i.identity.auto_login)
-            .flag("GFL_SSH_SERVER", i.identity.enable_ssh_server)
-            .flag(
-                "GFL_DUALBOOT_SAFE",
-                !is_togo && i.target.safety_mode == gfl_schema::SafetyMode::InteractiveStorage,
-            )
-            // Fedora: keep MirrorManager metalinks for global users (excellent geo-routing +
-            // metalink integrity); pin the tested chain where MirrorManager is unreliable.
-            .flag(
-                "GFL_DNF_OVERRIDE",
-                !matches!(i.localization.region_profile, RegionProfile::Global),
-            )
-            .array("GFL_SSH_KEYS", &i.identity.ssh_authorized_keys)
-            .array("GFL_PKG_MIRRORS", &self.pkg_mirrors)
-            .array("GFL_RPMFUSION_MIRRORS", &self.rpmfusion_mirrors)
-            .array("GFL_FLATHUB_MIRRORS", &self.flathub_mirrors);
 
-        let mut apt = Vec::new();
-        let mut dnf = Vec::new();
-        let mut dnf_rpmfusion = false;
-        let (mut ids, mut urls, mut shas) = (Vec::new(), Vec::new(), Vec::new());
+        let mut apt_packages = Vec::new();
+        let mut dnf_packages = Vec::new();
+        let mut needs_rpmfusion = false;
+        let mut direct_packages = Vec::new();
         for app in &self.software.native {
             match &app.installer {
-                AppInstaller::Apt { packages } => apt.extend(packages.iter().cloned()),
+                AppInstaller::Apt { packages } => apt_packages.extend(packages.iter().cloned()),
                 AppInstaller::Dnf {
                     packages,
-                    needs_rpmfusion,
+                    needs_rpmfusion: rf,
                 } => {
-                    dnf.extend(packages.iter().cloned());
-                    dnf_rpmfusion |= *needs_rpmfusion;
+                    dnf_packages.extend(packages.iter().cloned());
+                    needs_rpmfusion |= *rf;
                 }
-                AppInstaller::DirectDeb { url, sha256 }
-                | AppInstaller::DirectRpm { url, sha256 } => {
-                    ids.push(app.id.clone());
-                    urls.push(url.clone());
-                    let resolved_sha = sha256
-                        .as_deref()
+                AppInstaller::DirectDeb { url, sha256 } => {
+                    let resolved = sha256
+                        .clone()
                         .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            self.pinned_direct_shas
-                                .get(&app.id)
-                                .map(String::as_str)
-                                .filter(|s| !s.is_empty())
-                        })
-                        .unwrap_or_default()
-                        .to_string();
-                    shas.push(resolved_sha);
+                        .or_else(|| self.pinned_direct_shas.get(&app.id).cloned())
+                        .filter(|s| !s.is_empty());
+                    direct_packages.push(DirectPackagePlan {
+                        id: app.id.clone(),
+                        ext: "deb".into(),
+                        url: url.clone(),
+                        sha256: resolved,
+                    });
+                }
+                AppInstaller::DirectRpm { url, sha256 } => {
+                    let resolved = sha256
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| self.pinned_direct_shas.get(&app.id).cloned())
+                        .filter(|s| !s.is_empty());
+                    direct_packages.push(DirectPackagePlan {
+                        id: app.id.clone(),
+                        ext: "rpm".into(),
+                        url: url.clone(),
+                        sha256: resolved,
+                    });
                 }
                 AppInstaller::Flatpak { .. } => {}
             }
         }
-        e.array("GFL_APT_PACKAGES", &apt)
-            .array("GFL_DNF_PACKAGES", &dnf)
-            .flag("GFL_DNF_NEEDS_RPMFUSION", dnf_rpmfusion)
-            .array("GFL_DIRECT_IDS", &ids)
-            .array("GFL_DIRECT_URLS", &urls)
-            .array("GFL_DIRECT_SHA256", &shas)
-            .array("GFL_FLATPAKS", &self.software.flatpak_ids);
 
-        let p = &i.network.proxy;
-        let manual = p.mode == ProxyMode::Manual;
-        let http_proxy = if manual {
-            p.http_url.as_deref().unwrap_or("")
-        } else {
-            ""
-        };
-        // Most local/LAN proxies (Clash, v2rayN, corporate proxies) expose a single HTTP
-        // CONNECT port; fall back to `http_url` so `https://` mirrors route through it too.
-        let https_proxy = if manual {
-            p.https_url
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(p.http_url.as_deref())
-                .unwrap_or("")
-        } else {
-            ""
-        };
-        e.var("GFL_PROXY_HTTP", http_proxy)
-            .var("GFL_PROXY_HTTPS", https_proxy)
-            .var("GFL_NO_PROXY", &p.no_proxy)
-            .var("GFL_FIRSTBOOT_BUDGET", "900");
-        e.render()
+        TargetPlanMeta {
+            schema_version: 1,
+            gfl_version: env!("CARGO_PKG_VERSION").to_string(),
+            distro_id: self.distro.id.clone(),
+            family: self.family,
+            is_atomic: self.is_atomic(),
+            is_togo,
+            dualboot_safe: !is_togo && i.target.safety_mode == SafetyMode::InteractiveStorage,
+            ubuntu_codename: self.distro.codename.clone(),
+            fedora_version: self.distro.version.clone(),
+            region: i.localization.region_profile,
+            username: i.identity.username.clone(),
+            display_name: i.identity.display_name.clone(),
+            hostname: i.identity.hostname.clone(),
+            locale: i.localization.locale.clone(),
+            timezone: i.localization.timezone.clone(),
+            keyboard_layout: i.localization.keyboard_layout.clone(),
+            keyboard_variant: i.localization.keyboard_variant.clone(),
+            ime_preset: x.ime_preset,
+            cjk_font_tuning: x.cjk_font_tuning,
+            multimedia_codecs: x.multimedia_codecs,
+            auto_gpu_driver: x.auto_gpu_driver,
+            gaming_ready: self.gaming(),
+            windows_like_desktop: x.windows_like_desktop,
+            dev_toolchain: x.dev_toolchain,
+            container_runtime: x.container_runtime,
+            dotfiles_repo: x.dotfiles_repo.clone(),
+            recipe_share_url: self.recipe_share_url(),
+            auto_login: i.identity.auto_login,
+            enable_ssh_server: i.identity.enable_ssh_server,
+            ssh_authorized_keys: i.identity.ssh_authorized_keys.clone(),
+            dnf_override: !matches!(i.localization.region_profile, RegionProfile::Global),
+            pkg_mirrors: self.pkg_mirrors.clone(),
+            rpmfusion_mirrors: self.rpmfusion_mirrors.clone(),
+            flathub_mirrors: self.flathub_mirrors.clone(),
+            apt_packages,
+            dnf_packages,
+            needs_rpmfusion,
+            direct_packages,
+            flatpak_ids: self.software.flatpak_ids.clone(),
+        }
     }
 
-    /// Files written into the target system by every adapter.
-    pub fn installed_files(&self) -> Vec<InstalledFile> {
-        let distro_sh = self.distro_script();
+    /// Build the root-only `0600` `TargetPlanSecrets` JSON contract.
+    pub fn build_plan_secrets(&self, include_togo_password: bool) -> TargetPlanSecrets {
+        let p = &self.intent.network.proxy;
+        let manual = p.mode == ProxyMode::Manual;
+        let proxy_http = if manual {
+            p.http_url.clone().filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let proxy_https = if manual {
+            p.https_url
+                .clone()
+                .filter(|s| !s.is_empty())
+                .or_else(|| proxy_http.clone())
+        } else {
+            None
+        };
+        TargetPlanSecrets {
+            proxy_http,
+            proxy_https,
+            no_proxy: p.no_proxy.clone(),
+            password_sha512: if include_togo_password {
+                Some(self.intent.identity.password_sha512.clone())
+            } else {
+                None
+            },
+        }
+    }
+
+    pub fn render_plan_meta_json(&self) -> String {
+        serde_json::to_string_pretty(&self.build_plan_meta()).unwrap_or_else(|_| "{}".into()) + "\n"
+    }
+
+    pub fn render_plan_secrets_json(&self, include_togo_password: bool) -> String {
+        serde_json::to_string_pretty(&self.build_plan_secrets(include_togo_password))
+            .unwrap_or_else(|_| "{}".into())
+            + "\n"
+    }
+
+    /// Small text/JSON config files written into the target system (excluding the static
+    /// `gfl-agent` binary, which is delivered directly via staged payload / `updates.img` /
+    /// Ventoy `injection` archive to keep YAML/Kickstart templates small).
+    pub fn installed_config_files(&self) -> Vec<InstalledFile> {
         let (receipt_html_path, receipt_desktop_path, receipt_desktop_body) = if self.is_atomic() {
             let html = "/usr/local/share/goforlinux/setup-receipt.html";
             (
@@ -333,10 +309,12 @@ impl ProvisionContext {
             )
         };
         let mut files = vec![
-            InstalledFile::new(format!("{LIB_DIR}/gfl.env"), self.render_env(), 0o600),
-            InstalledFile::new(format!("{LIB_DIR}/lib.sh"), LIB_SH, 0o755),
-            InstalledFile::new(format!("{LIB_DIR}/provision.sh"), PROVISION_SH, 0o755),
-            InstalledFile::new(format!("{LIB_DIR}/{}", distro_sh.0), distro_sh.1, 0o755),
+            InstalledFile::new(PLAN_META_PATH, self.render_plan_meta_json(), 0o644),
+            InstalledFile::new(
+                PLAN_SECRETS_PATH,
+                self.render_plan_secrets_json(false),
+                0o600,
+            ),
             InstalledFile::new(
                 format!("{LIB_DIR}/gfl-firstboot.service"),
                 FIRSTBOOT_UNIT,
@@ -347,8 +325,17 @@ impl ProvisionContext {
                 FLATHUB_REPO,
                 0o644,
             ),
-            InstalledFile::new("/usr/local/bin/gfl-doctor", DOCTOR_SH, 0o755),
-            InstalledFile::new("/usr/local/bin/gfl-ntfs-steam-helper", NTFS_STEAM_SH, 0o755),
+            InstalledFile::new("/usr/local/bin/gfl-doctor", DOCTOR_WRAPPER, 0o755),
+            InstalledFile::new(
+                "/usr/local/bin/gfl-ntfs-steam-helper",
+                NTFS_STEAM_WRAPPER,
+                0o755,
+            ),
+            InstalledFile::new(
+                "/usr/local/bin/gfl-setup-nvidia-mok",
+                NVIDIA_MOK_WRAPPER,
+                0o755,
+            ),
             InstalledFile::new(
                 receipt_html_path,
                 crate::receipt::render_setup_receipt_html(self),
@@ -366,14 +353,19 @@ impl ProvisionContext {
         files
     }
 
-    /// Short, stable identifier for this configuration (used for cloud-init instance-id).
+    /// Full set of files installed into the target system, including the static `gfl-agent` binary.
+    pub fn installed_files(&self) -> Vec<InstalledFile> {
+        let mut files = self.installed_config_files();
+        files.push(InstalledFile::new(GFL_AGENT_PATH, GFL_AGENT_BIN, 0o755));
+        files
+    }
+
     pub fn config_digest(&self) -> String {
         use sha2::{Digest, Sha256};
         let json = serde_json::to_vec(&self.intent).unwrap_or_default();
         hex::encode(&Sha256::digest(&json)[..6])
     }
 
-    /// README placed on the medium next to the generated configs.
     pub fn medium_readme(&self) -> String {
         let wifi_note = if self.intent.network.wifi.is_some() {
             "\nSECURITY NOTE: this USB stick contains your Wi-Fi password (inside the install\n\

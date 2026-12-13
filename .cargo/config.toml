@@ -1,0 +1,7 @@
+# Cross-platform self-contained pure-Rust static Linux x86_64 musl linking for `gfl-agent`.
+# Allows Windows MSVC, macOS Apple Silicon, and Linux hosts to compile a 100% static
+# `x86_64-unknown-linux-musl` target-side `gfl-agent` binary using only Rust's bundled
+# `rust-lld` + `rust-std` without any C cross-compiler.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]

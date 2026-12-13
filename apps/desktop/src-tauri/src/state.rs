@@ -9,8 +9,8 @@ use gfl_catalog::{
     CatalogSource, CatalogStore, DEFAULT_CATALOG_URL, TRUSTED_CATALOG_PUBKEYS, bundled_catalog,
 };
 use gfl_mirror::build_client;
-use gfl_platform_win::UsbSpeedBenchmarkReport;
-use gfl_schema::RemoteCatalog;
+use gfl_platform::UsbSpeedBenchmarkReport;
+use gfl_schema::{GflRecipe, RemoteCatalog};
 use tokio::sync::{Mutex, RwLock};
 
 #[derive(Debug, Clone)]
@@ -30,6 +30,28 @@ impl CatalogSnapshot {
     }
 }
 
+/// Composite cache key for `Linux To Go` 4K random-write qualification results so swapping two
+/// USB drives of identical capacity (or different hardware serials) NEVER reuses a stale report.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BenchmarkCacheKey {
+    pub disk_id: String,
+    pub size_bytes: u64,
+    pub serial: Option<String>,
+}
+
+impl BenchmarkCacheKey {
+    pub fn new(disk_id: impl Into<String>, size_bytes: u64, serial: Option<&str>) -> Self {
+        Self {
+            disk_id: disk_id.into(),
+            size_bytes,
+            serial: serial
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }
+    }
+}
+
 pub struct AppState {
     pub client: reqwest::Client,
     pub cache_dir: PathBuf,
@@ -40,11 +62,14 @@ pub struct AppState {
     /// and `delete_cached_iso` runs so concurrent IPC requests cannot race on `.part` downloads or
     /// physical USB drive formatting/flashing.
     pub build_lock: Mutex<()>,
-    /// Verified `Linux To Go` 4K random-write qualification results keyed by canonical `disk_id`.
-    pub togo_benchmarks: Mutex<HashMap<String, UsbSpeedBenchmarkReport>>,
+    /// Verified `Linux To Go` 4K random-write qualification results keyed by `(disk_id, size_bytes, serial)`.
+    pub togo_benchmarks: Mutex<HashMap<BenchmarkCacheKey, UsbSpeedBenchmarkReport>>,
     /// Atomic cancellation flag toggled by `cancel_build` to abort active downloads or flashing.
     pub cancel_flag: Arc<AtomicBool>,
     pub startup_recipe_consumed: AtomicBool,
+    /// Incoming recipe delivered by `tauri-plugin-single-instance` when the user opens a
+    /// `goforlinux://recipe?r=...` link while an instance is already running.
+    pub pending_deep_link_recipe: Mutex<Option<GflRecipe>>,
     pub remote_catalog_url: Option<String>,
     pub trusted_public_keys: Vec<String>,
 }
@@ -56,9 +81,6 @@ impl AppState {
         let iso_cache_dir = base_dir.join("isos");
         let offline_cache_dir = base_dir.join("offline-packages");
 
-        // Release builds strictly pin the compile-time catalog endpoint and Ed25519 key ring,
-        // ignoring `HKCU\Environment` / process environment variables so unprivileged malware
-        // cannot hijack the catalog trust root.
         #[cfg(not(debug_assertions))]
         let (remote_catalog_url, trusted_public_keys) = (
             Some(DEFAULT_CATALOG_URL.to_string()),
@@ -104,6 +126,7 @@ impl AppState {
             togo_benchmarks: Mutex::new(HashMap::new()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             startup_recipe_consumed: AtomicBool::new(false),
+            pending_deep_link_recipe: Mutex::new(None),
             remote_catalog_url,
             trusted_public_keys,
         }
@@ -175,8 +198,6 @@ fn ensure_private_unix_temp_cache_dir(root: &Path, expected_uid: u32) -> PathBuf
         }
     }
 
-    // If `/tmp/goforlinux-cache-uid-<uid>` was pre-created by a different user or planted as a
-    // symlink, allocate an unpredictable `0700` directory so multi-user `/tmp` squatting fails closed.
     for _ in 0..8 {
         let mut rnd = [0u8; 8];
         if getrandom::fill(&mut rnd).is_ok() {
@@ -224,7 +245,6 @@ fn default_data_dir() -> PathBuf {
     }
     #[cfg(unix)]
     {
-        // SAFETY: `geteuid` has no preconditions and returns the effective UID of this process.
         let euid = unsafe { libc::geteuid() };
         ensure_private_unix_temp_cache_dir(&std::env::temp_dir(), euid)
     }
@@ -256,6 +276,15 @@ mod tests {
     }
 
     #[test]
+    fn benchmark_cache_key_differentiates_serial_numbers_of_same_size_drives() {
+        let k1 = BenchmarkCacheKey::new("PhysicalDrive2", 64_000_000_000, Some("SSD-A"));
+        let k2 = BenchmarkCacheKey::new("PhysicalDrive2", 64_000_000_000, Some("SSD-B"));
+        assert_ne!(k1, k2);
+        let k1_trimmed = BenchmarkCacheKey::new("PhysicalDrive2", 64_000_000_000, Some("  SSD-A "));
+        assert_eq!(k1, k1_trimmed);
+    }
+
+    #[test]
     fn temp_cache_fallback_appends_sanitized_os_username() {
         assert_eq!(
             fallback_temp_cache_dirname(Some("alice_01")),
@@ -275,7 +304,6 @@ mod tests {
         use std::os::unix::fs::{MetadataExt, symlink};
 
         let tmp = tempfile::tempdir().unwrap();
-        // SAFETY: `geteuid` has no preconditions.
         let euid = unsafe { libc::geteuid() };
 
         let created = ensure_private_unix_temp_cache_dir(tmp.path(), euid);
@@ -283,7 +311,6 @@ mod tests {
         assert!(meta.is_dir() && !meta.file_type().is_symlink());
         assert_eq!(meta.mode() & 0o777, 0o700);
 
-        // Simulate a squatter planting a symlink at `goforlinux-cache-uid-<other>`
         let tmp2 = tempfile::tempdir().unwrap();
         let decoy = tmp2.path().join("decoy");
         std::fs::create_dir(&decoy).unwrap();

@@ -242,24 +242,40 @@
       "description_i18n": {
         "ja-JP": "Google公式ブラウザ（公式アップデートリポジトリを自動登録）。",
         "ko-KR": "Google 공식 웹 브라우저 (공식 업데이트 저장소 자동 등록)."
+      },
+      "immutable_installer": {
+        "kind": "flatpak",
+        "app_id": "com.google.Chrome"
       }
     },
     "vscode": {
       "description_i18n": {
         "ja-JP": "Microsoft公式コードエディタパッケージ。",
         "ko-KR": "Microsoft 공식 코드 에디터 패키지."
+      },
+      "immutable_installer": {
+        "kind": "flatpak",
+        "app_id": "com.visualstudio.code"
       }
     },
     "steam": {
       "description_i18n": {
         "ja-JP": "ProtonでWindowsゲームも動くValveのPCゲームプラットフォーム。",
         "ko-KR": "Proton으로 Windows 게임을 실행할 수 있는 Valve PC 게임 플랫폼."
+      },
+      "immutable_installer": {
+        "kind": "pre_baked",
+        "enables_gaming_ready": true
       }
     },
     "wechat": {
       "description_i18n": {
         "ja-JP": "Tencent公式ネイティブLinuxクライアント。",
         "ko-KR": "Tencent 공식 네이티브 Linux 클라이언트."
+      },
+      "immutable_installer": {
+        "kind": "flatpak",
+        "app_id": "com.tencent.WeChat"
       }
     }
   },

@@ -6,12 +6,15 @@
   --font-mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas",
     "Microsoft YaHei UI", ui-monospace, monospace;
 
-  /* Windows 11 Graphite 4-Tier Surface System */
+  /* Windows 11 Graphite 4-Tier Surface System + Consistent Interactive Hover Tokens */
   --color-surface-0: #0c0d10;
   --color-surface-1: #121418;
   --color-surface-2: #181b20;
   --color-surface-3: #0e1014;
   --color-surface-elevated: #1c2026;
+  --color-surface-hover: #1e2229;
+  --color-surface-hover-soft: #161a22;
+  --color-surface-hover-strong: #22262e;
 
   /* Single Unified Primary Accent (Engineering Emerald) */
   --color-accent: #10b981;

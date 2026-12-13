@@ -1,0 +1,596 @@
+//! Privileged `--gfl-helper` worker execution with TOCTOU-hardened file descriptor verification,
+//! offline cache manifest validation, and shared `gfl-engine` pure-Rust restore.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
+
+use gfl_platform::{
+    RestoredUsb, UsbSpeedBenchmarkReport, native_disk_service, native_host_service,
+};
+use gfl_usb::{ToGoWriteOptions, WriteProgress};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::elevate::protocol::{
+    AuthenticatedStreamRequest, ClientHello, FlashToGoJob, FlashToGoOutcome, FlashUsbJob,
+    FlashUsbOutcome, HelperEnvelope, HelperStreamMsg, MAX_FLASH_REQUEST_BYTES,
+    is_valid_elev_pipe_name, is_valid_hex_128, parse_helper_flags, read_elev_token_file,
+};
+
+pub fn restore_usb_checked(
+    disk_id: &str,
+    label: &str,
+    allow_fixed: bool,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+) -> Result<RestoredUsb, String> {
+    let svc = native_disk_service();
+    gfl_engine::usb::restore_usb_full_capacity(
+        svc.as_ref(),
+        disk_id,
+        label,
+        allow_fixed,
+        expected_size,
+        expected_serial,
+    )
+    .map_err(|e| e.to_string())
+}
+
+pub fn benchmark_usb_checked(
+    disk_id: &str,
+    allow_fixed: bool,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+) -> Result<UsbSpeedBenchmarkReport, String> {
+    native_disk_service()
+        .benchmark_usb_for_togo(disk_id, allow_fixed, expected_size, expected_serial)
+        .map_err(|e| e.to_string())
+}
+
+fn open_locked_source_file(path: &Path, label: &str) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `FILE_SHARE_READ` (`0x1`) ONLY — deny concurrent write/delete across UAC TOCTOU window!
+        opts.share_mode(0x0000_0001);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path).map_err(|e| {
+        format!(
+            "Cannot open {label} `{}` from elevated helper ({e}). If the file is on a mapped network drive, copy it to a local folder first.",
+            path.display()
+        )
+    })?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("Cannot stat {label} `{}` ({e})", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing non-regular {label} path `{}`",
+            path.display()
+        ));
+    }
+    Ok(f)
+}
+
+/// On Linux, resolve an already-opened, already-hashed `File` via `/proc/self/fd/<fd>` so
+/// downstream `gfl_usb` calls open the EXACT verified inode without re-traversing any untrusted
+/// parent path (eliminating Unix path-swap TOCTOU completely).
+fn verified_read_path(original: &Path, locked_file: &std::fs::File) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", locked_file.as_raw_fd()));
+        if fd_path.exists() {
+            return fd_path;
+        }
+    }
+    let _ = locked_file;
+    original.to_path_buf()
+}
+
+fn verify_stream_sha256(
+    file: &mut std::fs::File,
+    expected_sha256: &str,
+    label: &str,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let progress_label = format!("Verifying {label} SHA-256");
+    let actual = gfl_usb::sha256_reader_with_progress(file, total, &progress_label, on_progress)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "{label} SHA-256 mismatch in elevated helper (expected {}, got {actual}) — refusing to flash modified cache file",
+            expected_sha256.to_ascii_lowercase()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_offline_cache_directory(
+    cache_dir: Option<&Path>,
+    expected_direct: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let Some(dir) = cache_dir else {
+        return Ok(());
+    };
+    // Verify `gfl-cache-manifest.json` + all direct package hashes & non-symlink constraints.
+    gfl_engine::offline::verify_offline_cache_manifest_hashes(dir).map_err(|e| e.to_string())?;
+
+    if expected_direct.is_empty() {
+        return Ok(());
+    }
+    let direct_dir = dir.join("direct");
+    for (app_id, exp_sha) in expected_direct {
+        let mut matched_any = false;
+        for ext in ["deb", "rpm"] {
+            let candidate = direct_dir.join(format!("{app_id}.{ext}"));
+            if candidate.exists() {
+                let mut f = open_locked_source_file(&candidate, "staged offline installer")?;
+                let actual = gfl_usb::sha256_reader_with_progress(&mut f, 0, app_id, &mut |_| {})
+                    .map_err(|e| e.to_string())?;
+                if !actual.eq_ignore_ascii_case(exp_sha) {
+                    return Err(format!(
+                        "Offline cached package `{app_id}.{ext}` SHA-256 mismatch across elevation boundary (expected {}, got {actual})",
+                        exp_sha.to_ascii_lowercase()
+                    ));
+                }
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            return Err(format!(
+                "Expected staged offline installer for `{app_id}` is missing from `{}`",
+                direct_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn execute_raw_flash_job(
+    req: &FlashUsbJob,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<FlashUsbOutcome, String> {
+    let mut locked_iso = open_locked_source_file(&req.iso_path, "ISO")?;
+    if let Some(ref exp_sha) = req.expected_iso_sha256 {
+        verify_stream_sha256(&mut locked_iso, exp_sha, "ISO", on_progress)?;
+    }
+    verify_offline_cache_directory(
+        req.offline_cache_dir.as_deref(),
+        &req.expected_offline_direct_sha256,
+    )?;
+
+    let iso_read_path = verified_read_path(&req.iso_path, &locked_iso);
+    let write_opts = gfl_usb::UsbWriteOptions {
+        max_single_fat32_bytes: req.max_single_fat32_bytes,
+        force_layout: None,
+        iso9660_max_extent_bytes: None,
+        offline_cache_dir: req.offline_cache_dir.clone(),
+    };
+    gfl_usb::preflight_iso_with_options(
+        &iso_read_path,
+        &req.payload,
+        req.expected_size,
+        &write_opts,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut raw = native_disk_service()
+        .open_raw_usb_verified(
+            &req.disk_id,
+            req.allow_fixed_usb,
+            req.expected_size,
+            req.expected_serial.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+    let disk_id = raw.disk_id.clone();
+    let report = gfl_usb::write_usb_device_with_options(
+        &mut raw.file,
+        raw.size_bytes,
+        raw.sector_align,
+        &iso_read_path,
+        &req.payload,
+        write_opts,
+        on_progress,
+    )
+    .map_err(|e| e.to_string())?;
+    drop(locked_iso);
+
+    on_progress(WriteProgress {
+        bytes_done: report.bytes_written,
+        bytes_total: report.bytes_written,
+        current: "Verifying flashed GPT & SHA-256 manifest".to_string(),
+    });
+    let verify_report =
+        gfl_usb::verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align)
+            .map_err(|e| e.to_string())?;
+    raw.finish().map_err(|e| e.to_string())?;
+    Ok(FlashUsbOutcome {
+        disk_id,
+        layout: report.layout,
+        files_written: report.files_written,
+        bytes_written: report.bytes_written,
+        grub_cfgs_written: report.grub_cfgs_written,
+        has_offline_cache: report.offline_cache_partition.is_some(),
+        verified_files_count: verify_report.verified_files_count,
+    })
+}
+
+pub fn execute_raw_togo_job(
+    req: &FlashToGoJob,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<FlashToGoOutcome, String> {
+    let locked_image = open_locked_source_file(&req.image_path, "Linux To Go image")?;
+    verify_offline_cache_directory(
+        req.offline_cache_dir.as_deref(),
+        &req.expected_offline_direct_sha256,
+    )?;
+
+    let image_read_path = verified_read_path(&req.image_path, &locked_image);
+    let togo_opts = ToGoWriteOptions {
+        expected_compressed_sha256: req.expected_compressed_sha256.clone(),
+        offline_cache_dir: req.offline_cache_dir.clone(),
+        ..ToGoWriteOptions::default()
+    };
+    gfl_usb::preflight_linux_togo_image(
+        &image_read_path,
+        &req.seed_files,
+        &togo_opts,
+        req.expected_size,
+        cancel,
+        on_progress,
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut raw = native_disk_service()
+        .open_raw_usb_verified(
+            &req.disk_id,
+            req.allow_fixed_usb,
+            req.expected_size,
+            req.expected_serial.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+    let disk_id = raw.disk_id.clone();
+    let report = gfl_usb::write_linux_togo_device(
+        &mut raw.file,
+        raw.size_bytes,
+        raw.sector_align,
+        &image_read_path,
+        &req.seed_files,
+        togo_opts,
+        cancel,
+        on_progress,
+    )
+    .map_err(|e| e.to_string())?;
+    drop(locked_image);
+
+    on_progress(WriteProgress {
+        bytes_done: report.raw_image_bytes,
+        bytes_total: report.raw_image_bytes.max(1),
+        current: "Verifying relocated Linux To Go GPT, ESP & GFLSEED".to_string(),
+    });
+    gfl_usb::verify_linux_togo_device(
+        &mut raw.file,
+        raw.size_bytes,
+        raw.sector_align,
+        &req.seed_files,
+        report.has_offline_cache,
+    )
+    .map_err(|e| e.to_string())?;
+    raw.finish().map_err(|e| e.to_string())?;
+    Ok(FlashToGoOutcome {
+        disk_id,
+        report,
+        seed_files_written: req.seed_files.len(),
+    })
+}
+
+pub fn run_authenticated_helper_stream<R, W, J, O, F>(
+    reader_src: R,
+    mut writer: W,
+    token: &str,
+    job_label: &str,
+    runner: F,
+) -> i32
+where
+    R: Read,
+    W: Write,
+    J: DeserializeOwned,
+    O: Serialize,
+    F: FnOnce(&J, &mut dyn FnMut(WriteProgress)) -> Result<O, String>,
+{
+    let Ok(mut hello_bytes) = serde_json::to_vec(&ClientHello {
+        token: token.to_string(),
+    }) else {
+        return 2;
+    };
+    hello_bytes.push(b'\n');
+    if writer.write_all(&hello_bytes).is_err() || writer.flush().is_err() {
+        return 2;
+    }
+
+    let mut req_line = String::new();
+    {
+        let mut reader = BufReader::new(reader_src.take(MAX_FLASH_REQUEST_BYTES + 1));
+        if reader.read_line(&mut req_line).is_err() {
+            return 2;
+        }
+    }
+
+    let send_done = |w: &mut W, res: Result<O, String>| -> i32 {
+        let (exit_code, env) = match res {
+            Ok(data) => (
+                0,
+                HelperEnvelope::Ok {
+                    token: token.to_string(),
+                    data,
+                },
+            ),
+            Err(message) => (
+                1,
+                HelperEnvelope::Err {
+                    token: token.to_string(),
+                    message,
+                },
+            ),
+        };
+        let msg = HelperStreamMsg::Done(env);
+        let Ok(mut bytes) = serde_json::to_vec(&msg) else {
+            return 2;
+        };
+        bytes.push(b'\n');
+        if w.write_all(&bytes).is_ok() && w.flush().is_ok() {
+            exit_code
+        } else {
+            2
+        }
+    };
+
+    if req_line.len() as u64 > MAX_FLASH_REQUEST_BYTES || !req_line.ends_with('\n') {
+        return send_done(
+            &mut writer,
+            Err(format!(
+                "{job_label} request exceeded 8 MiB safety cap or was truncated"
+            )),
+        );
+    }
+
+    let auth_req: AuthenticatedStreamRequest<J> =
+        match serde_json::from_str(req_line.trim_end_matches(['\r', '\n'])) {
+            Ok(req) => req,
+            Err(e) => {
+                return send_done(
+                    &mut writer,
+                    Err(format!("invalid {job_label} request JSON: {e}")),
+                );
+            }
+        };
+    if auth_req.token != token {
+        return 2;
+    }
+
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let res = runner(&auth_req.job, &mut |wp| {
+        let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
+        if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
+            let pmsg = HelperStreamMsg::<O>::Progress {
+                token: token.to_string(),
+                current: wp.current,
+                bytes_done: wp.bytes_done,
+                bytes_total: wp.bytes_total,
+            };
+            if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
+                bytes.push(b'\n');
+                let _ = writer.write_all(&bytes);
+                let _ = writer.flush();
+            }
+            last_emit = Instant::now();
+        }
+    });
+
+    send_done(&mut writer, res)
+}
+
+fn write_helper_output<T: Serialize>(pipe_path: &Path, token: &str, res: Result<T, String>) -> i32 {
+    let (exit_code, env) = match res {
+        Ok(data) => (
+            0,
+            HelperEnvelope::Ok {
+                token: token.to_string(),
+                data,
+            },
+        ),
+        Err(message) => (
+            1,
+            HelperEnvelope::Err {
+                token: token.to_string(),
+                message,
+            },
+        ),
+    };
+    let Ok(bytes) = serde_json::to_vec(&env) else {
+        return 2;
+    };
+    #[cfg(windows)]
+    {
+        let Ok(mut f) = crate::elevate::win_pipe::open_pipe_client_anonymous(pipe_path) else {
+            return 2;
+        };
+        if f.write_all(&bytes).is_ok() && f.flush().is_ok() {
+            exit_code
+        } else {
+            2
+        }
+    }
+    #[cfg(unix)]
+    {
+        let Ok(mut s) = crate::elevate::unix_sock::connect_unix_helper_socket(pipe_path) else {
+            return 2;
+        };
+        if s.write_all(&bytes).is_ok() && s.flush().is_ok() {
+            exit_code
+        } else {
+            2
+        }
+    }
+}
+
+pub fn run_flash_usb_raw_helper(pipe_path: &Path, token: &str) -> i32 {
+    #[cfg(windows)]
+    {
+        let Ok(pipe_file) = crate::elevate::win_pipe::open_pipe_client_duplex_anonymous(pipe_path)
+        else {
+            return 2;
+        };
+        run_authenticated_helper_stream(
+            &pipe_file,
+            &pipe_file,
+            token,
+            "flash-usb-raw",
+            execute_raw_flash_job,
+        )
+    }
+    #[cfg(unix)]
+    {
+        let Ok(stream) = crate::elevate::unix_sock::connect_unix_helper_socket(pipe_path) else {
+            return 2;
+        };
+        let Ok(writer) = stream.try_clone() else {
+            return 2;
+        };
+        run_authenticated_helper_stream(
+            stream,
+            writer,
+            token,
+            "flash-usb-raw",
+            execute_raw_flash_job,
+        )
+    }
+}
+
+pub fn run_flash_togo_raw_helper(pipe_path: &Path, token: &str) -> i32 {
+    #[cfg(windows)]
+    {
+        let Ok(pipe_file) = crate::elevate::win_pipe::open_pipe_client_duplex_anonymous(pipe_path)
+        else {
+            return 2;
+        };
+        run_authenticated_helper_stream(
+            &pipe_file,
+            &pipe_file,
+            token,
+            "flash-togo-raw",
+            |job, on_prog| execute_raw_togo_job(job, None, on_prog),
+        )
+    }
+    #[cfg(unix)]
+    {
+        let Ok(stream) = crate::elevate::unix_sock::connect_unix_helper_socket(pipe_path) else {
+            return 2;
+        };
+        let Ok(writer) = stream.try_clone() else {
+            return 2;
+        };
+        run_authenticated_helper_stream(stream, writer, token, "flash-togo-raw", |job, on_prog| {
+            execute_raw_togo_job(job, None, on_prog)
+        })
+    }
+}
+
+pub fn run_helper_cli(args: &[String]) -> i32 {
+    let Some(subcmd) = args.first().map(String::as_str) else {
+        return 2;
+    };
+    let Ok(flags) = parse_helper_flags(&args[1..]) else {
+        return 2;
+    };
+    let Some(pipe_str) = flags.pipe.as_deref() else {
+        return 2;
+    };
+    let resolved_token = match (&flags.token, &flags.token_file) {
+        (Some(t), None) => t.clone(),
+        (None, Some(tf)) => match read_elev_token_file(tf) {
+            Ok(t) => t,
+            Err(_) => return 2,
+        },
+        _ => return 2,
+    };
+    let token = resolved_token.as_str();
+    if !is_valid_elev_pipe_name(pipe_str) || !is_valid_hex_128(token) {
+        return 2;
+    }
+    let pipe_path = Path::new(pipe_str);
+
+    match subcmd {
+        "read-wifi" => {
+            let res = native_host_service()
+                .read_current_wifi()
+                .map_err(|e| e.to_string());
+            write_helper_output(pipe_path, token, res)
+        }
+        "read-wifi-detailed" => {
+            let res = native_host_service()
+                .read_current_wifi_detailed()
+                .map_err(|e| e.to_string());
+            write_helper_output(pipe_path, token, res)
+        }
+        "restore-usb" => {
+            let Some(disk) = flags.disk.as_deref() else {
+                return write_helper_output::<RestoredUsb>(
+                    pipe_path,
+                    token,
+                    Err("missing --disk argument".into()),
+                );
+            };
+            let Some(label) = flags.label.as_deref() else {
+                return write_helper_output::<RestoredUsb>(
+                    pipe_path,
+                    token,
+                    Err("missing --label argument".into()),
+                );
+            };
+            let res = restore_usb_checked(
+                disk,
+                label,
+                flags.allow_fixed_usb,
+                flags.expected_size,
+                flags.expected_serial.as_deref(),
+            );
+            write_helper_output(pipe_path, token, res)
+        }
+        "benchmark-usb" => {
+            let Some(disk) = flags.disk.as_deref() else {
+                return write_helper_output::<UsbSpeedBenchmarkReport>(
+                    pipe_path,
+                    token,
+                    Err("missing --disk argument".into()),
+                );
+            };
+            let res = benchmark_usb_checked(
+                disk,
+                flags.allow_fixed_usb,
+                flags.expected_size,
+                flags.expected_serial.as_deref(),
+            );
+            write_helper_output(pipe_path, token, res)
+        }
+        "flash-usb-raw" => run_flash_usb_raw_helper(pipe_path, token),
+        "flash-togo-raw" => run_flash_togo_raw_helper(pipe_path, token),
+        _ => 2,
+    }
+}

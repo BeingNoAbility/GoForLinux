@@ -1,0 +1,21 @@
+[package]
+name = "gfl-http"
+description = "Shared HTTP client builder, HTTPS-downgrade-safe redirect policy, captive-portal HTML detection, and bounded response streaming for GoForLinux."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+futures.workspace = true
+reqwest.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+gfl-testkit.workspace = true
+hex.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -9,6 +9,7 @@ on:
       - "apps/desktop/scripts/**"
       - "catalog/**"
       - "crates/gfl-catalog/**"
+      - "crates/gfl-schema/**"
       - "tests/fixtures/cross-stack-vectors.json"
   workflow_dispatch:
 
@@ -35,7 +36,7 @@ jobs:
       - name: Verify Minisign signature & Cross-Stack Golden Equivalence
         run: |
           cargo run -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig
-          cargo test -p gfl-catalog --test cross_stack_parity
+          cargo test -p gfl-adapter --test cross_stack_parity
 
       - uses: actions/setup-node@v7
         with:
@@ -57,12 +58,12 @@ jobs:
             sleep 5
           done
 
-      - name: Typecheck, test & build static Web Recipe Hub
+      - name: Typecheck, test & build static Web Recipe Studio
         working-directory: apps/desktop/web
         run: |
           npm run typecheck
           npm test
-          npm run build
+          npm run build:web
 
       - name: Stage signed OTA catalog alongside Web Recipe Hub
         run: |

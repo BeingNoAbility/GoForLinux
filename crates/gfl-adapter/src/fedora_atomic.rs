@@ -1,13 +1,4 @@
-//! Bazzite / Fedora Atomic (`fedora-atomic-v1`) adapter (`bootc` / `ostreecontainer` Anaconda).
-//!
-//! Supports both official Bazzite Anaconda `inst.stage2` OCI ISOs (`/bazzite-stable/oci-layout`)
-//! and Titanoboa Live ISOs (`/run/rootfsbase/usr/share/anaconda/interactive-defaults.ks`):
-//! - Preserves upstream `%pre` (BitLocker check), `%pre-install` (`bazzite_xboot`), `%onerror`,
-//!   `ostreecontainer`, and `%include /usr/share/anaconda/post-scripts/*.ks` (`bootc switch` &
-//!   Secure Boot key setup) while overriding only locale/keyboard/timezone/user/storage headers.
-//! - Auto-discovers `/run/install/repo/*/oci-layout` when `updates.img` overlays `stage2` rootfs.
-//! - Mounts `LABEL=GFLCACHE` (or `/gfl/cache` on the install medium) into `/mnt/sysroot/run/gfl-offline-cache`
-//!   via `%post --nochroot` so Flatpaks sideload 100% offline during installation without `dnf`.
+//! Bazzite / Fedora Atomic (`fedora-atomic-v1`) adapter (`bootc` / `ostreecontainer` Anaconda + `gfl-agent`).
 
 use std::collections::BTreeMap;
 
@@ -17,13 +8,12 @@ use gfl_schema::{
 };
 use serde_json::json;
 
-use crate::context::{LIB_DIR, ProvisionContext};
+use crate::context::{GFL_AGENT_PATH, LIB_DIR, ProvisionContext};
 use crate::fedora::{
     KS_SAFE, KS_WIPE, UPDATES_SAFE, UPDATES_WIPE, build_anaconda_updates_img,
-    build_ventoy_live_bridge_targz, render_offline_cache_nochroot_mount,
+    build_ventoy_live_bridge_targz, encode_b64_wrapped, render_offline_cache_nochroot_mount,
     render_offline_cache_nochroot_umount, render_single_disk_wipe_guard_ks,
 };
-use crate::ubuntu::base64_lite::encode_wrapped;
 use crate::{AdapterError, DistroAdapter};
 
 pub struct FedoraAtomicAdapter;
@@ -47,14 +37,6 @@ fn escape_ks_dquote(s: &str) -> String {
     out
 }
 
-/// Render `%pre` for `fedora-atomic-v1`:
-/// 1. Preserves ALL upstream `%pre`, `%pre-install`, `%post`, `%onerror`, `ostreecontainer`, and
-///    `%include` directives from Bazzite's `interactive-defaults.ks` (tracking `%...%end` blocks
-///    without breaking early on section headers).
-/// 2. If `updates.img` overlaid `interactive-defaults.ks` on an `inst.stage2` ISO where
-///    `/run/rootfsbase` is absent, synthesizes the offline `ostreecontainer` deployment directive
-///    from `/run/install/repo/*/oci-layout` and includes `/usr/share/anaconda/post-scripts/*.ks`.
-/// 3. Applies the Fail-Closed Single-Internal-Disk Wipe Guard when `wipe == true`.
 fn render_atomic_pre_script(wipe: bool) -> String {
     let mut pre = String::from(
         r##"set -eu
@@ -90,7 +72,7 @@ if [ -n "$upstream_ks" ] && [ -r "$upstream_ks" ]; then
     if [ "$in_section" = 1 ]; then
       printf "${pct}s\n" "$line" >>"$out_upstream"
       case "$trimmed" in
-        "${pct}end"|"${pct}end "[[:space:]]*|'${pct}end'*)
+        "${pct}end"|"${pct}end"[[:space:]]*)
           in_section=0
           ;;
       esac
@@ -176,11 +158,9 @@ pub fn render_atomic_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
             i.localization.keyboard_variant.as_deref()
         )
     ));
-    let tz_flag = if i.target.safety_mode == SafetyMode::InteractiveStorage {
-        ""
-    } else {
-        " --utc"
-    };
+    // P0 Fix: Use the per-entry `wipe` boolean so the Safe boot entry inside a wipe-enabled USB
+    // preserves local RTC for Windows dual-boot instead of emitting `--utc`.
+    let tz_flag = if wipe { " --utc" } else { "" };
     ks.push_str(&format!("timezone {}{tz_flag}\n", i.localization.timezone));
     ks.push_str("network --bootproto=dhcp --activate\n");
     ks.push_str("rootpw --lock\n");
@@ -212,26 +192,22 @@ pub fn render_atomic_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
     ks.push_str(&render_atomic_pre_script(wipe));
     ks.push_str("%end\n\n");
 
-    // Mount `LABEL=GFLCACHE` (or `/gfl/cache` on the install medium) into the target sysroot
-    // BEFORE entering the chrooted `%post` so Flatpaks install 100% offline during OS installation.
     ks.push_str("%post --nochroot --log=/tmp/goforlinux-ks-cache-mount.log\n");
     ks.push_str(render_offline_cache_nochroot_mount());
     ks.push_str("%end\n\n");
 
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
-    for f in ctx.installed_files() {
+    for f in ctx.installed_config_files() {
         ks.push_str(&format!("mkdir -p {}\n", f.dir()));
         ks.push_str(&format!("base64 -d > {} <<'GFL_B64_EOF'\n", f.path));
-        ks.push_str(&encode_wrapped(&f.contents));
+        ks.push_str(&encode_b64_wrapped(&f.contents));
         ks.push_str("\nGFL_B64_EOF\n");
         ks.push_str(&format!("chmod {:o} {}\n", f.mode, f.path));
     }
+    ks.push_str(&format!("{GFL_AGENT_PATH} apply --stage install || true\n"));
     ks.push_str(&format!(
-        "/usr/bin/bash {LIB_DIR}/provision.sh install || true\n"
-    ));
-    ks.push_str(&format!(
-        "/usr/bin/bash {LIB_DIR}/provision.sh register-firstboot || true\n"
+        "{GFL_AGENT_PATH} apply --stage register-firstboot || true\n"
     ));
     ks.push_str("%end\n\n");
 
@@ -277,9 +253,6 @@ impl DistroAdapter for FedoraAtomicAdapter {
             overlay.push(OverlayFile::binary(UPDATES_WIPE, wu.clone()));
         }
 
-        // Use dracut-native `hd:LABEL=GOFORLINUX:/gfl/updates-*.img` so both `inst.stage2`
-        // Bazzite ISOs and `rd.live.image` Titanoboa Live ISOs unpack `interactive-defaults.ks`
-        // inside initramfs before Anaconda starts.
         let mut entries = vec![BootEntry::standard(
             BootEntryKind::SafeInstall,
             format!(
@@ -380,10 +353,9 @@ mod tests {
     };
 
     #[test]
-    fn bazzite_atomic_payload_rewrites_stage2_label_preserves_ostreecontainer_and_uses_usr_local() {
+    fn bazzite_atomic_payload_rewrites_stage2_label_preserves_ostreecontainer_and_uses_gfl_agent() {
         let mut cat: RemoteCatalog =
             serde_json::from_str(include_str!("../../../catalog/catalog.v1.json")).unwrap();
-        // Inject minimal bazzite-kde spec matching builtins
         cat.mirror_pools.insert(
             "bazzite-releases".into(),
             gfl_schema::MirrorPool {
@@ -429,7 +401,7 @@ mod tests {
             schema_version: gfl_schema::SCHEMA_VERSION,
             target: TargetConfig {
                 distro_id: "bazzite-kde".into(),
-                safety_mode: SafetyMode::InteractiveStorage,
+                safety_mode: SafetyMode::FullWipeUnattended,
                 include_live_entry: true,
             },
             identity: IdentityConfig {
@@ -437,7 +409,7 @@ mod tests {
                 username: "alex".into(),
                 password_sha512: hash_password_sha512("correct-horse").unwrap(),
                 hostname: "alex-bazzite".into(),
-                auto_login: true,
+                auto_login: false,
                 ssh_authorized_keys: Vec::new(),
                 enable_ssh_server: false,
             },
@@ -468,32 +440,24 @@ mod tests {
         let payload = crate::generate_payload(&intent, &cat).unwrap();
         assert_eq!(payload.adapter_id, "fedora-atomic-v1");
 
-        // Verify real Bazzite EFI/BOOT/grub.cfg `inst.stage2=hd:LABEL=bazzite-x86_64-stable` is preserved and rewritten!
         let bazzite_orig_grub = "menuentry 'Install bazzite 41' {\n\tlinuxefi /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=bazzite-x86_64-stable quiet\n\tinitrdefi /images/pxeboot/initrd.img\n}\n";
         let rendered_grub = render_grub_cfg(
             &payload.boot_menu,
             Some(bazzite_orig_grub),
             Some("bazzite-x86_64-stable"),
         );
-        assert!(
-            rendered_grub.contains("inst.stage2=hd:LABEL=GOFORLINUX"),
-            "missing inst.stage2=hd:LABEL=GOFORLINUX in:\n{rendered_grub}"
-        );
-        assert!(
-            rendered_grub.contains("inst.updates=hd:LABEL=GOFORLINUX:/gfl/updates-safe.img"),
-            "missing inst.updates in:\n{rendered_grub}"
-        );
+        assert!(rendered_grub.contains("inst.stage2=hd:LABEL=GOFORLINUX"));
+        assert!(rendered_grub.contains("inst.updates=hd:LABEL=GOFORLINUX:/gfl/updates-safe.img"));
 
-        let ks = payload
-            .overlay_files
-            .iter()
-            .find(|f| f.path == KS_SAFE)
-            .map(|f| std::str::from_utf8(&f.contents).unwrap())
-            .unwrap();
-        assert!(ks.contains("distro-fedora-atomic.sh"));
-        assert!(ks.contains("/usr/local/share/goforlinux/setup-receipt.html"));
-        assert!(!ks.contains("base64 -d > /usr/share/goforlinux/setup-receipt.html"));
-        assert!(ks.contains("ostreecontainer --url="));
-        assert!(ks.contains("mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/GFLCACHE"));
+        let safe_ks = payload.overlay(KS_SAFE).unwrap().as_str().unwrap();
+        let wipe_ks = payload.overlay(KS_WIPE).unwrap().as_str().unwrap();
+        assert!(
+            safe_ks.contains("timezone Asia/Shanghai\n"),
+            "safe entry must NOT get --utc even when wipe is enabled"
+        );
+        assert!(wipe_ks.contains("timezone Asia/Shanghai --utc\n"));
+        assert!(safe_ks.contains("/usr/local/bin/gfl-agent apply --stage install"));
+        assert!(safe_ks.contains("/usr/local/share/goforlinux/setup-receipt.html"));
+        assert!(safe_ks.contains("ostreecontainer --url="));
     }
 }

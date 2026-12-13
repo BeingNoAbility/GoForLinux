@@ -1,41 +1,35 @@
-import { useState } from "react";
+import { useMemo } from "react";
 import {
   Check,
   Copy,
   Download,
+  QrCode,
   Rocket,
   ShieldCheck,
   Sparkles,
   Terminal,
-  Usb,
 } from "lucide-react";
-import type { UiLang } from "../../i18n";
 import type { Dictionary } from "../../i18n/en";
 import {
   DESKTOP_DOWNLOAD_OS_ORDER,
   getReleaseDownloadProfile,
 } from "../../lib/hostPlatform";
+import { renderQrSvgPath } from "../../lib/qr";
 import {
   buildCliInitSnippet,
   encodeRecipeDeepLink,
   encodeRecipeShareHash,
   serializeRecipeJson,
 } from "../../lib/recipe";
-import { parseSshAuthorizedKeysInput } from "../../lib/validation";
 import { useEnvironment } from "../../state/wizardStore";
 import type {
   ExperienceConfig,
   LocalizationConfig,
-  ProxyConfig,
-  RemoteCatalog,
   SoftwareSelection,
-  WifiConfig,
 } from "../../types/gfl";
 import { copyTextToClipboard, makeSafeRecipeFilename } from "../RecipeModal";
-import { EmergencyQrCheatSheetCard } from "./EmergencyQrCheatSheetCard";
 
 export function WebWorkshopHandoffPanel({
-  catalog,
   distroId,
   distroName,
   includeLiveEntry,
@@ -44,23 +38,11 @@ export function WebWorkshopHandoffPanel({
   experience,
   software,
   recipeTitle,
-  displayName,
   username,
-  setUsername,
-  plainPassword,
-  setPlainPassword,
-  hostname,
-  autoLogin,
-  sshKeysInput,
-  enableSshServer,
-  wifi,
-  proxy,
   webCopiedKind,
   setWebCopiedKind,
-  uiLang,
   t,
 }: {
-  catalog: RemoteCatalog | null;
   distroId: string;
   distroName: string;
   includeLiveEntry: boolean;
@@ -69,100 +51,59 @@ export function WebWorkshopHandoffPanel({
   experience: ExperienceConfig;
   software: SoftwareSelection;
   recipeTitle?: string;
-  displayName: string;
   username: string;
-  setUsername: (u: string) => void;
-  plainPassword: string;
-  setPlainPassword: (p: string) => void;
-  hostname: string;
-  autoLogin: boolean;
-  sshKeysInput: string;
-  enableSshServer: boolean;
-  wifi: WifiConfig | null;
-  proxy: ProxyConfig;
   webCopiedKind: "pcDownload" | "mobileLink" | "link" | "cli" | null;
   setWebCopiedKind: (
     v: "pcDownload" | "mobileLink" | "link" | "cli" | null,
   ) => void;
-  uiLang: UiLang;
   t: Dictionary;
 }) {
   const { webDownloadOs, setWebDownloadOs } = useEnvironment();
-  const [buildingZip, setBuildingZip] = useState(false);
-  const [zipError, setZipError] = useState<string | null>(null);
-  const [lastZipInfo, setLastZipInfo] = useState<{
-    filename: string;
-    isoFilename: string;
-  } | null>(null);
-
   const downloadProfile = getReleaseDownloadProfile(webDownloadOs);
 
-  const regionProfile = localization.region_profile;
-  const recipe = {
-    schema_version: 1,
-    ...(recipeTitle ? { name: recipeTitle } : {}),
-    distro_id: distroId,
-    include_live_entry: includeLiveEntry,
-    region_profile: regionProfile,
-    experience,
-    software,
-  };
+  const recipe = useMemo(
+    () => ({
+      schema_version: 1,
+      ...(recipeTitle ? { name: recipeTitle } : {}),
+      distro_id: distroId,
+      include_live_entry: includeLiveEntry,
+      region_profile: localization.region_profile,
+      experience,
+      software,
+    }),
+    [
+      distroId,
+      experience,
+      includeLiveEntry,
+      localization.region_profile,
+      recipeTitle,
+      software,
+    ],
+  );
 
-  const handleDownloadVentoyZip = async () => {
-    if (!catalog || buildingZip || typeof document === "undefined") return;
-    setZipError(null);
-    setBuildingZip(true);
-    try {
-      const { buildBrowserVentoyBundleZip } = await import(
-        "../../lib/ventoyBundleZip"
-      );
-      const built = await buildBrowserVentoyBundleZip({
-        catalog,
-        distroId,
-        includeLiveEntry,
-        displayName,
-        username,
-        plainPassword,
-        hostname,
-        autoLogin,
-        localization,
-        experience,
-        software,
-        recipeName: recipeTitle ?? null,
-        wifi,
-        proxy,
-        sshAuthorizedKeys: parseSshAuthorizedKeysInput(sshKeysInput),
-        enableSshServer,
-      });
-      const blob = new Blob([built.zipBytes as unknown as BlobPart], {
-        type: "application/zip",
-      });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = built.filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      window.setTimeout(() => URL.revokeObjectURL(url), 1500);
-      setLastZipInfo({
-        filename: built.filename,
-        isoFilename: built.isoFilename,
-      });
-    } catch (err: unknown) {
-      setZipError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBuildingZip(false);
+  const shareHash = useMemo(() => encodeRecipeShareHash(recipe), [recipe]);
+  const shareUrl = useMemo(() => {
+    if (
+      typeof window !== "undefined" &&
+      /^https?:$/i.test(window.location.protocol)
+    ) {
+      return `${window.location.origin}${window.location.pathname}${shareHash}`;
     }
-  };
+    return `https://beingnoability.github.io/GoForLinux/${shareHash}`;
+  }, [shareHash]);
 
-  const shareHash = encodeRecipeShareHash(recipe);
-  const shareUrl =
-    typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol)
-      ? `${window.location.origin}${window.location.pathname}${shareHash}`
-      : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
-  const deepLink = encodeRecipeDeepLink(recipe);
-  const cliSnippet = buildCliInitSnippet(shareUrl, username, webDownloadOs);
+  const deepLink = useMemo(() => encodeRecipeDeepLink(recipe), [recipe]);
+  const cliSnippet = useMemo(
+    () => buildCliInitSnippet(shareUrl, username, webDownloadOs),
+    [shareUrl, username, webDownloadOs],
+  );
+
+  // Render QR for the full share URL when within budget, or compact `#r=` share hash otherwise.
+  const recipeQr = useMemo(() => {
+    const qrPayload =
+      new TextEncoder().encode(shareUrl).length <= 440 ? shareUrl : shareHash;
+    return renderQrSvgPath(qrPayload);
+  }, [shareHash, shareUrl]);
 
   const handleDownloadRecipeJson = () => {
     if (typeof document === "undefined") return;
@@ -186,7 +127,7 @@ export function WebWorkshopHandoffPanel({
           <div className="space-y-1 min-w-0">
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                {t.flashExtras.armingSafeBadge}
+                {t.recipes.zeroSecretsBadge}
               </span>
               <span className="text-[13px] font-semibold text-zinc-100">
                 {t.step4.safeModeTitle}
@@ -330,7 +271,7 @@ export function WebWorkshopHandoffPanel({
 
           <a
             href={deepLink}
-            className="h-10 px-3.5 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.12] text-zinc-100 font-medium text-xs inline-flex items-center gap-1.5 transition"
+            className="h-10 px-3.5 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.12] text-zinc-100 font-medium text-xs inline-flex items-center gap-1.5 transition"
           >
             <Rocket className="w-3.5 h-3.5 text-emerald-400" />
             <span>{t.recipes.openInDesktopBtn}</span>
@@ -347,7 +288,7 @@ export function WebWorkshopHandoffPanel({
               href={sec.url}
               target="_blank"
               rel="noopener noreferrer"
-              className="h-7 px-2.5 rounded bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.09] font-mono text-[11px] text-zinc-200 inline-flex items-center gap-1 transition"
+              className="h-7 px-2.5 rounded bg-surface-3 hover:bg-surface-hover border border-white/[0.09] font-mono text-[11px] text-zinc-200 inline-flex items-center gap-1 transition"
             >
               <Download className="w-3 h-3 text-emerald-400" />
               <span>{sec.label}</span>
@@ -360,7 +301,7 @@ export function WebWorkshopHandoffPanel({
             href={downloadProfile.cliUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="h-7 px-2.5 rounded bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.09] font-mono text-[11px] text-zinc-300 inline-flex items-center gap-1 transition"
+            className="h-7 px-2.5 rounded bg-surface-3 hover:bg-surface-hover border border-white/[0.09] font-mono text-[11px] text-zinc-300 inline-flex items-center gap-1 transition"
           >
             <Terminal className="w-3 h-3 text-zinc-400" />
             <span>{downloadProfile.cliAsset}</span>
@@ -371,7 +312,7 @@ export function WebWorkshopHandoffPanel({
           <button
             type="button"
             onClick={handleDownloadRecipeJson}
-            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
+            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
           >
             <Download className="w-3.5 h-3.5 text-emerald-400" />
             <span>
@@ -386,7 +327,7 @@ export function WebWorkshopHandoffPanel({
               setWebCopiedKind("link");
               window.setTimeout(() => setWebCopiedKind(null), 2000);
             }}
-            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
+            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
           >
             {webCopiedKind === "link" ? (
               <>
@@ -409,7 +350,7 @@ export function WebWorkshopHandoffPanel({
               window.setTimeout(() => setWebCopiedKind(null), 2000);
             }}
             title={cliSnippet}
-            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1f28] border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
+            className="h-8 px-3 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.1] text-xs text-zinc-200 inline-flex items-center gap-1.5 transition cursor-pointer"
           >
             {webCopiedKind === "cli" ? (
               <>
@@ -427,6 +368,39 @@ export function WebWorkshopHandoffPanel({
           </button>
         </div>
 
+        {/* Scannable Zero-Secret Recipe QR Card */}
+        <div className="rounded-md bg-surface-3 border border-white/[0.08] p-3.5 flex flex-col sm:flex-row items-start sm:items-center gap-3.5">
+          <div className="p-1.5 rounded-md bg-white shrink-0">
+            <svg
+              viewBox={`0 0 ${recipeQr.viewBoxSize} ${recipeQr.viewBoxSize}`}
+              width={96}
+              height={96}
+              shapeRendering="crispEdges"
+              role="img"
+              aria-label={t.studio.webRecipeQrTitle}
+            >
+              <rect
+                width={recipeQr.viewBoxSize}
+                height={recipeQr.viewBoxSize}
+                fill="#ffffff"
+              />
+              <path d={recipeQr.pathD} fill="#09090b" />
+            </svg>
+          </div>
+          <div className="min-w-0 flex-1 space-y-1.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+              <QrCode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>{t.studio.webRecipeQrTitle}</span>
+            </div>
+            <p className="text-[11.5px] text-zinc-400 leading-relaxed">
+              {t.studio.webRecipeQrSubtitle}
+            </p>
+            <code className="block rounded bg-surface-2 border border-white/[0.06] px-2.5 py-1.5 text-[11px] font-mono text-emerald-300 truncate select-text">
+              {cliSnippet}
+            </code>
+          </div>
+        </div>
+
         <div className="rounded-md bg-surface-3 border border-white/[0.08] p-3 space-y-1 select-text">
           <div className="text-xs font-semibold text-emerald-300">
             {t.flashExtras.webOsDownload.trustTipTitle[webDownloadOs]}
@@ -440,92 +414,6 @@ export function WebWorkshopHandoffPanel({
           {t.flashExtras.webDownloadGuideNote}
         </p>
       </section>
-
-      {catalog && (
-        <section className="rounded-lg bg-surface-2 border border-white/[0.1] p-4 sm:p-5 space-y-3.5">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Usb className="w-4 h-4 text-emerald-400 shrink-0" />
-              <h2 className="text-[13.5px] sm:text-[14px] font-semibold text-zinc-100">
-                {t.flashExtras.webVentoyZipTitle}
-              </h2>
-            </div>
-            <p className="text-xs text-zinc-300 leading-relaxed">
-              {t.flashExtras.webVentoyZipBody}
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <input
-              type="text"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder={t.flashExtras.webVentoyUsernamePlaceholder}
-              aria-label={t.flashExtras.webVentoyUsernamePlaceholder}
-              className="h-9 rounded-md bg-surface-3 border border-white/[0.12] px-3 text-xs font-mono text-zinc-100 select-text"
-            />
-            <input
-              type="password"
-              value={plainPassword}
-              onChange={(e) => setPlainPassword(e.target.value)}
-              placeholder={t.flashExtras.webVentoyPasswordPlaceholder}
-              aria-label={t.flashExtras.webVentoyPasswordPlaceholder}
-              className="h-9 rounded-md bg-surface-3 border border-white/[0.12] px-3 text-xs text-zinc-100 select-text"
-            />
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              disabled={buildingZip || [...plainPassword].length < 4}
-              onClick={() => void handleDownloadVentoyZip()}
-              className="h-9 px-4 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-500/45 text-emerald-200 font-semibold text-xs inline-flex items-center gap-2 transition cursor-pointer disabled:cursor-not-allowed"
-            >
-              <Download className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-              <span>
-                {buildingZip
-                  ? t.flashExtras.webVentoyBuildingBtn
-                  : t.flashExtras.webVentoyDownloadBtn}
-              </span>
-            </button>
-          </div>
-
-          {zipError && (
-            <div className="rounded-md bg-rose-500/[0.08] border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
-              {zipError}
-            </div>
-          )}
-
-          {lastZipInfo && (
-            <div className="space-y-3 select-text">
-              <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-3 py-2.5 space-y-1 text-xs">
-                <div className="font-mono font-semibold text-emerald-300 break-all">
-                  {t.flashExtras.webVentoyReadyPrefix} {lastZipInfo.filename}
-                </div>
-                <div className="text-zinc-300 leading-relaxed">
-                  {t.flashExtras.webVentoyUnzipHint} (
-                  <code className="font-mono text-zinc-100">
-                    /ISO/{lastZipInfo.isoFilename}
-                  </code>
-                  )
-                </div>
-              </div>
-
-              <EmergencyQrCheatSheetCard
-                distroId={distroId}
-                distroName={distroName}
-                username={username}
-                hostname={hostname}
-                safetyMode="interactive_storage"
-                isLinuxToGo={false}
-                hostPreflight={null}
-                uiLang={uiLang}
-                t={t}
-              />
-            </div>
-          )}
-        </section>
-      )}
     </div>
   );
 }

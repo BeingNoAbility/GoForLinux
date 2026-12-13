@@ -25,7 +25,6 @@ pub(crate) fn is_safe_distro_id(id: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct RemoteCatalog {
     pub schema_version: u32,
     pub generated_at: String,
@@ -45,7 +44,6 @@ pub enum DistroFamily {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DistroSpec {
     pub id: String,
     pub family: DistroFamily,
@@ -69,7 +67,6 @@ pub struct DistroSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ToGoImageSpec {
     pub filename: String,
     pub compressed_bytes: u64,
@@ -84,7 +81,6 @@ pub struct ToGoImageSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct IsoSpec {
     pub filename: String,
     pub size_bytes: u64,
@@ -100,7 +96,6 @@ pub struct IsoSpec {
 
 /// Which mirror pool to use for each kind of traffic.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DistroPools {
     pub iso: String,
     pub pkg: String,
@@ -122,7 +117,6 @@ pub enum PoolKind {
 /// A set of equivalent mirrors. Every `base_url` points at the *same* directory root,
 /// so any relative path (e.g. `probe_path`, `IsoSpec::relative_path`) works on all of them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MirrorPool {
     pub kind: PoolKind,
     /// Small, always-present file used for reachability / latency probes.
@@ -131,7 +125,6 @@ pub struct MirrorPool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MirrorEntry {
     pub id: String,
     pub name: String,
@@ -183,7 +176,6 @@ impl MirrorPool {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CuratedPreset {
     pub id: String,
     #[serde(default)]
@@ -200,8 +192,20 @@ pub struct CuratedPreset {
     pub flatpak_ids: Vec<String>,
 }
 
+/// How a curated app is provisioned on immutable / atomic distros (e.g. `fedora-atomic-v1` / Bazzite).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ImmutableAppInstaller {
+    /// Already pre-baked inside the base immutable OS image (zero post-boot package installs).
+    PreBaked {
+        #[serde(default)]
+        enables_gaming_ready: bool,
+    },
+    /// Installed via Flatpak on immutable distros (eligible for `GFLCACHE` offline sideloading).
+    Flatpak { app_id: String },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct CuratedApp {
     pub id: String,
     pub name: String,
@@ -209,13 +213,16 @@ pub struct CuratedApp {
     pub regions: Vec<String>,
     #[serde(default)]
     pub description_i18n: BTreeMap<String, String>,
-    /// How to install this app on each distro family.
+    /// How to install this app on each mutable distro family.
     pub installers: BTreeMap<DistroFamily, AppInstaller>,
+    /// Optional override for immutable / atomic distros (`fedora-atomic-v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immutable_installer: Option<ImmutableAppInstaller>,
 }
 
 /// One installation method for a curated app.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AppInstaller {
     /// Packages from the distro's own (speed-tested) APT mirrors.
     Apt { packages: Vec<String> },
@@ -242,7 +249,6 @@ pub enum AppInstaller {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MirrorProbeResult {
     pub mirror_id: String,
     pub name: String,
@@ -261,7 +267,6 @@ pub struct MirrorProbeResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct MirrorSpeedReport {
     pub pool_id: String,
     pub region_tags: Vec<String>,
@@ -493,6 +498,18 @@ impl RemoteCatalog {
                     d.version, d.id
                 )));
             }
+            if !is_safe_distro_id(&d.adapter) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "invalid adapter `{}` on distro `{}`",
+                    d.adapter, d.id
+                )));
+            }
+            if !is_safe_distro_id(&d.arch) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "invalid arch `{}` on distro `{}`",
+                    d.arch, d.id
+                )));
+            }
             if matches!(d.family, DistroFamily::Ubuntu)
                 && !d
                     .codename
@@ -508,6 +525,12 @@ impl RemoteCatalog {
                 return Err(CatalogLookupError::InvalidEntry(format!(
                     "unsafe ISO filename `{}` on distro `{}`",
                     d.iso.filename, d.id
+                )));
+            }
+            if d.iso.size_bytes == 0 {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "ISO size_bytes must be > 0 on distro `{}`",
+                    d.id
                 )));
             }
             if !is_safe_relative_repo_path(&d.iso.relative_path) {
@@ -551,6 +574,12 @@ impl RemoteCatalog {
                         d.id
                     )));
                 }
+                if tg.root_fs.trim().is_empty() {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "empty Linux To Go root_fs on distro `{}`",
+                        d.id
+                    )));
+                }
                 if !is_safe_relative_repo_path(&tg.relative_path) {
                     return Err(CatalogLookupError::InvalidEntry(format!(
                         "unsafe Linux To Go relative_path `{}` on distro `{}`",
@@ -587,9 +616,10 @@ impl RemoteCatalog {
                     "mirror pool `{pool_id}` must not be empty"
                 )));
             }
-            if pool.official().is_none() {
+            let official_count = pool.mirrors.iter().filter(|m| m.official).count();
+            if official_count != 1 {
                 return Err(CatalogLookupError::InvalidEntry(format!(
-                    "mirror pool `{pool_id}` must include an official fallback mirror"
+                    "mirror pool `{pool_id}` must include exactly one official fallback mirror (found {official_count})"
                 )));
             }
             let mut mirror_ids = BTreeSet::new();
@@ -600,9 +630,9 @@ impl RemoteCatalog {
                         m.id
                     )));
                 }
-                if !is_safe_url(&m.base_url) {
+                if m.base_url.ends_with('/') || !is_safe_url(&m.base_url) {
                     return Err(CatalogLookupError::InvalidEntry(format!(
-                        "unsafe base_url `{}` in pool `{pool_id}`",
+                        "unsafe or trailing-slash base_url `{}` in pool `{pool_id}`",
                         m.base_url
                     )));
                 }
@@ -619,11 +649,22 @@ impl RemoteCatalog {
 
         let mut app_ids = BTreeSet::new();
         for a in &self.curated_apps {
+            if !is_safe_distro_id(&a.id) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "invalid curated app id `{}`",
+                    a.id
+                )));
+            }
             if !app_ids.insert(&a.id) {
                 return Err(CatalogLookupError::InvalidEntry(format!(
                     "duplicate curated app id `{}`",
                     a.id
                 )));
+            }
+            if let Some(ImmutableAppInstaller::Flatpak { app_id }) = &a.immutable_installer
+                && !is_valid_flatpak_id(app_id)
+            {
+                return Err(CatalogLookupError::InvalidFlatpakId(app_id.clone()));
             }
             for inst in a.installers.values() {
                 match inst {
@@ -663,6 +704,12 @@ impl RemoteCatalog {
 
         let mut preset_ids = BTreeSet::new();
         for p in &self.curated_presets {
+            if !is_safe_distro_id(&p.id) {
+                return Err(CatalogLookupError::InvalidEntry(format!(
+                    "invalid preset id `{}`",
+                    p.id
+                )));
+            }
             if !preset_ids.insert(&p.id) {
                 return Err(CatalogLookupError::InvalidEntry(format!(
                     "duplicate preset id `{}`",
@@ -776,20 +823,18 @@ impl RemoteCatalog {
         };
 
         let mut gaming = base.gaming_ready;
-        for app in &base.native {
-            match app.id.as_str() {
-                // Pre-baked natively inside every official Bazzite OCI/ISO image.
-                "steam" => {
-                    gaming = true;
+        for resolved_app in &base.native {
+            let app = self.app(&resolved_app.id)?;
+            match &app.immutable_installer {
+                Some(ImmutableAppInstaller::PreBaked {
+                    enables_gaming_ready,
+                }) => {
+                    gaming |= *enables_gaming_ready;
                 }
-                "chrome" => push_fp("com.google.Chrome"),
-                "vscode" => push_fp("com.visualstudio.code"),
-                "wechat" => push_fp("com.tencent.WeChat"),
-                _ => {
-                    if let AppInstaller::Flatpak { app_id } = &app.installer {
-                        push_fp(app_id);
-                    }
+                Some(ImmutableAppInstaller::Flatpak { app_id }) => {
+                    push_fp(app_id);
                 }
+                None => {}
             }
         }
         for id in &base.flatpak_ids {
@@ -885,6 +930,7 @@ mod tests {
                 regions: vec!["*".to_string()],
                 description_i18n: BTreeMap::new(),
                 installers,
+                immutable_installer: None,
             }],
         }
     }

@@ -1,0 +1,941 @@
+//! Linux To Go Portable SSD First-Boot Initializer (`gfl-agent togo-init`).
+//!
+//! Replaces `gfl-togo-init.sh` (621 LOC) and fixes ALL 6 P0 Linux To Go bugs:
+//! 1. Resizes `/sysroot` on composefs/OSTree (Bazzite) or `/` on Ubuntu/Fedora.
+//! 2. Waits via `udevadm settle` + bounded retry for `GFLSEED` and NEVER writes
+//!    `togo-seeded.done` prematurely when `GFLSEED` is missing on first boot.
+//! 3. Verifies `GFLSEED` is `vfat`, `<= 128 MiB`, and on the **same parent whole disk**
+//!    as `/` (or `/sysroot`) before mounting or wiping — preventing arbitrary host disk wipes!
+//! 4. Checks `umount` exit status before wiping the `GFLSEED` block device.
+//! 5. Triggers `systemctl daemon-reload && systemctl start --no-block gfl-firstboot.service`
+//!    so apps/IME/codecs provision on **Boot #1** (not Boot #2).
+//! 6. Runs `restorecon -RF` when SELinux is active, and deletes the wiped P3 GPT entry via
+//!    `sfdisk --delete` so Windows never pops "You need to format the disk".
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+use gfl_schema::{ContainerRuntime, RegionProfile};
+
+use crate::apply::{
+    apply_autologin, apply_dev_cn_mirrors, apply_gaming_offline_tuning,
+    install_ntfs_steam_shortcut, install_welcome_autostart, register_firstboot_unit,
+    setup_ssh_keys, sync_container_access,
+};
+use crate::sys::{
+    AgentPaths, PLAN_META_FILENAME, PLAN_SECRETS_FILENAME, command_exists, find_block_by_label,
+    run_logged, write_file_mode,
+};
+
+const MAX_GFLSEED_BYTES: u64 = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToGoAction {
+    GrowAndSeed,
+    WearProtect,
+    RoamingHarden,
+}
+
+pub fn run_togo_init(
+    paths: &AgentPaths,
+    action: ToGoAction,
+    seed_dir_override: Option<&Path>,
+) -> Result<(), String> {
+    match action {
+        ToGoAction::WearProtect => {
+            apply_wear_protection(paths);
+            Ok(())
+        }
+        ToGoAction::RoamingHarden => {
+            apply_roaming_and_host_isolation(paths);
+            Ok(())
+        }
+        ToGoAction::GrowAndSeed => grow_and_seed(paths, seed_dir_override),
+    }
+}
+
+/// 1. Online rootfs expansion (supports Bazzite composefs `/sysroot` AND traditional `/`).
+fn expand_rootfs(paths: &AgentPaths) {
+    if paths.is_sandboxed() {
+        return;
+    }
+    // On OSTree/composefs (Bazzite), `/` is read-only composefs overlay while the real writable
+    // Btrfs volume is mounted at `/sysroot`. Check `/sysroot` first!
+    let mut target_mp = PathBuf::from("/");
+    let mut root_src = String::new();
+    let mut root_fstype = String::new();
+
+    if command_exists("findmnt") {
+        for cand in ["/sysroot", "/"] {
+            if let Ok(out) = Command::new("findmnt")
+                .args(["-n", "-o", "SOURCE,FSTYPE", cand])
+                .output()
+                && out.status.success()
+            {
+                let line = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let mut cols = line.split_whitespace();
+                if let (Some(src), Some(fst)) = (cols.next(), cols.next())
+                    && matches!(fst, "btrfs" | "ext4" | "ext3" | "ext2" | "xfs")
+                {
+                    target_mp = PathBuf::from(cand);
+                    root_src = src.to_string();
+                    root_fstype = fst.to_string();
+                    break;
+                }
+            }
+        }
+    }
+
+    let mp_s = target_mp.to_string_lossy().into_owned();
+    match root_fstype.as_str() {
+        "btrfs" if command_exists("btrfs") => {
+            paths.log(&format!("expanding btrfs root filesystem online ({mp_s})"));
+            let _ = run_logged(paths, "btrfs", &["filesystem", "resize", "max", &mp_s], &[]);
+            return;
+        }
+        "ext4" | "ext3" | "ext2" if !root_src.is_empty() && command_exists("resize2fs") => {
+            paths.log(&format!(
+                "expanding {root_fstype} root filesystem online ({root_src})"
+            ));
+            let _ = run_logged(paths, "resize2fs", &[&root_src], &[]);
+            return;
+        }
+        _ => {}
+    }
+    if Path::new("/usr/lib/systemd/systemd-growfs").is_file() {
+        let _ = run_logged(paths, "/usr/lib/systemd/systemd-growfs", &[&mp_s], &[]);
+    } else if command_exists("systemd-growfs") {
+        let _ = run_logged(paths, "systemd-growfs", &[&mp_s], &[]);
+    }
+}
+
+/// 2. Iron Law 1 — Flash Wear Protection (64M journald cap, zero disk swap, zram, btrfs zstd:1/noatime/ssd).
+pub fn apply_wear_protection(paths: &AgentPaths) {
+    let journal = "# Managed by GoForLinux (Linux To Go Iron Law 1: Flash Wear Protection)\n\
+[Journal]\n\
+SystemMaxUse=64M\n\
+RuntimeMaxUse=32M\n\
+SystemMaxFileSize=16M\n";
+    let _ = write_file_mode(
+        &paths.root_path("/etc/systemd/journald.conf.d/90-gfl-togo.conf"),
+        journal.as_bytes(),
+        0o644,
+    );
+
+    if !paths.is_sandboxed() && command_exists("swapoff") {
+        let _ = run_logged(paths, "swapoff", &["-a"], &[]);
+    }
+
+    let fstab = paths.root_path("/etc/fstab");
+    if fstab.is_file()
+        && let Ok(raw) = fs::read_to_string(&fstab)
+    {
+        let mut out_lines = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            let mut cols: Vec<String> = trimmed.split_whitespace().map(ToOwned::to_owned).collect();
+            if cols.len() < 4 {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if cols[2] == "swap" {
+                continue; // Drop disk swap to protect flash wear!
+            }
+            if cols[2] == "btrfs" {
+                let mut opts: Vec<String> = cols[3]
+                    .split(',')
+                    .filter(|o| !o.is_empty() && *o != "defaults" && *o != "relatime")
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if !opts.iter().any(|o| o.starts_with("compress=")) {
+                    opts.push("compress=zstd:1".into());
+                }
+                if !opts.iter().any(|o| o == "noatime") {
+                    opts.push("noatime".into());
+                }
+                if !opts.iter().any(|o| o == "ssd") {
+                    opts.push("ssd".into());
+                }
+                cols[3] = opts.join(",");
+            }
+            out_lines.push(cols.join(" "));
+        }
+        let _ = write_file_mode(&fstab, (out_lines.join("\n") + "\n").as_bytes(), 0o644);
+    }
+
+    if !paths.is_sandboxed()
+        && command_exists("findmnt")
+        && Command::new("findmnt")
+            .args(["-n", "-o", "FSTYPE", "/"])
+            .output()
+            .ok()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "btrfs")
+    {
+        let _ = run_logged(
+            paths,
+            "mount",
+            &["-o", "remount,compress=zstd:1,noatime,ssd", "/"],
+            &[],
+        );
+    }
+
+    let zram = "# Managed by GoForLinux (Linux To Go Iron Law 1: Pure-RAM Compressed ZRAM Swap)\n\
+[zram0]\n\
+zram-size = min(ram / 2, 8192)\n\
+compression-algorithm = zstd\n\
+swap-priority = 100\n";
+    let _ = write_file_mode(
+        &paths.root_path("/etc/systemd/zram-generator.conf"),
+        zram.as_bytes(),
+        0o644,
+    );
+}
+
+/// 3. Iron Law 4 — Cross-Machine Hardware Roaming & Host-Disk Isolation.
+pub fn apply_roaming_and_host_isolation(paths: &AgentPaths) {
+    let _ = fs::remove_file(paths.root_path("/etc/X11/xorg.conf"));
+    if let Ok(entries) = fs::read_dir(paths.root_path("/etc/X11/xorg.conf.d")) {
+        for e in entries.flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.contains("nvidia") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
+
+    let _ = write_file_mode(
+        &paths.root_path("/etc/dracut.conf.d/90-gfl-togo-universal.conf"),
+        b"# Managed by GoForLinux (Linux To Go Iron Law 4: Cross-Machine Universal Initramfs)\nhostonly=\"no\"\nadd_drivers+=\" uas usb_storage xhci_pci ehci_pci nvme vmd thunderbolt \"\n",
+        0o644,
+    );
+    let _ = write_file_mode(
+        &paths.root_path("/etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf"),
+        b"# Managed by GoForLinux (Linux To Go Iron Law 4: Cross-Machine Universal Initramfs)\nMODULES=most\n",
+        0o644,
+    );
+    let _ = write_file_mode(
+        &paths.root_path("/etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules"),
+        b"# Managed by GoForLinux (Linux To Go Iron Law 4: Host Internal Disk Isolation)\nSUBSYSTEM==\"block\", ENV{ID_BUS}!=\"usb\", KERNEL==\"nvme*|sd*|vd*|mmcblk*\", ENV{UDISKS_AUTO}=\"0\"\n",
+        0o644,
+    );
+    if !paths.is_sandboxed() && command_exists("udevadm") {
+        let _ = run_logged(paths, "udevadm", &["control", "--reload-rules"], &[]);
+    }
+    let _ = write_file_mode(
+        &paths.root_path("/etc/systemd/sleep.conf.d/90-gfl-togo.conf"),
+        b"# Managed by GoForLinux (Linux To Go Iron Law 4: Safe Cross-PC Portable SSD Roaming)\n[Sleep]\nAllowHibernation=no\nAllowHybridSleep=no\nAllowSuspendThenHibernate=no\n",
+        0o644,
+    );
+}
+
+/// Resolve the whole parent disk name (e.g. `sda` or `nvme0n1`) for a partition device path.
+fn parent_whole_disk_name(dev: &Path) -> Option<String> {
+    let canonical = fs::canonicalize(dev).unwrap_or_else(|_| dev.to_path_buf());
+    let base = canonical.file_name()?.to_string_lossy().into_owned();
+    let sys_entry = Path::new("/sys/class/block").join(&base);
+    if let Ok(resolved) = fs::canonicalize(&sys_entry)
+        && let Some(parent) = resolved.parent()
+        && parent.join("dev").exists()
+        && let Some(pk) = parent.file_name()
+    {
+        return Some(pk.to_string_lossy().into_owned());
+    }
+    if command_exists("lsblk")
+        && let Ok(out) = Command::new("lsblk")
+            .args(["-no", "PKNAME", &canonical.to_string_lossy()])
+            .output()
+        && out.status.success()
+    {
+        let pk = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !pk.is_empty() {
+            return Some(pk);
+        }
+    }
+    None
+}
+
+/// Verify that a candidate `GFLSEED` block device is:
+/// 1. `vfat` filesystem,
+/// 2. `<= 128 MiB` in size, AND
+/// 3. On the **EXACT SAME parent whole disk** as the booted `/` (or `/sysroot`) volume!
+fn verify_safe_gflseed_device(
+    paths: &AgentPaths,
+    seed_dev: &Path,
+) -> Result<(String, u32), String> {
+    let canonical = fs::canonicalize(seed_dev).unwrap_or_else(|_| seed_dev.to_path_buf());
+    let base = canonical
+        .file_name()
+        .ok_or_else(|| "invalid GFLSEED device path".to_string())?
+        .to_string_lossy()
+        .into_owned();
+
+    // Check filesystem type == vfat.
+    if command_exists("blkid") {
+        let out = Command::new("blkid")
+            .args(["-s", "TYPE", "-o", "value", &canonical.to_string_lossy()])
+            .output()
+            .map_err(|e| format!("blkid failed: {e}"))?;
+        let fstype = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .to_ascii_lowercase();
+        if fstype != "vfat" {
+            return Err(format!(
+                "refusing GFLSEED `{}`: filesystem is `{fstype}`, expected `vfat`",
+                canonical.display()
+            ));
+        }
+    }
+
+    // Check partition size <= 128 MiB via sysfs.
+    let size_path = Path::new("/sys/class/block").join(&base).join("size");
+    let sectors: u64 = fs::read_to_string(&size_path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(u64::MAX);
+    let bytes = sectors.saturating_mul(512);
+    if bytes == 0 || bytes > MAX_GFLSEED_BYTES {
+        return Err(format!(
+            "refusing GFLSEED `{}`: size {bytes} bytes exceeds 128 MiB safety bound",
+            canonical.display()
+        ));
+    }
+
+    // Check same parent disk as `/` or `/sysroot`!
+    let seed_parent = parent_whole_disk_name(&canonical)
+        .ok_or_else(|| format!("cannot determine parent disk of `{}`", canonical.display()))?;
+    let mut root_parent = None;
+    if command_exists("findmnt") {
+        for mp in ["/sysroot", "/"] {
+            if let Ok(out) = Command::new("findmnt")
+                .args(["-n", "-o", "SOURCE", mp])
+                .output()
+                && out.status.success()
+            {
+                let raw_src = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                // Strip btrfs subvolume suffix e.g. `/dev/sda2[/root]` -> `/dev/sda2`.
+                let dev_only = raw_src.split('[').next().unwrap_or(&raw_src);
+                if dev_only.starts_with("/dev/")
+                    && let Some(pk) = parent_whole_disk_name(Path::new(dev_only))
+                {
+                    root_parent = Some(pk);
+                    break;
+                }
+            }
+        }
+    }
+    let root_parent =
+        root_parent.ok_or_else(|| "cannot determine booted root parent disk".to_string())?;
+    if seed_parent != root_parent {
+        return Err(format!(
+            "SECURITY BLOCK: GFLSEED `{}` is on disk `{seed_parent}`, NOT booted To-Go disk `{root_parent}`!",
+            canonical.display()
+        ));
+    }
+
+    let partnum: u32 =
+        fs::read_to_string(Path::new("/sys/class/block").join(&base).join("partition"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+    paths.log(&format!(
+        "verified GFLSEED `{}` (vfat, {} MiB, same disk `/dev/{seed_parent}` part #{partnum})",
+        canonical.display(),
+        bytes / (1024 * 1024)
+    ));
+    Ok((seed_parent, partnum))
+}
+
+fn seed_user_account(paths: &AgentPaths, username: &str, display_name: &str, pw_hash: &str) {
+    let clean_hash = pw_hash
+        .split_once(':')
+        .map(|(_, h)| h)
+        .unwrap_or(pw_hash)
+        .trim();
+
+    if !paths.is_sandboxed() {
+        let user_exists = Command::new("id")
+            .args(["-u", username])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !user_exists {
+            let _ = run_logged(
+                paths,
+                "useradd",
+                &["-m", "-s", "/bin/bash", "-c", display_name, username],
+                &[],
+            );
+        }
+        let group_raw = fs::read_to_string("/etc/group").unwrap_or_default();
+        for grp in [
+            "wheel", "sudo", "audio", "video", "render", "plugdev", "netdev",
+        ] {
+            if group_raw.lines().any(|l| l.starts_with(&format!("{grp}:"))) {
+                let _ = run_logged(paths, "usermod", &["-aG", grp, username], &[]);
+            }
+        }
+        if !clean_hash.is_empty()
+            && let Ok(mut child) = Command::new("chpasswd")
+                .arg("-e")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = writeln!(stdin, "{username}:{clean_hash}");
+            }
+            let _ = child.wait();
+        }
+    } else {
+        let _ = fs::create_dir_all(paths.root_path(&format!("/home/{username}")));
+        let passwd_p = paths.root_path("/etc/passwd");
+        let mut passwd = fs::read_to_string(&passwd_p).unwrap_or_default();
+        if !passwd
+            .lines()
+            .any(|l| l.starts_with(&format!("{username}:")))
+        {
+            passwd.push_str(&format!(
+                "{username}:x:1000:1000:{display_name}:/home/{username}:/bin/bash\n"
+            ));
+            let _ = write_file_mode(&passwd_p, passwd.as_bytes(), 0o644);
+        }
+        if !clean_hash.is_empty() {
+            let shadow_p = paths.root_path("/etc/shadow");
+            let mut lines: Vec<String> = fs::read_to_string(&shadow_p)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.starts_with(&format!("{username}:")))
+                .map(ToOwned::to_owned)
+                .collect();
+            lines.push(format!("{username}:{clean_hash}:19700:0:99999:7:::"));
+            let _ = write_file_mode(&shadow_p, (lines.join("\n") + "\n").as_bytes(), 0o600);
+        }
+        let _ = write_file_mode(
+            &paths.root_path("/etc/sudoers.d/90-goforlinux-togo"),
+            format!("{username} ALL=(ALL) ALL\n").as_bytes(),
+            0o440,
+        );
+    }
+}
+
+fn seed_system_identity(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
+    let _ = write_file_mode(
+        &paths.root_path("/etc/hostname"),
+        format!("{}\n", meta.hostname).as_bytes(),
+        0o644,
+    );
+    if !paths.is_sandboxed() && command_exists("hostname") {
+        let _ = run_logged(paths, "hostname", &[&meta.hostname], &[]);
+    }
+    let lang_body = format!("LANG={}\n", meta.locale);
+    let _ = write_file_mode(
+        &paths.root_path("/etc/locale.conf"),
+        lang_body.as_bytes(),
+        0o644,
+    );
+    let _ = write_file_mode(
+        &paths.root_path("/etc/default/locale"),
+        lang_body.as_bytes(),
+        0o644,
+    );
+    if !paths.is_sandboxed()
+        && !matches!(meta.locale.as_str(), "C" | "POSIX")
+        && !meta.locale.starts_with("C.")
+        && command_exists("locale-gen")
+    {
+        let _ = run_logged(paths, "locale-gen", &[&meta.locale], &[]);
+    }
+
+    let tz_link = paths.root_path("/etc/localtime");
+    let _ = fs::remove_file(&tz_link);
+    #[cfg(unix)]
+    {
+        let _ =
+            std::os::unix::fs::symlink(format!("/usr/share/zoneinfo/{}", meta.timezone), &tz_link);
+    }
+    let _ = write_file_mode(
+        &paths.root_path("/etc/timezone"),
+        format!("{}\n", meta.timezone).as_bytes(),
+        0o644,
+    );
+    // Portable To-Go SSD keeps UTC hardware clock interpretation so borrowed host PCs are untouched.
+    let _ = write_file_mode(
+        &paths.root_path("/etc/adjtime"),
+        b"0.0 0 0.0\n0\nUTC\n",
+        0o644,
+    );
+    let _ = write_file_mode(
+        &paths.root_path("/etc/vconsole.conf"),
+        format!("KEYMAP={}\n", meta.keyboard_layout).as_bytes(),
+        0o644,
+    );
+    let kb_var = meta.keyboard_variant.as_deref().unwrap_or("");
+    let kb_body = format!(
+        "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"{}\"\nXKBVARIANT=\"{kb_var}\"\nXKBOPTIONS=\"\"\nBACKSPACE=\"guess\"\n",
+        meta.keyboard_layout
+    );
+    let _ = write_file_mode(
+        &paths.root_path("/etc/default/keyboard"),
+        kb_body.as_bytes(),
+        0o644,
+    );
+}
+
+fn overwrite_and_unlink(path: &Path) {
+    if !path.is_file() {
+        return;
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        let len = meta.len().max(4096) as usize;
+        if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+            let zeros = vec![0u8; len.min(1024 * 1024)];
+            let mut rem = len;
+            while rem > 0 {
+                let n = rem.min(zeros.len());
+                if f.write_all(&zeros[..n]).is_err() {
+                    break;
+                }
+                rem -= n;
+            }
+            let _ = f.sync_all();
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result<(), String> {
+    if paths.is_done("togo-seeded") {
+        paths.log("Linux To Go first-boot seed already completed; skipping");
+        return Ok(());
+    }
+
+    paths.log("starting Linux To Go pre-display-manager grow-and-seed");
+    expand_rootfs(paths);
+    apply_wear_protection(paths);
+    apply_roaming_and_host_isolation(paths);
+
+    // Wait for USB block device enumeration (`udevadm settle` + up to 5s bounded retry)
+    // so slow USB bridges never falsely report missing `GFLSEED`.
+    let mut seed_dev: Option<PathBuf> = None;
+    let mut verified_disk: Option<(String, u32)> = None;
+    let mut mounted_seed = false;
+
+    let seed_mp: PathBuf = if let Some(ov) = seed_dir_override {
+        ov.to_path_buf()
+    } else {
+        if command_exists("udevadm") {
+            let _ = run_logged(paths, "udevadm", &["settle", "--timeout=15"], &[]);
+        }
+        for attempt in 0..10 {
+            if let Some(dev) = find_block_by_label("GFLSEED") {
+                seed_dev = Some(dev);
+                break;
+            }
+            if attempt < 9 {
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+        let Some(ref dev) = seed_dev else {
+            // P0 Fix: Do NOT latch `togo-seeded.done` when GFLSEED is missing!
+            // Retry cleanly on next boot instead of bricking the To-Go SSD with zero user account.
+            paths.log("WARNING: GFLSEED partition not found yet; NOT latching togo-seeded.done");
+            return Err("GFLSEED partition not found".into());
+        };
+        let info = verify_safe_gflseed_device(paths, dev)?;
+        verified_disk = Some(info);
+        let mp = paths.root_path("/run/gfl-togo-seed");
+        let _ = fs::create_dir_all(&mp);
+        let ok = run_logged(
+            paths,
+            "mount",
+            &[
+                "-o",
+                "rw,nosuid,nodev,noexec,umask=0077",
+                &dev.to_string_lossy(),
+                &mp.to_string_lossy(),
+            ],
+            &[],
+        ) || run_logged(
+            paths,
+            "mount",
+            &[
+                "-o",
+                "rw,nosuid,nodev,noexec",
+                &dev.to_string_lossy(),
+                &mp.to_string_lossy(),
+            ],
+            &[],
+        );
+        if !ok {
+            return Err(format!(
+                "failed to mount verified GFLSEED `{}`",
+                dev.display()
+            ));
+        }
+        mounted_seed = true;
+        mp
+    };
+
+    let togo_dir = seed_mp.join("gfl/togo");
+    if !togo_dir.is_dir() {
+        if mounted_seed {
+            let _ = Command::new("umount").arg(&seed_mp).status();
+            let _ = fs::remove_dir(&seed_mp);
+        }
+        return Err(format!(
+            "mounted GFLSEED lacks `gfl/togo` directory at {}",
+            togo_dir.display()
+        ));
+    }
+
+    // Stage plan-meta.json (0644), plan-secrets.json (0600, password stripped after seeding), and receipt.
+    let _ = fs::create_dir_all(&paths.lib_dir);
+    let seed_meta_path = togo_dir.join(PLAN_META_FILENAME);
+    let seed_secrets_path = togo_dir.join(PLAN_SECRETS_FILENAME);
+    if !seed_meta_path.is_file() {
+        return Err(format!("missing {}", seed_meta_path.display()));
+    }
+    let meta_bytes = fs::read(&seed_meta_path).map_err(|e| format!("read plan-meta.json: {e}"))?;
+    write_file_mode(&paths.plan_meta_path(), &meta_bytes, 0o644)
+        .map_err(|e| format!("install plan-meta.json: {e}"))?;
+
+    let mut secrets: gfl_schema::TargetPlanSecrets = if seed_secrets_path.is_file() {
+        let raw = fs::read_to_string(&seed_secrets_path)
+            .map_err(|e| format!("read plan-secrets.json: {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("parse plan-secrets.json: {e}"))?
+    } else {
+        Default::default()
+    };
+    let pw_hash = secrets.password_sha512.take().unwrap_or_default();
+    // Write persistent 0600 plan-secrets.json WITHOUT the ephemeral password hash!
+    let clean_secrets_json = serde_json::to_vec_pretty(&secrets).unwrap_or_else(|_| b"{}".to_vec());
+    write_file_mode(&paths.plan_secrets_path(), &clean_secrets_json, 0o600)
+        .map_err(|e| format!("install plan-secrets.json: {e}"))?;
+
+    let meta = paths
+        .load_meta()
+        .map_err(|e| format!("load installed plan-meta.json: {e}"))?;
+
+    // Refresh `/usr/local/bin/gfl-agent` and CLI wrappers from `GFLSEED` so even older golden
+    // To-Go images (including Bazzite where `/usr/local` -> `/var/usrlocal` is writable) receive
+    // the exact agent matching the generated plan.
+    if let Ok(agent_bin) = fs::read(togo_dir.join("gfl-agent"))
+        && agent_bin.starts_with(b"\x7fELF")
+    {
+        let _ = write_file_mode(
+            &paths.root_path("/usr/local/bin/gfl-agent"),
+            &agent_bin,
+            0o755,
+        );
+        let _ = write_file_mode(
+            &paths.root_path("/usr/local/bin/gfl-doctor"),
+            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent doctor \"$@\"\n",
+            0o755,
+        );
+        let _ = write_file_mode(
+            &paths.root_path("/usr/local/bin/gfl-ntfs-steam-helper"),
+            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent ntfs-steam \"$@\"\n",
+            0o755,
+        );
+        let _ = write_file_mode(
+            &paths.root_path("/usr/local/bin/gfl-setup-nvidia-mok"),
+            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent setup-nvidia-mok \"$@\"\n",
+            0o755,
+        );
+    }
+
+    // Install offline HTML Setup Receipt & launcher.
+    let (receipt_dir, app_dir) = if meta.is_atomic {
+        (
+            paths.root_path("/usr/local/share/goforlinux"),
+            paths.root_path("/usr/local/share/applications"),
+        )
+    } else {
+        (
+            paths.root_path("/usr/share/goforlinux"),
+            paths.root_path("/usr/share/applications"),
+        )
+    };
+    if let Ok(html) = fs::read(togo_dir.join("setup-receipt.html")) {
+        let _ = write_file_mode(&receipt_dir.join("setup-receipt.html"), &html, 0o644);
+    }
+    if let Ok(desk) = fs::read(togo_dir.join("goforlinux-receipt.desktop")) {
+        let _ = write_file_mode(&app_dir.join("goforlinux-receipt.desktop"), &desk, 0o644);
+    }
+
+    // Seed user account + password hash + system identity + Wi-Fi + SSH + gaming/dev offline tweaks.
+    seed_user_account(paths, &meta.username, &meta.display_name, &pw_hash);
+    seed_system_identity(paths, &meta);
+
+    if let Ok(wifi_bytes) = fs::read(togo_dir.join("goforlinux-wifi.nmconnection")) {
+        let dst =
+            paths.root_path("/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection");
+        let _ = write_file_mode(&dst, &wifi_bytes, 0o600);
+        if !paths.is_sandboxed() && command_exists("nmcli") {
+            let _ = run_logged(paths, "nmcli", &["connection", "reload"], &[]);
+        }
+    }
+
+    // Regenerate unique OpenSSH host keys if golden image cleared build-time keys.
+    if !paths.is_sandboxed() && Path::new("/etc/ssh").is_dir() && command_exists("ssh-keygen") {
+        let has_host_key = fs::read_dir("/etc/ssh")
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with("ssh_host_") && n.ends_with("_key")
+            });
+        if !has_host_key {
+            let _ = run_logged(paths, "ssh-keygen", &["-A"], &[]);
+        }
+    }
+
+    if !meta.ssh_authorized_keys.is_empty() || meta.enable_ssh_server {
+        let _ = setup_ssh_keys(paths, &meta);
+    }
+    if meta.gaming_ready {
+        let _ = apply_gaming_offline_tuning(paths, &meta);
+        install_ntfs_steam_shortcut(paths, &meta);
+    }
+    if meta.region == RegionProfile::Cn
+        && (meta.dev_toolchain || meta.container_runtime != ContainerRuntime::None)
+    {
+        let _ = apply_dev_cn_mirrors(paths, &meta);
+    }
+    if meta.container_runtime != ContainerRuntime::None {
+        sync_container_access(paths, &meta, &secrets);
+    }
+    if meta.auto_login {
+        let _ = apply_autologin(paths, &meta);
+    }
+
+    // Arm welcome autostart + background `gfl-firstboot.service`.
+    install_welcome_autostart(paths);
+    register_firstboot_unit(paths);
+
+    // P0 Fix: Restore SELinux contexts on Fedora/Bazzite before display-manager / sshd start!
+    if !paths.is_sandboxed()
+        && Path::new("/sys/fs/selinux").is_dir()
+        && command_exists("restorecon")
+    {
+        let _ = run_logged(
+            paths,
+            "restorecon",
+            &["-RF", "/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
+            &[],
+        );
+    }
+
+    // Cryptographically wipe secret files on `GFLSEED` before unmounting.
+    overwrite_and_unlink(&seed_secrets_path);
+    overwrite_and_unlink(&togo_dir.join("goforlinux-wifi.nmconnection"));
+    let _ = fs::write(
+        seed_mp.join("gfl-seeded.done"),
+        b"GoForLinux To-Go seeded\n",
+    );
+
+    if mounted_seed {
+        // P0 Fix: Check `umount` return status BEFORE wiping the block device!
+        let umount_ok = Command::new("umount")
+            .arg(&seed_mp)
+            .status()
+            .is_ok_and(|s| s.success());
+        let _ = fs::remove_dir(&seed_mp);
+        if umount_ok {
+            if let Some(ref dev) = seed_dev {
+                paths.log(&format!(
+                    "wiping verified GFLSEED partition `{}`",
+                    dev.display()
+                ));
+                let discarded = command_exists("blkdiscard")
+                    && run_logged(paths, "blkdiscard", &["-f", &dev.to_string_lossy()], &[]);
+                if !discarded && let Ok(mut f) = OpenOptions::new().write(true).open(dev) {
+                    let zeros = vec![0u8; 1024 * 1024];
+                    for _ in 0..128 {
+                        if f.write_all(&zeros).is_err() {
+                            break;
+                        }
+                    }
+                    let _ = f.sync_all();
+                }
+                // P0 Fix: Delete the wiped P3 GPT entry via `sfdisk --delete` so Windows never
+                // pops "You need to format the disk in drive X:" when the SSD is plugged in later!
+                if let Some((ref parent_disk, partnum)) = verified_disk
+                    && partnum >= 3
+                    && command_exists("sfdisk")
+                {
+                    let whole_dev = format!("/dev/{parent_disk}");
+                    let part_s = partnum.to_string();
+                    let _ = run_logged(paths, "sfdisk", &["--delete", &whole_dev, &part_s], &[]);
+                }
+            }
+        } else {
+            paths.log("WARNING: umount of GFLSEED failed; skipped raw block wipe (secret files already zeroed & unlinked)");
+        }
+    }
+
+    paths.mark_done("togo-seeded");
+
+    // P0 Fix: Start `gfl-firstboot.service` non-blockingly on Boot #1!
+    if !paths.is_sandboxed() && command_exists("systemctl") {
+        let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
+        let _ = run_logged(
+            paths,
+            "systemctl",
+            &["start", "--no-block", "gfl-firstboot.service"],
+            &[],
+        );
+    }
+
+    paths.log("Linux To Go grow-and-seed completed cleanly");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gfl_schema::{DistroFamily, ImePreset, TargetPlanMeta, TargetPlanSecrets};
+
+    fn sample_meta() -> TargetPlanMeta {
+        TargetPlanMeta {
+            schema_version: 1,
+            gfl_version: "0.4.0".into(),
+            distro_id: "ubuntu-26.04-lts-desktop".into(),
+            family: DistroFamily::Ubuntu,
+            is_atomic: false,
+            is_togo: true,
+            dualboot_safe: false,
+            ubuntu_codename: Some("resolute".into()),
+            fedora_version: "45".into(),
+            region: RegionProfile::Cn,
+            username: "alex".into(),
+            display_name: "Alex".into(),
+            hostname: "alex-togo".into(),
+            locale: "zh_CN.UTF-8".into(),
+            timezone: "Asia/Shanghai".into(),
+            keyboard_layout: "us".into(),
+            keyboard_variant: None,
+            ime_preset: ImePreset::Pinyin,
+            cjk_font_tuning: true,
+            multimedia_codecs: true,
+            auto_gpu_driver: true,
+            gaming_ready: true,
+            windows_like_desktop: true,
+            dev_toolchain: true,
+            container_runtime: ContainerRuntime::PodmanRootless,
+            dotfiles_repo: None,
+            recipe_share_url: "https://beingnoability.github.io/GoForLinux/".into(),
+            auto_login: true,
+            enable_ssh_server: true,
+            ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest alex@pc".into()],
+            dnf_override: false,
+            pkg_mirrors: vec!["https://mirrors.tuna.tsinghua.edu.cn/ubuntu".into()],
+            rpmfusion_mirrors: vec![],
+            flathub_mirrors: vec!["https://dl.flathub.org/repo".into()],
+            apt_packages: vec![],
+            dnf_packages: vec![],
+            needs_rpmfusion: false,
+            direct_packages: vec![],
+            flatpak_ids: vec![],
+        }
+    }
+
+    #[test]
+    fn togo_grow_and_seed_applies_wear_roaming_identity_and_wipes_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::write(
+            root.join("etc/fstab"),
+            "LABEL=GFLROOT / btrfs defaults,relatime 0 0\n/swapfile none swap sw 0 0\n",
+        )
+        .unwrap();
+
+        let togo_dir = seed.join("gfl/togo");
+        fs::create_dir_all(&togo_dir).unwrap();
+        fs::write(
+            togo_dir.join(PLAN_META_FILENAME),
+            serde_json::to_vec_pretty(&sample_meta()).unwrap(),
+        )
+        .unwrap();
+        let secrets = TargetPlanSecrets {
+            proxy_http: Some("http://127.0.0.1:7890".into()),
+            proxy_https: Some("http://127.0.0.1:7890".into()),
+            no_proxy: "localhost".into(),
+            password_sha512: Some("$6$rounds=5000$saltsalt$hashhash".into()),
+        };
+        fs::write(
+            togo_dir.join(PLAN_SECRETS_FILENAME),
+            serde_json::to_vec_pretty(&secrets).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            togo_dir.join("goforlinux-wifi.nmconnection"),
+            "[connection]\nid=Home\n",
+        )
+        .unwrap();
+
+        let paths = AgentPaths::resolve(Some(root.clone()), None, None);
+        run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).unwrap();
+
+        // Wear protection applied: swap removed, btrfs opts hardened.
+        let fstab = fs::read_to_string(root.join("etc/fstab")).unwrap();
+        assert!(!fstab.contains("swap"));
+        assert!(fstab.contains("compress=zstd:1"));
+        assert!(fstab.contains("noatime"));
+
+        // Identity + UTC RTC + SSH keys + Wi-Fi seeded!
+        assert_eq!(
+            fs::read_to_string(root.join("etc/hostname"))
+                .unwrap()
+                .trim(),
+            "alex-togo"
+        );
+        assert!(
+            fs::read_to_string(root.join("etc/shadow"))
+                .unwrap()
+                .contains("$6$rounds=5000")
+        );
+        assert!(
+            root.join("etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection")
+                .is_file()
+        );
+        assert!(root.join("home/alex/.ssh/authorized_keys").is_file());
+
+        // Ephemeral password hash stripped from installed plan-secrets.json AND wiped from GFLSEED!
+        assert!(!togo_dir.join(PLAN_SECRETS_FILENAME).exists());
+        assert!(!togo_dir.join("goforlinux-wifi.nmconnection").exists());
+        let installed_secrets = fs::read_to_string(paths.plan_secrets_path()).unwrap();
+        assert!(!installed_secrets.contains("$6$"));
+        assert!(installed_secrets.contains("127.0.0.1:7890"));
+        assert!(paths.is_done("togo-seeded"));
+    }
+}

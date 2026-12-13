@@ -13,6 +13,7 @@ import {
   useIntentConfig,
 } from "../state/wizardStore";
 import type { PayloadPreview } from "../types/gfl";
+import { Modal } from "./ui/Modal";
 
 export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
   const { isTauri, t } = useEnvironment();
@@ -22,16 +23,6 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
   const [data, setData] = useState<PayloadPreview | null>(null);
   const [usedPlaceholder, setUsedPlaceholder] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
 
   useEffect(() => {
     let active = true;
@@ -73,13 +64,13 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
   }, [buildPreviewIntent]);
 
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={titleId}
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+    <Modal
+      open={true}
+      onClose={onClose}
+      labelledBy={titleId}
+      maxWidthClass="max-w-4xl"
     >
-      <div className="max-w-4xl w-full max-h-[88vh] flex flex-col rounded-xl bg-surface-elevated border border-white/[0.12] shadow-2xl overflow-hidden">
+      <div className="w-full max-h-[88vh] flex flex-col rounded-xl bg-surface-elevated border border-white/[0.12] shadow-2xl overflow-hidden">
         <div className="px-4 sm:px-5 py-3.5 border-b border-white/[0.07] flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h2 id={titleId} className="text-[15px] font-semibold text-zinc-100">
@@ -198,12 +189,12 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
           <button
             type="button"
             onClick={onClose}
-            className="h-8 px-4 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] border border-white/[0.09] text-zinc-100 cursor-pointer"
+            className="h-8 px-4 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.09] text-zinc-100 cursor-pointer"
           >
             {t.preview.close}
           </button>
         </div>
       </div>
-    </div>
+    </Modal>
   );
 }

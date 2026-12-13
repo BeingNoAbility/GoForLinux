@@ -7,6 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+gfl-http.workspace = true
 gfl-schema.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
@@ -15,8 +16,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 gfl-testkit.workspace = true
-hex.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = "1"
 tokio.workspace = true
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

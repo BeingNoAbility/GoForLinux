@@ -1,14 +1,14 @@
 [package]
 name = "goforlinux-desktop"
 version = "0.4.0"
-description = "GoForLinux — Plain-English Linux Pre-Configured USB & VM Wizard"
+description = "GoForLinux — Pre-Configured Linux Installer & Portable SSD Studio"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BeingNoAbility/GoForLinux"
 rust-version = "1.88"
 
 # Standalone workspace so root `cargo test --workspace` on headless Linux CI does not
-# pull Linux WebKitGTK system libraries, while Windows builds compile natively.
+# pull Linux WebKitGTK system libraries, while desktop builds compile natively.
 [workspace]
 
 [lib]
@@ -25,10 +25,12 @@ gfl-catalog = { path = "../../../crates/gfl-catalog" }
 gfl-download = { path = "../../../crates/gfl-download" }
 gfl-adapter = { path = "../../../crates/gfl-adapter" }
 gfl-usb = { path = "../../../crates/gfl-usb" }
-gfl-platform-win = { path = "../../../crates/gfl-platform-win" }
+gfl-platform = { path = "../../../crates/gfl-platform" }
+gfl-engine = { path = "../../../crates/gfl-engine" }
 
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "sync"] }
@@ -48,6 +50,7 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",

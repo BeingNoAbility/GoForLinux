@@ -1,473 +1,38 @@
 //! Offline zero-secret HTML Setup Receipt & ISO/IEC 18004 QR Code SVG generator.
 //!
-//! Installed to `/usr/share/goforlinux/setup-receipt.html` (paired with an app-menu launcher
-//! `/usr/share/applications/goforlinux-receipt.desktop`) so users, students, and creators can
-//! inspect their setup scorecard offline and scan a crisp SVG QR code to share the exact same
-//! zero-secret `#r=` recipe with friends or classmates.
+//! Powered by the `qrcode` crate with full ISO/IEC 18004 8-mask penalty evaluation and a
+//! spec-compliant **4-module quiet zone** so smartphone cameras decode dense `#r=` URLs reliably.
+
+use qrcode::{Color, EcLevel, QrCode};
 
 use crate::context::ProvisionContext;
 
-struct QrVersionSpecL {
-    version: usize,
-    total_data_codewords: usize,
-    ec_codewords_per_block: usize,
-    group1_blocks: usize,
-    group1_data_codewords: usize,
-    group2_blocks: usize,
-    group2_data_codewords: usize,
-    alignment_centers: &'static [usize],
-}
+/// ISO/IEC 18004 standard quiet zone width in modules.
+const QR_QUIET_MODULES: usize = 4;
 
-const VERSION_SPECS_L: &[QrVersionSpecL] = &[
-    QrVersionSpecL {
-        version: 1,
-        total_data_codewords: 19,
-        ec_codewords_per_block: 7,
-        group1_blocks: 1,
-        group1_data_codewords: 19,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[],
-    },
-    QrVersionSpecL {
-        version: 2,
-        total_data_codewords: 34,
-        ec_codewords_per_block: 10,
-        group1_blocks: 1,
-        group1_data_codewords: 34,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 18],
-    },
-    QrVersionSpecL {
-        version: 3,
-        total_data_codewords: 55,
-        ec_codewords_per_block: 15,
-        group1_blocks: 1,
-        group1_data_codewords: 55,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 22],
-    },
-    QrVersionSpecL {
-        version: 4,
-        total_data_codewords: 80,
-        ec_codewords_per_block: 20,
-        group1_blocks: 1,
-        group1_data_codewords: 80,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 26],
-    },
-    QrVersionSpecL {
-        version: 5,
-        total_data_codewords: 108,
-        ec_codewords_per_block: 26,
-        group1_blocks: 1,
-        group1_data_codewords: 108,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 30],
-    },
-    QrVersionSpecL {
-        version: 6,
-        total_data_codewords: 136,
-        ec_codewords_per_block: 18,
-        group1_blocks: 2,
-        group1_data_codewords: 68,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 34],
-    },
-    QrVersionSpecL {
-        version: 7,
-        total_data_codewords: 156,
-        ec_codewords_per_block: 20,
-        group1_blocks: 2,
-        group1_data_codewords: 78,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 22, 38],
-    },
-    QrVersionSpecL {
-        version: 8,
-        total_data_codewords: 194,
-        ec_codewords_per_block: 24,
-        group1_blocks: 2,
-        group1_data_codewords: 97,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 24, 42],
-    },
-    QrVersionSpecL {
-        version: 9,
-        total_data_codewords: 232,
-        ec_codewords_per_block: 30,
-        group1_blocks: 2,
-        group1_data_codewords: 116,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 26, 46],
-    },
-    QrVersionSpecL {
-        version: 10,
-        total_data_codewords: 274,
-        ec_codewords_per_block: 18,
-        group1_blocks: 2,
-        group1_data_codewords: 68,
-        group2_blocks: 2,
-        group2_data_codewords: 69,
-        alignment_centers: &[6, 28, 50],
-    },
-    QrVersionSpecL {
-        version: 11,
-        total_data_codewords: 324,
-        ec_codewords_per_block: 20,
-        group1_blocks: 4,
-        group1_data_codewords: 81,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 30, 54],
-    },
-    QrVersionSpecL {
-        version: 12,
-        total_data_codewords: 370,
-        ec_codewords_per_block: 24,
-        group1_blocks: 2,
-        group1_data_codewords: 92,
-        group2_blocks: 2,
-        group2_data_codewords: 93,
-        alignment_centers: &[6, 32, 58],
-    },
-    QrVersionSpecL {
-        version: 13,
-        total_data_codewords: 428,
-        ec_codewords_per_block: 26,
-        group1_blocks: 4,
-        group1_data_codewords: 107,
-        group2_blocks: 0,
-        group2_data_codewords: 0,
-        alignment_centers: &[6, 34, 62],
-    },
-    QrVersionSpecL {
-        version: 14,
-        total_data_codewords: 461,
-        ec_codewords_per_block: 30,
-        group1_blocks: 3,
-        group1_data_codewords: 115,
-        group2_blocks: 1,
-        group2_data_codewords: 116,
-        alignment_centers: &[6, 26, 46, 66],
-    },
-    QrVersionSpecL {
-        version: 16,
-        total_data_codewords: 589,
-        ec_codewords_per_block: 24,
-        group1_blocks: 5,
-        group1_data_codewords: 98,
-        group2_blocks: 1,
-        group2_data_codewords: 99,
-        alignment_centers: &[6, 26, 50, 74],
-    },
-    QrVersionSpecL {
-        version: 20,
-        total_data_codewords: 861,
-        ec_codewords_per_block: 28,
-        group1_blocks: 3,
-        group1_data_codewords: 107,
-        group2_blocks: 5,
-        group2_data_codewords: 108,
-        alignment_centers: &[6, 34, 62, 90],
-    },
-];
-
-fn gf_tables() -> ([u8; 512], [u8; 256]) {
-    let mut exp = [0u8; 512];
-    let mut log = [0u8; 256];
-    let mut x: u16 = 1;
-    for (i, slot) in exp.iter_mut().enumerate().take(255) {
-        *slot = x as u8;
-        log[x as usize] = i as u8;
-        x <<= 1;
-        if x & 0x100 != 0 {
-            x ^= 0x11d;
-        }
-    }
-    for i in 255..512 {
-        exp[i] = exp[i - 255];
-    }
-    (exp, log)
-}
-
-fn gf_mul(a: u8, b: u8, exp: &[u8; 512], log: &[u8; 256]) -> u8 {
-    if a == 0 || b == 0 {
-        0
-    } else {
-        exp[usize::from(log[usize::from(a)]) + usize::from(log[usize::from(b)])]
-    }
-}
-
-fn rs_remainder(data: &[u8], ec_len: usize, exp: &[u8; 512], log: &[u8; 256]) -> Vec<u8> {
-    let mut poly = vec![1u8];
-    for &root in exp.iter().take(ec_len) {
-        let mut next = vec![0u8; poly.len() + 1];
-        for (j, &p) in poly.iter().enumerate() {
-            next[j] ^= p;
-            next[j + 1] ^= gf_mul(p, root, exp, log);
-        }
-        poly = next;
-    }
-    let mut rem = vec![0u8; ec_len];
-    for &b in data {
-        let factor = b ^ rem[0];
-        rem.copy_within(1.., 0);
-        rem[ec_len - 1] = 0;
-        if factor != 0 {
-            for j in 0..ec_len {
-                rem[j] ^= gf_mul(poly[j + 1], factor, exp, log);
-            }
-        }
-    }
-    rem
-}
-
-fn compute_format_bits_l(mask: usize) -> u32 {
-    let data = ((0b01 << 3) | (mask & 0b111)) as u32;
-    let mut rem = data << 10;
-    for i in (10..=14).rev() {
-        if (rem >> i) & 1 != 0 {
-            rem ^= 0x537 << (i - 10);
-        }
-    }
-    ((data << 10) | rem) ^ 0x5412
-}
-
-fn compute_version_bits(version: usize) -> u32 {
-    let v = version as u32;
-    let mut rem = v << 12;
-    for i in (12..=17).rev() {
-        if (rem >> i) & 1 != 0 {
-            rem ^= 0x1f25 << (i - 12);
-        }
-    }
-    (v << 12) | rem
-}
-
-fn push_bits(buf: &mut Vec<u8>, val: usize, len: usize) {
-    for i in (0..len).rev() {
-        buf.push(((val >> i) & 1) as u8);
-    }
-}
-
-/// Render a standalone inline `<svg>` QR code for `text` (up to 858 UTF-8 bytes).
+/// Render a standalone inline `<svg>` QR code for `text` using `qrcode` (full 8-mask scoring +
+/// 4-module quiet zone). Falls back to the workshop root URL only if `text` exceeds Version 40.
 pub fn render_qr_svg(text: &str) -> String {
-    let raw = text.as_bytes();
-    let Some(spec) = VERSION_SPECS_L.iter().find(|s| {
-        let count_bits = if s.version <= 9 { 8 } else { 16 };
-        let max_bytes = (s.total_data_codewords * 8).saturating_sub(4 + count_bits) / 8;
-        raw.len() <= max_bytes
-    }) else {
-        return render_qr_svg("https://beingnoability.github.io/GoForLinux/");
-    };
+    let code = QrCode::with_error_correction_level(text.as_bytes(), EcLevel::L)
+        .or_else(|_| {
+            QrCode::with_error_correction_level(
+                b"https://beingnoability.github.io/GoForLinux/",
+                EcLevel::L,
+            )
+        })
+        .expect("static fallback URL fits QR code");
 
-    let (exp, log) = gf_tables();
-    let count_bits = if spec.version <= 9 { 8 } else { 16 };
-    let mut bits = Vec::with_capacity(spec.total_data_codewords * 8);
-    push_bits(&mut bits, 0b0100, 4);
-    push_bits(&mut bits, raw.len(), count_bits);
-    for &b in raw {
-        push_bits(&mut bits, usize::from(b), 8);
-    }
-    let cap_bits = spec.total_data_codewords * 8;
-    let term = 4.min(cap_bits.saturating_sub(bits.len()));
-    push_bits(&mut bits, 0, term);
-    while bits.len() % 8 != 0 {
-        bits.push(0);
-    }
-
-    let mut data_cw = vec![0u8; spec.total_data_codewords];
-    for (i, chunk) in bits.as_chunks::<8>().0.iter().enumerate() {
-        let mut byte = 0u8;
-        for &bit in chunk {
-            byte = (byte << 1) | bit;
-        }
-        data_cw[i] = byte;
-    }
-    let pad = [0xec_u8, 0x11_u8];
-    for (p, slot) in data_cw.iter_mut().skip(bits.len() / 8).enumerate() {
-        *slot = pad[p & 1];
-    }
-
-    let mut data_blocks = Vec::new();
-    let mut ec_blocks = Vec::new();
-    let mut off = 0usize;
-    for _ in 0..spec.group1_blocks {
-        let blk = data_cw[off..off + spec.group1_data_codewords].to_vec();
-        off += spec.group1_data_codewords;
-        ec_blocks.push(rs_remainder(&blk, spec.ec_codewords_per_block, &exp, &log));
-        data_blocks.push(blk);
-    }
-    for _ in 0..spec.group2_blocks {
-        let blk = data_cw[off..off + spec.group2_data_codewords].to_vec();
-        off += spec.group2_data_codewords;
-        ec_blocks.push(rs_remainder(&blk, spec.ec_codewords_per_block, &exp, &log));
-        data_blocks.push(blk);
-    }
-
-    let max_data_len = spec.group1_data_codewords.max(spec.group2_data_codewords);
-    let mut stream = Vec::with_capacity(
-        spec.total_data_codewords + data_blocks.len() * spec.ec_codewords_per_block,
-    );
-    for col in 0..max_data_len {
-        for blk in &data_blocks {
-            if let Some(&b) = blk.get(col) {
-                stream.push(b);
-            }
-        }
-    }
-    for col in 0..spec.ec_codewords_per_block {
-        for blk in &ec_blocks {
-            stream.push(blk[col]);
-        }
-    }
-
-    let n = spec.version * 4 + 17;
-    let mut modules = vec![vec![false; n]; n];
-    let mut is_func = vec![vec![false; n]; n];
-
-    let mut place_finder = |top: isize, left: isize| {
-        for dr in -1..=7_isize {
-            for dc in -1..=7_isize {
-                let r = top + dr;
-                let c = left + dc;
-                if r < 0 || c < 0 || r >= n as isize || c >= n as isize {
-                    continue;
-                }
-                let (ru, cu) = (r as usize, c as usize);
-                is_func[ru][cu] = true;
-                let in_outer = (0..=6).contains(&dr)
-                    && (0..=6).contains(&dc)
-                    && (dr == 0 || dr == 6 || dc == 0 || dc == 6);
-                let in_inner = (2..=4).contains(&dr) && (2..=4).contains(&dc);
-                modules[ru][cu] = in_outer || in_inner;
-            }
-        }
-    };
-    place_finder(0, 0);
-    place_finder(0, n as isize - 7);
-    place_finder(n as isize - 7, 0);
-
-    for i in 8..(n - 8) {
-        is_func[6][i] = true;
-        modules[6][i] = i % 2 == 0;
-        is_func[i][6] = true;
-        modules[i][6] = i % 2 == 0;
-    }
-
-    let centers = spec.alignment_centers;
-    for (ri, &cr) in centers.iter().enumerate() {
-        for (ci, &cc) in centers.iter().enumerate() {
-            let overlaps = (ri == 0 && ci == 0)
-                || (ri == 0 && ci == centers.len() - 1)
-                || (ri == centers.len() - 1 && ci == 0);
-            if overlaps {
-                continue;
-            }
-            for dr in -2..=2_isize {
-                for dc in -2..=2_isize {
-                    let ru = (cr as isize + dr) as usize;
-                    let cu = (cc as isize + dc) as usize;
-                    is_func[ru][cu] = true;
-                    modules[ru][cu] = dr.abs().max(dc.abs()) != 1;
-                }
-            }
-        }
-    }
-
-    for i in 0..9 {
-        if i != 6 {
-            is_func[8][i] = true;
-            is_func[i][8] = true;
-        }
-    }
-    for i in 0..8 {
-        is_func[8][n - 1 - i] = true;
-        is_func[n - 1 - i][8] = true;
-    }
-    is_func[n - 8][8] = true;
-    modules[n - 8][8] = true;
-
-    if spec.version >= 7 {
-        let vbits = compute_version_bits(spec.version);
-        for i in 0..18 {
-            let bit = ((vbits >> i) & 1) == 1;
-            let a = n - 11 + (i % 3);
-            let b = i / 3;
-            is_func[b][a] = true;
-            modules[b][a] = bit;
-            is_func[a][b] = true;
-            modules[a][b] = bit;
-        }
-    }
-
-    let mut bit_idx = 0usize;
-    let total_stream_bits = stream.len() * 8;
-    let mut col = n as isize - 1;
-    let mut upward = true;
-    while col >= 1 {
-        if col == 6 {
-            col -= 1;
-        }
-        for step in 0..n {
-            let r = if upward { n - 1 - step } else { step };
-            for dc in 0..2 {
-                let c = (col - dc) as usize;
-                if is_func[r][c] {
-                    continue;
-                }
-                let mut dark = if bit_idx < total_stream_bits {
-                    ((stream[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) == 1
-                } else {
-                    false
-                };
-                bit_idx += 1;
-                if (r + c).is_multiple_of(2) {
-                    dark = !dark; // Mask 0
-                }
-                modules[r][c] = dark;
-            }
-        }
-        upward = !upward;
-        col -= 2;
-    }
-
-    let fmt = compute_format_bits_l(0);
-    let mut write_fmt = |r: usize, c: usize, idx: usize| {
-        modules[r][c] = ((fmt >> idx) & 1) == 1;
-    };
-    for i in 0..=5 {
-        write_fmt(8, i, 14 - i);
-    }
-    write_fmt(8, 7, 8);
-    write_fmt(8, 8, 7);
-    write_fmt(7, 8, 6);
-    for i in 0..6 {
-        write_fmt(5 - i, 8, 5 - i);
-    }
-    for i in 0..8 {
-        write_fmt(n - 1 - i, 8, 14 - i);
-    }
-    for i in 0..7 {
-        write_fmt(8, n - 7 + i, 6 - i);
-    }
-
-    let quiet = 2usize;
-    let view = n + quiet * 2;
-    let mut path = String::with_capacity(n * n * 8);
-    for (r, row) in modules.iter().enumerate() {
-        for (c, &dark) in row.iter().enumerate() {
-            if dark {
-                path.push_str(&format!("M{} {}h1v1h-1z", c + quiet, r + quiet));
+    let n = code.width();
+    let view = n + QR_QUIET_MODULES * 2;
+    let mut path = String::with_capacity(n * n * 6);
+    for r in 0..n {
+        for c in 0..n {
+            if code[(c, r)] == Color::Dark {
+                path.push_str(&format!(
+                    "M{} {}h1v1h-1z",
+                    c + QR_QUIET_MODULES,
+                    r + QR_QUIET_MODULES
+                ));
             }
         }
     }
@@ -643,8 +208,7 @@ pub fn render_setup_receipt_desktop() -> &'static str {
      Categories=System;Utility;\n"
 }
 
-/// Render `goforlinux-receipt.desktop` pointing `Exec=xdg-open` at `receipt_html_path`
-/// (e.g. `/usr/local/share/goforlinux/setup-receipt.html` on immutable OSTree/`bootc` systems).
+/// Render `goforlinux-receipt.desktop` pointing `Exec=xdg-open` at `receipt_html_path`.
 pub fn render_setup_receipt_desktop_for_path(receipt_html_path: &str) -> String {
     format!(
         "[Desktop Entry]\n\
@@ -663,6 +227,22 @@ pub fn render_setup_receipt_desktop_for_path(receipt_html_path: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qr_svg_uses_4_module_quiet_zone_and_valid_finder_geometry() {
+        let url = "https://beingnoability.github.io/GoForLinux/#r=eyJ2IjoxLCJkIjoidWJ1bnR1In0";
+        let svg = render_qr_svg(url);
+        let code = QrCode::with_error_correction_level(url.as_bytes(), EcLevel::L).unwrap();
+        let expected_view = code.width() + 8; // 4-module quiet zone on each side
+        assert!(
+            svg.contains(&format!(r#"viewBox="0 0 {expected_view} {expected_view}""#)),
+            "SVG must have 4-module ISO/IEC 18004 quiet zone"
+        );
+        // Top-left finder corner module (0, 0) must land at (4, 4), never inside the quiet zone.
+        assert!(svg.contains("M4 4h1v1h-1z"));
+        assert!(!svg.contains("M0 0h1v1h-1z"));
+        assert!(!svg.contains("M3 3h1v1h-1z"));
+    }
 
     #[test]
     fn desktop_entry_for_path_has_no_leading_whitespace_on_any_line() {

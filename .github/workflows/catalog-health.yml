@@ -10,6 +10,8 @@ on:
       - "catalog/**"
       - "crates/gfl-catalog/**"
       - "crates/gfl-cli/**"
+      - "crates/gfl-engine/**"
+      - "crates/gfl-http/**"
       - "crates/gfl-mirror/**"
       - "crates/gfl-schema/**"
   pull_request:
@@ -18,6 +20,8 @@ on:
       - "catalog/**"
       - "crates/gfl-catalog/**"
       - "crates/gfl-cli/**"
+      - "crates/gfl-engine/**"
+      - "crates/gfl-http/**"
       - "crates/gfl-mirror/**"
       - "crates/gfl-schema/**"
 

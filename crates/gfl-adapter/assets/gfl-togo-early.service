@@ -10,7 +10,7 @@ ConditionPathExists=!/var/lib/goforlinux/togo-seeded.done
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=45
-ExecStart=/usr/bin/bash /usr/local/lib/goforlinux/gfl-togo-init.sh grow-and-seed
+ExecStart=/usr/local/bin/gfl-agent togo-init --action grow-and-seed
 
 [Install]
 WantedBy=sysinit.target multi-user.target

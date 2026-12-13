@@ -4,33 +4,47 @@
 //! selected direct `.deb` / `.rpm` packages and Flathub OSTree `indexed-deltas` (`summary.idx`,
 //! `summaries/<sha256>.gz`, `.commit` / `.commitmeta`, `delta-indexes/*.index`, `superblock`,
 //! delta parts `0..N`, and fallback `.filez` objects) on the host PC (Windows / macOS / Linux)
-//! with mandatory cryptographic SHA-256 & magic-header verification.
+//! with mandatory cryptographic SHA-256 (including real OSTree `archive-z2` header+deflate
+//! verification for `.filez`) & magic-header verification.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use flate2::read::{DeflateDecoder, MultiGzDecoder};
 use futures::StreamExt;
+use gfl_http::{is_captive_html, response_content_type};
 use gfl_schema::{AppInstaller, RemoteCatalog, UserIntent, region_tags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
-use crate::gunzip::gunzip_bounded;
 pub use crate::gvariant::is_safe_ostree_ref;
 use crate::gvariant::{
-    SummaryRefEntry, ostree_delta_key, parse_arch_summary, parse_delta_index_from_scratch,
-    parse_delta_superblock, parse_summary_idx,
+    FieldSpec, SummaryRefEntry, encode_tuple, ostree_delta_key, parse_arch_summary,
+    parse_delta_index_from_scratch, parse_delta_superblock, parse_summary_idx, split_tuple,
 };
-use crate::{DownloadError, is_cancelled, sha256_file};
+use crate::{
+    DownloadError, await_with_stall_and_cancel, is_cancelled, is_fatal_io_error,
+    parse_content_range, sha256_file,
+};
 
 /// Maximum uncompressed size (`64 MiB`) allowed for `summaries/<arch-sha256>.gz`.
 const MAX_ARCH_SUMMARY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum metadata object size (`16 MiB`) for `summary.idx`, `.index`, `superblock`, `.commitmeta`.
 pub const MAX_OSTREE_META_BYTES: usize = 16 * 1024 * 1024;
-/// Maximum single direct vendor package / delta part size (`2 GiB`).
+/// Maximum single direct vendor package / delta part / `.filez` uncompressed size (`2 GiB`).
 const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum OSTree `archive-z2` `.filez` GVariant header length (`1 MiB`).
+const MAX_FILEZ_HEADER_BYTES: usize = 1024 * 1024;
+/// Per-chunk stall timeout for offline cache downloads (replaces fixed total timeout so slow links
+/// downloading 1.5 GiB runtimes do not time out prematurely).
+const CACHE_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Default freshness TTL (24 hours) for unpinned vendor direct `.deb`/`.rpm` URLs before
+/// conditional HTTP revalidation (`If-None-Match` / `If-Modified-Since`).
+const FLOATING_DIRECT_TTL_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedDirectPackage {
@@ -47,6 +61,10 @@ pub struct OfflineCacheManifest {
     pub direct_packages: Vec<StagedDirectPackage>,
     pub flatpak_apps: Vec<String>,
     pub ostree_refs: Vec<String>,
+    /// Selected Flatpak apps whose Flathub metadata declares `extra-data` (requiring online
+    /// vendor payload download on first boot despite OSTree metadata being staged).
+    #[serde(default)]
+    pub online_only_apps: Vec<String>,
     pub total_bytes: u64,
 }
 
@@ -80,6 +98,55 @@ pub enum OfflineCacheEvent {
     Completed {
         manifest: OfflineCacheManifest,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum VerifyMode<'a> {
+    None,
+    RawSha256(&'a str),
+    ArchiveZ2Filez(&'a str),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CacheFreshness {
+    ContentAddressed,
+    FloatingDirect { ttl_secs: u64 },
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+struct DirectCacheMeta {
+    fetched_at: u64,
+    #[serde(default)]
+    etag: Option<String>,
+    #[serde(default)]
+    last_modified: Option<String>,
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn meta_sidecar_path(cache_dest: &Path) -> PathBuf {
+    let fname = cache_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    cache_dest.with_file_name(format!(".{fname}.meta.json"))
+}
+
+fn temp_part_path(cache_dest: &Path) -> PathBuf {
+    let fname = cache_dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("asset");
+    cache_dest.with_file_name(format!(".{fname}.part.{}", std::process::id()))
+}
+
+fn is_internal_cache_file(filename: &str) -> bool {
+    filename.contains(".part.") || filename.ends_with(".part") || filename.ends_with(".meta.json")
 }
 
 /// Inspect the persistent offline package & Flatpak OSTree cache under `cache_root` without
@@ -123,7 +190,7 @@ pub fn inspect_offline_cache_dir(cache_root: &Path) -> std::io::Result<OfflineCa
                 continue;
             }
             let filename = entry.file_name().to_string_lossy().into_owned();
-            if filename.contains(".part.") || filename.ends_with(".part") {
+            if is_internal_cache_file(&filename) {
                 continue;
             }
             let sz = std::fs::symlink_metadata(entry.path())?.len();
@@ -149,7 +216,7 @@ pub fn inspect_offline_cache_dir(cache_root: &Path) -> std::io::Result<OfflineCa
             } else if ft.is_file() {
                 let name = entry.file_name();
                 let name_lossy = name.to_string_lossy();
-                if name_lossy.contains(".part.") || name_lossy.ends_with(".part") {
+                if is_internal_cache_file(&name_lossy) {
                     continue;
                 }
                 let sz = std::fs::symlink_metadata(&p)?.len();
@@ -207,15 +274,19 @@ fn clear_dir_nofollow(dir: &Path) -> std::io::Result<u64> {
             std::fs::remove_dir(&p)?;
         } else {
             let sz = std::fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
+            let name = entry.file_name();
+            let count_in_freed = !is_internal_cache_file(&name.to_string_lossy());
             std::fs::remove_file(&p)?;
-            freed = freed.saturating_add(sz);
+            if count_in_freed {
+                freed = freed.saturating_add(sz);
+            }
         }
     }
     Ok(freed)
 }
 
 /// Safely remove cached `direct/` and `ostree/` contents inside `cache_root` without following
-/// symlinks, returning the total bytes freed from regular files.
+/// symlinks, returning the total bytes freed from regular cached artifacts.
 pub fn clear_offline_cache_dir(cache_root: &Path) -> std::io::Result<u64> {
     let root_meta = match std::fs::symlink_metadata(cache_root) {
         Ok(m) => m,
@@ -287,13 +358,6 @@ fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
     std::fs::copy(src, dst)
 }
 
-fn looks_like_captive_html(prefix: &[u8]) -> bool {
-    let s = prefix.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(prefix);
-    let trimmed = s.trim_ascii_start();
-    (trimmed.len() >= 14 && trimmed[..14].eq_ignore_ascii_case(b"<!doctype html"))
-        || (trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case(b"<html"))
-}
-
 fn verify_pkg_magic(ext: &str, prefix: &[u8]) -> Result<(), String> {
     if ext.eq_ignore_ascii_case("deb") {
         if prefix.starts_with(b"!<arch>\n") {
@@ -331,7 +395,7 @@ fn verify_cached_file_magic_noalloc(cache_dest: &Path, magic_ext: Option<&str>) 
         }
     }
     let slice = &hdr[..filled];
-    if looks_like_captive_html(slice) {
+    if is_captive_html(None, slice) {
         return false;
     }
     let inferred_ext = magic_ext.or_else(|| {
@@ -344,6 +408,131 @@ fn verify_cached_file_magic_noalloc(cache_dest: &Path, magic_ext: Option<&str>) 
         Some(ext) => verify_pkg_magic(ext, slice).is_ok(),
         None => true,
     }
+}
+
+/// Bounded multi-member gzip decompression using `flate2`.
+fn gunzip_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
+    let decoder = MultiGzDecoder::new(input);
+    let mut out = Vec::new();
+    decoder
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("gzip decompression failed: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "decompressed gzip payload exceeds {max_bytes}-byte safety cap"
+        ));
+    }
+    Ok(out)
+}
+
+/// Verify an OSTree `archive-z2` `.filez` object against its canonical OSTree SHA-256 object ID.
+///
+/// Format:
+/// - `[0..4]`: big-endian `u32` `zlib_hdr_len`
+/// - `[4..8]`: 4 zero padding bytes
+/// - `[8..8+zlib_hdr_len]`: GVariant `(tuuuusa(ayay))` (`size_be, uid_be, gid_be, mode_be, rdev_be, symlink, xattrs`)
+/// - `[8+zlib_hdr_len..]`: raw-deflate (`wbits = -15`) file payload (empty for symlinks/0-byte files)
+///
+/// Canonical OSTree SHA-256 preimage:
+/// `SHA256(be_u32(len(file_hdr)) || 0u32 || file_hdr || uncompressed_content)`
+/// where `file_hdr` is GVariant `(uuuusa(ayay))` (the zlib header without the leading `u64` size).
+pub(crate) fn verify_archive_z2_filez(
+    path: &Path,
+    expected_sha256: &str,
+    max_uncompressed: u64,
+) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("open .filez: {e}"))?;
+    let mut prefix = [0u8; 8];
+    file.read_exact(&mut prefix)
+        .map_err(|e| format!("truncated .filez header prefix: {e}"))?;
+    if prefix[4..8] != [0, 0, 0, 0] {
+        return Err("invalid non-zero padding in .filez header prefix".into());
+    }
+    let hdr_len = u32::from_be_bytes([prefix[0], prefix[1], prefix[2], prefix[3]]) as usize;
+    if hdr_len == 0 || hdr_len > MAX_FILEZ_HEADER_BYTES {
+        return Err(format!("invalid .filez header length {hdr_len}"));
+    }
+    let mut hdr_buf = vec![0u8; hdr_len];
+    file.read_exact(&mut hdr_buf)
+        .map_err(|e| format!("truncated .filez GVariant header: {e}"))?;
+
+    let fields = split_tuple(
+        &hdr_buf,
+        &[
+            FieldSpec::U64,   // 0: uncompressed size (BE)
+            FieldSpec::U32,   // 1: uid (BE)
+            FieldSpec::U32,   // 2: gid (BE)
+            FieldSpec::U32,   // 3: mode (BE)
+            FieldSpec::U32,   // 4: rdev (BE)
+            FieldSpec::VAR_1, // 5: symlink_target (s)
+            FieldSpec::VAR_1, // 6: xattrs (a(ayay))
+        ],
+    )
+    .map_err(|e| format!("invalid .filez GVariant header: {e}"))?;
+
+    let declared_size = u64::from_be_bytes(fields[0].try_into().unwrap());
+    if declared_size > max_uncompressed {
+        return Err(format!(
+            ".filez declared uncompressed size {declared_size} exceeds cap {max_uncompressed}"
+        ));
+    }
+
+    let file_header = encode_tuple(&[
+        (fields[1], FieldSpec::U32),
+        (fields[2], FieldSpec::U32),
+        (fields[3], FieldSpec::U32),
+        (fields[4], FieldSpec::U32),
+        (fields[5], FieldSpec::VAR_1),
+        (fields[6], FieldSpec::VAR_1),
+    ]);
+    let file_hdr_len = u32::try_from(file_header.len())
+        .map_err(|_| ".filez reconstructed header exceeds u32".to_string())?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(file_hdr_len.to_be_bytes());
+    hasher.update([0u8; 4]);
+    hasher.update(&file_header);
+
+    // Symlinks and empty regular files may have zero trailing deflate bytes.
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat .filez: {e}"))?
+        .len();
+    let payload_offset = 8u64.saturating_add(hdr_len as u64);
+    let mut decompressed = 0u64;
+    if file_len > payload_offset {
+        let mut decoder = DeflateDecoder::new(file);
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = decoder
+                .read(&mut buf)
+                .map_err(|e| format!(".filez raw-deflate decompression failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            decompressed = decompressed.saturating_add(n as u64);
+            if decompressed > max_uncompressed {
+                return Err(format!(
+                    ".filez decompressed size exceeds cap {max_uncompressed}"
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+    }
+
+    if decompressed != declared_size {
+        return Err(format!(
+            ".filez decompressed length {decompressed} != declared size {declared_size}"
+        ));
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            ".filez OSTree checksum mismatch (expected {expected_sha256}, got {actual})"
+        ));
+    }
+    Ok(actual)
 }
 
 /// Read an OSTree metadata file into memory only after enforcing `metadata().len() <= max_bytes`.
@@ -425,14 +614,21 @@ async fn fetch_bounded_bytes(
     if is_cancelled(cancel_flag) {
         return Err(DownloadError::Cancelled);
     }
-    let resp = client
-        .get(url)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
+    let send_res =
+        await_with_stall_and_cancel(client.get(url).send(), CACHE_STALL_TIMEOUT, cancel_flag)
+            .await
+            .map_err(|()| DownloadError::Cancelled)?;
+    let resp = send_res
+        .map_err(|()| DownloadError::AllMirrorsFailed(format!("{url}: timed out")))?
         .and_then(|r| r.error_for_status())
         .map_err(|e| DownloadError::AllMirrorsFailed(format!("{url}: {e}")))?;
 
+    let content_type = response_content_type(&resp).map(str::to_string);
+    if is_captive_html(content_type.as_deref(), &[]) {
+        return Err(DownloadError::AllMirrorsFailed(format!(
+            "{url}: intercepted by an HTML captive portal"
+        )));
+    }
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
     {
@@ -443,10 +639,12 @@ async fn fetch_bounded_bytes(
 
     let mut buf = Vec::new();
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        if is_cancelled(cancel_flag) {
-            return Err(DownloadError::Cancelled);
-        }
+    loop {
+        let next = await_with_stall_and_cancel(stream.next(), CACHE_STALL_TIMEOUT, cancel_flag)
+            .await
+            .map_err(|()| DownloadError::Cancelled)?
+            .map_err(|()| DownloadError::AllMirrorsFailed(format!("{url}: stream stalled")))?;
+        let Some(chunk) = next else { break };
         let chunk = chunk.map_err(|e| DownloadError::AllMirrorsFailed(format!("{url}: {e}")))?;
         if buf.len() + chunk.len() > max_bytes {
             return Err(DownloadError::AllMirrorsFailed(format!(
@@ -455,7 +653,7 @@ async fn fetch_bounded_bytes(
         }
         buf.extend_from_slice(&chunk);
     }
-    if looks_like_captive_html(&buf[..buf.len().min(64)]) {
+    if is_captive_html(content_type.as_deref(), &buf[..buf.len().min(64)]) {
         return Err(DownloadError::AllMirrorsFailed(format!(
             "{url}: intercepted by an HTML captive portal"
         )));
@@ -463,12 +661,70 @@ async fn fetch_bounded_bytes(
     Ok(buf)
 }
 
+fn read_direct_meta(cache_dest: &Path) -> Option<DirectCacheMeta> {
+    let raw = std::fs::read_to_string(meta_sidecar_path(cache_dest)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_direct_meta(cache_dest: &Path, meta: &DirectCacheMeta) {
+    if let Ok(bytes) = serde_json::to_vec(meta) {
+        let _ = std::fs::write(meta_sidecar_path(cache_dest), bytes);
+    }
+}
+
+async fn verify_existing_cache(
+    cache_dest: &Path,
+    verify: VerifyMode<'_>,
+    magic_ext: Option<&str>,
+    max_bytes: u64,
+) -> Option<(String, u64)> {
+    let path = cache_dest.to_path_buf();
+    let ext = magic_ext.map(str::to_string);
+    enum OwnedVerify {
+        None,
+        RawSha256(String),
+        ArchiveZ2Filez(String),
+    }
+    let mode = match verify {
+        VerifyMode::None => OwnedVerify::None,
+        VerifyMode::RawSha256(s) => OwnedVerify::RawSha256(s.to_string()),
+        VerifyMode::ArchiveZ2Filez(s) => OwnedVerify::ArchiveZ2Filez(s.to_string()),
+    };
+    tokio::task::spawn_blocking(move || {
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+            return None;
+        }
+        if !verify_cached_file_magic_noalloc(&path, ext.as_deref()) {
+            return None;
+        }
+        match mode {
+            OwnedVerify::None => {
+                let sha = sha256_file(&path).ok()?;
+                Some((sha, meta.len()))
+            }
+            OwnedVerify::RawSha256(exp) => {
+                let sha = sha256_file(&path).ok()?;
+                sha.eq_ignore_ascii_case(&exp).then_some((sha, meta.len()))
+            }
+            OwnedVerify::ArchiveZ2Filez(exp) => {
+                let sha = verify_archive_z2_filez(&path, &exp, max_bytes).ok()?;
+                Some((sha, meta.len()))
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_verified_file(
     client: &reqwest::Client,
     urls: &[String],
     cache_dest: &Path,
-    expected_sha256: Option<&str>,
+    verify: VerifyMode<'_>,
+    freshness: CacheFreshness,
     magic_ext: Option<&str>,
     max_bytes: u64,
     cancel_flag: Option<&AtomicBool>,
@@ -478,51 +734,134 @@ async fn download_verified_file(
         return Err(DownloadError::Cancelled);
     }
 
-    // Reuse persistent host cache if already valid (bounded & zero-allocation magic header check).
-    if cache_dest.is_file()
-        && let Ok(meta) = std::fs::metadata(cache_dest)
-        && meta.len() > 0
-        && meta.len() <= max_bytes
-        && verify_cached_file_magic_noalloc(cache_dest, magic_ext)
-        && let Ok(existing_sha) = sha256_file(cache_dest)
+    let existing_meta = match freshness {
+        CacheFreshness::FloatingDirect { .. } => read_direct_meta(cache_dest),
+        CacheFreshness::ContentAddressed => None,
+    };
+    let mut cached_candidate: Option<(String, u64)> = None;
+
+    if let Some((sha, len)) = verify_existing_cache(cache_dest, verify, magic_ext, max_bytes).await
     {
-        let sha_ok = expected_sha256.is_none_or(|exp| existing_sha.eq_ignore_ascii_case(exp));
-        if sha_ok {
-            on_chunk(meta.len(), meta.len());
-            return Ok((existing_sha, meta.len()));
+        match freshness {
+            CacheFreshness::ContentAddressed => {
+                on_chunk(len, len);
+                return Ok((sha, len));
+            }
+            CacheFreshness::FloatingDirect { ttl_secs } => {
+                let now = unix_now_secs();
+                let fresh = existing_meta
+                    .as_ref()
+                    .is_some_and(|m| now.saturating_sub(m.fetched_at) < ttl_secs);
+                if fresh {
+                    on_chunk(len, len);
+                    return Ok((sha, len));
+                }
+                // Stale unpinned direct package: keep candidate for conditional 304 revalidation
+                // (or offline fallback if revalidation fails? No, attempt network revalidation first).
+                cached_candidate = Some((sha, len));
+            }
         }
     }
 
     if let Some(parent) = cache_dest.parent() {
-        std::fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
 
-    let tmp_dest = cache_dest.with_extension(format!("part.{}", std::process::id()));
+    let tmp_dest = temp_part_path(cache_dest);
     let mut errors = Vec::new();
+    let mut last_mismatch: Option<(String, String)> = None;
 
     for url in urls {
         if is_cancelled(cancel_flag) {
-            let _ = std::fs::remove_file(&tmp_dest);
             return Err(DownloadError::Cancelled);
         }
-        let resp = match client
-            .get(url)
-            .timeout(Duration::from_secs(60))
-            .send()
+
+        let have = tokio::fs::metadata(&tmp_dest)
             .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let mut req = client.get(url);
+        if have > 0 && have < max_bytes {
+            req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
+        } else if cached_candidate.is_some()
+            && let Some(meta) = &existing_meta
         {
-            Ok(r) if r.status().is_success() => r,
-            Ok(r) => {
-                errors.push(format!("{url}: HTTP {}", r.status().as_u16()));
+            if let Some(etag) = &meta.etag {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            if let Some(lm) = &meta.last_modified {
+                req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+            }
+        }
+
+        let send_res = await_with_stall_and_cancel(req.send(), CACHE_STALL_TIMEOUT, cancel_flag)
+            .await
+            .map_err(|()| DownloadError::Cancelled)?;
+        let resp = match send_res {
+            Err(()) => {
+                errors.push(format!("{url}: timed out"));
                 continue;
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 errors.push(format!("{url}: {e}"));
+                continue;
+            }
+            Ok(Ok(r)) => r,
+        };
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_MODIFIED
+            && let Some((sha, len)) = cached_candidate.take()
+        {
+            let mut updated = existing_meta.clone().unwrap_or_default();
+            updated.fetched_at = unix_now_secs();
+            write_direct_meta(cache_dest, &updated);
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            on_chunk(len, len);
+            return Ok((sha, len));
+        }
+
+        let content_type = response_content_type(&resp).map(str::to_string);
+        if is_captive_html(content_type.as_deref(), &[]) {
+            errors.push(format!("{url}: intercepted by HTML captive portal"));
+            continue;
+        }
+
+        let offset = match (have, status.as_u16()) {
+            (0, 200) => 0u64,
+            (h, 206) if h > 0 => match parse_content_range(&resp) {
+                Some(cr) if cr.start == h => h,
+                Some(cr) if cr.start == 0 => 0,
+                _ => {
+                    let _ = tokio::fs::remove_file(&tmp_dest).await;
+                    errors.push(format!("{url}: invalid HTTP 206 Content-Range"));
+                    continue;
+                }
+            },
+            (h, 200) if h > 0 => 0,
+            (h, 416) if h > 0 => {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+                errors.push(format!("{url}: HTTP 416"));
+                continue;
+            }
+            (_, code) => {
+                errors.push(format!("{url}: HTTP {code}"));
                 continue;
             }
         };
 
-        let total = resp.content_length().unwrap_or(0);
+        let resp_etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let resp_last_mod = resp
+            .headers()
+            .get(reqwest::header::LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        let total = offset.saturating_add(resp.content_length().unwrap_or(0));
         if total > max_bytes {
             errors.push(format!(
                 "{url}: asset size {total} exceeds {max_bytes}-byte cap"
@@ -530,19 +869,36 @@ async fn download_verified_file(
             continue;
         }
 
-        let mut file = std::fs::File::create(&tmp_dest)?;
-        let mut hasher = Sha256::new();
+        let mut file = if offset == 0 {
+            tokio::fs::File::create(&tmp_dest).await?
+        } else {
+            tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&tmp_dest)
+                .await?
+        };
+
+        let mut hasher = (offset == 0).then(Sha256::new);
         let mut head_sample = Vec::with_capacity(32);
-        let mut written = 0u64;
+        let mut written = offset;
         let mut stream = resp.bytes_stream();
         let mut stream_err = None;
 
-        while let Some(item) = stream.next().await {
-            if is_cancelled(cancel_flag) {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp_dest);
-                return Err(DownloadError::Cancelled);
-            }
+        loop {
+            let next_res =
+                await_with_stall_and_cancel(stream.next(), CACHE_STALL_TIMEOUT, cancel_flag).await;
+            let item = match next_res {
+                Err(()) => {
+                    let _ = file.flush().await;
+                    return Err(DownloadError::Cancelled);
+                }
+                Ok(Err(())) => {
+                    stream_err = Some(format!("{url}: stream stalled"));
+                    break;
+                }
+                Ok(Ok(item)) => item,
+            };
+            let Some(item) = item else { break };
             match item {
                 Ok(chunk) => {
                     written = written.saturating_add(chunk.len() as u64);
@@ -550,15 +906,20 @@ async fn download_verified_file(
                         stream_err = Some(format!("{url}: exceeded {max_bytes}-byte cap"));
                         break;
                     }
-                    if head_sample.len() < 32 {
+                    if offset == 0 && head_sample.len() < 32 {
                         let take = (32 - head_sample.len()).min(chunk.len());
                         head_sample.extend_from_slice(&chunk[..take]);
                     }
-                    hasher.update(&chunk);
-                    use std::io::Write;
-                    if let Err(e) = file.write_all(&chunk) {
-                        let _ = std::fs::remove_file(&tmp_dest);
-                        return Err(DownloadError::Io(e));
+                    if let Some(h) = hasher.as_mut() {
+                        h.update(&chunk);
+                    }
+                    if let Err(e) = file.write_all(&chunk).await {
+                        if is_fatal_io_error(&e) {
+                            let _ = tokio::fs::remove_file(&tmp_dest).await;
+                            return Err(DownloadError::Io(e));
+                        }
+                        stream_err = Some(format!("{url}: write error: {e}"));
+                        break;
                     }
                     on_chunk(written, total.max(written));
                 }
@@ -568,16 +929,29 @@ async fn download_verified_file(
                 }
             }
         }
+        let flush_res = file.flush().await;
         drop(file);
 
+        if let Err(e) = flush_res {
+            if is_fatal_io_error(&e) {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+                return Err(DownloadError::Io(e));
+            }
+            errors.push(format!("{url}: flush error: {e}"));
+            continue;
+        }
         if let Some(err) = stream_err {
-            let _ = std::fs::remove_file(&tmp_dest);
+            // Preserve partial file on mid-stream disconnect/stall so the next mirror can resume,
+            // except when size cap was exceeded.
+            if err.contains("exceeded") {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+            }
             errors.push(err);
             continue;
         }
 
-        if looks_like_captive_html(&head_sample) {
-            let _ = std::fs::remove_file(&tmp_dest);
+        if offset == 0 && is_captive_html(content_type.as_deref(), &head_sample) {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
             errors.push(format!("{url}: intercepted by HTML captive portal"));
             continue;
         }
@@ -587,31 +961,99 @@ async fn download_verified_file(
                 .and_then(|e| e.to_str())
                 .filter(|e| e.eq_ignore_ascii_case("deb") || e.eq_ignore_ascii_case("rpm"))
         });
-        if let Some(ext) = effective_ext
-            && let Err(reason) = verify_pkg_magic(ext, &head_sample)
-        {
-            let _ = std::fs::remove_file(&tmp_dest);
-            errors.push(format!("{url}: {reason}"));
+        if offset == 0 {
+            if let Some(ext) = effective_ext
+                && let Err(reason) = verify_pkg_magic(ext, &head_sample)
+            {
+                let _ = tokio::fs::remove_file(&tmp_dest).await;
+                errors.push(format!("{url}: {reason}"));
+                continue;
+            }
+        } else if !verify_cached_file_magic_noalloc(&tmp_dest, effective_ext) {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            errors.push(format!("{url}: invalid header or HTML response"));
             continue;
         }
 
-        let actual_sha = hex::encode(hasher.finalize());
-        if let Some(exp) = expected_sha256
-            && !actual_sha.eq_ignore_ascii_case(exp)
-        {
-            let _ = std::fs::remove_file(&tmp_dest);
-            return Err(DownloadError::ChecksumMismatch {
-                expected: exp.to_ascii_lowercase(),
-                actual: actual_sha,
-            });
-        }
+        let verified_sha = match verify {
+            VerifyMode::None => match hasher {
+                Some(h) => hex::encode(h.finalize()),
+                None => {
+                    let p = tmp_dest.clone();
+                    tokio::task::spawn_blocking(move || sha256_file(&p))
+                        .await
+                        .map_err(|e| std::io::Error::other(e.to_string()))??
+                }
+            },
+            VerifyMode::RawSha256(exp) => {
+                let actual_sha = match hasher {
+                    Some(h) => hex::encode(h.finalize()),
+                    None => {
+                        let p = tmp_dest.clone();
+                        tokio::task::spawn_blocking(move || sha256_file(&p))
+                            .await
+                            .map_err(|e| std::io::Error::other(e.to_string()))??
+                    }
+                };
+                if !actual_sha.eq_ignore_ascii_case(exp) {
+                    let _ = tokio::fs::remove_file(&tmp_dest).await;
+                    errors.push(format!(
+                        "{url}: checksum mismatch (expected {exp}, got {actual_sha})"
+                    ));
+                    last_mismatch = Some((exp.to_ascii_lowercase(), actual_sha));
+                    continue;
+                }
+                actual_sha
+            }
+            VerifyMode::ArchiveZ2Filez(exp) => {
+                let p = tmp_dest.clone();
+                let exp_owned = exp.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    verify_archive_z2_filez(&p, &exp_owned, max_bytes)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                {
+                    Ok(sha) => sha,
+                    Err(reason) => {
+                        let _ = tokio::fs::remove_file(&tmp_dest).await;
+                        errors.push(format!("{url}: {reason}"));
+                        last_mismatch = Some((exp.to_ascii_lowercase(), reason));
+                        continue;
+                    }
+                }
+            }
+        };
 
-        std::fs::rename(&tmp_dest, cache_dest)?;
-        return Ok((actual_sha, written));
+        tokio::fs::rename(&tmp_dest, cache_dest).await?;
+        if matches!(freshness, CacheFreshness::FloatingDirect { .. }) {
+            write_direct_meta(
+                cache_dest,
+                &DirectCacheMeta {
+                    fetched_at: unix_now_secs(),
+                    etag: resp_etag,
+                    last_modified: resp_last_mod,
+                },
+            );
+        }
+        return Ok((verified_sha, written));
     }
 
-    let _ = std::fs::remove_file(&tmp_dest);
+    let _ = tokio::fs::remove_file(&tmp_dest).await;
+    if let Some((expected, actual)) = last_mismatch
+        && errors.len() == 1
+    {
+        return Err(DownloadError::ChecksumMismatch { expected, actual });
+    }
     Err(DownloadError::AllMirrorsFailed(errors.join("; ")))
+}
+
+fn ostree_arch_for_distro(distro_arch: &str) -> &str {
+    match distro_arch {
+        "amd64" | "x86_64" => "x86_64",
+        "arm64" | "aarch64" => "aarch64",
+        other => other,
+    }
 }
 
 fn find_app_ref<'a>(
@@ -632,16 +1074,18 @@ fn find_app_ref<'a>(
 
 /// Extract matching GL & MangoHud runtime extension refs from the arch summary for all selected
 /// runtimes so Wayland/Mesa hardware acceleration and Vulkan overlays work 100% offline.
+/// Also returns any selected `extra-data` app IDs that require online vendor payload download.
 fn resolve_transitive_ostree_refs(
     arch_refs: &BTreeMap<String, SummaryRefEntry>,
     app_ids: &[String],
     arch: &str,
     include_mangohud: bool,
-) -> Result<Vec<SummaryRefEntry>, DownloadError> {
+) -> Result<(Vec<SummaryRefEntry>, Vec<String>), DownloadError> {
     let mut visited = BTreeSet::new();
     let mut ordered = Vec::new();
     let mut queue = VecDeque::new();
     let mut fdo_branches = BTreeSet::new();
+    let mut online_only_apps = Vec::new();
 
     for app_id in app_ids {
         let entry = find_app_ref(arch_refs, app_id, arch).ok_or_else(|| {
@@ -654,6 +1098,9 @@ fn resolve_transitive_ostree_refs(
                 "unsafe OSTree ref `{}` in Flathub summary",
                 entry.ref_name
             )));
+        }
+        if entry.has_extra_data && !online_only_apps.contains(app_id) {
+            online_only_apps.push(app_id.clone());
         }
         if visited.insert(entry.ref_name.clone()) {
             queue.push_back(entry.clone());
@@ -681,8 +1128,8 @@ fn resolve_transitive_ostree_refs(
             }
         }
 
-        // Parse INI `[Extension ...]` blocks for `org.freedesktop.Platform.GL.default` version(s)
-        // so Mesa drivers needed by KDE/GNOME/Freedesktop runtimes are bundled offline!
+        // Parse INI `[Extension org.freedesktop.Platform.GL]` (and `.GL.default`) blocks so Mesa
+        // drivers needed by KDE/GNOME/Freedesktop runtimes are bundled offline!
         if let Some(ini) = &cur.flatpak_metadata_ini {
             for ext_ref in extract_gl_extension_refs(ini, arch)? {
                 if let Some(ext_entry) = arch_refs.get(&ext_ref)
@@ -705,7 +1152,6 @@ fn resolve_transitive_ostree_refs(
 
     if include_mangohud {
         if fdo_branches.is_empty() {
-            // Pick newest MangoHud branch if only KDE/GNOME runtimes were explicitly listed
             let mh_prefix =
                 format!("runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/{arch}/");
             if let Some((_, mh_entry)) = arch_refs.iter().rfind(|(k, _)| k.starts_with(&mh_prefix))
@@ -738,7 +1184,7 @@ fn resolve_transitive_ostree_refs(
         }
     }
 
-    Ok(ordered)
+    Ok((ordered, online_only_apps))
 }
 
 fn extract_gl_extension_refs(ini: &str, arch: &str) -> Result<Vec<String>, DownloadError> {
@@ -749,13 +1195,24 @@ fn extract_gl_extension_refs(ini: &str, arch: &str) -> Result<Vec<String>, Downl
     let flush = |versions: &mut Vec<String>, out: &mut Vec<String>| -> Result<(), DownloadError> {
         for v in versions.drain(..) {
             for tok in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                let ext_ref = format!("runtime/org.freedesktop.Platform.GL.default/{arch}/{tok}");
-                if !is_safe_ostree_ref(&ext_ref) {
-                    return Err(DownloadError::Checksum(format!(
-                        "unsafe OSTree GL extension ref `{ext_ref}` in xa.data"
-                    )));
+                let candidates = if tok.ends_with("extra") && !tok.ends_with("-extra") {
+                    let hyphenated = format!("{}-extra", tok.trim_end_matches("extra"));
+                    vec![tok.to_string(), hyphenated]
+                } else {
+                    vec![tok.to_string()]
+                };
+                for cand in candidates {
+                    let ext_ref =
+                        format!("runtime/org.freedesktop.Platform.GL.default/{arch}/{cand}");
+                    if !is_safe_ostree_ref(&ext_ref) {
+                        return Err(DownloadError::Checksum(format!(
+                            "unsafe OSTree GL extension ref `{ext_ref}` in xa.data"
+                        )));
+                    }
+                    if !out.contains(&ext_ref) {
+                        out.push(ext_ref);
+                    }
                 }
-                out.push(ext_ref);
             }
         }
         Ok(())
@@ -767,15 +1224,18 @@ fn extract_gl_extension_refs(ini: &str, arch: &str) -> Result<Vec<String>, Downl
             if in_gl {
                 flush(&mut versions, &mut out)?;
             }
-            in_gl = line == "[Extension org.freedesktop.Platform.GL.default]";
+            in_gl = matches!(
+                line,
+                "[Extension org.freedesktop.Platform.GL]"
+                    | "[Extension org.freedesktop.Platform.GL.default]"
+            );
             continue;
         }
-        if in_gl {
-            if let Some(v) = line.strip_prefix("versions=") {
-                versions.push(v.trim().to_string());
-            } else if let Some(v) = line.strip_prefix("version=") {
-                versions.push(v.trim().to_string());
-            }
+        if in_gl
+            && let Some((k, v)) = line.split_once('=')
+            && matches!(k.trim(), "versions" | "version")
+        {
+            versions.push(v.trim().to_string());
         }
     }
     if in_gl {
@@ -818,8 +1278,8 @@ pub async fn prefetch_offline_bundle(
         .resolve_software_for_distro(intent, distro)
         .map_err(|e| DownloadError::Checksum(e.to_string()))?;
 
-    std::fs::create_dir_all(cache_root)?;
-    std::fs::create_dir_all(stage_dir)?;
+    tokio::fs::create_dir_all(cache_root).await?;
+    tokio::fs::create_dir_all(stage_dir).await?;
 
     let mut direct_jobs: Vec<(String, String, &'static str, Option<String>)> = Vec::new();
     for app in &resolved.native {
@@ -837,7 +1297,6 @@ pub async fn prefetch_offline_bundle(
     let mut total_bytes = 0u64;
     let mut staged_direct = Vec::new();
 
-    // Estimate initial item count (direct packages + flatpaks; refined once OSTree refs resolve).
     let approx_total = (direct_jobs.len() + resolved.flatpak_ids.len()).max(1);
 
     for (idx, (app_id, url, ext, sha_opt)) in direct_jobs.iter().enumerate() {
@@ -849,12 +1308,25 @@ pub async fn prefetch_offline_bundle(
         let filename = format!("{safe_id}.{ext}");
         let stage_file = stage_dir.join("direct").join(&filename);
 
+        let verify = match sha_opt.as_deref() {
+            Some(sha) => VerifyMode::RawSha256(sha),
+            None => VerifyMode::None,
+        };
+        let freshness = if sha_opt.is_some() {
+            CacheFreshness::ContentAddressed
+        } else {
+            CacheFreshness::FloatingDirect {
+                ttl_secs: FLOATING_DIRECT_TTL_SECS,
+            }
+        };
+
         let label = format!("direct:{filename}");
         let (verified_sha, _) = download_verified_file(
             client,
             std::slice::from_ref(url),
             &cache_file,
-            sha_opt.as_deref(),
+            verify,
+            freshness,
             Some(ext),
             MAX_ASSET_BYTES,
             cancel_flag,
@@ -881,6 +1353,7 @@ pub async fn prefetch_offline_bundle(
     }
 
     let mut staged_refs = Vec::new();
+    let mut online_only_apps = Vec::new();
 
     if !resolved.flatpak_ids.is_empty() {
         let tags = region_tags(
@@ -907,13 +1380,26 @@ pub async fn prefetch_offline_bundle(
             fh_mirrors.push(off.base_url.clone());
         }
 
-        let arch = "x86_64";
+        // Prefer official Flathub first for the tiny signed `summary.idx` + `.sig` metadata so
+        // stale regional mirrors cannot serve outdated indices, then use speed-ranked mirrors
+        // for heavy content-addressed delta parts and objects.
+        let mut idx_mirrors: Vec<String> = Vec::with_capacity(fh_mirrors.len());
+        if let Some(off) = fh_pool.official() {
+            idx_mirrors.push(off.base_url.clone());
+        }
+        for m in &fh_mirrors {
+            if !idx_mirrors.contains(m) {
+                idx_mirrors.push(m.clone());
+            }
+        }
+
+        let arch = ostree_arch_for_distro(&distro.arch);
         let mut active_idx_bytes = None;
         let mut active_idx_sig = None;
-        let mut x86_digest = None;
+        let mut arch_digest = None;
         let mut mirror_errs = Vec::new();
 
-        for m in &fh_mirrors {
+        for m in &idx_mirrors {
             on_event(OfflineCacheEvent::ResolvingFlathubIndex {
                 mirror_url: m.clone(),
             });
@@ -928,7 +1414,7 @@ pub async fn prefetch_offline_bundle(
                         if let Some(d) = arch_map.get(arch) {
                             active_idx_bytes = Some(idx_b);
                             active_idx_sig = Some(sig_b);
-                            x86_digest = Some(d.clone());
+                            arch_digest = Some(d.clone());
                             break;
                         }
                         mirror_errs.push(format!("{m}: `{arch}` missing from summary.idx"));
@@ -942,7 +1428,7 @@ pub async fn prefetch_offline_bundle(
             }
         }
 
-        let (idx_bytes, idx_sig, sub_sha) = match (active_idx_bytes, active_idx_sig, x86_digest) {
+        let (idx_bytes, idx_sig, sub_sha) = match (active_idx_bytes, active_idx_sig, arch_digest) {
             (Some(a), Some(b), Some(c)) => (a, b, c),
             _ => {
                 return Err(DownloadError::AllMirrorsFailed(format!(
@@ -954,15 +1440,15 @@ pub async fn prefetch_offline_bundle(
 
         let stage_repo = stage_dir.join(".ostree").join("repo");
         let cache_repo = cache_root.join("ostree");
-        std::fs::create_dir_all(stage_repo.join("summaries"))?;
-        std::fs::create_dir_all(stage_repo.join("objects"))?;
-        std::fs::create_dir_all(stage_repo.join("deltas"))?;
-        std::fs::create_dir_all(stage_repo.join("delta-indexes"))?;
+        tokio::fs::create_dir_all(stage_repo.join("summaries")).await?;
+        tokio::fs::create_dir_all(stage_repo.join("objects")).await?;
+        tokio::fs::create_dir_all(stage_repo.join("deltas")).await?;
+        tokio::fs::create_dir_all(stage_repo.join("delta-indexes")).await?;
 
         let repo_cfg = "[core]\nrepo_version=1\nmode=archive-z2\ncollection-id=org.flathub.Stable\nmin-free-space-percent=1\nindexed-deltas=true\n";
-        std::fs::write(stage_repo.join("config"), repo_cfg.as_bytes())?;
-        std::fs::write(stage_repo.join("summary.idx"), &idx_bytes)?;
-        std::fs::write(stage_repo.join("summary.idx.sig"), &idx_sig)?;
+        tokio::fs::write(stage_repo.join("config"), repo_cfg.as_bytes()).await?;
+        tokio::fs::write(stage_repo.join("summary.idx"), &idx_bytes).await?;
+        tokio::fs::write(stage_repo.join("summary.idx.sig"), &idx_sig).await?;
         total_bytes =
             total_bytes.saturating_add((repo_cfg.len() + idx_bytes.len() + idx_sig.len()) as u64);
 
@@ -976,7 +1462,8 @@ pub async fn prefetch_offline_bundle(
             client,
             &sub_urls,
             &cache_sub_gz,
-            Some(&sub_sha),
+            VerifyMode::RawSha256(&sub_sha),
+            CacheFreshness::ContentAddressed,
             None,
             MAX_ARCH_SUMMARY_BYTES as u64,
             cancel_flag,
@@ -987,19 +1474,25 @@ pub async fn prefetch_offline_bundle(
         let stage_sub_gz = stage_repo.join("summaries").join(format!("{sub_sha}.gz"));
         total_bytes = total_bytes.saturating_add(link_or_copy(&cache_sub_gz, &stage_sub_gz)?);
 
-        let sub_raw = gunzip_bounded(&sub_gz_bytes, MAX_ARCH_SUMMARY_BYTES).map_err(|e| {
+        let sub_raw = tokio::task::spawn_blocking(move || {
+            gunzip_bounded(&sub_gz_bytes, MAX_ARCH_SUMMARY_BYTES)
+        })
+        .await
+        .map_err(|e| std::io::Error::other(e.to_string()))?
+        .map_err(|e| {
             DownloadError::Checksum(format!("corrupt Flathub `{sub_sha}.gz` sub-summary: {e}"))
         })?;
         let arch_refs = parse_arch_summary(&sub_raw).map_err(|e| {
             DownloadError::Checksum(format!("failed to parse Flathub `{arch}` summary: {e}"))
         })?;
 
-        let resolved_refs = resolve_transitive_ostree_refs(
+        let (resolved_refs, extra_data_apps) = resolve_transitive_ostree_refs(
             &arch_refs,
             &resolved.flatpak_ids,
             arch,
             resolved.gaming_ready,
         )?;
+        online_only_apps = extra_data_apps;
 
         let total_items = direct_jobs.len() + resolved_refs.len();
 
@@ -1025,7 +1518,8 @@ pub async fn prefetch_offline_bundle(
                 client,
                 &cmeta_urls,
                 &cache_cmeta,
-                None,
+                VerifyMode::None,
+                CacheFreshness::ContentAddressed,
                 None,
                 MAX_OSTREE_META_BYTES as u64,
                 cancel_flag,
@@ -1048,7 +1542,8 @@ pub async fn prefetch_offline_bundle(
                 client,
                 &didx_urls,
                 &cache_didx,
-                None,
+                VerifyMode::None,
+                CacheFreshness::ContentAddressed,
                 None,
                 MAX_OSTREE_META_BYTES as u64,
                 cancel_flag,
@@ -1078,7 +1573,8 @@ pub async fn prefetch_offline_bundle(
                 client,
                 &sb_urls,
                 &cache_sb,
-                Some(&sb_expected_sha),
+                VerifyMode::RawSha256(&sb_expected_sha),
+                CacheFreshness::ContentAddressed,
                 None,
                 MAX_OSTREE_META_BYTES as u64,
                 cancel_flag,
@@ -1092,6 +1588,12 @@ pub async fn prefetch_offline_bundle(
             let parsed_sb = parse_delta_superblock(&sb_bytes).map_err(|e| {
                 DownloadError::Checksum(format!("invalid superblock `{sb_rel}`: {e}"))
             })?;
+            if !parsed_sb.from_csum.is_empty() || parsed_sb.to_csum != ref_entry.commit_bytes {
+                return Err(DownloadError::Checksum(format!(
+                    "superblock `{sb_rel}` target commit does not match `{}`",
+                    ref_entry.ref_name
+                )));
+            }
 
             // Verify & persist embedded `.commit` object (`objects/<c0>/<c1>.commit`)
             let commit_rel = format!("objects/{c0}/{c1}.commit");
@@ -1099,10 +1601,10 @@ pub async fn prefetch_offline_bundle(
             let embedded_commit_sha = hex::encode(Sha256::digest(&parsed_sb.commit_bytes));
             if embedded_commit_sha.eq_ignore_ascii_case(commit_hex) {
                 if let Some(p) = cache_commit.parent() {
-                    std::fs::create_dir_all(p)?;
+                    tokio::fs::create_dir_all(p).await?;
                 }
                 if !cache_commit.is_file() {
-                    std::fs::write(&cache_commit, &parsed_sb.commit_bytes)?;
+                    tokio::fs::write(&cache_commit, &parsed_sb.commit_bytes).await?;
                 }
             } else {
                 let commit_urls: Vec<String> = fh_mirrors
@@ -1113,7 +1615,8 @@ pub async fn prefetch_offline_bundle(
                     client,
                     &commit_urls,
                     &cache_commit,
-                    Some(commit_hex),
+                    VerifyMode::RawSha256(commit_hex),
+                    CacheFreshness::ContentAddressed,
                     None,
                     MAX_OSTREE_META_BYTES as u64,
                     cancel_flag,
@@ -1153,7 +1656,8 @@ pub async fn prefetch_offline_bundle(
                     client,
                     &part_urls,
                     &cache_part,
-                    Some(&part.sha256),
+                    VerifyMode::RawSha256(&part.sha256),
+                    CacheFreshness::ContentAddressed,
                     None,
                     MAX_ASSET_BYTES,
                     cancel_flag,
@@ -1173,7 +1677,7 @@ pub async fn prefetch_offline_bundle(
                     .saturating_add(link_or_copy(&cache_part, &stage_repo.join(&part_rel))?);
             }
 
-            // 4. Fallback large objects (`objects/<f0>/<f1>.filez`)
+            // 4. Fallback large objects (`objects/<f0>/<f1>.<filez|dirtree|dirmeta|commit>`)
             for fb in &parsed_sb.fallbacks {
                 let ext = fb.archive_extension().map_err(DownloadError::Checksum)?;
                 let (f0, f1) = (&fb.sha256[..2], &fb.sha256[2..]);
@@ -1185,11 +1689,17 @@ pub async fn prefetch_offline_bundle(
                 let cache_fb = cache_repo.join(&fb_rel);
                 let base_done = ref_done_bytes;
                 let lbl = ref_entry.ref_name.clone();
+                let verify = if ext == "filez" {
+                    VerifyMode::ArchiveZ2Filez(&fb.sha256)
+                } else {
+                    VerifyMode::RawSha256(&fb.sha256)
+                };
                 let (_, fb_sz) = download_verified_file(
                     client,
                     &fb_urls,
                     &cache_fb,
-                    Some(&fb.sha256),
+                    verify,
+                    CacheFreshness::ContentAddressed,
                     None,
                     MAX_ASSET_BYTES,
                     cancel_flag,
@@ -1229,12 +1739,13 @@ pub async fn prefetch_offline_bundle(
         direct_packages: staged_direct,
         flatpak_apps: resolved.flatpak_ids,
         ostree_refs: staged_refs,
+        online_only_apps,
         total_bytes,
     };
 
     let manifest_json =
         serde_json::to_vec_pretty(&manifest).map_err(|e| DownloadError::Checksum(e.to_string()))?;
-    std::fs::write(stage_dir.join("gfl-cache-manifest.json"), &manifest_json)?;
+    tokio::fs::write(stage_dir.join("gfl-cache-manifest.json"), &manifest_json).await?;
 
     on_event(OfflineCacheEvent::Completed {
         manifest: manifest.clone(),
@@ -1244,32 +1755,67 @@ pub async fn prefetch_offline_bundle(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::gvariant::FieldSpec;
-    use crate::gvariant::test_helpers::{
-        build_synthetic_arch_summary, gv_str, gv_tuple, gv_var_array,
-    };
+    use std::io::Write;
+
+    use flate2::Compression;
+    use flate2::write::{DeflateEncoder, GzEncoder};
     use gfl_testkit::{MockServer, Route};
 
-    fn gzip_uncompressed_blocks(raw: &[u8]) -> Vec<u8> {
-        let mut out = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
-        let chunks: Vec<&[u8]> = if raw.is_empty() {
-            vec![&[]]
-        } else {
-            raw.chunks(65_535).collect()
-        };
-        for (i, c) in chunks.iter().enumerate() {
-            let is_last = u8::from(i + 1 == chunks.len());
-            out.push(is_last);
-            let len = c.len() as u16;
-            out.extend_from_slice(&len.to_le_bytes());
-            out.extend_from_slice(&(!len).to_le_bytes());
-            out.extend_from_slice(c);
-        }
-        let crc = crc32fast::hash(raw);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        out
+    use super::*;
+    use crate::gvariant::test_helpers::{
+        build_synthetic_arch_summary, gv_str, gv_tuple, gv_var_array, gv_variant,
+    };
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn build_valid_archive_z2_filez(content: &[u8], mode: u32) -> (Vec<u8>, [u8; 32]) {
+        let size_be = (content.len() as u64).to_be_bytes();
+        let uid_be = 0u32.to_be_bytes();
+        let gid_be = 0u32.to_be_bytes();
+        let mode_be = mode.to_be_bytes();
+        let rdev_be = 0u32.to_be_bytes();
+        let sym = gv_str("");
+        let xattrs: &[u8] = &[];
+
+        let zlib_hdr = encode_tuple(&[
+            (&size_be, FieldSpec::U64),
+            (&uid_be, FieldSpec::U32),
+            (&gid_be, FieldSpec::U32),
+            (&mode_be, FieldSpec::U32),
+            (&rdev_be, FieldSpec::U32),
+            (&sym, FieldSpec::VAR_1),
+            (xattrs, FieldSpec::VAR_1),
+        ]);
+        let file_hdr = encode_tuple(&[
+            (&uid_be, FieldSpec::U32),
+            (&gid_be, FieldSpec::U32),
+            (&mode_be, FieldSpec::U32),
+            (&rdev_be, FieldSpec::U32),
+            (&sym, FieldSpec::VAR_1),
+            (xattrs, FieldSpec::VAR_1),
+        ]);
+
+        let mut canonical = Sha256::new();
+        canonical.update((file_hdr.len() as u32).to_be_bytes());
+        canonical.update([0u8; 4]);
+        canonical.update(&file_hdr);
+        canonical.update(content);
+        let csum: [u8; 32] = canonical.finalize().into();
+
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(content).unwrap();
+        let deflated = enc.finish().unwrap();
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&(zlib_hdr.len() as u32).to_be_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&zlib_hdr);
+        out.extend_from_slice(&deflated);
+        (out, csum)
     }
 
     fn build_summary_idx_for_x86_64(arch_gz_sha256: &[u8; 32]) -> Vec<u8> {
@@ -1283,28 +1829,149 @@ mod tests {
         gv_tuple(&[(&dict, FieldSpec::VAR_8), (&[], FieldSpec::VAR_8)])
     }
 
+    fn build_delta_index(commit_hex: &str, superblock_sha: &[u8; 32]) -> Vec<u8> {
+        let ck = gv_str(commit_hex);
+        let sv = gv_variant(superblock_sha.as_slice(), "ay");
+        let inner_kv = gv_tuple(&[(&ck, FieldSpec::VAR_1), (&sv, FieldSpec::VAR_8)]);
+        let inner_map = gv_var_array(&[inner_kv], 8);
+        let top_k = gv_str("ostree.static-deltas");
+        let top_v = gv_variant(&inner_map, "a{sv}");
+        let top_kv = gv_tuple(&[(&top_k, FieldSpec::VAR_1), (&top_v, FieldSpec::VAR_8)]);
+        gv_var_array(&[top_kv], 8)
+    }
+
+    fn build_superblock(
+        to_csum: &[u8; 32],
+        commit_bytes: &[u8],
+        part0_sha: &[u8; 32],
+        part0_len: u64,
+        fallback_filez: Option<(&[u8; 32], u64, u64)>,
+    ) -> Vec<u8> {
+        let p0 = gv_tuple(&[
+            (&1u32.to_be_bytes(), FieldSpec::U32),
+            (part0_sha.as_slice(), FieldSpec::VAR_1),
+            (&part0_len.to_be_bytes(), FieldSpec::U64),
+            (&part0_len.to_be_bytes(), FieldSpec::U64),
+            (b"ops", FieldSpec::VAR_1),
+        ]);
+        let parts_arr = gv_var_array(&[p0], 8);
+        let fallbacks_arr = if let Some((fb_sha, csz, usz)) = fallback_filez {
+            let fb = gv_tuple(&[
+                (&[1u8], FieldSpec::BYTE),
+                (fb_sha.as_slice(), FieldSpec::VAR_1),
+                (&csz.to_be_bytes(), FieldSpec::U64),
+                (&usz.to_be_bytes(), FieldSpec::U64),
+            ]);
+            gv_var_array(&[fb], 8)
+        } else {
+            Vec::new()
+        };
+        gv_tuple(&[
+            (&[], FieldSpec::VAR_8),
+            (&0x6553_f100u64.to_be_bytes(), FieldSpec::U64),
+            (&[], FieldSpec::VAR_1),
+            (to_csum.as_slice(), FieldSpec::VAR_1),
+            (commit_bytes, FieldSpec::VAR_1),
+            (&[], FieldSpec::VAR_1),
+            (&parts_arr, FieldSpec::VAR_8),
+            (&fallbacks_arr, FieldSpec::VAR_8),
+        ])
+    }
+
+    #[test]
+    fn extract_gl_extension_refs_parses_real_flathub_ini_format() {
+        let ini = "\
+[Runtime]
+name=org.freedesktop.Platform
+
+[Extension org.freedesktop.Platform.GL]
+versions = 24.08;24.08extra;1.4
+version = 1.4
+";
+        let refs = extract_gl_extension_refs(ini, "x86_64").unwrap();
+        assert!(refs.contains(&"runtime/org.freedesktop.Platform.GL.default/x86_64/24.08".into()));
+        assert!(
+            refs.contains(&"runtime/org.freedesktop.Platform.GL.default/x86_64/24.08extra".into())
+        );
+        assert!(
+            refs.contains(&"runtime/org.freedesktop.Platform.GL.default/x86_64/24.08-extra".into())
+        );
+    }
+
+    #[test]
+    fn verify_archive_z2_filez_accepts_valid_and_rejects_tampered() {
+        let content = b"ELF_REAL_BINARY_PAYLOAD_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let (filez_bytes, csum) = build_valid_archive_z2_filez(content, 0o100755);
+        let csum_hex = hex::encode(csum);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("obj.filez");
+        std::fs::write(&p, &filez_bytes).unwrap();
+        // Raw SHA-256 of compressed `.filez` differs from canonical OSTree SHA-256!
+        assert_ne!(sha256_file(&p).unwrap(), csum_hex);
+        assert_eq!(
+            verify_archive_z2_filez(&p, &csum_hex, MAX_ASSET_BYTES).unwrap(),
+            csum_hex
+        );
+
+        // Tampering with the compressed payload must fail verification.
+        let mut tampered = filez_bytes;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        std::fs::write(&p, &tampered).unwrap();
+        assert!(verify_archive_z2_filez(&p, &csum_hex, MAX_ASSET_BYTES).is_err());
+    }
+
     #[tokio::test]
     async fn prefetches_direct_deb_and_transitive_flathub_ostree_static_deltas() {
-        let summary_idx = hex::decode("7838365f3634000083761822d84728a0928ea6a5f9b82819d72e71f7bfbc906d4d772be1a5268af620072a00000000002b").unwrap();
-        let arch_gz = hex::decode("1f8b08000000000002034b2c28d0cf2f4ad72bcb4c49cdcf49ccd30bf371d6afb0308b3733d12f2e494cca496500834b2c105af2cfa4922bbda181dc17febfcaf658bbbc3478b94d975f959f65e874e9a7cc9b3b2a12f552124b12195220ca198ca074b46341414e66726249667e5e2c575e626eaa2dbab55c45a57925995089b4a2d4d494d4e2ec92fc02bd809cc492b4fca25c98bb8c4cf40c2cb81818344a4a8a35398a349481e643f5ea13a517a85e4f0ce2aef9015357735e3c38a36f86d23b8770b577abf2db0cb5db5c1c9de66486f9f2efa886f9e704d41f307f4507412c44f20b366be1aef4d0d03bca90cdc890cf0800b835c4a072010000").unwrap();
-        let arch_gz_sha = "83761822d84728a0928ea6a5f9b82819d72e71f7bfbc906d4d772be1a5268af6";
-        let didx_app = hex::decode("6f73747265652e7374617469632d64656c746173000000003139666339323734643438643535353130626430666665613662343861646137373535336137336338613465376134653339353539373162653530336233383800000000000000000347151ca3ae59953661b2e5555275d8c76f1bfe9aa35475ef829fe45be0b903006179416c00617b73767d158c").unwrap();
-        let didx_rt = hex::decode("6f73747265652e7374617469632d64656c746173000000003966353039356162303964316331393838653938323265653430353732366565616136663836333132623836343434313432396336393536346430666238376200000000000000001bc07eaf4e31f4157afd584df307279ad129279e9a19a77eaf6582066621d5e3006179416c00617b73767d158c").unwrap();
-        let sb_app = hex::decode("000000006553f10019fc9274d48d55510bd0ffea6b48ada77553a73c8a4e7a4e3955971be503b3884f53545245455f434f4d4d49545f4150505f564c435f5041594c4f41445f3031000000006e030f978ceeb64a026d23bd66545e55099e0ddf63509926c3825849561a7b1500000000000000000000002300000000000004006f7073243c000000016fdc402fa07d58e5d6fc6e25aa3e8796f7a81b18c5527cebb1a21eed105bab8700000000000000000000000000002100000000000008002139854848280800").unwrap();
-        let sb_rt = hex::decode("000000006553f1009f5095ab09d1c1988e9822ee405726eeaa6f86312b864441429c69564d0fb87b4f53545245455f434f4d4d49545f46444f5f52554e54494d455f323430385f31000000006e030f978ceeb64a026d23bd66545e55099e0ddf63509926c3825849561a7b1500000000000000000000002300000000000002006f7073243c000000854848280800").unwrap();
-
-        let app_c_hex = "19fc9274d48d55510bd0ffea6b48ada77553a73c8a4e7a4e3955971be503b388";
-        let rt_c_hex = "9f5095ab09d1c1988e9822ee405726eeaa6f86312b864441429c69564d0fb87b";
-        let mut app_c_arr = [0u8; 32];
-        app_c_arr.copy_from_slice(&hex::decode(app_c_hex).unwrap());
-        let mut rt_c_arr = [0u8; 32];
-        rt_c_arr.copy_from_slice(&hex::decode(rt_c_hex).unwrap());
+        let app_commit = b"OSTREE_COMMIT_APP_VLC_PAYLOAD_01";
+        let rt_commit = b"OSTREE_COMMIT_FDO_RUNTIME_2408_1";
+        let app_c_arr: [u8; 32] = Sha256::digest(app_commit).into();
+        let rt_c_arr: [u8; 32] = Sha256::digest(rt_commit).into();
+        let app_c_hex = hex::encode(app_c_arr);
+        let rt_c_hex = hex::encode(rt_c_arr);
         let (da0, da1) = ostree_delta_key(&app_c_arr);
         let (dr0, dr1) = ostree_delta_key(&rt_c_arr);
 
+        let raw_summary = build_synthetic_arch_summary(&[
+            (
+                "app/org.videolan.VLC/x86_64/stable",
+                app_c_arr,
+                Some("[Application]\nruntime = org.freedesktop.Platform/x86_64/24.08\n"),
+            ),
+            (
+                "runtime/org.freedesktop.Platform/x86_64/24.08",
+                rt_c_arr,
+                Some(
+                    "[Runtime]\n[Extension org.freedesktop.Platform.GL]\nversions = 24.08;24.08extra\n",
+                ),
+            ),
+        ]);
+        let arch_gz = gzip_bytes(&raw_summary);
+        let arch_gz_arr: [u8; 32] = Sha256::digest(&arch_gz).into();
+        let arch_gz_sha = hex::encode(arch_gz_arr);
+        let summary_idx = build_summary_idx_for_x86_64(&arch_gz_arr);
+
         let part0 = b"DELTA_PART_0_COMPRESSED_DATA_STREAM".to_vec();
-        let fb0 = b"FALLBACK_FILEZ_LARGE_ASSET_STREAM".to_vec();
-        let fb0_hex = "6fdc402fa07d58e5d6fc6e25aa3e8796f7a81b18c5527cebb1a21eed105bab87";
+        let part0_sha: [u8; 32] = Sha256::digest(&part0).into();
+
+        let fb_raw = b"FALLBACK_UNCOMPRESSED_LARGE_SHARED_LIBRARY_CONTENT_0123456789";
+        let (fb0_filez, fb0_csum) = build_valid_archive_z2_filez(fb_raw, 0o100755);
+        let fb0_hex = hex::encode(fb0_csum);
+
+        let sb_app = build_superblock(
+            &app_c_arr,
+            app_commit,
+            &part0_sha,
+            part0.len() as u64,
+            Some((&fb0_csum, fb0_filez.len() as u64, fb_raw.len() as u64)),
+        );
+        let sb_rt = build_superblock(&rt_c_arr, rt_commit, &part0_sha, part0.len() as u64, None);
+        let sb_app_sha: [u8; 32] = Sha256::digest(&sb_app).into();
+        let sb_rt_sha: [u8; 32] = Sha256::digest(&sb_rt).into();
+        let didx_app = build_delta_index(&app_c_hex, &sb_app_sha);
+        let didx_rt = build_delta_index(&rt_c_hex, &sb_rt_sha);
+
         let fake_deb =
             b"!<arch>\ndebian-binary   1700000000  0     0     100644  4         `\n2.0\n".to_vec();
 
@@ -1358,7 +2025,7 @@ mod tests {
             (format!("/flathub/deltas/{dr0}/{dr1}/0"), Route::ok(part0)),
             (
                 format!("/flathub/objects/{}/{}.filez", &fb0_hex[..2], &fb0_hex[2..]),
-                Route::ok(fb0),
+                Route::ok(fb0_filez),
             ),
         ];
 
@@ -1370,7 +2037,6 @@ mod tests {
 
         let mut cat: RemoteCatalog =
             serde_json::from_str(include_str!("../../../catalog/catalog.v1.json")).unwrap();
-        // Point chrome direct_deb & flathub official mirror at our local mock server
         for app in &mut cat.curated_apps {
             if app.id == "chrome" {
                 app.installers.insert(
@@ -1454,6 +2120,7 @@ mod tests {
                 "runtime/org.freedesktop.Platform/x86_64/24.08".to_string(),
             ]
         );
+        assert!(manifest.online_only_apps.is_empty());
         assert!(stage_dir.join(".ostree/repo/summary.idx").is_file());
         assert!(stage_dir.join(".ostree/repo/summary.idx.sig").is_file());
         assert!(
@@ -1468,7 +2135,6 @@ mod tests {
         );
         assert!(!events.is_empty());
 
-        // Inspect and clear the populated cache directory.
         let status = inspect_offline_cache_dir(&cache_dir).unwrap();
         assert_eq!(status.direct_packages.len(), 1);
         assert!(status.direct_packages[0].filename.starts_with("chrome-"));
@@ -1487,6 +2153,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn download_verified_file_falls_back_to_next_mirror_on_checksum_mismatch() {
+        let good_payload = b"HEALTHY_MIRROR_CONTENT_BYTES_123456";
+        let good_sha = hex::encode(Sha256::digest(good_payload));
+        let srv = MockServer::start([
+            ("/bad/obj", Route::ok("CORRUPTED_BYTES_FROM_MIRROR_1")),
+            ("/good/obj", Route::ok(good_payload.to_vec())),
+        ])
+        .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("obj.bin");
+        let (sha, len) = download_verified_file(
+            &reqwest::Client::new(),
+            &[srv.url("/bad/obj"), srv.url("/good/obj")],
+            &dest,
+            VerifyMode::RawSha256(&good_sha),
+            CacheFreshness::ContentAddressed,
+            None,
+            MAX_ASSET_BYTES,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(sha, good_sha);
+        assert_eq!(len, good_payload.len() as u64);
+        assert_eq!(srv.hits("/bad/obj"), 1);
+        assert_eq!(srv.hits("/good/obj"), 1);
+    }
+
+    #[tokio::test]
     async fn adversarial_ostree_ref_traversal_is_rejected_cleanly_at_every_layer() {
         let evil_ref = "app/org.evil.App/x86_64/../../../../tmp/pwn";
         assert!(!is_safe_ostree_ref(evil_ref));
@@ -1495,7 +2191,6 @@ mod tests {
         let stage_repo = tmp.path().join("stage/.ostree/repo");
         std::fs::create_dir_all(&stage_repo).unwrap();
 
-        // Layer 2 guard: direct ref-writer rejects traversal before touching filesystem.
         let direct_err = write_staged_ostree_ref(
             &stage_repo,
             Path::new("refs/heads"),
@@ -1505,10 +2200,8 @@ mod tests {
         .unwrap_err();
         assert!(direct_err.to_string().contains("unsafe"), "{direct_err}");
 
-        // Layer 1 guard: MITM Flathub summary serving `app/org.evil.App/x86_64/../../../../tmp/pwn`
-        // is rejected cleanly during `prefetch_offline_bundle`.
         let raw_summary = build_synthetic_arch_summary(&[(evil_ref, [0xAA; 32], None)]);
-        let gz_summary = gzip_uncompressed_blocks(&raw_summary);
+        let gz_summary = gzip_bytes(&raw_summary);
         let gz_digest_bytes: [u8; 32] = Sha256::digest(&gz_summary).into();
         let gz_sha_hex = hex::encode(gz_digest_bytes);
         let summary_idx = build_summary_idx_for_x86_64(&gz_digest_bytes);
@@ -1598,7 +2291,6 @@ mod tests {
     async fn sc03_enforces_16mib_metadata_cap_zero_alloc_magic_check_and_symlink_safe_clear() {
         let tmp = tempfile::tempdir().unwrap();
 
-        // 1. Metadata > 16 MiB is rejected before reading into memory.
         let oversized_meta = tmp.path().join("giant.index");
         {
             let f = std::fs::File::create(&oversized_meta).unwrap();
@@ -1607,8 +2299,6 @@ mod tests {
         let meta_err = read_bounded_meta_file(&oversized_meta, MAX_OSTREE_META_BYTES).unwrap_err();
         assert!(meta_err.to_string().contains("exceeds"), "{meta_err}");
 
-        // 2. Zero-allocation `[0u8; 16]` cache-hit magic check rejects bad `.deb`/`.rpm` headers
-        //    and re-fetches valid magic bytes from mirror.
         let bad_cached_deb = tmp.path().join("cache/direct/pkg.deb");
         std::fs::create_dir_all(bad_cached_deb.parent().unwrap()).unwrap();
         std::fs::write(&bad_cached_deb, b"NOT_A_DEBIAN_ARCHIVE").unwrap();
@@ -1624,8 +2314,11 @@ mod tests {
             &reqwest::Client::new(),
             &[srv.url("/pkg.rpm")],
             &bad_cached_rpm,
+            VerifyMode::None,
+            CacheFreshness::FloatingDirect {
+                ttl_secs: FLOATING_DIRECT_TTL_SECS,
+            },
             None,
-            None, // inferred from `.rpm` filename!
             MAX_ASSET_BYTES,
             None,
             |_, _| {},
@@ -1636,12 +2329,12 @@ mod tests {
         assert_eq!(srv.hits("/pkg.rpm"), 1);
         assert!(verify_cached_file_magic_noalloc(&bad_cached_rpm, None));
 
-        // Second call hits persistent cache without network fetch!
         let (sha2, _) = download_verified_file(
             &reqwest::Client::new(),
             &[srv.url("/pkg.rpm")],
             &bad_cached_rpm,
-            Some(&sha),
+            VerifyMode::RawSha256(&sha),
+            CacheFreshness::ContentAddressed,
             Some("rpm"),
             MAX_ASSET_BYTES,
             None,
@@ -1652,7 +2345,6 @@ mod tests {
         assert_eq!(sha2, sha);
         assert_eq!(srv.hits("/pkg.rpm"), 1);
 
-        // 3. `clear_offline_cache_dir` removes symlinks without traversing into target directory!
         #[cfg(unix)]
         {
             let external_dir = tmp.path().join("external-precious");

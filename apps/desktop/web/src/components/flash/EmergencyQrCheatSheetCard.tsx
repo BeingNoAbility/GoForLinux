@@ -12,7 +12,7 @@ import {
   buildOfflineCheatSheetText,
   getInstallerDiskStepGuidance,
   renderQrSvgPath,
-} from "../../lib/qrSvg";
+} from "../../lib/qr";
 import type { HostPreflightReport, SafetyMode } from "../../types/gfl";
 
 export function EmergencyQrCheatSheetCard({
@@ -102,7 +102,7 @@ export function EmergencyQrCheatSheetCard({
                 className={`h-6 px-2.5 rounded text-[11px] font-medium border transition cursor-pointer ${
                   active
                     ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-200 font-semibold"
-                    : "bg-surface-3 hover:bg-[#1b1f27] border-white/[0.08] text-zinc-400 hover:text-zinc-200"
+                    : "bg-surface-3 hover:bg-surface-hover border-white/[0.08] text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 {prof.pillLabel[uiLang]}

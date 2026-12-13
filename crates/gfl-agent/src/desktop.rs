@@ -1,0 +1,675 @@
+//! Unprivileged desktop session utilities: `desktop-check` (XDG autostart welcome notifier +
+//! localized Desktop shortcut migration) and `doctor` (read-only system health & diagnostics).
+//!
+//! **Security invariant**: Both subcommands read ONLY `0644 plan-meta.json` and NEVER open
+//! `0600 plan-secrets.json`, so they work 100% cleanly for normal unprivileged desktop users!
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use gfl_schema::{ContainerRuntime, DistroFamily, TargetPlanMeta};
+use serde::Serialize;
+
+use crate::sys::{
+    AgentPaths, PciGpuInfo, SecureBootState, command_exists, detect_pci_gpus, detect_secure_boot,
+    resolve_user_desktop_dir,
+};
+
+fn is_zh_locale(meta: Option<&TargetPlanMeta>) -> bool {
+    let loc = meta
+        .map(|m| m.locale.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| std::env::var("LANG").ok())
+        .unwrap_or_default();
+    loc.starts_with("zh_")
+}
+
+fn sync_localized_desktop_shortcuts() {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    if !home.is_dir() {
+        return;
+    }
+    let actual = if command_exists("xdg-user-dir") {
+        Command::new("xdg-user-dir")
+            .arg("DESKTOP")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+            .filter(|p| p.is_absolute() && *p != home)
+            .unwrap_or_else(|| resolve_user_desktop_dir(&home))
+    } else {
+        resolve_user_desktop_dir(&home)
+    };
+    let english_desktop = home.join("Desktop");
+    let has_gio = command_exists("gio");
+
+    if actual != english_desktop && english_desktop.is_dir() {
+        if fs::create_dir_all(&actual).is_err() {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&english_desktop) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !(name.starts_with("goforlinux-") && name.ends_with(".desktop")) {
+                    continue;
+                }
+                let src = entry.path();
+                if !src.is_file() {
+                    continue;
+                }
+                let dst = actual.join(&name);
+                if fs::copy(&src, &dst).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
+                    }
+                    if has_gio {
+                        let _ = Command::new("gio")
+                            .args(["set", &dst.to_string_lossy(), "metadata::trusted", "true"])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                    let _ = fs::remove_file(&src);
+                }
+            }
+        }
+        let _ = fs::remove_dir(&english_desktop);
+    } else if actual.is_dir()
+        && has_gio
+        && let Ok(entries) = fs::read_dir(&actual)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("goforlinux-") && name.ends_with(".desktop") {
+                let _ = Command::new("gio")
+                    .args([
+                        "set",
+                        &entry.path().to_string_lossy(),
+                        "metadata::trusted",
+                        "true",
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
+fn send_desktop_notify(urgency: Option<&str>, icon: &str, title: &str, body: &str) {
+    if !command_exists("notify-send") {
+        return;
+    }
+    let mut cmd = Command::new("notify-send");
+    if let Some(u) = urgency {
+        cmd.args(["-u", u]);
+    }
+    let _ = cmd
+        .args(["-a", "GoForLinux", "-i", icon, title, body])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// Unprivileged XDG autostart notification run on graphical user login.
+pub fn run_desktop_check(paths: &AgentPaths) {
+    let meta = paths.load_meta().ok();
+    let is_zh = is_zh_locale(meta.as_ref());
+
+    sync_localized_desktop_shortcuts();
+
+    let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let seen_file = cache_dir.join("goforlinux-welcome-complete.seen");
+    let mok_seen_file = cache_dir.join("goforlinux-nvidia-mok-reminder.seen");
+    if seen_file.is_file() {
+        return;
+    }
+
+    if !paths.is_done("firstboot") {
+        if is_zh {
+            send_desktop_notify(
+                None,
+                "system-software-install",
+                "GoForLinux 正在后台配置驱动与应用",
+                "您可以正常使用桌面或打开浏览器认证校园网；终端运行 gfl-doctor 可随时查看装机进度。",
+            );
+        } else {
+            send_desktop_notify(
+                None,
+                "system-software-install",
+                "GoForLinux is finishing setup in the background",
+                "You can use your desktop normally. Run 'gfl-doctor' in a terminal anytime to inspect status.",
+            );
+        }
+        return;
+    }
+
+    if paths.has_failures() || !paths.is_done("native") {
+        if is_zh {
+            send_desktop_notify(
+                Some("critical"),
+                "dialog-information",
+                "部分软件待联网补齐",
+                "请先连上 Wi-Fi（或完成校园网网页登录），然后双击桌面上的「继续完成 GoForLinux 软件安装」图标一键补装。",
+            );
+        } else {
+            send_desktop_notify(
+                Some("critical"),
+                "dialog-information",
+                "Some GoForLinux apps are waiting for internet",
+                "Connect to Wi-Fi (or sign in to your captive portal), then launch 'Finish GoForLinux Setup' on your Desktop.",
+            );
+        }
+        return;
+    }
+
+    if paths.state_dir.join("nvidia-mok-pending").exists() && !command_exists("nvidia-smi") {
+        if !mok_seen_file.is_file() {
+            let _ = fs::create_dir_all(&cache_dir);
+            let _ = fs::write(&mok_seen_file, b"");
+            if is_zh {
+                send_desktop_notify(
+                    Some("critical"),
+                    "dialog-information",
+                    "软件与输入法已就绪 · NVIDIA 独显待签名启用",
+                    "主板已开启 Secure Boot：请双击桌面上的「一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)」完成一次蓝屏密钥注册。",
+                );
+            } else {
+                send_desktop_notify(
+                    Some("critical"),
+                    "dialog-information",
+                    "Apps Ready · NVIDIA Driver Needs Secure Boot MOK",
+                    "UEFI Secure Boot is enabled: open 'Setup NVIDIA Driver (Secure Boot Guide)' on your Desktop to enroll your local signing key.",
+                );
+            }
+        }
+        return;
+    }
+
+    let _ = fs::create_dir_all(&cache_dir);
+    let _ = fs::write(&seen_file, b"");
+    if is_zh {
+        send_desktop_notify(
+            None,
+            "emblem-default",
+            "GoForLinux 预配置已全部就绪！",
+            "显卡驱动、输入法与所选软件均已安装完毕。终端输入 gfl-doctor 可查看完整体检报告。",
+        );
+    } else {
+        send_desktop_notify(
+            None,
+            "emblem-default",
+            "GoForLinux setup is complete!",
+            "All drivers, input methods, and selected apps are ready. Run 'gfl-doctor' anytime for a health check.",
+        );
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DoctorReport {
+    pub ok: bool,
+    pub distro_id: String,
+    pub os_pretty: String,
+    pub kernel: String,
+    pub region: String,
+    pub locale: String,
+    pub ime: String,
+    pub secure_boot: String,
+    pub rtc_clock: String,
+    pub windows_boot_manager: String,
+    pub gpu: String,
+    pub gpus: Vec<PciGpuInfo>,
+    pub nvidia_mok_pending: bool,
+    pub vm_max_map_count: u64,
+    pub gamemode_group_member: bool,
+    pub dev_toolchain: bool,
+    pub container_runtime: String,
+    pub container_ready: bool,
+    pub ssh_server_enabled: bool,
+    pub ssh_keys_count: usize,
+    pub native_done: bool,
+    pub firstboot_done: bool,
+    pub flatpak_apps_installed: usize,
+    pub failed_count: usize,
+    pub failed_items: String,
+    pub atomic_immutable: bool,
+    pub offline_cache_used: bool,
+    pub dotfiles_cloned: bool,
+    pub receipt_present: bool,
+    pub receipt_path: String,
+    pub recipe_share_url: String,
+}
+
+fn detect_os_pretty(paths: &AgentPaths, fallback: &str) -> String {
+    if let Ok(raw) = fs::read_to_string(paths.root_path("/etc/os-release")) {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("PRETTY_NAME=") {
+                return rest.trim_matches('"').to_string();
+            }
+        }
+    }
+    fallback.to_string()
+}
+
+fn detect_kernel() -> String {
+    if let Ok(raw) = fs::read_to_string("/proc/sys/kernel/osrelease") {
+        let s = raw.trim();
+        if !s.is_empty() {
+            return s.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
+fn detect_rtc_mode(paths: &AgentPaths) -> &'static str {
+    if let Ok(raw) = fs::read_to_string(paths.root_path("/etc/adjtime")) {
+        for line in raw.lines() {
+            match line.trim() {
+                "LOCAL" => return "LOCAL",
+                "UTC" => return "UTC",
+                _ => {}
+            }
+        }
+    }
+    "unknown"
+}
+
+fn detect_windows_efi(paths: &AgentPaths) -> &'static str {
+    for rel in [
+        "/boot/efi/EFI/Microsoft/Boot/bootmgfw.efi",
+        "/efi/EFI/Microsoft/Boot/bootmgfw.efi",
+    ] {
+        if paths.root_path(rel).is_file() {
+            return "present";
+        }
+    }
+    "not_detected"
+}
+
+fn detect_max_map_count(paths: &AgentPaths) -> u64 {
+    if !paths.is_sandboxed()
+        && let Ok(raw) = fs::read_to_string("/proc/sys/vm/max_map_count")
+        && let Ok(v) = raw.trim().parse::<u64>()
+    {
+        return v;
+    }
+    if let Ok(raw) = fs::read_to_string(paths.root_path("/etc/sysctl.d/99-goforlinux-gaming.conf"))
+    {
+        for line in raw.lines() {
+            if let Some(rest) = line.trim().strip_prefix("vm.max_map_count")
+                && let Some((_, val)) = rest.split_once('=')
+                && let Ok(v) = val.trim().parse::<u64>()
+            {
+                return v;
+            }
+        }
+    }
+    65530
+}
+
+fn user_in_group(username: &str, group: &str) -> bool {
+    if username.is_empty() || !command_exists("id") {
+        return false;
+    }
+    Command::new("id")
+        .args(["-nG", username])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .split_whitespace()
+                .any(|g| g == group)
+        })
+}
+
+fn detect_container_ready(paths: &AgentPaths, meta: Option<&TargetPlanMeta>) -> bool {
+    let Some(m) = meta else {
+        return true;
+    };
+    match m.container_runtime {
+        ContainerRuntime::None => true,
+        ContainerRuntime::PodmanRootless => {
+            let subuid = fs::read_to_string(paths.root_path("/etc/subuid")).unwrap_or_default();
+            let has_subuid = subuid
+                .lines()
+                .any(|l| l.starts_with(&format!("{}:", m.username)));
+            has_subuid && (paths.is_sandboxed() || command_exists("podman"))
+        }
+        ContainerRuntime::Docker => {
+            if paths.is_sandboxed() {
+                paths.is_done("step-container-runtime")
+            } else {
+                command_exists("docker")
+                    && user_in_group(&m.username, "docker")
+                    && command_exists("systemctl")
+                    && (Command::new("systemctl")
+                        .args(["is-active", "--quiet", "docker.service"])
+                        .status()
+                        .is_ok_and(|s| s.success())
+                        || Command::new("systemctl")
+                            .args(["is-active", "--quiet", "docker.socket"])
+                            .status()
+                            .is_ok_and(|s| s.success()))
+            }
+        }
+    }
+}
+
+pub fn build_doctor_report(
+    paths: &AgentPaths,
+    sys_efi_dir: &Path,
+    sys_pci_dir: &Path,
+) -> DoctorReport {
+    let meta = paths.load_meta().ok();
+    let distro_id = meta
+        .as_ref()
+        .map(|m| m.distro_id.clone())
+        .unwrap_or_else(|| "unknown".into());
+    let os_pretty = detect_os_pretty(paths, &distro_id);
+    let kernel = detect_kernel();
+    let sb_state = detect_secure_boot(sys_efi_dir);
+    let rtc_clock = detect_rtc_mode(paths).to_string();
+    let windows_boot_manager = detect_windows_efi(paths).to_string();
+    let gpus = detect_pci_gpus(sys_pci_dir);
+    let gpu = if gpus.is_empty() {
+        "n/a".to_string()
+    } else {
+        gpus.iter()
+            .map(|g| {
+                format!(
+                    "{} {} [{}:{}] (driver: {})",
+                    g.bdf,
+                    g.vendor_label,
+                    g.vendor.trim_start_matches("0x"),
+                    g.device.trim_start_matches("0x"),
+                    g.driver
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+
+    let vm_max_map_count = detect_max_map_count(paths);
+    let username = meta.as_ref().map(|m| m.username.as_str()).unwrap_or("");
+    let gamemode_group_member = !paths.is_sandboxed() && user_in_group(username, "gamemode");
+    let container_runtime = meta
+        .as_ref()
+        .map(|m| m.container_runtime.as_str().to_string())
+        .unwrap_or_else(|| "none".into());
+    let container_ready = detect_container_ready(paths, meta.as_ref());
+    let atomic_immutable = meta.as_ref().is_some_and(|m| m.is_atomic);
+
+    let receipt_local = paths.root_path("/usr/local/share/goforlinux/setup-receipt.html");
+    let receipt_usr = paths.root_path("/usr/share/goforlinux/setup-receipt.html");
+    let (receipt_present, receipt_path) =
+        if receipt_local.is_file() && (atomic_immutable || !receipt_usr.is_file()) {
+            (
+                true,
+                "/usr/local/share/goforlinux/setup-receipt.html".into(),
+            )
+        } else if receipt_usr.is_file() {
+            (true, "/usr/share/goforlinux/setup-receipt.html".into())
+        } else {
+            (false, String::new())
+        };
+
+    let native_done = paths.is_done("native");
+    let firstboot_done = paths.is_done("firstboot");
+    let offline_cache_used = paths.is_done("offline-cache-used");
+    let dotfiles_cloned = paths.is_done("dotfiles")
+        || (!username.is_empty()
+            && paths
+                .root_path(&format!("/home/{username}/dotfiles/.git"))
+                .is_dir());
+
+    let nvidia_mok_pending = paths.state_dir.join("nvidia-mok-pending").exists()
+        && (paths.is_sandboxed() || !command_exists("nvidia-smi"));
+
+    let failures = paths.failures();
+    let failed_count = failures.len();
+    let failed_items = failures.join(" ");
+
+    let flatpak_apps_installed = if !paths.is_sandboxed() && command_exists("flatpak") {
+        Command::new("flatpak")
+            .args(["list", "--app", "--columns=application"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .count()
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let ok = native_done && failed_count == 0;
+
+    DoctorReport {
+        ok,
+        distro_id,
+        os_pretty,
+        kernel,
+        region: meta
+            .as_ref()
+            .map(|m| m.region.as_str().to_string())
+            .unwrap_or_else(|| "unknown".into()),
+        locale: meta
+            .as_ref()
+            .map(|m| m.locale.clone())
+            .or_else(|| std::env::var("LANG").ok())
+            .unwrap_or_else(|| "unknown".into()),
+        ime: meta
+            .as_ref()
+            .map(|m| m.ime_preset.as_str().to_string())
+            .unwrap_or_else(|| "none".into()),
+        secure_boot: sb_state.as_str().to_string(),
+        rtc_clock,
+        windows_boot_manager,
+        gpu,
+        gpus,
+        nvidia_mok_pending,
+        vm_max_map_count,
+        gamemode_group_member,
+        dev_toolchain: meta.as_ref().is_some_and(|m| m.dev_toolchain),
+        container_runtime,
+        container_ready,
+        ssh_server_enabled: meta.as_ref().is_some_and(|m| m.enable_ssh_server),
+        ssh_keys_count: meta.as_ref().map_or(0, |m| m.ssh_authorized_keys.len()),
+        native_done,
+        firstboot_done,
+        flatpak_apps_installed,
+        failed_count,
+        failed_items,
+        atomic_immutable,
+        offline_cache_used,
+        dotfiles_cloned,
+        receipt_present,
+        receipt_path,
+        recipe_share_url: meta
+            .as_ref()
+            .map(|m| m.recipe_share_url.clone())
+            .unwrap_or_else(|| "https://beingnoability.github.io/GoForLinux/".into()),
+    }
+}
+
+pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_pci_dir: &Path) {
+    let rep = build_doctor_report(paths, sys_efi_dir, sys_pci_dir);
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rep).unwrap_or_else(|_| "{}".into())
+        );
+        return;
+    }
+
+    let meta = paths.load_meta().ok();
+    println!("============================================================");
+    println!(" GoForLinux System Health Report (gfl-doctor)");
+    println!("============================================================");
+    println!(" OS / Kernel       : {} ({})", rep.os_pretty, rep.kernel);
+    println!(
+        " Profile / Locale  : region={} | locale={} | ime={}",
+        rep.region, rep.locale, rep.ime
+    );
+    println!(
+        " Firmware / Boot   : SecureBoot={} | RTC={} | WindowsEFI={}",
+        rep.secure_boot, rep.rtc_clock, rep.windows_boot_manager
+    );
+    println!(
+        " GPU / Gaming      : {} | vm.max_map_count={} | gamemode_group={}",
+        rep.gpu, rep.vm_max_map_count, rep.gamemode_group_member
+    );
+    println!(
+        " Dev / Containers  : toolchain={} | container={} (ready={}) | sshd={} (keys={})",
+        rep.dev_toolchain,
+        rep.container_runtime,
+        rep.container_ready,
+        rep.ssh_server_enabled,
+        rep.ssh_keys_count
+    );
+    println!(
+        " Provisioning      : native={} | firstboot={} | flatpaks={}",
+        rep.native_done, rep.firstboot_done, rep.flatpak_apps_installed
+    );
+    if rep.failed_count > 0 {
+        println!(
+            " Pending / Failed  : {} item(s) -> {}",
+            rep.failed_count, rep.failed_items
+        );
+        println!(
+            " Action            : Connect to Wi-Fi and run: sudo gfl-agent apply --stage retry"
+        );
+    } else if rep.native_done {
+        println!(" Status            : [OK] All GoForLinux provisioning steps are healthy.");
+    } else {
+        println!(
+            " Status            : [IN PROGRESS] Background provisioning has not completed yet."
+        );
+    }
+    let is_fedora = meta
+        .as_ref()
+        .is_some_and(|m| m.family == DistroFamily::Fedora);
+    if rep.nvidia_mok_pending
+        || (is_fedora
+            && rep.secure_boot == SecureBootState::Enabled.as_str()
+            && rep.gpus.iter().any(|g| g.vendor == "0x10de")
+            && !command_exists("nvidia-smi"))
+    {
+        println!(
+            " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable NVIDIA driver."
+        );
+    }
+    if meta.as_ref().is_some_and(|m| m.gaming_ready) && rep.windows_boot_manager == "present" {
+        println!(
+            " Steam NTFS Tip    : Sharing a Windows NTFS Steam drive? Run 'gfl-ntfs-steam-helper --interactive' first."
+        );
+    }
+    if rep.receipt_present {
+        println!(" Setup Receipt QR  : xdg-open {}", rep.receipt_path);
+    }
+    println!(" Clone Recipe URL  : {}", rep.recipe_share_url);
+    println!("============================================================");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gfl_schema::{ImePreset, RegionProfile};
+
+    #[test]
+    fn doctor_and_desktop_check_work_with_only_0644_plan_meta_without_secrets() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(d.path().to_path_buf()), None, None);
+        let meta = TargetPlanMeta {
+            schema_version: 1,
+            gfl_version: "0.4.0".into(),
+            distro_id: "ubuntu-26.04-lts-desktop".into(),
+            family: DistroFamily::Ubuntu,
+            is_atomic: false,
+            is_togo: false,
+            dualboot_safe: true,
+            ubuntu_codename: Some("resolute".into()),
+            fedora_version: "45".into(),
+            region: RegionProfile::Cn,
+            username: "alex".into(),
+            display_name: "Alex".into(),
+            hostname: "alex-linux".into(),
+            locale: "zh_CN.UTF-8".into(),
+            timezone: "Asia/Shanghai".into(),
+            keyboard_layout: "us".into(),
+            keyboard_variant: None,
+            ime_preset: ImePreset::Pinyin,
+            cjk_font_tuning: true,
+            multimedia_codecs: true,
+            auto_gpu_driver: true,
+            gaming_ready: true,
+            windows_like_desktop: true,
+            dev_toolchain: true,
+            container_runtime: ContainerRuntime::PodmanRootless,
+            dotfiles_repo: None,
+            recipe_share_url: "https://beingnoability.github.io/GoForLinux/#r=demo".into(),
+            auto_login: false,
+            enable_ssh_server: true,
+            ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest alex@pc".into()],
+            dnf_override: false,
+            pkg_mirrors: vec![],
+            rpmfusion_mirrors: vec![],
+            flathub_mirrors: vec![],
+            apt_packages: vec![],
+            dnf_packages: vec![],
+            needs_rpmfusion: false,
+            direct_packages: vec![],
+            flatpak_ids: vec![],
+        };
+        crate::sys::write_file_mode(
+            &paths.plan_meta_path(),
+            serde_json::to_string_pretty(&meta).unwrap().as_bytes(),
+            0o644,
+        )
+        .unwrap();
+        // Deliberately DO NOT create `plan-secrets.json` (simulating non-root user unable to read 0600 secrets).
+        fs::create_dir_all(paths.root_path("/etc/sysctl.d")).unwrap();
+        fs::write(
+            paths.root_path("/etc/sysctl.d/99-goforlinux-gaming.conf"),
+            "vm.max_map_count = 2147483642\n",
+        )
+        .unwrap();
+        fs::write(paths.root_path("/etc/adjtime"), "0.0 0 0.0\n0\nLOCAL\n").unwrap();
+        fs::write(paths.root_path("/etc/subuid"), "alex:100000:65536\n").unwrap();
+
+        let efi_dir = d.path().join("efi");
+        let pci_dir = d.path().join("pci");
+        fs::create_dir_all(pci_dir.join("0000:01:00.0")).unwrap();
+        fs::write(pci_dir.join("0000:01:00.0/class"), "0x030000\n").unwrap();
+        fs::write(pci_dir.join("0000:01:00.0/vendor"), "0x10de\n").unwrap();
+        fs::write(pci_dir.join("0000:01:00.0/device"), "0x2684\n").unwrap();
+
+        let rep = build_doctor_report(&paths, &efi_dir, &pci_dir);
+        assert_eq!(rep.distro_id, "ubuntu-26.04-lts-desktop");
+        assert_eq!(rep.region, "cn");
+        assert_eq!(rep.rtc_clock, "LOCAL");
+        assert_eq!(rep.vm_max_map_count, 2147483642);
+        assert!(rep.container_ready);
+        assert_eq!(rep.ssh_keys_count, 1);
+        assert_eq!(rep.gpus.len(), 1);
+        assert_eq!(rep.gpus[0].vendor_label, "NVIDIA");
+
+        // `desktop-check` also must not panic or require `plan-secrets.json`.
+        run_desktop_check(&paths);
+    }
+}

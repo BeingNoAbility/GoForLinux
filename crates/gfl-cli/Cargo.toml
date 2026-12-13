@@ -11,6 +11,10 @@ rust-version.workspace = true
 name = "gfl"
 path = "src/main.rs"
 
+[features]
+default = []
+maintainer-tools = ["dep:minisign"]
+
 [dependencies]
 gfl-schema.workspace = true
 gfl-mirror.workspace = true
@@ -18,7 +22,8 @@ gfl-catalog.workspace = true
 gfl-download.workspace = true
 gfl-adapter.workspace = true
 gfl-usb.workspace = true
-gfl-platform-win.workspace = true
+gfl-platform.workspace = true
+gfl-engine.workspace = true
 clap.workspace = true
 tokio.workspace = true
 serde_json.workspace = true
@@ -26,4 +31,4 @@ tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
-minisign.workspace = true
+minisign = { workspace = true, optional = true }

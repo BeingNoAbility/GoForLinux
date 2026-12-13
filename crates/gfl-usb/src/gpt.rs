@@ -47,19 +47,36 @@ impl VerifiedGptPartition {
     }
 }
 
-/// GUID string → on-disk mixed-endian bytes.
-pub fn guid_bytes(s: &str) -> [u8; 16] {
-    let hex: String = s.chars().filter(|c| *c != '-').collect();
+/// Strictly parse a GUID string into on-disk mixed-endian bytes, failing closed on invalid input.
+pub fn parse_guid_bytes(s: &str) -> io::Result<[u8; 16]> {
+    let trimmed = s.trim();
+    let hex: String = trimmed.chars().filter(|c| *c != '-').collect();
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid GPT GUID `{s}`"),
+        ));
+    }
     let mut b = [0u8; 16];
-    if hex.len() == 32 {
-        for (i, byte) in b.iter_mut().enumerate() {
-            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
-        }
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid GPT GUID `{s}`"),
+            )
+        })?;
     }
     b[0..4].reverse();
     b[4..6].reverse();
     b[6..8].reverse();
-    b
+    Ok(b)
+}
+
+/// GUID string → on-disk mixed-endian bytes.
+///
+/// Panics if `s` is not a valid 32-hex-digit GUID; use [`parse_guid_bytes`] for untrusted input.
+pub fn guid_bytes(s: &str) -> [u8; 16] {
+    parse_guid_bytes(s).expect("invalid static GPT GUID constant")
 }
 
 /// Deterministic v4-shaped GUID from a seed (reproducible images).
@@ -189,7 +206,16 @@ pub fn write_gpt<W: Write + Seek>(
         ));
     }
     let (first_usable, last_usable) = usable_range(total_lbas);
-    for (idx, p) in parts.iter().enumerate() {
+    let mut parsed_guids = Vec::with_capacity(parts.len());
+    let mut sorted_ranges = Vec::with_capacity(parts.len());
+    for p in parts {
+        let type_guid = parse_guid_bytes(p.type_guid)?;
+        if type_guid == [0u8; 16] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GPT partition type GUID must not be all zeros",
+            ));
+        }
         if !(p.first_lba >= first_usable && p.last_lba <= last_usable && p.first_lba <= p.last_lba)
         {
             return Err(io::Error::new(
@@ -200,7 +226,12 @@ pub fn write_gpt<W: Write + Seek>(
                 ),
             ));
         }
-        if idx > 0 && p.first_lba <= parts[idx - 1].last_lba {
+        parsed_guids.push(type_guid);
+        sorted_ranges.push((p.first_lba, p.last_lba));
+    }
+    sorted_ranges.sort_unstable_by_key(|&(first, _)| first);
+    for pair in sorted_ranges.windows(2) {
+        if pair[1].0 <= pair[0].1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "overlapping GPT partitions",
@@ -224,7 +255,7 @@ pub fn write_gpt<W: Write + Seek>(
     let mut entries = vec![0u8; (ENTRIES * ENTRY_SIZE) as usize];
     for (i, p) in parts.iter().enumerate() {
         let e = &mut entries[i * ENTRY_SIZE as usize..(i + 1) * ENTRY_SIZE as usize];
-        e[0..16].copy_from_slice(&guid_bytes(p.type_guid));
+        e[0..16].copy_from_slice(&parsed_guids[i]);
         e[16..32].copy_from_slice(&derived_guid(&format!("{seed}:part:{i}")));
         e[32..40].copy_from_slice(&p.first_lba.to_le_bytes());
         e[40..48].copy_from_slice(&p.last_lba.to_le_bytes());
@@ -567,6 +598,39 @@ mod tests {
     fn rejects_undersized_gpt_without_panicking() {
         let mut cur = io::Cursor::new(vec![0u8; 4096]);
         assert!(write_gpt(&mut cur, 8, &[], "seed").is_err());
+    }
+
+    #[test]
+    fn parse_guid_rejects_malformed_and_write_gpt_rejects_unsorted_overlaps() {
+        assert!(parse_guid_bytes("not-a-guid").is_err());
+        assert!(parse_guid_bytes("EBD0A0A2-B9E5-4433-87C0-68B6B72699ZZ").is_err());
+
+        let size = 8 * 1024 * 1024u64;
+        let total_lbas = size / LBA;
+        let mut buf = io::Cursor::new(vec![0u8; size as usize]);
+        // Unsorted overlapping partitions: p1 is at 4096..=6143, p2 is at 2048..=4500.
+        let p1 = GptPartition {
+            type_guid: BASIC_DATA,
+            name: "LATE".into(),
+            first_lba: 4096,
+            last_lba: 6143,
+        };
+        let p2 = GptPartition {
+            type_guid: BASIC_DATA,
+            name: "EARLY_OVERLAP".into(),
+            first_lba: 2048,
+            last_lba: 4500,
+        };
+        assert!(write_gpt(&mut buf, total_lbas, &[p1, p2], "seed").is_err());
+
+        // Malformed type GUID must fail closed rather than silently writing zeros.
+        let bad_guid = GptPartition {
+            type_guid: "ZZZZZZZZ-0000-0000-0000-000000000000",
+            name: "BAD".into(),
+            first_lba: 2048,
+            last_lba: 4095,
+        };
+        assert!(write_gpt(&mut buf, total_lbas, &[bad_guid], "seed").is_err());
     }
 
     #[test]

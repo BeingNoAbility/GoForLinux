@@ -7,15 +7,15 @@
 #       signed `grubx64.efi` (no host motherboard NVRAM modifications).
 #   - Btrfs root filesystem (`GFLROOT`, mounted with `compress=zstd:1,noatime,ssd`):
 #       Pre-installed upstream Ubuntu 26.04 LTS / Fedora KDE 45 / Bazzite Atomic desktop with:
-#         * `gfl-togo-early.service` + `/usr/local/lib/goforlinux/gfl-togo-init.sh`
+#         * Static pure-Rust `gfl-agent` binary + `gfl-togo-early.service` + `gfl-firstboot.service`
 #           (first-boot online rootfs expansion + `GFLSEED` account/Wi-Fi/SSH import +
-#            `GFLCACHE` local USB 3.2 app sideloading + `GFLSEED` wipe)
+#            `GFLCACHE` local USB 3.2 app sideloading + verified `GFLSEED` wipe & P3 removal)
 #         * Flash wear tuning: RAM-backed `zram`, disk swap disabled, `journald` 64M cap
 #         * Cross-PC roaming: universal initramfs (`hostonly="no"` / `MODULES=most`),
 #           no static `/etc/X11/xorg.conf`, internal non-USB disks `UDISKS_AUTO=0`, hibernation off.
 #
 # Usage (requires Linux root/loopback in GitHub Actions `ubuntu-latest` or local Linux builder):
-#   sudo ./scripts/build-togo-image.sh --distro ubuntu-26.04-lts-desktop --out ./dist-togo [--split-for-github-release]
+#   sudo ./scripts/build-togo-image.sh --distro ubuntu-26.04-lts-desktop --out ./dist-togo [--agent-bin PATH] [--split-for-github-release]
 
 set -euo pipefail
 
@@ -23,6 +23,7 @@ DISTRO_ID=""
 OUT_DIR="./dist-togo"
 RAW_SIZE_GIB="22"
 SPLIT_FOR_GITHUB_RELEASE="0"
+AGENT_BIN=""
 # 1900 MiB (1,992,294,400 bytes) stays safely below GitHub Releases' 2.00 GiB (2,147,483,648 bytes) single-asset limit.
 MAX_GH_RELEASE_ASSET_BYTES=1992294400
 
@@ -40,13 +41,17 @@ while [ $# -gt 0 ]; do
             RAW_SIZE_GIB="${2:-22}"
             shift 2
             ;;
+        --agent-bin)
+            AGENT_BIN="${2:-}"
+            shift 2
+            ;;
         --split-for-github-release)
             SPLIT_FOR_GITHUB_RELEASE="1"
             shift
             ;;
         *)
             echo "Unknown argument: $1" >&2
-            echo "Usage: $0 --distro <ubuntu-26.04-lts-desktop|fedora-kde-45|bazzite-kde|bazzite-nvidia> [--out DIR] [--split-for-github-release]" >&2
+            echo "Usage: $0 --distro <ubuntu-26.04-lts-desktop|fedora-kde-45|bazzite-kde|bazzite-nvidia> [--out DIR] [--agent-bin PATH] [--split-for-github-release]" >&2
             exit 2
             ;;
     esac
@@ -64,6 +69,20 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ASSETS_DIR="$REPO_ROOT/crates/gfl-adapter/assets"
+if [ -z "$AGENT_BIN" ]; then
+    AGENT_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release-agent/gfl-agent"
+fi
+if [ ! -x "$AGENT_BIN" ]; then
+    if command -v cargo >/dev/null 2>&1; then
+        echo "[gfl-togo] Building static musl gfl-agent binary..."
+        (cd "$REPO_ROOT" && cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl)
+    fi
+fi
+if [ ! -s "$AGENT_BIN" ]; then
+    echo "error: static gfl-agent binary not found at '$AGENT_BIN' (pass --agent-bin or build with: cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl)" >&2
+    exit 1
+fi
+
 mkdir -p "$OUT_DIR"
 OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd)"
 
@@ -121,26 +140,36 @@ trap cleanup EXIT
 
 install_gfl_togo_hooks() {
     local etc_root=$1
-    local usrlocal_root=${2:-"$1/usr/local"}
-    local write_fstab=${3:-1}
+    local bin_dir=$2
+    local runtime_bin_path=$3
+    local share_dir=$4
+    local write_fstab=${5:-1}
 
     install -d -m 0755 \
-        "$usrlocal_root/lib/goforlinux" \
-        "$usrlocal_root/bin" \
+        "$bin_dir" \
+        "$share_dir" \
         "$etc_root/etc/systemd/system"
-    install -m 0755 "$ASSETS_DIR/lib.sh" "$usrlocal_root/lib/goforlinux/lib.sh"
-    install -m 0755 "$ASSETS_DIR/provision.sh" "$usrlocal_root/lib/goforlinux/provision.sh"
-    install -m 0755 "$ASSETS_DIR/distro-ubuntu.sh" "$usrlocal_root/lib/goforlinux/distro-ubuntu.sh"
-    install -m 0755 "$ASSETS_DIR/distro-fedora.sh" "$usrlocal_root/lib/goforlinux/distro-fedora.sh"
-    install -m 0755 "$ASSETS_DIR/distro-fedora-atomic.sh" "$usrlocal_root/lib/goforlinux/distro-fedora-atomic.sh"
-    install -m 0755 "$ASSETS_DIR/gfl-togo-init.sh" "$usrlocal_root/lib/goforlinux/gfl-togo-init.sh"
-    install -m 0755 "$ASSETS_DIR/gfl-doctor.sh" "$usrlocal_root/bin/gfl-doctor"
-    install -m 0755 "$ASSETS_DIR/gfl-ntfs-steam-helper.sh" "$usrlocal_root/bin/gfl-ntfs-steam-helper"
-    install -m 0644 "$ASSETS_DIR/gfl-togo-early.service" "$etc_root/etc/systemd/system/gfl-togo-early.service"
-    install -m 0644 "$ASSETS_DIR/gfl-firstboot.service" "$etc_root/etc/systemd/system/gfl-firstboot.service"
+    install -m 0755 "$AGENT_BIN" "$bin_dir/gfl-agent"
+    printf '#!/bin/sh\nexec %s doctor "$@"\n' "$runtime_bin_path" > "$bin_dir/gfl-doctor"
+    printf '#!/bin/sh\nexec %s ntfs-steam "$@"\n' "$runtime_bin_path" > "$bin_dir/gfl-ntfs-steam-helper"
+    printf '#!/bin/sh\nexec %s setup-nvidia-mok "$@"\n' "$runtime_bin_path" > "$bin_dir/gfl-setup-nvidia-mok"
+    chmod 0755 "$bin_dir/gfl-doctor" "$bin_dir/gfl-ntfs-steam-helper" "$bin_dir/gfl-setup-nvidia-mok"
+    install -m 0644 "$ASSETS_DIR/flathub.flatpakrepo" "$share_dir/flathub.flatpakrepo"
+
+    sed "s|/usr/local/bin/gfl-agent|${runtime_bin_path}|g" \
+        "$ASSETS_DIR/gfl-togo-early.service" \
+        > "$etc_root/etc/systemd/system/gfl-togo-early.service"
+    sed "s|/usr/local/bin/gfl-agent|${runtime_bin_path}|g" \
+        "$ASSETS_DIR/gfl-firstboot.service" \
+        > "$etc_root/etc/systemd/system/gfl-firstboot.service"
+    chmod 0644 \
+        "$etc_root/etc/systemd/system/gfl-togo-early.service" \
+        "$etc_root/etc/systemd/system/gfl-firstboot.service"
 
     mkdir -p "$etc_root/etc/systemd/system/sysinit.target.wants" \
              "$etc_root/etc/systemd/system/multi-user.target.wants"
+    ln -sfn /etc/systemd/system/gfl-togo-early.service \
+        "$etc_root/etc/systemd/system/sysinit.target.wants/gfl-togo-early.service"
     ln -sfn /etc/systemd/system/gfl-togo-early.service \
         "$etc_root/etc/systemd/system/multi-user.target.wants/gfl-togo-early.service"
 
@@ -216,13 +245,21 @@ if [ "$FAMILY" = "ubuntu" ]; then
     fi
     debootstrap --arch=amd64 resolute "$WORK_MNT" https://archive.ubuntu.com/ubuntu "$DEBOOTSTRAP_SCRIPT"
 
-    mkdir -p "$WORK_MNT/etc/apt" "$WORK_MNT/usr/sbin" "$WORK_MNT/dev/pts"
-    rm -f "$WORK_MNT/etc/resolv.conf"
+    mkdir -p "$WORK_MNT/etc/apt/sources.list.d" "$WORK_MNT/usr/sbin" "$WORK_MNT/dev/pts"
+    rm -f "$WORK_MNT/etc/resolv.conf" "$WORK_MNT/etc/apt/sources.list"
     cp -Lf /etc/resolv.conf "$WORK_MNT/etc/resolv.conf"
-    cat > "$WORK_MNT/etc/apt/sources.list" << 'EOF'
-deb https://archive.ubuntu.com/ubuntu resolute main restricted universe multiverse
-deb https://archive.ubuntu.com/ubuntu resolute-updates main restricted universe multiverse
-deb https://security.ubuntu.com/ubuntu resolute-security main restricted universe multiverse
+    cat > "$WORK_MNT/etc/apt/sources.list.d/ubuntu.sources" << 'EOF'
+Types: deb
+URIs: https://archive.ubuntu.com/ubuntu
+Suites: resolute resolute-updates resolute-backports
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+
+Types: deb
+URIs: https://security.ubuntu.com/ubuntu
+Suites: resolute-security
+Components: main restricted universe multiverse
+Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
 EOF
     printf '#!/bin/sh\nexit 101\n' > "$WORK_MNT/usr/sbin/policy-rc.d"
     chmod 0755 "$WORK_MNT/usr/sbin/policy-rc.d"
@@ -231,7 +268,7 @@ EOF
     mount -t devpts devpts "$WORK_MNT/dev/pts"
     mount --bind /proc "$WORK_MNT/proc"
     mount --bind /sys "$WORK_MNT/sys"
-    install_gfl_togo_hooks "$WORK_MNT"
+    install_gfl_togo_hooks "$WORK_MNT" "$WORK_MNT/usr/local/bin" "/usr/local/bin/gfl-agent" "$WORK_MNT/usr/local/lib/goforlinux" 1
 
     # shellcheck disable=SC2016 # GRUB config variables ($root, $prefix, $kver) expand inside target chroot/grub.cfg
     chroot "$WORK_MNT" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euo pipefail -c '
@@ -241,6 +278,7 @@ EOF
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
             ubuntu-desktop-minimal linux-generic linux-firmware locales \
+            curl ca-certificates sudo openssh-client gnupg systemd-resolved \
             dracut zstd binutils console-setup kbd cpio \
             btrfs-progs systemd-zram-generator flatpak network-manager \
             shim-signed grub-efi-amd64 grub-efi-amd64-signed grub-efi-amd64-bin \
@@ -355,7 +393,7 @@ elif [ "$FAMILY" = "fedora" ]; then
         '
     podman image prune -af >/dev/null 2>&1 || true
 
-    install_gfl_togo_hooks "$WORK_MNT"
+    install_gfl_togo_hooks "$WORK_MNT" "$WORK_MNT/usr/local/bin" "/usr/local/bin/gfl-agent" "$WORK_MNT/usr/local/lib/goforlinux" 1
     # `systemd-resolved` creates `/etc/resolv.conf -> ../run/systemd/resolve/stub-resolv.conf`
     # (a dangling symlink while offline); unlink first before copying build-time DNS config.
     rm -f "$WORK_MNT/etc/resolv.conf"
@@ -428,7 +466,7 @@ EOGRUB
         cat > /boot/efi/EFI/fedora/grub.cfg << "EOFWD"
 search --no-floppy --label --set=dev GFLROOT
 set prefix=($dev)/boot/grub2
-export $prefix
+export prefix
 configfile $prefix/grub.cfg
 EOFWD
         cp -f /boot/efi/EFI/fedora/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
@@ -444,15 +482,18 @@ elif [ "$FAMILY" = "fedora-atomic" ]; then
     echo "[gfl-togo] Building derived bootc OCI image from $OCI_REF with GoForLinux portable SSD hooks..."
     DERIVED_CTX="$(mktemp -d /tmp/gfl-togo-bootc.XXXXXX)"
     DERIVED_TAG="localhost/gfl-togo-${DISTRO_ID}:build"
-    install_gfl_togo_hooks "$DERIVED_CTX/stage" "$DERIVED_CTX/stage/var/usrlocal" 0
+    # On bootc/OSTree images, `/var/*` is NOT persisted from OCI layers during `bootc install to-disk`;
+    # install `gfl-agent` and wrappers directly into `/usr/bin/` and static assets into `/usr/share/goforlinux/`.
+    install_gfl_togo_hooks "$DERIVED_CTX/stage" "$DERIVED_CTX/stage/usr/bin" "/usr/bin/gfl-agent" "$DERIVED_CTX/stage/usr/share/goforlinux" 0
     cat > "$DERIVED_CTX/Containerfile" << EOCF
 FROM ${OCI_REF}
 COPY stage/etc/ /etc/
-COPY stage/var/usrlocal/ /var/usrlocal/
+COPY stage/usr/bin/ /usr/bin/
+COPY stage/usr/share/goforlinux/ /usr/share/goforlinux/
 RUN rm -f /etc/ssh/ssh_host_* && \
     printf 'uninitialized\n' > /etc/machine-id && \
     chmod 0444 /etc/machine-id && \
-    bootc container lint --fatal-warnings || true
+    bootc container lint --fatal-warnings
 EOCF
     podman build -t "$DERIVED_TAG" "$DERIVED_CTX"
     rm -rf "$DERIVED_CTX"

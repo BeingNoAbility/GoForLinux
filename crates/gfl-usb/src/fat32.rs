@@ -143,6 +143,8 @@ pub struct Fat32Builder<W: Write + Seek> {
     next_cluster: u32,
     /// Contiguous runs `(first, count)` that need FAT chains.
     runs: Vec<(u32, u32)>,
+    /// Released contiguous runs `(first, count)` available for reuse on overwrites.
+    free_runs: Vec<(u32, u32)>,
 }
 
 impl<W: Write + Seek> Fat32Builder<W> {
@@ -183,6 +185,7 @@ impl<W: Write + Seek> Fat32Builder<W> {
             root: DirNode::default(),
             next_cluster: 2,
             runs: Vec::new(),
+            free_runs: Vec::new(),
         })
     }
 
@@ -192,6 +195,16 @@ impl<W: Write + Seek> Fat32Builder<W> {
 
     fn alloc(&mut self, bytes: u64) -> Result<(u32, u32), UsbError> {
         let n = bytes.div_ceil(self.geo.cluster_bytes()).max(1);
+        let n_u32 = u32::try_from(n)
+            .map_err(|_| UsbError::Layout("FAT32 allocation exceeds u32 clusters".into()))?;
+        if let Some(pos) = self.free_runs.iter().position(|&(_, c)| c >= n_u32) {
+            let (first, avail) = self.free_runs.swap_remove(pos);
+            if avail > n_u32 {
+                self.free_runs.push((first + n_u32, avail - n_u32));
+            }
+            self.runs.push((first, n_u32));
+            return Ok((first, n_u32));
+        }
         let first = u64::from(self.next_cluster);
         if first + n > self.geo.cluster_count + 2 {
             return Err(UsbError::Layout(
@@ -199,14 +212,36 @@ impl<W: Write + Seek> Fat32Builder<W> {
             ));
         }
         self.next_cluster = (first + n) as u32;
-        self.runs.push((first as u32, n as u32));
-        Ok((first as u32, n as u32))
+        self.runs.push((first as u32, n_u32));
+        Ok((first as u32, n_u32))
     }
 
     fn release_run(&mut self, first_cluster: u32, cluster_count: u32) {
         if first_cluster >= 2 && cluster_count > 0 {
             self.runs
                 .retain(|&(f, c)| !(f == first_cluster && c == cluster_count));
+            self.free_runs.push((first_cluster, cluster_count));
+            // Coalesce adjacent free runs and rewind `next_cluster` when tail runs are freed.
+            self.free_runs.sort_unstable_by_key(|&(f, _)| f);
+            let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.free_runs.len());
+            for (f, c) in self.free_runs.drain(..) {
+                if let Some(last) = merged.last_mut()
+                    && last.0.saturating_add(last.1) == f
+                {
+                    last.1 = last.1.saturating_add(c);
+                } else {
+                    merged.push((f, c));
+                }
+            }
+            while let Some(&(f, c)) = merged.last() {
+                if f.saturating_add(c) == self.next_cluster {
+                    self.next_cluster = f;
+                    merged.pop();
+                } else {
+                    break;
+                }
+            }
+            self.free_runs = merged;
         }
     }
 
@@ -372,7 +407,8 @@ impl<W: Write + Seek> Fat32Builder<W> {
         b[21] = 0xF8;
         b[24..26].copy_from_slice(&63u16.to_le_bytes());
         b[26..28].copy_from_slice(&255u16.to_le_bytes());
-        b[28..32].copy_from_slice(&((self.offset / SECTOR) as u32).to_le_bytes());
+        let hidd_sec = (self.offset / SECTOR).min(u64::from(u32::MAX)) as u32;
+        b[28..32].copy_from_slice(&hidd_sec.to_le_bytes());
         b[32..36].copy_from_slice(&(g.total_sectors as u32).to_le_bytes());
         b[36..40].copy_from_slice(&(g.fat_sectors as u32).to_le_bytes());
         b[44..48].copy_from_slice(&root_cluster.to_le_bytes());
@@ -776,6 +812,19 @@ mod tests {
             .read_to_string(&mut out)
             .unwrap();
         assert_eq!(out, "updated");
+    }
+
+    #[test]
+    fn repeated_file_overwrites_reuse_clusters_without_exhausting_volume() {
+        let mut mem = std::io::Cursor::new(vec![0u8; 40 * 1024 * 1024]);
+        let mut b = Fat32Builder::new(&mut mem, 0, 40 * 1024 * 1024, "REUSE", "seed").unwrap();
+        let payload = vec![0xABu8; 1024 * 1024]; // 1 MiB
+        // Overwriting a 1 MiB file 80 times on a 40 MiB volume would overflow without reuse.
+        for _ in 0..80 {
+            b.write_file("big.bin", &mut payload.as_slice(), payload.len() as u64)
+                .unwrap();
+        }
+        b.finish().unwrap();
     }
 
     #[test]

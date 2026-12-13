@@ -180,68 +180,36 @@ pub fn compute_upcase_checksum(table_bytes: &[u8]) -> u32 {
     sum
 }
 
-fn bmp_upcase(cp: u16) -> u16 {
-    let Some(ch) = char::from_u32(u32::from(cp)) else {
-        return cp;
-    };
-    let mut upper = ch.to_uppercase();
-    let Some(first) = upper.next() else {
-        return cp;
-    };
-    // exFAT maps strictly 1-to-1 within the Basic Multilingual Plane (`<= 0xFFFF`).
-    if upper.next().is_none() && (first as u32) <= 0xFFFF {
-        first as u16
-    } else {
-        cp
-    }
-}
+/// Frozen official Microsoft exFAT Revision 1.00 §7.2 compressed Up-case Table (5,836 bytes,
+/// checksum `0xE619D30D`), matching `mkfs.exfat` / Windows `format.com` byte-for-byte regardless
+/// of Rust's bundled Unicode version.
+const OFFICIAL_UPCASE_TABLE: &[u8] = include_bytes!("exfat_upcase.bin");
+pub const OFFICIAL_UPCASE_CHECKSUM: u32 = 0xE619_D30D;
 
-/// Build a Microsoft exFAT compressed Up-case Table covering all `0x0000..=0xFFFF` UTF-16 BMP
-/// code units using the standard `0xFFFF, run_len` identity-run compression format accepted by
-/// Windows `exfat.sys`, Linux `fs/exfat/nls.c`, and macOS `exfat`.
+/// Return the frozen Microsoft exFAT Revision 1.00 §7.2 compressed Up-case Table covering all
+/// `0x0000..=0xFFFF` UTF-16 BMP code units (`5,836` bytes, checksum `0xE619D30D`).
 pub fn build_compressed_upcase_table() -> Vec<u8> {
-    let mut u16s = Vec::with_capacity(3072);
-    let mut cp: u32 = 0;
-    while cp <= 0xFFFF {
-        let mapped = bmp_upcase(cp as u16);
-        if mapped == cp as u16 {
-            let run_start = cp;
-            while cp <= 0xFFFF && bmp_upcase(cp as u16) == cp as u16 {
-                cp += 1;
-            }
-            let run_len = (cp - run_start) as u16;
-            // `0xFFFF` itself is an identity noncharacter, so always compress any run that
-            // reaches `0xFFFF` (as well as runs >= 3 units where RLE saves space).
-            if run_len >= 3 || cp > 0xFFFF {
-                u16s.push(0xFFFF);
-                u16s.push(run_len);
-            } else {
-                for ident in run_start..cp {
-                    u16s.push(ident as u16);
-                }
-            }
-        } else {
-            u16s.push(mapped);
-            cp += 1;
-        }
-    }
-
-    let mut bytes = Vec::with_capacity(u16s.len() * 2);
-    for word in u16s {
-        bytes.extend_from_slice(&word.to_le_bytes());
-    }
-    bytes
+    OFFICIAL_UPCASE_TABLE.to_vec()
 }
 
 /// Sanitize a volume label for exFAT (`<= 11` UTF-16 code units, disallowing control chars and
-/// FAT/exFAT reserved punctuation `:*?"<>|\/`).
+/// FAT/exFAT reserved punctuation `:*?"<>|\/`). Counts UTF-16 code units so supplementary-plane
+/// characters (surrogate pairs) are never split mid-pair.
 pub fn sanitize_exfat_label(raw: &str) -> String {
-    let cleaned: String = raw
+    let mut cleaned = String::new();
+    let mut utf16_units = 0usize;
+    for c in raw
         .trim()
         .chars()
         .filter(|&c| (c as u32) > 0x1F && !":*?\"<>|\\/".contains(c))
-        .take(MAX_VOLUME_LABEL_CHARS)
-        .collect();
+    {
+        let need = c.len_utf16();
+        if utf16_units + need > MAX_VOLUME_LABEL_CHARS {
+            break;
+        }
+        cleaned.push(c);
+        utf16_units += need;
+    }
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         "USB_DRIVE".to_string()
@@ -445,14 +413,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compressed_upcase_table_decodes_to_exact_65536_bmp_entries() {
+    fn compressed_upcase_table_matches_ms_rev1_spec_and_decodes_to_65536_entries() {
         let raw = build_compressed_upcase_table();
-        assert!(
-            raw.len() < 8192,
-            "compressed exFAT up-case table should fit comfortably under 8 KiB, got {}B",
-            raw.len()
+        assert_eq!(
+            raw.len(),
+            5836,
+            "official MS exFAT Rev 1.00 table is 5,836B"
         );
-        assert_eq!(raw.len() % 2, 0);
+        assert_eq!(
+            compute_upcase_checksum(&raw),
+            OFFICIAL_UPCASE_CHECKSUM,
+            "official MS exFAT Rev 1.00 up-case checksum must be 0xE619D30D"
+        );
 
         // Decode with the exact Linux `fs/exfat/nls.c` state machine!
         let mut decoded = Vec::with_capacity(0x1_0000);
@@ -460,11 +432,7 @@ mod tests {
         while i < raw.len() && decoded.len() < 0x1_0000 {
             let word = u16::from_le_bytes([raw[i], raw[i + 1]]);
             i += 2;
-            if word == 0xFFFF {
-                assert!(
-                    i + 1 < raw.len(),
-                    "truncated 0xFFFF RLE run in up-case table"
-                );
+            if word == 0xFFFF && i + 1 < raw.len() {
                 let run_len = u16::from_le_bytes([raw[i], raw[i + 1]]) as usize;
                 i += 2;
                 let base = decoded.len();
@@ -482,6 +450,19 @@ mod tests {
         assert_eq!(decoded[b'A' as usize], u16::from(b'A'));
         assert_eq!(decoded[0x00E9], 0x00C9); // 'é' -> 'É'
         assert_eq!(decoded[0xFFFF], 0xFFFF);
+    }
+
+    #[test]
+    fn sanitize_exfat_label_enforces_utf16_unit_budget_without_splitting_surrogates() {
+        // 6 emojis = 12 UTF-16 code units -> must keep 5 emojis (10 UTF-16 code units), never 11.
+        let emojis = sanitize_exfat_label("🐧🐧🐧🐧🐧🐧");
+        assert_eq!(emojis.encode_utf16().count(), 10);
+        assert_eq!(emojis, "🐧🐧🐧🐧🐧");
+
+        // 10 ASCII chars + 1 emoji (2 UTF-16 units) -> 10 ASCII chars (fits <= 11).
+        let mixed = sanitize_exfat_label("1234567890🐧");
+        assert_eq!(mixed, "1234567890");
+        assert!(mixed.encode_utf16().count() <= MAX_VOLUME_LABEL_CHARS);
     }
 
     #[test]

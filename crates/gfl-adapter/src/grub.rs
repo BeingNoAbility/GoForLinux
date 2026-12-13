@@ -9,8 +9,13 @@ use std::sync::LazyLock;
 use gfl_schema::{BootEntryKind, BootMenu, VOLUME_LABEL};
 use regex::Regex;
 
-static LABEL_ARG_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(\b(?:CDLABEL|LABEL))=[^\s:'";})]+"#).expect("valid regex"));
+static LABEL_ARG_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(\b(?:CDLABEL|LABEL))=(?:'[^']*'|"[^"]*"|[^\s:'";})]+)"#).expect("valid regex")
+});
+
+static SEARCH_FS_UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?m)^(\s*)search\b[^\n]*--fs-uuid\b[^\n]*$"#).expect("valid regex")
+});
 
 /// Kernel arguments from the ISO's own menu that must not leak into our entries.
 fn is_dropped_arg(a: &str) -> bool {
@@ -236,30 +241,76 @@ fn grub_title(t: &str) -> String {
         .replace('$', "\\$")
 }
 
-/// Rewrite volume-label references inside the preserved original `grub.cfg` without
-/// corrupting GRUB keywords when an ISO uses a very short volume label.
+/// Rewrite volume-label and `--fs-uuid` search references inside the preserved original `grub.cfg`
+/// without mutating kernel/initrd paths or GRUB keywords.
 fn rewrite_submenu_labels(orig: &str, original_label: Option<&str>) -> String {
-    let mut body = orig.to_string();
-    if let Some(label) = original_label.map(str::trim).filter(|l| !l.is_empty()) {
-        if label.len() >= 6 {
-            body = body.replace(label, VOLUME_LABEL);
-        } else {
+    let mut lines = Vec::new();
+    let trimmed_label = original_label.map(str::trim).filter(|l| !l.is_empty());
+
+    for raw_line in orig.lines() {
+        // Rewrite `search ... --fs-uuid <old-iso-uuid>` -> `search --no-floppy --set=root --label GOFORLINUX`
+        // so selecting an "Advanced options" entry works on freshly formatted FAT32/ISO9660 USBs.
+        if SEARCH_FS_UUID_RE.is_match(raw_line) {
+            let indent = &raw_line[..raw_line.len() - raw_line.trim_start().len()];
+            lines.push(format!(
+                "{indent}search --no-floppy --set=root --label {VOLUME_LABEL}"
+            ));
+            continue;
+        }
+
+        let mut line = raw_line.to_string();
+        if let Some(label) = trimmed_label {
+            // Only replace explicit label forms (`'label'`, `"label"`, `--label label`, `-l label`,
+            // `CDLABEL=label`, `LABEL=label`) — NEVER raw `replace(label, ...)` which could mutate
+            // kernel/initrd paths or display strings containing the distro name.
             for (pat, rep) in [
-                (format!("'{label}'"), format!("'{VOLUME_LABEL}'")),
-                (format!("\"{label}\""), format!("\"{VOLUME_LABEL}\"")),
+                (
+                    format!("--label '{label}'"),
+                    format!("--label '{VOLUME_LABEL}'"),
+                ),
+                (
+                    format!("--label \"{label}\""),
+                    format!("--label \"{VOLUME_LABEL}\""),
+                ),
                 (
                     format!("--label {label}"),
                     format!("--label {VOLUME_LABEL}"),
                 ),
+                (format!("-l '{label}'"), format!("-l '{VOLUME_LABEL}'")),
+                (format!("-l \"{label}\""), format!("-l \"{VOLUME_LABEL}\"")),
                 (format!("-l {label}"), format!("-l {VOLUME_LABEL}")),
+                (
+                    format!("CDLABEL='{label}'"),
+                    format!("CDLABEL={VOLUME_LABEL}"),
+                ),
+                (
+                    format!("CDLABEL=\"{label}\""),
+                    format!("CDLABEL={VOLUME_LABEL}"),
+                ),
+                (
+                    format!("CDLABEL={label}"),
+                    format!("CDLABEL={VOLUME_LABEL}"),
+                ),
+                (format!("LABEL='{label}'"), format!("LABEL={VOLUME_LABEL}")),
+                (
+                    format!("LABEL=\"{label}\""),
+                    format!("LABEL={VOLUME_LABEL}"),
+                ),
+                (format!("LABEL={label}"), format!("LABEL={VOLUME_LABEL}")),
             ] {
-                body = body.replace(&pat, &rep);
+                line = line.replace(&pat, &rep);
             }
         }
+        line = LABEL_ARG_RE
+            .replace_all(&line, format!("${{1}}={VOLUME_LABEL}"))
+            .to_string();
+        lines.push(line);
     }
-    LABEL_ARG_RE
-        .replace_all(&body, format!("${{1}}={VOLUME_LABEL}"))
-        .to_string()
+    let mut out = lines.join("\n");
+    if orig.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// Render the final `grub.cfg`.
@@ -496,7 +547,7 @@ menuentry 'Real Entry' {
             "{cfg}"
         );
         assert!(
-            !cfg.contains("Fedora-KDE-Live-45"),
+            !cfg.contains("CDLABEL=Fedora-KDE-Live-45") && !cfg.contains("-l 'Fedora-KDE-Live-45'"),
             "old label must be rewritten:\n{cfg}"
         );
         assert!(
@@ -617,6 +668,29 @@ menuentry 'Real Entry' {
         assert!(cfg.contains("linux /k --- quiet"), "{cfg}");
         assert!(cfg.contains("initrd /i"));
         assert!(!cfg.contains("submenu"));
+    }
+
+    #[test]
+    fn submenu_preserves_kernel_paths_rewrites_fs_uuid_and_spaced_labels() {
+        let orig = "search --no-floppy --fs-uuid --set=root 2026-04-15-00-00-00-00\n\
+                    menuentry 'Install Fedora-KDE' {\n\
+                        linux /Fedora-KDE/vmlinuz root=live:CDLABEL='Ubuntu 26.04 LTS' quiet\n\
+                        initrd /Fedora-KDE/initrd\n\
+                    }\n";
+        let m = menu(false, vec![]);
+        let cfg = render_grub_cfg(&m, Some(orig), Some("Fedora-KDE"));
+        assert!(
+            cfg.contains("    search --no-floppy --set=root --label GOFORLINUX\n"),
+            "--fs-uuid search must be rewritten:\n{cfg}"
+        );
+        assert!(
+            cfg.contains("linux /Fedora-KDE/vmlinuz"),
+            "kernel path must NOT be mangled when volume label matches path segment:\n{cfg}"
+        );
+        assert!(
+            cfg.contains("CDLABEL=GOFORLINUX"),
+            "quoted label with spaces must be rewritten:\n{cfg}"
+        );
     }
 
     #[test]

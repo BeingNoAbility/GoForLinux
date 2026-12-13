@@ -1,0 +1,860 @@
+//! Hardened Windows Named Pipe elevation transport (`ShellExecuteExW("runas")`) with:
+//! - Explicit SDDL DACL (`D:(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)` — Owner + SYSTEM + Admins ONLY)
+//! - Private owner-only `auth.tok` file (never exposing the 128-bit auth token on `argv`)
+//! - `GetNamedPipeClientProcessId` verification ensuring only the spawned elevated PID connects
+//! - `SECURITY_ANONYMOUS` client QoS and pinned `System32` working directory
+//! - Live cancellation propagation terminating the helper on user cancel.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
+
+use gfl_usb::WriteProgress;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+    ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_ELEVATION, TOKEN_QUERY,
+    TokenElevation,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND,
+    ReadFile, WriteFile,
+};
+use windows_sys::Win32::System::IO::CancelIoEx;
+use windows_sys::Win32::System::Pipes::{
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+use crate::elevate::protocol::{
+    AuthenticatedStreamRequest, HelperEnvelope, MAX_CLIENT_HELLO_BYTES, MAX_FLASH_REQUEST_BYTES,
+    MAX_STREAM_LINE_BYTES, ValidatedStreamEvent, parse_validated_stream_line, quote_windows_arg,
+    verify_client_hello_line,
+};
+
+/// Restrictive SDDL DACL allowing ONLY Owner (`OW`), LocalSystem (`SY`), and Built-in Admins (`BA`).
+const RESTRICTED_IPC_SDDL: &str = "D:(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)";
+
+pub fn is_current_process_elevated() -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) };
+    if ok == 0 || token.is_null() {
+        return false;
+    }
+    let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+    let mut ret_len = 0u32;
+    let info_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            (&raw mut elev).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &raw mut ret_len,
+        )
+    };
+    unsafe {
+        CloseHandle(token);
+    }
+    info_ok != 0 && elev.TokenIsElevated != 0
+}
+
+fn encode_wide_nul(s: &str) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    std::ffi::OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn trusted_system32_wide() -> Option<Vec<u16>> {
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(len + 1);
+    out.extend_from_slice(&buf[..len]);
+    out.push(0);
+    Some(out)
+}
+
+struct OwnedSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl OwnedSecurityDescriptor {
+    fn from_sddl(sddl: &str) -> Result<Self, String> {
+        let wide = encode_wide_nul(sddl);
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || sd.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "Failed to build restricted SDDL security descriptor (Win32 error {err})"
+            ));
+        }
+        Ok(Self(sd))
+    }
+
+    fn as_security_attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
+    }
+}
+
+impl Drop for OwnedSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+}
+
+/// Private per-invocation token file on Windows so `auth_token` is never exposed on command-line `argv`.
+struct WinTokenFileGuard {
+    dir_path: PathBuf,
+    tok_path: PathBuf,
+}
+
+impl WinTokenFileGuard {
+    fn create(pipe_id: &str, token: &str) -> Result<Self, String> {
+        let dir_path = std::env::temp_dir().join(format!("gfl-elev-{pipe_id}"));
+        std::fs::create_dir(&dir_path).map_err(|e| {
+            format!(
+                "failed to create Windows elevation directory `{}`: {e}",
+                dir_path.display()
+            )
+        })?;
+        let tok_path = dir_path.join("auth.tok");
+        let write_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tok_path)
+            .and_then(|mut f| {
+                f.write_all(token.as_bytes())?;
+                f.flush()
+            });
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tok_path);
+            let _ = std::fs::remove_dir(&dir_path);
+            return Err(format!("failed to write Windows elevation token file: {e}"));
+        }
+        Ok(Self { dir_path, tok_path })
+    }
+}
+
+impl Drop for WinTokenFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.tok_path, [0u8; 32]);
+        let _ = std::fs::remove_file(&self.tok_path);
+        let _ = std::fs::remove_dir(&self.dir_path);
+    }
+}
+
+pub fn open_pipe_client_anonymous(pipe_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true);
+    opts.security_qos_flags(0);
+    opts.open(pipe_path)
+}
+
+pub fn open_pipe_client_duplex_anonymous(pipe_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    opts.security_qos_flags(0);
+    opts.open(pipe_path)
+}
+
+struct SendPipeHandle(isize);
+
+impl Drop for SendPipeHandle {
+    fn drop(&mut self) {
+        let h = self.0 as HANDLE;
+        if h != INVALID_HANDLE_VALUE && !h.is_null() {
+            unsafe {
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+fn verify_connected_client_pid(pipe_handle: HANDLE, expected_pid: &AtomicU32) -> bool {
+    let mut client_pid = 0u32;
+    let ok = unsafe { GetNamedPipeClientProcessId(pipe_handle, &raw mut client_pid) };
+    if ok == 0 || client_pid == 0 {
+        return false;
+    }
+    // Wait briefly if `ShellExecuteExW` hasn't published the child PID yet (sub-millisecond race).
+    let start = Instant::now();
+    loop {
+        let want = expected_pid.load(Ordering::SeqCst);
+        if want != 0 {
+            return client_pid == want;
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Result<T, String> {
+    const MAX_PIPE_RESPONSE_BYTES: usize = 64 * 1024;
+
+    let mut pipe_rand = [0u8; 16];
+    let mut tok_rand = [0u8; 16];
+    getrandom::fill(&mut pipe_rand).map_err(|e| format!("RNG failure: {e}"))?;
+    getrandom::fill(&mut tok_rand).map_err(|e| format!("RNG failure: {e}"))?;
+    let pipe_id = hex::encode(pipe_rand);
+    let auth_token = hex::encode(tok_rand);
+    let pipe_name = format!(r"\\.\pipe\gfl-elev-{pipe_id}");
+    let pipe_w = encode_wide_nul(&pipe_name);
+
+    let tok_guard = WinTokenFileGuard::create(&pipe_id, &auth_token)?;
+    let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL)?;
+    let sa = sd.as_security_attributes();
+
+    let raw_pipe = unsafe {
+        CreateNamedPipeW(
+            pipe_w.as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            MAX_PIPE_RESPONSE_BYTES as u32,
+            MAX_PIPE_RESPONSE_BYTES as u32,
+            5_000,
+            &raw const sa,
+        )
+    };
+    if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "Failed to create secure IPC pipe (Win32 error {code})"
+        ));
+    }
+    let send_pipe = Arc::new(SendPipeHandle(raw_pipe as isize));
+    let send_pipe_reader = Arc::clone(&send_pipe);
+    let expected_pid = Arc::new(AtomicU32::new(0));
+    let expected_pid_reader = Arc::clone(&expected_pid);
+
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
+    let exe_str = exe.to_string_lossy().into_owned();
+
+    let mut full_args = Vec::with_capacity(helper_args.len() + 5);
+    full_args.push("--gfl-helper".to_string());
+    full_args.extend(helper_args.iter().cloned());
+    full_args.push("--pipe".to_string());
+    full_args.push(pipe_name.clone());
+    full_args.push("--token-file".to_string());
+    full_args.push(tok_guard.tok_path.to_string_lossy().into_owned());
+
+    let params_joined = full_args
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let reader = std::thread::spawn(move || -> Result<Vec<u8>, String> {
+        let h = send_pipe_reader.0 as HANDLE;
+        let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+        if conn_ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_PIPE_CONNECTED && err != ERROR_NO_DATA {
+                if err == ERROR_OPERATION_ABORTED {
+                    return Ok(Vec::new());
+                }
+                return Err(format!("ConnectNamedPipe failed (Win32 error {err})"));
+            }
+        }
+        if !verify_connected_client_pid(h, &expected_pid_reader) {
+            unsafe {
+                DisconnectNamedPipe(h);
+            }
+            return Err("Rejected unauthorized Named Pipe client PID".into());
+        }
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let mut got = 0u32;
+            let read_ok = unsafe {
+                ReadFile(
+                    h,
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as u32,
+                    &raw mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+            if read_ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE || err == ERROR_OPERATION_ABORTED {
+                    break;
+                }
+                return Err(format!(
+                    "ReadFile on helper pipe failed (Win32 error {err})"
+                ));
+            }
+            if got == 0 {
+                break;
+            }
+            if out.len() + (got as usize) > MAX_PIPE_RESPONSE_BYTES {
+                return Err("Elevated helper response exceeded 64 KiB cap".into());
+            }
+            out.extend_from_slice(&chunk[..got as usize]);
+        }
+        Ok(out)
+    });
+
+    let verb_w = encode_wide_nul("runas");
+    let file_w = encode_wide_nul(&exe_str);
+    let params_w = encode_wide_nul(&params_joined);
+    let sys32_dir = trusted_system32_wide();
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb_w.as_ptr();
+    sei.lpFile = file_w.as_ptr();
+    sei.lpParameters = params_w.as_ptr();
+    sei.lpDirectory = sys32_dir.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&raw mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        unsafe {
+            CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+        }
+        let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+        let _ = reader.join();
+        drop(send_pipe);
+        drop(tok_guard);
+        if err == ERROR_CANCELLED {
+            return Err("Administrator permission (UAC) was declined.".into());
+        }
+        return Err(format!(
+            "Failed to launch elevated helper (Win32 error {err})"
+        ));
+    }
+
+    if !sei.hProcess.is_null() {
+        let pid = unsafe { GetProcessId(sei.hProcess) };
+        expected_pid.store(pid, Ordering::SeqCst);
+    }
+
+    let mut exit_code = 0u32;
+    let mut timed_out = false;
+    if !sei.hProcess.is_null() {
+        let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, 180_000) };
+        if wait_rc != WAIT_OBJECT_0 {
+            timed_out = true;
+            unsafe {
+                TerminateProcess(sei.hProcess, 1);
+                CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+            }
+        }
+        unsafe {
+            GetExitCodeProcess(sei.hProcess, &raw mut exit_code);
+            CloseHandle(sei.hProcess);
+        }
+    }
+
+    unsafe {
+        CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+    }
+    let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+
+    let raw = reader
+        .join()
+        .map_err(|_| "Elevated helper pipe reader panicked".to_string())??;
+    drop(send_pipe);
+    drop(tok_guard);
+
+    if timed_out {
+        return Err("Elevated helper timed out.".into());
+    }
+    if raw.is_empty() {
+        return Err(format!(
+            "Elevated helper exited without response (code {exit_code})"
+        ));
+    }
+
+    let env: HelperEnvelope<T> = serde_json::from_slice(&raw)
+        .map_err(|e| format!("Invalid response from elevated helper: {e}"))?;
+    match env {
+        HelperEnvelope::Ok {
+            token: resp_tok,
+            data,
+        } if resp_tok == auth_token => {
+            if exit_code != 0 {
+                return Err(format!(
+                    "Elevated helper reported non-zero exit code {exit_code}"
+                ));
+            }
+            Ok(data)
+        }
+        HelperEnvelope::Err {
+            token: resp_tok,
+            message,
+        } if resp_tok == auth_token => Err(message),
+        _ => Err("Elevated helper authentication token mismatch".into()),
+    }
+}
+
+pub fn invoke_elevated_stream_helper<J, O>(
+    subcmd: &str,
+    job: J,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<O, String>
+where
+    J: Serialize,
+    O: DeserializeOwned + Send + 'static,
+{
+    const PIPE_BUF_BYTES: u32 = 64 * 1024;
+    const MAX_PIPE_AUTH_ATTEMPTS: usize = 8;
+    const FLASH_TIMEOUT: Duration = Duration::from_millis(1_800_000);
+
+    let mut pipe_rand = [0u8; 16];
+    let mut tok_rand = [0u8; 16];
+    getrandom::fill(&mut pipe_rand).map_err(|e| format!("RNG failure: {e}"))?;
+    getrandom::fill(&mut tok_rand).map_err(|e| format!("RNG failure: {e}"))?;
+    let pipe_id = hex::encode(pipe_rand);
+    let auth_token = hex::encode(tok_rand);
+    let pipe_name = format!(r"\\.\pipe\gfl-elev-{pipe_id}");
+    let pipe_w = encode_wide_nul(&pipe_name);
+
+    let tok_guard = WinTokenFileGuard::create(&pipe_id, &auth_token)?;
+    let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL)?;
+    let sa = sd.as_security_attributes();
+
+    let auth_req = AuthenticatedStreamRequest {
+        token: auth_token.clone(),
+        job,
+    };
+    let mut req_bytes =
+        serde_json::to_vec(&auth_req).map_err(|e| format!("serialize flash request: {e}"))?;
+    req_bytes.push(b'\n');
+    if req_bytes.len() as u64 > MAX_FLASH_REQUEST_BYTES {
+        return Err("USB flash payload exceeded 8 MiB IPC safety cap.".into());
+    }
+
+    let raw_pipe = unsafe {
+        CreateNamedPipeW(
+            pipe_w.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            PIPE_BUF_BYTES,
+            PIPE_BUF_BYTES,
+            5_000,
+            &raw const sa,
+        )
+    };
+    if raw_pipe == INVALID_HANDLE_VALUE || raw_pipe.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "Failed to create secure duplex IPC pipe (Win32 error {code})"
+        ));
+    }
+    let send_pipe = Arc::new(SendPipeHandle(raw_pipe as isize));
+    let send_pipe_worker = Arc::clone(&send_pipe);
+    let expected_pid = Arc::new(AtomicU32::new(0));
+    let expected_pid_worker = Arc::clone(&expected_pid);
+
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
+    let exe_str = exe.to_string_lossy().into_owned();
+
+    let full_args = [
+        "--gfl-helper".to_string(),
+        subcmd.to_string(),
+        "--pipe".to_string(),
+        pipe_name.clone(),
+        "--token-file".to_string(),
+        tok_guard.tok_path.to_string_lossy().into_owned(),
+    ];
+    let params_joined = full_args
+        .iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let (prog_tx, prog_rx) = mpsc::channel::<WriteProgress>();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_thread = Arc::clone(&aborted);
+    let auth_token_thread = auth_token.clone();
+
+    let io_worker = std::thread::spawn(move || -> Result<Option<Result<O, String>>, String> {
+        let h = send_pipe_worker.0 as HANDLE;
+        let mut line_buf = Vec::with_capacity(4096);
+
+        let mut authenticated = false;
+        for _ in 0..MAX_PIPE_AUTH_ATTEMPTS {
+            if aborted_thread.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+            if conn_ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_PIPE_CONNECTED && err != ERROR_NO_DATA {
+                    if err == ERROR_OPERATION_ABORTED || aborted_thread.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    return Err(format!("ConnectNamedPipe failed (Win32 error {err})"));
+                }
+            }
+            if aborted_thread.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if !verify_connected_client_pid(h, &expected_pid_worker) {
+                unsafe {
+                    DisconnectNamedPipe(h);
+                }
+                continue;
+            }
+
+            let mut hello_buf = Vec::with_capacity(128);
+            let mut hello_chunk = [0u8; 256];
+            let mut got_newline = false;
+            let mut oversized_hello = false;
+
+            while !got_newline {
+                if aborted_thread.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                let mut got = 0u32;
+                let read_ok = unsafe {
+                    ReadFile(
+                        h,
+                        hello_chunk.as_mut_ptr().cast(),
+                        hello_chunk.len() as u32,
+                        &raw mut got,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if read_ok == 0 {
+                    let err = unsafe { GetLastError() };
+                    if err == ERROR_OPERATION_ABORTED || aborted_thread.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                if got == 0 {
+                    break;
+                }
+                let slice = &hello_chunk[..got as usize];
+                if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                    if hello_buf.len() + nl_pos > MAX_CLIENT_HELLO_BYTES {
+                        oversized_hello = true;
+                        break;
+                    }
+                    hello_buf.extend_from_slice(&slice[..nl_pos]);
+                    let after_nl = &slice[nl_pos + 1..];
+                    if !after_nl.is_empty() {
+                        line_buf.extend_from_slice(after_nl);
+                    }
+                    got_newline = true;
+                } else {
+                    if hello_buf.len() + slice.len() > MAX_CLIENT_HELLO_BYTES {
+                        oversized_hello = true;
+                        break;
+                    }
+                    hello_buf.extend_from_slice(slice);
+                }
+            }
+
+            if aborted_thread.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if got_newline
+                && !oversized_hello
+                && verify_client_hello_line(&hello_buf, &auth_token_thread)
+            {
+                authenticated = true;
+                break;
+            }
+            line_buf.clear();
+            unsafe {
+                DisconnectNamedPipe(h);
+            }
+        }
+
+        if !authenticated {
+            if aborted_thread.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            return Err(
+                "Elevated helper failed client authentication handshake (unauthenticated pipe client rejected)"
+                    .into(),
+            );
+        }
+
+        let mut written_total = 0usize;
+        while written_total < req_bytes.len() {
+            if aborted_thread.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let rem = &req_bytes[written_total..];
+            let to_write = rem.len().min(PIPE_BUF_BYTES as usize) as u32;
+            let mut wrote = 0u32;
+            let write_ok = unsafe {
+                WriteFile(
+                    h,
+                    rem.as_ptr().cast(),
+                    to_write,
+                    &raw mut wrote,
+                    std::ptr::null_mut(),
+                )
+            };
+            if write_ok == 0 {
+                if aborted_thread.load(Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                let err = unsafe { GetLastError() };
+                return Err(format!(
+                    "WriteFile on helper duplex pipe failed (Win32 error {err})"
+                ));
+            }
+            if wrote == 0 {
+                return Err("WriteFile wrote 0 bytes to helper duplex pipe".into());
+            }
+            written_total += wrote as usize;
+        }
+        let _ = unsafe { FlushFileBuffers(h) };
+
+        let mut chunk = [0u8; 4096];
+        let mut done_outcome: Option<Result<O, String>> = None;
+
+        loop {
+            let mut got = 0u32;
+            let read_ok = unsafe {
+                ReadFile(
+                    h,
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as u32,
+                    &raw mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+            if read_ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_BROKEN_PIPE
+                    || err == ERROR_OPERATION_ABORTED
+                    || aborted_thread.load(Ordering::SeqCst)
+                {
+                    break;
+                }
+                return Err(format!(
+                    "ReadFile on helper duplex pipe failed (Win32 error {err})"
+                ));
+            }
+            if got == 0 {
+                break;
+            }
+
+            let mut slice = &chunk[..got as usize];
+            while let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                if line_buf.len() + nl_pos > MAX_STREAM_LINE_BYTES {
+                    return Err("Elevated helper stream line exceeded 256 KiB cap".into());
+                }
+                line_buf.extend_from_slice(&slice[..nl_pos]);
+                slice = &slice[nl_pos + 1..];
+                if !line_buf.is_empty() {
+                    let line_str = std::str::from_utf8(&line_buf)
+                        .map_err(|_| "Elevated helper emitted non-UTF-8 stream line".to_string())?;
+                    match parse_validated_stream_line::<O>(line_str, &auth_token_thread)? {
+                        ValidatedStreamEvent::Progress(wp) => {
+                            let _ = prog_tx.send(wp);
+                        }
+                        ValidatedStreamEvent::Outcome(outcome) => {
+                            done_outcome = Some(outcome);
+                        }
+                    }
+                    line_buf.clear();
+                }
+            }
+            if line_buf.len() + slice.len() > MAX_STREAM_LINE_BYTES {
+                return Err("Elevated helper stream line exceeded 256 KiB cap".into());
+            }
+            line_buf.extend_from_slice(slice);
+        }
+
+        if done_outcome.is_none() && !line_buf.is_empty() {
+            let line_str = std::str::from_utf8(&line_buf)
+                .map_err(|_| "Elevated helper emitted non-UTF-8 stream line".to_string())?;
+            match parse_validated_stream_line::<O>(line_str, &auth_token_thread)? {
+                ValidatedStreamEvent::Progress(wp) => {
+                    let _ = prog_tx.send(wp);
+                }
+                ValidatedStreamEvent::Outcome(outcome) => {
+                    done_outcome = Some(outcome);
+                }
+            }
+        }
+
+        Ok(done_outcome)
+    });
+
+    let verb_w = encode_wide_nul("runas");
+    let file_w = encode_wide_nul(&exe_str);
+    let params_w = encode_wide_nul(&params_joined);
+    let sys32_dir = trusted_system32_wide();
+
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.lpVerb = verb_w.as_ptr();
+    sei.lpFile = file_w.as_ptr();
+    sei.lpParameters = params_w.as_ptr();
+    sei.lpDirectory = sys32_dir.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
+    sei.nShow = SW_HIDE;
+
+    let ok = unsafe { ShellExecuteExW(&raw mut sei) };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        aborted.store(true, Ordering::SeqCst);
+        unsafe {
+            CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+        }
+        let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+        let _ = io_worker.join();
+        drop(send_pipe);
+        drop(tok_guard);
+        if err == ERROR_CANCELLED {
+            return Err("Administrator permission (UAC) was declined.".into());
+        }
+        return Err(format!(
+            "Failed to launch elevated helper (Win32 error {err})"
+        ));
+    }
+
+    if !sei.hProcess.is_null() {
+        let pid = unsafe { GetProcessId(sei.hProcess) };
+        expected_pid.store(pid, Ordering::SeqCst);
+    }
+
+    let deadline = Instant::now() + FLASH_TIMEOUT;
+    let mut timed_out = false;
+    let mut cancelled = false;
+    loop {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+            cancelled = true;
+            break;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        let wait_slice = (deadline - now).min(Duration::from_millis(100));
+        match prog_rx.recv_timeout(wait_slice) {
+            Ok(wp) => on_progress(wp),
+            Err(RecvTimeoutError::Disconnected) => break,
+            Err(RecvTimeoutError::Timeout) => {
+                if !sei.hProcess.is_null() {
+                    let rc = unsafe { WaitForSingleObject(sei.hProcess, 0) };
+                    if rc == WAIT_OBJECT_0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut exit_code = 0u32;
+    if !sei.hProcess.is_null() {
+        if timed_out || cancelled {
+            aborted.store(true, Ordering::SeqCst);
+            unsafe {
+                TerminateProcess(sei.hProcess, 1);
+                CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+            }
+            let _ = unsafe { WaitForSingleObject(sei.hProcess, 5_000) };
+        } else {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(10_000) as u32;
+            let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, rem_ms) };
+            if wait_rc != WAIT_OBJECT_0 {
+                timed_out = true;
+                aborted.store(true, Ordering::SeqCst);
+                unsafe {
+                    TerminateProcess(sei.hProcess, 1);
+                    CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+                }
+            }
+        }
+        unsafe {
+            GetExitCodeProcess(sei.hProcess, &raw mut exit_code);
+            CloseHandle(sei.hProcess);
+        }
+    }
+
+    while let Ok(wp) = prog_rx.try_recv() {
+        on_progress(wp);
+    }
+
+    aborted.store(true, Ordering::SeqCst);
+    unsafe {
+        CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+    }
+    let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+
+    let done_outcome = io_worker
+        .join()
+        .map_err(|_| "Elevated helper duplex pipe worker panicked".to_string())??;
+    drop(send_pipe);
+    drop(tok_guard);
+
+    if cancelled {
+        return Err("Build cancelled.".into());
+    }
+    if timed_out {
+        return Err("Elevated USB flash helper timed out after 30 minutes.".into());
+    }
+
+    match done_outcome {
+        Some(Ok(outcome)) => {
+            if exit_code != 0 {
+                return Err(format!(
+                    "Elevated helper reported non-zero exit code {exit_code}"
+                ));
+            }
+            Ok(outcome)
+        }
+        Some(Err(message)) => Err(message),
+        None => Err(format!(
+            "Elevated helper exited without completion response (code {exit_code})"
+        )),
+    }
+}

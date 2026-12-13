@@ -59,7 +59,9 @@ impl RawHit {
             name: self.name.unwrap_or_else(|| app_id.clone()),
             app_id,
             summary: self.summary.unwrap_or_default(),
-            icon_url: self.icon.filter(|u| u.starts_with("https://")),
+            icon_url: self
+                .icon
+                .filter(|u| u.starts_with("https://") && gfl_schema::is_safe_url(u)),
             category,
             developer: self.developer_name,
             verified: self.verification_verified.unwrap_or(false),

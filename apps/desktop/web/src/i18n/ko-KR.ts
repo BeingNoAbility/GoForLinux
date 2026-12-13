@@ -251,17 +251,6 @@ export const koKR: Dictionary = {
       "기존 레시피에 추가하지 않고 이 ISO의 자동 설치 설정을 덮어쓰기",
     ventoyArchiveIsoTip:
       "복사된 공식 ISO는 Ventoy 드라이브의 /ISO/ 폴더에 깔끔하게 정리됩니다.",
-    webVentoyZipTitle:
-      "Linux / macOS 사용자이거나 이미 Ventoy USB가 있으신가요? 압축만 풀면 되는 Ventoy 번들 (.zip)",
-    webVentoyZipBody:
-      "이미 Ventoy USB가 있다면 아래에 Linux 사용자 이름과 비밀번호를 입력해 브라우저에서 바로 GoForLinux-Ventoy-Bundle.zip을 생성할 수 있습니다.",
-    webVentoyUsernamePlaceholder: "Linux 사용자 이름 (예: alex)",
-    webVentoyPasswordPlaceholder: "로그인 비밀번호 (최소 4자)",
-    webVentoyDownloadBtn: "GoForLinux-Ventoy-Bundle.zip 생성 및 다운로드",
-    webVentoyBuildingBtn: "해싱 ($6$) 및 ZIP 패키징 중…",
-    webVentoyReadyPrefix: "다운로드됨:",
-    webVentoyUnzipHint:
-      "Ventoy USB 루트에 압축을 풀고 원본 공식 ISO를 /ISO/ (또는 루트)에 넣으세요.",
     nativeSteamRecommendedBadge: "NTFS 공유 및 Proton 권장",
     webDownloadGuideNote:
       "GoForLinux 데스크톱 앱 실행 후 '레시피 공유 -> 클립보드에서 붙여넣기'(또는 위의 '앱이 설치되어 있나요? 바로 열기')를 클릭하면 설정이 즉시 적용됩니다.",
@@ -721,5 +710,55 @@ export const koKR: Dictionary = {
     tabFiles: "오버레이 파일 트리",
     rendering: "미리보기 렌더링 중...",
     close: "미리보기 닫기",
+  },
+  studio: {
+    webSteps: {
+      system: "배포판 및 지역",
+      apps: "소프트웨어",
+      flash: "공유 및 전달",
+    },
+    webRegionLabel: "지역 및 미러 우선순위",
+    webRecipeQrTitle: "레시피 QR 코드 스캔",
+    webRecipeQrSubtitle:
+      "민감한 비밀 정보는 전혀 포함되지 않습니다 — 다른 기기로 전달하거나 GoForLinux 데스크톱 앱에서 바로 여세요.",
+    modeSelectorTitle: "어떤 Linux 미디어를 제작할까요?",
+    modeSelectorSubtitle:
+      "목적을 먼저 선택하면 안전 검사, 이미지 형식 및 디스크 안내가 자동으로 맞춰집니다.",
+    modeCards: {
+      usb_uefi: {
+        title: "UEFI USB 설치 디스크",
+        desc: "공식 Secure Boot 서명을 유지하며 Windows 듀얼부팅 또는 클린 설치를 지원합니다.",
+      },
+      linux_to_go: {
+        title: "Linux To Go SSD",
+        desc: "USB 3.2 / NVMe 외장 SSD에 영구 Linux 데스크톱 구축 — 내장 디스크 무접촉.",
+      },
+      ventoy_bundle: {
+        title: "Ventoy 멀티 ISO",
+        desc: "기존 Ventoy 드라이브에 무인 설치 레시피를 추가해 여러 ISO와 공존합니다.",
+      },
+      vm_seed: {
+        title: "VM 시드 ISO",
+        desc: "QEMU, VMware, VirtualBox, Proxmox용 CIDATA / OEMDRV 시드 ISO.",
+      },
+    },
+    devDrawerTitle: "개발자 및 고급 환경 설정",
+    devDrawerSubtitle:
+      "선택적 개발 도구 모음, Podman / Docker 컨테이너 런타임 및 샌드박스 HTTPS Dotfiles.",
+    emptySearchTitle: "현재 검색 조건과 일치하는 앱이 없습니다.",
+    emptySearchReset: "검색 및 필터 초기화",
+    badges: {
+      deb: "DEB",
+      rpm: "RPM",
+      flatpak: "Flatpak",
+      pre_baked: "사전 내장",
+      native: "네이티브",
+    },
+    resetModalTitle: "저장된 환경설정을 초기화할까요?",
+    resetModalBody:
+      "기본 배포판, 지역, 소프트웨어 선택 및 로컬 입력값이 초기화됩니다. 다운로드된 ISO 캐시는 삭제되지 않습니다.",
+    resetModalConfirm: "환경설정 초기화",
+    errorBoundaryTitle: "워크벤치 렌더링 중 오류가 발생했습니다",
+    errorBoundaryReload: "화면 초기화 및 복구",
   },
 };

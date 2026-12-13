@@ -1,16 +1,19 @@
 //! Input validation, secret redaction and password hashing.
 //!
-//! Generated files are always rendered with proper escaping, but validation rejects
-//! hostile or nonsensical input early so the UI can show precise, friendly errors.
+//! Generated files are always rendered with proper escaping, and validation rejects
+//! hostile or nonsensical input early using standard RFC parsers (`url::Url`, `sha-crypt`).
 
 use std::sync::LazyLock;
 
 use regex::Regex;
 use sha_crypt::{PasswordHasher, ShaCrypt};
 use thiserror::Error;
+use url::{Host, Url};
 
+use crate::SCHEMA_VERSION;
+use crate::catalog::{is_safe_distro_id, is_valid_flatpak_id};
 use crate::intent::{ProxyMode, SafetyMode, UserIntent, WifiSecurity};
-use crate::{SCHEMA_VERSION, catalog::is_valid_flatpak_id};
+use crate::recipe::{MAX_RECIPE_CURATED_IDS, MAX_RECIPE_FLATPAK_IDS, MAX_RECIPE_PRESET_IDS};
 
 /// Maximum number of SSH authorized public keys accepted in [`crate::IdentityConfig`].
 pub const MAX_SSH_AUTHORIZED_KEYS: usize = 16;
@@ -104,7 +107,7 @@ const RESERVED_USERNAMES: &[&str] = &[
 ];
 
 fn has_control_chars(s: &str) -> bool {
-    s.chars().any(|c| c.is_control())
+    s.chars().any(char::is_control)
 }
 
 pub fn is_valid_timezone(tz: &str) -> bool {
@@ -113,12 +116,15 @@ pub fn is_valid_timezone(tz: &str) -> bool {
 
 /// Strictly validate a single-line OpenSSH public key (`<type> <base64>[ <comment>]`).
 ///
-/// Rejects OpenSSH `authorized_keys` option prefixes (such as `command="..."`,
-/// `environment="..."`, `permitopen="..."`), multi-line payloads, control characters,
-/// and non-base64 key blobs so arbitrary options can never be injected.
+/// Checks control characters (including leading/trailing `\r`/`\n`) *before* trimming so
+/// multiline payloads can never slip past validation, rejects OpenSSH `authorized_keys` option
+/// prefixes (`command="..."`, `environment="..."`, etc.), and enforces clean base64 key blobs.
 pub fn is_valid_ssh_public_key(line: &str) -> bool {
+    if has_control_chars(line) {
+        return false;
+    }
     let trimmed = line.trim();
-    if trimmed.len() < 32 || trimmed.len() > 4096 || has_control_chars(trimmed) {
+    if trimmed.len() < 32 || trimmed.len() > 4096 {
         return false;
     }
     let Some((algo, rest)) = trimmed.split_once(' ') else {
@@ -146,21 +152,19 @@ pub fn is_valid_ssh_public_key(line: &str) -> bool {
         return false;
     }
     if let Some(comment) = comment_opt
-        && comment.chars().count() > 128
+        && (comment.chars().count() > 128 || comment.contains(['"', '\'', '`', '$', '\\', ';']))
     {
         return false;
     }
     true
 }
 
-/// Strictly validate a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
-/// including optional `user:pass@`, hostname or `[IPv6]`, and numeric port `1..=65535`.
 /// Strictly validate an HTTPS-only public Git repository URL for sandboxed read-only `~/dotfiles`
 /// cloning (e.g. `https://github.com/user/dotfiles` or `https://gitlab.com/group/dotfiles.git`).
 ///
-/// Rejects non-HTTPS schemes (`http://`, `ssh://`, `git://`, `file://`, `ext::`), embedded
-/// credentials (`user:token@`), query strings (`?`), fragments (`#`), single-label/IP local hosts,
-/// leading `-` segments (git CLI option injection), and `..` traversal.
+/// Rejects non-HTTPS schemes, embedded credentials (`user:token@`), query strings (`?`),
+/// fragments (`#`), single-label/IP local hosts, leading `-` segments (git CLI option injection),
+/// and `..` traversal.
 pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
     if u.is_empty() || u.len() > 512 || !u.starts_with("https://") || !is_safe_url(u) {
         return false;
@@ -168,24 +172,22 @@ pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
     if u.contains(['?', '#']) {
         return false;
     }
-    let rest = &u["https://".len()..];
-    let Some((authority, raw_path)) = rest.split_once('/') else {
+    let Ok(parsed) = Url::parse(u) else {
         return false;
     };
-    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
         return false;
     }
-    let host = match authority.split_once(':') {
-        Some((h, port_str)) => {
-            let Ok(port) = port_str.parse::<u16>() else {
-                return false;
-            };
-            if port == 0 {
-                return false;
-            }
-            h
-        }
-        None => authority,
+    if parsed.port() == Some(0) {
+        return false;
+    }
+    let Some(Host::Domain(host)) = parsed.host() else {
+        return false;
     };
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() < 2
@@ -196,8 +198,12 @@ pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
     {
         return false;
     }
-    let trimmed_path = raw_path.trim_end_matches('/');
-    let segs: Vec<&str> = trimmed_path.split('/').collect();
+    let raw_path = parsed.path().trim_start_matches('/').trim_end_matches('/');
+    // Also reject raw `..` segments before URL normalization could collapse them.
+    if u.contains("/../") || u.ends_with("/..") || u.contains("/./") {
+        return false;
+    }
+    let segs: Vec<&str> = raw_path.split('/').collect();
     if segs.len() < 2 || segs.len() > 8 {
         return false;
     }
@@ -214,11 +220,14 @@ pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
     })
 }
 
+/// Strictly validate a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
+/// including optional `user:pass@`, valid hostname / IPv4 / `[IPv6]`, and numeric port `1..=65535`.
 pub fn is_valid_proxy_url(u: &str) -> bool {
-    if u.len() > 1024
+    if u.is_empty()
+        || u.len() > 1024
         || !u
             .chars()
-            .all(|c| c.is_ascii_graphic() && !"\"'`$\\;|&<>(){}*!#".contains(c))
+            .all(|c| c.is_ascii_graphic() && !"\"'`$\\;|&<>(){}*!#?".contains(c))
     {
         return false;
     }
@@ -232,65 +241,39 @@ pub fn is_valid_proxy_url(u: &str) -> bool {
     if authority.is_empty() || authority.contains('/') {
         return false;
     }
-    let host_port = match authority.rsplit_once('@') {
-        Some((userinfo, hp)) => {
-            if userinfo.is_empty()
-                || userinfo.contains('@')
-                || !userinfo
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "._~%:-".contains(c))
-            {
-                return false;
-            }
-            hp
-        }
-        None => authority,
-    };
-    let (host, port_opt) = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
-            return false;
-        };
-        if ipv6.is_empty()
-            || !ipv6
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-        {
-            return false;
-        }
-        if tail.is_empty() {
-            (ipv6, None)
-        } else if let Some(p) = tail.strip_prefix(':') {
-            (ipv6, Some(p))
-        } else {
-            return false;
-        }
-    } else if let Some((h, p)) = host_port.split_once(':') {
-        if p.contains(':') {
-            return false;
-        }
-        (h, Some(p))
+    // Parse with `url::Url` (normalize socks5/socks5h to http for strict RFC 3986 host/port check).
+    let normalized = if scheme.starts_with("socks5") {
+        format!("http://{rest}")
     } else {
-        (host_port, None)
+        u.to_string()
     };
-    if host.is_empty() {
+    let Ok(parsed) = Url::parse(&normalized) else {
         return false;
-    }
-    if !host_port.starts_with('[')
-        && !host
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    };
+    if parsed.query().is_some() || parsed.fragment().is_some() || !matches!(parsed.path(), "" | "/")
     {
         return false;
     }
-    if let Some(p) = port_opt {
-        let Ok(port) = p.parse::<u16>() else {
-            return false;
-        };
-        if port == 0 {
-            return false;
-        }
+    if parsed.port() == Some(0) {
+        return false;
     }
-    true
+    // Explicit `:0` check in case `url::Url` rejected or normalized port.
+    if let Some((_, tail)) = authority.rsplit_once(':')
+        && !tail.contains(']')
+        && !tail.contains('@')
+        && tail == "0"
+    {
+        return false;
+    }
+    match parsed.host() {
+        Some(Host::Domain(d)) => {
+            !d.is_empty()
+                && d.split('.')
+                    .all(|l| !l.is_empty() && HOSTNAME_LABEL_RE.is_match(l))
+        }
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
+        None => false,
+    }
 }
 
 pub fn validate_username(username: &str) -> Result<(), ValidationError> {
@@ -330,8 +313,6 @@ pub fn is_sha512_crypt(s: &str) -> bool {
 
 /// Hash a plain-text password with salted SHA-512 crypt (`$6$...`), compatible with
 /// `/etc/shadow`, Subiquity `identity.password` and Kickstart `--iscrypted`.
-///
-/// The plain-text value is only borrowed; callers should drop it right after.
 pub fn hash_password_sha512(plain: &str) -> Result<String, ValidationError> {
     if plain.chars().count() < 4 {
         return Err(field("password", "must be at least 4 characters"));
@@ -363,8 +344,11 @@ impl UserIntent {
                 expected: SCHEMA_VERSION,
             }));
         }
-        if self.target.distro_id.trim().is_empty() {
-            push(Err(field("target.distro_id", "must not be empty")));
+        if !is_safe_distro_id(&self.target.distro_id) {
+            push(Err(field(
+                "target.distro_id",
+                format!("invalid distro id `{}`", self.target.distro_id),
+            )));
         }
 
         // Identity
@@ -499,7 +483,7 @@ impl UserIntent {
             )));
         }
 
-        // Mirrors: must be plain https/http URLs without shell metacharacters.
+        // Mirrors: must be plain https/http URLs without credentials or shell metacharacters.
         let m = &self.mirrors;
         for u in m
             .iso
@@ -523,7 +507,25 @@ impl UserIntent {
             )));
         }
 
-        // Software
+        // Software (bounded caps matching GflRecipe)
+        if self.software.preset_ids.len() > MAX_RECIPE_PRESET_IDS {
+            push(Err(field(
+                "software.preset_ids",
+                format!("must contain at most {MAX_RECIPE_PRESET_IDS} presets"),
+            )));
+        }
+        if self.software.curated_ids.len() > MAX_RECIPE_CURATED_IDS {
+            push(Err(field(
+                "software.curated_ids",
+                format!("must contain at most {MAX_RECIPE_CURATED_IDS} curated apps"),
+            )));
+        }
+        if self.software.flatpak_ids.len() > MAX_RECIPE_FLATPAK_IDS {
+            push(Err(field(
+                "software.flatpak_ids",
+                format!("must contain at most {MAX_RECIPE_FLATPAK_IDS} Flatpak apps"),
+            )));
+        }
         for id in &self.software.flatpak_ids {
             if !is_valid_flatpak_id(id) {
                 push(Err(field(
@@ -539,6 +541,7 @@ impl UserIntent {
             .chain(&self.software.preset_ids)
         {
             if id.is_empty()
+                || id.len() > 64
                 || !id
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -559,7 +562,7 @@ impl UserIntent {
         if errs.is_empty() { Ok(()) } else { Err(errs) }
     }
 
-    /// A copy safe for logs: Wi-Fi passphrase, password hash, SSH keys, and proxy credentials masked.
+    /// A copy safe for logs: Wi-Fi passphrase, password hash, SSH keys, and URL credentials masked.
     pub fn redacted(&self) -> UserIntent {
         let mut c = self.clone();
         c.identity.password_sha512 = "<redacted>".into();
@@ -571,6 +574,13 @@ impl UserIntent {
         {
             w.psk = Some("<redacted>".into());
         }
+        let redact_url = |u: &mut String| {
+            if let Some((scheme, rest)) = u.split_once("://")
+                && let Some((_, host)) = rest.rsplit_once('@')
+            {
+                *u = format!("{scheme}://<redacted>@{host}");
+            }
+        };
         for u in [
             &mut c.network.proxy.http_url,
             &mut c.network.proxy.https_url,
@@ -578,66 +588,61 @@ impl UserIntent {
         .into_iter()
         .flatten()
         {
-            if let Some((scheme, rest)) = u.split_once("://")
-                && let Some((_, host)) = rest.rsplit_once('@')
-            {
-                *u = format!("{scheme}://<redacted>@{host}");
-            }
+            redact_url(u);
+        }
+        for u in c
+            .mirrors
+            .iso
+            .iter_mut()
+            .chain(&mut c.mirrors.pkg)
+            .chain(&mut c.mirrors.rpmfusion)
+            .chain(&mut c.mirrors.flathub)
+        {
+            redact_url(u);
         }
         c
     }
 }
 
-/// http(s) URL with a non-empty host and without whitespace, fragments, quotes, glob brackets
-/// outside `[IPv6]` hosts, or shell metacharacters.
+/// Strict `http://` or `https://` URL backed by RFC 3986 `url::Url`, without credentials,
+/// fragments, whitespace, glob brackets outside `[IPv6]`, or shell metacharacters.
 pub fn is_safe_url(u: &str) -> bool {
-    let Some(rest) = u
-        .strip_prefix("https://")
-        .or_else(|| u.strip_prefix("http://"))
-    else {
-        return false;
-    };
-    if u.len() > 2048
+    if u.is_empty()
+        || u.len() > 2048
+        || !(u.starts_with("https://") || u.starts_with("http://"))
+        || u.starts_with("https:///")
+        || u.starts_with("http:///")
         || !u
             .chars()
             .all(|c| c.is_ascii_graphic() && !"\"'`$\\;|<>(){}*!#".contains(c))
     {
         return false;
     }
-    let (authority, path_and_query) = match rest.find(['/', '?']) {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
+    let Ok(parsed) = Url::parse(u) else {
+        return false;
     };
-    if authority.is_empty() || path_and_query.contains(['[', ']']) {
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port() == Some(0)
+    {
         return false;
     }
-    let host_port = authority
-        .rsplit_once('@')
-        .map(|(_, hp)| hp)
-        .unwrap_or(authority);
-    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let Some((ipv6, tail)) = after_bracket.split_once(']') else {
-            return false;
-        };
-        if ipv6.is_empty()
-            || !ipv6
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-            || !(tail.is_empty() || tail.starts_with(':'))
-        {
-            return false;
+    if parsed.path().contains(['[', ']']) || parsed.query().is_some_and(|q| q.contains(['[', ']']))
+    {
+        return false;
+    }
+    match parsed.host() {
+        Some(Host::Domain(d)) => {
+            !d.is_empty()
+                && !d.contains("..")
+                && d.split('.')
+                    .all(|l| !l.is_empty() && HOSTNAME_LABEL_RE.is_match(l))
         }
-        ipv6
-    } else {
-        if host_port.contains(['[', ']']) {
-            return false;
-        }
-        host_port
-            .split_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(host_port)
-    };
-    !host.is_empty()
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
+        None => false,
+    }
 }
 
 #[cfg(test)]
@@ -698,8 +703,14 @@ mod tests {
     fn safe_urls_and_strict_proxy_urls() {
         assert!(is_safe_url("https://mirrors.mit.edu/ubuntu"));
         assert!(is_safe_url("http://[::1]:8080/ubuntu"));
+        assert!(is_safe_url(
+            "https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64"
+        ));
         assert!(!is_safe_url("https://"));
         assert!(!is_safe_url("https:///ubuntu"));
+        assert!(!is_safe_url("https://../foo"));
+        assert!(!is_safe_url("https://evil.example:notaport/ubuntu"));
+        assert!(!is_safe_url("https://user:pass@evil.example/ubuntu"));
         assert!(!is_safe_url("https://evil.example/ubuntu#fragment"));
         assert!(!is_safe_url("https://evil.example/ubuntu[1-9]"));
         assert!(!is_safe_url("https://evil.example/$(reboot)"));
@@ -713,6 +724,8 @@ mod tests {
         assert!(is_valid_proxy_url("socks5://[::1]:1080"));
         assert!(!is_valid_proxy_url("http://127.0.0.1:99999"));
         assert!(!is_valid_proxy_url("http://127.0.0.1:0"));
+        assert!(!is_valid_proxy_url("http://[::::::]:8080"));
+        assert!(!is_valid_proxy_url("http://....:8080"));
         assert!(!is_valid_proxy_url("http://:::::@:::"));
     }
 
@@ -727,13 +740,17 @@ mod tests {
     }
 
     #[test]
-    fn ssh_public_keys_accept_standard_types_and_reject_option_injection() {
+    fn ssh_public_keys_accept_standard_types_and_reject_option_or_newline_injection() {
         let ed25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl dev@workstation";
         let ecdsa = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBAAAAAAAAAAAAAAAAAAAAA==";
         let sk = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl yubikey";
         assert!(is_valid_ssh_public_key(ed25519));
         assert!(is_valid_ssh_public_key(ecdsa));
         assert!(is_valid_ssh_public_key(sk));
+
+        // Leading/trailing newlines must be rejected before trimming.
+        assert!(!is_valid_ssh_public_key(&format!("\n{ed25519}\n")));
+        assert!(!is_valid_ssh_public_key(&format!("{ed25519}\r")));
 
         // Reject authorized_keys command="..." options, multiline payloads, and bogus base64
         assert!(!is_valid_ssh_public_key(

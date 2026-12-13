@@ -2,13 +2,9 @@
 //!
 //! Translates a validated [`UserIntent`] into a distro-agnostic [`GeneratedPayload`]:
 //! unattended-install manifests (Subiquity autoinstall / Anaconda Kickstart), an
-//! English GRUB menu description, shared two-stage provisioning scripts, and
-//! **Linux To Go** (`GFLSEED`) portable SSD workstation first-boot seeds.
-//!
-//! Architecture:
-//! - **Static scripts** (`assets/*.sh`) contain all logic and are checked with `bash -n`.
-//! - A generated **`gfl.env`** carries every user-specific value, safely shell-quoted.
-//! - Each adapter only decides *how to deliver* those files into the target system.
+//! English GRUB menu description, typed JSON provisioning plans (`0644 plan-meta.json` +
+//! `0600 plan-secrets.json`) executed by the embedded static pure-Rust `gfl-agent` binary,
+//! and **Linux To Go** (`GFLSEED`) portable SSD workstation first-boot seeds.
 
 pub mod context;
 pub mod fedora;
@@ -16,7 +12,6 @@ pub mod fedora_atomic;
 pub mod grub;
 pub mod nm;
 pub mod receipt;
-pub mod shell;
 pub mod togo;
 pub mod ubuntu;
 
@@ -27,7 +22,7 @@ use gfl_schema::{
 };
 use thiserror::Error;
 
-pub use context::{InstalledFile, ProvisionContext};
+pub use context::{GFL_AGENT_BIN, GFL_AGENT_PATH, InstalledFile, ProvisionContext};
 pub use togo::generate_togo_seed_files;
 
 #[derive(Debug, Error)]

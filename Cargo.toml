@@ -13,23 +13,32 @@ rust-version = "1.88"
 [workspace.dependencies]
 # Internal crates
 gfl-schema = { path = "crates/gfl-schema" }
+gfl-http = { path = "crates/gfl-http" }
 gfl-mirror = { path = "crates/gfl-mirror" }
 gfl-catalog = { path = "crates/gfl-catalog" }
 gfl-download = { path = "crates/gfl-download" }
 gfl-adapter = { path = "crates/gfl-adapter" }
 gfl-usb = { path = "crates/gfl-usb" }
-gfl-platform-win = { path = "crates/gfl-platform-win" }
+gfl-platform = { path = "crates/gfl-platform" }
+gfl-engine = { path = "crates/gfl-engine" }
 gfl-testkit = { path = "crates/gfl-testkit" }
 
-# Serialization
+# Serialization & Encoding
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
+base64 = "0.22"
+url = "2"
 
 # Async + HTTP (rustls only: no OpenSSL dependency on Windows or Linux CI)
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "fs", "io-util", "net", "sync"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "socks"] }
+
+# Compression & QR (pure Rust, zero C dependencies)
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+qrcode = { version = "0.14", default-features = false }
 
 # Crypto / integrity
 sha2 = "0.10"
@@ -38,6 +47,10 @@ sha-crypt = { version = "0.6", default-features = false, features = ["alloc", "p
 getrandom = "0.3"
 minisign-verify = "0.3"
 crc32fast = "1"
+
+# Platform native bindings (Linux D-Bus / macOS plist)
+zbus = { version = "5", default-features = false, features = ["tokio", "blocking-api"] }
+plist = "1"
 
 # Storage formats (pure Rust, no external binaries)
 hadris-iso = "2.5"
@@ -55,3 +68,11 @@ regex = "1"
 tempfile = "3"
 gpt = "4.1"
 minisign = "0.11"
+
+[profile.release-agent]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

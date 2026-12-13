@@ -251,18 +251,6 @@ export const jaJP: Dictionary = {
       "既存のレシピに追記せず、このISOの自動インストール設定を置き換える",
     ventoyArchiveIsoTip:
       "コピーされた公式ISOは Ventoy ドライブ内の /ISO/ フォルダに整理されます。",
-    webVentoyZipTitle:
-      "Linux / macOS / 既存の Ventoy USB をお持ちですか？解凍するだけの Ventoy バンドル (.zip)",
-    webVentoyZipBody:
-      "すでに Ventoy USB をお持ちの場合は、下で Linux ユーザー名とパスワードを入力するとブラウザ上で直接 GoForLinux-Ventoy-Bundle.zip を作成できます。",
-    webVentoyUsernamePlaceholder: "Linux ユーザー名 (例: alex)",
-    webVentoyPasswordPlaceholder:
-      "ログインパスワード (4文字以上)",
-    webVentoyDownloadBtn: "GoForLinux-Ventoy-Bundle.zip を生成・ダウンロード",
-    webVentoyBuildingBtn: "ハッシュ化 ($6$) ＆ ZIP作成中…",
-    webVentoyReadyPrefix: "ダウンロード完了:",
-    webVentoyUnzipHint:
-      "Ventoy USB のルートに解凍し、未改変の公式 ISO を /ISO/（またはルート）に配置してください。",
     nativeSteamRecommendedBadge: "NTFS共有＆Proton推奨",
     webDownloadGuideNote:
       "GoForLinux デスクトップアプリを起動後、「レシピ共有 -> クリップボードから貼り付け」（または上の「アプリ導入済み？直接開く」）をクリックすると設定が即座に読み込まれます。",
@@ -729,5 +717,55 @@ export const jaJP: Dictionary = {
     tabFiles: "追加ファイルツリー",
     rendering: "プレビューを生成中...",
     close: "プレビューを閉じる",
+  },
+  studio: {
+    webSteps: {
+      system: "OS・地域",
+      apps: "ソフトウェア",
+      flash: "共有・引き継ぎ",
+    },
+    webRegionLabel: "地域とミラー優先設定",
+    webRecipeQrTitle: "レシピ QR コードをスキャン",
+    webRecipeQrSubtitle:
+      "機密情報は一切含まれません — 別端末へ送信するか、GoForLinux デスクトップアプリで直接開けます。",
+    modeSelectorTitle: "どの起動メディアを作成しますか？",
+    modeSelectorSubtitle:
+      "用途を先に選ぶことで、安全チェック・取得イメージ・ディスク案内が自動で最適化されます。",
+    modeCards: {
+      usb_uefi: {
+        title: "UEFI USB インストーラ",
+        desc: "Secure Boot 署名を維持した USB 起動ディスク。Windows 共存またはクリーン導入に対応。",
+      },
+      linux_to_go: {
+        title: "Linux To Go SSD",
+        desc: "USB 3.2 / NVMe 外付け SSD に完結型 Linux を構築。PC 内蔵ドライブには一切触れません。",
+      },
+      ventoy_bundle: {
+        title: "Ventoy マルチ ISO",
+        desc: "既存の Ventoy USB に自動設定レシピを追加し、他 ISO と共存させます。",
+      },
+      vm_seed: {
+        title: "VM シード ISO",
+        desc: "QEMU・VMware・VirtualBox・Proxmox 向けの CIDATA / OEMDRV 自動設定 ISO。",
+      },
+    },
+    devDrawerTitle: "開発者＆高度な設定",
+    devDrawerSubtitle:
+      "開発ツールチェーン、Podman / Docker コンテナ実行環境、サンドボックス HTTPS Dotfiles。",
+    emptySearchTitle: "条件に一致するアプリが見つかりませんでした。",
+    emptySearchReset: "検索とフィルタをクリア",
+    badges: {
+      deb: "DEB",
+      rpm: "RPM",
+      flatpak: "Flatpak",
+      pre_baked: "事前統合",
+      native: "ネイティブ",
+    },
+    resetModalTitle: "保存済みの設定をリセットしますか？",
+    resetModalBody:
+      "ディストリビューション、地域、アプリ選択、未保存フォームが初期値へ戻ります。ダウンロード済みの ISO キャッシュは削除されません。",
+    resetModalConfirm: "設定をリセット",
+    errorBoundaryTitle: "ワークベンチの表示中にエラーが発生しました",
+    errorBoundaryReload: "画面をリセットして復旧",
   },
 };

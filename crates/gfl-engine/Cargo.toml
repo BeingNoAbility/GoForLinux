@@ -1,0 +1,28 @@
+[package]
+name = "gfl-engine"
+description = "Shared headless orchestration engine for GoForLinux CLI and Desktop (downloads, offline cache, pure-Rust USB/To-Go flashing & restore, Ventoy, catalog health, and recipe resolution)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gfl-schema.workspace = true
+gfl-http.workspace = true
+gfl-mirror.workspace = true
+gfl-catalog.workspace = true
+gfl-download.workspace = true
+gfl-adapter.workspace = true
+gfl-usb.workspace = true
+gfl-platform.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

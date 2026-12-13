@@ -107,7 +107,7 @@ export function PanelNetwork() {
                 <button
                   type="button"
                   onClick={handleClearWifi}
-                  className="h-8 px-2.5 rounded-md bg-surface-3 hover:bg-[#1a1d24] border border-white/[0.08] text-xs text-zinc-300 transition cursor-pointer"
+                  className="h-8 px-2.5 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.08] text-xs text-zinc-300 transition cursor-pointer"
                 >
                   {t.step2.clearWifi}
                 </button>
@@ -285,7 +285,7 @@ export function PanelNetwork() {
               type="button"
               onClick={() => void triggerSpeedtest()}
               disabled={speedtesting}
-              className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1e26] border border-white/[0.1] inline-flex items-center gap-1.5 text-xs font-medium text-zinc-200 transition cursor-pointer"
+              className="h-8 px-3 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.1] inline-flex items-center gap-1.5 text-xs font-medium text-zinc-200 transition cursor-pointer"
             >
               <RefreshCw
                 className={`w-3.5 h-3.5 text-emerald-400 ${

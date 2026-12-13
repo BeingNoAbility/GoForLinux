@@ -1,13 +1,17 @@
 name: Build Linux To Go Golden Portable Images
 
 on:
+  schedule:
+    # Monthly security & kernel refresh on the 1st of each month at 05:00 UTC.
+    - cron: "0 5 1 * *"
   push:
     branches: [main]
     paths:
       - ".github/workflows/build-togo-images.yml"
       - "scripts/build-togo-image.sh"
+      - "crates/gfl-agent/**"
       - "crates/gfl-adapter/assets/gfl-togo-early.service"
-      - "crates/gfl-adapter/assets/gfl-togo-init.sh"
+      - "crates/gfl-adapter/assets/gfl-firstboot.service"
   workflow_dispatch:
     inputs:
       distro:
@@ -37,15 +41,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-gfl-agent:
+    name: Build Static Linux x86_64 musl `gfl-agent`
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build static PIE musl `gfl-agent` binary
+        run: |
+          cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+          file target/x86_64-unknown-linux-musl/release-agent/gfl-agent | grep -qiE "statically linked|static-pie linked"
+
+      - name: Upload static `gfl-agent` artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: gfl-agent-linux-musl
+          path: target/x86_64-unknown-linux-musl/release-agent/gfl-agent
+          if-no-files-found: error
+
   build-togo-golden:
     name: Reproducible `.raw.zst` Linux To Go Builder (${{ matrix.distro }})
+    needs: [build-gfl-agent]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         distro: >-
           ${{
-            ((github.event_name == 'push' || github.event.inputs.distro == 'all') && fromJSON('["ubuntu-26.04-lts-desktop","fedora-kde-45","bazzite-kde","bazzite-nvidia"]')) ||
+            ((github.event_name == 'push' || github.event_name == 'schedule' || github.event.inputs.distro == 'all') && fromJSON('["ubuntu-26.04-lts-desktop","fedora-kde-45","bazzite-kde","bazzite-nvidia"]')) ||
             (github.event.inputs.distro == 'fedora-kde-45' && fromJSON('["fedora-kde-45"]')) ||
             (github.event.inputs.distro == 'bazzite-kde' && fromJSON('["bazzite-kde"]')) ||
             (github.event.inputs.distro == 'bazzite-nvidia' && fromJSON('["bazzite-nvidia"]')) ||
@@ -54,8 +85,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Download prebuilt static `gfl-agent`
+        uses: actions/download-artifact@v8
+        with:
+          name: gfl-agent-linux-musl
+          path: gfl-agent-bin
+
       - name: Free runner disk headroom & install image build tools
         run: |
+          chmod +x "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
           sudo rm -rf \
             /usr/share/dotnet \
             /usr/local/lib/android \
@@ -79,6 +117,7 @@ jobs:
           chmod +x scripts/build-togo-image.sh
           if ! sudo ./scripts/build-togo-image.sh \
             --distro "$TARGET_DISTRO" \
+            --agent-bin "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent" \
             --out ./dist-togo \
             --split-for-github-release 2>&1 | tee "$RUNNER_TEMP/build-togo.log"; then
             SUMMARY=$(tail -n 35 "$RUNNER_TEMP/build-togo.log" | tr '\r\n' '  ')
@@ -88,21 +127,21 @@ jobs:
           ls -lh ./dist-togo
 
       - name: Attest SLSA build provenance for `.raw.zst` image & parts
-        if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
+        if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
           subject-checksums: ./dist-togo/SHA256SUMS
 
       - name: Upload `.raw.zst` (or `<=1900 MiB` `.partNN` chunks) & checksum sidecar to `togo-images-v1`
-        if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
+        if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="togo-images-v1"
-          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
+          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off + static Rust gfl-agent). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --repo "$REPO" \
@@ -152,7 +191,7 @@ jobs:
   finalize-togo-checksums:
     name: Merge & Publish Unified `SHA256SUMS`
     needs: [build-togo-golden]
-    if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
+    if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Merge per-distro `.sha256` sidecars into `SHA256SUMS`
@@ -162,7 +201,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="togo-images-v1"
-          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
+          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off + static Rust gfl-agent). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
           gh release edit "$TAG" --repo "$REPO" --notes "$NOTES" >/dev/null 2>&1 || true
 
           WORK="$(mktemp -d)"

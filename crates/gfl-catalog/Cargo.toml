@@ -7,8 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+gfl-http.workspace = true
 gfl-schema.workspace = true
-futures.workspace = true
 getrandom.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -19,7 +19,6 @@ tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-gfl-adapter.workspace = true
 gfl-testkit.workspace = true
 minisign.workspace = true
 tempfile.workspace = true

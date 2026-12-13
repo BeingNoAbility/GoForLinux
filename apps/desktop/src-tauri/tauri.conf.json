@@ -6,13 +6,13 @@
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "npm run build:desktop",
     "frontendDist": "../web/dist"
   },
   "app": {
     "windows": [
       {
-        "title": "GoForLinux — Pre-Configured Linux USB & VM Wizard",
+        "title": "GoForLinux — Pre-Configured Linux Installer & Portable SSD Studio",
         "width": 1080,
         "height": 740,
         "minWidth": 920,

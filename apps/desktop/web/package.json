@@ -4,27 +4,38 @@
   "version": "0.4.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --port 1420 --strictPort",
+    "dev": "VITE_APP_MODE=desktop vite --port 1420 --strictPort",
+    "dev:web": "VITE_APP_MODE=web vite --port 1420 --strictPort",
     "typecheck": "tsc --noEmit",
-    "test": "node ../scripts/run-web-tests.mjs",
-    "prebuild": "node ../scripts/ensure-icons.mjs",
-    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "npm run build:desktop",
+    "build:desktop": "VITE_APP_MODE=desktop tsc --noEmit && VITE_APP_MODE=desktop vite build",
+    "build:web": "VITE_APP_MODE=web tsc --noEmit && VITE_APP_MODE=web vite build",
     "preview": "vite preview --port 1420"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",
     "@tauri-apps/plugin-dialog": "2.9.0",
     "lucide-react": "0.511.0",
+    "qrcode-generator": "^2.0.4",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "zustand": "^5.0.12"
   },
   "devDependencies": {
     "@tailwindcss/vite": "4.3.5",
+    "@testing-library/jest-dom": "^6.9.1",
+    "@testing-library/react": "^16.3.2",
+    "@testing-library/user-event": "^14.6.1",
+    "@types/qrcode-generator": "^1.4.7",
     "@types/react": "19.3.3",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "4.7.0",
+    "jsdom": "^29.0.2",
     "tailwindcss": "4.3.5",
     "typescript": "5.9.3",
-    "vite": "6.4.6"
+    "vite": "6.4.6",
+    "vitest": "^4.1.4"
   }
 }

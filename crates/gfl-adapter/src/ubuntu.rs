@@ -1,15 +1,17 @@
-//! Ubuntu Desktop adapter (Subiquity autoinstall via cloud-init NoCloud).
+//! Ubuntu Desktop adapter (Subiquity autoinstall via cloud-init NoCloud + `gfl-agent`).
 
 use std::collections::BTreeMap;
 
-use base64_lite::encode as b64;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64_STD;
 use gfl_schema::{
     BootEntry, BootEntryKind, BootMenu, DistroSpec, GeneratedPayload, OverlayFile, ProxyMode,
     RemoteCatalog, SafetyMode, UserIntent, VOLUME_LABEL,
 };
 use serde_json::{Value, json};
 
-use crate::context::{InstalledFile, LIB_DIR, ProvisionContext};
+use crate::context::{GFL_AGENT_PATH, InstalledFile, ProvisionContext};
+use crate::fedora::build_ventoy_agent_only_targz;
 use crate::{AdapterError, DistroAdapter};
 
 pub struct UbuntuSubiquityAdapter;
@@ -19,19 +21,20 @@ pub const SEED_WIPE_DIR: &str = "gfl/seed-wipe";
 pub const PAYLOAD_DIR: &str = "gfl/payload";
 pub const VM_PAYLOAD_DIR: &str = "gfl-payload";
 
-/// How provisioning files (`gfl.env`, scripts, `nmconnection`) reach `/target`.
+/// How provisioning files (`plan-meta.json`, `plan-secrets.json`, `gfl-agent`, `nmconnection`)
+/// reach `/target`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryMode {
     /// Stage files on the boot/seed medium (`gfl/payload/*` or `CIDATA` `gfl-payload/*`) and
     /// copy them with `install -D -m` during `late-commands` so zero secrets or base64 blobs
     /// ever land in `user-data` or `/var/log/installer/subiquity-server-debug.log`.
     StagedPayload,
-    /// Self-contained fallback used exclusively for Ventoy `auto_install` YAML templates,
-    /// where `/cdrom` mounts the untouched official ISO without our `gfl/payload` tree.
+    /// Ventoy `auto_install` YAML template paired with a Ventoy `injection` archive delivering
+    /// `/usr/local/bin/gfl-agent`, while small config files are embedded via base64.
     EmbeddedForVentoy,
 }
 
-/// Deterministic staged filename (`00-gfl.env`, `06-goforlinux-wifi.nmconnection`, ...).
+/// Deterministic staged filename (`00-plan-meta.json`, `01-plan-secrets.json`, ...).
 pub fn staged_payload_filename(idx: usize, f: &InstalledFile) -> String {
     let basename = f.path.rsplit_once('/').map(|(_, b)| b).unwrap_or(&f.path);
     format!("{idx:02}-{basename}")
@@ -43,19 +46,19 @@ fn url_has_credentials(url: &str) -> bool {
     authority.contains('@')
 }
 
-/// Self-contained `late-commands` fallback for Ventoy (`set +x` suppresses xtrace noise).
+/// Self-contained `late-commands` fallback for small Ventoy config files (`set +x` suppresses xtrace).
 fn write_embedded_file_command(f: &InstalledFile) -> String {
     format!(
         "sh -c 'set +x; mkdir -p \"${{GFL_TARGET_PREFIX:-}}/target{dir}\" && printf %s {data} | base64 -d > \"${{GFL_TARGET_PREFIX:-}}/target{path}\" && chmod {mode:o} \"${{GFL_TARGET_PREFIX:-}}/target{path}\"'",
         dir = f.dir(),
-        data = b64(&f.contents),
+        data = B64_STD.encode(&f.contents),
         path = f.path,
         mode = f.mode
     )
 }
 
-/// Secret-free `late-commands` script copying staged files from `/cdrom/gfl/payload` or a
-/// read-only temporary mount of `CIDATA` / `GOFORLINUX` / `GFLBOOT` (`/run/gfl-cidata`).
+/// Secret-free `late-commands` script copying staged files (including static `gfl-agent`) from
+/// `/cdrom/gfl/payload` or a read-only temporary mount of `CIDATA` / `GOFORLINUX` / `GFLBOOT`.
 fn staged_payload_late_command(files: &[InstalledFile]) -> String {
     let mut script = String::from(
         r#"set -eu
@@ -118,230 +121,50 @@ trap cleanup EXIT
     script
 }
 
-/// `early-commands` single-internal-disk guard for `FullWipeUnattended`:
-/// pins `storage.layout.match.path = /dev/<DISK>` when and only when exactly 1 qualifying
-/// non-USB, non-external, writable >= 8 GiB internal disk exists; otherwise strips `storage`
-/// and enables `interactive-sections: [storage]` so multi-disk PCs never wipe a secondary drive.
-fn storage_guard_early_command() -> String {
-    String::from(
+/// Thin POSIX `early-commands` bootstrapper that locates our static `gfl-agent` binary and runs
+/// `gfl-agent storage-guard --mode ubuntu-autoinstall`. Fails closed if `gfl-agent` is missing!
+fn storage_guard_early_command(agent_staged_name: &str) -> String {
+    format!(
         r#"set -eu
-sys_block="${GFL_SYS_BLOCK_DIR:-/sys/block}"
-sys_class_block="${GFL_SYS_CLASS_BLOCK_DIR:-/sys/class/block}"
-mounts_file="${GFL_PROCMOUNTS:-/proc/mounts}"
-by_label="${GFL_BY_LABEL_DIR:-/dev/disk/by-label}"
-log_file="${GFL_STORAGE_GUARD_LOG:-/var/log/goforlinux-storage-guard.log}"
-mkdir -p "$(dirname "$log_file")"
-log() {
-  printf '%s [goforlinux-storage-guard] %s\n' "$(date '+%F %T')" "$*" >>"$log_file" 2>/dev/null || true
-}
-excluded_devs=" "
-add_excluded_dev() {
-  raw_dev=$1
-  [ -n "$raw_dev" ] || return 0
-  resolved=""
-  case "$raw_dev" in
-    /*) resolved=$(readlink -f "$raw_dev" 2>/dev/null || true) ;;
-  esac
-  if [ -n "$resolved" ]; then
-    b=${resolved##*/}
-  else
-    b=${raw_dev##*/}
-  fi
-  [ -n "$b" ] || return 0
-  case "$excluded_devs" in
-    *" $b "*) ;;
-    *) excluded_devs="$excluded_devs$b " ;;
-  esac
-}
-if [ -r "$mounts_file" ]; then
-  while read -r dev mp _rest; do
-    case "$mp" in
-      /cdrom|/cdrom/*|/isodevice|/isodevice/*|/run/initramfs/live|/run/initramfs/live/*|/run/install/repo|/run/install/repo/*|/run/install/source|/run/install/source/*|/media/*)
-        case "$dev" in
-          /dev/*|/*) add_excluded_dev "$dev" ;;
-        esac
-        ;;
-    esac
-  done <"$mounts_file"
-fi
-for lbl in GOFORLINUX GFLBOOT GFLCACHE CIDATA cidata OEMDRV oemdrv VENTOY Ventoy VTOYEFI vtoyefi; do
-  if [ -e "$by_label/$lbl" ] || [ -L "$by_label/$lbl" ]; then
-    add_excluded_dev "$by_label/$lbl"
+agent=""
+mnt="/run/gfl-guard-src"
+cleanup_mnt=""
+for cand in "{GFL_AGENT_PATH}" "/cdrom/{PAYLOAD_DIR}/{agent_staged_name}" "/cdrom/{VM_PAYLOAD_DIR}/{agent_staged_name}"; do
+  if [ -f "$cand" ]; then
+    agent="$cand"
+    break
   fi
 done
-if { [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] || [ "${GFL_TEST_ENABLE_LSBLK:-0}" = 1 ]; } && command -v lsblk >/dev/null 2>&1; then
-  while IFS= read -r kvline; do
-    [ -n "$kvline" ] || continue
-    name=$(printf ' %s\n' "$kvline" | sed -n 's/.* NAME="\([^"]*\)".*/\1/p')
-    pkname=$(printf ' %s\n' "$kvline" | sed -n 's/.* PKNAME="\([^"]*\)".*/\1/p')
-    label=$(printf ' %s\n' "$kvline" | sed -n 's/.* LABEL="\([^"]*\)".*/\1/p')
-    ulbl=$(printf '%s' "${label:-}" | tr '[:lower:]' '[:upper:]')
-    case "$ulbl" in
-      GOFORLINUX|GFLBOOT|GFLCACHE|CIDATA|OEMDRV|VENTOY|VTOYEFI)
-        [ -n "$name" ] && add_excluded_dev "$name"
-        [ -n "$pkname" ] && add_excluded_dev "$pkname"
-        ;;
-    esac
-  done <<EOF_LSBLK
-$(lsblk -Ppo NAME,PKNAME,LABEL 2>/dev/null || true)
-EOF_LSBLK
-fi
-for loop_dir in "$sys_block"/loop* "$sys_class_block"/loop*; do
-  [ -r "$loop_dir/loop/backing_file" ] || continue
-  loop_name=${loop_dir##*/}
-  case "$excluded_devs" in
-    *" $loop_name "*) ;;
-    *) continue ;;
-  esac
-  bf=$(cat "$loop_dir/loop/backing_file" 2>/dev/null || true)
-  if [ -n "$bf" ] && [ -r "$mounts_file" ]; then
-    best_mp=""
-    best_dev=""
-    while read -r mdev mmp _mrest; do
-      [ "$mmp" = "/" ] && continue
-      case "$mdev" in
-        /*) ;;
-        *) continue ;;
-      esac
-      case "$bf" in
-        "$mmp"|"$mmp"/*)
-          if [ "${#mmp}" -gt "${#best_mp}" ]; then
-            best_mp="$mmp"
-            best_dev="$mdev"
-          fi
-          ;;
-      esac
-    done <"$mounts_file"
-    [ -n "$best_dev" ] && add_excluded_dev "$best_dev"
-  fi
-done
-pass=0
-while [ "$pass" -lt 4 ]; do
-  pass=$((pass + 1))
-  for ex in $excluded_devs; do
-    for sdir in "$sys_class_block/$ex/slaves" "$sys_block/$ex/slaves"; do
-      [ -d "$sdir" ] || continue
-      for slave in "$sdir"/*; do
-        [ -e "$slave" ] || continue
-        add_excluded_dev "${slave##*/}"
+if [ -z "$agent" ]; then
+  for lbl in CIDATA cidata GOFORLINUX GFLBOOT; do
+    dev="/dev/disk/by-label/$lbl"
+    [ -b "$dev" ] || continue
+    mkdir -p "$mnt"
+    if mount -o ro,nosuid,nodev,noexec "$dev" "$mnt" 2>/dev/null; then
+      for rel in "{PAYLOAD_DIR}/{agent_staged_name}" "{VM_PAYLOAD_DIR}/{agent_staged_name}"; do
+        if [ -f "$mnt/$rel" ]; then
+          cp -f "$mnt/$rel" /tmp/gfl-agent
+          chmod 0755 /tmp/gfl-agent
+          agent="/tmp/gfl-agent"
+          break
+        fi
       done
-    done
-  done
-done
-is_excluded_disk() {
-  disk=$1
-  for ex in $excluded_devs; do
-    if [ "$ex" = "$disk" ] || [ -d "$sys_block/$disk/$ex" ]; then
-      return 0
+      umount "$mnt" 2>/dev/null || true
+      [ -n "$agent" ] && break
     fi
   done
-  return 1
-}
-candidates=""
-count=0
-for entry in "$sys_block"/*; do
-  [ -e "$entry" ] || continue
-  d=${entry##*/}
-  case "$d" in
-    loop*|ram*|zram*|sr*|fd*|dm-*|md*|mtdblock*|mmcblk*boot*|mmcblk*rpmb*|nbd*|zd*)
-      continue
-      ;;
-  esac
-  if is_excluded_disk "$d"; then
-    log "skip $d: backs installer or seed medium"
-    continue
+fi
+if [ -n "$agent" ]; then
+  if [ "$agent" != "/tmp/gfl-agent" ] && [ ! -x "$agent" ]; then
+    cp -f "$agent" /tmp/gfl-agent
+    chmod 0755 /tmp/gfl-agent
+    agent="/tmp/gfl-agent"
   fi
-  ro=$(cat "$entry/ro" 2>/dev/null || echo 0)
-  if [ "$ro" = "1" ]; then
-    log "skip $d: read-only"
-    continue
-  fi
-  dev_link=$(readlink -f "$entry/device" 2>/dev/null || readlink -f "$entry" 2>/dev/null || true)
-  case "$dev_link" in
-    */usb*)
-      log "skip $d: USB sysfs transport ($dev_link)"
-      continue
-      ;;
-  esac
-  if [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && [ -b "/dev/$d" ] && command -v udevadm >/dev/null 2>&1; then
-    if udevadm info --query=property --name="/dev/$d" 2>/dev/null | grep -q '^ID_BUS=usb$'; then
-      log "skip $d: udev ID_BUS=usb"
-      continue
-    fi
-  fi
-  rem=$(cat "$entry/removable" 2>/dev/null || echo 0)
-  if [ "$rem" = "1" ]; then
-    case "$d" in
-      mmcblk*|sr*|fd*)
-        log "skip $d: removable external media (removable=1)"
-        continue
-        ;;
-      *)
-        log "note $d: non-USB internal disk reports removable=1 (AHCI hot-plug); counting as internal disk"
-        ;;
-    esac
-  fi
-  sectors=$(cat "$entry/size" 2>/dev/null || echo 0)
-  case "$sectors" in
-    ''|*[!0-9]*) sectors=0 ;;
-  esac
-  if [ "$sectors" -lt 16777216 ]; then
-    log "skip $d: smaller than 8 GiB ($sectors sectors)"
-    continue
-  fi
-  candidates="${candidates:+$candidates }$d"
-  count=$((count + 1))
-done
-log "qualifying internal disks ($count): ${candidates:-none}"
-# shellcheck disable=SC2086
-python3 - $candidates <<'PY'
-import os, sys, yaml
-
-autoinstall_path = os.environ.get("GFL_AUTOINSTALL_PATH", "/autoinstall.yaml")
-log_path = os.environ.get("GFL_STORAGE_GUARD_LOG", "/var/log/goforlinux-storage-guard.log")
-disks = [d for d in sys.argv[1:] if d]
-
-with open(autoinstall_path, "r", encoding="utf-8") as fh:
-    doc = yaml.safe_load(fh) or {}
-
-target = doc["autoinstall"] if isinstance(doc.get("autoinstall"), dict) else doc
-
-if len(disks) == 1:
-    disk_path = f"/dev/{disks[0]}"
-    target["storage"] = {
-        "layout": {
-            "name": "direct",
-            "match": {"path": disk_path},
-        }
-    }
-    sections = target.get("interactive-sections")
-    if isinstance(sections, list):
-        sections = [s for s in sections if s != "storage"]
-        if sections:
-            target["interactive-sections"] = sections
-        else:
-            target.pop("interactive-sections", None)
-    msg = f"selected single internal disk {disk_path} for unattended wipe\n"
-else:
-    target.pop("storage", None)
-    sections = target.get("interactive-sections")
-    if not isinstance(sections, list):
-        sections = []
-    if "storage" not in sections:
-        sections.append("storage")
-    target["interactive-sections"] = sections
-    msg = (
-        f"falling back to interactive storage selection: found {len(disks)} "
-        f"qualifying internal disk(s) ({', '.join(disks) if disks else 'none'})\n"
-    )
-
-with open(autoinstall_path, "w", encoding="utf-8") as fh:
-    yaml.safe_dump(doc, fh, sort_keys=False)
-
-with open(log_path, "a", encoding="utf-8") as lfh:
-    lfh.write(msg)
-PY
-"#,
+  exec "$agent" storage-guard --mode ubuntu-autoinstall --autoinstall-path "${{GFL_AUTOINSTALL_PATH:-/autoinstall.yaml}}"
+fi
+echo "GoForLinux: gfl-agent missing; refusing blind unattended wipe" >&2
+exit 1
+"#
     )
 }
 
@@ -368,11 +191,26 @@ pub fn render_user_data_with_mode(
         keyboard["variant"] = json!(v);
     }
 
-    let installed = ctx.installed_files();
+    let full_installed = ctx.installed_files();
+    let agent_staged = full_installed
+        .iter()
+        .enumerate()
+        .find(|(_, f)| f.path == GFL_AGENT_PATH)
+        .map(|(idx, f)| staged_payload_filename(idx, f))
+        .unwrap_or_else(|| "09-gfl-agent".to_string());
+
     let mut late: Vec<String> = match mode {
-        DeliveryMode::StagedPayload => vec![staged_payload_late_command(&installed)],
+        DeliveryMode::StagedPayload => vec![staged_payload_late_command(&full_installed)],
         DeliveryMode::EmbeddedForVentoy => {
-            installed.iter().map(write_embedded_file_command).collect()
+            let mut cmds: Vec<String> = ctx
+                .installed_config_files()
+                .iter()
+                .map(write_embedded_file_command)
+                .collect();
+            cmds.push(format!(
+                "sh -ec 'install -D -m 0755 {GFL_AGENT_PATH} \"${{GFL_TARGET_PREFIX:-}}/target{GFL_AGENT_PATH}\"'"
+            ));
+            cmds
         }
     };
     late.push(
@@ -380,10 +218,10 @@ pub fn render_user_data_with_mode(
             .to_string(),
     );
     late.push(format!(
-        "curtin in-target --target=/target -- /usr/bin/bash {LIB_DIR}/provision.sh install || true"
+        "curtin in-target --target=/target -- {GFL_AGENT_PATH} apply --stage install || true"
     ));
     late.push(format!(
-        "curtin in-target --target=/target -- /usr/bin/bash {LIB_DIR}/provision.sh register-firstboot || true"
+        "curtin in-target --target=/target -- {GFL_AGENT_PATH} apply --stage register-firstboot || true"
     ));
     late.push(
         "sh -ec 'umount /target/run/gfl-offline-cache 2>/dev/null || true; rmdir /target/run/gfl-offline-cache 2>/dev/null || true' || true"
@@ -392,7 +230,6 @@ pub fn render_user_data_with_mode(
 
     let mut ai = json!({
         "version": 1,
-        // Never let the installer update itself over the network (a classic hang).
         "refresh-installer": { "update": false },
         "locale": i.localization.locale,
         "timezone": i.localization.timezone,
@@ -404,19 +241,13 @@ pub fn render_user_data_with_mode(
             "password": i.identity.password_sha512,
         },
         "apt": {
-            // Skip the slow GeoIP lookup: the Windows-side speed test already chose a mirror.
             "geoip": false,
             "preserve_sources_list": false,
-            // Install from the ISO alone if the mirror is unreachable.
             "fallback": "offline-install",
             "primary": [{ "arches": ["default"], "uri": primary }],
             "security": [{ "arches": ["default"], "uri": primary }],
-            // No security-pocket upgrades *during* install (they are applied afterwards by
-            // the normal updater); stage 1 rewrites sources.list with all pockets.
             "disable_suites": ["security"],
         },
-        // Drivers, OEM metapackages, and codecs are handled by GoForLinux with lspci
-        // detection + bounded mirror fallback so Subiquity never stalls online.
         "drivers": { "install": false },
         "oem": { "install": false },
         "codecs": { "install": false },
@@ -426,17 +257,14 @@ pub fn render_user_data_with_mode(
     });
 
     if wipe {
-        ai["early-commands"] = json!([storage_guard_early_command()]);
+        ai["early-commands"] = json!([storage_guard_early_command(&agent_staged)]);
         ai["storage"] = json!({ "layout": { "name": "direct" } });
     } else {
-        // Everything is automatic except the disk-selection screen.
         ai["interactive-sections"] = json!(["storage"]);
     }
 
     // Never leak authenticated proxy URLs (`user:pass@host`) or `socks5://` / `socks5h://` URLs
-    // into `autoinstall.proxy` in ANY mode (Subiquity logs `autoinstall.proxy` in world-readable
-    // `/var/log/installer/` and curtin only supports unauthenticated `http(s)://` proxies).
-    // Stage 1 installs authenticated / SOCKS5 proxies from `0600` `gfl.env` into `0600` APT drop-ins.
+    // into `autoinstall.proxy` (Subiquity logs it world-readably; `gfl-agent` configures 0600 APT proxy).
     if i.network.proxy.mode == ProxyMode::Manual
         && let Some(p) = i
             .network
@@ -558,8 +386,6 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             entries,
         };
 
-        // VM seed (CIDATA): pairs with the untouched official ISO in any hypervisor,
-        // staging all `InstalledFile`s under `gfl-payload/` to keep `user-data` secret-free.
         let vm_ud = wipe_ud.unwrap_or(safe_ud);
         let mut vm_seed_files = vec![
             OverlayFile::text("user-data", vm_ud),
@@ -573,12 +399,16 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ));
         }
 
-        // Ventoy auto-install plugin bundle (profile-slugged YAML templates so multiple recipes
-        // for the same Ubuntu ISO can coexist side-by-side in Ventoy's boot template menu).
+        // Ventoy auto-install plugin bundle: compact YAML template(s) + Ventoy injection archive
+        // delivering `/usr/local/bin/gfl-agent`.
         let vt_slug = ctx.ventoy_profile_slug();
         let safe_vt = format!("gfl/ventoy/{}--{vt_slug}-safe.yaml", distro.id);
+        let bridge_vt = format!("gfl/ventoy/{}-agent-bridge.tar.gz", distro.id);
         let safe_vt_ud = render_user_data_with_mode(&ctx, false, DeliveryMode::EmbeddedForVentoy)?;
-        let mut ventoy_files = vec![OverlayFile::text(safe_vt.clone(), safe_vt_ud)];
+        let mut ventoy_files = vec![
+            OverlayFile::text(safe_vt.clone(), safe_vt_ud),
+            OverlayFile::binary(bridge_vt.clone(), build_ventoy_agent_only_targz()),
+        ];
         let mut templates = vec![json!(format!("/{safe_vt}"))];
         if wipe_enabled {
             let wipe_vt = format!("gfl/ventoy/{}--{vt_slug}-full-wipe.yaml", distro.id);
@@ -587,8 +417,10 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ventoy_files.push(OverlayFile::text(wipe_vt.clone(), wipe_vt_ud));
             templates.push(json!(format!("/{wipe_vt}")));
         }
+        let default_iso = format!("/{}", distro.iso.filename);
         let ventoy_json = serde_json::to_string_pretty(&json!({
-            "auto_install": [{ "image": format!("/{}", distro.iso.filename), "template": templates }]
+            "auto_install": [{ "image": default_iso, "template": templates }],
+            "injection": [{ "image": format!("/{}", distro.iso.filename), "archive": format!("/{bridge_vt}") }]
         }))
         .unwrap_or_default();
 
@@ -604,64 +436,5 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ventoy_json,
             ventoy_files,
         })
-    }
-}
-
-/// Tiny dependency-free base64 (standard alphabet, padded).
-pub(crate) mod base64_lite {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-    pub fn encode(data: &[u8]) -> String {
-        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
-        for chunk in data.chunks(3) {
-            let b = [
-                chunk[0],
-                *chunk.get(1).unwrap_or(&0),
-                *chunk.get(2).unwrap_or(&0),
-            ];
-            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-            out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-            out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-            out.push(if chunk.len() > 1 {
-                ALPHABET[(n >> 6) as usize & 63] as char
-            } else {
-                '='
-            });
-            out.push(if chunk.len() > 2 {
-                ALPHABET[n as usize & 63] as char
-            } else {
-                '='
-            });
-        }
-        out
-    }
-
-    /// Wrap at 76 columns (MIME style) for heredocs.
-    pub fn encode_wrapped(data: &[u8]) -> String {
-        let s = encode(data);
-        let mut out = String::with_capacity(s.len() + s.len() / 76 + 1);
-        for (i, c) in s.chars().enumerate() {
-            if i > 0 && i % 76 == 0 {
-                out.push('\n');
-            }
-            out.push(c);
-        }
-        out
-    }
-
-    #[cfg(test)]
-    mod tests {
-        #[test]
-        fn rfc4648_vectors() {
-            for (i, o) in [
-                ("", ""),
-                ("f", "Zg=="),
-                ("fo", "Zm8="),
-                ("foo", "Zm9v"),
-                ("foobar", "Zm9vYmFy"),
-            ] {
-                assert_eq!(super::encode(i.as_bytes()), o);
-            }
-        }
     }
 }

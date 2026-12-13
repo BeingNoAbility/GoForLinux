@@ -10,11 +10,11 @@
 pub mod builtins;
 pub mod flathub;
 
-pub use builtins::{augment_v03_builtins, augment_v04_builtins};
+pub use builtins::{LEGACY_CATALOG_CUTOFF, augment_v03_builtins, augment_v04_builtins};
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use futures::StreamExt;
 use gfl_schema::{RemoteCatalog, SCHEMA_VERSION};
 use thiserror::Error;
 
@@ -58,7 +58,9 @@ pub enum CatalogError {
 pub fn bundled_catalog() -> RemoteCatalog {
     let mut cat: RemoteCatalog =
         serde_json::from_str(BUNDLED_CATALOG_JSON).expect("bundled catalog is valid JSON");
-    augment_v03_builtins(&mut cat);
+    if cat.generated_at.as_str() <= LEGACY_CATALOG_CUTOFF {
+        augment_v04_builtins(&mut cat);
+    }
     cat.validate().expect("bundled catalog is consistent");
     cat
 }
@@ -109,7 +111,11 @@ pub fn verify_and_parse_any(
             cat.schema_version
         )));
     }
-    augment_v03_builtins(&mut cat);
+    // Only enrich legacy baseline catalogs; newer signed remote catalogs have full authority
+    // to add, modify, or revoke distros, mirror entries, and curated apps.
+    if cat.generated_at.as_str() <= LEGACY_CATALOG_CUTOFF {
+        augment_v04_builtins(&mut cat);
+    }
     cat.validate()
         .map_err(|e| CatalogError::Rejected(e.to_string()))?;
     Ok(cat)
@@ -201,34 +207,55 @@ impl CatalogStore {
             };
         }
 
-        let keys_refs: Vec<&str> = self
-            .trusted_public_keys
-            .iter()
-            .map(String::as_str)
-            .collect();
-
-        let cached = match self.read_cache(&keys_refs) {
-            Ok(c) => c,
-            Err(e) => {
+        let keys_owned = self.trusted_public_keys.clone();
+        let cache_dir = self.cache_dir.clone();
+        let cached = match tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
+            read_cache_sync(&cache_dir, &refs)
+        })
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
                 if self.cache_paths().0.exists() {
                     warnings.push(format!("ignoring cached catalog: {e}"));
                 }
+                None
+            }
+            Err(e) => {
+                warnings.push(format!("ignoring cached catalog: {e}"));
                 None
             }
         };
         let floor = newest(&bundled, cached.as_ref()).generated_at.clone();
 
         if let Some(url) = url {
+            let keys_refs: Vec<&str> = self
+                .trusted_public_keys
+                .iter()
+                .map(String::as_str)
+                .collect();
             match fetch_signed(client, url, &keys_refs).await {
-                Ok((cat, json, sig)) if cat.generated_at >= floor => {
-                    if let Err(e) = self.write_cache(&json, &sig) {
-                        warnings.push(format!("could not cache catalog: {e}"));
+                Ok((cat, json, sig)) if cat.generated_at > floor => {
+                    let cache_dir = self.cache_dir.clone();
+                    let write_res = tokio::task::spawn_blocking(move || {
+                        write_cache_sync(&cache_dir, &json, &sig)
+                    })
+                    .await;
+                    match write_res {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => warnings.push(format!("could not cache catalog: {e}")),
+                        Err(e) => warnings.push(format!("could not cache catalog: {e}")),
                     }
                     return LoadedCatalog {
                         catalog: cat,
                         source: CatalogSource::Remote,
                         warnings,
                     };
+                }
+                Ok((cat, _, _)) if cat.generated_at == floor => {
+                    // Identical timestamp to local catalog; keep local without rewriting cache
+                    // or emitting a false rollback warning.
                 }
                 Ok((cat, _, _)) => warnings.push(format!(
                     "remote catalog ({}) is older than local ({floor}); ignored (rollback protection)",
@@ -239,7 +266,7 @@ impl CatalogStore {
         }
 
         match cached {
-            Some(c) if c.generated_at >= bundled.generated_at => LoadedCatalog {
+            Some(c) if c.generated_at > bundled.generated_at => LoadedCatalog {
                 catalog: c,
                 source: CatalogSource::Cache,
                 warnings,
@@ -251,24 +278,38 @@ impl CatalogStore {
             },
         }
     }
+}
 
-    fn read_cache(&self, keys_refs: &[&str]) -> Result<Option<RemoteCatalog>, CatalogError> {
-        let (json_p, sig_p) = self.cache_paths();
-        if !json_p.exists() || !sig_p.exists() {
-            return Ok(None);
-        }
-        let json = std::fs::read(&json_p)?;
-        let sig = std::fs::read_to_string(&sig_p)?;
-        verify_and_parse_any(&json, &sig, keys_refs).map(Some)
-    }
+fn cache_paths_for(cache_dir: &Path) -> (PathBuf, PathBuf) {
+    (
+        cache_dir.join("catalog.v1.json"),
+        cache_dir.join("catalog.v1.json.minisig"),
+    )
+}
 
-    fn write_cache(&self, json: &[u8], sig: &str) -> Result<(), CatalogError> {
-        std::fs::create_dir_all(&self.cache_dir)?;
-        let (json_p, sig_p) = self.cache_paths();
-        atomic_write(&json_p, json)?;
-        atomic_write(&sig_p, sig.as_bytes())?;
-        Ok(())
+fn read_cache_sync(
+    cache_dir: &Path,
+    keys_refs: &[&str],
+) -> Result<Option<RemoteCatalog>, CatalogError> {
+    let (json_p, sig_p) = cache_paths_for(cache_dir);
+    if !json_p.exists() || !sig_p.exists() {
+        return Ok(None);
     }
+    let json = std::fs::read(&json_p)?;
+    let sig = std::fs::read_to_string(&sig_p)?;
+    verify_and_parse_any(&json, &sig, keys_refs).map(Some)
+}
+
+fn write_cache_sync(cache_dir: &Path, json: &[u8], sig: &str) -> Result<(), CatalogError> {
+    std::fs::create_dir_all(cache_dir)?;
+    let (json_p, sig_p) = cache_paths_for(cache_dir);
+    atomic_write(&json_p, json)?;
+    atomic_write(&sig_p, sig.as_bytes())?;
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(cache_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
 }
 
 fn newest<'a>(a: &'a RemoteCatalog, b: Option<&'a RemoteCatalog>) -> &'a RemoteCatalog {
@@ -287,7 +328,16 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let _ = getrandom::fill(&mut rnd);
     let nonce = u32::from_le_bytes(rnd);
     let tmp = path.with_file_name(format!(".{fname}.{nonce:08x}.tmp"));
-    std::fs::write(&tmp, data)?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     let res = std::fs::rename(&tmp, path);
     if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -299,25 +349,9 @@ pub(crate) async fn read_bounded_bytes(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Vec<u8>, CatalogError> {
-    if let Some(cl) = resp.content_length()
-        && cl > max_bytes as u64
-    {
-        return Err(CatalogError::Network(format!(
-            "response too large ({cl} bytes > {max_bytes} limit)"
-        )));
-    }
-    let mut out = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| CatalogError::Network(e.to_string()))?;
-        if out.len() + chunk.len() > max_bytes {
-            return Err(CatalogError::Network(format!(
-                "response exceeded {max_bytes}-byte safety cap"
-            )));
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
+    gfl_http::read_bounded_bytes(resp, max_bytes, false, None, None)
+        .await
+        .map_err(|e| CatalogError::Network(e.to_string()))
 }
 
 async fn fetch_signed(
@@ -578,5 +612,19 @@ mod tests {
             .resolve_software_for_distro(&intent, fedora_spec)
             .unwrap();
         assert!(!fedora_resolved.native.is_empty());
+    }
+
+    #[test]
+    fn newer_signed_catalog_can_revoke_builtins_without_reinjection() {
+        let key = gen_keypair();
+        let bundled_ts = bundled_catalog().generated_at;
+        let newer_json = BUNDLED_CATALOG_JSON.replace(&bundled_ts, "2027-01-01T00:00:00Z");
+        let sig = sign_bytes(&key, newer_json.as_bytes());
+        let parsed = verify_and_parse(newer_json.as_bytes(), &sig, &key.pk.to_base64()).unwrap();
+
+        // Newer signed catalog omits bazzite-kde and sjtu flathub mirror; builtins must NOT re-inject them.
+        assert!(parsed.distro("bazzite-kde").is_err());
+        let fh_mirrors = &parsed.mirror_pools.get("flathub").unwrap().mirrors;
+        assert!(!fh_mirrors.iter().any(|m| m.id == "sjtu"));
     }
 }

@@ -1,0 +1,405 @@
+/**
+ * Focused browser-mode bridge (`VITE_APP_MODE=web`) for the 3-step Online Recipe Studio.
+ *
+ * Strictly zero-secret and hardware-free: never mimics USB flashing, never hashes passwords
+ * in the browser, and is build-time excluded from Tauri Desktop bundles via Vite alias.
+ */
+
+import rawCatalog from "../../../../../catalog/catalog.v1.json" with { type: "json" };
+import { PRESET_FLATPAK_SEEDS } from "../data/presetFlatpakSeeds.ts";
+import type {
+  BenchmarkUsbRequest,
+  BuildRequest,
+  BuildResult,
+  CatalogResponse,
+  FlathubAppCard,
+  GflRecipe,
+  HostInfoResponse,
+  HostPreflightReport,
+  IsoCacheStatus,
+  IsoInspectResult,
+  MirrorPool,
+  MirrorSpeedReport,
+  OfflineCacheStatus,
+  PayloadPreview,
+  PhysicalDisk,
+  PipelineEvent,
+  ProxyConfig,
+  RecipeExportResponse,
+  RegionProfile,
+  RemoteCatalog,
+  RestoreUsbRequest,
+  RestoredUsb,
+  SpeedtestBundle,
+  UsbSpeedBenchmarkReport,
+  UserIntent,
+  VentoyInstalledRecipe,
+  VentoyTargetCandidate,
+  WifiConfig,
+  WifiImportOutcome,
+} from "../types/gfl.ts";
+import { enrichBundledCatalog } from "./catalogOverlay.ts";
+import {
+  encodeRecipeShareHash,
+  importRecipeTextOrShare,
+  serializeRecipeJson,
+  validateRecipe,
+} from "./recipe.ts";
+import { resolveSoftwareForDistro } from "./softwareModel.ts";
+import { isValidTimezone } from "./validation.ts";
+
+export const APP_MODE: "desktop" | "web" = "web";
+
+const BUNDLED_CATALOG = enrichBundledCatalog(
+  rawCatalog as unknown as RemoteCatalog,
+);
+
+const WEB_FLATHUB_CATALOG: FlathubAppCard[] = Object.values(
+  PRESET_FLATPAK_SEEDS,
+).map((seed) => ({
+  app_id: seed.app_id,
+  name: seed.name,
+  summary: seed.summary.en,
+  icon_url: null,
+  category: seed.flathubCategory,
+  developer: seed.developer,
+  verified: seed.verified,
+  installs_last_month: null,
+  is_free_license: null,
+}));
+
+function rankRegionMirrors(
+  poolId: string,
+  pool: MirrorPool,
+  region: RegionProfile,
+): MirrorSpeedReport {
+  const regionTags = region === "global" ? ["global"] : [region, "global"];
+  const results = pool.mirrors
+    .map((m, idx) => {
+      const matches =
+        m.regions.includes(region) ||
+        (region === "global" && m.regions.includes("global"));
+      return {
+        mirror_id: m.id,
+        name: m.name,
+        base_url: m.base_url,
+        official: Boolean(m.official),
+        reachable: true,
+        http_status: null,
+        ttfb_ms: null,
+        throughput_kbps: null,
+        score: (matches ? 100 : 20) - idx,
+        error: null,
+      };
+    })
+    .sort((a, b) => b.score - a.score);
+  const ordered = results.map((r) => r.base_url);
+  const official = pool.mirrors.find((m) => m.official);
+  if (official && !ordered.includes(official.base_url)) {
+    ordered.push(official.base_url);
+  }
+  return {
+    pool_id: poolId,
+    region_tags: regionTags,
+    tested_at: Math.floor(Date.now() / 1000),
+    results,
+    ordered_fallback_urls: ordered,
+  };
+}
+
+export function isTauriRuntime(): boolean {
+  return false;
+}
+
+export async function subscribeDeepLinkRecipe(
+  _handler: (recipe: GflRecipe) => void,
+): Promise<() => void> {
+  return () => {};
+}
+
+export const gflApi = {
+  async getCatalog(): Promise<CatalogResponse> {
+    return {
+      catalog: BUNDLED_CATALOG,
+      source: "bundled",
+      warnings: [],
+    };
+  },
+
+  async getStartupRecipe(): Promise<GflRecipe | null> {
+    return null;
+  },
+
+  async ackStartupRecipe(): Promise<void> {},
+
+  async getHostDefaults(): Promise<HostInfoResponse> {
+    const navLang =
+      typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
+    const rawTz =
+      Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Los_Angeles";
+    const tz = isValidTimezone(rawTz) ? rawTz : "UTC";
+    const lower = navLang.toLowerCase();
+    let region_profile: RegionProfile = "global";
+    let posix_locale = "en_US.UTF-8";
+    if (lower === "zh-cn" || lower === "zh-hans-cn" || lower === "zh-hans") {
+      region_profile = "cn";
+      posix_locale = "zh_CN.UTF-8";
+    } else if (lower.startsWith("ja")) {
+      region_profile = "jp";
+      posix_locale = "ja_JP.UTF-8";
+    } else if (lower.startsWith("ko")) {
+      region_profile = "kr";
+      posix_locale = "ko_KR.UTF-8";
+    }
+    return {
+      os_locale: navLang,
+      posix_locale,
+      timezone: tz,
+      keyboard_layout: "us",
+      keyboard_variant: null,
+      region_profile,
+      host_os: "web-recipe-studio",
+      supports_usb_flashing: false,
+      supports_wifi_import: false,
+    };
+  },
+
+  async getHostPreflight(): Promise<HostPreflightReport | null> {
+    return null;
+  },
+
+  async readCurrentWifi(): Promise<WifiConfig | null> {
+    return null;
+  },
+
+  async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {
+    return { status: "no_active_wifi" };
+  },
+
+  async listUsbDisks(_includeFixedUsb: boolean): Promise<PhysicalDisk[]> {
+    return [];
+  },
+
+  async benchmarkUsbForToGo(
+    _req: BenchmarkUsbRequest,
+  ): Promise<UsbSpeedBenchmarkReport> {
+    throw new Error("USB SSD benchmarking requires the GoForLinux Desktop App.");
+  },
+
+  async listIsoCache(): Promise<IsoCacheStatus> {
+    return { cache_dir: "", total_bytes: 0, entries: [] };
+  },
+
+  async deleteCachedIso(_filename: string): Promise<IsoCacheStatus> {
+    return { cache_dir: "", total_bytes: 0, entries: [] };
+  },
+
+  async inspectOfflineCache(): Promise<OfflineCacheStatus> {
+    return {
+      cache_dir: "",
+      total_bytes: 0,
+      direct_packages: [],
+      ostree_objects_count: 0,
+      ostree_bytes: 0,
+    };
+  },
+
+  async clearOfflineCache(): Promise<number> {
+    return 0;
+  },
+
+  async scanVentoyTargets(
+    _distroId: string,
+    _customDir?: string | null,
+  ): Promise<VentoyTargetCandidate[]> {
+    return [];
+  },
+
+  async listVentoyRecipes(
+    _ventoyRoot: string,
+  ): Promise<VentoyInstalledRecipe[]> {
+    return [];
+  },
+
+  async removeVentoyRecipe(
+    _ventoyRoot: string,
+    _templatePath: string,
+  ): Promise<boolean> {
+    return false;
+  },
+
+  async openDiskManagement(): Promise<void> {
+    throw new Error("Disk Management requires the Windows Desktop App.");
+  },
+
+  async openPowerOptions(): Promise<void> {
+    throw new Error("Power Options requires the Windows Desktop App.");
+  },
+
+  async cancelBuild(): Promise<boolean> {
+    return false;
+  },
+
+  async restoreUsbDisk(_request: RestoreUsbRequest): Promise<RestoredUsb> {
+    throw new Error("Physical USB formatting requires the GoForLinux Desktop App.");
+  },
+
+  async runSpeedtest(
+    distroId: string,
+    region: RegionProfile,
+    _timezone: string,
+    _proxy: ProxyConfig,
+  ): Promise<SpeedtestBundle> {
+    const spec =
+      BUNDLED_CATALOG.distros.find((d) => d.id === distroId) ??
+      BUNDLED_CATALOG.distros[0];
+    return {
+      distro_id: spec.id,
+      iso: rankRegionMirrors(
+        spec.pools.iso,
+        BUNDLED_CATALOG.mirror_pools[spec.pools.iso],
+        region,
+      ),
+      pkg: rankRegionMirrors(
+        spec.pools.pkg,
+        BUNDLED_CATALOG.mirror_pools[spec.pools.pkg],
+        region,
+      ),
+      flathub: rankRegionMirrors(
+        spec.pools.flathub,
+        BUNDLED_CATALOG.mirror_pools[spec.pools.flathub],
+        region,
+      ),
+      rpmfusion: spec.pools.rpmfusion
+        ? rankRegionMirrors(
+            spec.pools.rpmfusion,
+            BUNDLED_CATALOG.mirror_pools[spec.pools.rpmfusion],
+            region,
+          )
+        : null,
+    };
+  },
+
+  async flathubSearch(
+    query: string,
+    limit = 18,
+    _proxy?: ProxyConfig,
+  ): Promise<FlathubAppCard[]> {
+    const q = query.trim().toLowerCase();
+    if (!q) return WEB_FLATHUB_CATALOG.slice(0, limit);
+    return WEB_FLATHUB_CATALOG.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) ||
+        a.summary.toLowerCase().includes(q) ||
+        a.app_id.toLowerCase().includes(q),
+    ).slice(0, limit);
+  },
+
+  async hashPassword(_plain: string): Promise<string> {
+    throw new Error(
+      "Password hashing and media flashing are handled locally in the GoForLinux Desktop App or CLI.",
+    );
+  },
+
+  async validateIntent(_intent: UserIntent): Promise<void> {},
+
+  async previewPayload(intent: UserIntent): Promise<PayloadPreview> {
+    const distro =
+      BUNDLED_CATALOG.distros.find((d) => d.id === intent.target.distro_id) ??
+      BUNDLED_CATALOG.distros[0];
+    const resolved = resolveSoftwareForDistro(
+      BUNDLED_CATALOG,
+      distro,
+      intent.software,
+    );
+    const recipe = validateRecipe(
+      {
+        schema_version: 1,
+        distro_id: distro.id,
+        include_live_entry: intent.target.include_live_entry,
+        region_profile: intent.localization.region_profile,
+        experience: intent.experience,
+        software: intent.software,
+      },
+      BUNDLED_CATALOG,
+    );
+    const summaryPlan = {
+      recipe,
+      resolved_packages: resolved,
+      note: "Zero-secret Recipe Studio preview. Open in GoForLinux Desktop App or gfl-cli to generate full boot media and gfl-agent provisioning plans.",
+    };
+    return {
+      adapter_id: `${distro.adapter} (recipe-preview)`,
+      distro_id: distro.id,
+      volume_label: "GFL_RECIPE",
+      overlay_paths: [
+        "recipe.gfl.json",
+        "gfl/payload/gfl-agent (embedded by Desktop App / CLI)",
+        "gfl/payload/00-plan-meta.json (generated by Desktop App / CLI)",
+      ],
+      grub_cfg_preview: [
+        `# GoForLinux Recipe Studio — ${distro.name}`,
+        "# Download the GoForLinux Desktop App or CLI to materialize signed boot media.",
+        `# Share hash: ${encodeRecipeShareHash(recipe)}`,
+      ].join("\n"),
+      primary_manifest_path: "recipe.gfl.json",
+      primary_manifest_preview: `${JSON.stringify(summaryPlan, null, 2)}\n`,
+    };
+  },
+
+  async exportRecipe(
+    intent: UserIntent,
+    name?: string | null,
+    description?: string | null,
+  ): Promise<RecipeExportResponse> {
+    const rawPayload: Record<string, unknown> = {
+      ...intent,
+      ...(name ? { name } : {}),
+      ...(description ? { description } : {}),
+    };
+    const recipe = validateRecipe(rawPayload, BUNDLED_CATALOG);
+    return {
+      recipe,
+      json: serializeRecipeJson(recipe),
+      share_code: encodeRecipeShareHash(recipe),
+    };
+  },
+
+  async importRecipe(input: string): Promise<GflRecipe> {
+    return importRecipeTextOrShare(input, BUNDLED_CATALOG);
+  },
+
+  async inspectLocalIso(
+    _path: string,
+    _distroId: string,
+    _verifyChecksum = false,
+    _proxy?: ProxyConfig,
+  ): Promise<IsoInspectResult> {
+    throw new Error("Local ISO inspection requires the GoForLinux Desktop App.");
+  },
+
+  async executeBuild(
+    _request: BuildRequest,
+    _onEvent: (ev: PipelineEvent) => void,
+  ): Promise<BuildResult> {
+    throw new Error(
+      "Media flashing requires the GoForLinux Desktop App or gfl-cli.",
+    );
+  },
+
+  async pickIsoFile(): Promise<string | null> {
+    return null;
+  },
+
+  async pickToGoImageFile(): Promise<string | null> {
+    return null;
+  },
+
+  async pickSavePath(_defaultName: string, _ext: string): Promise<string | null> {
+    return null;
+  },
+
+  async pickDirectory(): Promise<string | null> {
+    return null;
+  },
+};

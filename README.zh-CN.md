@@ -4,7 +4,7 @@
 
 GoForLinux 是一款跨平台 Linux 启动盘与随身系统制作工具，提供 Windows、macOS、Linux 桌面客户端、[在线配方工坊](https://beingnoability.github.io/GoForLinux/)与 `gfl` 命令行工具。你可以在界面中预先选好发行版、系统语言、输入法、显卡驱动、Wi-Fi、高速镜像源与常用桌面软件，一步生成**预配置 UEFI 安装 U 盘**或**即插即用的 `Linux To Go` 移动固态系统盘**。
 
-- **在线配方工坊（免安装网页版）**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 在浏览器中挑选发行版与软件组合，一键生成 `#r=` 分享链接、导入桌面客户端或导出 Ventoy 配置包。
+- **在线配方工坊（免安装网页版）**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 在浏览器中挑选发行版与软件组合（零敏感凭据），一键生成 `#r=` 分享链接或二维码并直接唤醒桌面客户端。
 - **下载桌面客户端与 CLI**：[GitHub Releases 最新版](https://github.com/BeingNoAbility/GoForLinux/releases/latest)（支持 Windows x64、macOS Apple Silicon 与 Linux x86_64）
 
 ## 三种使用方式
@@ -88,13 +88,17 @@ gfl ventoy-remove --dir /Volumes/Ventoy --template /gfl/ventoy/ubuntu-26.04-lts-
 
 ## 从源码构建与本地测试
 
-环境要求：Rust stable 工具链、Node.js 22+（Linux 构建 Tauri 桌面端需安装 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev` 等系统依赖）。
+环境要求：Rust stable 工具链（含 `x86_64-unknown-linux-musl` 目标，用于编译内嵌进目标系统的静态 `gfl-agent`）、Node.js 22+（Linux 构建 Tauri 桌面端需安装 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev` 等系统依赖）。
 
 ```bash
-# 运行前端单元测试、类型检查与静态构建
-cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run build
+# 1. 编译静态 musl 目标机运维代理 gfl-agent（供 gfl-adapter 嵌入）
+rustup target add x86_64-unknown-linux-musl
+cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
-# 运行 Rust 核心工作区格式检查、Clippy 静态检查与测试套件
+# 2. 运行前端单元测试、类型检查与 Desktop / Web Recipe Studio 双模式构建
+cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run build:desktop && npm run build:web
+
+# 3. 运行 Rust 核心工作区格式检查、Clippy 静态检查与测试套件
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

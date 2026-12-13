@@ -287,7 +287,7 @@ fn ubuntu_virtual_usb_is_valid_gpt_fat32_with_patched_grub() {
     assert_eq!(fs.volume_label(), "GOFORLINUX");
     assert_eq!(fs.fat_type(), fatfs::FatType::Fat32);
 
-    // Independent check with dosfstools when available.
+    // Independent check with dosfstools (mandatory on Linux CI).
     if Path::new("/usr/sbin/fsck.vfat").exists() {
         let part = d.path().join("part.img");
         let data = std::fs::read(&img).unwrap();
@@ -303,6 +303,8 @@ fn ubuntu_virtual_usb_is_valid_gpt_fat32_with_patched_grub() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    } else if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+        panic!("CI requires /usr/sbin/fsck.vfat (dosfstools) to validate generated FAT32 volumes");
     }
 }
 
@@ -429,7 +431,7 @@ fn dual_esp_iso9660_layout_streams_4k_aligned_boot_esp_and_level3_multi_extent_d
     let p2 = &disk.partitions()[&2];
     assert_eq!(
         p1.part_type_guid.guid.to_string().to_uppercase(),
-        gfl_usb::gpt::BASIC_DATA
+        gfl_usb::gpt::EFI_SYSTEM
     );
     assert_eq!(p1.name, DUAL_ESP_LABEL);
     assert_eq!(p1.first_lba, 2048);
@@ -515,7 +517,7 @@ fn dual_esp_iso9660_layout_streams_4k_aligned_boot_esp_and_level3_multi_extent_d
     assert!(vmlinuz_entry.is_multi_extent());
     assert_eq!(vmlinuz_entry.extents().count(), 3);
 
-    // Independent validation of Partition 2 with `xorriso` (libisofs) when installed.
+    // Independent validation of Partition 2 with `xorriso` (mandatory on Linux CI).
     if Path::new("/usr/bin/xorriso").exists() {
         use std::io::{Read as _, Seek as _, SeekFrom};
         let pvd_sectors = iso_p2.read_pvd().unwrap().volume_space_size.read() as usize;
@@ -546,6 +548,32 @@ fn dual_esp_iso9660_layout_streams_4k_aligned_boot_esp_and_level3_multi_extent_d
                 && stdout.contains("vmlinuz"),
             "xorriso validation failed:\nstdout: {stdout}\nstderr: {stderr}"
         );
+    } else if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+        panic!("CI requires /usr/bin/xorriso to validate generated DualEspIso9660 partitions");
+    }
+
+    // Independent validation of Partition 1 (`GFLBOOT` ESP) with `fsck.vfat` (mandatory on Linux CI).
+    if Path::new("/usr/sbin/fsck.vfat").exists() {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut p1_buf = vec![0u8; p1_len as usize];
+        let mut f_rd = std::fs::File::open(&img).unwrap();
+        f_rd.seek(SeekFrom::Start(p1_off)).unwrap();
+        f_rd.read_exact(&mut p1_buf).unwrap();
+        let p1_file = d.path().join("part1-esp.img");
+        std::fs::write(&p1_file, &p1_buf).unwrap();
+        let out = std::process::Command::new("/usr/sbin/fsck.vfat")
+            .arg("-n")
+            .arg(&p1_file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fsck.vfat on DualEspIso9660 P1 ESP failed:\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+        panic!("CI requires /usr/sbin/fsck.vfat to validate generated ESP FAT32 partitions");
     }
 }
 
@@ -916,15 +944,15 @@ fn verify_usb_image_passes_single_and_dual_with_gflcache_and_catches_1byte_bitfl
     assert_eq!(dual_rep.layout, UsbLayout::DualEspIso9660);
     assert!(dual_rep.has_offline_cache);
 
-    // Locate `00-gfl.env` contents (`GFL_DISTRO_ID=`) inside Partition 2 and flip 1 bit!
+    // Locate `00-plan-meta.json` contents (`"ubuntu_codename"`) inside Partition 2 and flip 1 bit!
     let mut raw_dual = Vec::new();
     dual_file.seek(SeekFrom::Start(0)).unwrap();
     dual_file.read_to_end(&mut raw_dual).unwrap();
-    let env_needle = b"GFL_DISTRO_ID='ubuntu-26.04-lts-desktop'";
+    let env_needle = br#""ubuntu_codename": "resolute""#;
     let env_pos = raw_dual
         .windows(env_needle.len())
         .rposition(|w| w == env_needle)
-        .expect("located staged 00-gfl.env bytes in DualEspIso9660 Partition 2");
+        .expect("located staged 00-plan-meta.json bytes in DualEspIso9660 Partition 2");
     dual_file.seek(SeekFrom::Start(env_pos as u64 + 4)).unwrap();
     dual_file
         .write_all(&[raw_dual[env_pos + 4] ^ 0x01])
@@ -934,9 +962,98 @@ fn verify_usb_image_passes_single_and_dual_with_gflcache_and_catches_1byte_bitfl
     dual_file.seek(SeekFrom::Start(0)).unwrap();
     let env_err = gfl_usb::verify_usb_image(&mut dual_file, dual_bytes).unwrap_err();
     assert!(
-        env_err.to_string().contains("gfl.env"),
-        "expected gfl.env SHA-256 mismatch, got: {env_err}"
+        env_err.to_string().contains("plan-meta.json"),
+        "expected plan-meta.json SHA-256 mismatch, got: {env_err}"
     );
+
+    // 3. Verify that critical ISO payload files (`casper/vmlinuz`, `casper/initrd`, `LiveOS/squashfs.img`)
+    //    are included in `flash-manifest.json` and 1-byte kernel/squashfs bitflips are caught via
+    //    constant-RAM streaming extent hashing!
+    let fed_iso = d.path().join("f-verify.iso");
+    fedora_iso(&fed_iso);
+    let fed_p = payload("fedora-global.json");
+    let fed_img = d.path().join("fed-dual-verify.img");
+    let fed_bytes = 160 * 1024 * 1024u64;
+    let mut fed_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&fed_img)
+        .unwrap();
+    fed_file.set_len(fed_bytes).unwrap();
+    write_usb_device_with_options(
+        &fed_file,
+        fed_bytes,
+        4096,
+        &fed_iso,
+        &fed_p,
+        UsbWriteOptions {
+            max_single_fat32_bytes: None,
+            force_layout: Some(UsbLayout::DualEspIso9660),
+            iso9660_max_extent_bytes: Some(32 * 1024),
+            offline_cache_dir: None,
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    fed_file.sync_all().unwrap();
+    fed_file.seek(SeekFrom::Start(0)).unwrap();
+    gfl_usb::verify_usb_image(&mut fed_file, fed_bytes).unwrap();
+
+    // Flip 1 byte inside `LiveOS/squashfs.img` (100,000 bytes of 0x09 split across 4 extents!)
+    let mut raw_fed = Vec::new();
+    fed_file.seek(SeekFrom::Start(0)).unwrap();
+    fed_file.read_to_end(&mut raw_fed).unwrap();
+    let sq_needle = [9u8; 4096];
+    let sq_pos = raw_fed
+        .windows(sq_needle.len())
+        .rposition(|w| w == sq_needle)
+        .expect("located LiveOS/squashfs.img bytes in DualEspIso9660 Partition 2");
+    fed_file.seek(SeekFrom::Start(sq_pos as u64 + 123)).unwrap();
+    fed_file.write_all(&[9u8 ^ 0x01]).unwrap();
+    fed_file.flush().unwrap();
+    fed_file.seek(SeekFrom::Start(0)).unwrap();
+    let sq_err = gfl_usb::verify_usb_image(&mut fed_file, fed_bytes).unwrap_err();
+    assert!(
+        sq_err.to_string().contains("squashfs.img"),
+        "expected LiveOS/squashfs.img SHA-256 mismatch, got: {sq_err}"
+    );
+}
+
+#[test]
+fn pure_rust_exfat_passes_real_fsck_exfat() {
+    let d = tempfile::tempdir().unwrap();
+    let part_path = d.path().join("exfat-64m.img");
+    let part_bytes = 64 * 1024 * 1024u64;
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&part_path)
+        .unwrap();
+    f.set_len(part_bytes).unwrap();
+    let (_geo, lbl) =
+        gfl_usb::format_exfat(&mut f, 0, part_bytes, "GFL_EXFAT", "seed-fsck").unwrap();
+    assert_eq!(lbl, "GFL_EXFAT");
+    f.sync_all().unwrap();
+    drop(f);
+
+    if Path::new("/usr/sbin/fsck.exfat").exists() {
+        let out = std::process::Command::new("/usr/sbin/fsck.exfat")
+            .args(["-n", part_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "fsck.exfat -n rejected pure-Rust exFAT volume:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    } else if cfg!(target_os = "linux") && std::env::var_os("CI").is_some() {
+        panic!("CI requires /usr/sbin/fsck.exfat (exfatprogs) to validate generated exFAT volumes");
+    }
 }
 
 #[test]
@@ -999,8 +1116,9 @@ fn ventoy_multi_recipe_lifecycle_sidecars_inspect_cache_merge_and_granular_remov
         );
     }
 
-    // Verify `injection` preserved `/custom/user-drivers.tar.gz` and `/custom/other.tar.gz`
-    // AND deduplicated `(Fedora.iso, /gfl/ventoy/fedora-kde-45-live-bridge.tar.gz)` to 1 entry!
+    // Verify `injection` preserved `/custom/user-drivers.tar.gz` and `/custom/other.tar.gz`,
+    // deduplicated `(Fedora.iso, /gfl/ventoy/fedora-kde-45-live-bridge.tar.gz)` to 1 entry,
+    // AND registered Ubuntu's `/gfl/ventoy/ubuntu-26.04-lts-desktop-agent-bridge.tar.gz`!
     let vjson: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(d.path().join("ventoy/ventoy.json")).unwrap(),
     )
@@ -1008,8 +1126,8 @@ fn ventoy_multi_recipe_lifecycle_sidecars_inspect_cache_merge_and_granular_remov
     let injs = vjson["injection"].as_array().unwrap();
     assert_eq!(
         injs.len(),
-        3,
-        "expected 2 custom + 1 deduplicated GFL bridge: {injs:?}"
+        4,
+        "expected 2 custom + 1 deduplicated Fedora bridge + 1 Ubuntu agent bridge: {injs:?}"
     );
 
     // 2. Verify `export_offline_cache_to_ventoy` merges `gfl/cache/direct/` across coexisting recipes!

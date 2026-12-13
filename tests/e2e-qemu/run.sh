@@ -121,7 +121,8 @@ TARGET_QCOW2="$RUN_DIR/target.qcow2"
 OVMF_VARS="$RUN_DIR/OVMF_VARS.fd"
 SERIAL_LOG="$RUN_DIR/serial.log"
 
-echo "==> Building GoForLinux CLI..."
+echo "==> Building static musl gfl-agent & GoForLinux CLI..."
+cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-cli --release
 
 echo "==> Building pure-Rust GPT+FAT32 UEFI virtual USB..."

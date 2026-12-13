@@ -12,12 +12,20 @@ use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use gfl_schema::{
-    CuratedApp, DistroSpec, MirrorEntry, MirrorPool, RemoteCatalog, SCHEMA_VERSION, ToGoImageSpec,
+    CuratedApp, DistroSpec, ImmutableAppInstaller, MirrorEntry, MirrorPool, RemoteCatalog,
+    SCHEMA_VERSION, ToGoImageSpec,
 };
 use serde::Deserialize;
 
 /// Raw JSON text of the single-source-of-truth v0.4 catalog overlay.
 pub const BUILTINS_V04_JSON: &str = include_str!("../../../catalog/builtins.v04.json");
+
+/// Legacy baseline timestamp (`catalog/catalog.v1.json`).
+///
+/// Only the bundled catalog and legacy signed catalogs with `generated_at <= LEGACY_CATALOG_CUTOFF`
+/// are augmented with [`BUILTINS_V04_JSON`]. Newer signed remote catalogs (`generated_at >` cutoff)
+/// are authoritative and may freely add, modify, or revoke distros, mirrors, and curated apps.
+pub const LEGACY_CATALOG_CUTOFF: &str = "2026-12-11T08:00:00Z";
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,6 +52,8 @@ struct PresetEnrichment {
 struct AppEnrichment {
     #[serde(default)]
     description_i18n: BTreeMap<String, String>,
+    #[serde(default)]
+    immutable_installer: Option<ImmutableAppInstaller>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -138,6 +148,9 @@ pub fn augment_v04_builtins(cat: &mut RemoteCatalog) {
     for a in &mut cat.curated_apps {
         if let Some(patch) = spec.app_enrichments.get(&a.id) {
             fill_missing_i18n(&mut a.description_i18n, &patch.description_i18n);
+            if a.immutable_installer.is_none() {
+                a.immutable_installer = patch.immutable_installer.clone();
+            }
         }
     }
 

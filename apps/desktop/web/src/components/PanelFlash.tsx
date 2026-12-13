@@ -5,16 +5,12 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Database,
   Disc,
   ExternalLink,
-  FolderOpen,
   Gauge,
   HardDrive,
   Info,
-  Loader2,
   Lock,
-  RefreshCw,
   Rocket,
   RotateCcw,
   ShieldAlert,
@@ -22,9 +18,7 @@ import {
   Sparkles,
   Square,
   TerminalSquare,
-  Trash2,
   Usb,
-  XCircle,
   Zap,
 } from "lucide-react";
 import { gflApi } from "../lib/ipc";
@@ -40,15 +34,26 @@ import {
 } from "../state/wizardStore";
 import type { OutputMode, UsbLayout } from "../types/gfl";
 import { EmergencyQrCheatSheetCard } from "./flash/EmergencyQrCheatSheetCard";
+import { FileOutputCard } from "./flash/FileOutputCard";
+import { IsoSourceCard } from "./flash/IsoSourceCard";
+import { LocalCacheCard } from "./flash/LocalCacheCard";
 import {
   FLASH_DUALBOOT_ADVISORIES,
   FOUR_GIB,
-  LinuxToGoPartitionTopologyBlueprint,
-  UsbPartitionTopologyBlueprint,
   formatSize,
   summarizeEvent,
 } from "./flash/PartitionBlueprints";
+import { UsbTargetCard } from "./flash/UsbTargetCard";
 import { WebWorkshopHandoffPanel } from "./flash/WebWorkshopHandoffPanel";
+import { Modal } from "./ui/Modal";
+
+const OUTPUT_MODES: OutputMode[] = [
+  "usb_uefi",
+  "linux_to_go",
+  "virtual_usb_image",
+  "vm_seed",
+  "ventoy_bundle",
+];
 
 export function PanelFlash() {
   const { isTauri, uiLang, t, catalog, hostInfo, hostPreflight } =
@@ -75,15 +80,6 @@ export function PanelFlash() {
     setCopyIsoToVentoy,
     replaceVentoyTemplates,
     setReplaceVentoyTemplates,
-    displayName,
-    setUsername,
-    plainPassword,
-    setPlainPassword,
-    autoLogin,
-    sshKeysInput,
-    enableSshServer,
-    wifi,
-    proxy,
     readiness,
     jumpToField,
   } = useIntentConfig();
@@ -122,6 +118,7 @@ export function PanelFlash() {
     restoringUsb,
     isBusy,
     pipelineEvents,
+    maxProgressPct,
     buildError,
     buildResult,
     restoreUsbError,
@@ -143,7 +140,6 @@ export function PanelFlash() {
   const [usbEraseModalOpen, setUsbEraseModalOpen] = useState(false);
   const [showEventLog, setShowEventLog] = useState(false);
   const [showAdvisories, setShowAdvisories] = useState(true);
-  const [cacheDrawerOpen, setCacheDrawerOpen] = useState(false);
   const [diskMgmtError, setDiskMgmtError] = useState<string | null>(null);
   const [webCopiedKind, setWebCopiedKind] = useState<
     "pcDownload" | "mobileLink" | "link" | "cli" | null
@@ -209,14 +205,6 @@ export function PanelFlash() {
     isoCache,
   ]);
 
-  const totalLocalCacheBytes =
-    (isoCache?.total_bytes ?? 0) + (offlineCache?.total_bytes ?? 0);
-  const hasAnyCachedData =
-    (isoCache?.entries.length ?? 0) > 0 ||
-    (offlineCache?.total_bytes ?? 0) > 0 ||
-    (offlineCache?.direct_packages.length ?? 0) > 0 ||
-    (offlineCache?.ostree_objects_count ?? 0) > 0;
-
   const dualBootAdvisories =
     hostPreflight?.advisories.filter((a) =>
       FLASH_DUALBOOT_ADVISORIES.has(a.code),
@@ -232,8 +220,6 @@ export function PanelFlash() {
     );
   }, [outputPath, ventoyTargets]);
 
-  // If Linux To Go mode is active and current auto-selected disk is < 32 GB while a >= 32 GB USB SSD exists,
-  // auto-prefer the first >= 32 GB drive so the user gets a smooth default.
   useEffect(() => {
     if (!isToGo || isBusy) return;
     if (
@@ -248,33 +234,6 @@ export function PanelFlash() {
       }
     }
   }, [isBusy, isToGo, selectedUsbDisk, setOutput, usbDisks]);
-
-  useEffect(() => {
-    if (!wipeModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setWipeModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [wipeModalOpen]);
-
-  useEffect(() => {
-    if (!restoreModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !restoringUsb) setRestoreModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [restoreModalOpen, restoringUsb]);
-
-  useEffect(() => {
-    if (!usbEraseModalOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setUsbEraseModalOpen(false);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [usbEraseModalOpen]);
 
   const handleOpenWipeModal = () => {
     if (isBusy || isToGo || safetyMode === "full_wipe_unattended") return;
@@ -307,10 +266,9 @@ export function PanelFlash() {
   };
 
   const handleInspectIso = async () => {
-    if (isBusy) return;
-    const localPath = output.iso_source.local_path?.trim();
-    if (!localPath) return;
-    await inspectLocalIso(localPath, true);
+    const p = output.iso_source.local_path?.trim();
+    if (!p || isBusy) return;
+    await inspectLocalIso(p, true);
   };
 
   const handleBrowseDestination = async () => {
@@ -320,11 +278,12 @@ export function PanelFlash() {
       if (dir) {
         setOutputPath(dir);
         await refreshVentoyTargets(dir);
+        await refreshVentoyRecipes(dir);
       }
     } else if (output.mode === "vm_seed") {
       const p = await gflApi.pickSavePath(`${distroId}-seed.iso`, "iso");
       if (p) setOutputPath(p);
-    } else {
+    } else if (output.mode === "virtual_usb_image") {
       const p = await gflApi.pickSavePath(`${distroId}-usb.img`, "img");
       if (p) setOutputPath(p);
     }
@@ -363,14 +322,15 @@ export function PanelFlash() {
 
   const lastEvent = pipelineEvents[pipelineEvents.length - 1];
   const progressInfo = lastEvent ? summarizeEvent(lastEvent, t) : null;
+  const monotonicPct = buildResult
+    ? 100
+    : Math.max(maxProgressPct, progressInfo?.pct ?? 0);
   const activeStageIdx = buildResult
     ? 5
     : building
       ? (progressInfo?.stageIdx ?? 0)
       : -1;
 
-  // Allow safe cancellation during payload generation, image download, and SHA-256 verification
-  // (or file exports), locking only once physical USB GPT sector partitioning/flashing begins.
   const canCancelActiveBuild =
     building && !(isPhysicalUsbMode && activeStageIdx >= 3);
   const isPhysicalUsbRawWriting =
@@ -420,7 +380,6 @@ export function PanelFlash() {
 
       {!isTauri ? (
         <WebWorkshopHandoffPanel
-          catalog={catalog}
           distroId={distroId}
           distroName={currentDistro?.name ?? distroId}
           includeLiveEntry={includeLiveEntry}
@@ -429,25 +388,14 @@ export function PanelFlash() {
           experience={experience}
           software={software}
           recipeTitle={activeRecipeBanner?.title}
-          displayName={displayName}
           username={username}
-          setUsername={setUsername}
-          plainPassword={plainPassword}
-          setPlainPassword={setPlainPassword}
-          hostname={hostname}
-          autoLogin={autoLogin}
-          sshKeysInput={sshKeysInput}
-          enableSshServer={enableSshServer}
-          wifi={wifi}
-          proxy={proxy}
           webCopiedKind={webCopiedKind}
           setWebCopiedKind={setWebCopiedKind}
-          uiLang={uiLang}
           t={t}
         />
       ) : (
         <>
-          {/* Pre-Build Readiness Checklist with 1-Click Focus Jump */}
+          {/* Pre-Build Readiness Checklist */}
           <section className="rounded-lg bg-surface-2 border border-white/[0.08] px-3.5 py-2.5 space-y-2">
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-semibold text-zinc-200">
@@ -485,65 +433,59 @@ export function PanelFlash() {
             )}
           </section>
 
-          {/* Disk Safety Policy OR Linux To Go 4 Engineering Iron Laws Showcase */}
+          {/* Disk Safety Policy OR Linux To Go Engineering Showcase */}
           {isToGo ? (
             <section className="rounded-lg p-3.5 sm:p-4 border bg-surface-2 border-emerald-500/45 space-y-3">
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
-                      {t.flashExtras.linuxToGo.safetyBypassBadge}
-                    </span>
-                    <h2 className="text-[13.5px] font-semibold text-zinc-100">
-                      {t.flashExtras.linuxToGo.panelTitle}
-                    </h2>
-                  </div>
-                  <p className="text-xs text-zinc-300 leading-relaxed">
-                    {t.flashExtras.linuxToGo.panelSubtitle}
-                  </p>
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                    {t.flashExtras.linuxToGo.safetyBypassBadge}
+                  </span>
+                  <h2 className="text-[13.5px] font-semibold text-zinc-100">
+                    {t.flashExtras.linuxToGo.panelTitle}
+                  </h2>
                 </div>
+                <p className="text-xs text-zinc-300 leading-relaxed">
+                  {t.flashExtras.linuxToGo.panelSubtitle}
+                </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
-                <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-1">
-                  <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
-                    <Gauge className="w-3.5 h-3.5 shrink-0" />
-                    <span>{t.flashExtras.linuxToGo.ironLaw1Title}</span>
+                {[
+                  {
+                    icon: Gauge,
+                    title: t.flashExtras.linuxToGo.ironLaw1Title,
+                    desc: t.flashExtras.linuxToGo.ironLaw1Desc,
+                  },
+                  {
+                    icon: ShieldCheck,
+                    title: t.flashExtras.linuxToGo.ironLaw2Title,
+                    desc: t.flashExtras.linuxToGo.ironLaw2Desc,
+                  },
+                  {
+                    icon: Zap,
+                    title: t.flashExtras.linuxToGo.ironLaw3Title,
+                    desc: t.flashExtras.linuxToGo.ironLaw3Desc,
+                  },
+                  {
+                    icon: HardDrive,
+                    title: t.flashExtras.linuxToGo.ironLaw4Title,
+                    desc: t.flashExtras.linuxToGo.ironLaw4Desc,
+                  },
+                ].map(({ icon: Icon, title, desc }) => (
+                  <div
+                    key={title}
+                    className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-1"
+                  >
+                    <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                      <Icon className="w-3.5 h-3.5 shrink-0" />
+                      <span>{title}</span>
+                    </div>
+                    <p className="text-[11.5px] text-zinc-300 leading-relaxed">
+                      {desc}
+                    </p>
                   </div>
-                  <p className="text-[11.5px] text-zinc-300 leading-relaxed">
-                    {t.flashExtras.linuxToGo.ironLaw1Desc}
-                  </p>
-                </div>
-
-                <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-1">
-                  <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                    <span>{t.flashExtras.linuxToGo.ironLaw2Title}</span>
-                  </div>
-                  <p className="text-[11.5px] text-zinc-300 leading-relaxed">
-                    {t.flashExtras.linuxToGo.ironLaw2Desc}
-                  </p>
-                </div>
-
-                <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-1">
-                  <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
-                    <Zap className="w-3.5 h-3.5 shrink-0" />
-                    <span>{t.flashExtras.linuxToGo.ironLaw3Title}</span>
-                  </div>
-                  <p className="text-[11.5px] text-zinc-300 leading-relaxed">
-                    {t.flashExtras.linuxToGo.ironLaw3Desc}
-                  </p>
-                </div>
-
-                <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-1">
-                  <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
-                    <HardDrive className="w-3.5 h-3.5 shrink-0" />
-                    <span>{t.flashExtras.linuxToGo.ironLaw4Title}</span>
-                  </div>
-                  <p className="text-[11.5px] text-zinc-300 leading-relaxed">
-                    {t.flashExtras.linuxToGo.ironLaw4Desc}
-                  </p>
-                </div>
+                ))}
               </div>
 
               <div className="rounded-md bg-emerald-500/[0.06] border border-emerald-500/25 px-3 py-2 flex items-start gap-2 text-xs text-zinc-200 leading-relaxed">
@@ -611,7 +553,7 @@ export function PanelFlash() {
                     type="button"
                     disabled={isBusy}
                     onClick={handleOpenWipeModal}
-                    className="h-8 px-2.5 rounded-md bg-surface-3 hover:bg-[#1b1f27] disabled:opacity-40 border border-white/[0.08] text-xs text-zinc-400 hover:text-rose-300 shrink-0 transition cursor-pointer"
+                    className="h-8 px-2.5 rounded-md bg-surface-3 hover:bg-surface-hover disabled:opacity-40 border border-white/[0.08] text-xs text-zinc-400 hover:text-rose-300 shrink-0 transition cursor-pointer"
                   >
                     {t.flashExtras.armingUnlockBtn}
                   </button>
@@ -659,7 +601,6 @@ export function PanelFlash() {
                 )}
               </div>
 
-              {/* Full Dual-Boot & Unallocated Space Pre-Flight Advisories */}
               {showAdvisories && dualBootAdvisories.length > 0 && (
                 <div className="pt-2 border-t border-white/[0.07] space-y-2">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
@@ -724,7 +665,7 @@ export function PanelFlash() {
                               <button
                                 type="button"
                                 onClick={() => void handleOpenDiskMgmt()}
-                                className="h-7 px-2.5 rounded bg-surface-3 hover:bg-[#1e222a] border border-amber-400/35 text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                                className="h-7 px-2.5 rounded bg-surface-3 hover:bg-surface-hover border border-amber-400/35 text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
                               >
                                 <ExternalLink className="w-3 h-3" />
                                 <span>{t.flashExtras.openDiskMgmtBtn}</span>
@@ -734,7 +675,7 @@ export function PanelFlash() {
                               <button
                                 type="button"
                                 onClick={() => void handleOpenPowerCfg()}
-                                className="h-7 px-2.5 rounded bg-surface-3 hover:bg-[#1e222a] border border-amber-400/35 text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                                className="h-7 px-2.5 rounded bg-surface-3 hover:bg-surface-hover border border-amber-400/35 text-[11px] font-medium text-amber-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
                               >
                                 <ExternalLink className="w-3 h-3" />
                                 <span>{t.flashExtras.openPowerCfgBtn}</span>
@@ -761,12 +702,11 @@ export function PanelFlash() {
             </section>
           )}
 
-          {/* Output Mode + ISO/ToGo Source & USB/SSD Target */}
+          {/* Output Mode Selector + Modular Destination Sub-Panels */}
           <fieldset
             disabled={isBusy}
             className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 border-0 p-0 m-0 min-w-0 disabled:opacity-75"
           >
-            {/* Left 5 cols: Output Destination Mode */}
             <section className="lg:col-span-5 rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
               <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
                 <Disc className="w-4 h-4 text-emerald-400" />
@@ -778,15 +718,7 @@ export function PanelFlash() {
                 aria-label={t.step4.outputTitle}
                 className="space-y-2"
               >
-                {(
-                  [
-                    "usb_uefi",
-                    "linux_to_go",
-                    "virtual_usb_image",
-                    "vm_seed",
-                    "ventoy_bundle",
-                  ] as OutputMode[]
-                ).map((m) => {
+                {OUTPUT_MODES.map((m) => {
                   const selected = output.mode === m;
                   const isToGoCard = m === "linux_to_go";
                   return (
@@ -800,8 +732,8 @@ export function PanelFlash() {
                         selected
                           ? "bg-emerald-500/[0.09] border-emerald-500/55 text-zinc-100"
                           : isToGoCard
-                            ? "bg-surface-3 hover:bg-[#171c24] border-emerald-500/25 text-zinc-200"
-                            : "bg-surface-3 hover:bg-[#161920] border-white/[0.07] text-zinc-300"
+                            ? "bg-surface-3 hover:bg-surface-hover-soft border-emerald-500/25 text-zinc-200"
+                            : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07] text-zinc-300"
                       }`}
                     >
                       <span
@@ -847,7 +779,7 @@ export function PanelFlash() {
                     className={`w-full text-left rounded-md p-2.5 border flex items-start gap-2.5 transition cursor-pointer ${
                       (output.bundle_offline_packages ?? true)
                         ? "bg-emerald-500/[0.07] border-emerald-500/45"
-                        : "bg-surface-3 hover:bg-[#161920] border-white/[0.07]"
+                        : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
                     }`}
                   >
                     <span
@@ -875,1119 +807,97 @@ export function PanelFlash() {
               )}
             </section>
 
-            {/* Right 7 cols: Image Source + USB/SSD Drive / File Path */}
             <div className="lg:col-span-7 space-y-3.5">
-              {/* Linux To Go Golden Image (.raw.zst) Source */}
-              {isToGo && (
-                <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <h2 className="text-[13.5px] font-semibold text-zinc-100">
-                      {t.flashExtras.linuxToGo.imageSourceTitle}
-                    </h2>
-                    {currentToGoSpec && (
-                      <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded px-2 py-0.5">
-                        {t.flashExtras.linuxToGo.compressedBadge}:{" "}
-                        {formatSize(currentToGoSpec.compressed_bytes)} →{" "}
-                        {t.flashExtras.linuxToGo.expandedBadge}
-                      </span>
-                    )}
-                  </div>
+              <IsoSourceCard
+                isToGo={isToGo}
+                needsIso={needsIso}
+                currentToGoSpec={currentToGoSpec}
+                output={output}
+                setOutput={setOutput}
+                cachedImageEntry={cachedImageEntry}
+                deleteCachedIsoFile={deleteCachedIsoFile}
+                localIsoPlaceholder={hostFlashCaps.localIsoPlaceholder}
+                handleBrowseToGoImage={handleBrowseToGoImage}
+                handleBrowseIso={handleBrowseIso}
+                handleInspectIso={handleInspectIso}
+                inspectingIso={inspectingIso}
+                isoInspectError={isoInspectError}
+                isoInspection={isoInspection}
+                invalidateIsoInspection={invalidateIsoInspection}
+                effectiveUsbLayout={effectiveUsbLayout}
+                skipLocalChecksum={skipLocalChecksum}
+                setSkipLocalChecksum={setSkipLocalChecksum}
+                t={t}
+              />
 
-                  {currentToGoSpec && (
-                    <div className="text-[11px] font-mono text-zinc-400 truncate">
-                      {currentToGoSpec.filename} · {currentToGoSpec.root_fs}
-                    </div>
-                  )}
-
-                  <div className="space-y-2 text-xs">
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={output.iso_source.kind === "download"}
-                      onClick={() =>
-                        setOutput({
-                          iso_source: { kind: "download", local_path: null },
-                        })
-                      }
-                      className="w-full text-left flex items-center gap-2 text-zinc-200 cursor-pointer"
-                    >
-                      <span
-                        className={`w-3.5 h-3.5 rounded-full flex items-center justify-center border shrink-0 ${
-                          output.iso_source.kind === "download"
-                            ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                            : "border-zinc-600 text-transparent"
-                        }`}
-                      >
-                        <Check className="w-2.5 h-2.5 stroke-[3]" />
-                      </span>
-                      <span>{t.flashExtras.linuxToGo.imageDownload}</span>
-                    </button>
-
-                    {output.iso_source.kind === "download" &&
-                      cachedImageEntry && (
-                        <div
-                          className={`ml-5 rounded-md border px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs ${
-                            cachedImageEntry.is_partial
-                              ? "bg-amber-500/[0.07] border-amber-500/30 text-amber-200"
-                              : "bg-emerald-500/[0.07] border-emerald-500/30 text-emerald-200"
-                          }`}
-                        >
-                          <span className="inline-flex items-center gap-1.5 min-w-0">
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            <span className="truncate">
-                              {cachedImageEntry.is_partial
-                                ? t.flashExtras.isoCachePartial
-                                : t.flashExtras.isoCacheHit}{" "}
-                              <span className="font-mono tabular-nums opacity-85">
-                                ({formatSize(cachedImageEntry.size_bytes)})
-                              </span>
-                            </span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void deleteCachedIsoFile(
-                                cachedImageEntry.filename,
-                              )
-                            }
-                            className="h-6 px-2 rounded bg-surface-3 hover:bg-[#1f242d] border border-white/[0.1] text-[11px] text-zinc-300 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>{t.flashExtras.isoCacheClear}</span>
-                          </button>
-                        </div>
-                      )}
-
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={output.iso_source.kind === "local"}
-                      onClick={() =>
-                        setOutput({
-                          iso_source: {
-                            kind: "local",
-                            local_path: output.iso_source.local_path,
-                          },
-                        })
-                      }
-                      className="w-full text-left flex items-center gap-2 text-zinc-200 cursor-pointer"
-                    >
-                      <span
-                        className={`w-3.5 h-3.5 rounded-full flex items-center justify-center border shrink-0 ${
-                          output.iso_source.kind === "local"
-                            ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                            : "border-zinc-600 text-transparent"
-                        }`}
-                      >
-                        <Check className="w-2.5 h-2.5 stroke-[3]" />
-                      </span>
-                      <span>{t.flashExtras.linuxToGo.imageLocal}</span>
-                    </button>
-                  </div>
-
-                  {output.iso_source.kind === "local" && (
-                    <div className="space-y-2 pt-1">
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          id="gfl-input-local-iso"
-                          type="text"
-                          aria-label={t.flashExtras.linuxToGo.imageLocal}
-                          value={output.iso_source.local_path ?? ""}
-                          onChange={(e) =>
-                            setOutput({
-                              iso_source: {
-                                kind: "local",
-                                local_path: e.target.value,
-                              },
-                            })
-                          }
-                          placeholder={hostFlashCaps.localIsoPlaceholder}
-                          className="flex-1 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleBrowseToGoImage()}
-                          className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1e25] border border-white/[0.1] text-xs text-zinc-200 cursor-pointer"
-                        >
-                          {t.flashExtras.linuxToGo.browseImage}
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked={skipLocalChecksum}
-                        onClick={() => setSkipLocalChecksum(!skipLocalChecksum)}
-                        className="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer"
-                      >
-                        <span
-                          className={`w-3.5 h-3.5 rounded flex items-center justify-center border ${
-                            skipLocalChecksum
-                              ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                              : "bg-surface-3 border-zinc-600 text-transparent"
-                          }`}
-                        >
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </span>
-                        <span>{t.step4.skipChecksumLabel}</span>
-                      </button>
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {/* Standard Official Linux ISO Source */}
-              {needsIso && (
-                <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
-                  <h2 className="text-[13.5px] font-semibold text-zinc-100">
-                    {t.step4.isoSourceTitle}
-                  </h2>
-
-                  <div className="space-y-2 text-xs">
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={output.iso_source.kind === "download"}
-                      onClick={() => {
-                        invalidateIsoInspection();
-                        setOutput({
-                          iso_source: { kind: "download", local_path: null },
-                        });
-                      }}
-                      className="w-full text-left flex items-center gap-2 text-zinc-200 cursor-pointer"
-                    >
-                      <span
-                        className={`w-3.5 h-3.5 rounded-full flex items-center justify-center border shrink-0 ${
-                          output.iso_source.kind === "download"
-                            ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                            : "border-zinc-600 text-transparent"
-                        }`}
-                      >
-                        <Check className="w-2.5 h-2.5 stroke-[3]" />
-                      </span>
-                      <span>{t.step4.isoDownload}</span>
-                    </button>
-
-                    {output.iso_source.kind === "download" &&
-                      cachedImageEntry && (
-                        <div
-                          className={`ml-5 rounded-md border px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs ${
-                            cachedImageEntry.is_partial
-                              ? "bg-amber-500/[0.07] border-amber-500/30 text-amber-200"
-                              : "bg-emerald-500/[0.07] border-emerald-500/30 text-emerald-200"
-                          }`}
-                        >
-                          <span className="inline-flex items-center gap-1.5 min-w-0">
-                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                            <span className="truncate">
-                              {cachedImageEntry.is_partial
-                                ? t.flashExtras.isoCachePartial
-                                : t.flashExtras.isoCacheHit}{" "}
-                              <span className="font-mono tabular-nums opacity-85">
-                                ({formatSize(cachedImageEntry.size_bytes)})
-                              </span>
-                            </span>
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void deleteCachedIsoFile(
-                                cachedImageEntry.filename,
-                              )
-                            }
-                            className="h-6 px-2 rounded bg-surface-3 hover:bg-[#1f242d] border border-white/[0.1] text-[11px] text-zinc-300 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                            <span>{t.flashExtras.isoCacheClear}</span>
-                          </button>
-                        </div>
-                      )}
-
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={output.iso_source.kind === "local"}
-                      onClick={() =>
-                        setOutput({
-                          iso_source: {
-                            kind: "local",
-                            local_path: output.iso_source.local_path,
-                          },
-                        })
-                      }
-                      className="w-full text-left flex items-center gap-2 text-zinc-200 cursor-pointer"
-                    >
-                      <span
-                        className={`w-3.5 h-3.5 rounded-full flex items-center justify-center border shrink-0 ${
-                          output.iso_source.kind === "local"
-                            ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                            : "border-zinc-600 text-transparent"
-                        }`}
-                      >
-                        <Check className="w-2.5 h-2.5 stroke-[3]" />
-                      </span>
-                      <span>{t.step4.isoLocal}</span>
-                    </button>
-                  </div>
-
-                  {output.iso_source.kind === "local" && (
-                    <div className="space-y-2 pt-1">
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <input
-                          id="gfl-input-local-iso"
-                          type="text"
-                          aria-label={t.step4.isoLocal}
-                          value={output.iso_source.local_path ?? ""}
-                          onChange={(e) => {
-                            invalidateIsoInspection();
-                            setOutput({
-                              iso_source: {
-                                kind: "local",
-                                local_path: e.target.value,
-                              },
-                            });
-                          }}
-                          placeholder={hostFlashCaps.localIsoPlaceholder}
-                          className="flex-1 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => void handleBrowseIso()}
-                          className="h-8 px-2.5 rounded-md bg-surface-3 hover:bg-[#1a1e25] border border-white/[0.1] text-xs text-zinc-200 cursor-pointer"
-                        >
-                          {t.step4.browseIso}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleInspectIso()}
-                          disabled={
-                            !output.iso_source.local_path?.trim() ||
-                            inspectingIso
-                          }
-                          className="h-8 px-2.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-40 border border-emerald-500/40 text-xs font-medium text-emerald-300 cursor-pointer"
-                        >
-                          {inspectingIso
-                            ? t.step4.inspectingIso
-                            : t.step4.inspectIso}
-                        </button>
-                      </div>
-
-                      {isoInspectError && (
-                        <div className="rounded-md bg-rose-500/[0.08] border border-rose-500/35 p-2 text-xs text-rose-200">
-                          {isoInspectError}
-                        </div>
-                      )}
-
-                      {isoInspection && (
-                        <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 text-xs space-y-1">
-                          <div className="flex items-center justify-between text-zinc-200 font-mono tabular-nums">
-                            <span className="font-semibold">
-                              {isoInspection.volume_label}
-                            </span>
-                            <span>
-                              {formatSize(isoInspection.total_file_bytes)}
-                            </span>
-                          </div>
-                          <div className="text-zinc-400">
-                            UEFI x86_64:{" "}
-                            <strong
-                              className={
-                                isoInspection.layout_valid
-                                  ? "text-emerald-400"
-                                  : "text-rose-400"
-                              }
-                            >
-                              {isoInspection.layout_valid
-                                ? effectiveUsbLayout === "dual_esp_iso9660"
-                                  ? t.step4.layoutDualEsp
-                                  : t.step4.layoutSingleFat32
-                                : isoInspection.layout_error}
-                            </strong>
-                          </div>
-                          {isoInspection.checksum_matched !== null && (
-                            <div className="flex items-center gap-1.5 pt-0.5">
-                              {isoInspection.checksum_matched ? (
-                                <span className="inline-flex items-center gap-1 text-emerald-300 font-medium">
-                                  <CheckCircle2 className="w-3.5 h-3.5" />
-                                  {t.step4.shaVerified}
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 text-rose-400 font-medium">
-                                  <XCircle className="w-3.5 h-3.5" />
-                                  {t.step4.shaMismatch}
-                                </span>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      <button
-                        type="button"
-                        role="checkbox"
-                        aria-checked={skipLocalChecksum}
-                        onClick={() => setSkipLocalChecksum(!skipLocalChecksum)}
-                        className="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer"
-                      >
-                        <span
-                          className={`w-3.5 h-3.5 rounded flex items-center justify-center border ${
-                            skipLocalChecksum
-                              ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                              : "bg-surface-3 border-zinc-600 text-transparent"
-                          }`}
-                        >
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </span>
-                        <span>{t.step4.skipChecksumLabel}</span>
-                      </button>
-                    </div>
-                  )}
-                </section>
-              )}
-
-              {/* USB / Portable SSD Drive Picker + Hardware Redline Gate + Partition Topology Blueprint OR File Output Path */}
               {isPhysicalUsbMode ? (
-                <section
-                  id="gfl-flash-target-section"
-                  tabIndex={-1}
-                  className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
-                      <Usb className="w-4 h-4 text-emerald-400" />
-                      <h2>{t.step4.usbPickerTitle}</h2>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (!selectedUsbDisk) return;
-                          clearRestoreUsbStatus();
-                          setRestoreModalOpen(true);
-                        }}
-                        disabled={!selectedUsbDisk}
-                        className="h-7 px-2.5 rounded-md bg-surface-3 hover:bg-[#1a1e26] disabled:opacity-40 border border-white/[0.1] inline-flex items-center gap-1 text-xs text-zinc-200 cursor-pointer"
-                      >
-                        <RotateCcw
-                          className={`w-3 h-3 text-emerald-400 ${
-                            restoringUsb ? "animate-spin" : ""
-                          }`}
-                        />
-                        <span>
-                          {restoringUsb
-                            ? t.usbRestore.restoring
-                            : t.usbRestore.button}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void refreshUsbDisks()}
-                        className="h-7 px-2.5 rounded-md bg-surface-3 hover:bg-[#1a1e26] border border-white/[0.1] inline-flex items-center gap-1 text-xs text-zinc-200 cursor-pointer"
-                      >
-                        <RefreshCw className="w-3 h-3" />
-                        <span>{t.step4.refreshUsb}</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  {usbDisks.length === 0 ? (
-                    <p className="text-xs text-amber-200 bg-amber-500/[0.08] border border-amber-500/25 rounded-md p-2.5">
-                      {t.step4.noUsbFound}
-                    </p>
-                  ) : (
-                    <div className="space-y-2">
-                      {usbDisks.map((d) => {
-                        const selected = output.target_disk_id === d.disk_id;
-                        const tooSmallForToGo =
-                          isToGo && d.size_bytes < MIN_LINUX_TO_GO_DISK_BYTES;
-                        const bench = usbBenchmarks[d.disk_id];
-                        const benchFailed =
-                          isToGo &&
-                          Boolean(bench) &&
-                          !bench.qualified_for_linux_to_go;
-                        const benchPassed =
-                          isToGo &&
-                          Boolean(bench) &&
-                          bench.qualified_for_linux_to_go;
-                        const isBenchmarkingThis =
-                          benchmarkingDiskId === d.disk_id;
-
-                        return (
-                          <div
-                            key={d.disk_id}
-                            className={`rounded-md border transition ${
-                              tooSmallForToGo || benchFailed
-                                ? "bg-rose-500/[0.06] border-rose-500/45"
-                                : selected
-                                  ? "bg-emerald-500/[0.06] border-emerald-500/50"
-                                  : "bg-surface-3 border-white/[0.07]"
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              role="radio"
-                              aria-checked={selected}
-                              disabled={tooSmallForToGo}
-                              onClick={() => {
-                                if (tooSmallForToGo) return;
-                                setOutput({ target_disk_id: d.disk_id });
-                              }}
-                              className={`w-full text-left p-2.5 flex items-center justify-between gap-3 ${
-                                tooSmallForToGo
-                                  ? "opacity-80 cursor-not-allowed"
-                                  : "cursor-pointer"
-                              }`}
-                            >
-                              <div className="flex items-center gap-2.5 min-w-0">
-                                <span
-                                  className={`w-3.5 h-3.5 rounded-full flex items-center justify-center border shrink-0 ${
-                                    tooSmallForToGo || benchFailed
-                                      ? "border-rose-400/70 text-rose-400"
-                                      : selected
-                                        ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                                        : "border-zinc-600 text-transparent"
-                                  }`}
-                                >
-                                  <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                </span>
-                                <div className="min-w-0">
-                                  <div className="text-[13px] font-medium text-zinc-100 flex flex-wrap items-center gap-1.5">
-                                    <HardDrive className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                                    <span className="truncate">{d.model}</span>
-                                    {!d.removable && (
-                                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">
-                                        {t.step4.fixedUsbBadge}
-                                      </span>
-                                    )}
-                                    {tooSmallForToGo && (
-                                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/25 text-rose-200 border border-rose-500/40 shrink-0">
-                                        {
-                                          t.flashExtras.linuxToGo
-                                            .capacityBlockedBadge
-                                        }
-                                      </span>
-                                    )}
-                                    {benchPassed && (
-                                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 shrink-0">
-                                        {t.flashExtras.linuxToGo.benchPassBadge}
-                                      </span>
-                                    )}
-                                    {benchFailed && (
-                                      <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/25 text-rose-200 border border-rose-500/40 shrink-0">
-                                        {t.flashExtras.linuxToGo.benchFailBadge}
-                                      </span>
-                                    )}
-                                  </div>
-                                  <div className="text-[11px] text-zinc-400 font-mono truncate">
-                                    {d.disk_id}
-                                    {d.serial ? ` · SN:${d.serial}` : ""}
-                                  </div>
-                                </div>
-                              </div>
-                              <span className="text-xs font-mono tabular-nums font-semibold text-zinc-200 shrink-0">
-                                {formatSize(d.size_bytes)}
-                              </span>
-                            </button>
-
-                            {tooSmallForToGo && (
-                              <div className="px-2.5 pb-2.5 text-[11.5px] text-rose-200 flex flex-wrap items-center justify-between gap-2">
-                                <span>
-                                  {t.flashExtras.linuxToGo.capacityBlockedDesc}
-                                </span>
-                                {selected && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setOutput({ mode: "usb_uefi" })
-                                    }
-                                    className="h-6 px-2 rounded bg-surface-2 hover:bg-[#1f242d] border border-white/[0.12] text-[11px] text-zinc-200 cursor-pointer shrink-0"
-                                  >
-                                    {
-                                      t.flashExtras.linuxToGo
-                                        .switchToInstallerBtn
-                                    }
-                                  </button>
-                                )}
-                              </div>
-                            )}
-
-                            {selected && !tooSmallForToGo && isToGo && (
-                              <div className="px-2.5 pb-2.5 space-y-2.5">
-                                {/* 1s 4K Random-Write SSD Hardware Redline Benchmark Bar */}
-                                <div className="rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-2">
-                                  <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() =>
-                                        void runUsbBenchmark(d.disk_id)
-                                      }
-                                      className="h-7 px-2.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 disabled:opacity-45 border border-emerald-500/40 text-xs font-semibold text-emerald-300 inline-flex items-center gap-1.5 transition cursor-pointer"
-                                    >
-                                      {isBenchmarkingThis ? (
-                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                      ) : (
-                                        <Gauge className="w-3.5 h-3.5" />
-                                      )}
-                                      <span>
-                                        {isBenchmarkingThis
-                                          ? t.flashExtras.linuxToGo.benchRunning
-                                          : bench
-                                            ? t.flashExtras.linuxToGo
-                                                .benchRetestBtn
-                                            : t.flashExtras.linuxToGo.benchBtn}
-                                      </span>
-                                    </button>
-
-                                    {bench && (
-                                      <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
-                                        <span
-                                          className={
-                                            bench.qualified_for_linux_to_go
-                                              ? "text-emerald-300 font-semibold"
-                                              : "text-rose-300 font-semibold"
-                                          }
-                                        >
-                                          4K Write:{" "}
-                                          {bench.random_4k_write_mbps.toFixed(
-                                            2,
-                                          )}{" "}
-                                          MB/s · {Math.round(bench.iops_4k)}{" "}
-                                          IOPS
-                                        </span>
-                                      </div>
-                                    )}
-                                  </div>
-
-                                  {benchmarkError && (
-                                    <div className="text-xs text-rose-300 font-mono">
-                                      {benchmarkError}
-                                    </div>
-                                  )}
-
-                                  {bench && !bench.qualified_for_linux_to_go && (
-                                    <div className="rounded bg-rose-500/[0.11] border border-rose-500/45 p-2.5 space-y-2 text-xs text-rose-100">
-                                      <div className="flex items-start gap-2">
-                                        <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                                        <p className="leading-relaxed">
-                                          {
-                                            t.flashExtras.linuxToGo
-                                              .benchFailExplain
-                                          }
-                                        </p>
-                                      </div>
-                                      <div className="pl-6">
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setOutput({ mode: "usb_uefi" })
-                                          }
-                                          className="h-7 px-2.5 rounded bg-surface-3 hover:bg-[#1f242d] border border-white/[0.14] text-xs font-medium text-zinc-100 cursor-pointer"
-                                        >
-                                          {
-                                            t.flashExtras.linuxToGo
-                                              .switchToInstallerBtn
-                                          }
-                                        </button>
-                                      </div>
-                                    </div>
-                                  )}
-                                </div>
-
-                                <LinuxToGoPartitionTopologyBlueprint
-                                  diskBytes={d.size_bytes}
-                                  bundleOffline={Boolean(
-                                    output.bundle_offline_packages ?? true,
-                                  )}
-                                  t={t}
-                                />
-                              </div>
-                            )}
-
-                            {selected && !isToGo && (
-                              <div className="px-2.5 pb-2.5">
-                                <UsbPartitionTopologyBlueprint
-                                  diskBytes={d.size_bytes}
-                                  isoBytes={expectedIsoBytes}
-                                  layout={effectiveUsbLayout}
-                                  bundleOffline={Boolean(
-                                    output.bundle_offline_packages ?? true,
-                                  )}
-                                  t={t}
-                                />
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {restoreUsbError && (
-                    <div className="rounded-md bg-rose-500/[0.08] border border-rose-500/35 p-2.5 text-xs text-rose-200">
-                      {restoreUsbError}
-                    </div>
-                  )}
-
-                  {restoreUsbResult && (
-                    <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/35 p-2.5 space-y-1 text-xs">
-                      <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>{t.usbRestore.successTitle}</span>
-                      </div>
-                      <div className="font-mono text-zinc-200 tabular-nums">
-                        {restoreUsbResult.mount_root} (
-                        {restoreUsbResult.volume_label} ·{" "}
-                        {restoreUsbResult.filesystem.toUpperCase()} ·{" "}
-                        {formatSize(restoreUsbResult.size_bytes)})
-                      </div>
-                    </div>
-                  )}
-
-                  <button
-                    type="button"
-                    role="checkbox"
-                    aria-checked={includeFixedUsb}
-                    onClick={() => setIncludeFixedUsb(!includeFixedUsb)}
-                    className="inline-flex items-center gap-2 text-xs text-zinc-400 cursor-pointer"
-                  >
-                    <span
-                      className={`w-3.5 h-3.5 rounded flex items-center justify-center border ${
-                        includeFixedUsb
-                          ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                          : "bg-surface-3 border-zinc-600 text-transparent"
-                      }`}
-                    >
-                      <Check className="w-2.5 h-2.5 stroke-[3]" />
-                    </span>
-                    <span>{t.step4.includeFixedUsb}</span>
-                  </button>
-                </section>
+                <UsbTargetCard
+                  isToGo={isToGo}
+                  isBusy={isBusy}
+                  restoringUsb={restoringUsb}
+                  usbDisks={usbDisks}
+                  selectedUsbDisk={selectedUsbDisk}
+                  usbBenchmarks={usbBenchmarks}
+                  benchmarkingDiskId={benchmarkingDiskId}
+                  benchmarkError={benchmarkError}
+                  runUsbBenchmark={runUsbBenchmark}
+                  output={output}
+                  setOutput={setOutput}
+                  expectedIsoBytes={expectedIsoBytes}
+                  effectiveUsbLayout={effectiveUsbLayout}
+                  includeFixedUsb={includeFixedUsb}
+                  setIncludeFixedUsb={setIncludeFixedUsb}
+                  refreshUsbDisks={refreshUsbDisks}
+                  restoreUsbError={restoreUsbError}
+                  restoreUsbResult={restoreUsbResult}
+                  onOpenRestoreModal={() => {
+                    if (!selectedUsbDisk) return;
+                    clearRestoreUsbStatus();
+                    setRestoreModalOpen(true);
+                  }}
+                  t={t}
+                />
               ) : (
                 needsOutputPath && (
-                  <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
-                        <FolderOpen className="w-4 h-4 text-emerald-400" />
-                        <h2>{t.step4.outputPathLabel}</h2>
-                      </div>
-                      {output.mode === "ventoy_bundle" && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void refreshVentoyTargets(outputPath.trim() || null)
-                          }
-                          className="h-7 px-2.5 rounded-md bg-surface-3 hover:bg-[#1a1e26] border border-white/[0.1] inline-flex items-center gap-1 text-xs text-zinc-200 cursor-pointer"
-                        >
-                          <RefreshCw className="w-3 h-3" />
-                          <span>{t.flashExtras.ventoyRescanBtn}</span>
-                        </button>
-                      )}
-                    </div>
-
-                    {output.mode === "ventoy_bundle" &&
-                      ventoyTargets.length > 0 && (
-                        <div className="space-y-1.5">
-                          <div className="text-[11px] text-emerald-300 font-medium">
-                            {t.flashExtras.ventoyDetectedTitle}:
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {ventoyTargets.map((vt) => {
-                              const isSel =
-                                activeVentoyTarget?.root_path === vt.root_path;
-                              return (
-                                <button
-                                  key={vt.root_path}
-                                  type="button"
-                                  onClick={() => {
-                                    setOutputPath(vt.root_path);
-                                    setVentoyImagePath(
-                                      vt.matching_isos[0] ?? null,
-                                    );
-                                    if (vt.matching_isos.length > 0) {
-                                      setCopyIsoToVentoy(false);
-                                    }
-                                    void refreshVentoyRecipes(vt.root_path);
-                                  }}
-                                  className={`px-2.5 py-1 rounded-md border text-xs font-mono inline-flex items-center gap-1.5 transition cursor-pointer ${
-                                    isSel
-                                      ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-200"
-                                      : "bg-surface-3 hover:bg-[#1b1f27] border-white/[0.08] text-zinc-300"
-                                  }`}
-                                >
-                                  <Usb className="w-3 h-3 text-emerald-400 shrink-0" />
-                                  <span>
-                                    {vt.root_path} ({vt.volume_label} ·{" "}
-                                    {formatSize(vt.free_bytes)})
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-                      )}
-
-                    <div className="flex gap-2">
-                      <input
-                        id="gfl-input-output-path"
-                        type="text"
-                        aria-label={t.step4.outputPathLabel}
-                        value={outputPath}
-                        onChange={(e) => setOutputPath(e.target.value)}
-                        placeholder={
-                          output.mode === "ventoy_bundle"
-                            ? hostFlashCaps.ventoyRootPlaceholder
-                            : output.mode === "vm_seed"
-                              ? `${distroId}-seed.iso`
-                              : `${distroId}-usb.img`
-                        }
-                        className="flex-1 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => void handleBrowseDestination()}
-                        className="h-8 px-3 rounded-md bg-surface-3 hover:bg-[#1a1e26] border border-white/[0.1] text-xs text-zinc-200 cursor-pointer"
-                      >
-                        {t.step4.browseOutput}
-                      </button>
-                    </div>
-
-                    {output.mode === "ventoy_bundle" && (
-                      <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-2.5 text-xs">
-                        {!copyIsoToVentoy &&
-                        (ventoyImagePath ||
-                          (activeVentoyTarget &&
-                            activeVentoyTarget.matching_isos.length > 0)) ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-300">
-                            <span className="inline-flex items-center gap-1.5">
-                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                              <span>
-                                {t.flashExtras.ventoyMatchedIso}{" "}
-                                <code className="font-mono text-zinc-100">
-                                  {ventoyImagePath ??
-                                    activeVentoyTarget?.matching_isos[0]}
-                                </code>
-                              </span>
-                            </span>
-                            {activeVentoyTarget &&
-                              activeVentoyTarget.matching_isos.length > 1 && (
-                                <select
-                                  value={
-                                    ventoyImagePath ??
-                                    activeVentoyTarget.matching_isos[0]
-                                  }
-                                  onChange={(e) =>
-                                    setVentoyImagePath(e.target.value)
-                                  }
-                                  className="h-7 rounded bg-surface-2 border border-white/[0.1] px-2 font-mono text-[11px] text-zinc-200"
-                                >
-                                  {activeVentoyTarget.matching_isos.map(
-                                    (iso) => (
-                                      <option key={iso} value={iso}>
-                                        {iso}
-                                      </option>
-                                    ),
-                                  )}
-                                </select>
-                              )}
-                          </div>
-                        ) : !copyIsoToVentoy ? (
-                          <div className="text-zinc-400">
-                            {t.flashExtras.ventoyNoIsoFound}
-                          </div>
-                        ) : null}
-
-                        <button
-                          type="button"
-                          role="checkbox"
-                          aria-checked={copyIsoToVentoy}
-                          onClick={() => setCopyIsoToVentoy(!copyIsoToVentoy)}
-                          className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer"
-                        >
-                          <span
-                            className={`w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0 ${
-                              copyIsoToVentoy
-                                ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                                : "bg-surface-2 border-zinc-600 text-transparent"
-                            }`}
-                          >
-                            <Check className="w-2.5 h-2.5 stroke-[3]" />
-                          </span>
-                          <span>{t.flashExtras.ventoyCopyIsoLabel}</span>
-                        </button>
-
-                        {copyIsoToVentoy && (
-                          <div className="text-[11px] text-zinc-400 pl-5">
-                            {t.flashExtras.ventoyArchiveIsoTip}
-                          </div>
-                        )}
-
-                        <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
-                          <div className="text-[11px] text-zinc-300 leading-relaxed">
-                            {t.flashExtras.ventoyCoexistHint}
-                          </div>
-                          {activeVentoyTarget?.existing_templates &&
-                            activeVentoyTarget.existing_templates.length >
-                              0 && (
-                              <div className="space-y-1.5">
-                                <div className="text-[11px] text-emerald-300 font-mono">
-                                  {t.flashExtras.ventoyExistingCountPrefix}{" "}
-                                  {activeVentoyTarget.existing_templates.length}{" "}
-                                  (
-                                  {activeVentoyTarget.existing_templates
-                                    .map((p) => p.split("/").pop())
-                                    .join(", ")}
-                                  )
-                                </div>
-                                <button
-                                  type="button"
-                                  role="checkbox"
-                                  aria-checked={replaceVentoyTemplates}
-                                  onClick={() =>
-                                    setReplaceVentoyTemplates(
-                                      !replaceVentoyTemplates,
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer"
-                                >
-                                  <span
-                                    className={`w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0 ${
-                                      replaceVentoyTemplates
-                                        ? "bg-amber-500 border-amber-500 text-zinc-950"
-                                        : "bg-surface-2 border-zinc-600 text-transparent"
-                                    }`}
-                                  >
-                                    <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                  </span>
-                                  <span>{t.flashExtras.ventoyReplaceLabel}</span>
-                                </button>
-                              </div>
-                            )}
-                        </div>
-
-                        {/* Ventoy Multi-Recipe Manager (List & Delete Installed Recipes) */}
-                        <div className="pt-2 border-t border-white/[0.07] space-y-2">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-semibold text-zinc-200 text-xs">
-                              {t.flashExtras.ventoyManager.title}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void refreshVentoyRecipes(outputPath.trim())
-                              }
-                              className="h-6 px-2 rounded bg-surface-2 hover:bg-[#1f242d] border border-white/[0.08] text-[11px] text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              {loadingVentoyRecipes ? (
-                                <Loader2 className="w-3 h-3 animate-spin" />
-                              ) : (
-                                <RefreshCw className="w-3 h-3" />
-                              )}
-                              <span>
-                                {t.flashExtras.ventoyManager.refreshBtn}
-                              </span>
-                            </button>
-                          </div>
-
-                          {ventoyRecipes.length === 0 ? (
-                            <div className="text-[11px] text-zinc-500">
-                              {t.flashExtras.ventoyManager.empty}
-                            </div>
-                          ) : (
-                            <div className="space-y-1.5">
-                              {ventoyRecipes.map((rec) => (
-                                <div
-                                  key={`${rec.image}::${rec.template_path}`}
-                                  className="rounded bg-surface-2 border border-white/[0.07] px-2.5 py-1.5 flex items-center justify-between gap-2"
-                                >
-                                  <div className="min-w-0 space-y-0.5">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      <span className="font-semibold text-zinc-100 truncate">
-                                        {rec.profile_label}
-                                      </span>
-                                      <span
-                                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
-                                          rec.iso_exists_on_drive
-                                            ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
-                                            : "bg-amber-500/15 text-amber-300 border border-amber-500/25"
-                                        }`}
-                                      >
-                                        {rec.iso_exists_on_drive
-                                          ? t.flashExtras.ventoyManager
-                                              .isoPresentBadge
-                                          : t.flashExtras.ventoyManager
-                                              .isoMissingBadge}
-                                      </span>
-                                    </div>
-                                    <div className="text-[10.5px] font-mono text-zinc-400 truncate">
-                                      {rec.template_path} → {rec.image}
-                                    </div>
-                                  </div>
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      void removeVentoyRecipeEntry(
-                                        outputPath.trim(),
-                                        rec.template_path,
-                                      )
-                                    }
-                                    className="h-6 px-2 rounded bg-surface-3 hover:bg-rose-500/15 border border-white/[0.1] hover:border-rose-500/35 text-[11px] text-zinc-300 hover:text-rose-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                                  >
-                                    <Trash2 className="w-3 h-3" />
-                                    <span>
-                                      {t.flashExtras.ventoyManager.removeBtn}
-                                    </span>
-                                  </button>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    )}
-                  </section>
+                  <FileOutputCard
+                    mode={output.mode}
+                    distroId={distroId}
+                    outputPath={outputPath}
+                    setOutputPath={setOutputPath}
+                    ventoyRootPlaceholder={hostFlashCaps.ventoyRootPlaceholder}
+                    handleBrowseDestination={handleBrowseDestination}
+                    ventoyTargets={ventoyTargets}
+                    activeVentoyTarget={activeVentoyTarget}
+                    refreshVentoyTargets={refreshVentoyTargets}
+                    ventoyImagePath={ventoyImagePath}
+                    setVentoyImagePath={setVentoyImagePath}
+                    copyIsoToVentoy={copyIsoToVentoy}
+                    setCopyIsoToVentoy={setCopyIsoToVentoy}
+                    replaceVentoyTemplates={replaceVentoyTemplates}
+                    setReplaceVentoyTemplates={setReplaceVentoyTemplates}
+                    ventoyRecipes={ventoyRecipes}
+                    loadingVentoyRecipes={loadingVentoyRecipes}
+                    refreshVentoyRecipes={refreshVentoyRecipes}
+                    removeVentoyRecipeEntry={removeVentoyRecipeEntry}
+                    t={t}
+                  />
                 )
               )}
 
-              {/* Unified Local Cache (ISO / To-Go Images + GFLCACHE Offline Packages) Drawer */}
-              <section className="rounded-lg bg-surface-2 border border-white/[0.08] px-3.5 py-2.5 space-y-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !cacheDrawerOpen;
-                    setCacheDrawerOpen(next);
-                    if (next) {
-                      void refreshOfflineCache();
-                    }
-                  }}
-                  className="w-full flex items-center justify-between gap-2 text-xs cursor-pointer"
-                >
-                  <span className="inline-flex items-center gap-2 font-semibold text-zinc-200 min-w-0">
-                    <Database className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    <span className="truncate">
-                      {t.flashExtras.cacheDrawer.title}
-                    </span>
-                  </span>
-                  <span className="inline-flex items-center gap-2 shrink-0">
-                    <span
-                      className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded ${
-                        hasAnyCachedData
-                          ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
-                          : "bg-surface-3 text-zinc-400"
-                      }`}
-                    >
-                      {formatSize(totalLocalCacheBytes)}
-                    </span>
-                    {cacheDrawerOpen ? (
-                      <ChevronUp className="w-3.5 h-3.5 text-zinc-400" />
-                    ) : (
-                      <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
-                    )}
-                  </span>
-                </button>
-
-                {cacheDrawerOpen && (
-                  <div className="pt-2 border-t border-white/[0.07] space-y-3 text-xs">
-                    {/* Cached ISOs & To-Go Images */}
-                    <div className="space-y-1.5">
-                      <div className="text-[11px] font-semibold text-zinc-300">
-                        {t.flashExtras.cacheDrawer.isoSection}
-                      </div>
-                      {!isoCache || isoCache.entries.length === 0 ? (
-                        <div className="text-[11px] text-zinc-500">
-                          {t.flashExtras.cacheDrawer.isoEmpty}
-                        </div>
-                      ) : (
-                        <div className="space-y-1">
-                          {isoCache.entries.map((entry) => (
-                            <div
-                              key={entry.filename}
-                              className="rounded bg-surface-3 border border-white/[0.06] px-2.5 py-1.5 flex items-center justify-between gap-2"
-                            >
-                              <div className="min-w-0 flex items-center gap-2">
-                                <span className="font-mono text-[11px] text-zinc-200 truncate">
-                                  {entry.filename}
-                                </span>
-                                <span className="text-[10.5px] font-mono tabular-nums text-zinc-400 shrink-0">
-                                  ({formatSize(entry.size_bytes)})
-                                </span>
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  void deleteCachedIsoFile(entry.filename)
-                                }
-                                className="h-6 px-2 rounded bg-surface-2 hover:bg-rose-500/15 border border-white/[0.09] hover:border-rose-500/35 text-[11px] text-zinc-300 hover:text-rose-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
-                              >
-                                <Trash2 className="w-3 h-3" />
-                                <span>{t.flashExtras.isoCacheClear}</span>
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* GFLCACHE Offline Packages & Flatpak OSTree */}
-                    <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] font-semibold text-zinc-300">
-                          {t.flashExtras.cacheDrawer.offlineSection}
-                        </span>
-                        {offlineCache &&
-                          (offlineCache.total_bytes > 0 ||
-                            offlineCache.direct_packages.length > 0 ||
-                            offlineCache.ostree_objects_count > 0) && (
-                            <button
-                              type="button"
-                              disabled={clearingOfflineCache}
-                              onClick={() => void clearOfflineCacheFiles()}
-                              className="h-6 px-2 rounded bg-surface-3 hover:bg-rose-500/15 disabled:opacity-45 border border-white/[0.1] hover:border-rose-500/35 text-[11px] text-zinc-300 hover:text-rose-200 inline-flex items-center gap-1 cursor-pointer"
-                            >
-                              <Trash2 className="w-3 h-3" />
-                              <span>
-                                {clearingOfflineCache
-                                  ? t.flashExtras.cacheDrawer.clearingBtn
-                                  : t.flashExtras.cacheDrawer.clearOfflineBtn}
-                              </span>
-                            </button>
-                          )}
-                      </div>
-
-                      {!offlineCache ||
-                      (offlineCache.total_bytes === 0 &&
-                        offlineCache.direct_packages.length === 0 &&
-                        offlineCache.ostree_objects_count === 0) ? (
-                        <div className="text-[11px] text-zinc-500">
-                          {t.flashExtras.cacheDrawer.offlineEmpty}
-                        </div>
-                      ) : (
-                        <div className="rounded bg-surface-3 border border-white/[0.06] px-2.5 py-1.5 space-y-1">
-                          <div className="font-mono text-[11px] text-emerald-300 tabular-nums">
-                            {formatSize(offlineCache.total_bytes)} —{" "}
-                            {offlineCache.direct_packages.length} +{" "}
-                            {offlineCache.ostree_objects_count}{" "}
-                            {t.flashExtras.cacheDrawer.offlineSummary}
-                          </div>
-                          {offlineCache.direct_packages.length > 0 && (
-                            <div className="text-[10.5px] font-mono text-zinc-400 truncate">
-                              {offlineCache.direct_packages
-                                .map((p) => p.filename)
-                                .join(", ")}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                )}
-              </section>
+              <LocalCacheCard
+                isoCache={isoCache}
+                deleteCachedIsoFile={deleteCachedIsoFile}
+                offlineCache={offlineCache}
+                clearingOfflineCache={clearingOfflineCache}
+                refreshOfflineCache={refreshOfflineCache}
+                clearOfflineCacheFiles={clearOfflineCacheFiles}
+                t={t}
+              />
             </div>
           </fieldset>
 
-          {/* Signature Moment #1B: 5-Stage Pipeline Telemetry Console */}
+          {/* 5-Stage Pipeline Telemetry Console with Monotonic Progress Bar */}
           <section className="rounded-lg bg-surface-3 border border-white/[0.09] p-4 space-y-3.5">
-            {/* 5-Stage Pipeline Stepper */}
             <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
               {stages.map((label, idx) => {
                 const done = activeStageIdx > idx;
@@ -2049,7 +959,7 @@ export function PanelFlash() {
                   <button
                     type="button"
                     onClick={() => setShowEventLog((v) => !v)}
-                    className="h-9 px-2.5 rounded-md bg-surface-2 hover:bg-[#1c2028] border border-white/[0.08] inline-flex items-center gap-1 text-xs text-zinc-300 cursor-pointer"
+                    className="h-9 px-2.5 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] inline-flex items-center gap-1 text-xs text-zinc-300 cursor-pointer"
                   >
                     <TerminalSquare className="w-3.5 h-3.5 text-zinc-400" />
                     <span>{t.flashExtras.eventLogToggle}</span>
@@ -2103,12 +1013,18 @@ export function PanelFlash() {
 
             {(building || progressInfo) && (
               <div className="space-y-1">
-                <div className="w-full h-2 rounded-full bg-surface-2 overflow-hidden">
+                <div
+                  role="progressbar"
+                  aria-valuenow={monotonicPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="w-full h-2 rounded-full bg-surface-2 overflow-hidden"
+                >
                   <div
                     className={`h-full transition-all duration-200 ${
                       isArmed ? "bg-rose-400" : "bg-emerald-400"
                     }`}
-                    style={{ width: `${progressInfo?.pct ?? 20}%` }}
+                    style={{ width: `${Math.max(monotonicPct, 8)}%` }}
                   />
                 </div>
               </div>
@@ -2159,7 +1075,6 @@ export function PanelFlash() {
                   {buildResult.output_location} — {buildResult.summary}
                 </p>
 
-                {/* Anti-"Windows Format Disk" Warning Banner for Physical UEFI USB / Portable SSD */}
                 {(buildResult.mode === "usb_uefi" ||
                   buildResult.mode === "linux_to_go") &&
                   hostFlashCaps.showWindowsFormatPopupWarning && (
@@ -2191,7 +1106,6 @@ export function PanelFlash() {
                     </p>
                   )}
 
-                {/* Interactive Target-PC Brand BIOS & VMD Emergency QR Cheat-Sheet Card */}
                 <EmergencyQrCheatSheetCard
                   distroId={distroId}
                   distroName={currentDistro?.name ?? distroId}
@@ -2210,14 +1124,13 @@ export function PanelFlash() {
       )}
 
       {/* Physical USB / Portable SSD Erase Confirmation Modal */}
-      {usbEraseModalOpen && selectedUsbDisk && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={usbEraseTitleId}
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="max-w-md w-full rounded-xl bg-surface-elevated border border-amber-500/45 p-5 space-y-3.5 shadow-2xl">
+      <Modal
+        open={Boolean(usbEraseModalOpen && selectedUsbDisk)}
+        onClose={() => setUsbEraseModalOpen(false)}
+        labelledBy={usbEraseTitleId}
+      >
+        {selectedUsbDisk && (
+          <div className="rounded-xl bg-surface-elevated border border-amber-500/45 p-5 space-y-3.5 shadow-2xl">
             <div className="flex items-center gap-2 text-amber-300 font-semibold text-[15px]">
               <Usb className="w-5 h-5 shrink-0" />
               <h3 id={usbEraseTitleId}>
@@ -2258,7 +1171,7 @@ export function PanelFlash() {
               <button
                 type="button"
                 onClick={() => setUsbEraseModalOpen(false)}
-                className="h-8 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] border border-white/[0.08] text-zinc-200 cursor-pointer"
+                className="h-8 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.08] text-zinc-200 cursor-pointer"
               >
                 {t.step4.cancel}
               </button>
@@ -2278,69 +1191,65 @@ export function PanelFlash() {
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
 
       {/* Double-Confirmation Modal for Full-Wipe Arming */}
-      {wipeModalOpen && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={wipeTitleId}
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="max-w-md w-full rounded-xl bg-surface-elevated border border-rose-500/50 p-5 space-y-3.5 shadow-2xl">
-            <div className="flex items-center gap-2 text-rose-400 font-semibold text-[15px]">
-              <AlertTriangle className="w-5 h-5 shrink-0" />
-              <h3 id={wipeTitleId}>{t.step4.wipeModalTitle}</h3>
-            </div>
-            <p className="text-xs text-zinc-300 leading-relaxed">
-              {t.step4.wipeModalBody}
-            </p>
-            <input
-              type="text"
-              autoFocus
-              aria-label={t.step4.wipeConfirmPlaceholder}
-              value={wipeConfirmText}
-              onChange={(e) => setWipeConfirmText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && wipeConfirmText.trim() === "WIPE") {
-                  handleConfirmWipe();
-                }
-              }}
-              placeholder={t.step4.wipeConfirmPlaceholder}
-              className="w-full h-9 rounded-md bg-surface-3 border border-rose-500/45 px-3 text-xs font-mono text-zinc-100 select-text"
-            />
-            <div className="flex justify-end gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => setWipeModalOpen(false)}
-                className="h-8 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] border border-white/[0.08] text-zinc-200 cursor-pointer"
-              >
-                {t.step4.cancel}
-              </button>
-              <button
-                type="button"
-                disabled={wipeConfirmText.trim() !== "WIPE"}
-                onClick={handleConfirmWipe}
-                className="h-8 px-3.5 rounded-md text-xs font-semibold bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white cursor-pointer"
-              >
-                {t.step4.confirmWipe}
-              </button>
-            </div>
+      <Modal
+        open={wipeModalOpen}
+        onClose={() => setWipeModalOpen(false)}
+        labelledBy={wipeTitleId}
+      >
+        <div className="rounded-xl bg-surface-elevated border border-rose-500/50 p-5 space-y-3.5 shadow-2xl">
+          <div className="flex items-center gap-2 text-rose-400 font-semibold text-[15px]">
+            <AlertTriangle className="w-5 h-5 shrink-0" />
+            <h3 id={wipeTitleId}>{t.step4.wipeModalTitle}</h3>
+          </div>
+          <p className="text-xs text-zinc-300 leading-relaxed">
+            {t.step4.wipeModalBody}
+          </p>
+          <input
+            type="text"
+            aria-label={t.step4.wipeConfirmPlaceholder}
+            value={wipeConfirmText}
+            onChange={(e) => setWipeConfirmText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && wipeConfirmText.trim() === "WIPE") {
+                handleConfirmWipe();
+              }
+            }}
+            placeholder={t.step4.wipeConfirmPlaceholder}
+            className="w-full h-9 rounded-md bg-surface-3 border border-rose-500/45 px-3 text-xs font-mono text-zinc-100 select-text"
+          />
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setWipeModalOpen(false)}
+              className="h-8 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.08] text-zinc-200 cursor-pointer"
+            >
+              {t.step4.cancel}
+            </button>
+            <button
+              type="button"
+              disabled={wipeConfirmText.trim() !== "WIPE"}
+              onClick={handleConfirmWipe}
+              className="h-8 px-3.5 rounded-md text-xs font-semibold bg-rose-500 hover:bg-rose-400 disabled:opacity-40 text-white cursor-pointer"
+            >
+              {t.step4.confirmWipe}
+            </button>
           </div>
         </div>
-      )}
+      </Modal>
 
       {/* Confirmation Modal for 1-Click Full-Capacity USB Restore */}
-      {restoreModalOpen && selectedUsbDisk && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby={restoreTitleId}
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
-        >
-          <div className="max-w-md w-full rounded-xl bg-surface-elevated border border-white/[0.12] p-5 space-y-3.5 shadow-2xl">
+      <Modal
+        open={Boolean(restoreModalOpen && selectedUsbDisk)}
+        onClose={() => setRestoreModalOpen(false)}
+        labelledBy={restoreTitleId}
+        lockClose={restoringUsb}
+      >
+        {selectedUsbDisk && (
+          <div className="rounded-xl bg-surface-elevated border border-white/[0.12] p-5 space-y-3.5 shadow-2xl">
             <div className="flex items-center gap-2 text-emerald-300 font-semibold text-[15px]">
               <RotateCcw className="w-4 h-4 shrink-0" />
               <h3 id={restoreTitleId}>{t.usbRestore.modalTitle}</h3>
@@ -2395,25 +1304,25 @@ export function PanelFlash() {
               <button
                 type="button"
                 onClick={() => setRestoreModalOpen(false)}
-                className="h-8 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-[#22262e] border border-white/[0.08] text-zinc-200 cursor-pointer"
+                className="h-8 px-3.5 rounded-md text-xs font-medium bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.08] text-zinc-200 cursor-pointer"
               >
                 {t.usbRestore.cancelBtn}
               </button>
               <button
                 type="button"
+                disabled={restoringUsb}
                 onClick={() => {
                   setRestoreModalOpen(false);
-                  void restoreSelectedUsb(restoreLabel || "USB_DRIVE");
+                  void restoreSelectedUsb(restoreLabel);
                 }}
-                className="h-8 px-3.5 rounded-md text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 cursor-pointer"
+                className="h-8 px-3.5 rounded-md text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 cursor-pointer"
               >
                 {t.usbRestore.confirmBtn}
               </button>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </Modal>
     </div>
   );
 }
-

@@ -5,6 +5,7 @@ pub mod elevate;
 pub mod state;
 
 use state::AppState;
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -17,43 +18,62 @@ pub fn run() {
         .try_init();
 
     if let Ok(exe) = std::env::current_exe() {
-        let _ = gfl_platform_win::ensure_url_protocol_registered(&exe);
+        let _ = gfl_platform::ensure_url_protocol_registered(&exe);
     }
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            // Forward incoming `goforlinux://recipe?r=...` deep links to the running instance
+            // and raise the main window to the foreground.
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let st = handle.state::<AppState>();
+                let cat = st.catalog.read().await.catalog.clone();
+                if let Some(recipe) =
+                    commands::catalog::extract_startup_recipe_from_args(argv.iter().skip(1), &cat)
+                {
+                    *st.pending_deep_link_recipe.lock().await = Some(recipe.clone());
+                    let _ = handle.emit("gfl:deep-link-recipe", &recipe);
+                }
+            });
+        }))
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
-            commands::get_catalog,
-            commands::get_startup_recipe,
-            commands::ack_startup_recipe,
-            commands::get_host_defaults,
-            commands::get_host_preflight,
-            commands::read_current_wifi,
-            commands::read_current_wifi_detailed,
-            commands::list_usb_disks,
-            commands::benchmark_usb_disk,
-            commands::restore_usb_disk,
-            commands::export_recipe,
-            commands::import_recipe,
-            commands::run_speedtest,
-            commands::flathub_search,
-            commands::flathub_popular,
-            commands::hash_password,
-            commands::validate_intent,
-            commands::preview_payload,
-            commands::inspect_local_iso,
-            commands::list_iso_cache,
-            commands::delete_cached_iso,
-            commands::inspect_offline_cache,
-            commands::clear_offline_cache,
-            commands::scan_ventoy_targets,
-            commands::list_ventoy_recipes,
-            commands::remove_ventoy_recipe,
-            commands::open_disk_management,
-            commands::open_power_options,
-            commands::cancel_build,
-            commands::execute_build,
+            commands::catalog::get_catalog,
+            commands::catalog::get_startup_recipe,
+            commands::catalog::ack_startup_recipe,
+            commands::host::get_host_defaults,
+            commands::host::get_host_preflight,
+            commands::host::read_current_wifi,
+            commands::host::read_current_wifi_detailed,
+            commands::disk::list_usb_disks,
+            commands::disk::benchmark_usb_disk,
+            commands::disk::restore_usb_disk,
+            commands::catalog::export_recipe,
+            commands::catalog::import_recipe,
+            commands::catalog::run_speedtest,
+            commands::catalog::flathub_search,
+            commands::catalog::hash_password,
+            commands::catalog::validate_intent,
+            commands::catalog::preview_payload,
+            commands::disk::inspect_local_iso,
+            commands::disk::list_iso_cache,
+            commands::disk::delete_cached_iso,
+            commands::disk::inspect_offline_cache,
+            commands::disk::clear_offline_cache,
+            commands::ventoy::scan_ventoy_targets,
+            commands::ventoy::list_ventoy_recipes,
+            commands::ventoy::remove_ventoy_recipe,
+            commands::host::open_disk_management,
+            commands::host::open_power_options,
+            commands::build::cancel_build,
+            commands::build::execute_build,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GoForLinux desktop wizard");

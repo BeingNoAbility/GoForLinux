@@ -2,24 +2,25 @@
 //!
 //! Shared, I/O-free data contracts for GoForLinux:
 //!
-//! - [`UserIntent`]: everything the plain-language wizard collects from the user.
+//! - [`UserIntent`]: everything the wizard or CLI collects from the user.
 //! - [`GflRecipe`]: secret-free, shareable `.gfl.json` & `#r=<base64url>` setup recipe.
 //! - [`RemoteCatalog`]: signed, hot-updatable distro / mirror / app metadata.
+//! - [`TargetPlanMeta`] & [`TargetPlanSecrets`]: split public/secret JSON plans consumed by
+//!   the static target-side `gfl-agent` binary (`0644 plan-meta.json` + `0600 plan-secrets.json`).
 //! - [`GeneratedPayload`]: the distro-agnostic output of a distro adapter.
 //! - [`MirrorSpeedReport`]: the result of a geo-aware mirror speed test.
-//!
-//! Every top-level document carries an explicit `schema_version` so the format can evolve
-//! (and be shared as community "recipes") without breaking older clients.
 
 pub mod catalog;
 pub mod intent;
 pub mod payload;
+pub mod plan;
 pub mod recipe;
 pub mod validation;
 
 pub use catalog::*;
 pub use intent::*;
 pub use payload::*;
+pub use plan::*;
 pub use recipe::*;
 pub use validation::{
     MAX_SSH_AUTHORIZED_KEYS, ValidationError, hash_password_sha512, is_safe_url, is_sha512_crypt,

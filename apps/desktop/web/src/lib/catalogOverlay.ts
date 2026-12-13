@@ -1,21 +1,27 @@
 /**
- * Pure non-mutating v0.3 & v0.4 catalog overlay driven directly by the single-source-of-truth
+ * Pure non-mutating v0.4 catalog overlay driven directly by the single-source-of-truth
  * `catalog/builtins.v04.json` shared 1:1 with `crates/gfl-catalog/src/builtins.rs`.
  *
- * Keeps `catalog/catalog.v1.json` + `catalog/catalog.v1.json.minisig` byte-for-byte untouched
- * on disk so cold-key Minisign verification passes while guaranteeing zero Rust/TypeScript
- * catalog drift across Desktop, CLI, and the Online Recipe Workshop.
+ * Matches Rust `gfl_catalog::builtins`:
+ * - When `raw.generated_at` is strictly newer than the bundled cold-signed catalog timestamp
+ *   (`2026-12-11T08:00:00Z`), the signed remote catalog holds full add/remove authority and
+ *   this legacy overlay is skipped.
+ * - Otherwise, merges missing mirror pools, distros, i18n copy, To-Go metadata, and
+ *   `immutable_installer` definitions for Bazzite / Fedora Atomic.
  */
 
 import rawBuiltinsOverlay from "../../../../../catalog/builtins.v04.json" with { type: "json" };
 import type {
   CuratedApp,
+  CuratedInstaller,
   DistroSpec,
   MirrorEntry,
   MirrorPool,
   RemoteCatalog,
   ToGoImageSpec,
 } from "../types/gfl.ts";
+
+export const BUNDLED_CATALOG_GENERATED_AT = "2026-12-11T08:00:00Z";
 
 interface DistroEnrichment {
   scene_badge_i18n?: Record<string, string>;
@@ -30,6 +36,7 @@ interface PresetEnrichment {
 
 interface AppEnrichment {
   description_i18n?: Record<string, string>;
+  immutable_installer?: CuratedInstaller | null;
 }
 
 interface BuiltinsOverlaySpec {
@@ -57,7 +64,18 @@ function withMissingI18n(
   return out;
 }
 
+function isNewerSignedCatalog(generatedAt: string | undefined): boolean {
+  if (!generatedAt) return false;
+  const parsed = Date.parse(generatedAt);
+  const baseline = Date.parse(BUNDLED_CATALOG_GENERATED_AT);
+  return Number.isFinite(parsed) && Number.isFinite(baseline) && parsed > baseline;
+}
+
 export function enrichBundledCatalog(raw: RemoteCatalog): RemoteCatalog {
+  if (isNewerSignedCatalog(raw.generated_at)) {
+    return raw;
+  }
+
   const mirror_pools: Record<string, MirrorPool> = {
     ...raw.mirror_pools,
   };
@@ -125,6 +143,11 @@ export function enrichBundledCatalog(raw: RemoteCatalog): RemoteCatalog {
         a.description_i18n,
         patch.description_i18n,
       ),
+      immutable_installer:
+        a.immutable_installer ??
+        (patch.immutable_installer
+          ? structuredClone(patch.immutable_installer)
+          : undefined),
     };
   });
 

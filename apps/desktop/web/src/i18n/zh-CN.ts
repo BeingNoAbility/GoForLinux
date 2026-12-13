@@ -245,17 +245,6 @@ export const zhCN: Dictionary = {
     ventoyReplaceLabel: "覆盖该 ISO 已有的自动安装配方（不勾选则并存追加）",
     ventoyArchiveIsoTip:
       "勾选自动拷入官方 ISO 时，默认归档至 Ventoy U 盘标准的 /ISO/ 目录保持根目录整洁。",
-    webVentoyZipTitle:
-      "Linux / macOS 用户或已有 Ventoy 启动盘？浏览器本地直出离线配置包 (.zip)",
-    webVentoyZipBody:
-      "如果手头已有 Ventoy 多系统启动盘，在下方设定新系统的用户名与登录密码，即可直接在浏览器打包下载 GoForLinux-Ventoy-Bundle.zip。",
-    webVentoyUsernamePlaceholder: "Linux 用户名（如 alex）",
-    webVentoyPasswordPlaceholder: "设置开机密码（至少 4 位）",
-    webVentoyDownloadBtn: "本地生成并下载 GoForLinux-Ventoy-Bundle.zip",
-    webVentoyBuildingBtn: "正在本地哈希并打包 ZIP…",
-    webVentoyReadyPrefix: "已生成并下载：",
-    webVentoyUnzipHint:
-      "将压缩包直接解压至 Ventoy U 盘根目录，并将未修改的官方原版 ISO 放入 /ISO/（或根目录）即可在启动时选择该配方。",
     nativeSteamRecommendedBadge: "共享 NTFS 游戏盘推荐",
     webDownloadGuideNote:
       "打开 GoForLinux 桌面客户端后，点击左下角「装机配方 -> 从剪贴板粘贴配方」（或直接点上方“已装客户端？直接唤起”）即可一秒导入当前配置。",
@@ -712,5 +701,55 @@ export const zhCN: Dictionary = {
     tabFiles: "注入文件结构",
     rendering: "正在渲染预览...",
     close: "关闭预览",
+  },
+  studio: {
+    webSteps: {
+      system: "系统与区域",
+      apps: "软件方案",
+      flash: "导出与交接",
+    },
+    webRegionLabel: "区域与镜像策略",
+    webRecipeQrTitle: "扫码带走装机配方",
+    webRecipeQrSubtitle:
+      "不含任何密码或 Wi-Fi 密钥 — 手机扫码转发或在电脑端 GoForLinux 桌面客户端一键导入。",
+    modeSelectorTitle: "今天想制作哪种 Linux 介质？",
+    modeSelectorSubtitle:
+      "先确定使用方式，GoForLinux 会自动适配安全策略、镜像来源与分区指引。",
+    modeCards: {
+      usb_uefi: {
+        title: "UEFI 装机启动 U 盘",
+        desc: "保留原版 Secure Boot 签名，支持与 Windows 共存双系统或单盘纯净安装。",
+      },
+      linux_to_go: {
+        title: "Linux To Go 随身固态",
+        desc: "写入 USB 3.2 / NVMe 移动固态硬盘，插上电脑即进持久化桌面，零触碰本机硬盘。",
+      },
+      ventoy_bundle: {
+        title: "Ventoy 多系统追加",
+        desc: "向已有 Ventoy U 盘写入自动装机配方，与其它 ISO 优雅共存。",
+      },
+      vm_seed: {
+        title: "虚拟机种子 ISO",
+        desc: "导出 CIDATA / OEMDRV 自动应答镜像，适配 QEMU、VMware、VirtualBox 与 PVE。",
+      },
+    },
+    devDrawerTitle: "开发者与高级环境选项",
+    devDrawerSubtitle:
+      "可选基础开发工具链、Podman / Docker 容器运行时及沙盒隔离 HTTPS Dotfiles 仓库。",
+    emptySearchTitle: "没有找到符合当前搜索条件的应用。",
+    emptySearchReset: "清空搜索与分类筛选",
+    badges: {
+      deb: "DEB",
+      rpm: "RPM",
+      flatpak: "Flatpak",
+      pre_baked: "镜像预装",
+      native: "系统原生",
+    },
+    resetModalTitle: "重置已保存的偏好设置？",
+    resetModalBody:
+      "将恢复默认发行版、区域、软件选择和本地表单配置；已下载缓存的官方 ISO 镜像不会被删除。",
+    resetModalConfirm: "确认重置",
+    errorBoundaryTitle: "工作台界面发生意外错误",
+    errorBoundaryReload: "重置视图并恢复",
   },
 };

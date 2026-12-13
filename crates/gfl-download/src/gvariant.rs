@@ -6,6 +6,10 @@
 
 use std::collections::BTreeMap;
 
+/// Maximum element count permitted in a single GVariant variable-sized array so a crafted
+/// payload cannot force massive `Vec` allocation.
+const MAX_VAR_ARRAY_ELEMENTS: usize = 500_000;
+
 /// Strict 4-segment OSTree ref validator (`app/<id>/<arch>/<branch>` or
 /// `runtime/<id>/<arch>/<branch>`):
 /// - `1..=255` ASCII bytes total
@@ -37,26 +41,28 @@ pub fn is_safe_ostree_ref(r: &str) -> bool {
     })
 }
 
-/// Non-deployable auxiliary branches legitimately published in Flathub `summaries/<arch>.gz`
-/// (`appstream/<arch>`, `appstream2/<arch>`, `screenshots/<arch>`, `ostree-metadata`).
-/// These are skipped (never staged to disk), while any malformed or traversal ref fails closed.
-fn is_ignorable_flathub_aux_ref(r: &str) -> bool {
-    if r == "ostree-metadata" {
+/// Detect path traversal, control characters, or obviously hostile ref names so a MITM
+/// summary carrying traversal payloads fails closed immediately.
+fn is_hostile_ref_name(r: &str) -> bool {
+    if r.is_empty()
+        || r.len() > 255
+        || r.contains("..")
+        || r.contains('\\')
+        || r.contains(':')
+        || r.starts_with('/')
+        || r.ends_with('/')
+        || r.bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return true;
     }
-    if r.is_empty() || r.len() > 255 || r.contains("..") || r.contains('\\') || r.contains(':') {
-        return false;
-    }
-    let mut segs = r.split('/');
-    let (Some(prefix), Some(arch), None) = (segs.next(), segs.next(), segs.next()) else {
-        return false;
-    };
-    matches!(prefix, "appstream" | "appstream2" | "screenshots")
-        && !arch.is_empty()
-        && !arch.starts_with('.')
-        && arch
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    r.split('/').any(|seg| {
+        seg.is_empty()
+            || seg.starts_with('.')
+            || !seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    })
 }
 
 /// Static field layout descriptor for a GVariant tuple/struct.
@@ -140,7 +146,12 @@ pub fn split_var_array(buf: &[u8], elem_align: usize) -> Result<Vec<&[u8]>, Stri
         return Err("invalid GVariant array framing table bounds".into());
     }
     let count = (buf.len() - table_start) / w;
-    let mut out = Vec::with_capacity(count);
+    if count > MAX_VAR_ARRAY_ELEMENTS {
+        return Err(format!(
+            "GVariant array element count {count} exceeds safety cap ({MAX_VAR_ARRAY_ELEMENTS})"
+        ));
+    }
+    let mut out = Vec::with_capacity(count.min(4096));
     let mut prev_end = 0usize;
     for i in 0..count {
         let start = align_up(prev_end, elem_align)
@@ -253,6 +264,55 @@ pub fn parse_summary_idx(buf: &[u8]) -> Result<BTreeMap<String, String>, String>
     Ok(out)
 }
 
+/// Encode a GVariant tuple `(T0, T1, ..., Tn-1)` according to `specs`.
+pub(crate) fn encode_tuple(fields: &[(&[u8], FieldSpec)]) -> Vec<u8> {
+    let non_last_vars = if fields.is_empty() {
+        0
+    } else {
+        fields[..fields.len() - 1]
+            .iter()
+            .filter(|(_, s)| s.fixed_size.is_none())
+            .count()
+    };
+    let mut body = Vec::new();
+    let mut ends = Vec::new();
+    for (idx, (bytes, spec)) in fields.iter().enumerate() {
+        let aligned = align_up(body.len(), spec.align).expect("tuple alignment overflow");
+        body.resize(aligned, 0);
+        body.extend_from_slice(bytes);
+        if spec.fixed_size.is_none() && idx + 1 < fields.len() {
+            ends.push(body.len());
+        }
+    }
+    if non_last_vars == 0 {
+        return body;
+    }
+    let mut w = 1usize;
+    loop {
+        let total = body.len() + non_last_vars * w;
+        let needed = offset_width(total);
+        if needed <= w {
+            break;
+        }
+        w = needed;
+    }
+    let mut out = body;
+    for &end in ends.iter().rev() {
+        write_offset_le(&mut out, end, w);
+    }
+    out
+}
+
+fn write_offset_le(out: &mut Vec<u8>, val: usize, width: usize) {
+    match width {
+        1 => out.push(val as u8),
+        2 => out.extend_from_slice(&(val as u16).to_le_bytes()),
+        4 => out.extend_from_slice(&(val as u32).to_le_bytes()),
+        8 => out.extend_from_slice(&(val as u64).to_le_bytes()),
+        _ => unreachable!(),
+    }
+}
+
 /// Metadata extracted for a single OSTree ref (`app/<id>/x86_64/stable` or `runtime/...`)
 /// inside `summaries/<arch-sha256>.gz`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,28 +320,65 @@ pub struct SummaryRefEntry {
     pub ref_name: String,
     pub commit_sha256: String,
     pub commit_bytes: [u8; 32],
-    /// Required runtime ref from `[Application]`/`[Runtime]` `runtime=...` in `xa.data` (e.g.
-    /// `org.kde.Platform/x86_64/6.8`), normalized without `runtime/` prefix.
+    /// Required runtime ref from `[Application]`/`[Runtime]` `runtime=...` in `xa.data`/`xa.cache`
+    /// (e.g. `org.kde.Platform/x86_64/6.8`), normalized without `runtime/` prefix.
     pub required_runtime: Option<String>,
-    /// Raw INI metadata from `xa.data` (`(tts)`).
+    /// Raw INI metadata from `xa.data` / `xa.cache` (`(tts)`).
     pub flatpak_metadata_ini: Option<String>,
+    /// True when the Flatpak requires online vendor payload download (`[Extra Data]` / `eds`)
+    /// at install time and therefore cannot complete fully offline.
+    pub has_extra_data: bool,
+}
+
+fn parse_xa_cache_map(buf: &[u8]) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for entry in split_var_array(buf, 8)? {
+        let kv = split_tuple(entry, &[FieldSpec::VAR_1, FieldSpec::VAR_8])?;
+        let key = decode_str(kv[0])?;
+        if let Ok(fields) = split_tuple(kv[1], &[FieldSpec::U64, FieldSpec::U64, FieldSpec::VAR_1])
+            && let Ok(ini) = decode_str(fields[2])
+        {
+            out.insert(key.to_string(), ini.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn ini_has_extra_data(ini: &str) -> bool {
+    ini.lines().any(|raw| {
+        let line = raw.trim();
+        line.eq_ignore_ascii_case("[Extra Data]") || line.starts_with("[Extra Data ")
+    })
 }
 
 /// Parse `summaries/<arch>.gz` (uncompressed GVariant `(a(s(taya{sv}))a{sv})`).
 pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry>, String> {
     let root = split_tuple(buf, &[FieldSpec::VAR_8, FieldSpec::VAR_8])?;
+
+    // Optional top-level `xa.cache` (`a{s(tts)}`) used by non-indexed/older Flatpak summaries.
+    let mut xa_cache: BTreeMap<String, String> = BTreeMap::new();
+    if !root[1].is_empty()
+        && let Ok(top_meta) = parse_asv(root[1])
+        && let Some(&(cache_bytes, cache_ty)) = top_meta.get("xa.cache")
+        && cache_ty == "a{s(tts)}"
+    {
+        xa_cache = parse_xa_cache_map(cache_bytes)?;
+    }
+
     let mut out = BTreeMap::new();
 
     for item in split_var_array(root[0], 8)? {
         let pair = split_tuple(item, &[FieldSpec::VAR_1, FieldSpec::VAR_8])?;
         let ref_name = decode_str(pair[0])?.to_string();
-        if !is_safe_ostree_ref(&ref_name) {
-            if is_ignorable_flathub_aux_ref(&ref_name) {
-                continue;
-            }
+        if is_hostile_ref_name(&ref_name) {
             return Err(format!(
                 "unsafe or malformed OSTree ref `{ref_name}` in summary"
             ));
+        }
+        if !is_safe_ostree_ref(&ref_name) {
+            // Safely skip non-4-segment Flathub auxiliary/legacy refs such as `appstream/x86_64`,
+            // `appstream2/x86_64`, `ostree-metadata`, or legacy `org.freedesktop.Platform.GL.default/x86_64/20.08`.
+            continue;
         }
 
         let info = split_tuple(
@@ -298,6 +395,7 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
         let rmeta = parse_asv(info[2])?;
         let mut flatpak_metadata_ini = None;
         let mut required_runtime = None;
+        let mut has_extra_data = rmeta.contains_key("eds");
 
         if let Some(&(xa_bytes, xa_ty)) = rmeta.get("xa.data")
             && xa_ty == "(tts)"
@@ -308,7 +406,12 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
             && let Ok(ini_str) = decode_str(xa_fields[2])
         {
             required_runtime = extract_ini_runtime(ini_str)?;
+            has_extra_data |= ini_has_extra_data(ini_str);
             flatpak_metadata_ini = Some(ini_str.to_string());
+        } else if let Some(ini_str) = xa_cache.get(&ref_name) {
+            required_runtime = extract_ini_runtime(ini_str)?;
+            has_extra_data |= ini_has_extra_data(ini_str);
+            flatpak_metadata_ini = Some(ini_str.clone());
         }
 
         out.insert(
@@ -319,6 +422,7 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
                 commit_bytes,
                 required_runtime,
                 flatpak_metadata_ini,
+                has_extra_data,
             },
         );
     }
@@ -334,7 +438,10 @@ fn extract_ini_runtime(ini: &str) -> Result<Option<String>, String> {
             in_app_or_rt = matches!(line, "[Application]" | "[Runtime]");
             continue;
         }
-        if in_app_or_rt && let Some(val) = line.strip_prefix("runtime=") {
+        if in_app_or_rt
+            && let Some((key, val)) = line.split_once('=')
+            && key.trim() == "runtime"
+        {
             let clean = val.trim();
             if !clean.is_empty() {
                 let short = clean.strip_prefix("runtime/").unwrap_or(clean);
@@ -439,6 +546,8 @@ impl DeltaFallbackObject {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedDeltaSuperblock {
+    pub from_csum: Vec<u8>,
+    pub to_csum: [u8; 32],
     pub commit_bytes: Vec<u8>,
     pub parts: Vec<DeltaPartSpec>,
     pub fallbacks: Vec<DeltaFallbackObject>,
@@ -463,6 +572,19 @@ pub fn parse_delta_superblock(buf: &[u8]) -> Result<ParsedDeltaSuperblock, Strin
         ],
     )?;
 
+    if !(fields[2].is_empty() || fields[2].len() == 32) {
+        return Err(format!(
+            "delta superblock from_csum has invalid length {}",
+            fields[2].len()
+        ));
+    }
+    let to_csum: [u8; 32] = fields[3].try_into().map_err(|_| {
+        format!(
+            "delta superblock to_csum must be 32 bytes (got {})",
+            fields[3].len()
+        )
+    })?;
+    let from_csum = fields[2].to_vec();
     let commit_bytes = fields[4].to_vec();
 
     let mut parts = Vec::new();
@@ -516,6 +638,8 @@ pub fn parse_delta_superblock(buf: &[u8]) -> Result<ParsedDeltaSuperblock, Strin
     }
 
     Ok(ParsedDeltaSuperblock {
+        from_csum,
+        to_csum,
         commit_bytes,
         parts,
         fallbacks,
@@ -550,41 +674,7 @@ pub(crate) mod test_helpers {
     }
 
     pub fn gv_tuple(fields: &[(&[u8], FieldSpec)]) -> Vec<u8> {
-        let non_last_vars = if fields.is_empty() {
-            0
-        } else {
-            fields[..fields.len() - 1]
-                .iter()
-                .filter(|(_, s)| s.fixed_size.is_none())
-                .count()
-        };
-        let mut body = Vec::new();
-        let mut ends = Vec::new();
-        for (idx, (bytes, spec)) in fields.iter().enumerate() {
-            let aligned = align_up(body.len(), spec.align).unwrap();
-            body.resize(aligned, 0);
-            body.extend_from_slice(bytes);
-            if spec.fixed_size.is_none() && idx + 1 < fields.len() {
-                ends.push(body.len());
-            }
-        }
-        if non_last_vars == 0 {
-            return body;
-        }
-        let mut w = 1usize;
-        loop {
-            let total = body.len() + non_last_vars * w;
-            let needed = offset_width(total);
-            if needed <= w {
-                break;
-            }
-            w = needed;
-        }
-        let mut out = body;
-        for &end in ends.iter().rev() {
-            write_offset(&mut out, end, w);
-        }
-        out
+        encode_tuple(fields)
     }
 
     pub fn gv_var_array(items: &[Vec<u8>], elem_align: usize) -> Vec<u8> {
@@ -699,17 +789,36 @@ mod tests {
         let err_rt = parse_arch_summary(&evil_rt_buf).unwrap_err();
         assert!(err_rt.contains("unsafe"), "{err_rt}");
 
-        // Benign Flathub auxiliary ref (`appstream2/x86_64`) is ignored while valid app ref parses.
+        // Benign Flathub auxiliary & legacy 3-segment refs are skipped while valid app ref parses.
         let valid_with_aux = build_synthetic_arch_summary(&[
             ("appstream2/x86_64", [0x33; 32], None),
             (
+                "org.freedesktop.Platform.GL.default/x86_64/20.08",
+                [0x34; 32],
+                None,
+            ),
+            (
                 "app/org.videolan.VLC/x86_64/stable",
                 [0x44; 32],
-                Some("[Application]\nruntime=org.freedesktop.Platform/x86_64/24.08\n"),
+                Some("[Application]\nruntime = org.freedesktop.Platform/x86_64/24.08\n"),
+            ),
+            (
+                "app/com.google.Chrome/x86_64/stable",
+                [0x55; 32],
+                Some(
+                    "[Application]\nruntime=org.freedesktop.Platform/x86_64/24.08\n[Extra Data]\nname=chrome.deb\n",
+                ),
             ),
         ]);
         let parsed = parse_arch_summary(&valid_with_aux).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed.contains_key("app/org.videolan.VLC/x86_64/stable"));
+        assert_eq!(parsed.len(), 2);
+        let vlc = &parsed["app/org.videolan.VLC/x86_64/stable"];
+        assert_eq!(
+            vlc.required_runtime.as_deref(),
+            Some("org.freedesktop.Platform/x86_64/24.08")
+        );
+        assert!(!vlc.has_extra_data);
+        let chrome = &parsed["app/com.google.Chrome/x86_64/stable"];
+        assert!(chrome.has_extra_data);
     }
 }

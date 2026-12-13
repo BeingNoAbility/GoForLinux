@@ -246,18 +246,6 @@ export const en = {
       "Replace existing auto-install recipes for this ISO instead of adding alongside them",
     ventoyArchiveIsoTip:
       "Copied ISOs are organized cleanly under /ISO/ on your Ventoy drive.",
-    webVentoyZipTitle:
-      "Linux / macOS / Existing Ventoy USB? Download Ready-to-Unzip Ventoy Bundle (.zip)",
-    webVentoyZipBody:
-      "Already have a Ventoy USB drive? Enter your desired Linux username and password below to build a ready-to-unzip GoForLinux-Ventoy-Bundle.zip right in your browser.",
-    webVentoyUsernamePlaceholder: "Linux username (e.g. alex)",
-    webVentoyPasswordPlaceholder:
-      "Login password (min 4 chars)",
-    webVentoyDownloadBtn: "Build & Download GoForLinux-Ventoy-Bundle.zip",
-    webVentoyBuildingBtn: "Hashing ($6$) & Packing ZIP…",
-    webVentoyReadyPrefix: "Downloaded:",
-    webVentoyUnzipHint:
-      "Unzip to the root of your Ventoy USB drive and drop the untouched official ISO into /ISO/ (or root).",
     nativeSteamRecommendedBadge: "Recommended for NTFS & Proton",
     webDownloadGuideNote:
       "After launching the GoForLinux Desktop App, click 'Recipes & Share -> Paste from Clipboard' (or click 'Already Installed? Open App' above) to load your setup instantly.",
@@ -719,6 +707,56 @@ export const en = {
     tabFiles: "Overlay File Tree",
     rendering: "Rendering preview...",
     close: "Close Preview",
+  },
+  studio: {
+    webSteps: {
+      system: "Distro & Region",
+      apps: "Software",
+      flash: "Share & Handoff",
+    },
+    webRegionLabel: "Region & Mirrors",
+    webRecipeQrTitle: "Scan Recipe QR Code",
+    webRecipeQrSubtitle:
+      "Zero secrets embedded — scan on another device or open directly in the GoForLinux Desktop App.",
+    modeSelectorTitle: "What are you building today?",
+    modeSelectorSubtitle:
+      "Choose your target workflow first so GoForLinux adapts safety checks, image format, and disk guidance.",
+    modeCards: {
+      usb_uefi: {
+        title: "UEFI USB Installer",
+        desc: "Bootable Secure-Boot USB stick for installing Linux alongside Windows or clean.",
+      },
+      linux_to_go: {
+        title: "Linux To Go SSD",
+        desc: "Complete portable Linux desktop on a USB 3.2 / NVMe SSD — host PC untouched.",
+      },
+      ventoy_bundle: {
+        title: "Ventoy Multi-ISO",
+        desc: "Drop-in unattended profile on an existing Ventoy drive alongside other ISOs.",
+      },
+      vm_seed: {
+        title: "VM Seed ISO",
+        desc: "CIDATA / OEMDRV seed ISO for QEMU, VMware, VirtualBox, or Proxmox.",
+      },
+    },
+    devDrawerTitle: "Developer & Advanced Provisioning",
+    devDrawerSubtitle:
+      "Optional dev toolchain, Podman/Docker container runtime, and sandboxed HTTPS dotfiles.",
+    emptySearchTitle: "No apps match your current filter.",
+    emptySearchReset: "Clear search & filter",
+    badges: {
+      deb: "DEB",
+      rpm: "RPM",
+      flatpak: "Flatpak",
+      pre_baked: "Pre-baked",
+      native: "Native",
+    },
+    resetModalTitle: "Reset Saved Preferences?",
+    resetModalBody:
+      "This restores the default distro, region, software selection, and unsaved local form settings. Your downloaded ISO cache will not be deleted.",
+    resetModalConfirm: "Reset Preferences",
+    errorBoundaryTitle: "Something went wrong in the workbench",
+    errorBoundaryReload: "Reset View & Recover",
   },
 };
 

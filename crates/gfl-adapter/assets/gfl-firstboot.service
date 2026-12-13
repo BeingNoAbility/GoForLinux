@@ -7,10 +7,8 @@ ConditionPathExists=!/var/lib/goforlinux/firstboot.done
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/bash /usr/local/lib/goforlinux/provision.sh firstboot
-ExecStopPost=/usr/bin/bash /usr/local/lib/goforlinux/provision.sh finalize-firstboot
-# Hard ceiling; provision.sh keeps its own softer budget (GFL_FIRSTBOOT_BUDGET) and fast-exits
-# immediately when offline or behind a campus/hotel captive portal.
+ExecStart=/usr/local/bin/gfl-agent apply --stage firstboot
+ExecStopPost=/usr/local/bin/gfl-agent apply --stage finalize-firstboot
 TimeoutStartSec=900
 StandardOutput=journal
 StandardError=journal

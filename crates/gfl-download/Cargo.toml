@@ -7,13 +7,16 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+gfl-http.workspace = true
 gfl-schema.workspace = true
+flate2.workspace = true
+minisign-verify.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
 futures.workspace = true
 sha2.workspace = true
 hex.workspace = true
-crc32fast.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,4 +24,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 gfl-testkit.workspace = true
+minisign.workspace = true
 tempfile.workspace = true

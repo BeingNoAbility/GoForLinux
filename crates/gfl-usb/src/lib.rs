@@ -30,18 +30,19 @@ pub mod fat32;
 pub mod gpt;
 pub mod iso;
 pub mod iso9660;
+pub mod offline_stage;
+pub mod restore;
 pub mod target;
 pub mod togo;
+pub mod verify;
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use gfl_adapter::grub::{extract_prefix_dir, parse_original, render_grub_cfg};
 use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use exfat::{ExfatGeometry, format_exfat, sanitize_exfat_label};
@@ -54,11 +55,24 @@ pub use exporters::{
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
 pub use iso9660::{ISO_SECTOR, ISO9660_MAX_EXTENT_BYTES, Iso9660Builder};
+pub use offline_stage::offline_cache_partition_bytes;
+pub use restore::{MAX_RESTORE_FAT32_BYTES, RestoreReport, restore_usb_device};
 pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 pub use togo::{
     LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, TOGO_ROOT_LABEL, TOGO_SEED_BYTES, TOGO_SEED_LABEL,
     ToGoPreflightReport, ToGoWriteOptions, ZSTD_FRAME_MAGIC, preflight_linux_togo_image,
     verify_linux_togo_device, write_linux_togo_device, write_linux_togo_from_reader,
+};
+pub use verify::{
+    FlashDigestManifest, UsbVerifyReport, sha256_reader_with_progress, verify_usb_image,
+    verify_usb_image_aligned,
+};
+
+pub(crate) use offline_stage::{
+    collect_offline_cache_entries, open_regular_file_nofollow, populate_offline_cache_partition,
+};
+pub(crate) use verify::{
+    AlignedReadDevice, ReadOnlyFatSlice, compute_flash_digest_manifest, sanity_walk_fat_root,
 };
 
 /// Label of Partition 1 (`96 MiB` FAT32 UEFI boot volume) in [`UsbLayout::DualEspIso9660`].
@@ -69,21 +83,9 @@ pub const OFFLINE_CACHE_LABEL: &str = "GFLCACHE";
 pub const FLASH_MANIFEST_PATH: &str = "gfl/flash-manifest.json";
 /// Byte size of Partition 1 (`96 MiB` >= 65,525 clusters @ 1 sector/cluster: valid FAT32!).
 pub const DUAL_ESP_BYTES: u64 = 96 * 1024 * 1024;
-/// Threshold (`32,000 MiB`) up to which [`restore_usb_device`] formats a single `FAT32` partition;
-/// drives larger than `32,000 MiB` are formatted as a single full-capacity `exFAT` partition.
-pub const MAX_RESTORE_FAT32_BYTES: u64 = 32_000 * 1024 * 1024;
 
 const MAX_ESP_BOOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ESP_BOOT_TOTAL_BYTES: u64 = 80 * 1024 * 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoreReport {
-    /// `"fat32"` (`<= 32,000 MiB`) or `"exfat"` (`> 32,000 MiB`).
-    pub filesystem: &'static str,
-    pub volume_label: String,
-    pub partition_first_lba: u64,
-    pub partition_bytes: u64,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,29 +95,6 @@ pub enum UsbLayout {
     /// GPT + 96 MiB FAT32 ESP (`GFLBOOT`) + streaming ISO 9660 Level 3 data partition (`GOFORLINUX`)
     /// when the ISO contains any file `>= 4 GiB`.
     DualEspIso9660,
-}
-
-/// Embedded cryptographic post-flash verification manifest (`/gfl/flash-manifest.json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlashDigestManifest {
-    pub schema_version: u32,
-    pub distro_id: String,
-    pub adapter_id: String,
-    pub layout: UsbLayout,
-    pub has_offline_cache: bool,
-    pub verified_files: BTreeMap<String, String>,
-}
-
-/// Result returned by [`verify_usb_image`] after validating Primary & Backup GPT CRC-32s and
-/// re-hashing all listed files across partitions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UsbVerifyReport {
-    pub layout: UsbLayout,
-    pub distro_id: String,
-    pub adapter_id: String,
-    pub has_offline_cache: bool,
-    pub verified_files_count: usize,
-    pub gpt_valid: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -206,11 +185,11 @@ fn is_vfat_safe_rel_path(path: &str) -> bool {
         })
 }
 
-fn parent_of(p: &str) -> Option<&str> {
+pub(crate) fn parent_of(p: &str) -> Option<&str> {
     p.rsplit_once('/').map(|(d, _)| d)
 }
 
-fn strip_grub_device_prefix(boot_path: &str) -> &str {
+pub(crate) fn strip_grub_device_prefix(boot_path: &str) -> &str {
     let s = boot_path.trim();
     let without_dev = if let Some(after_paren) = s.strip_prefix('(')
         && let Some((_, rest)) = after_paren.split_once(')')
@@ -220,39 +199,6 @@ fn strip_grub_device_prefix(boot_path: &str) -> &str {
         s
     };
     without_dev.trim_start_matches('/')
-}
-
-/// Open a regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify that the
-/// opened file descriptor's metadata reports `file_type().is_file()` so a TOCTOU-swapped symlink
-/// in a staging folder can never exfiltrate host files onto `GFLCACHE`.
-pub(crate) fn open_regular_file_nofollow(
-    path: &Path,
-) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(not(unix))]
-    {
-        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("refusing to open symlink `{}`", path.display()),
-            ));
-        }
-    }
-    let file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("staged path `{}` is not a regular file", path.display()),
-        ));
-    }
-    Ok((file, meta))
 }
 
 /// Automatically select [`UsbLayout::SingleFat32`] (`< 4 GiB` files) or
@@ -298,7 +244,7 @@ pub fn check_fat32_single_layout(a: &IsoAnalysis) -> Result<(), UsbError> {
 /// resulting kernel and initrd files (plus any per-entry `kernel_override` / `initrd_override`)
 /// actually exist inside the ISO.
 #[derive(Debug, Clone)]
-struct GrubTargetPlan {
+pub(crate) struct GrubTargetPlan {
     cfg_path: String,
     actual_path: Option<String>,
     original: Option<String>,
@@ -403,7 +349,7 @@ fn resolve_grub_source(
     Ok((best_parseable, per_target))
 }
 
-fn render_grub_outputs(
+pub(crate) fn render_grub_outputs(
     analysis: &IsoAnalysis,
     payload: &GeneratedPayload,
     best_grub_source: Option<&str>,
@@ -668,7 +614,7 @@ pub fn preflight_iso_with_options(
                 let base_parts = gpt::dual_partitions(
                     total_lbas,
                     DUAL_ESP_BYTES,
-                    gpt::BASIC_DATA,
+                    gpt::EFI_SYSTEM,
                     DUAL_ESP_LABEL,
                     gpt::LINUX_FILESYSTEM_DATA,
                     VOLUME_LABEL,
@@ -973,260 +919,6 @@ pub fn write_to_directory(
     populate(&mut t, iso_path, &analysis, &entries, payload, progress)
 }
 
-/// Walk `root` deterministically and return `(forward_slash_rel_path, full_path, size_bytes)`.
-pub(crate) fn collect_offline_cache_entries(
-    root: &Path,
-) -> Result<Vec<(String, PathBuf, u64)>, UsbError> {
-    fn walk(
-        base: &Path,
-        dir: &Path,
-        out: &mut Vec<(String, PathBuf, u64)>,
-    ) -> Result<(), UsbError> {
-        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let p = entry.path();
-            let ft = entry.file_type()?;
-            if ft.is_symlink() {
-                continue;
-            }
-            if ft.is_dir() {
-                walk(base, &p, out)?;
-            } else if ft.is_file() {
-                let rel_os = p.strip_prefix(base).map_err(|_| {
-                    UsbError::UnsafePath(format!("cache file `{}` escaped root", p.display()))
-                })?;
-                let rel = rel_os
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join("/");
-                check_rel_path(&rel)?;
-                let (_f, meta) = open_regular_file_nofollow(&p)?;
-                let sz = meta.len();
-                if sz > u64::from(u32::MAX) {
-                    return Err(UsbError::Layout(format!(
-                        "offline cache file `{rel}` ({sz} bytes) exceeds 4 GiB FAT32 single-file limit"
-                    )));
-                }
-                out.push((rel, p, sz));
-            }
-        }
-        Ok(())
-    }
-
-    if !root.is_dir() {
-        return Err(UsbError::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!(
-                "offline cache directory `{}` does not exist",
-                root.display()
-            ),
-        )));
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out)?;
-    Ok(out)
-}
-
-/// Compute a 1 MiB-aligned FAT32 partition byte size (>= `96 MiB` for valid FAT32 cluster count)
-/// sufficient to store `entries`.
-pub fn offline_cache_partition_bytes(entries: &[(String, PathBuf, u64)]) -> Result<u64, UsbError> {
-    let mib = 1024 * 1024u64;
-    let cluster = 32 * 1024u64;
-    let mut data_bytes = 0u64;
-    let mut dirs = std::collections::BTreeSet::new();
-    for (rel, _, sz) in entries {
-        data_bytes = data_bytes.saturating_add(sz.div_ceil(cluster) * cluster);
-        let mut cur = rel.as_str();
-        while let Some((parent, _)) = cur.rsplit_once('/') {
-            dirs.insert(parent.to_string());
-            cur = parent;
-        }
-    }
-    let meta_slack = (entries.len() as u64 + dirs.len() as u64 * 2 + 128) * cluster;
-    let raw = data_bytes + data_bytes / 32 + meta_slack + 32 * mib;
-    let aligned = raw.div_ceil(mib).max(96) * mib;
-    if aligned > MAX_RESTORE_FAT32_BYTES {
-        return Err(UsbError::Layout(format!(
-            "offline package cache ({aligned} bytes) exceeds 32,000 MiB FAT32 partition cap"
-        )));
-    }
-    Ok(aligned)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
-    dev: &mut W,
-    part_offset: u64,
-    part_len: u64,
-    distro_id: &str,
-    entries: &[(String, PathBuf, u64)],
-    progress: &mut dyn FnMut(WriteProgress),
-    base_done: u64,
-    grand_total: u64,
-) -> Result<(usize, u64), UsbError> {
-    let mut builder = Fat32Builder::new(
-        dev,
-        part_offset,
-        part_len,
-        OFFLINE_CACHE_LABEL,
-        &format!("{distro_id}:gflcache"),
-    )?;
-    let mut created_dirs = std::collections::BTreeSet::new();
-    let mut written_files = 0usize;
-    let mut written_bytes = 0u64;
-    for (rel, full_path, sz) in entries {
-        if let Some(parent) = parent_of(rel)
-            && created_dirs.insert(parent.to_string())
-        {
-            builder.create_dir_all(parent)?;
-        }
-        progress(WriteProgress {
-            bytes_done: base_done.saturating_add(written_bytes),
-            bytes_total: grand_total.max(base_done.saturating_add(written_bytes)),
-            current: format!("GFLCACHE/{rel}"),
-        });
-        let (mut f, meta) = open_regular_file_nofollow(full_path)?;
-        if meta.len() != *sz {
-            return Err(UsbError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "staged offline cache file `{}` changed size ({} != {sz})",
-                    full_path.display(),
-                    meta.len()
-                ),
-            )));
-        }
-        builder.write_file(rel, &mut f, *sz)?;
-        written_files += 1;
-        written_bytes = written_bytes.saturating_add(*sz);
-    }
-    builder.finish()?;
-    progress(WriteProgress {
-        bytes_done: grand_total.max(base_done.saturating_add(written_bytes)),
-        bytes_total: grand_total.max(base_done.saturating_add(written_bytes)),
-        current: String::new(),
-    });
-    Ok((written_files, written_bytes))
-}
-
-fn sha256_hex_reader(r: &mut dyn Read) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = r.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-/// Stream-compute the lowercase hex SHA-256 of `r`, emitting [`WriteProgress`] callbacks.
-pub fn sha256_reader_with_progress(
-    r: &mut dyn Read,
-    total_hint: u64,
-    label: &str,
-    progress: &mut dyn FnMut(WriteProgress),
-) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut done = 0u64;
-    loop {
-        let n = r.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        done += n as u64;
-        progress(WriteProgress {
-            bytes_done: done,
-            bytes_total: total_hint.max(done).max(1),
-            current: label.to_string(),
-        });
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compute_flash_digest_manifest(
-    iso_path: &Path,
-    analysis: &IsoAnalysis,
-    entries: &[IsoEntry],
-    payload: &GeneratedPayload,
-    layout: UsbLayout,
-    best_grub_source: Option<&str>,
-    grub_plan: &[GrubTargetPlan],
-    cache_entries: Option<&[(String, PathBuf, u64)]>,
-) -> Result<FlashDigestManifest, UsbError> {
-    let grub_outputs = render_grub_outputs(analysis, payload, best_grub_source, grub_plan);
-    let grub_targets_lower: BTreeSet<String> = payload
-        .boot_menu
-        .grub_cfg_paths
-        .iter()
-        .map(|p| p.to_ascii_lowercase())
-        .chain(grub_outputs.iter().map(|(p, _)| p.to_ascii_lowercase()))
-        .collect();
-    let overlay_lower: BTreeSet<String> = payload
-        .overlay_files
-        .iter()
-        .map(|f| f.path.to_ascii_lowercase())
-        .collect();
-
-    let mut verified_files = BTreeMap::new();
-
-    // 1. `EFI/BOOT/*` bootloaders copied from the official ISO.
-    for e in entries.iter().filter(|e| !e.is_dir) {
-        let lower = e.path.to_ascii_lowercase();
-        if lower.starts_with("efi/boot/")
-            && !grub_targets_lower.contains(&lower)
-            && !overlay_lower.contains(&lower)
-        {
-            let mut r = iso::IsoFileReader::open(iso_path, e)?;
-            let digest = sha256_hex_reader(&mut r)?;
-            verified_files.insert(e.path.clone(), digest);
-        }
-    }
-
-    // 2. All GoForLinux overlay files.
-    for f in &payload.overlay_files {
-        if f.path.eq_ignore_ascii_case(FLASH_MANIFEST_PATH) {
-            continue;
-        }
-        let digest = hex::encode(Sha256::digest(&f.contents));
-        verified_files.insert(f.path.clone(), digest);
-    }
-
-    // 3. All rendered `grub.cfg` files.
-    for (path, rendered) in &grub_outputs {
-        let digest = hex::encode(Sha256::digest(rendered.as_bytes()));
-        verified_files.insert(path.clone(), digest);
-    }
-
-    // 4. `GFLCACHE` `direct/*` installers + `gfl-cache-manifest.json`.
-    if let Some(c_entries) = cache_entries {
-        for (rel, full_path, _) in c_entries {
-            let lower = rel.to_ascii_lowercase();
-            if lower == "gfl-cache-manifest.json" || lower.starts_with("direct/") {
-                let (mut f, _) = open_regular_file_nofollow(full_path)?;
-                let digest = sha256_hex_reader(&mut f)?;
-                verified_files.insert(format!("GFLCACHE/{rel}"), digest);
-            }
-        }
-    }
-
-    Ok(FlashDigestManifest {
-        schema_version: 1,
-        distro_id: payload.distro_id.clone(),
-        adapter_id: payload.adapter_id.clone(),
-        layout,
-        has_offline_cache: cache_entries.is_some(),
-        verified_files,
-    })
-}
-
 /// Size a disk image for the given [`UsbLayout`] (+ overlay + filesystem overhead + headroom).
 pub fn image_size_for_layout(a: &IsoAnalysis, overlay_bytes: u64, layout: UsbLayout) -> u64 {
     let mib = 1024 * 1024;
@@ -1453,7 +1145,7 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
             let base_parts = gpt::dual_partitions(
                 total_lbas,
                 DUAL_ESP_BYTES,
-                gpt::BASIC_DATA,
+                gpt::EFI_SYSTEM,
                 DUAL_ESP_LABEL,
                 gpt::LINUX_FILESYSTEM_DATA,
                 VOLUME_LABEL,
@@ -1558,584 +1250,6 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
 
     aligned.flush()?;
     Ok(report)
-}
-
-/// Read-only `PartitionSlice` adapter satisfying `fatfs::ReadWriteSeek` (`Read + Write + Seek`)
-/// while rejecting any write attempt (`PermissionDenied`) and treating `flush()` on clean unmounts
-/// as a no-op so `verify_usb_image` only requires `T: Read + Seek`.
-pub(crate) struct ReadOnlyFatSlice<T> {
-    slice: PartitionSlice<T>,
-}
-
-impl<T> ReadOnlyFatSlice<T> {
-    pub fn new(inner: T, start: u64, len: u64) -> Self {
-        Self {
-            slice: PartitionSlice::new(inner, start, len),
-        }
-    }
-}
-
-impl<T: Read + Seek> Read for ReadOnlyFatSlice<T> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.slice.read(buf)
-    }
-}
-
-impl<T> Seek for ReadOnlyFatSlice<T> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        self.slice.seek(pos)
-    }
-}
-
-impl<T> Write for ReadOnlyFatSlice<T> {
-    fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "read-only FAT verification slice",
-        ))
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Sector-aligned read-only wrapper so [`verify_usb_image`] and [`verify_linux_togo_device`] work
-/// transparently on both regular image files and raw physical disk handles requiring aligned
-/// `SeekFrom::Start` and 512B-aligned end-of-disk tail transfers.
-pub(crate) struct AlignedReadDevice<'a, T: Read + Seek> {
-    inner: &'a mut T,
-    device_len: u64,
-    align: usize,
-    pos: u64,
-    win_start: u64,
-    win_len: usize,
-    buf: Vec<u8>,
-}
-
-impl<'a, T: Read + Seek> AlignedReadDevice<'a, T> {
-    pub(crate) fn with_align(
-        inner: &'a mut T,
-        device_len: u64,
-        sector_align: usize,
-    ) -> Result<Self, UsbError> {
-        let align = sector_align.max(512);
-        if !align.is_power_of_two() {
-            return Err(UsbError::Io(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("sector_align ({sector_align}) must be a power of two"),
-            )));
-        }
-        let usable_len = (device_len / gpt::LBA) * gpt::LBA;
-        let win_cap = (64 * 1024).max(align);
-        Ok(Self {
-            inner,
-            device_len: usable_len,
-            align,
-            pos: 0,
-            win_start: 0,
-            win_len: 0,
-            buf: vec![0u8; win_cap],
-        })
-    }
-}
-
-impl<T: Read + Seek> Read for AlignedReadDevice<'_, T> {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if out.is_empty() || self.pos >= self.device_len {
-            return Ok(0);
-        }
-        let max_want = (out.len() as u64).min(self.device_len - self.pos) as usize;
-        let mut rem = &mut out[..max_want];
-        let align_u64 = self.align as u64;
-
-        while !rem.is_empty() {
-            if self.win_len > 0
-                && self.pos >= self.win_start
-                && self.pos < self.win_start + self.win_len as u64
-            {
-                let off = (self.pos - self.win_start) as usize;
-                let n = rem.len().min(self.win_len - off);
-                rem[..n].copy_from_slice(&self.buf[off..off + n]);
-                self.pos += n as u64;
-                rem = &mut rem[n..];
-                continue;
-            }
-
-            let block_off = (self.pos / align_u64) * align_u64;
-            let avail_from_block = self.device_len.saturating_sub(block_off);
-            let want_window = (self.buf.len() as u64).min(avail_from_block) as usize;
-            let aligned_window = if want_window >= self.align {
-                (want_window / self.align) * self.align
-            } else {
-                (want_window / (gpt::LBA as usize)) * (gpt::LBA as usize)
-            };
-            if aligned_window == 0 {
-                break;
-            }
-            self.inner.seek(SeekFrom::Start(block_off))?;
-            let mut filled = 0usize;
-            while filled < aligned_window {
-                match self.inner.read(&mut self.buf[filled..aligned_window]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-            if filled == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF reading USB block device",
-                ));
-            }
-            self.win_start = block_off;
-            self.win_len = filled;
-
-            let in_block = (self.pos - block_off) as usize;
-            if in_block >= self.win_len {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "short read on USB block device",
-                ));
-            }
-            let n = rem.len().min(self.win_len - in_block);
-            rem[..n].copy_from_slice(&self.buf[in_block..in_block + n]);
-            self.pos += n as u64;
-            rem = &mut rem[n..];
-        }
-        Ok(max_want - rem.len())
-    }
-}
-
-impl<T: Read + Seek> Seek for AlignedReadDevice<'_, T> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let next = match pos {
-            SeekFrom::Start(o) => o as i128,
-            SeekFrom::End(o) => self.device_len as i128 + o as i128,
-            SeekFrom::Current(o) => self.pos as i128 + o as i128,
-        };
-        if next < 0 || next > self.device_len as i128 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "seek outside USB device bounds",
-            ));
-        }
-        self.pos = next as u64;
-        Ok(self.pos)
-    }
-}
-
-fn is_os_automount_noise(name: &str) -> bool {
-    name.eq_ignore_ascii_case("System Volume Information")
-        || name.eq_ignore_ascii_case(".Spotlight-V100")
-        || name.eq_ignore_ascii_case(".fseventsd")
-        || name.eq_ignore_ascii_case(".Trashes")
-        || name.starts_with("._")
-}
-
-/// Walk root entries of a mounted FAT32 filesystem (ignoring Windows/macOS auto-mount metadata
-/// folders) to confirm directory cluster chains are readable and free of structural corruption.
-pub(crate) fn sanity_walk_fat_root<T: fatfs::ReadWriteSeek>(
-    fs: &fatfs::FileSystem<T>,
-) -> Result<(), UsbError> {
-    for item in fs.root_dir().iter() {
-        let entry = item?;
-        let name = entry.file_name();
-        if name == "." || name == ".." || is_os_automount_noise(&name) {
-            continue;
-        }
-        if entry.is_dir() {
-            for sub in entry.to_dir().iter() {
-                let _ = sub?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_fat_file_digest<T: fatfs::ReadWriteSeek>(
-    fs: &fatfs::FileSystem<T>,
-    rel_path: &str,
-    expected_sha256: &str,
-    part_label: &str,
-) -> Result<(), UsbError> {
-    let clean = rel_path.trim_start_matches('/');
-    let mut f = fs.root_dir().open_file(clean).map_err(|e| {
-        UsbError::Layout(format!(
-            "missing or unreadable file `{clean}` on `{part_label}` partition: {e}"
-        ))
-    })?;
-    let actual = sha256_hex_reader(&mut f).map_err(|e| {
-        UsbError::Layout(format!(
-            "I/O error hashing `{clean}` on `{part_label}` partition: {e}"
-        ))
-    })?;
-    if !actual.eq_ignore_ascii_case(expected_sha256) {
-        return Err(UsbError::Layout(format!(
-            "SHA-256 mismatch for `{clean}` on `{part_label}`: expected {}, got {actual}",
-            expected_sha256.to_ascii_lowercase()
-        )));
-    }
-    Ok(())
-}
-
-fn verify_iso_file_digest<R: hadris_io::Read + hadris_io::Seek>(
-    iso: &hadris_iso::read::IsoImage<R>,
-    rel_path: &str,
-    expected_sha256: &str,
-) -> Result<(), UsbError> {
-    let clean = rel_path.trim_start_matches('/');
-    let entry = iso
-        .find_path(clean)
-        .map_err(|e| {
-            UsbError::NotAnIso(format!(
-                "corrupt ISO 9660 directory reading `{clean}`: {e:?}"
-            ))
-        })?
-        .ok_or_else(|| {
-            UsbError::Layout(format!(
-                "missing file `{clean}` on `GOFORLINUX` ISO 9660 partition"
-            ))
-        })?;
-    let bytes = iso.read_file(&entry).map_err(|e| {
-        UsbError::NotAnIso(format!("truncated or unreadable ISO file `{clean}`: {e:?}"))
-    })?;
-    if bytes.len() as u64 != entry.total_size() {
-        return Err(UsbError::Layout(format!(
-            "truncated ISO file `{clean}` ({} of {} bytes)",
-            bytes.len(),
-            entry.total_size()
-        )));
-    }
-    let actual = hex::encode(Sha256::digest(&bytes));
-    if !actual.eq_ignore_ascii_case(expected_sha256) {
-        return Err(UsbError::Layout(format!(
-            "SHA-256 mismatch for `{clean}` on `GOFORLINUX` ISO 9660 partition: expected {}, got {actual}",
-            expected_sha256.to_ascii_lowercase()
-        )));
-    }
-    Ok(())
-}
-
-/// Post-flash cryptographic USB / disk-image verifier:
-/// 1. Validates Protective MBR + Primary & Backup GPT headers and partition entry array CRC-32s.
-/// 2. Reads `/gfl/flash-manifest.json` from `SingleFat32` Partition 1 (`fatfs`) or
-///    `DualEspIso9660` Partition 2 (`hadris_iso`).
-/// 3. Re-hashes every listed file across Partition 1 (`FAT32`), Partition 2 (`ISO 9660` if dual),
-///    and `GFLCACHE` (`FAT32` if `has_offline_cache`), ignoring OS auto-mount noise
-///    (`System Volume Information`, `.Spotlight-V100`, `.fseventsd`, `.Trashes`).
-pub fn verify_usb_image<T: Read + Seek>(
-    device: &mut T,
-    device_len: u64,
-) -> Result<UsbVerifyReport, UsbError> {
-    verify_usb_image_aligned(device, device_len, 4096)
-}
-
-/// Same as [`verify_usb_image`], with an explicit physical I/O `sector_align` (e.g. from
-/// `RawUsbDevice.sector_align`) so 512e drives with non-4K-multiple sector counts and USB bridges
-/// with `> 4 KiB` transfer granularity verify cleanly without seek/length misalignment.
-pub fn verify_usb_image_aligned<T: Read + Seek>(
-    device: &mut T,
-    device_len: u64,
-    sector_align: usize,
-) -> Result<UsbVerifyReport, UsbError> {
-    let usable_len = (device_len / gpt::LBA) * gpt::LBA;
-    let mut reader = AlignedReadDevice::with_align(device, usable_len, sector_align)?;
-    let parts = gpt::verify_gpt(&mut reader, usable_len)
-        .map_err(|e| UsbError::Layout(format!("GPT verification failed: {e}")))?;
-    if parts.is_empty() {
-        return Err(UsbError::Layout(
-            "GPT partition table contains zero partitions".into(),
-        ));
-    }
-
-    let is_dual = parts.len() >= 2
-        && (parts[0].name.eq_ignore_ascii_case(DUAL_ESP_LABEL)
-            || parts[1].type_guid == gpt::guid_bytes(gpt::LINUX_FILESYSTEM_DATA));
-
-    let manifest: FlashDigestManifest = if is_dual {
-        let iso = hadris_iso::read::IsoImage::open(PartitionSlice::new(
-            &mut reader,
-            parts[1].byte_offset(),
-            parts[1].byte_len(),
-        ))
-        .map_err(|e| UsbError::NotAnIso(format!("Partition 2 ISO 9660 mount failed: {e:?}")))?;
-        let entry = iso
-            .find_path(FLASH_MANIFEST_PATH)
-            .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?
-            .ok_or_else(|| {
-                UsbError::Layout(format!(
-                    "missing `/{FLASH_MANIFEST_PATH}` on Partition 2 (`GOFORLINUX`)"
-                ))
-            })?;
-        let raw = iso
-            .read_file(&entry)
-            .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| UsbError::Layout(format!("invalid `{FLASH_MANIFEST_PATH}` JSON: {e}")))?
-    } else {
-        let fs = fatfs::FileSystem::new(
-            ReadOnlyFatSlice::new(&mut reader, parts[0].byte_offset(), parts[0].byte_len()),
-            fatfs::FsOptions::new(),
-        )
-        .map_err(|e| UsbError::Layout(format!("Partition 1 FAT32 mount failed: {e}")))?;
-        let mut raw = Vec::new();
-        fs.root_dir()
-            .open_file(FLASH_MANIFEST_PATH)
-            .map_err(|e| {
-                UsbError::Layout(format!(
-                    "missing `/{FLASH_MANIFEST_PATH}` on Partition 1 (`GOFORLINUX`): {e}"
-                ))
-            })?
-            .read_to_end(&mut raw)?;
-        serde_json::from_slice(&raw)
-            .map_err(|e| UsbError::Layout(format!("invalid `{FLASH_MANIFEST_PATH}` JSON: {e}")))?
-    };
-
-    if manifest.schema_version != 1 {
-        return Err(UsbError::Layout(format!(
-            "unsupported flash manifest schema_version {}",
-            manifest.schema_version
-        )));
-    }
-    if manifest.verified_files.is_empty() {
-        return Err(UsbError::Layout(
-            "flash manifest `verified_files` is empty".into(),
-        ));
-    }
-    let expected_layout = if is_dual {
-        UsbLayout::DualEspIso9660
-    } else {
-        UsbLayout::SingleFat32
-    };
-    if manifest.layout != expected_layout {
-        return Err(UsbError::Layout(format!(
-            "flash manifest layout {:?} does not match GPT partition layout {:?}",
-            manifest.layout, expected_layout
-        )));
-    }
-
-    let mut main_entries: Vec<(&str, &str)> = Vec::new();
-    let mut cache_entries: Vec<(&str, &str)> = Vec::new();
-    for (k, v) in &manifest.verified_files {
-        if let Some(rel) = k.strip_prefix("GFLCACHE/") {
-            cache_entries.push((rel, v.as_str()));
-        } else {
-            main_entries.push((k.as_str(), v.as_str()));
-        }
-    }
-
-    match manifest.layout {
-        UsbLayout::SingleFat32 => {
-            let fs = fatfs::FileSystem::new(
-                ReadOnlyFatSlice::new(&mut reader, parts[0].byte_offset(), parts[0].byte_len()),
-                fatfs::FsOptions::new(),
-            )?;
-            sanity_walk_fat_root(&fs)?;
-            for (rel, exp_sha) in &main_entries {
-                verify_fat_file_digest(&fs, rel, exp_sha, VOLUME_LABEL)?;
-            }
-        }
-        UsbLayout::DualEspIso9660 => {
-            // 1. Verify Partition 2 (`GOFORLINUX` ISO 9660 Level 3 + Rock Ridge) for ALL main entries.
-            {
-                let iso = hadris_iso::read::IsoImage::open(PartitionSlice::new(
-                    &mut reader,
-                    parts[1].byte_offset(),
-                    parts[1].byte_len(),
-                ))
-                .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?;
-                for (rel, exp_sha) in &main_entries {
-                    verify_iso_file_digest(&iso, rel, exp_sha)?;
-                }
-            }
-
-            // 2. Verify Partition 1 (`GFLBOOT` FAT32 ESP) for all UEFI bootloaders, rendered GRUB
-            //    configs, `gfl/README.txt`, and `gfl/intent.redacted.json` mirrored onto the ESP.
-            {
-                let esp_fs = fatfs::FileSystem::new(
-                    ReadOnlyFatSlice::new(&mut reader, parts[0].byte_offset(), parts[0].byte_len()),
-                    fatfs::FsOptions::new(),
-                )?;
-                sanity_walk_fat_root(&esp_fs)?;
-                let mut first_grub_digest: Option<&str> = None;
-                let mut saw_efi_boot_grub = false;
-                for (rel, exp_sha) in &main_entries {
-                    let lower = rel.to_ascii_lowercase();
-                    let is_grub = lower.ends_with("/grub.cfg") || lower == "grub.cfg";
-                    if is_grub && first_grub_digest.is_none() {
-                        first_grub_digest = Some(*exp_sha);
-                    }
-                    if lower == "efi/boot/grub.cfg" {
-                        saw_efi_boot_grub = true;
-                    }
-                    let mirrored_on_esp = lower.starts_with("efi/")
-                        || is_grub
-                        || lower == "gfl/readme.txt"
-                        || lower == "gfl/intent.redacted.json";
-                    if mirrored_on_esp {
-                        verify_fat_file_digest(&esp_fs, rel, exp_sha, DUAL_ESP_LABEL)?;
-                    }
-                }
-                if !saw_efi_boot_grub && let Some(exp_grub_sha) = first_grub_digest {
-                    verify_fat_file_digest(
-                        &esp_fs,
-                        "EFI/BOOT/grub.cfg",
-                        exp_grub_sha,
-                        DUAL_ESP_LABEL,
-                    )?;
-                }
-            }
-        }
-    }
-
-    if manifest.has_offline_cache || !cache_entries.is_empty() {
-        let cache_idx = match manifest.layout {
-            UsbLayout::SingleFat32 => 1,
-            UsbLayout::DualEspIso9660 => 2,
-        };
-        let cache_part = parts.get(cache_idx).ok_or_else(|| {
-            UsbError::Layout(format!(
-                "expected `{OFFLINE_CACHE_LABEL}` partition at GPT slot {} is missing",
-                cache_idx + 1
-            ))
-        })?;
-        if !cache_part.name.eq_ignore_ascii_case(OFFLINE_CACHE_LABEL) {
-            return Err(UsbError::Layout(format!(
-                "GPT partition {} has name `{}` (expected `{OFFLINE_CACHE_LABEL}`)",
-                cache_idx + 1,
-                cache_part.name
-            )));
-        }
-        let cache_fs = fatfs::FileSystem::new(
-            ReadOnlyFatSlice::new(&mut reader, cache_part.byte_offset(), cache_part.byte_len()),
-            fatfs::FsOptions::new(),
-        )?;
-        sanity_walk_fat_root(&cache_fs)?;
-        for (rel, exp_sha) in &cache_entries {
-            verify_fat_file_digest(&cache_fs, rel, exp_sha, OFFLINE_CACHE_LABEL)?;
-        }
-    }
-
-    Ok(UsbVerifyReport {
-        layout: manifest.layout,
-        distro_id: manifest.distro_id,
-        adapter_id: manifest.adapter_id,
-        has_offline_cache: manifest.has_offline_cache,
-        verified_files_count: manifest.verified_files.len(),
-        gpt_valid: true,
-    })
-}
-
-fn sanitize_fat32_restore_label(raw: &str) -> String {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        .map(|c| c.to_ascii_uppercase())
-        .take(11)
-        .collect();
-    if cleaned.is_empty() {
-        "USB_DRIVE".to_string()
-    } else {
-        cleaned
-    }
-}
-
-/// Reclaim 100% of a physical USB drive or disk image as a single clean GPT Basic Data partition:
-/// - `FAT32` when `device_bytes <= 32,000 MiB` ([`MAX_RESTORE_FAT32_BYTES`])
-/// - Pure-Rust Microsoft `exFAT` when `device_bytes > 32,000 MiB`
-///
-/// Also scrubs stale `DualEspIso9660` (`96 MiB` Partition 1 + ISO 9660 PVD at `97 MiB` + `32 KiB`)
-/// filesystem signatures so `blkid` / `udevd` / Finder / Windows Mount Manager never see ghost
-/// dual-partition superblocks.
-pub fn restore_usb_device<D: Read + Write + Seek>(
-    dev: D,
-    device_bytes: u64,
-    sector_align: usize,
-    label: &str,
-) -> Result<RestoreReport, UsbError> {
-    let align = sector_align.max(512);
-    if !align.is_power_of_two() {
-        return Err(UsbError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("sector_align ({sector_align}) must be a power of two"),
-        )));
-    }
-    let usable_bytes = (device_bytes / gpt::LBA) * gpt::LBA;
-    let mib = 1024 * 1024u64;
-    if usable_bytes < 64 * mib {
-        return Err(UsbError::Layout(format!(
-            "device size ({usable_bytes} bytes) is too small to restore"
-        )));
-    }
-
-    let use_exfat = usable_bytes > MAX_RESTORE_FAT32_BYTES;
-    let clean_label = if use_exfat {
-        sanitize_exfat_label(label)
-    } else {
-        sanitize_fat32_restore_label(label)
-    };
-
-    let mut aligned = AlignedSectorDevice::new(dev, usable_bytes, align)?;
-    let total_lbas = usable_bytes / gpt::LBA;
-    let part = gpt::single_partition(total_lbas, gpt::BASIC_DATA, &clean_label);
-    let seed = format!("gfl-restore:{clean_label}:{usable_bytes}");
-
-    // Clear LBA 34..2048 gap (between primary GPT entry array and Partition 1) so stale hybrid
-    // ISO9660 / MBR bootloaders at 32 KiB (LBA 64) are completely erased.
-    let pre_part_start = 34 * gpt::LBA;
-    let pre_part_end = part.first_lba * gpt::LBA;
-    if pre_part_end > pre_part_start {
-        let zeros = vec![0u8; (pre_part_end - pre_part_start) as usize];
-        aligned.seek(SeekFrom::Start(pre_part_start))?;
-        aligned.write_all(&zeros)?;
-    }
-
-    // Scrub potential prior `DualEspIso9660` Partition 2 ISO 9660 descriptors (`1 MiB + 96 MiB`).
-    let dual_p2_offset = mib + DUAL_ESP_BYTES;
-    let wipe_span = 128 * 1024u64;
-    if usable_bytes >= dual_p2_offset + wipe_span + mib {
-        let zeros = vec![0u8; wipe_span as usize];
-        aligned.seek(SeekFrom::Start(dual_p2_offset))?;
-        aligned.write_all(&zeros)?;
-    }
-
-    gpt::write_gpt(&mut aligned, total_lbas, std::slice::from_ref(&part), &seed)?;
-
-    let part_start_bytes = part.first_lba * gpt::LBA;
-    let part_bytes = (part.last_lba - part.first_lba + 1) * gpt::LBA;
-
-    let filesystem = if use_exfat {
-        let (_, lbl) = format_exfat(
-            &mut aligned,
-            part.first_lba,
-            part_bytes,
-            &clean_label,
-            &seed,
-        )?;
-        debug_assert_eq!(lbl, clean_label);
-        "exfat"
-    } else {
-        let builder = Fat32Builder::new(
-            &mut aligned,
-            part_start_bytes,
-            part_bytes,
-            &clean_label,
-            &seed,
-        )?;
-        builder.finish()?;
-        "fat32"
-    };
-
-    aligned.flush()?;
-    Ok(RestoreReport {
-        filesystem,
-        volume_label: clean_label,
-        partition_first_lba: part.first_lba,
-        partition_bytes: part_bytes,
-    })
 }
 
 /// Build a complete GPT UEFI disk image (`SingleFat32` or `DualEspIso9660`) without root privileges.
@@ -2249,7 +1363,7 @@ pub fn read_file_from_iso_image(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{Cursor, SeekFrom};
 
     fn dummy_payload() -> GeneratedPayload {
         GeneratedPayload {

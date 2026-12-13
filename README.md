@@ -4,7 +4,7 @@
 
 GoForLinux is a cross-platform Linux boot media and portable system workbench available on Windows, macOS, Linux, the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/), and the `gfl` CLI. Pick your Linux edition, language, input method, graphics drivers, Wi-Fi, fast regional mirrors, and desktop apps in plain language — then create either a **Pre-Configured UEFI Installer USB** or a plug-and-boot **`Linux To Go` Portable SSD**.
 
-- **Online Recipe Workshop**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — customize a Linux setup in your browser, share a `#r=` recipe link, open it in the Desktop App, or download a ready-to-unzip Ventoy bundle.
+- **Online Recipe Studio**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — customize a Linux setup in your browser (zero secrets collected), share a `#r=` recipe link or QR code, and open it in the Desktop App with one click.
 - **Download Desktop App & CLI**: [Latest GitHub Release](https://github.com/BeingNoAbility/GoForLinux/releases/latest) (Windows x64, macOS Apple Silicon, and Linux x86_64)
 
 ## Three Ways to Use GoForLinux
@@ -88,13 +88,17 @@ gfl ventoy-remove --dir /Volumes/Ventoy --template /gfl/ventoy/ubuntu-26.04-lts-
 
 ## Building from Source
 
-Prerequisites: Rust stable toolchain and Node.js 22+ (building the Linux desktop GUI also requires `libwebkit2gtk-4.1-dev` and `libayatana-appindicator3-dev`).
+Prerequisites: Rust stable toolchain (with `x86_64-unknown-linux-musl` target for the static in-guest `gfl-agent`) and Node.js 22+ (building the Linux desktop GUI also requires `libwebkit2gtk-4.1-dev` and `libayatana-appindicator3-dev`).
 
 ```bash
-# Run frontend tests, typecheck, and production bundle build
-cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run build
+# 1. Build the static musl in-guest provisioning agent embedded by gfl-adapter
+rustup target add x86_64-unknown-linux-musl
+cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
-# Run Rust formatting check, Clippy lints, and workspace test suite
+# 2. Run frontend tests, typecheck, and both Desktop & Web Recipe Studio builds
+cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run build:desktop && npm run build:web
+
+# 3. Run Rust formatting check, Clippy lints, and workspace test suite
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace

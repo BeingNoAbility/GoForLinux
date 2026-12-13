@@ -24,7 +24,11 @@ import {
   type UnifiedAppCategory,
 } from "../data/presetFlatpakSeeds";
 import { pickI18n } from "../i18n";
-import { isRegionAllowed } from "../lib/softwareModel";
+import {
+  isRegionAllowed,
+  resolveAppInstallBadge,
+  type AppInstallBadgeKind,
+} from "../lib/softwareModel";
 import {
   useDiagnostics,
   useEnvironment,
@@ -43,6 +47,7 @@ interface UnifiedCatalogEntry {
   monogram: string;
   verified: boolean;
   selected: boolean;
+  badgeKind: AppInstallBadgeKind;
   cardRef?: FlathubAppCard;
 }
 
@@ -100,6 +105,7 @@ export function PanelApps() {
   const { uiLang, t, catalog } = useEnvironment();
   const {
     isBusy,
+    distroId,
     localization,
     experience,
     toggleGamingReadyExplicit,
@@ -126,6 +132,11 @@ export function PanelApps() {
   const [queueOpen, setQueueOpen] = useState(false);
 
   const region = localization.region_profile;
+  const currentDistro = useMemo(
+    () =>
+      catalog?.distros.find((d) => d.id === distroId) ?? catalog?.distros[0],
+    [catalog, distroId],
+  );
 
   const visiblePresets = useMemo(
     () =>
@@ -167,15 +178,26 @@ export function PanelApps() {
         : app.name;
       const summary = pickI18n(app.description_i18n, uiLang, app.name);
       const cat = mapCuratedCategoryToUnified(app.id, app.category);
-      const delegatedIconUrl = meta?.delegatedFlatpakId
-        ? (knownFlatpaks[meta.delegatedFlatpakId]?.icon_url ?? null)
+      const delegatedFlatpakId =
+        meta?.delegatedFlatpakId ??
+        (currentDistro &&
+        app.installers[currentDistro.family]?.kind === "flatpak"
+          ? (
+              app.installers[currentDistro.family] as {
+                kind: "flatpak";
+                app_id: string;
+              }
+            ).app_id
+          : undefined);
+      const delegatedIconUrl = delegatedFlatpakId
+        ? (knownFlatpaks[delegatedFlatpakId]?.icon_url ?? null)
         : null;
 
       if (
-        meta?.delegatedFlatpakId &&
-        !software.flatpak_ids.includes(meta.delegatedFlatpakId)
+        delegatedFlatpakId &&
+        !software.flatpak_ids.includes(delegatedFlatpakId)
       ) {
-        seenFlatpaks.add(meta.delegatedFlatpakId);
+        seenFlatpaks.add(delegatedFlatpakId);
       }
 
       const matchesQuery =
@@ -199,6 +221,7 @@ export function PanelApps() {
           monogram: meta?.monogram ?? deriveMonogram(app.name, app.id),
           verified: true,
           selected: software.curated_ids.includes(app.id),
+          badgeKind: resolveAppInstallBadge(app, currentDistro),
         });
       }
     }
@@ -267,6 +290,7 @@ export function PanelApps() {
           monogram: seed?.monogram ?? deriveMonogram(displayName, card.app_id),
           verified: card.verified,
           selected: software.flatpak_ids.includes(card.app_id),
+          badgeKind: "flatpak",
           cardRef: localizedCard,
         });
       }
@@ -275,6 +299,7 @@ export function PanelApps() {
     return out;
   }, [
     curatedApps,
+    currentDistro,
     flathubCategory,
     flathubQuery,
     flathubResults,
@@ -347,7 +372,7 @@ export function PanelApps() {
                 <button
                   type="button"
                   onClick={clearAllSelectedApps}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-surface-3 hover:bg-[#1c2028] border border-white/[0.07] text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-surface-3 hover:bg-surface-hover border border-white/[0.07] text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
                 >
                   <Trash2 className="w-3 h-3" />
                   <span>{t.bundleExtras.clearAll}</span>
@@ -413,7 +438,7 @@ export function PanelApps() {
                     ? "bg-emerald-500/[0.07] border-emerald-500/50"
                     : isPartial
                       ? "bg-surface-2 border-emerald-500/30"
-                      : "bg-surface-2 hover:bg-[#1b1f26] border-white/[0.08]"
+                      : "bg-surface-2 hover:bg-surface-hover border-white/[0.08]"
                 }`}
               >
                 {/* Upper Master Bundle Toggle */}
@@ -494,7 +519,7 @@ export function PanelApps() {
                           onClick={handleMemberClick}
                           className={`min-h-7 py-1 px-2.5 rounded text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
                             member.selected
-                              ? "bg-surface-3 hover:bg-[#191e26] border border-emerald-500/35 text-zinc-100"
+                              ? "bg-surface-3 hover:bg-surface-hover-soft border border-emerald-500/35 text-zinc-100"
                               : isPartial
                                 ? "bg-transparent hover:bg-white/[0.04] border border-dashed border-white/[0.14] text-zinc-500 line-through"
                                 : "bg-surface-3/60 hover:bg-surface-3 border border-white/[0.07] text-zinc-400 hover:text-zinc-200"
@@ -617,7 +642,7 @@ export function PanelApps() {
                   className={`h-8 sm:h-7 px-3 sm:px-2.5 rounded-md text-xs font-medium transition cursor-pointer shrink-0 ${
                     active
                       ? "bg-emerald-500 text-zinc-950 font-semibold"
-                      : "bg-surface-3 hover:bg-[#191c22] text-zinc-400 hover:text-zinc-200 border border-white/[0.06]"
+                      : "bg-surface-3 hover:bg-surface-hover-soft text-zinc-400 hover:text-zinc-200 border border-white/[0.06]"
                   }`}
                 >
                   {t.bundleExtras.categories[cat]}
@@ -656,82 +681,102 @@ export function PanelApps() {
           </div>
         )}
 
-        {/* Unified App Cards Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-          {unifiedEntries.map((entry) => {
-            const handleToggle = () => {
-              if (entry.kind === "curated") {
-                toggleCuratedApp(entry.id);
-              } else {
-                toggleFlatpakApp(entry.cardRef ?? entry.id);
-              }
-            };
+        {/* Unified App Cards Grid or Clear Empty State */}
+        {unifiedEntries.length === 0 ? (
+          <div className="rounded-md bg-surface-3 border border-white/[0.07] px-4 py-8 text-center space-y-2.5">
+            <p className="text-xs text-zinc-400">{t.studio.emptySearchTitle}</p>
+            <button
+              type="button"
+              onClick={() => {
+                setFlathubQuery("");
+                setFlathubCategory("all");
+              }}
+              className="h-8 px-3 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-xs font-medium text-emerald-300 transition cursor-pointer"
+            >
+              {t.studio.emptySearchReset}
+            </button>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {unifiedEntries.map((entry) => {
+              const handleToggle = () => {
+                if (entry.kind === "curated") {
+                  toggleCuratedApp(entry.id);
+                } else {
+                  toggleFlatpakApp(entry.cardRef ?? entry.id);
+                }
+              };
 
-            return (
-              <button
-                key={entry.key}
-                type="button"
-                role="checkbox"
-                aria-checked={entry.selected}
-                onClick={handleToggle}
-                className={`text-left rounded-md p-3 border flex items-start justify-between gap-2.5 transition cursor-pointer ${
-                  entry.selected
-                    ? "bg-emerald-500/[0.07] border-emerald-500/50"
-                    : "bg-surface-3 hover:bg-[#161920] border-white/[0.07]"
-                }`}
-              >
-                <div className="flex items-start gap-2.5 min-w-0">
-                  <AppIconBadge
-                    iconUrl={entry.iconUrl}
-                    monogram={entry.monogram}
-                    name={entry.name}
-                    selected={entry.selected}
-                  />
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-1.5">
-                      <span className="text-[13px] font-medium text-zinc-100 truncate">
-                        {entry.name}
-                      </span>
-                      {entry.verified && (
-                        <span
-                          title={t.step3.verified}
-                          className="text-emerald-400 shrink-0"
-                        >
-                          <BadgeCheck className="w-3.5 h-3.5" />
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-xs text-zinc-400 line-clamp-2 leading-snug">
-                      {entry.summary}
-                    </p>
-                    <div className="pt-1 flex flex-wrap items-center gap-1.5">
-                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-surface-2 border border-white/[0.06] text-zinc-400">
-                        {entry.kind === "curated"
-                          ? t.bundleExtras.sourceNative
-                          : t.bundleExtras.sourceFlatpak}
-                      </span>
-                      {entry.kind === "curated" && entry.id === "steam" && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
-                          {t.flashExtras.nativeSteamRecommendedBadge}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-
-                <span
-                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
+              return (
+                <button
+                  key={entry.key}
+                  type="button"
+                  role="checkbox"
+                  aria-checked={entry.selected}
+                  onClick={handleToggle}
+                  className={`text-left rounded-md p-3 border flex items-start justify-between gap-2.5 transition cursor-pointer ${
                     entry.selected
-                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                      : "bg-surface-2 border-zinc-600 text-transparent"
+                      ? "bg-emerald-500/[0.07] border-emerald-500/50"
+                      : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
                   }`}
                 >
-                  <Check className="w-3 h-3 stroke-[2.75]" />
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <AppIconBadge
+                      iconUrl={entry.iconUrl}
+                      monogram={entry.monogram}
+                      name={entry.name}
+                      selected={entry.selected}
+                    />
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[13px] font-medium text-zinc-100 truncate">
+                          {entry.name}
+                        </span>
+                        {entry.verified && (
+                          <span
+                            title={t.step3.verified}
+                            className="text-emerald-400 shrink-0"
+                          >
+                            <BadgeCheck className="w-3.5 h-3.5" />
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-zinc-400 line-clamp-2 leading-snug">
+                        {entry.summary}
+                      </p>
+                      <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                            entry.badgeKind === "pre_baked"
+                              ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
+                              : "bg-surface-2 border-white/[0.06] text-zinc-400"
+                          }`}
+                        >
+                          {t.studio.badges[entry.badgeKind]}
+                        </span>
+                        {entry.kind === "curated" && entry.id === "steam" && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
+                            {t.flashExtras.nativeSteamRecommendedBadge}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <span
+                    className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
+                      entry.selected
+                        ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                        : "bg-surface-2 border-zinc-600 text-transparent"
+                    }`}
+                  >
+                    <Check className="w-3 h-3 stroke-[2.75]" />
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
     </fieldset>
   );
