@@ -37,7 +37,29 @@ impl Default for ProbeConfig {
 /// Samples smaller than this are too short to measure bandwidth; latency decides.
 const MIN_BANDWIDTH_SAMPLE: u64 = 64 * 1024;
 
-/// Shared HTTP client (rustls, redirects followed, explicit UA).
+/// Redirect policy enforcing at most `max_hops` redirects while refusing any `https://` ->
+/// non-HTTPS (`http://`, etc.) protocol downgrade.
+pub fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let had_https = attempt
+            .previous()
+            .iter()
+            .any(|u| u.scheme().eq_ignore_ascii_case("https"));
+        if had_https && !attempt.url().scheme().eq_ignore_ascii_case("https") {
+            let msg = format!(
+                "refusing insecure redirect downgrade from HTTPS to `{}`",
+                attempt.url().scheme()
+            );
+            return attempt.error(msg);
+        }
+        if attempt.previous().len() > max_hops {
+            return attempt.error(format!("too many redirects (exceeded {max_hops} hops)"));
+        }
+        attempt.follow()
+    })
+}
+
+/// Shared HTTP client (rustls, safe redirects followed, explicit UA).
 pub fn build_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!(
@@ -46,7 +68,7 @@ pub fn build_client() -> reqwest::Client {
             " (+https://github.com/BeingNoAbility/GoForLinux)"
         ))
         .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        .redirect(safe_redirect_policy(5))
         .build()
         .expect("reqwest client")
 }
@@ -255,6 +277,13 @@ mod tests {
     use super::*;
     use gfl_schema::RegionProfile;
     use gfl_testkit::{MockServer, Route};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const TEST_CA_DER_HEX: &str = "3082018030820125a003020102021402971136f5692490bd0d720225ca9cad2f85123f300a06082a8648ce3d04030230143112301006035504030c0947464c5465737443413020170d3236313231323233313335325a180f32313236313131383233313335325a30143112301006035504030c0947464c5465737443413059301306072a8648ce3d020106082a8648ce3d030107034200045eedcefc20744030c764f7214f7a03c547370b79636995c507557e59543f27e48ab82916ce83ef4b16f81f5a9ad24fcc278b5cc5fffba845e488323301a200c1a3533051301d0603551d0e041604147cdfadf77977b02d4d4c09786194453aa67b8c2b301f0603551d230418301680147cdfadf77977b02d4d4c09786194453aa67b8c2b300f0603551d130101ff040530030101ff300a06082a8648ce3d04030203490030460221009a9ae8fb9bd39588ac4a42d848774520ab592b95df30d39db11af87a6bc41565022100eddd2607b44d7b0ca05ff422bcdb12ab9c57c0aa914d7c191752d1519dd8e2ba";
+    const TEST_LEAF_DER_HEX: &str = "308201bc30820162a0030201020214476e24d4b5d6f8b93dff4e62f4ac5074db785d9d300a06082a8648ce3d04030230143112301006035504030c0947464c5465737443413020170d3236313231323233313335325a180f32313236313131383233313335325a30143112301006035504030c096c6f63616c686f73743059301306072a8648ce3d020106082a8648ce3d03010703420004899d5be418dcb3e3c01b99b1e20c3924f8bf70d25761116350e4d5205c8b1ea27247b991ad2703669968ca428418bf261ae6ad3326abd6fef0f87a29b16158a0a3818f30818c300c0603551d130101ff04023000301a0603551d110413301187047f00000182096c6f63616c686f7374300b0603551d0f04040302078030130603551d25040c300a06082b06010505070301301d0603551d0e04160414bae610ee07e08a6f38c0c7291a8cbc08c4bc0b4c301f0603551d230418301680147cdfadf77977b02d4d4c09786194453aa67b8c2b300a06082a8648ce3d0403020348003045022100de0530f510c4229b330de9abba3ccad383b4cbba1852b661c966eba5ce201b0602204286963416d3831384cb95c2b2f54fa44db8dbe423a2ae2763acf3fbd836ccdf";
+    const TEST_KEY_DER_HEX: &str = "308187020100301306072a8648ce3d020106082a8648ce3d030107046d306b02010104204b54b5ac8a5d60767b9fcc36bc50804b043efd3ab44a71e46e34b371f9ec9f9fa14403420004899d5be418dcb3e3c01b99b1e20c3924f8bf70d25761116350e4d5205c8b1ea27247b991ad2703669968ca428418bf261ae6ad3326abd6fef0f87a29b16158a0";
 
     #[test]
     fn tags_for_regions() {
@@ -337,5 +366,130 @@ mod tests {
         };
         let good = probe_mirror(&client, &good_entry, "InRelease", &cfg).await;
         assert!(good.reachable, "{good:?}");
+    }
+
+    #[tokio::test]
+    async fn safe_redirect_policy_allows_https_to_https_up_to_max_hops_and_blocks_http_downgrade() {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::TlsAcceptor;
+
+        let http_target = MockServer::start([("/insecure", Route::ok("HTTP_BODY"))]).await;
+        let http_downgrade_url = http_target.url("/insecure");
+
+        let ca_der = hex::decode(TEST_CA_DER_HEX).unwrap();
+        let leaf_der = hex::decode(TEST_LEAF_DER_HEX).unwrap();
+        let key_der = hex::decode(TEST_KEY_DER_HEX).unwrap();
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let https_addr = listener.local_addr().unwrap();
+        let https_base = format!("https://{https_addr}");
+        let downgrade_loc = http_downgrade_url.clone();
+        let base_clone = https_base.clone();
+
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let base = base_clone.clone();
+                let downgrade_to = downgrade_loc.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = tls.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let resp = match path {
+                        "/ok-chain-0" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base}/ok-chain-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/ok-chain-1" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/final" => {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nHTTPS_OK"
+                                .to_string()
+                        }
+                        "/overflow-0" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base}/overflow-1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/overflow-1" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base}/overflow-2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/overflow-2" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {base}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        "/downgrade" => format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {downgrade_to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        ),
+                        _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                    };
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let root_cert = reqwest::Certificate::from_der(&ca_der).unwrap();
+        let client = reqwest::Client::builder()
+            .add_root_certificate(root_cert)
+            .redirect(safe_redirect_policy(2))
+            .build()
+            .unwrap();
+
+        // 1. HTTPS -> HTTPS -> HTTPS (2 hops == max_hops) succeeds!
+        let ok_resp = client
+            .get(format!("{https_base}/ok-chain-0"))
+            .send()
+            .await
+            .expect("2-hop HTTPS->HTTPS redirect must succeed");
+        assert!(ok_resp.status().is_success());
+        assert_eq!(ok_resp.text().await.unwrap(), "HTTPS_OK");
+
+        // 2. HTTPS -> HTTPS -> HTTPS -> HTTPS (3 hops > max_hops=2) fails!
+        let overflow_err = client
+            .get(format!("{https_base}/overflow-0"))
+            .send()
+            .await
+            .expect_err("3-hop redirect must fail when max_hops = 2");
+        assert!(overflow_err.is_redirect(), "{overflow_err:?}");
+
+        // 3. HTTPS -> HTTP downgrade fails immediately and never contacts the HTTP endpoint!
+        let downgrade_err = client
+            .get(format!("{https_base}/downgrade"))
+            .send()
+            .await
+            .expect_err("HTTPS -> HTTP downgrade must be blocked");
+        assert!(downgrade_err.is_redirect(), "{downgrade_err:?}");
+        assert_eq!(
+            http_target.hits("/insecure"),
+            0,
+            "client must abort before issuing plaintext HTTP request"
+        );
+
+        srv_task.abort();
     }
 }
