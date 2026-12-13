@@ -93,9 +93,9 @@
 | `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 自动映射 IBus，Fedora KDE 自动映射 Fcitx 5） |
 | `experience.container_runtime` | `"none"`（默认，序列化省略）\| `"podman_rootless"`（预装 `podman` 并自动配置 `/etc/subuid` 与 `/etc/subgid` 无守护进程普通用户容器）\| `"docker"`（预装 Docker Engine + Compose 并自动将目标用户加入 `docker` 组）；严格三选一枚举，零远程脚本执行面，可安全随 `GflRecipe` 分享 |
 | `experience.dev_toolchain` | `bool`（默认 `false`，为 `false` 时序列化省略以兼容旧客户端）：安装 `git`、C/C++ 编译工具链、`cmake`、`pkg-config`、`python3-venv`、`ripgrep`、`fd`、`jq`、`tmux`、JetBrains Mono 字体，并在 `region_profile == "cn"` 时为用户预置 PyPI 与 Cargo 国内镜像 |
-| `output.mode` | `usb_uefi` \| `virtual_usb_image` \| `vm_seed` \| `ventoy_bundle` |
+| `output.mode` | `usb_uefi` \| `linux_to_go` \| `virtual_usb_image` \| `vm_seed` \| `ventoy_bundle` |
 
-## 2. 零机密可分享装机配方：`GflRecipe` (`.gfl.json` / `#r=` / `goforlinux://`)
+## 2. 可分享装机配方：`GflRecipe` (`.gfl.json` / `#r=` / `goforlinux://`)
 
 ```json
 {
@@ -129,8 +129,8 @@
   1. **`.gfl.json` 纯文本配方文件**：供 Git 仓库归档或离线传输；
   2. **网页锚点 / 查询参数链接**：`https://beingnoability.github.io/GoForLinux/#r=<base64url>`（同时兼容社交平台改写后的 `?r=<base64url>` 查询参数，配方载荷从不上传任何后台服务器）；
   3. **桌面客户端唤醒深链**：`goforlinux://recipe?r=<base64url>`（支持 Windows 已安装客户端冷启动直达或通过 Tauri `single-instance` 插件热唤醒并自动校验导入）。
-- **结构级零机密与零任意代码执行（Zero-Secret & Zero-RCE）**：
-  - `GflRecipe` **绝不包含** `identity`（用户名、密码哈希、`ssh_authorized_keys`、`enable_ssh_server`）、`network`（Wi-Fi 口令、代理地址）、`output`（磁盘编号）或任何自定义 Shell 脚本 / 第三方软件源 URL。
+- **声明式字段边界**：
+  - `GflRecipe` 仅包含发行版、区域、桌面体验开关与软件 ID 列表，不包含 `identity`（用户名、密码哈希、`ssh_authorized_keys`、`enable_ssh_server`）、`network`（Wi-Fi 口令、代理地址）、`output`（磁盘编号）或自定义脚本字段。
   - 直接反序列化启用 `#[serde(deny_unknown_fields)]`（在 `.gfl.json` 中夹带 `ssh_authorized_keys` 等字段会被直接拒绝）；而 `parse_json_or_redacted_intent` 支持兼容导入 U 盘上的 `gfl/intent.redacted.json` 并自动剥离全部本机与身份字段。
 - **强制钳制安全磁盘模式**：`GflRecipe::apply_to_intent` 在导入任何配方、网页 `#r=` 链接或 `goforlinux://` 深链时，**无条件重置 `target.safety_mode = interactive_storage`**，从根源阻断外部链接诱导用户全盘擦除。
 - **体积上限与白名单校验**：Base64URL 解码前执行 16 KiB 硬上限检查防止内存耗尽攻击，并针对当前已验签的 `RemoteCatalog` 校验 `distro_id`、`preset_ids`、`curated_ids` 及合法三段式反向域名 `flatpak_ids`。
@@ -158,7 +158,7 @@ pub struct GeneratedPayload {
 }
 ```
 
-## 5. Phase 6 (`v0.4.0`) 扩展数据契约：`OutputMode::LinuxToGo`、`ToGoImageSpec` 与 `FlashDigestManifest`
+## 5. 随身系统与刷盘校验数据契约：`OutputMode::LinuxToGo`、`ToGoImageSpec` 与 `FlashDigestManifest`
 
 1. **`OutputMode::LinuxToGo`（`"linux_to_go"`）**：
    - `UserIntent.output.mode` 新增 `linux_to_go` 变体，指示引擎跳过传统 ISO 安装器制作，改为流式解压 `.raw.zst` 随身固态黄金镜像并通过 `GFLSEED` 分区交付用户配置。

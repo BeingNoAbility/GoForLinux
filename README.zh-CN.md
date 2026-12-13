@@ -1,92 +1,106 @@
-# GoForLinux（简体中文说明）
+# GoForLinux
 
 **[English](README.md)** | **简体中文**
 
-**面向 PC 的“树莓派官方刷机向导” + 满速持久化 `Linux To Go` 随身固态工作站引擎** — 一款大白话、默认防误删硬盘的跨平台 Linux 装机工作台（Windows / macOS / Linux 原生物理刷盘引擎 + 在线配方工坊 + 命令行自动化引擎）。无需魔改官方 ISO、无需关闭主板 Secure Boot，即可一键制作**带盘后 SHA-256 自校验的预配置 UEFI 安装 U 盘**，或者**将预装好的 `.raw.zst` 黄金系统镜像一步流式直刷进 USB 3.2 固态 U 盘 / NVMe 移动固态硬盘（PSSD），零本机硬盘分区、零双系统风险、插上任何电脑即进完整 Linux 桌面**。
+GoForLinux 是一款跨平台 Linux 启动盘与随身系统制作工具，提供 Windows、macOS、Linux 桌面客户端、[在线配方工坊](https://beingnoability.github.io/GoForLinux/)与 `gfl` 命令行工具。你可以在界面中预先选好发行版、系统语言、输入法、显卡驱动、Wi-Fi、高速镜像源与常用桌面软件，一步生成**预配置 UEFI 安装 U 盘**或**即插即用的 `Linux To Go` 移动固态系统盘**。
 
-- **在线装机配方工坊（免安装网页版）**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 手机或电脑网页打开即可一键套用官方精选配方、自选软件清单，并生成零密码泄露的 `#r=` 或 `goforlinux://` 同款装机链接。
-- **下载三端桌面客户端（Windows · macOS Apple Silicon · Linux `.deb`/`.rpm`）**：[前往 GitHub Releases 下载最新版](https://github.com/BeingNoAbility/GoForLinux/releases/latest)
+- **在线配方工坊（免安装网页版）**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 在浏览器中挑选发行版与软件组合，一键生成 `#r=` 分享链接、导入桌面客户端或导出 Ventoy 配置包。
+- **下载桌面客户端与 CLI**：[GitHub Releases 最新版](https://github.com/BeingNoAbility/GoForLinux/releases/latest)（支持 Windows x64、macOS Apple Silicon 与 Linux x86_64）
 
-## 三大平台安装包选哪一个？
+## 三种使用方式
 
-| 操作系统 | Release 文件名 | 适用人群与说明 |
+1. **预配置 UEFI 安装 U 盘（装机与双系统）**
+   基于官方原版 ISO 制作兼容 UEFI Secure Boot 的安装启动盘。语言、账户、Wi-Fi、软件源、显卡驱动、输入法与所选应用均在安装过程中自动配置，安装界面停在磁盘确认页，由你选择目标硬盘或双系统空闲分区。
+2. **`Linux To Go` 随身固态系统（外置 USB SSD 即插即用）**
+   将完整的持久化 Linux 桌面直接写入 32 GB 以上的 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（PSSD）。无需改动电脑内置硬盘分区，插上任意 x86_64 电脑即可通过开机启动菜单进入个人工作站，日常文件与安装的软件随盘保存。
+3. **Ventoy 多配方共存与虚拟机种子**
+   已做好 Ventoy 多系统盘的用户无需重新格式化，可直接向盘内追加一套或多套自动安装配方（同一份官方 ISO 可并存多套不同配置）；虚拟化用户可导出约 1 MiB 的 `CIDATA` / `OEMDRV` 应答种子镜像或完整 `.img` 虚拟启动盘。
+
+## 支持的发行版
+
+| 发行版 | 桌面环境 | 显卡与安全启动支持 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **Ubuntu 26.04 LTS Desktop** | GNOME（可选类 Windows 底部任务栏） | 内置官方签名 NVIDIA 驱动，开箱支持 Secure Boot | 日常办公、全栈/AI 开发、老电脑翻新、高兼容性双系统 |
+| **Fedora KDE Plasma 45** | KDE Plasma 6（原生底部任务栏 + Wayland VRR） | 现代开源 Mesa 图形栈；NVIDIA 独显在 Secure Boot 下提供桌面 MOK 注册指引 | 熟悉 Windows 操作习惯的用户、现代硬件笔记本与高刷显示器 |
+| **Bazzite Desktop (KDE)** | KDE Plasma 6（Fedora Atomic 不可变桌面） | 预集成 AMD / Intel 游戏图形栈、Steam、Proton、GameMode 与解码器 | A 卡 / 核显游戏主机、客厅迷你主机、追求稳定原子更新的日常桌面 |
+| **Bazzite Desktop (NVIDIA RTX)** | KDE Plasma 6（Fedora Atomic 不可变桌面） | 预集成 NVIDIA Open 独显驱动、Steam、Proton 与 Wayland 高刷支持 | RTX 20/30/40/50 及 GTX 16 系独显游戏玩家，开机即用免等待驱动编译 |
+
+## 下载与安装
+
+| 运行平台 | 安装包文件 | 说明 |
 | :--- | :--- | :--- |
-| **Windows 10/11 (x64)** | **`GoForLinux-setup-x64.exe`** *（强烈推荐）* | 完整图形化装机向导，自动注册 `goforlinux://` 协议，支持从网页一键唤醒导入配方 |
-| **Windows 10/11 (x64)** | **`GoForLinux-portable-x64.exe`** / **`GoForLinux-x64.msi`** | 单文件免安装便携版图形客户端 / 企业机房批量部署 MSI 包 |
-| **macOS (Apple Silicon)** | **`GoForLinux-macos-arm64.dmg`** | 原生 M 系列 Mac 图形客户端，可为 x86_64 PC 刷写 UEFI 安装盘与 Linux To Go 移动固态盘（首次打开若遇未公证提示执行 `xattr -cr /Applications/GoForLinux.app`） |
-| **Linux (x86_64)** | **`GoForLinux-linux-amd64.deb`** / **`GoForLinux-linux-x86_64.rpm`** | Ubuntu/Debian (`.deb`) 与 Fedora (`.rpm`) 原生桌面客户端，支持 `UDisks2` Polkit 按需授权直刷 |
-| **无头命令行 CLI** | **`gfl.exe`** / **`gfl-macos-arm64`** / **`gfl-linux-x86_64`** | 专供运维工程师、高校机房助教与 CI 自动化流水线的纯命令行引擎 |
+| **Windows 10 / 11 (x64)** | `GoForLinux-setup-x64.exe`（推荐） | 图形化桌面安装包，自动关联 `goforlinux://` 配方唤醒链接 |
+| **Windows 10 / 11 (x64)** | `GoForLinux-portable-x64.exe` / `GoForLinux-x64.msi` | 单文件免安装便携版 / 机房批量部署 MSI 安装包 |
+| **macOS (Apple Silicon)** | `GoForLinux-macos-arm64.dmg` | M 系列 Mac 原生桌面客户端，可制作供 x86_64 PC 引导的安装盘与随身固态盘 |
+| **Linux (x86_64)** | `GoForLinux-linux-amd64.deb` / `GoForLinux-linux-x86_64.rpm` | Ubuntu/Debian (`.deb`) 与 Fedora (`.rpm`) 桌面安装包 |
+| **命令行工具 (`gfl`)** | `gfl.exe` / `gfl-macos-arm64` / `gfl-linux-x86_64` | 单文件无头命令行程序，适合实验室批量分发、服务器运维与自动化脚本 |
 
-> **完整性与供应链溯源说明**：每次正式版发布均提供 `SHA256SUMS.txt` 与 GitHub Actions **SLSA 构建溯源签名证明**（可执行 `gh attestation verify <文件名> --repo BeingNoAbility/GoForLinux` 验真）。Windows 首次运行若弹出 SmartScreen 蓝框提示，核对哈希后点击 **“更多信息” -> “仍要运行”** 即可。
+首次运行提示：
+- **Windows**：若弹出 Windows Defender SmartScreen 提示，点击 **更多信息 -> 仍要运行**；程序平时以普通权限运行，仅在写入物理磁盘时请求管理员授权。
+- **macOS**：将应用拖入“应用程序”后，如遇 Gatekeeper 提示未公证，可在终端执行一次 `xattr -cr /Applications/GoForLinux.app`。
+- **校验文件完整性**：每个版本均附带 `SHA256SUMS.txt` 与 GitHub 构建证明（可通过 `gh attestation verify <文件名> --repo BeingNoAbility/GoForLinux` 验证）。
 
-## `Linux To Go` 随身固态工作站（`v0.4.0` 旗舰特性 · 四大工程铁律）
+## 快速上手
 
-不想压缩 Windows C 盘、不想折腾 BitLocker 恢复密钥、更不想在主力电脑上冒任何双系统引导丢失风险？插入一块 **USB 3.2 固态 U 盘或 NVMe 移动固态硬盘盒（PSSD）**，在输出模式中选择 **「Linux To Go 随身固态工作站」**。GoForLinux 在底层严格执行**四大工程铁律**：
+### 方式一：制作 `Linux To Go` 随身固态工作站
 
-1. **铁律 1 — 硬件 `>= 5.0 MB/s` 4K 随机写测速与 `>= 32 GB` 容量红线（红牌拦截劣质普通 U 盘）**：
-   - 刷盘前对目标外置盘执行约 1 秒的无损、绕过系统页缓存物理 4 KiB 随机写入基准测试（Windows `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`、Linux `O_DIRECT` + `fdatasync`、macOS `/dev/rdiskN` + `F_NOCACHE` + `F_FULLFSYNC`，64 个离散位点先读后写再原样恢复）。
-   - 硬核红牌拦截 4K 随机写仅 `0.05–0.5 MB/s` 的廉价普通 U 盘（跑完整桌面必假死且极快写穿闪存）；系统内部默认启用 `btrfs compress=zstd:1,noatime,ssd` 透明压缩降写放大、纯内存 `zram`（零磁盘 Swap 分区）与 `journald` `64M` 日志上限护航闪存寿命。
-2. **铁律 2 — `.raw.zst` 一步流式直刷 + 纯 Rust GPT 备用头重定位（免安装器、零污染宿主 Windows EFI）**：
-   - 彻底抛弃传统“拿 A 盘装 B 盘”的漫长 ISO 安装器流程：由开源透明的 `.github/workflows/build-togo-images.yml` + `scripts/build-togo-image.sh` 从 Ubuntu 26.04 LTS、Fedora KDE 45 与 Bazzite 官方上游可复现构建 `.raw.zst` 黄金镜像，客户端通过纯 Rust `ruzstd` 边流式解压边直刷扇区。
-   - 纯 Rust 动态将 GPT 备用分区表重定位至 `64 GB` / `256 GB` / `1 TB` 任意容量移动固态盘物理末尾，在尾部划出一次性 `GFLSEED`（`32 MiB`）与可选 `GFLCACHE` 离线包分区，并将第 2 分区 `GFLROOT` 一步拉满整块固态盘中间全部空间；独立 ESP 分区严格走 UEFI 可移动介质标准路径 `/EFI/BOOT/BOOTX64.EFI`（微软签名 shim），**100% 不碰宿主电脑内置硬盘与主板 BIOS NVRAM**，拔盘即走无痕。
-3. **铁律 3 — 首次启动 `< 3 秒` 无感满盘在线扩容与本地 USB 3.2 高速秒装**：
-   - 首次开机在登录界面启动前由 `gfl-togo-early.service` 自动在线将 `GFLROOT` 扩满整盘容量（`btrfs filesystem resize max` / `resize2fs`），瞬间导入 `GFLSEED` 中的个人账号、`$6$` 密码哈希、区域语言、Wi-Fi 与 SSH 公钥，以 USB 3.2 `300+ MB/s` 本地速度离线侧载 `GFLCACHE` 中的 Flatpak 与直装包，随后立即擦除销毁 `GFLSEED` 敏感凭证，第一次开机直接进配齐软件的成品桌面。
-4. **铁律 4 — 跨电脑显卡漫游自适应与宿主内置盘物理隔离**：
-   - 预置全量通用 `initramfs`（`dracut hostonly="no"` / `MODULES=most` + 完整 `linux-firmware`）与零静态 `xorg.conf` 的纯动态 Wayland KMS 图形栈，在 AMD、Intel 与 NVIDIA 不同主机间即插即用漫游；通过 `udev` 规则 `ENV{UDISKS_AUTO}="0"` 默认禁止自动挂载宿主电脑内置 Windows/BitLocker 硬盘，并强制锁定 `AllowHibernation=no` 防止跨电脑休眠唤醒串盘损坏数据。
+1. **连接高速外置盘**：插入容量 **32 GB 以上**（推荐 128 GB – 1 TB）的 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘盒；若使用移动固态硬盘盒，在设备列表下方勾选 **“显示外置移动硬盘 / USB SSD”**。
+2. **定制系统与测速**：选择目标发行版、设置管理员账号密码、勾选所需开发工具或桌面软件；在“介质与刷写”页选择 **`Linux To Go 随身固态工作站`**，点击运行 1 秒 `4K` 随机写入测速（达标线 `>= 5.0 MB/s`，避免慢速普通 U 盘运行完整桌面时卡顿）。
+3. **刷写并开机启动**：点击开始制作，流式写入完成后将移动固态硬盘插在电脑 USB 3.2 / 雷电接口上，开机按主板启动菜单热键选中该外置 SSD。首次启动会自动将系统分区扩展至整块固态盘容量，并导入账号、Wi-Fi 与离线软件。
 
-## Windows 双系统安全上车三步走（传统内置硬盘安装模式）
+### 方式二：制作 Windows + Linux 双系统安装 U 盘
 
-1. **在 Windows 里安全腾出空闲空间（绝不自动改你的硬盘）**：
-   - 打开 Windows 磁盘管理（`diskmgmt.msc`），右键空间充裕的 C 盘或 D 盘选择 **“压缩卷”**（建议 60 GB 以上），**压缩出的黑色“未分配（Unallocated）”空间请直接保持未分配状态，千万不要新建简单卷或格式化**。
-   - 打开 `powercfg.cpl` 关闭 **“启用快速启动”**，避免双系统锁死共享 NTFS 分区与无线网卡固件。
-2. **挑选装机配方并写入 U 盘（含刷盘后自动 SHA-256 回读校验）**：
-   - 打开 GoForLinux 桌面客户端（或从[在线配方工坊](https://beingnoability.github.io/GoForLinux/)一键复制 `#r=` 配方导入），设置 Linux 用户名与开机密码，插入 8 GB+ U 盘点击开始制作；写盘结束释放句柄前，底层引擎会自动回读校验主备 GPT CRC-32 与 `/gfl/flash-manifest.json` 关键引导载荷 SHA-256。
-3. **按品牌扫码看 BIOS/VMD 小抄 -> 重启选盘**：
-   - 在完成页切换目标电脑品牌（支持华硕、联想、戴尔、惠普、宏碁、微星、技嘉、华擎、Framework 9 大品牌热键与 Intel VMD 关闭指引），用手机扫码保存离线装机小抄卡，重启进入 **`GoForLinux: Safe Preconfigured Install ... (Confirm Disk Only)`** 确认目标空闲空间即可。
+1. **在 Windows 中腾出空闲空间**：
+   - 打开 Windows **磁盘管理**（`diskmgmt.msc`），右键空间充裕的分区选择 **“压缩卷”**（建议预留 60 GB 以上）。压缩完成后保持黑色的 **“未分配（Unallocated）”** 状态即可，无需新建简单卷或格式化。
+   - 打开 **电源选项**（`powercfg.cpl` -> 选择电源按钮的功能），取消勾选 **“启用快速启动”**。
+2. **定制并写入 U 盘**：打开 GoForLinux 客户端（或从[在线配方工坊](https://beingnoability.github.io/GoForLinux/)导入配方），填写用户名与开机密码，插入 8 GB 以上 U 盘，点击 **开始制作预配置启动介质**。程序会在写入完成后自动回读校验分区表与引导文件完整性。
+3. **扫码备忘并重启安装**：在完成页选择目标电脑品牌（支持华硕、联想、ThinkPad、戴尔、惠普、宏碁、微星、技嘉等），用手机扫描离线小抄二维码保存启动热键与 BIOS 设置提示；重启进入 **`GoForLinux: Safe Preconfigured Install`** 并确认安装到刚留出的空闲空间即可。
 
-## 命令行引擎 (`gfl`) 常用命令速查
+## 核心功能
+
+- **区域镜像并发测速与 `GFLCACHE` 离线软件随盘打包**：根据所选区域（全球、中国大陆、日本、韩国）并发探测最快的系统镜像、APT/DNF 软件源与 Flathub 源；开启 **预下载离线包（`GFLCACHE`）** 后，所选 Flatpak 与官方直装包会在制盘阶段提前打包进 U 盘，装机现场无需联网等待下载即可装齐软件。
+- **开箱即用的桌面、显卡与游戏环境**：自动配置 NVIDIA / AMD 显卡驱动、MP4/H.264/HEVC 音视频解码器、高分屏缩放与可变刷新率（VRR）、32 位 Vulkan / GameMode / MangoHud 游戏环境；内置 `gfl-ntfs-steam-helper` 助手，方便双系统玩家直接复用 Windows NTFS 硬盘上的 `SteamLibrary` 游戏库。
+- **多语言输入法与开发者工具链**：一键配齐拼音、日语 Mozc、韩语 Hangul 输入法与高清中日韩字体渲染；可选预装 Git / C/C++ / CMake / Python / `ripgrep` / JetBrains Mono 编译套件、Rootless Podman 或 Docker Engine、SSH 登录公钥以及 `~/dotfiles` 公开配置仓库克隆。
+- **配方分享与 U 盘容量一键恢复**：支持将系统与软件方案导出为 `.gfl.json` 文件或 `#r=` 网页分享链接；装完系统后，随时可通过客户端的 **“恢复完整容量”** 将多分区启动盘一键还原为普通 `FAT32` / `exFAT` U 盘。
+
+## 命令行 (`gfl`) 常用示例
 
 ```bash
-# 1. 对目标外置 USB SSD 执行 1 秒无损 4K 随机写入测速（验证 Linux To Go 硬件准入红线）
+# 查看当前区域的发行版、场景套装与精选软件目录
+gfl catalog --region cn
+
+# 从在线配方链接快速生成本地配置模板
+gfl init-intent --recipe "https://beingnoability.github.io/GoForLinux/#r=..." --user alex --out intent.json
+
+# 检测外置移动固态盘的 4K 随机写入速度，并刷写 Linux To Go 随身系统（含离线软件包）
 gfl benchmark-disk --disk /dev/sdb --allow-fixed-usb
+gfl flash-togo --intent intent.json --disk /dev/sdb --allow-fixed-usb --bundle-packages --yes
 
-# 2. 一键流式刷入 Linux To Go 随身固态工作站（自动校验 >= 32 GB 与 >= 5.0 MB/s 4K 红线 + GFLCACHE 离线包）
-gfl flash-togo \
-  --intent lab-intent.json \
-  --disk /dev/sdb \
-  --allow-fixed-usb \
-  --bundle-packages \
-  --yes
-
-# 3. 免 root 构建 64 GiB 虚拟 Linux To Go 移动固态镜像 (.img)，供 QEMU/OVMF 直接引导验证
-gfl build-virtual-togo \
-  --intent tests/fixtures/ubuntu-global.json \
-  --image ./gfl-togo-ubuntu-26.04-amd64.raw.zst \
-  --out ./portable-ssd.img \
-  --size-gib 64
-
-# 4. 刷写常规 UEFI 安装 U 盘、回读校验刷盘完整性（GPT CRC32 + SHA-256 清单）或一键恢复 exFAT 完整容量
-gfl flash-usb --intent lab-intent.json --iso ./ubuntu-26.04.1-desktop-amd64.iso --disk /dev/sdb --yes
+# 刷写标准 UEFI 安装 U 盘、校验 U 盘引导完整性，或恢复为完整容量普通 U 盘
+gfl flash-usb --intent intent.json --iso ./ubuntu-26.04.1-desktop-amd64.iso --disk /dev/sdb --yes
 gfl verify-usb --disk /dev/sdb
 gfl restore-usb --disk /dev/sdb --label USB_DRIVE --yes
 
-# 5. 查看或移除 Ventoy 多系统盘上已登记的 GoForLinux 自动安装配方
+# 查看或移除 Ventoy 启动盘上已登记的自动安装配方
 gfl ventoy-list --dir /Volumes/Ventoy
-gfl ventoy-remove --dir /Volumes/Ventoy --template /gfl/ventoy/ubuntu-26.04-lts-desktop--alex.yaml
+gfl ventoy-remove --dir /Volumes/Ventoy --template /gfl/ventoy/ubuntu-26.04-lts-desktop--alex-safe.yaml
 ```
 
-## 本地开发与质量门禁
+## 从源码构建与本地测试
+
+环境要求：Rust stable 工具链、Node.js 22+（Linux 构建 Tauri 桌面端需安装 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev` 等系统依赖）。
 
 ```bash
+# 运行前端单元测试、类型检查与静态构建
+cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run build
+
+# 运行 Rust 核心工作区格式检查、Clippy 静态检查与测试套件
 cargo fmt --all -- --check
-cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
-shellcheck crates/gfl-adapter/assets/*.sh tests/e2e-qemu/run.sh scripts/build-togo-image.sh
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cd apps/desktop/web && npm test && npm run typecheck && npm run build
 ```
 
-完整架构与协议契约请参阅：[架构与 MVP 蓝图](docs/architecture-and-mvp.md)、[核心数据契约 (`docs/schemas.md`)](docs/schemas.md) 与 [发行版 Adapter 与 Linux To Go 规范 (`docs/distro-adapters.md`)](docs/distro-adapters.md)。
+深入技术细节可参阅：[系统架构说明](docs/architecture-and-mvp.md)、[数据契约 (`docs/schemas.md`)](docs/schemas.md) 与 [发行版适配器规范 (`docs/distro-adapters.md`)](docs/distro-adapters.md)。
 
 ## 开源许可
 

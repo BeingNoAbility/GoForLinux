@@ -1,5 +1,5 @@
 export const en = {
-  brandSub: "Plain-English Linux Pre-Configured USB & VM Wizard",
+  brandSub: "Pre-Configured Linux Boot USB & Portable SSD Workbench",
   demoBadge: "Online Recipe Workshop",
   regionLabel: "Network Region",
   regions: {
@@ -56,7 +56,7 @@ export const en = {
       nextSection: "Continue",
       hardwareOk: "Host UEFI Ready",
       hardwareIssues: "advisories",
-      webWorkshopSidebarBadge: "Online Workshop · Zero Secrets",
+      webWorkshopSidebarBadge: "Online Recipe Workshop",
       resetPrefs: "Reset",
       resetPrefsTitle: "Reset local preferences to defaults",
       collapseSidebar: "Collapse sidebar (Ctrl+\\)",
@@ -68,9 +68,9 @@ export const en = {
   accountExtras: {
     sectionTitle: "Admin Account, Network Region & Localization",
     sectionSubtitle:
-      "Your password is salted and hashed locally via SHA-512 ($6$) — plain-text passwords are never stored or transmitted.",
+      "Configure your administrator account, system language, timezone, and keyboard layout.",
     webPrivacyNotice:
-      "Web Workshop privacy guarantee: Account usernames, passwords, and SSH keys are entered locally inside the Desktop App when creating your USB — they are never included in #r= share links or .gfl.json recipes. You can still configure your Region, Language, and Keyboard below.",
+      "Customize your Linux edition, region, and software list here in the Web Workshop; enter your username, password, and SSH keys in the Desktop App when creating your drive.",
     derivedSummaryLabel: "System Identity & Keyboard",
     editAdvanced: "Customize",
     collapseAdvanced: "Collapse",
@@ -80,11 +80,11 @@ export const en = {
       "Switching region optimizes mirror pools, default system language, and CJK input method preset together.",
     regionPrunedNotice:
       "Automatically removed apps unavailable in the new region: ",
-    sshKeysLabel: "Pre-Seed SSH Public Keys (Optional · Local-Only)",
+    sshKeysLabel: "SSH Authorized Public Keys (Optional)",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (one key per line)",
     sshKeysHint:
-      "Installed to ~/.ssh/authorized_keys (0600) — never exported into shared recipes.",
+      "Installed to ~/.ssh/authorized_keys on the target system (excluded when sharing recipes).",
     sshServerToggle:
       "Enable OpenSSH Server (disables password SSH login automatically when keys are set)",
     sshKeyOnlyBadge: "Key-Only Auth Hardened",
@@ -106,7 +106,7 @@ export const en = {
     sectionSubtitle:
       "All fields here are optional. Pre-seeding Wi-Fi lets your new Linux PC pull GPU drivers and apps automatically before first login.",
     webMirrorNotice:
-      "Browsers cannot read your PC's saved Wi-Fi key or probe cross-origin mirrors directly. Shown below is the curated regional mirror chain for your selected Region Profile — real latency & throughput probing runs automatically in the Desktop App.",
+      "Showing the mirror pool for your selected region. The Desktop App automatically benchmarks mirror throughput before flashing and lets you pre-configure Wi-Fi.",
     mirrorPoolPreviewBadge: "Regional Mirror Pool",
   },
   bundleExtras: {
@@ -158,7 +158,7 @@ export const en = {
     },
     armingSafeBadge: "SAFE GUARD",
     armingSafeSummary:
-      "Safe Pre-Configured Install: automates account, Wi-Fi, mirrors, drivers & apps, stopping ONLY at disk selection so Windows drives stay protected.",
+      "Safe Pre-Configured Install: configures account, Wi-Fi, mirrors, drivers, and apps automatically, pausing at disk selection for your confirmation.",
     armingUnlockBtn: "Unlock Full-Disk Wipe…",
     armingArmedBadge: "FULL WIPE ARMED",
     armingArmedSummary:
@@ -208,7 +208,7 @@ export const en = {
       "Automatically download / copy verified official ISO onto this Ventoy drive",
     usbEraseModalTitle: "Erase & Flash Selected USB Drive?",
     usbEraseModalBody:
-      "All existing files and partitions on this USB drive will be permanently overwritten with your pre-configured GoForLinux UEFI installer (your internal Windows disks are strictly untouched).",
+      "All existing partitions and files on the selected USB drive will be erased and replaced with your pre-configured UEFI installer. Back up any needed files on this USB drive first.",
     usbEraseConfirmBtn: "Confirm Erase & Start Flashing",
     cancelBuildBtn: "Cancel",
     cancellingBuildBtn: "Cancelling…",
@@ -225,7 +225,7 @@ export const en = {
       "Windows 11 shortcut: Hold Shift while clicking Restart -> Use a device -> EFI USB Device.",
     cheatSheetTitle: "Offline Reboot & BIOS Cheat-Sheet (Scan or Snap a Photo)",
     cheatSheetSubtitle:
-      "100% local offline QR code (zero passwords or Wi-Fi keys included) — scan with your phone camera before rebooting.",
+      "Scan with your phone camera or snap a quick photo before rebooting so your boot keys and disk steps stay handy in BIOS.",
     cheatSheetAccountLabel: "Pre-Configured Admin",
     cheatSheetBootKeyLabel: "UEFI Boot Menu Key",
     cheatSheetEntryLabel: "GRUB Menu Entry",
@@ -234,7 +234,7 @@ export const en = {
     cheatSheetDiskTipWipe: "Unattended single-disk wipe armed",
     webHandoffTitle: "Your Setup Recipe Is Ready — Flash It on Your PC",
     webHandoffBody:
-      "Web browsers run in a security sandbox and cannot scan motherboard UEFI state or write raw sectors to a physical USB stick. Carry this zero-secret recipe into the Desktop App (or headless CLI) in one click:",
+      "Choose how you'd like to bring this system and app recipe into the Desktop App or CLI to build your media:",
     webCopyAndDownloadBtn: "Copy Recipe & Download Windows App",
     webCopiedAndDownloading: "Recipe Copied! Starting Download…",
     webMobileCopyLinkBtn: "Copy Recipe Link (Send to Your PC)",
@@ -249,10 +249,10 @@ export const en = {
     webVentoyZipTitle:
       "Linux / macOS / Existing Ventoy USB? Download Ready-to-Unzip Ventoy Bundle (.zip)",
     webVentoyZipBody:
-      "Already have a Ventoy USB stick (or running Linux/macOS)? Set your Linux username & password below — your browser hashes the password locally via 5,000-round $6$ SHA-512 crypt (zero server upload) and builds an offline GoForLinux-Ventoy-Bundle.zip.",
+      "Already have a Ventoy USB drive? Enter your desired Linux username and password below to build a ready-to-unzip GoForLinux-Ventoy-Bundle.zip right in your browser.",
     webVentoyUsernamePlaceholder: "Linux username (e.g. alex)",
     webVentoyPasswordPlaceholder:
-      "Login password (min 4 chars, hashed locally)",
+      "Login password (min 4 chars)",
     webVentoyDownloadBtn: "Build & Download GoForLinux-Ventoy-Bundle.zip",
     webVentoyBuildingBtn: "Hashing ($6$) & Packing ZIP…",
     webVentoyReadyPrefix: "Downloaded:",
@@ -262,54 +262,54 @@ export const en = {
     webDownloadGuideNote:
       "After launching the GoForLinux Desktop App, click 'Recipes & Share -> Paste from Clipboard' (or click 'Already Installed? Open App' above) to load your setup instantly.",
     linuxToGo: {
-      modeBadge: "Zero Dual-Boot Risk · Plug & Boot Ready Desktop",
-      panelTitle: "Linux To Go — Portable SSD Workstation (4 Engineering Iron Laws)",
+      modeBadge: "Portable Full OS · Plug & Boot Desktop",
+      panelTitle: "Linux To Go — Portable SSD Workstation",
       panelSubtitle:
-        "Run a real, full-speed persistent Linux desktop directly from a USB 3.2 SSD or NVMe Portable SSD — zero internal disk partitioning, zero installer wait, and zero host Windows EFI modifications.",
-      ironLaw1Title: "1. 4K Random Write >= 5.0 MB/s & >= 32 GB Redline",
+        "Write a complete, persistent Linux desktop directly onto a USB 3.2 SSD or NVMe Portable SSD. Boot on any x86_64 PC from the UEFI Boot Menu with your files, drivers, and apps saved on the external drive.",
+      ironLaw1Title: "1. Fast SSD Qualification & Flash Wear Tuning",
       ironLaw1Desc:
-        "Blocks slow thumb drives (0.05–0.5 MB/s 4K write) that freeze desktops; protects flash lifespan with Btrfs zstd:1 + zram + 64M journald cap.",
-      ironLaw2Title: "2. 1-Step .raw.zst Stream & Zero Host EFI Pollution",
+        "Requires >= 32 GB capacity and >= 5.0 MB/s 4K random writes for smooth desktop responsiveness, with Btrfs zstd:1 compression and zram swap to reduce flash wear.",
+      ironLaw2Title: "2. Direct .raw.zst Streaming & Standalone UEFI Boot",
       ironLaw2Desc:
-        "Streams a pre-installed golden image with pure-Rust GPT relocation and standalone Microsoft-signed /EFI/BOOT/BOOTX64.EFI — never touches internal SSDs or BIOS NVRAM.",
-      ironLaw3Title: "3. < 3s First-Boot Auto-Expand & Local App Sideload",
+        "Streams a pre-installed system image, relocates GPT headers to fit your SSD, and boots via the standard /EFI/BOOT/BOOTX64.EFI removable media path.",
+      ironLaw3Title: "3. Automatic Full-Disk Expansion & App Import",
       ironLaw3Desc:
-        "Auto-grows rootfs to full 256 GB / 1 TB SSD capacity and imports your account, Wi-Fi, SSH keys, and GFLCACHE offline apps before first login, then wipes GFLSEED.",
-      ironLaw4Title: "4. Cross-PC GPU Roaming & Host-Disk Isolation",
+        "Expands the root filesystem across your full SSD on first boot, applies your account, Wi-Fi, SSH keys, and GFLCACHE offline packages, then cleans up the temporary seed partition.",
+      ironLaw4Title: "4. Cross-PC Graphics Roaming & Disk Isolation",
       ironLaw4Desc:
-        "Universal AMD/Intel/NVIDIA Wayland KMS drivers roam across PCs cleanly while blocking host internal Windows drives from auto-mounting and disabling hibernation.",
-      safetyBypassBadge: "PORTABLE SSD OS · NO INTERNAL INSTALLER",
+        "Ships universal AMD, Intel, and NVIDIA Wayland KMS drivers for plug-and-play roaming across PCs, leaves internal host drives unmounted by default, and disables hibernation.",
+      safetyBypassBadge: "PORTABLE SSD OS · DIRECT DESKTOP BOOT",
       safetyBypassTitle:
-        "Internal Disk Safety Policy Not Applicable in Linux To Go Mode",
+        "Internal Disk Install Policy Does Not Apply to Linux To Go",
       safetyBypassDesc:
-        "Interactive Disk Picker vs. Full-Disk Wipe applies only to installer USB sticks. Linux To Go boots directly as a finished OS on your external SSD and never runs an installer against internal drives.",
-      imageSourceTitle: "Linux To Go Golden Image (.raw.zst)",
+        "Disk Picker vs. Full-Disk Wipe applies only to installer USB sticks. Linux To Go is already a complete OS on your portable SSD and boots straight into the desktop.",
+      imageSourceTitle: "Linux To Go System Image (.raw.zst)",
       imageDownload:
-        "Auto-download official signed .raw.zst golden image & stream directly",
+        "Auto-download official .raw.zst system image & stream directly",
       imageLocal:
-        "Use an already downloaded .raw.zst / .img.zst / .raw golden image",
+        "Use a local .raw.zst / .img.zst / .raw system image",
       browseImage: "Choose Image...",
       compressedBadge: "Download",
       expandedBadge: "Auto-Expands to Full SSD",
-      capacityBlockedBadge: "< 32 GB BLOCKED",
+      capacityBlockedBadge: "< 32 GB MINIMUM",
       capacityBlockedDesc:
-        "Too small for Linux To Go (minimum 32 GB; 128 GB – 1 TB USB 3.2 SSD / NVMe PSSD recommended).",
-      benchBtn: "Run 1s 4K Random-Write SSD Test",
+        "Requires at least 32 GB (128 GB – 1 TB USB 3.2 SSD or NVMe Portable SSD recommended).",
+      benchBtn: "Run 1s 4K Random-Write SSD Check",
       benchRetestBtn: "Re-Test 4K Speed",
-      benchRunning: "Benchmarking 4K IOPS…",
+      benchRunning: "Measuring 4K Write Speed…",
       benchPassBadge: "SSD QUALIFIED (>= 5.0 MB/s)",
-      benchFailBadge: "SLOW FLASH BLOCKED (< 5.0 MB/s)",
+      benchFailBadge: "BELOW 5.0 MB/s THRESHOLD",
       benchFailExplain:
-        "Ordinary USB thumb drives stall at 0.05–0.5 MB/s in 4K random writes, causing multi-second UI freezes and rapid NAND wear under a live OS. Use a USB 3.2 SSD Flash Drive or NVMe Portable SSD (>= 5.0 MB/s), or switch to Bootable UEFI Installer USB.",
+        "Standard USB thumb drives typically average 0.05–0.5 MB/s in 4K random writes, which causes desktop freezes and heavy flash wear under a full OS. Use a USB 3.2 SSD flash drive or NVMe Portable SSD (>= 5.0 MB/s), or switch to a Bootable UEFI Installer USB.",
       switchToInstallerBtn: "Switch to UEFI Installer USB",
-      topologyTitle: "Linux To Go Portable SSD GPT Blueprint",
+      topologyTitle: "Linux To Go Portable SSD Partition Layout",
       topologyEfi: "ESP · BOOTX64.EFI",
       topologyRoot: "Btrfs zstd:1 Rootfs (Auto-Expands)",
-      topologySeed: "GFLSEED (<3s Wipe)",
+      topologySeed: "GFLSEED (First-Boot Seed)",
       startToGoBtn: "Stream Linux To Go Portable SSD",
-      eraseModalTitle: "Erase & Stream Linux To Go Portable SSD?",
+      eraseModalTitle: "Erase & Create Linux To Go Portable SSD?",
       eraseModalBody:
-        "All existing partitions and files on this portable USB SSD will be permanently overwritten with your pre-installed GoForLinux workstation (your PC's internal Windows/macOS drives and BIOS NVRAM remain 100% untouched).",
+        "All existing partitions and files on the selected portable USB SSD will be erased and replaced with your Linux To Go workstation. Back up any needed files on this drive first.",
     },
     webOsDownload: {
       targetOsLabel: "Host OS:",
@@ -374,13 +374,13 @@ export const en = {
     gallerySubtitle:
       "Pick a ready-made persona build to pre-select distro, desktop optimizations, and apps — then tweak anything below.",
     bannerPrefix: "Recipe:",
-    bannerMeta: "Safe Mode enforced · Account, password & Wi-Fi remain local",
+    bannerMeta: "Safe disk picker · Configure your local account & Wi-Fi below",
     bannerAppsSuffix: "apps",
     bannerDismiss: "Dismiss",
     modalTitle: "Setup Recipes — Share or Import Pre-Configured Builds",
     modalSubtitle:
-      "Recipes share only your Linux distro, region, desktop tweaks, and app list. Account names, passwords, Wi-Fi keys, proxies, and disk-wipe settings are stripped automatically.",
-    zeroSecretsBadge: "Zero Secrets · Safe Mode Enforced",
+      "Recipes include your selected Linux edition, region, desktop tweaks, and app list (excluding personal account names, passwords, and network credentials) for easy sharing.",
+    zeroSecretsBadge: "Distro & App Config",
     tabExport: "Share Current Setup",
     tabImport: "Import Recipe",
     nameLabel: "Recipe Name (optional)",
@@ -416,7 +416,7 @@ export const en = {
     copiedCliCmd: "CLI Copied!",
     webHubBadge: "Online Recipe Workshop",
     webHubSubtitle:
-      "Customize your Linux distro & apps online (zero secrets), then copy & download the Desktop App or export .gfl.json.",
+      "Customize your Linux edition, desktop preferences, and apps online, then open in the Desktop App or export .gfl.json.",
     openInDesktopBtn: "Already Installed? Open App",
     downloadWindowsBtn: "Copy Recipe & Download Windows App",
     close: "Close",
@@ -538,10 +538,10 @@ export const en = {
       mozc: "Japanese — Mozc (IBus / Fcitx 5)",
       hangul: "Korean — Hangul (IBus / Fcitx 5)",
     },
-    dotfilesLabel: "Read-Only ~/dotfiles Git Clone (Optional · Public HTTPS)",
+    dotfilesLabel: "Clone Public ~/dotfiles Repository (Optional · HTTPS)",
     dotfilesPlaceholder: "https://github.com/username/dotfiles",
     dotfilesHint:
-      "Cloned unprivileged to ~/dotfiles with Git hooks, submodules, and LFS smudge disabled — zero automatic script execution.",
+      "Cloned as your regular user into ~/dotfiles on first boot without running repository scripts automatically.",
     dotfilesInvalid:
       "Enter a public HTTPS Git repository URL without credentials, query parameters, or fragments (e.g. https://github.com/user/dotfiles)",
     pendingDotfilesTitle:
@@ -553,7 +553,7 @@ export const en = {
   step2: {
     title: "Your Linux Account, Language & Network",
     subtitle:
-      "Your password is hashed locally using salted SHA-512 crypt ($6$) before touching any config file. Plain-text passwords are never saved.",
+      "Configure your administrator account, language, and network settings (your password is stored as a standard salted SHA-512 hash).",
     accountCard: "Primary Administrator Account",
     displayName: "Full Name",
     username: "Linux Username",
@@ -689,7 +689,7 @@ export const en = {
     nextBootGuide:
       "Plug the USB stick into your target PC, press the UEFI Boot Menu key at power-on (F12 on Dell/Lenovo, F11 on MSI/ASRock, F8/Esc on ASUS, F9 on HP), and select 'GoForLinux: Safe Preconfigured Install'.",
     nextToGoGuide:
-      "Plug your Linux To Go Portable SSD into a USB 3.2 (10Gbps/20Gbps) or Thunderbolt port, press the UEFI Boot Menu key at power-on, and pick your USB SSD. On first boot (< 3s), GoForLinux auto-expands the Btrfs rootfs to full SSD capacity, imports your account/Wi-Fi/SSH/offline apps, and wipes GFLSEED — without ever touching internal Windows drives or motherboard NVRAM.",
+      "Plug your Linux To Go Portable SSD into a USB 3.2 (10Gbps/20Gbps) or Thunderbolt port, press the UEFI Boot Menu key at power-on, and select your USB SSD. First boot automatically expands the system partition across your full SSD and imports your account, Wi-Fi, SSH keys, and bundled apps.",
     nextFileGuide: {
       virtual_usb_image:
         "Attach this raw UEFI GPT disk image (.img) to a QEMU/KVM OVMF virtual machine (with a separate blank virtual target disk) or write it directly to a USB stick via dd.",

@@ -1,7 +1,7 @@
 import type { Dictionary } from "./en.ts";
 
 export const zhCN: Dictionary = {
-  brandSub: "大白话预配置 Linux 启动盘与虚拟机工作台",
+  brandSub: "预配置 Linux 启动盘与随身固态系统工作台",
   demoBadge: "在线配方工坊",
   regionLabel: "网络与软件区域",
   regions: {
@@ -58,7 +58,7 @@ export const zhCN: Dictionary = {
       nextSection: "继续下一项",
       hardwareOk: "本机 UEFI 预检通过",
       hardwareIssues: "项硬件提示",
-      webWorkshopSidebarBadge: "在线配方工坊 · 零密码上传",
+      webWorkshopSidebarBadge: "在线配方工坊",
       resetPrefs: "重置",
       resetPrefsTitle: "重置本地保存的装机偏好设置",
       collapseSidebar: "收起侧边栏 (Ctrl+\\)",
@@ -70,9 +70,9 @@ export const zhCN: Dictionary = {
   accountExtras: {
     sectionTitle: "管理员账号、软件区域与语言时区",
     sectionSubtitle:
-      "登录密码在本地即时转换为加盐 SHA-512 ($6$) 哈希，绝不存储或传输明文密码。",
+      "设置新系统的管理员账户、系统语言、时区与键盘布局。",
     webPrivacyNotice:
-      "在线工坊隐私保护说明：个人用户名、登录密码与 SSH 公钥绝不会写入 #r= 分享链接或 .gfl.json 配方文件（在电脑端运行客户端实际刷写 U 盘时再于本机离线填写即可）。你可在下方预先选好目标区域、语言与键盘。",
+      "网页端用于挑选系统、区域与软件方案；个人用户名、登录密码与 SSH 公钥可在桌面客户端制作启动盘时填写。",
     derivedSummaryLabel: "系统标识与键盘",
     editAdvanced: "修改高级项",
     collapseAdvanced: "收起高级项",
@@ -81,11 +81,11 @@ export const zhCN: Dictionary = {
     regionSwitchDesc:
       "切换区域将同步优选对应镜像源池、默认系统语言与中日韩输入法预设。",
     regionPrunedNotice: "已随区域切换自动移除仅限原区域提供的软件：",
-    sshKeysLabel: "预置 SSH 免密登录公钥（可选 · 仅留本地绝不外泄）",
+    sshKeysLabel: "预置 SSH 登录公钥（可选）",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation（每行一条公钥）",
     sshKeysHint:
-      "写入目标用户 ~/.ssh/authorized_keys (0600)，导出装机配方时自动物理剥离。",
+      "安装时写入目标用户 ~/.ssh/authorized_keys（不包含在分享配方中）。",
     sshServerToggle:
       "启用 OpenSSH Server 远程连接（填入公钥后将自动禁用密码登录防爆破）",
     sshKeyOnlyBadge: "仅公钥免密加固",
@@ -107,7 +107,7 @@ export const zhCN: Dictionary = {
     sectionSubtitle:
       "本页均为可选项。预置 Wi-Fi 可让新系统在安装阶段与首次进桌面前自动连网装齐显卡驱动和软件。",
     webMirrorNotice:
-      "浏览器沙箱无法读取本机已保存的 Wi-Fi 密码或直接跨站探测镜像吞吐；下方展示所选区域对应的官方认证镜像源池，真实并发测速将在桌面客户端刷盘前自动执行。",
+      "下方展示所选区域的推荐镜像源池；桌面客户端会在制作启动盘前自动并发测速优选，并支持预置 Wi-Fi。",
     mirrorPoolPreviewBadge: "区域优选源池",
   },
   bundleExtras: {
@@ -158,7 +158,7 @@ export const zhCN: Dictionary = {
     },
     armingSafeBadge: "安全守护中",
     armingSafeSummary:
-      "安全预配置模式：自动配好语言、账号、网络、驱动与全部软件，仅停在磁盘确认页由你亲手选盘，绝不误删 Windows 双系统数据。",
+      "安全预配置模式：自动配好语言、账号、网络、驱动与所选软件，安装时停在磁盘选择页由你确认目标分区。",
     armingUnlockBtn: "切换全自动清盘…",
     armingArmedBadge: "高危清盘已上膛",
     armingArmedSummary:
@@ -207,7 +207,7 @@ export const zhCN: Dictionary = {
       "同时将校验通过的官方原版 ISO 自动下载/拷入此 Ventoy U 盘",
     usbEraseModalTitle: "确认清空并写入所选物理 U 盘？",
     usbEraseModalBody:
-      "该 U 盘上的原有文件与分区将被永久覆盖为 GoForLinux 预配置 UEFI 启动盘（本机内置 Windows 系统盘与数据盘已严格物理隔离保护，绝不触碰）。",
+      "所选 U 盘上的现有分区与文件将被清空，并写入预配置好的 UEFI 启动系统。请确认已备份该 U 盘中的重要数据。",
     usbEraseConfirmBtn: "确认清空 U 盘并开始制作",
     cancelBuildBtn: "取消任务",
     cancellingBuildBtn: "正在取消…",
@@ -225,7 +225,7 @@ export const zhCN: Dictionary = {
     cheatSheetTitle:
       "重启装机离线小抄卡（建议手机拍照或微信/相机扫码留存）",
     cheatSheetSubtitle:
-      "100% 本地离线生成二维码（绝不含任何密码或 Wi-Fi 密钥），方便重启进 BIOS 选盘时随时低头核对。",
+      "重启前可用手机相机扫码或拍照留存，进 BIOS 与磁盘选择界面时随时对照。",
     cheatSheetAccountLabel: "预置管理员账号",
     cheatSheetBootKeyLabel: "本机启动菜单键",
     cheatSheetEntryLabel: "GRUB 首选菜单项",
@@ -234,7 +234,7 @@ export const zhCN: Dictionary = {
     cheatSheetDiskTipWipe: "已启用单内置硬盘全自动清盘",
     webHandoffTitle: "你的专属装机配方已配齐 — 一键带到电脑制作启动盘",
     webHandoffBody:
-      "网页运行在浏览器安全沙箱中，不会伪造硬件检测，也无法直接读写物理 U 盘扇区。请选择最顺手的方式将当前零机密配方带入桌面客户端或命令行完成制盘：",
+      "选择以下任意方式，将当前配好的系统与软件方案导入桌面客户端或命令行制作启动介质：",
     webCopyAndDownloadBtn: "复制配方并下载 Windows 客户端",
     webCopiedAndDownloading: "配方已复制！正在开始下载…",
     webMobileCopyLinkBtn: "一键复制装机配方链接（发到电脑打开）",
@@ -248,9 +248,9 @@ export const zhCN: Dictionary = {
     webVentoyZipTitle:
       "Linux / macOS 用户或已有 Ventoy 启动盘？浏览器本地直出离线配置包 (.zip)",
     webVentoyZipBody:
-      "无需安装桌面客户端！在下方设定 Linux 用户名与开机密码，浏览器将在本地通过标准 5000 轮 $6$ SHA-512 算法完成加盐哈希（零网络上传），一键打包生成 GoForLinux-Ventoy-Bundle.zip。",
+      "如果手头已有 Ventoy 多系统启动盘，在下方设定新系统的用户名与登录密码，即可直接在浏览器打包下载 GoForLinux-Ventoy-Bundle.zip。",
     webVentoyUsernamePlaceholder: "Linux 用户名（如 alex）",
-    webVentoyPasswordPlaceholder: "设置开机密码（至少 4 位，纯本地哈希）",
+    webVentoyPasswordPlaceholder: "设置开机密码（至少 4 位）",
     webVentoyDownloadBtn: "本地生成并下载 GoForLinux-Ventoy-Bundle.zip",
     webVentoyBuildingBtn: "正在本地哈希并打包 ZIP…",
     webVentoyReadyPrefix: "已生成并下载：",
@@ -260,51 +260,51 @@ export const zhCN: Dictionary = {
     webDownloadGuideNote:
       "打开 GoForLinux 桌面客户端后，点击左下角「装机配方 -> 从剪贴板粘贴配方」（或直接点上方“已装客户端？直接唤起”）即可一秒导入当前配置。",
     linuxToGo: {
-      modeBadge: "零双系统风险 · 插上即进完整持久化桌面",
-      panelTitle: "Linux To Go 随身固态工作站（四大底层工程铁律）",
+      modeBadge: "免改本机分区 · 插上即进完整持久化桌面",
+      panelTitle: "Linux To Go 随身固态工作站",
       panelSubtitle:
-        "直接把完整 Linux 桌面装进高速 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（PSSD）——不分区本机硬盘、免跑漫长安装器、零污染主板 Windows EFI 引导项，拔盘即走无痕。",
-      ironLaw1Title: "1. 4K 随机写 >= 5.0 MB/s 与 >= 32 GB 硬件红线",
+        "将完整的持久化 Linux 桌面直接写入高速 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（PSSD），插上任意 x86_64 电脑即可从 UEFI 启动菜单开机使用，日常文件与软件随盘保存。",
+      ironLaw1Title: "1. 高速固态准入与闪存寿命优化",
       ironLaw1Desc:
-        "硬核拦截廉价慢速普通 U 盘（4K 随机写仅 0.05–0.5 MB/s 必卡死）；底层采用 Btrfs zstd:1 压缩 + zram + journald 64M 限流全面护航闪存寿命。",
-      ironLaw2Title: "2. .raw.zst 一步流式直刷 · 零污染宿主 Windows EFI",
+        "要求容量 >= 32 GB 且 4K 随机写入 >= 5.0 MB/s，避免慢速普通 U 盘运行完整桌面卡顿；默认启用 Btrfs 透明压缩与 zram 内存交换降低闪存写入量。",
+      ironLaw2Title: "2. 预装系统镜像一步直刷与独立引导",
       ironLaw2Desc:
-        "免安装直刷预装黄金镜像，纯 Rust 重定位 GPT 分区表，独立使用微软签名 /EFI/BOOT/BOOTX64.EFI 可移动介质路径，绝不触碰内置硬盘或 BIOS NVRAM。",
-      ironLaw3Title: "3. 首次启动 < 3 秒无感满盘扩容与本地秒装",
+        "流式写入预装好的 .raw.zst 系统镜像并自动对齐 GPT 分区表，采用标准 /EFI/BOOT/BOOTX64.EFI 可移动设备引导路径，不影响电脑原有系统引导。",
+      ironLaw3Title: "3. 首次启动自动满盘扩容与软件导入",
       ironLaw3Desc:
-        "开机自动将根分区在线扩满 256 GB / 1 TB 整盘空间，导入你的账号、Wi-Fi、SSH 公钥与 GFLCACHE 离线应用包，并即时擦除临时 GFLSEED 分区。",
-      ironLaw4Title: "4. 跨电脑显卡漫游与宿主内置硬盘物理隔离",
+        "首次开机自动将系统根分区扩展至移动固态硬盘全部容量，同步导入账号、语言、Wi-Fi、SSH 公钥与离线软件包，并在完成后清理临时种子分区。",
+      ironLaw4Title: "4. 跨电脑显卡自适应与磁盘隔离",
       ironLaw4Desc:
-        "预置 AMD/Intel/NVIDIA 通用 Wayland KMS 图形栈支持跨主机即插即用；默认禁止自动挂载宿主电脑内置 Windows 磁盘并禁用休眠防串盘。",
-      safetyBypassBadge: "随身成品系统 · 不运行内置盘安装器",
-      safetyBypassTitle: "Linux To Go 模式下无需配置“内置硬盘安装/清盘策略”",
+        "内置 AMD、Intel 与 NVIDIA 通用显示驱动，可在不同主机间即插即用；默认不自动挂载宿主电脑内置硬盘，并关闭休眠以避免跨主机唤醒冲突。",
+      safetyBypassBadge: "随身完整系统 · 免运行安装器",
+      safetyBypassTitle: "Linux To Go 模式下无需设置“内置硬盘安装策略”",
       safetyBypassDesc:
-        "“安全手动选盘 vs 全自动清盘”仅适用于往电脑内置硬盘装系统的安装器 U 盘；Linux To Go 本身就是装在移动固态盘里的完整成品系统，开机直接进桌面，绝不会对电脑内置硬盘运行安装程序。",
-      imageSourceTitle: "Linux To Go 预装黄金镜像来源 (.raw.zst)",
-      imageDownload: "自动拉取官方签名 .raw.zst 黄金镜像并边解压边流式直刷",
-      imageLocal: "使用本地已下载的 .raw.zst / .img.zst / .raw 随身系统镜像",
+        "“安全手动选盘 vs 全自动清盘”仅适用于往电脑内置硬盘装系统的安装盘；Linux To Go 本身就是装在移动固态硬盘里的完整系统，开机直接进入桌面。",
+      imageSourceTitle: "Linux To Go 预装系统镜像来源 (.raw.zst)",
+      imageDownload: "自动下载官方 .raw.zst 系统镜像并流式直刷",
+      imageLocal: "使用本地已下载的 .raw.zst / .img.zst / .raw 系统镜像",
       browseImage: "选择镜像...",
-      compressedBadge: "压缩体积",
-      expandedBadge: "首次开机自动扩满全盘",
-      capacityBlockedBadge: "< 32 GB 容量不足已拦截",
+      compressedBadge: "下载体积",
+      expandedBadge: "首次开机自动扩满整盘",
+      capacityBlockedBadge: "< 32 GB 容量不足",
       capacityBlockedDesc:
-        "容量低于 32 GB 红线（强烈推荐使用 128 GB – 1 TB USB 3.2 固态 U 盘或 NVMe 移动固态硬盘）。",
+        "随身系统至少需要 32 GB 容量（推荐使用 128 GB – 1 TB USB 3.2 固态 U 盘或 NVMe 移动固态硬盘）。",
       benchBtn: "运行 1 秒 4K 随机写 SSD 测速",
       benchRetestBtn: "重测 4K 速度",
-      benchRunning: "正在实测 4K IOPS…",
-      benchPassBadge: "SSD 达标通过 (>= 5.0 MB/s)",
-      benchFailBadge: "普通慢速 U 盘已红牌拦截 (< 5.0 MB/s)",
+      benchRunning: "正在实测 4K 写入速度…",
+      benchPassBadge: "SSD 测速达标 (>= 5.0 MB/s)",
+      benchFailBadge: "写入速度未达标 (< 5.0 MB/s)",
       benchFailExplain:
-        "普通廉价 U 盘的 4K 随机写入仅 0.05–0.5 MB/s，直接运行完整桌面系统会导致频繁假死卡顿并迅速写穿闪存颗粒！请换用 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（>= 5.0 MB/s），或改用上方“写入 UEFI 启动安装盘”模式。",
-      switchToInstallerBtn: "改用普通 UEFI 安装 U 盘模式",
-      topologyTitle: "Linux To Go 随身固态盘 GPT 物理拓扑蓝图",
+        "普通 U 盘的 4K 随机写入通常仅 0.05–0.5 MB/s，直接运行完整桌面系统容易出现明显卡顿并加速闪存损耗。请换用 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（>= 5.0 MB/s），或改选“写入 UEFI 启动 U 盘”安装模式。",
+      switchToInstallerBtn: "切换为 UEFI 安装 U 盘模式",
+      topologyTitle: "Linux To Go 随身固态盘 GPT 分区结构",
       topologyEfi: "ESP · BOOTX64.EFI",
-      topologyRoot: "Btrfs zstd:1 根分区 (首次开机扩满整盘)",
-      topologySeed: "GFLSEED (<3秒即焚)",
-      startToGoBtn: "一键流式制作 Linux To Go 随身固态盘",
-      eraseModalTitle: "确认清空并刷入 Linux To Go 随身固态工作站？",
+      topologyRoot: "Btrfs zstd:1 系统根分区 (首启扩满整盘)",
+      topologySeed: "GFLSEED (首启配置种子)",
+      startToGoBtn: "开始制作 Linux To Go 随身固态盘",
+      eraseModalTitle: "确认清空并制作 Linux To Go 随身固态系统？",
       eraseModalBody:
-        "所选外置 USB 固态硬盘上的原有分区与文件将被永久覆盖为预装好的 GoForLinux 随身工作站（当前电脑内置 Windows/macOS 系统盘与主板 BIOS NVRAM 严格物理隔离，100% 零改动）。",
+        "所选外置 USB 固态硬盘上的现有分区与文件将被清空，并写入完整的 Linux To Go 随身系统。请确认已备份该移动硬盘中的重要数据。",
     },
     webOsDownload: {
       targetOsLabel: "当前电脑系统：",
@@ -368,13 +368,13 @@ export const zhCN: Dictionary = {
     gallerySubtitle:
       "针对双系统开发、高刷 Steam 游戏、轻薄本办公与高校机房预调了最佳组合，点选即可实时预览。",
     bannerPrefix: "当前配方：",
-    bannerMeta: "已强制启用安全选盘 · 账号密码与 Wi-Fi 仅留本地",
+    bannerMeta: "安全选盘模式 · 请按需补充本机账号与网络设置",
     bannerAppsSuffix: "款应用",
     bannerDismiss: "关闭提示",
     modalTitle: "装机配方 — 分享或导入一键装机方案",
     modalSubtitle:
-      "装机配方仅包含发行版、区域、桌面优化与软件清单；个人账号、密码哈希、Wi-Fi 密钥、代理与清盘策略均已自动剥离，零隐私泄露。",
-    zeroSecretsBadge: "零隐私密钥 · 强制安全模式",
+      "装机配方包含所选发行版、区域、桌面优化与软件清单（不包含个人账号、密码与网络凭据），方便分享给朋友或团队一键复用。",
+    zeroSecretsBadge: "系统与软件配置清单",
     tabExport: "分享当前配置",
     tabImport: "导入装机配方",
     nameLabel: "配方名称（可选）",
@@ -410,7 +410,7 @@ export const zhCN: Dictionary = {
     copiedCliCmd: "CLI 命令已复制！",
     webHubBadge: "在线配方工坊",
     webHubSubtitle:
-      "在浏览器中免安装定制发行版与软件清单（零密码与隐私），一键复制并下载桌面客户端刷盘。",
+      "在浏览器中挑选发行版、桌面偏好与常用软件，一键导入桌面客户端制作启动盘。",
     openInDesktopBtn: "已装客户端？直接唤起",
     downloadWindowsBtn: "复制配方并下载客户端",
     close: "关闭",
@@ -533,10 +533,10 @@ export const zhCN: Dictionary = {
       hangul: "韩语 — Hangul 输入法（IBus / Fcitx 5）",
     },
     dotfilesLabel:
-      "只读克隆公开 ~/dotfiles 配置仓库（可选 · 仅支持 HTTPS，禁脚本自启）",
+      "克隆公开 ~/dotfiles 配置仓库（可选 · HTTPS）",
     dotfilesPlaceholder: "https://github.com/username/dotfiles",
     dotfilesHint:
-      "以普通用户权限克隆至 ~/dotfiles（强制禁用 Git Hooks、子模块与 LFS 过滤器，零自动脚本执行）。",
+      "首次启动后以当前用户权限将仓库克隆至 ~/dotfiles（不自动运行仓库内脚本）。",
     dotfilesInvalid:
       "请输入合法的公开 HTTPS Git 仓库地址（禁止携带账号密码、查询参数 ? 或锚点 #，例如 https://github.com/user/dotfiles）",
     pendingDotfilesTitle: "导入的外部配方包含一个 ~/dotfiles 仓库地址",
@@ -547,7 +547,7 @@ export const zhCN: Dictionary = {
   step2: {
     title: "设置系统账号、语言时区与网络加速",
     subtitle:
-      "登录密码在本地即时转换为加盐 SHA-512 ($6$) 哈希，绝不存储或传输明文密码。",
+      "设置新系统的管理员账户、默认语言与网络连接（登录密码在本地以标准 SHA-512 哈希格式写入配置）。",
     accountCard: "主管理员账号",
     displayName: "显示名称",
     username: "Linux 用户名（小写字母开头）",
@@ -628,7 +628,7 @@ export const zhCN: Dictionary = {
   step4: {
     title: "磁盘安全策略与启动盘制作",
     subtitle:
-      "默认采用“安全半自动选盘”保护 Windows 双系统；或者直接选择「Linux To Go 随身固态工作站」，把完整 Linux 桌面装进移动固态硬盘即插即用、零触碰本机内置硬盘。",
+      "可制作用于装机或双系统的 UEFI 安装 U 盘（默认停在磁盘确认页），或选择「Linux To Go 随身固态工作站」将完整系统写入外置移动固态硬盘即插即用。",
     safetyTitle: "目标电脑硬盘安全模式",
     safeModeTitle: "安全预配置安装（强烈推荐 · 仅需确认目标硬盘）",
     safeModeDesc:
@@ -661,7 +661,7 @@ export const zhCN: Dictionary = {
     shaVerified: "官方 SHA-256 哈希完全一致",
     shaMismatch: "SHA-256 与官方发布版本不一致！",
     skipChecksumLabel: "允许使用自定义 / 修改版 ISO（跳过官方 SHA-256 校验）",
-    usbPickerTitle: "目标 U 盘 / 移动固态盘（已物理屏蔽内置系统硬盘）",
+    usbPickerTitle: "选择目标 U 盘 / 外置移动固态盘",
     refreshUsb: "刷新列表",
     fixedUsbBadge: "外置移动硬盘 / SSD",
     includeFixedUsb: "显示外置移动硬盘 / USB SSD（移动固态盒必勾，请核对型号！）",
@@ -682,7 +682,7 @@ export const zhCN: Dictionary = {
     nextBootGuide:
       "将 U 盘插入目标电脑，开机连按 UEFI 启动菜单热键（戴尔/联想 F12、微星/华擎 F11、华硕 F8/Esc、惠普 F9），选择“GoForLinux: Safe Preconfigured Install”即可。",
     nextToGoGuide:
-      "将 Linux To Go 随身固态硬盘插入目标电脑的 USB 3.2 (10Gbps/20Gbps) 或雷电接口，开机按 UEFI 启动菜单热键选中该外置 SSD。首次启动 (< 3 秒) 将自动把 Btrfs 根分区扩满整盘、导入你的账号/Wi-Fi/SSH/离线软件并销毁 GFLSEED 分区——全程零触碰本机 Windows 硬盘与主板 NVRAM。",
+      "将 Linux To Go 随身固态硬盘插入目标电脑的 USB 3.2 (10Gbps/20Gbps) 或雷电接口，开机按 UEFI 启动菜单热键选中该外置 SSD。首次启动会自动将系统分区扩展至整盘容量，并导入你的账号、Wi-Fi、SSH 与离线软件。",
     nextFileGuide: {
       virtual_usb_image:
         "可将该 UEFI GPT 原始磁盘镜像 (.img) 挂载至 QEMU/KVM (OVMF) 虚拟机（搭配一块空白虚拟目标硬盘）进行演练，或通过 dd 直接写入物理 U 盘。",

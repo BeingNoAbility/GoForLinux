@@ -58,7 +58,7 @@ export const koKR: Dictionary = {
       nextSection: "다음 단계",
       hardwareOk: "호스트 UEFI 준비 완료",
       hardwareIssues: "개 하드웨어 안내",
-      webWorkshopSidebarBadge: "온라인 공방 · 민감 정보 제로",
+      webWorkshopSidebarBadge: "온라인 레시피 공방",
       resetPrefs: "초기화",
       resetPrefsTitle: "저장된 로컬 환경설정을 기본값으로 초기화",
       collapseSidebar: "사이드바 접기 (Ctrl+\\)",
@@ -70,9 +70,9 @@ export const koKR: Dictionary = {
   accountExtras: {
     sectionTitle: "관리자 계정, 네트워크 지역 및 언어·시간대",
     sectionSubtitle:
-      "비밀번호는 로컬에서 솔트된 SHA-512 ($6$)로 즉시 해시되며, 평문 비밀번호는 절대 저장되거나 전송되지 않습니다.",
+      "관리자 계정, 시스템 언어, 시간대 및 키보드 레이아웃을 설정합니다.",
     webPrivacyNotice:
-      "웹 공방 개인정보 보호 보장: 사용자 이름, 비밀번호 및 SSH 공개 키는 #r= 공유 링크나 .gfl.json 레시피에 절대 포함되지 않습니다(USB 제작 시 데스크톱 앱에서 로컬로 입력). 지역, 언어, 키보드 레이아웃은 아래에서 미리 설정할 수 있습니다.",
+      "웹 공방에서는 배포판, 지역 및 앱 구성을 맞춤 설정할 수 있습니다. 계정 이름, 비밀번호 및 SSH 키는 데스크톱 앱에서 미디어를 제작할 때 입력합니다.",
     derivedSummaryLabel: "시스템 식별자 및 키보드",
     editAdvanced: "고급 설정",
     collapseAdvanced: "접기",
@@ -82,11 +82,11 @@ export const koKR: Dictionary = {
       "지역을 변경하면 미러 서버 풀, 기본 시스템 언어, 한국어(Hangul) 등 입력기 프리셋이 함께 최적화됩니다.",
     regionPrunedNotice:
       "새 지역에서 제공되지 않는 앱이 자동으로 제외되었습니다: ",
-    sshKeysLabel: "SSH 공개 키 사전 등록 (선택 · 로컬 전용)",
+    sshKeysLabel: "SSH 공개 키 사전 등록 (선택)",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (줄당 하나의 키)",
     sshKeysHint:
-      "~/.ssh/authorized_keys (0600)에 설치되며 공유 레시피 내보내기 시 자동으로 제거됩니다.",
+      "대상 시스템의 ~/.ssh/authorized_keys에 등록됩니다 (공유 레시피에는 포함되지 않음).",
     sshServerToggle:
       "OpenSSH 서버 활성화 (공개 키 설정 시 비밀번호 SSH 로그인 자동 비활성화)",
     sshKeyOnlyBadge: "공개 키 전용 인증 강화됨",
@@ -108,7 +108,7 @@ export const koKR: Dictionary = {
     sectionSubtitle:
       "모든 항목은 선택 사항입니다. Wi-Fi를 미리 설정하면 설치 및 첫 로그인 전에 그래픽 드라이버와 앱을 자동으로 구성합니다.",
     webMirrorNotice:
-      "브라우저 샌드박스는 PC에 저장된 Wi-Fi 암호를 읽거나 교차 출처 미러 속도를 직접 측정할 수 없습니다. 아래는 선택된 지역의 공식 미러 풀이며, 실제 속도 측정은 데스크톱 앱에서 자동 실행됩니다.",
+      "선택한 지역의 추천 미러 서버 목록입니다. 데스크톱 앱에서는 미디어 제작 전 자동으로 속도를 측정하며 Wi-Fi 사전 설정도 지원합니다.",
     mirrorPoolPreviewBadge: "지역 추천 미러 풀",
   },
   bundleExtras: {
@@ -212,7 +212,7 @@ export const koKR: Dictionary = {
       "검증된 공식 ISO를 이 Ventoy 드라이브에 자동으로 다운로드/복사",
     usbEraseModalTitle: "선택한 USB 드라이브를 지우고 플래시하시겠습니까?",
     usbEraseModalBody:
-      "이 USB 드라이브의 기존 파일과 파티션이 사전 설정된 GoForLinux UEFI 설치 미디어로 덮어쓰여집니다 (내장 Windows 시스템 디스크는 물리적으로 엄격히 분리·보호됩니다).",
+      "선택한 USB 드라이브의 기존 파티션과 파일이 모두 삭제되고 사전 설정된 UEFI 설치 미디어가 기록됩니다. 필요한 파일은 미리 백업하세요.",
     usbEraseConfirmBtn: "삭제 확인 및 플래시 시작",
     cancelBuildBtn: "취소",
     cancellingBuildBtn: "취소 중…",
@@ -230,7 +230,7 @@ export const koKR: Dictionary = {
     cheatSheetTitle:
       "오프라인 재부팅 & BIOS 요약 카드 (스마트폰 촬영 또는 QR 스캔)",
     cheatSheetSubtitle:
-      "100% 로컬 오프라인 생성 QR 코드(비밀번호나 Wi-Fi 암호 미포함) — 재부팅 전에 스마트폰 카메라로 스캔해 두세요.",
+      "재부팅 전에 스마트폰 카메라로 스캔하거나 촬영해 두면 BIOS 화면과 디스크 선택 단계에서 바로 참고할 수 있습니다.",
     cheatSheetAccountLabel: "사전 설정 관리자",
     cheatSheetBootKeyLabel: "UEFI 부팅 메뉴 키",
     cheatSheetEntryLabel: "GRUB 메뉴 항목",
@@ -239,7 +239,7 @@ export const koKR: Dictionary = {
     cheatSheetDiskTipWipe: "단일 내장 디스크 자동 초기화 활성화됨",
     webHandoffTitle: "설치 레시피가 준비되었습니다 — PC에서 USB를 제작하세요",
     webHandoffBody:
-      "웹 브라우저는 보안 샌드박스에서 실행되므로 메인보드 UEFI 상태를 검사하거나 물리적 USB 섹터에 직접 쓸 수 없습니다. 민감 정보가 없는 이 레시피를 원클릭으로 데스크톱 앱이나 CLI로 가져오세요:",
+      "아래 방법 중 하나를 선택해 현재 구성한 레시피를 데스크톱 앱이나 CLI로 가져와 부팅 미디어를 제작하세요:",
     webCopyAndDownloadBtn: "레시피 복사 및 Windows 앱 다운로드",
     webCopiedAndDownloading: "레시피 복사됨! 다운로드 시작 중…",
     webMobileCopyLinkBtn: "레시피 링크 복사 (내 PC로 전송)",
@@ -254,9 +254,9 @@ export const koKR: Dictionary = {
     webVentoyZipTitle:
       "Linux / macOS 사용자이거나 이미 Ventoy USB가 있으신가요? 압축만 풀면 되는 Ventoy 번들 (.zip)",
     webVentoyZipBody:
-      "데스크톱 앱 설치 없이도 아래에 Linux 사용자 이름과 비밀번호를 입력하면 브라우저가 로컬에서 5,000라운드 $6$ SHA-512 해싱(서버 전송 제로)을 수행하여 오프라인 GoForLinux-Ventoy-Bundle.zip을 생성합니다.",
+      "이미 Ventoy USB가 있다면 아래에 Linux 사용자 이름과 비밀번호를 입력해 브라우저에서 바로 GoForLinux-Ventoy-Bundle.zip을 생성할 수 있습니다.",
     webVentoyUsernamePlaceholder: "Linux 사용자 이름 (예: alex)",
-    webVentoyPasswordPlaceholder: "로그인 비밀번호 (최소 4자, 로컬 해시)",
+    webVentoyPasswordPlaceholder: "로그인 비밀번호 (최소 4자)",
     webVentoyDownloadBtn: "GoForLinux-Ventoy-Bundle.zip 생성 및 다운로드",
     webVentoyBuildingBtn: "해싱 ($6$) 및 ZIP 패키징 중…",
     webVentoyReadyPrefix: "다운로드됨:",
@@ -266,54 +266,54 @@ export const koKR: Dictionary = {
     webDownloadGuideNote:
       "GoForLinux 데스크톱 앱 실행 후 '레시피 공유 -> 클립보드에서 붙여넣기'(또는 위의 '앱이 설치되어 있나요? 바로 열기')를 클릭하면 설정이 즉시 적용됩니다.",
     linuxToGo: {
-      modeBadge: "듀얼부팅 위험 제로 · 꽂으면 바로 켜지는 완성형 데스크톱",
-      panelTitle: "Linux To Go 포터블 SSD 워크스테이션 (4대 엔지니어링 철칙)",
+      modeBadge: "듀얼부팅 불필요 · 꽂으면 바로 쓰는 완성형 OS",
+      panelTitle: "Linux To Go 포터블 SSD 워크스테이션",
       panelSubtitle:
-        "고속 USB 3.2 SSD 또는 NVMe 외장 SSD에서 완전한 영구 저장 Linux 데스크톱을 즉시 실행합니다 — 내장 디스크 파티션 불필요, 설치 대기 제로, 호스트 Windows EFI 및 BIOS NVRAM 오염 제로.",
-      ironLaw1Title: "1. 4K 랜덤 쓰기 >= 5.0 MB/s & >= 32 GB 하드웨어 기준",
+        "고속 USB 3.2 SSD 또는 NVMe 포터블 SSD에 완전한 영구 저장 Linux 데스크톱을 직접 구축합니다. 어느 x86_64 PC에서나 UEFI 부팅 메뉴로 부팅해 파일과 앱을 그대로 이어서 사용할 수 있습니다.",
+      ironLaw1Title: "1. 고속 SSD 기준 확인 및 플래시 수명 최적화",
       ironLaw1Desc:
-        "프리징을 유발하는 저속 일반 USB 메모리(0.05~0.5 MB/s)를 자동 차단하며, Btrfs zstd:1 압축 + zram + journald 64M 제한으로 플래시 수명을 보호합니다.",
-      ironLaw2Title: "2. 1단계 .raw.zst 스트리밍 & 호스트 Windows EFI 무오염",
+        "쾌적한 데스크톱 구동을 위해 32 GB 이상 용량과 5.0 MB/s 이상의 4K 랜덤 쓰기 속도를 확인하며, Btrfs zstd:1 압축과 zram 스왑으로 플래시 쓰기 부담을 줄입니다.",
+      ironLaw2Title: "2. 사전 설치 .raw.zst 스트리밍 및 독립 UEFI 부팅",
       ironLaw2Desc:
-        "사전 설치된 골든 이미지를 직접 스트리밍하고 GPT를 자동 재배치합니다. Microsoft 서명 /EFI/BOOT/BOOTX64.EFI 경로로 독립 부팅되어 내장 SSD를 절대 건드리지 않습니다.",
-      ironLaw3Title: "3. 첫 부팅 < 3초 자동 전체 확장 & 오프라인 앱 사이드로드",
+        "사전 구성된 시스템 이미지를 직접 스트리밍해 GPT를 자동 정렬하고 표준 /EFI/BOOT/BOOTX64.EFI 이동식 부팅 경로로 독립 부팅합니다.",
+      ironLaw3Title: "3. 첫 부팅 시 전체 용량 확장 및 앱 자동 적용",
       ironLaw3Desc:
-        "첫 로그인 전에 루트 파일시스템을 256 GB / 1 TB 전체 용량으로 자동 확장하고 계정·Wi-Fi·SSH·GFLCACHE 오프라인 앱을 적용한 뒤 GFLSEED를 즉시 삭제합니다.",
-      ironLaw4Title: "4. 교차 PC GPU 로밍 & 호스트 내장 디스크 격리",
+        "첫 부팅 시 루트 파티션을 SSD 전체 용량으로 자동 확장하고 계정, Wi-Fi, SSH 키 및 GFLCACHE 오프라인 패키지를 적용한 뒤 임시 시드 파티션을 정리합니다.",
+      ironLaw4Title: "4. 교차 PC 그래픽 호환 및 디스크 분리",
       ironLaw4Desc:
-        "범용 AMD/Intel/NVIDIA Wayland KMS 드라이버로 여러 PC에서 바로 부팅되며, 호스트 내장 Windows 디스크 자동 마운트와 최대 절전 모드를 차단합니다.",
-      safetyBypassBadge: "포터블 완성형 OS · 내장 디스크 설치기 미사용",
+        "범용 AMD, Intel, NVIDIA Wayland KMS 드라이버로 여러 PC에서 바로 부팅되며, 내장 디스크 자동 마운트와 최대 절전 모드는 기본 비활성화됩니다.",
+      safetyBypassBadge: "포터블 완성형 OS · 데스크톱 직접 부팅",
       safetyBypassTitle:
-        "Linux To Go 모드에서는 내장 디스크 삭제/선택 정책이 적용되지 않습니다",
+        "Linux To Go 모드에서는 내장 디스크 설치 정책이 적용되지 않습니다",
       safetyBypassDesc:
-        "'안전 디스크 선택 vs 전체 초기화'는 내장 드라이브에 OS를 설치하는 설치용 USB 전용입니다. Linux To Go는 외장 SSD에 완성된 OS로 직접 부팅되므로 내장 드라이브에 설치기를 실행하지 않습니다.",
-      imageSourceTitle: "Linux To Go 골든 이미지 (.raw.zst)",
+        "'안전 디스크 선택 vs 전체 초기화'는 내장 드라이브 설치용 USB에만 해당합니다. Linux To Go는 외장 SSD에 완성된 시스템으로 바로 데스크톱에 진입합니다.",
+      imageSourceTitle: "Linux To Go 시스템 이미지 (.raw.zst)",
       imageDownload:
-        "공식 서명된 .raw.zst 골든 이미지 자동 다운로드 및 직접 스트리밍",
+        "공식 .raw.zst 시스템 이미지 자동 다운로드 및 직접 스트리밍",
       imageLocal:
-        "이미 다운로드한 로컬 .raw.zst / .img.zst / .raw 골든 이미지 사용",
+        "로컬에 다운로드한 .raw.zst / .img.zst / .raw 시스템 이미지 사용",
       browseImage: "이미지 선택...",
       compressedBadge: "다운로드 용량",
       expandedBadge: "첫 부팅 시 SSD 전체 용량으로 확장",
-      capacityBlockedBadge: "< 32 GB 용량 미달 차단",
+      capacityBlockedBadge: "< 32 GB 용량 부족",
       capacityBlockedDesc:
-        "Linux To Go 최소 용량은 32 GB입니다 (128 GB ~ 1 TB USB 3.2 SSD / NVMe 외장 SSD 권장).",
-      benchBtn: "1초 4K 랜덤 쓰기 SSD 속도 테스트 실행",
+        "Linux To Go 최소 용량은 32 GB입니다 (128 GB ~ 1 TB USB 3.2 SSD / NVMe 포터블 SSD 권장).",
+      benchBtn: "1초 4K 랜덤 쓰기 SSD 속도 확인",
       benchRetestBtn: "4K 속도 재측정",
-      benchRunning: "4K IOPS 측정 중…",
+      benchRunning: "4K 쓰기 속도 측정 중…",
       benchPassBadge: "SSD 적합 통과 (>= 5.0 MB/s)",
-      benchFailBadge: "저속 플래시 차단됨 (< 5.0 MB/s)",
+      benchFailBadge: "기준 속도 미달 (< 5.0 MB/s)",
       benchFailExplain:
-        "일반 저가형 USB 메모리는 4K 랜덤 쓰기가 0.05~0.5 MB/s에 불과해 심각한 화면 멈춤과 급격한 수명 저하가 발생합니다. USB 3.2 SSD 또는 NVMe 포터블 SSD(>= 5.0 MB/s)를 사용하거나 '부팅 가능한 UEFI 설치 USB' 모드로 전환하세요.",
+        "일반 USB 메모리는 4K 랜덤 쓰기가 0.05~0.5 MB/s 수준이어서 전체 데스크톱 OS 구동 시 화면 멈춤과 수명 저하가 발생할 수 있습니다. USB 3.2 SSD 또는 NVMe 포터블 SSD(>= 5.0 MB/s)를 사용하거나 '부팅 가능한 UEFI USB 메모리' 모드를 이용해 주세요.",
       switchToInstallerBtn: "일반 UEFI 설치 USB 모드로 전환",
-      topologyTitle: "Linux To Go 포터블 SSD GPT 설계도",
+      topologyTitle: "Linux To Go 포터블 SSD 파티션 구성",
       topologyEfi: "ESP · BOOTX64.EFI",
       topologyRoot: "Btrfs zstd:1 Rootfs (자동 확장)",
-      topologySeed: "GFLSEED (<3초 삭제)",
+      topologySeed: "GFLSEED (첫 부팅 시드)",
       startToGoBtn: "Linux To Go 포터블 SSD 제작 시작",
-      eraseModalTitle: "외장 USB SSD를 지우고 Linux To Go를 기록하시겠습니까?",
+      eraseModalTitle: "외장 USB SSD를 지우고 Linux To Go를 제작하시겠습니까?",
       eraseModalBody:
-        "선택한 포터블 USB SSD의 기존 파티션과 파일이 사전 설치된 GoForLinux 워크스테이션으로 영구 덮어쓰여집니다 (PC 내장 Windows/macOS 드라이브와 BIOS NVRAM은 100% 안전하게 보호됩니다).",
+        "선택한 외장 USB SSD의 기존 파티션과 파일이 모두 삭제되고 Linux To Go 시스템이 기록됩니다. 필요한 파일은 미리 백업하세요.",
     },
     webOsDownload: {
       targetOsLabel: "현재 OS:",
@@ -378,13 +378,13 @@ export const koKR: Dictionary = {
     gallerySubtitle:
       "개발 워크스테이션, 고주사율 Steam 게이밍, 일상 노트북, 실습실 환경을 원클릭으로 불러온 뒤 원하는 대로 조정하세요.",
     bannerPrefix: "적용된 레시피:",
-    bannerMeta: "안전 모드 강제 적용 · 계정, 비밀번호 및 Wi-Fi는 로컬 유지",
+    bannerMeta: "안전 디스크 선택 모드 · 로컬 계정 및 Wi-Fi를 필요에 따라 설정하세요",
     bannerAppsSuffix: "개 앱",
     bannerDismiss: "닫기",
     modalTitle: "설치 레시피 — 사전 설정 빌드 공유 및 가져오기",
     modalSubtitle:
-      "레시피에는 배포판, 지역, 데스크톱 최적화 및 앱 목록만 포함됩니다. 계정 이름, 비밀번호 해시, Wi-Fi 암호, 프록시 및 디스크 초기화 설정은 자동으로 제거됩니다.",
-    zeroSecretsBadge: "민감 정보 제로 · 안전 모드 강제",
+      "레시피에는 선택한 배포판, 지역, 데스크톱 설정 및 앱 목록이 포함됩니다 (개인 계정 이름, 비밀번호 및 네트워크 자격 증명은 제외).",
+    zeroSecretsBadge: "OS 및 앱 구성 레시피",
     tabExport: "현재 설정 공유",
     tabImport: "레시피 가져오기",
     nameLabel: "레시피 이름 (선택)",
@@ -419,7 +419,7 @@ export const koKR: Dictionary = {
     copiedCliCmd: "CLI 복사됨!",
     webHubBadge: "온라인 레시피 공방",
     webHubSubtitle:
-      "온라인에서 배포판과 앱을 안전하게 구성(민감 정보 제로)한 뒤 데스크톱 앱으로 바로 가져가세요.",
+      "브라우저에서 배포판, 데스크톱 환경설정 및 필수 앱을 선택한 뒤 데스크톱 앱으로 바로 가져오세요.",
     openInDesktopBtn: "앱이 설치되어 있나요? 바로 열기",
     downloadWindowsBtn: "레시피 복사 및 앱 다운로드",
     close: "닫기",
@@ -545,7 +545,7 @@ export const koKR: Dictionary = {
       "읽기 전용 ~/dotfiles Git 클론 (선택 · 공개 HTTPS 전용)",
     dotfilesPlaceholder: "https://github.com/username/dotfiles",
     dotfilesHint:
-      "일반 사용자 권한으로 ~/dotfiles에 복제합니다 (Git hooks, 서브모듈 및 LFS smudge 강제 비활성화 — 자동 스크립트 실행 제로).",
+      "첫 부팅 시 일반 사용자 권한으로 ~/dotfiles에 복제합니다 (저장소 내 스크립트 자동 실행 안 함).",
     dotfilesInvalid:
       "자격 증명이나 쿼리 문자열이 없는 공개 HTTPS Git 저장소 URL을 입력하세요 (예: https://github.com/user/dotfiles)",
     pendingDotfilesTitle:
@@ -557,7 +557,7 @@ export const koKR: Dictionary = {
   step2: {
     title: "Linux 계정, 언어 및 네트워크",
     subtitle:
-      "비밀번호는 설정 파일에 기록되기 전 로컬에서 솔트된 SHA-512 ($6$)로 해시되며 평문은 절대 저장되지 않습니다.",
+      "관리자 계정, 언어 및 네트워크 연결을 설정합니다 (비밀번호는 표준 SHA-512 해시 형식으로 기록됩니다).",
     accountCard: "기본 관리자 계정",
     displayName: "표시 이름",
     username: "Linux 사용자 이름 (소문자 시작)",
@@ -691,7 +691,7 @@ export const koKR: Dictionary = {
     nextBootGuide:
       "대상 PC에 USB를 꽂고 전원을 켠 직후 UEFI 부팅 메뉴 키(Dell/Lenovo F12, MSI/ASRock F11, ASUS F8/Esc, HP F9)를 눌러 'GoForLinux: Safe Preconfigured Install'을 선택하세요.",
     nextToGoGuide:
-      "Linux To Go 포터블 SSD를 USB 3.2(10Gbps/20Gbps) 또는 Thunderbolt 포트에 연결하고 전원 직후 UEFI 부팅 메뉴에서 외장 SSD를 선택하세요. 첫 부팅(< 3초) 시 Btrfs 루트 파일시스템이 SSD 전체 용량으로 자동 확장되며 계정·Wi-Fi·SSH·오프라인 앱을 가져온 뒤 GFLSEED를 삭제합니다(내장 Windows 드라이브 및 NVRAM 미접촉).",
+      "Linux To Go 포터블 SSD를 USB 3.2(10Gbps/20Gbps) 또는 Thunderbolt 포트에 연결하고 전원 직후 UEFI 부팅 메뉴에서 외장 SSD를 선택하세요. 첫 부팅 시 시스템 파티션이 SSD 전체 용량으로 자동 확장되며 계정, Wi-Fi, SSH 및 오프라인 앱이 적용됩니다.",
     nextFileGuide: {
       virtual_usb_image:
         "이 UEFI GPT 디스크 이미지(.img)를 QEMU/KVM(OVMF) 가상 머신에 연결하거나 dd로 물리 USB에 직접 기록하세요.",

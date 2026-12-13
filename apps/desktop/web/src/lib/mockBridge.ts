@@ -690,7 +690,7 @@ export const mockBridge = {
         ],
         grub_cfg_preview: [
           `# Linux To Go Portable SSD Workstation (${distro.name})`,
-          "# Standalone UEFI Removable Media Path: /EFI/BOOT/BOOTX64.EFI (Zero host NVRAM / Windows EFI pollution)",
+          "# UEFI Removable Media Path: /EFI/BOOT/BOOTX64.EFI",
           "set default=0",
           "set timeout=2",
           `menuentry "${distro.name} — GoForLinux Portable SSD Workstation" {`,
@@ -711,8 +711,8 @@ export const mockBridge = {
           `GFL_LOCALE='${intent.localization.locale}'`,
           `GFL_TIMEZONE='${intent.localization.timezone}'`,
           `GFL_KEYBOARD_LAYOUT='${intent.localization.keyboard_layout}'`,
-          "# Iron Law 1: btrfs compress=zstd:1,noatime,ssd + zram + journald 64M flash wear protection",
-          "# Iron Law 4: Cross-PC KMS GPU roaming + host internal Windows/macOS disks isolated from auto-mount",
+          "# Storage profile: btrfs compress=zstd:1,noatime,ssd + zram + journald 64M cap",
+          "# Hardware profile: universal Wayland KMS drivers + internal disks left unmounted by default",
         ].join("\n"),
       };
     }

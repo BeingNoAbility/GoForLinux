@@ -58,7 +58,7 @@ export const jaJP: Dictionary = {
       nextSection: "次へ進む",
       hardwareOk: "UEFI事前チェックOK",
       hardwareIssues: "件のハードウェア通知",
-      webWorkshopSidebarBadge: "オンライン工房 · 秘密情報ゼロ",
+      webWorkshopSidebarBadge: "オンラインレシピ工房",
       resetPrefs: "リセット",
       resetPrefsTitle: "保存されたローカル設定を初期状態に戻す",
       collapseSidebar: "サイドバーを折りたたむ (Ctrl+\\)",
@@ -70,9 +70,9 @@ export const jaJP: Dictionary = {
   accountExtras: {
     sectionTitle: "管理者アカウント、ネットワーク地域、言語・タイムゾーン",
     sectionSubtitle:
-      "パスワードは端末内でソルト付き SHA-512 ($6$) にハッシュ化され、平文のまま保存・送信されることは一切ありません。",
+      "管理者アカウント、システム言語、タイムゾーン、キーボード配列を設定します。",
     webPrivacyNotice:
-      "Web工房のプライバシー保証：ユーザー名、パスワード、SSH公開鍵は #r= 共有リンクや .gfl.json には一切含まれません（USB作成時にデスクトップアプリ内でローカル入力します）。地域、言語、キーボード配列は以下で事前設定できます。",
+      "Web工房ではOS、地域、アプリ構成をカスタマイズできます。ユーザー名、パスワード、SSH公開鍵はデスクトップアプリでメディアを作成する際に入力します。",
     derivedSummaryLabel: "システム識別子とキーボード",
     editAdvanced: "詳細を編集",
     collapseAdvanced: "折りたたむ",
@@ -82,11 +82,11 @@ export const jaJP: Dictionary = {
       "地域を切り替えると、最適なミラーサーバー群、標準言語、日本語入力（Mozc）などが一括設定されます。",
     regionPrunedNotice:
       "選択した地域で提供されていないアプリを自動的に除外しました: ",
-    sshKeysLabel: "SSH 公開鍵の事前登録（任意・ローカル専用）",
+    sshKeysLabel: "SSH 公開鍵の事前登録（任意）",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation（1行に1鍵）",
     sshKeysHint:
-      "~/.ssh/authorized_keys (0600) に配置され、共有レシピ出力時には自動的に除外されます。",
+      "対象システムの ~/.ssh/authorized_keys に配置されます（共有レシピには含まれません）。",
     sshServerToggle:
       "OpenSSH サーバーを有効化（公開鍵設定時はパスワードSSHログインを自動無効化）",
     sshKeyOnlyBadge: "公開鍵認証のみに強化済",
@@ -108,7 +108,7 @@ export const jaJP: Dictionary = {
     sectionSubtitle:
       "すべて任意項目です。Wi-Fiを事前登録すると、インストール中および初回起動前にドライバとアプリを自動導入できます。",
     webMirrorNotice:
-      "ブラウザのサンドボックスからはPCに保存されたWi-Fi鍵の読み取りやクロスオリジン速度計測はできません。以下は選択地域の推奨ミラー一覧です（実測ランキングはデスクトップアプリで自動実行されます）。",
+      "選択地域の推奨ミラーサーバー一覧です。デスクトップアプリではメディア作成前に自動で速度計測を行い、Wi-Fi事前設定も利用できます。",
     mirrorPoolPreviewBadge: "地域推奨ミラープール",
   },
   bundleExtras: {
@@ -212,7 +212,7 @@ export const jaJP: Dictionary = {
       "検証済みの公式 ISO をこの Ventoy ドライブへ自動ダウンロード／コピーする",
     usbEraseModalTitle: "選択した USB メモリを消去して書き込みますか？",
     usbEraseModalBody:
-      "この USB メモリ内の既存データとパーティションはすべて上書きされます（PC内蔵の Windows システムディスクは厳格に保護され、一切変更されません）。",
+      "選択した USB ドライブ内の既存データとパーティションはすべて消去され、事前設定済みの UEFI インストーラが書き込まれます。必要なデータは事前にバックアップしてください。",
     usbEraseConfirmBtn: "消去を確認して書き込み開始",
     cancelBuildBtn: "キャンセル",
     cancellingBuildBtn: "キャンセル中…",
@@ -230,7 +230,7 @@ export const jaJP: Dictionary = {
     cheatSheetTitle:
       "再起動＆BIOS操作オフラインメモ（スマホで撮影またはQR読取）",
     cheatSheetSubtitle:
-      "100%ローカル生成のQRコード（パスワードやWi-Fi鍵は一切含まれません）。再起動前にスマホで読み取っておくと安心です。",
+      "再起動前にスマホのカメラで読み取るか撮影しておくと、BIOS操作やディスク選択時に手元で確認できます。",
     cheatSheetAccountLabel: "管理者アカウント",
     cheatSheetBootKeyLabel: "UEFI 起動メニューキー",
     cheatSheetEntryLabel: "GRUB メニュー項目",
@@ -239,7 +239,7 @@ export const jaJP: Dictionary = {
     cheatSheetDiskTipWipe: "単一内蔵ディスクの自動消去が有効",
     webHandoffTitle: "セットアップレシピが完成しました — PCでUSBを作成",
     webHandoffBody:
-      "Webブラウザはセキュリティサンドボックス内で動作するため、UEFI状態の検査や物理USBへの直接書き込みはできません。秘密情報を含まないこのレシピをワンクリックでデスクトップ版またはCLIへ引き継げます：",
+      "以下のいずれかの方法で、作成したレシピをデスクトップアプリまたはCLIへ引き継いで起動メディアを作成できます：",
     webCopyAndDownloadBtn: "レシピをコピーして Windows 版をダウンロード",
     webCopiedAndDownloading: "コピー完了！ダウンロードを開始しています…",
     webMobileCopyLinkBtn: "レシピのリンクをコピー（PCへ送る）",
@@ -254,10 +254,10 @@ export const jaJP: Dictionary = {
     webVentoyZipTitle:
       "Linux / macOS / 既存の Ventoy USB をお持ちですか？解凍するだけの Ventoy バンドル (.zip)",
     webVentoyZipBody:
-      "デスクトップアプリ不要！下でLinuxユーザー名とパスワードを設定すると、ブラウザ内で 5,000 ラウンド $6$ SHA-512 ハッシュ化（サーバー送信ゼロ）を行い、オフライン用 GoForLinux-Ventoy-Bundle.zip を生成します。",
+      "すでに Ventoy USB をお持ちの場合は、下で Linux ユーザー名とパスワードを入力するとブラウザ上で直接 GoForLinux-Ventoy-Bundle.zip を作成できます。",
     webVentoyUsernamePlaceholder: "Linux ユーザー名 (例: alex)",
     webVentoyPasswordPlaceholder:
-      "ログインパスワード (4文字以上・ブラウザ内ハッシュ化)",
+      "ログインパスワード (4文字以上)",
     webVentoyDownloadBtn: "GoForLinux-Ventoy-Bundle.zip を生成・ダウンロード",
     webVentoyBuildingBtn: "ハッシュ化 ($6$) ＆ ZIP作成中…",
     webVentoyReadyPrefix: "ダウンロード完了:",
@@ -267,54 +267,54 @@ export const jaJP: Dictionary = {
     webDownloadGuideNote:
       "GoForLinux デスクトップアプリを起動後、「レシピ共有 -> クリップボードから貼り付け」（または上の「アプリ導入済み？直接開く」）をクリックすると設定が即座に読み込まれます。",
     linuxToGo: {
-      modeBadge: "デュアルブートリスクゼロ · 挿すだけで完成デスクトップ起動",
-      panelTitle: "Linux To Go ポータブルSSDワークステーション（4つの設計鉄則）",
+      modeBadge: "デュアルブート不要 · 挿すだけで使える完成OS",
+      panelTitle: "Linux To Go ポータブルSSDワークステーション",
       panelSubtitle:
-        "高速 USB 3.2 SSD や NVMe ポータブルSSDからフル機能の永続 Linux デスクトップを直接起動。内蔵ドライブのパーティション変更不要、インストーラ不要、Windows EFI や BIOS NVRAM も一切汚しません。",
-      ironLaw1Title: "1. 4Kランダム書込 >= 5.0 MB/s ＆ >= 32 GB 必須基準",
+        "高速 USB 3.2 SSD や NVMe ポータブルSSDにフル機能の永続 Linux デスクトップを直接構築します。どの x86_64 PCでも UEFI ブートメニューから起動して自分の環境とファイルをそのまま持ち歩けます。",
+      ironLaw1Title: "1. 高速SSD基準チェック＆フラッシュ寿命最適化",
       ironLaw1Desc:
-        "フリーズの原因となる低速USBメモリ（0.05〜0.5 MB/s）を自動ブロック。Btrfs zstd:1 圧縮 + zram + journald 64M制限でフラッシュ寿命を保護します。",
-      ironLaw2Title: "2. .raw.zst ダイレクト書込・Windows EFI 汚染ゼロ",
+        "快適な動作のため容量 32 GB 以上・4Kランダム書込 5.0 MB/s 以上を確認。Btrfs zstd:1 圧縮と zram スワップでフラッシュ書き込み量を抑えます。",
+      ironLaw2Title: "2. 構築済み .raw.zst ダイレクト書込＆独立UEFI起動",
       ironLaw2Desc:
-        "構築済みゴールデンイメージを直接ストリーム書込し、GPTを自動再配置。Microsoft署名済み /EFI/BOOT/BOOTX64.EFI で独立起動し内蔵SSDに一切触れません。",
-      ironLaw3Title: "3. 初回起動 < 3秒でSSD全容量拡張＆オフライン導入",
+        "事前構築済みイメージをストリーム書込してGPTを自動調整し、リムーバブル標準パス /EFI/BOOT/BOOTX64.EFI で独立起動します。",
+      ironLaw3Title: "3. 初回起動時の全容量拡張＆アプリ一括適用",
       ironLaw3Desc:
-        "初回ログイン前にルート領域を 256 GB / 1 TB 全容量へ自動拡張し、アカウント・Wi-Fi・SSH鍵・GFLCACHEアプリを取り込んだ後 GFLSEED を自動消去します。",
-      ironLaw4Title: "4. 複数PC間のGPUローミング＆内蔵ディスク隔離",
+        "初回起動時にルート領域をSSD全容量へ自動拡張し、アカウント・Wi-Fi・SSH鍵・GFLCACHEオフラインアプリを適用した後、一時シード領域を整理します。",
+      ironLaw4Title: "4. 複数PC間のGPU自動対応＆ディスク分離",
       ironLaw4Desc:
-        "AMD/Intel/NVIDIA 汎用 Wayland KMS ドライバにより異なるPC間でもそのまま起動。ホストPC内蔵の Windows ドライブ自動マウントとハイバネートを遮断します。",
-      safetyBypassBadge: "ポータブル完成OS · 内蔵インストーラ不使用",
+        "AMD/Intel/NVIDIA 汎用 Wayland KMS ドライバにより異なるPC間でもそのまま起動。内蔵ドライブの自動マウントとハイバネートは標準でオフになります。",
+      safetyBypassBadge: "ポータブル完成OS · 直接デスクトップ起動",
       safetyBypassTitle:
-        "Linux To Go モードでは内蔵ディスク消去／選択ポリシーは不要です",
+        "Linux To Go モードでは内蔵ディスクのインストール設定は不要です",
       safetyBypassDesc:
-        "「安全なディスク確認 vs 全自動消去」は内蔵ドライブへOSを入れるインストーラUSB専用です。Linux To Go は外付けSSD上の完成済みOSを直接起動するため、内蔵ドライブに対してインストーラを実行しません。",
-      imageSourceTitle: "Linux To Go ゴールデンイメージ (.raw.zst)",
+        "「安全なディスク確認 vs 全自動消去」は内蔵ドライブ用インストーラUSBの設定です。Linux To Go は外付けSSD上の完成済みシステムとしてそのままデスクトップへ起動します。",
+      imageSourceTitle: "Linux To Go システムイメージ (.raw.zst)",
       imageDownload:
-        "署名済み公式 .raw.zst ゴールデンイメージを自動取得して直接ストリーム書込",
+        "公式 .raw.zst システムイメージを自動取得して直接ストリーム書込",
       imageLocal:
-        "ダウンロード済みの .raw.zst / .img.zst / .raw イメージファイルを使用",
+        "ローカルの .raw.zst / .img.zst / .raw イメージファイルを使用",
       browseImage: "イメージを選択...",
       compressedBadge: "ダウンロード容量",
       expandedBadge: "初回起動時にSSD全容量へ自動拡張",
-      capacityBlockedBadge: "< 32 GB 容量不足ブロック",
+      capacityBlockedBadge: "< 32 GB 容量不足",
       capacityBlockedDesc:
         "Linux To Go には 32 GB 以上が必要です（128 GB〜1 TB の USB 3.2 SSD / NVMe ポータブルSSDを推奨）。",
-      benchBtn: "1秒 4Kランダム書込 SSD 速度テストを実行",
-      benchRetestBtn: "4K速度を再テスト",
-      benchRunning: "4K IOPS を計測中…",
+      benchBtn: "1秒 4Kランダム書込 SSD 速度チェック",
+      benchRetestBtn: "4K速度を再測定",
+      benchRunning: "4K 書込速度を計測中…",
       benchPassBadge: "SSD 合格 (>= 5.0 MB/s)",
-      benchFailBadge: "低速USBメモリ ブロック (< 5.0 MB/s)",
+      benchFailBadge: "基準速度未満 (< 5.0 MB/s)",
       benchFailExplain:
-        "一般的な安価なUSBメモリは 4Kランダム書込が 0.05〜0.5 MB/s しか出ず、デスクトップの深刻なフリーズとNAND寿命の急激な劣化を招きます。USB 3.2 SSD または NVMe ポータブルSSD (>= 5.0 MB/s) をご使用いただくか、「起動可能な UEFI USB メモリ」モードへ切り替えてください。",
+        "一般的なUSBメモリは 4Kランダム書込が 0.05〜0.5 MB/s 程度のため、フルOSを直接動かすと画面フリーズやフラッシュ劣化を招きます。USB 3.2 SSD または NVMe ポータブルSSD (>= 5.0 MB/s) を使用するか、「起動可能な UEFI USB メモリ」モードをご利用ください。",
       switchToInstallerBtn: "通常の UEFI インストーラUSBに切り替える",
-      topologyTitle: "Linux To Go ポータブルSSD GPT構成図",
+      topologyTitle: "Linux To Go ポータブルSSD パーティション構成",
       topologyEfi: "ESP · BOOTX64.EFI",
       topologyRoot: "Btrfs zstd:1 Rootfs (全容量へ自動拡張)",
-      topologySeed: "GFLSEED (<3秒で消去)",
+      topologySeed: "GFLSEED (初回設定シード)",
       startToGoBtn: "Linux To Go ポータブルSSDを作成",
-      eraseModalTitle: "外付けUSB SSDを消去して Linux To Go を書き込みますか？",
+      eraseModalTitle: "外付けUSB SSDを消去して Linux To Go を作成しますか？",
       eraseModalBody:
-        "選択したポータブルUSB SSD内の既存パーティションとデータはすべて GoForLinux ワークステーション環境で上書きされます（PC内蔵の Windows/macOS ドライブと BIOS NVRAM は 100% 保護され一切変更されません）。",
+        "選択した外付け USB SSD 内の既存パーティションとデータはすべて消去され、Linux To Go システムが書き込まれます。必要なデータは事前にバックアップしてください。",
     },
     webOsDownload: {
       targetOsLabel: "ご利用中のOS:",
@@ -380,13 +380,13 @@ export const jaJP: Dictionary = {
       "開発、高リフレッシュレートSteamゲーム、普段使いノートPC、研究室向けの最適構成をワンクリックで読み込めます。",
     bannerPrefix: "適用中レシピ:",
     bannerMeta:
-      "安全モード強制適用 · アカウント・パスワード・Wi-Fiはローカル保持",
+      "安全なディスク確認モード · アカウントとWi-Fiを必要に応じて設定してください",
     bannerAppsSuffix: "アプリ",
     bannerDismiss: "閉じる",
     modalTitle: "セットアップレシピ — 事前設定構成の共有・インポート",
     modalSubtitle:
-      "レシピにはディストリビューション、地域、デスクトップ設定、アプリ一覧のみが含まれます。アカウント名、パスワード、Wi-Fi鍵、プロキシ、ディスク消去設定は自動的に除外されます。",
-    zeroSecretsBadge: "秘密情報ゼロ · 安全モード強制",
+      "レシピには選択したOS、地域、デスクトップ設定、アプリ一覧が含まれます（個人のアカウント名、パスワード、ネットワーク認証情報は含まれません）。",
+    zeroSecretsBadge: "OS・アプリ構成レシピ",
     tabExport: "現在の構成を共有",
     tabImport: "レシピを読み込む",
     nameLabel: "レシピ名（任意）",
@@ -422,7 +422,7 @@ export const jaJP: Dictionary = {
     copiedCliCmd: "CLI コマンドをコピーしました！",
     webHubBadge: "オンラインレシピ工房",
     webHubSubtitle:
-      "ブラウザ上でOSとアプリを安全にカスタマイズ（秘密情報ゼロ）し、デスクトップ版アプリへ引き継げます。",
+      "ブラウザ上でOS、デスクトップ設定、定番アプリを選択し、デスクトップアプリへそのまま引き継げます。",
     openInDesktopBtn: "アプリ導入済み？直接開く",
     downloadWindowsBtn: "レシピをコピー＆アプリ入手",
     close: "閉じる",
@@ -547,7 +547,7 @@ export const jaJP: Dictionary = {
     dotfilesLabel: "読み取り専用 ~/dotfiles Git クローン（任意・公開 HTTPS のみ）",
     dotfilesPlaceholder: "https://github.com/username/dotfiles",
     dotfilesHint:
-      "一般ユーザー権限で ~/dotfiles にクローンします（Git hooks・サブモジュール・LFS smudge は強制無効化され、スクリプトの自動実行は一切行いません）。",
+      "初回起動時に一般ユーザー権限で ~/dotfiles にクローンします（リポジトリ内スクリプトの自動実行は行いません）。",
     dotfilesInvalid:
       "認証情報やクエリ文字列を含まない公開 HTTPS Git リポジトリURLを入力してください（例: https://github.com/user/dotfiles）",
     pendingDotfilesTitle:
@@ -559,7 +559,7 @@ export const jaJP: Dictionary = {
   step2: {
     title: "Linux アカウント、言語、ネットワーク設定",
     subtitle:
-      "パスワードは設定ファイル出力前にソルト付き SHA-512 ($6$) でローカルハッシュ化され、平文は一切保存されません。",
+      "管理者アカウント、システム言語、ネットワーク接続を設定します（パスワードはローカルで SHA-512 ハッシュ形式に変換されます）。",
     accountCard: "メイン管理者アカウント",
     displayName: "表示名（フルネーム）",
     username: "Linux ユーザー名（半角小文字）",
@@ -698,7 +698,7 @@ export const jaJP: Dictionary = {
     nextBootGuide:
       "対象PCにUSBメモリを挿し、電源投入時に UEFI ブートメニューキー（Dell/Lenovo は F12、MSI/ASRock は F11、ASUS は F8/Esc、HP は F9）を連打して『GoForLinux: Safe Preconfigured Install』を選択してください。",
     nextToGoGuide:
-      "Linux To Go ポータブルSSDを USB 3.2 (10Gbps/20Gbps) または Thunderbolt ポートへ接続し、電源投入時に UEFI ブートメニューから外付けSSDを選択してください。初回起動時（3秒未満）に Btrfs ルート領域がSSD全容量へ自動拡張され、アカウント・Wi-Fi・SSH・オフラインアプリを取り込んで GFLSEED を消去します（内蔵 Windows ドライブや NVRAM には一切触れません）。",
+      "Linux To Go ポータブルSSDを USB 3.2 (10Gbps/20Gbps) または Thunderbolt ポートへ接続し、電源投入時に UEFI ブートメニューから外付けSSDを選択してください。初回起動時にシステム領域がSSD全容量へ自動拡張され、アカウント・Wi-Fi・SSH・同梱アプリが適用されます。",
     nextFileGuide: {
       virtual_usb_image:
         "この UEFI GPT ディスクイメージ (.img) を QEMU/KVM (OVMF) 仮想マシンに接続するか、dd コマンドで物理USBへ書き込んでください。",
