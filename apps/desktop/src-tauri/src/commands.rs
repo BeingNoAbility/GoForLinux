@@ -349,7 +349,7 @@ fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCacheS
             };
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
-            }
+            };
             let filename = item.file_name().to_string_lossy().into_owned();
             if !is_safe_cached_iso_filename(&filename) {
                 continue;
@@ -1131,11 +1131,11 @@ fn render_togo_preview(
         .unwrap_or_else(|| "Custom local .raw.zst portable image".to_string());
     let boot_preview = format!(
         "# GoForLinux — Linux To Go Portable SSD Workstation ({})\n\
-         # Golden Image : {}\n\
-         # Partition 1  : ESP (FAT32) -> /EFI/BOOT/BOOTX64.EFI (Microsoft-signed UEFI removable loader, zero host NVRAM edits)\n\
-         # Partition 2  : {} -> Auto-expanded across full USB SSD capacity + Backup GPT relocated to physical end of disk\n\
-         # Partition 3  : {} (32 MiB FAT32) -> First-boot < 3s seed imported by gfl-togo-early.service, then cryptographically wiped\n\
-         # Partition 4  : GFLCACHE (optional FAT32) -> Local USB 3.2 SSD speed Flatpak & direct package sideload\n",
+         # System Image : {}\n\
+         # Partition 1  : ESP (FAT32) -> /EFI/BOOT/BOOTX64.EFI (UEFI removable boot path)\n\
+         # Partition 2  : {} -> Expanded across full USB SSD capacity + Backup GPT relocated to end of disk\n\
+         # Partition 3  : {} (32 MiB FAT32) -> First-boot configuration seed imported by gfl-togo-early.service\n\
+         # Partition 4  : GFLCACHE (optional FAT32) -> Offline Flatpak & package repository\n",
         spec.name, img_note, TOGO_ROOT_LABEL, TOGO_SEED_LABEL
     );
     Ok(PayloadPreview {
