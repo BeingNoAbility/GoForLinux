@@ -33,6 +33,10 @@ import {
 import { UI_LANG_LABELS, type UiLang } from "../i18n";
 import type { Dictionary } from "../i18n/en";
 import {
+  DESKTOP_DOWNLOAD_OS_ORDER,
+  getReleaseDownloadProfile,
+} from "../lib/hostPlatform";
+import {
   buildCliInitSnippet,
   encodeRecipeDeepLink,
   encodeRecipeShareHash,
@@ -159,7 +163,8 @@ function SidebarBuildDockCard({
   onNavigate?: () => void;
 }) {
   const { isTauri, t } = useEnvironment();
-  const { section, setSection, readiness, safetyMode } = useIntentConfig();
+  const { section, setSection, readiness, safetyMode, output } =
+    useIntentConfig();
   const { building, restoringUsb, pipelineEvents, buildResult } =
     useBuildPipeline();
 
@@ -245,7 +250,10 @@ function SidebarBuildDockCard({
   }
 
   const issueCount = readiness.issues.length;
-  const isArmed = isTauri && safetyMode === "full_wipe_unattended";
+  const isArmed =
+    isTauri &&
+    output.mode !== "linux_to_go" &&
+    safetyMode === "full_wipe_unattended";
   const ctaLabel = isTauri
     ? t.workbench.status.goToBuild
     : t.workbench.status.webGoToExport;
@@ -307,8 +315,16 @@ function SidebarBuildDockCard({
 }
 
 export function WorkbenchShell({ children }: { children: ReactNode }) {
-  const { isTauri, uiLang, setUiLang, t, catalog, hostPreflight } =
-    useEnvironment();
+  const {
+    isTauri,
+    uiLang,
+    setUiLang,
+    t,
+    catalog,
+    hostPreflight,
+    webDownloadOs,
+    setWebDownloadOs,
+  } = useEnvironment();
   const {
     isBusy,
     section,
@@ -404,6 +420,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     hostPreflight?.advisories.filter(
       (a) => a.severity === "blocker" || a.severity === "warning",
     ) ?? [];
+
+  const isToGoMode = output.mode === "linux_to_go";
+  const isWipeArmed =
+    isTauri && !isToGoMode && safetyMode === "full_wipe_unattended";
 
   const navItems: {
     id: WorkbenchSection;
@@ -507,35 +527,41 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       title: `5. ${t.workbench.sections.flash}`,
       subtitle: !isTauri
         ? t.workbench.subtitles.webExportReady
-        : `${
-            output.mode === "usb_uefi"
-              ? (selectedUsb?.model.split(" ").slice(0, 2).join(" ") ??
-                "UEFI USB")
-              : output.mode === "vm_seed"
-                ? "VM Seed ISO"
-                : output.mode === "ventoy_bundle"
-                  ? "Ventoy"
-                  : "UEFI .img"
-          } · ${
-            safetyMode === "full_wipe_unattended"
-              ? t.workbench.subtitles.wipeArmed
-              : t.workbench.subtitles.safeInstall
-          }`,
+        : isToGoMode
+          ? `${selectedUsb?.model.split(" ").slice(0, 2).join(" ") ?? "Linux To Go"} · ${t.workbench.subtitles.toGoPortable}`
+          : `${
+              output.mode === "usb_uefi"
+                ? (selectedUsb?.model.split(" ").slice(0, 2).join(" ") ??
+                  "UEFI USB")
+                : output.mode === "vm_seed"
+                  ? "VM Seed ISO"
+                  : output.mode === "ventoy_bundle"
+                    ? "Ventoy"
+                    : "UEFI .img"
+            } · ${
+              safetyMode === "full_wipe_unattended"
+                ? t.workbench.subtitles.wipeArmed
+                : t.workbench.subtitles.safeInstall
+            }`,
       icon: <Disc className="w-4 h-4 shrink-0" />,
       status: readiness.sectionStatus.flash,
       railDotClass:
-        (isTauri && safetyMode === "full_wipe_unattended") ||
-        readiness.sectionStatus.flash === "error"
+        isWipeArmed || readiness.sectionStatus.flash === "error"
           ? "bg-rose-400"
-          : undefined,
-      badge:
-        isTauri && safetyMode === "full_wipe_unattended" ? (
-          <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
-            WIPE
-          </span>
-        ) : readiness.sectionStatus.flash === "error" ? (
-          <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
-        ) : null,
+          : isToGoMode
+            ? "bg-emerald-400"
+            : undefined,
+      badge: isWipeArmed ? (
+        <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
+          WIPE
+        </span>
+      ) : isTauri && isToGoMode ? (
+        <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+          TO-GO
+        </span>
+      ) : readiness.sectionStatus.flash === "error" ? (
+        <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+      ) : null,
     },
   ];
 
@@ -558,6 +584,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         software,
       }
     : null;
+
+  const downloadProfile = getReleaseDownloadProfile(webDownloadOs);
 
   const buildCurrentWebShareUrl = (): string => {
     if (!webLiveRecipe) return "https://beingnoability.github.io/GoForLinux/";
@@ -730,6 +758,21 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                           {hostPreflight.secure_boot !== null && (
                             <span className="px-1.5 py-0.5 rounded bg-surface-3">
                               SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
+                            </span>
+                          )}
+                          {hostPreflight.host_arch && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface-3">
+                              {hostPreflight.host_arch}
+                            </span>
+                          )}
+                          {typeof hostPreflight.total_ram_bytes === "number" && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
+                              RAM:{" "}
+                              {(
+                                hostPreflight.total_ram_bytes /
+                                (1024 * 1024 * 1024)
+                              ).toFixed(1)}{" "}
+                              GiB
                             </span>
                           )}
                           {hostPreflight.boot_menu_hotkey && (
@@ -1076,7 +1119,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 <Sparkles className="w-3 h-3" />
                 <span>{t.recipes.webHubBadge}</span>
               </span>
-              <span className="hidden lg:inline text-zinc-300 truncate">
+              <span className="hidden xl:inline text-zinc-300 truncate">
                 {t.recipes.webHubSubtitle}
               </span>
             </div>
@@ -1110,8 +1153,36 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             </div>
 
             <div className="hidden md:flex flex-wrap items-center gap-1.5 shrink-0">
+              {/* Synchronized 3-OS Desktop Download Switcher */}
+              <div
+                role="tablist"
+                aria-label={t.flashExtras.webOsDownload.targetOsLabel}
+                className="inline-flex items-center rounded-md bg-surface-2 border border-white/[0.1] p-0.5"
+              >
+                {DESKTOP_DOWNLOAD_OS_ORDER.map((osKey) => {
+                  const prof = getReleaseDownloadProfile(osKey);
+                  const active = webDownloadOs === osKey;
+                  return (
+                    <button
+                      key={osKey}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => setWebDownloadOs(osKey)}
+                      className={`h-6 px-2 rounded text-[11px] font-medium transition cursor-pointer ${
+                        active
+                          ? "bg-emerald-500/20 text-emerald-300 font-semibold"
+                          : "text-zinc-400 hover:text-zinc-200"
+                      }`}
+                    >
+                      {prof.osLabel}
+                    </button>
+                  );
+                })}
+              </div>
+
               <a
-                href="https://github.com/BeingNoAbility/GoForLinux/releases/latest"
+                href={downloadProfile.primaryUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={() => {
@@ -1129,7 +1200,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 ) : (
                   <>
                     <Download className="w-3 h-3" />
-                    <span>{t.recipes.downloadWindowsBtn}</span>
+                    <span>
+                      {t.flashExtras.webOsDownload.topBarBtn[webDownloadOs]}
+                    </span>
                   </>
                 )}
               </a>
@@ -1146,11 +1219,13 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   const cliCmd = buildCliInitSnippet(
                     buildCurrentWebShareUrl(),
                     username,
+                    webDownloadOs,
                   );
                   void copyTextToClipboard(cliCmd);
                   setWebCopiedKind("cli");
                   window.setTimeout(() => setWebCopiedKind(null), 1800);
                 }}
+                title={`${downloadProfile.cliBinary} init-intent`}
                 className="h-7 px-2 rounded-md bg-surface-2 hover:bg-[#1e2229] border border-white/[0.09] text-zinc-300 inline-flex items-center gap-1 transition cursor-pointer"
               >
                 {webCopiedKind === "cli" ? (

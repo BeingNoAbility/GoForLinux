@@ -12,8 +12,8 @@ export type UnifiedAppCategory =
 export interface LocalizedSeedText {
   en: string;
   "zh-CN": string;
-  "ja-JP"?: string;
-  "ko-KR"?: string;
+  "ja-JP": string;
+  "ko-KR": string;
 }
 
 export interface SeededAppMeta {
@@ -38,10 +38,11 @@ export function resolveSeedText(
 }
 
 /**
- * Complete static frame-0 metadata for 28 curated Flathub apps (all preset bundle members
- * in `catalog/catalog.v1.json` plus top community essentials across browsers, gaming,
- * dev/containers, LAN file transfer, and media). Renders crisp multilingual cards offline at frame 0
- * while keeping signed `catalog.v1.json` untouched.
+ * Complete static frame-0 metadata for 30 curated Flathub apps (all preset bundle members
+ * in `catalog/catalog.v1.json`, featured recipe members including Postman & ONLYOFFICE,
+ * plus top community essentials across browsers, gaming, dev/containers, LAN file transfer,
+ * and media). Renders crisp 4-language cards offline at frame 0 — and preserves localized
+ * `shortName` & `summary` even after live Flathub `icon_url` hydration completes.
  */
 export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
   "org.mozilla.firefox": {
@@ -50,7 +51,7 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Firefox",
       "zh-CN": "Firefox 火狐浏览器",
-      "ja-JP": "Firefox",
+      "ja-JP": "Firefox ブラウザ",
       "ko-KR": "Firefox 브라우저",
     },
     summary: {
@@ -96,7 +97,7 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Zen Browser",
       "zh-CN": "Zen 垂直标签浏览器",
-      "ja-JP": "Zen Browser",
+      "ja-JP": "Zen 垂直タブブラウザ",
       "ko-KR": "Zen 브라우저",
     },
     summary: {
@@ -138,8 +139,8 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Spotify",
       "zh-CN": "Spotify 音乐",
-      "ja-JP": "Spotify",
-      "ko-KR": "Spotify",
+      "ja-JP": "Spotify 音楽",
+      "ko-KR": "Spotify 뮤직",
     },
     summary: {
       en: "Music and podcast streaming desktop player with media-key integration.",
@@ -159,7 +160,7 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "LibreOffice",
       "zh-CN": "LibreOffice 办公",
-      "ja-JP": "LibreOffice",
+      "ja-JP": "LibreOffice オフィス",
       "ko-KR": "LibreOffice 오피스",
     },
     summary: {
@@ -176,13 +177,37 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     verified: true,
     monogram: "LO",
   },
+  "org.onlyoffice.desktopeditors": {
+    app_id: "org.onlyoffice.desktopeditors",
+    name: "ONLYOFFICE Desktop Editors",
+    shortName: {
+      en: "ONLYOFFICE",
+      "zh-CN": "ONLYOFFICE 办公套件",
+      "ja-JP": "ONLYOFFICE オフィス",
+      "ko-KR": "ONLYOFFICE 오피스",
+    },
+    summary: {
+      en: "Clean tabbed office suite with high Microsoft Word (.docx), Excel (.xlsx), and PowerPoint (.pptx) layout fidelity.",
+      "zh-CN":
+        "界面现代的多标签开源办公套件，原生基于 OOXML 格式，对微软 Word/Excel/PPT 排版还原度极高。",
+      "ja-JP":
+        "Microsoft Word・Excel・PowerPoint 形式 (.docx/.xlsx/.pptx) のレイアウト再現性に優れた統合オフィス。",
+      "ko-KR":
+        "Microsoft Word, Excel, PowerPoint(.docx/.xlsx/.pptx) 레이아웃 호환성이 뛰어난 탭 기반 오피스 제품군.",
+    },
+    flathubCategory: "Office",
+    unifiedCategory: "social_office",
+    developer: "Ascensio System SIA",
+    verified: true,
+    monogram: "OO",
+  },
   "com.bitwarden.desktop": {
     app_id: "com.bitwarden.desktop",
     name: "Bitwarden",
     shortName: {
       en: "Bitwarden",
       "zh-CN": "Bitwarden 密码库",
-      "ja-JP": "Bitwarden",
+      "ja-JP": "Bitwarden パスワード管理",
       "ko-KR": "Bitwarden 비밀번호 관리",
     },
     summary: {
@@ -226,7 +251,7 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Telegram",
       "zh-CN": "Telegram 桌面版",
-      "ja-JP": "Telegram",
+      "ja-JP": "Telegram デスクトップ",
       "ko-KR": "Telegram 데스크톱",
     },
     summary: {
@@ -247,8 +272,8 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Discord",
       "zh-CN": "Discord 语音",
-      "ja-JP": "Discord",
-      "ko-KR": "Discord",
+      "ja-JP": "Discord ボイスチャット",
+      "ko-KR": "Discord 음성 채팅",
     },
     summary: {
       en: "Voice, video, and text chat for gaming communities and teams.",
@@ -360,7 +385,7 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Lutris",
       "zh-CN": "Lutris 全能游戏库",
-      "ja-JP": "Lutris",
+      "ja-JP": "Lutris ゲーム管理",
       "ko-KR": "Lutris 게임 매니저",
     },
     summary: {
@@ -423,7 +448,7 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Moonlight",
       "zh-CN": "Moonlight 串流",
-      "ja-JP": "Moonlight",
+      "ja-JP": "Moonlight ストリーム",
       "ko-KR": "Moonlight 클라이언트",
     },
     summary: {
@@ -444,8 +469,8 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "OBS Studio",
       "zh-CN": "OBS 录屏直播",
-      "ja-JP": "OBS Studio",
-      "ko-KR": "OBS Studio",
+      "ja-JP": "OBS Studio 録画配信",
+      "ko-KR": "OBS Studio 녹화·방송",
     },
     summary: {
       en: "Hardware-accelerated screen recording and live streaming studio.",
@@ -507,8 +532,8 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Blender",
       "zh-CN": "Blender 3D",
-      "ja-JP": "Blender 3D",
-      "ko-KR": "Blender 3D",
+      "ja-JP": "Blender 3DCG",
+      "ko-KR": "Blender 3D 제작",
     },
     summary: {
       en: "3D modeling, animation, rendering, and VFX creation suite.",
@@ -543,13 +568,37 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     verified: true,
     monogram: "OD",
   },
+  "com.getpostman.Postman": {
+    app_id: "com.getpostman.Postman",
+    name: "Postman",
+    shortName: {
+      en: "Postman",
+      "zh-CN": "Postman 接口平台",
+      "ja-JP": "Postman API開発",
+      "ko-KR": "Postman API 플랫폼",
+    },
+    summary: {
+      en: "Full-featured API development, testing, and HTTP collection workspace for REST, GraphQL, and WebSockets.",
+      "zh-CN":
+        "业界常用的全功能 API 开发与接口联调工作台，支持 REST、GraphQL 与自动化测试集合。",
+      "ja-JP":
+        "REST、GraphQL、WebSocket の設計・テスト・コレクション共有に対応した定番 API 開発プラットフォーム。",
+      "ko-KR":
+        "REST, GraphQL 및 WebSocket 설계·테스트·컬렉션 협업을 지원하는 API 개발 워크스페이스.",
+    },
+    flathubCategory: "Development",
+    unifiedCategory: "dev_creator",
+    developer: "Postman",
+    verified: false,
+    monogram: "PM",
+  },
   "com.usebruno.Bruno": {
     app_id: "com.usebruno.Bruno",
     name: "Bruno",
     shortName: {
       en: "Bruno API",
       "zh-CN": "Bruno 接口调试",
-      "ja-JP": "Bruno API",
+      "ja-JP": "Bruno APIクライアント",
       "ko-KR": "Bruno API 클라이언트",
     },
     summary: {
@@ -573,8 +622,8 @@ export const PRESET_FLATPAK_SEEDS: Record<string, SeededAppMeta> = {
     shortName: {
       en: "Podman Desktop",
       "zh-CN": "Podman 容器桌面",
-      "ja-JP": "Podman Desktop",
-      "ko-KR": "Podman Desktop",
+      "ja-JP": "Podman コンテナ管理",
+      "ko-KR": "Podman 컨테이너 데스크톱",
     },
     summary: {
       en: "Graphical dashboard for rootless containers, Compose, and local Kubernetes clusters.",
@@ -666,6 +715,7 @@ export const CURATED_NATIVE_META: Record<
     shortName: LocalizedSeedText;
     unifiedCategory: Exclude<UnifiedAppCategory, "all">;
     monogram: string;
+    delegatedFlatpakId?: string;
   }
 > = {
   chrome: {
@@ -677,6 +727,17 @@ export const CURATED_NATIVE_META: Record<
     },
     unifiedCategory: "browser",
     monogram: "GC",
+  },
+  firefox: {
+    shortName: {
+      en: "Mozilla Firefox (No-Snap)",
+      "zh-CN": "Firefox 火狐 (纯净无 Snap)",
+      "ja-JP": "Mozilla Firefox (Snapなし)",
+      "ko-KR": "Mozilla Firefox (Snap 없음)",
+    },
+    unifiedCategory: "browser",
+    monogram: "FF",
+    delegatedFlatpakId: "org.mozilla.firefox",
   },
   vscode: {
     shortName: {
@@ -698,6 +759,28 @@ export const CURATED_NATIVE_META: Record<
     unifiedCategory: "gaming",
     monogram: "ST",
   },
+  lutris: {
+    shortName: {
+      en: "Lutris",
+      "zh-CN": "Lutris 全能游戏库",
+      "ja-JP": "Lutris ゲーム管理",
+      "ko-KR": "Lutris 게임 매니저",
+    },
+    unifiedCategory: "gaming",
+    monogram: "LT",
+    delegatedFlatpakId: "net.lutris.Lutris",
+  },
+  bottles: {
+    shortName: {
+      en: "Bottles",
+      "zh-CN": "Bottles (Windows 容器)",
+      "ja-JP": "Bottles (Windows互換)",
+      "ko-KR": "Bottles (Windows 컨테이너)",
+    },
+    unifiedCategory: "gaming",
+    monogram: "BT",
+    delegatedFlatpakId: "com.usebottles.bottles",
+  },
   wechat: {
     shortName: {
       en: "WeChat",
@@ -709,6 +792,38 @@ export const CURATED_NATIVE_META: Record<
     monogram: "WC",
   },
 };
+
+/**
+ * Resolve localized display `name` and `summary` for a Flatpak card across all 4 UI languages.
+ *
+ * When `lang !== "en"` and `card.app_id` exists in `PRESET_FLATPAK_SEEDS`, ALWAYS prefers
+ * the localized `shortName` and `summary` from `PRESET_FLATPAK_SEEDS` — even after live
+ * Flathub `icon_url` hydration completes — so `zh-CN`, `ja-JP`, and `ko-KR` never revert
+ * back to English Flathub metadata once icons load.
+ */
+export function localizeFlatpakCard(
+  card: FlathubAppCard,
+  lang: UiLang,
+): FlathubAppCard {
+  const seed = PRESET_FLATPAK_SEEDS[card.app_id];
+  if (!seed) return card;
+  if (lang === "en") {
+    return {
+      ...card,
+      name: card.name || seed.name,
+      summary: card.summary || seed.summary.en,
+    };
+  }
+  return {
+    ...card,
+    name: resolveSeedText(seed.shortName, lang, card.name || seed.name),
+    summary: resolveSeedText(
+      seed.summary,
+      lang,
+      card.summary || seed.summary.en,
+    ),
+  };
+}
 
 export function buildInitialSeededFlatpaks(
   lang: UiLang = "en",
@@ -801,9 +916,16 @@ export function deriveMonogram(name: string, fallbackId?: string): string {
     if (cjk && cjk.length >= 2) return `${cjk[0]}${cjk[1]}`;
     if (cjk && cjk.length === 1) return cjk[0];
   }
-  const words = cleaned.split(/[\s.-]+/).filter(Boolean);
+  const words = cleaned
+    .replace(/[^A-Za-z0-9 ]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
   if (words.length >= 2) {
     return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  if (words.length === 1 && words[0].length >= 2) {
+    return words[0].slice(0, 2).toUpperCase();
   }
   return cleaned.slice(0, 2).toUpperCase();
 }
