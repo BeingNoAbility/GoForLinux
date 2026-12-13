@@ -15,13 +15,16 @@
 #           no static `/etc/X11/xorg.conf`, internal non-USB disks `UDISKS_AUTO=0`, hibernation off.
 #
 # Usage (requires Linux root/loopback in GitHub Actions `ubuntu-latest` or local Linux builder):
-#   sudo ./scripts/build-togo-image.sh --distro ubuntu-26.04-lts-desktop --out ./dist-togo
+#   sudo ./scripts/build-togo-image.sh --distro ubuntu-26.04-lts-desktop --out ./dist-togo [--split-for-github-release]
 
 set -euo pipefail
 
 DISTRO_ID=""
 OUT_DIR="./dist-togo"
 RAW_SIZE_GIB="22"
+SPLIT_FOR_GITHUB_RELEASE="0"
+# 1900 MiB (1,992,294,400 bytes) stays safely below GitHub Releases' 2.00 GiB (2,147,483,648 bytes) single-asset limit.
+MAX_GH_RELEASE_ASSET_BYTES=1992294400
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -37,9 +40,13 @@ while [ $# -gt 0 ]; do
             RAW_SIZE_GIB="${2:-22}"
             shift 2
             ;;
+        --split-for-github-release)
+            SPLIT_FOR_GITHUB_RELEASE="1"
+            shift
+            ;;
         *)
             echo "Unknown argument: $1" >&2
-            echo "Usage: $0 --distro <ubuntu-26.04-lts-desktop|fedora-kde-45|bazzite-kde|bazzite-nvidia> [--out DIR]" >&2
+            echo "Usage: $0 --distro <ubuntu-26.04-lts-desktop|fedora-kde-45|bazzite-kde|bazzite-nvidia> [--out DIR] [--split-for-github-release]" >&2
             exit 2
             ;;
     esac
@@ -225,39 +232,92 @@ EOF
     mount --bind /sys "$WORK_MNT/sys"
     install_gfl_togo_hooks "$WORK_MNT"
 
-    # shellcheck disable=SC2016 # GRUB config variables ($root, $prefix) expand inside target grub.cfg
+    # shellcheck disable=SC2016 # GRUB config variables ($root, $prefix, $kver) expand inside target chroot/grub.cfg
     chroot "$WORK_MNT" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euo pipefail -c '
+        printf "grub-efi-amd64 grub2/update_nvram boolean false\n" | debconf-set-selections || true
         apt-get update
         apt-get install -y --no-install-recommends \
+            -o Dpkg::Options::="--force-confdef" \
+            -o Dpkg::Options::="--force-confold" \
             ubuntu-desktop-minimal linux-generic linux-firmware locales \
+            dracut zstd binutils console-setup kbd cpio \
             btrfs-progs systemd-zram-generator flatpak network-manager \
-            shim-signed grub-efi-amd64-signed grub-efi-amd64-bin
+            shim-signed grub-efi-amd64 grub-efi-amd64-signed grub-efi-amd64-bin \
+            grub2-common efibootmgr dosfstools \
+            fonts-ubuntu fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
+            ibus ptyxis xdg-desktop-portal-gnome xdg-utils \
+            yaru-theme-gnome-shell yaru-theme-gtk yaru-theme-icon \
+            policykit-desktop-privileges
         for loc in en_US.UTF-8 zh_CN.UTF-8 ja_JP.UTF-8 ko_KR.UTF-8; do
             locale-gen "$loc" || true
         done
-        rm -f /etc/ssh/ssh_host_*
-        update-initramfs -u -k all
+        systemctl set-default graphical.target >/dev/null 2>&1 || true
+
+        if command -v dracut >/dev/null 2>&1; then
+            for kver in $(find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | sort -V); do
+                dracut --force --no-hostonly "/boot/initrd.img-${kver}" "$kver"
+            done
+        elif command -v update-initramfs >/dev/null 2>&1; then
+            update-initramfs -u -k all
+        else
+            echo "error: neither dracut nor update-initramfs found in Ubuntu chroot" >&2
+            exit 1
+        fi
+
+        mkdir -p /etc/default
+        if [ -f /etc/default/grub ]; then
+            sed -i "/^GRUB_DISABLE_OS_PROBER=/d" /etc/default/grub
+        fi
+        printf "\nGRUB_DISABLE_OS_PROBER=true\n" >> /etc/default/grub
+
         grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram
         mkdir -p /boot/efi/EFI/BOOT /boot/efi/EFI/ubuntu
-        cp -f /usr/lib/shim/shimx64.efi.signed /boot/efi/EFI/BOOT/BOOTX64.EFI
-        cp -f /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed /boot/efi/EFI/BOOT/grubx64.efi
-        if [ -f /usr/lib/shim/mmx64.efi.signed ]; then
-            cp -f /usr/lib/shim/mmx64.efi.signed /boot/efi/EFI/BOOT/mmx64.efi
-        elif [ -f /usr/lib/shim/mmx64.efi ]; then
-            cp -f /usr/lib/shim/mmx64.efi /boot/efi/EFI/BOOT/mmx64.efi
+
+        SHIM_SRC=""
+        for cand in \
+            /usr/lib/shim/shimx64.efi.dualsigned \
+            /usr/lib/shim/shimx64.efi.signed.latest \
+            /usr/lib/shim/shimx64.efi.signed; do
+            if [ -s "$cand" ]; then
+                SHIM_SRC="$cand"
+                break
+            fi
+        done
+        GRUB_SRC=""
+        for cand in \
+            /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed \
+            /usr/lib/grub/x86_64-efi-signed/gcdx64.efi.signed; do
+            if [ -s "$cand" ]; then
+                GRUB_SRC="$cand"
+                break
+            fi
+        done
+        if [ -z "$SHIM_SRC" ] || [ -z "$GRUB_SRC" ]; then
+            echo "error: missing Ubuntu signed shim ($SHIM_SRC) or signed GRUB ($GRUB_SRC)" >&2
+            exit 1
         fi
+        cp -f "$SHIM_SRC" /boot/efi/EFI/BOOT/BOOTX64.EFI
+        cp -f "$GRUB_SRC" /boot/efi/EFI/BOOT/grubx64.efi
+        cp -f "$GRUB_SRC" /boot/efi/EFI/ubuntu/grubx64.efi
+        for mok in /usr/lib/shim/mmx64.efi.signed /usr/lib/shim/mmx64.efi; do
+            if [ -s "$mok" ]; then
+                cp -f "$mok" /boot/efi/EFI/BOOT/mmx64.efi
+                cp -f "$mok" /boot/efi/EFI/ubuntu/mmx64.efi
+                break
+            fi
+        done
+
         update-grub
-        if [ -f /boot/efi/EFI/BOOT/grub.cfg ]; then
-            cp -f /boot/efi/EFI/BOOT/grub.cfg /boot/efi/EFI/ubuntu/grub.cfg
-        else
-            cat > /boot/efi/EFI/ubuntu/grub.cfg << "EOCFG"
+        cat > /boot/efi/EFI/ubuntu/grub.cfg << "EOCFG"
 search.fs_label GFLROOT root
 set prefix=($root)"/boot/grub"
 configfile $prefix/grub.cfg
 EOCFG
-            cp -f /boot/efi/EFI/ubuntu/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
-        fi
+        cp -f /boot/efi/EFI/ubuntu/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
         apt-get clean
+        rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* /etc/machine-id
+        printf "uninitialized\n" > /etc/machine-id
+        chmod 0444 /etc/machine-id
     '
     rm -f "$WORK_MNT/usr/sbin/policy-rc.d"
 
@@ -269,12 +329,18 @@ elif [ "$FAMILY" = "fedora" ]; then
         -v "$WORK_MNT:/target" \
         registry.fedoraproject.org/fedora:45 \
         bash -euo pipefail -c '
-            dnf --installroot=/target --releasever=45 --setopt=install_weak_deps=False -y \
-                install @kde-desktop-environment \
+            dnf --installroot=/target --releasever=45 --use-host-config \
+                --setopt=install_weak_deps=False --setopt=keepcache=False -y \
+                install \
+                @kde-desktop @base-graphical @core @fonts @input-methods \
+                @multimedia @hardware-support @networkmanager-submodules @standard \
                 kernel linux-firmware dracut btrfs-progs zram-generator-defaults \
-                flatpak NetworkManager sudo shadow-utils util-linux \
-                shim-x64 grub2-efi-x64 grub2-efi-x64-modules grub2-tools
-            dnf --installroot=/target clean all
+                flatpak NetworkManager sudo shadow-utils util-linux findutils procps-ng \
+                systemd systemd-udev shim-x64 grub2-efi-x64 grub2-efi-x64-modules \
+                grub2-tools grub2-tools-minimal grub2-common efibootmgr dosfstools \
+                glibc-langpack-en glibc-langpack-zh glibc-langpack-ja glibc-langpack-ko
+            dnf --installroot=/target --use-host-config clean all
+            rm -rf /target/var/cache/libdnf5/* /target/var/cache/dnf/*
         '
     podman image prune -af >/dev/null 2>&1 || true
 
@@ -290,8 +356,16 @@ elif [ "$FAMILY" = "fedora" ]; then
     # self-contained `menuentry` blocks while `/boot/efi/EFI/{fedora,BOOT}/grub.cfg` forward by label.
     # shellcheck disable=SC2016 # variables expand inside target chroot shell and target grub.cfg
     chroot "$WORK_MNT" bash -euo pipefail -c '
-        rm -f /etc/ssh/ssh_host_*
-        KVER=$(find /lib/modules -mindepth 1 -maxdepth 1 -printf "%f\n" | sort -V | tail -n 1)
+        systemctl set-default graphical.target >/dev/null 2>&1 || true
+        if [ -f /usr/lib/systemd/system/plasmalogin.service ]; then
+            systemctl enable -f plasmalogin.service >/dev/null 2>&1 || true
+        elif [ -f /usr/lib/systemd/system/sddm.service ]; then
+            systemctl enable -f sddm.service >/dev/null 2>&1 || true
+        fi
+        # gfl-togo-early.service provisions user/locale/keyboard before login; suppress duplicate wizard.
+        ln -sfn /dev/null /etc/systemd/system/plasma-setup.service
+
+        KVER=$(find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | sort -V | tail -n 1)
         if [ -f /lib/modules/"$KVER"/vmlinuz ] && [ ! -f /boot/vmlinuz-"$KVER" ]; then
             cp -f /lib/modules/"$KVER"/vmlinuz /boot/vmlinuz-"$KVER"
         fi
@@ -305,17 +379,33 @@ GRUB_DISABLE_SUBMENU=true
 GRUB_TERMINAL_OUTPUT="console"
 GRUB_CMDLINE_LINUX="rhgb quiet rootflags=compress=zstd:1,noatime,ssd"
 GRUB_DISABLE_RECOVERY="true"
+GRUB_DISABLE_OS_PROBER="true"
 GRUB_ENABLE_BLSCFG=false
 EOGRUB
         grub2-mkconfig -o /boot/grub2/grub.cfg
-        SHIM_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "shimx64*.efi" | head -n 1)
-        GRUB_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "grubx64*.efi" | head -n 1)
-        MOK_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "mmx64*.efi" | head -n 1)
+
+        SHIM_BIN=$(find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "shimx64*.efi" 2>/dev/null | head -n 1)
+        GRUB_BIN=$(find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "grubx64*.efi" 2>/dev/null | head -n 1)
+        MOK_BIN=$(find /boot/efi/EFI/fedora /usr/lib/efi -type f -iname "mmx64*.efi" 2>/dev/null | head -n 1)
+        if [ -z "$SHIM_BIN" ] || [ -z "$GRUB_BIN" ]; then
+            echo "error: failed to locate Fedora shimx64.efi ($SHIM_BIN) or grubx64.efi ($GRUB_BIN)" >&2
+            exit 1
+        fi
         cp -f "$SHIM_BIN" /boot/efi/EFI/BOOT/BOOTX64.EFI
+        if [ "$SHIM_BIN" != "/boot/efi/EFI/fedora/shimx64.efi" ]; then
+            cp -f "$SHIM_BIN" /boot/efi/EFI/fedora/shimx64.efi
+        fi
         cp -f "$GRUB_BIN" /boot/efi/EFI/BOOT/grubx64.efi
+        if [ "$GRUB_BIN" != "/boot/efi/EFI/fedora/grubx64.efi" ]; then
+            cp -f "$GRUB_BIN" /boot/efi/EFI/fedora/grubx64.efi
+        fi
         if [ -n "$MOK_BIN" ]; then
             cp -f "$MOK_BIN" /boot/efi/EFI/BOOT/mmx64.efi
+            if [ "$MOK_BIN" != "/boot/efi/EFI/fedora/mmx64.efi" ]; then
+                cp -f "$MOK_BIN" /boot/efi/EFI/fedora/mmx64.efi
+            fi
         fi
+
         cat > /boot/efi/EFI/fedora/grub.cfg << "EOFWD"
 search --no-floppy --label --set=dev GFLROOT
 set prefix=($dev)/boot/grub2
@@ -323,6 +413,9 @@ export $prefix
 configfile $prefix/grub.cfg
 EOFWD
         cp -f /boot/efi/EFI/fedora/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
+        rm -f /etc/ssh/ssh_host_* /etc/machine-id
+        printf "uninitialized\n" > /etc/machine-id
+        chmod 0444 /etc/machine-id
     '
 
 elif [ "$FAMILY" = "fedora-atomic" ]; then
@@ -431,11 +524,21 @@ zstd -T0 -15 --rm -f "$RAW_PATH" -o "$ZST_PATH"
 (
     cd "$OUT_DIR_ABS"
     ZST_BASE="$(basename "$ZST_PATH")"
+    rm -f "${ZST_BASE}".part* "${ZST_BASE}.sha256"
     sha256sum "$ZST_BASE" > "${ZST_BASE}.sha256"
+
+    ZST_BYTES="$(stat -c '%s' "$ZST_BASE")"
+    if [ "$SPLIT_FOR_GITHUB_RELEASE" = "1" ] && [ "$ZST_BYTES" -gt "$MAX_GH_RELEASE_ASSET_BYTES" ]; then
+        echo "[gfl-togo] Splitting ${ZST_BASE} (${ZST_BYTES} B > ${MAX_GH_RELEASE_ASSET_BYTES} B) into <=1900 MiB GitHub Release parts..."
+        split -b 1900M -d -a 2 "$ZST_BASE" "${ZST_BASE}.part"
+        sha256sum "${ZST_BASE}".part* >> "${ZST_BASE}.sha256"
+        rm -f "$ZST_BASE"
+    fi
+
     touch SHA256SUMS
-    grep -v "  ${ZST_BASE}\$" SHA256SUMS > SHA256SUMS.tmp || true
+    grep -vE "  ${ZST_BASE}(\.part[0-9]+)?\$" SHA256SUMS > SHA256SUMS.tmp || true
     cat "${ZST_BASE}.sha256" >> SHA256SUMS.tmp
     sort -k2 SHA256SUMS.tmp > SHA256SUMS
     rm -f SHA256SUMS.tmp
 )
-echo "[gfl-togo] Ready: $ZST_PATH"
+echo "[gfl-togo] Ready in $OUT_DIR_ABS"

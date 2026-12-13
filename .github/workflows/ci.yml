@@ -108,13 +108,17 @@ jobs:
       - name: Install dependencies
         run: |
           set -o pipefail
-          node -v
-          npm -v
-          if ! npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
-            SUMMARY=$(tail -n 35 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
-            echo "::error title=npm install failed::${SUMMARY}"
-            exit 1
-          fi
+          for attempt in 1 2 3; do
+            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              SUMMARY=$(tail -n 30 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
+              echo "::error title=npm install failed::${SUMMARY}"
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Typecheck frontend
         run: npm run typecheck
@@ -149,11 +153,17 @@ jobs:
         working-directory: apps/desktop/web
         run: |
           set -o pipefail
-          if ! npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
-            SUMMARY=$(tail -n 35 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
-            echo "::error title=npm install failed (macOS)::${SUMMARY}"
-            exit 1
-          fi
+          for attempt in 1 2 3; do
+            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              SUMMARY=$(tail -n 30 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
+              echo "::error title=npm install failed (macOS)::${SUMMARY}"
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Build frontend dist for Tauri asset embedding
         working-directory: apps/desktop/web
@@ -202,11 +212,17 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          if ! npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
-            SUMMARY=$(tail -n 35 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
-            echo "::error title=npm install failed (Windows)::${SUMMARY}"
-            exit 1
-          fi
+          for attempt in 1 2 3; do
+            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              SUMMARY=$(tail -n 30 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
+              echo "::error title=npm install failed (Windows)::${SUMMARY}"
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Build frontend dist for Tauri asset embedding
         working-directory: apps/desktop/web
