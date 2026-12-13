@@ -1,5 +1,7 @@
 //! Ubuntu Desktop adapter (Subiquity autoinstall via cloud-init NoCloud).
 
+use std::collections::BTreeMap;
+
 use base64_lite::encode as b64;
 use gfl_schema::{
     BootEntry, BootEntryKind, BootMenu, DistroSpec, GeneratedPayload, OverlayFile, ProxyMode,
@@ -79,7 +81,7 @@ if [ -z "$src" ]; then
   for cand in $cands; do
     [ -b "$cand" ] || continue
     mkdir -p "$mnt"
-    if mount -o ro "$cand" "$mnt" 2>/dev/null; then
+    if mount -o ro,nosuid,nodev,noexec "$cand" "$mnt" 2>/dev/null; then
       if [ -d "$mnt/gfl-payload" ]; then
         src="$mnt/gfl-payload"
         cleanup_mnt="$mnt"
@@ -374,7 +376,7 @@ pub fn render_user_data_with_mode(
         }
     };
     late.push(
-        r#"sh -ec 'mp=/target/run/gfl-offline-cache; mkdir -p "$mp" 2>/dev/null || true; if [ -e /dev/disk/by-label/GFLCACHE ]; then mount -o ro /dev/disk/by-label/GFLCACHE "$mp" 2>/dev/null || true; elif [ -d /cdrom/gfl/cache ]; then mount --bind /cdrom/gfl/cache "$mp" 2>/dev/null || true; elif [ -d /isodevice/gfl/cache ]; then mount --bind /isodevice/gfl/cache "$mp" 2>/dev/null || true; fi' || true"#
+        r#"sh -ec 'mp=/target/run/gfl-offline-cache; mkdir -p "$mp" 2>/dev/null || true; if [ -e /dev/disk/by-label/GFLCACHE ]; then mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/GFLCACHE "$mp" 2>/dev/null || true; elif [ -d /cdrom/gfl/cache ]; then { mount --bind /cdrom/gfl/cache "$mp" 2>/dev/null && { mount -o remount,bind,ro,nosuid,nodev,noexec "$mp" 2>/dev/null || true; }; } || true; elif [ -d /isodevice/gfl/cache ]; then { mount --bind /isodevice/gfl/cache "$mp" 2>/dev/null && { mount -o remount,bind,ro,nosuid,nodev,noexec "$mp" 2>/dev/null || true; }; } || true; fi' || true"#
             .to_string(),
     );
     late.push(format!(
@@ -469,13 +471,15 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
         "ubuntu-subiquity-v1"
     }
 
-    fn generate(
+    fn generate_with_pinned_hashes(
         &self,
         intent: &UserIntent,
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
+        pinned_direct_shas: &BTreeMap<String, String>,
     ) -> Result<GeneratedPayload, AdapterError> {
-        let ctx = ProvisionContext::build(intent, distro, catalog)?;
+        let ctx = ProvisionContext::build(intent, distro, catalog)?
+            .with_pinned_direct_shas(pinned_direct_shas.clone());
         let wipe_enabled = intent.target.safety_mode == SafetyMode::FullWipeUnattended;
         let installed = ctx.installed_files();
 
@@ -511,36 +515,36 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ));
         }
 
-        let mut entries = vec![BootEntry {
-            kind: BootEntryKind::SafeInstall,
-            title: format!(
+        let mut entries = vec![BootEntry::standard(
+            BootEntryKind::SafeInstall,
+            format!(
                 "GoForLinux: Safe Preconfigured Install of {} (Confirm Disk Only)",
                 distro.name
             ),
-            extra_args: vec![
+            vec![
                 "autoinstall".into(),
                 format!("ds=nocloud;s=/cdrom/{SEED_DIR}/"),
             ],
-        }];
+        )];
         if intent.target.include_live_entry {
-            entries.push(BootEntry {
-                kind: BootEntryKind::TryLive,
-                title: format!("Try {} Live Desktop (No Changes to This PC)", distro.name),
-                extra_args: vec![],
-            });
+            entries.push(BootEntry::standard(
+                BootEntryKind::TryLive,
+                format!("Try {} Live Desktop (No Changes to This PC)", distro.name),
+                vec![],
+            ));
         }
         if wipe_enabled {
-            entries.push(BootEntry {
-                kind: BootEntryKind::FullWipe,
-                title: format!(
+            entries.push(BootEntry::standard(
+                BootEntryKind::FullWipe,
+                format!(
                     "GoForLinux: Full Unattended Install of {} (ERASES ENTIRE DISK)",
                     distro.name
                 ),
-                extra_args: vec![
+                vec![
                     "autoinstall".into(),
                     format!("ds=nocloud;s=/cdrom/{SEED_WIPE_DIR}/"),
                 ],
-            });
+            ));
         }
 
         let boot_menu = BootMenu {

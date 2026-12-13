@@ -647,6 +647,40 @@ pub fn render_setup_receipt_desktop() -> &'static str {
 /// (e.g. `/usr/local/share/goforlinux/setup-receipt.html` on immutable OSTree/`bootc` systems).
 pub fn render_setup_receipt_desktop_for_path(receipt_html_path: &str) -> String {
     format!(
-        "[Desktop Entry]\n         Type=Application\n         Name=GoForLinux Setup Receipt & Recipe QR\n         Name[zh_CN]=GoForLinux 装机成绩单与同款配方码\n         Comment=View your provisioned drivers/apps and share a zero-secret #r= clone QR code\n         Comment[zh_CN]=离线查看本机预配置清单，并扫码分享零密码泄露的同款 #r= 装机配方\n         Exec=xdg-open {receipt_html_path}\n         Icon=emblem-default\n         Terminal=false\n         Categories=System;Utility;\n"
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name=GoForLinux Setup Receipt & Recipe QR\n\
+         Name[zh_CN]=GoForLinux 装机成绩单与同款配方码\n\
+         Comment=View your provisioned drivers/apps and share a zero-secret #r= clone QR code\n\
+         Comment[zh_CN]=离线查看本机预配置清单，并扫码分享零密码泄露的同款 #r= 装机配方\n\
+         Exec=xdg-open {receipt_html_path}\n\
+         Icon=emblem-default\n\
+         Terminal=false\n\
+         Categories=System;Utility;\n"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_entry_for_path_has_no_leading_whitespace_on_any_line() {
+        let local_desktop =
+            render_setup_receipt_desktop_for_path("/usr/local/share/goforlinux/setup-receipt.html");
+        for line in local_desktop.lines() {
+            assert!(
+                !line.starts_with(char::is_whitespace),
+                "desktop entry line must not have leading spaces: {line:?}"
+            );
+        }
+        assert!(
+            local_desktop
+                .contains("\nExec=xdg-open /usr/local/share/goforlinux/setup-receipt.html\n")
+        );
+        assert_eq!(
+            render_setup_receipt_desktop_for_path("/usr/share/goforlinux/setup-receipt.html"),
+            render_setup_receipt_desktop()
+        );
+    }
 }
