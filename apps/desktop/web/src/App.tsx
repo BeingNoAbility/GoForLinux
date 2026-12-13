@@ -1,10 +1,24 @@
-import { PanelAccount } from "./components/PanelAccount";
-import { PanelApps } from "./components/PanelApps";
-import { PanelFlash } from "./components/PanelFlash";
-import { PanelNetwork } from "./components/PanelNetwork";
+import { Suspense, lazy } from "react";
 import { PanelSystem } from "./components/PanelSystem";
 import { WorkbenchShell } from "./components/WorkbenchShell";
 import { WizardProvider, useIntentConfig } from "./state/wizardStore";
+
+const PanelAccount = lazy(() =>
+  import("./components/PanelAccount").then((m) => ({
+    default: m.PanelAccount,
+  })),
+);
+const PanelNetwork = lazy(() =>
+  import("./components/PanelNetwork").then((m) => ({
+    default: m.PanelNetwork,
+  })),
+);
+const PanelApps = lazy(() =>
+  import("./components/PanelApps").then((m) => ({ default: m.PanelApps })),
+);
+const PanelFlash = lazy(() =>
+  import("./components/PanelFlash").then((m) => ({ default: m.PanelFlash })),
+);
 
 function ActiveWorkbenchPanel() {
   const { section } = useIntentConfig();
@@ -12,13 +26,29 @@ function ActiveWorkbenchPanel() {
     case "system":
       return <PanelSystem />;
     case "account":
-      return <PanelAccount />;
+      return (
+        <Suspense fallback={null}>
+          <PanelAccount />
+        </Suspense>
+      );
     case "network":
-      return <PanelNetwork />;
+      return (
+        <Suspense fallback={null}>
+          <PanelNetwork />
+        </Suspense>
+      );
     case "apps":
-      return <PanelApps />;
+      return (
+        <Suspense fallback={null}>
+          <PanelApps />
+        </Suspense>
+      );
     case "flash":
-      return <PanelFlash />;
+      return (
+        <Suspense fallback={null}>
+          <PanelFlash />
+        </Suspense>
+      );
   }
 }
 

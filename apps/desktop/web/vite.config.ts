@@ -11,6 +11,27 @@ export default defineConfig({
   resolve: {
     preserveSymlinks: true,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (
+            id.includes("node_modules/react/") ||
+            id.includes("node_modules/react-dom/") ||
+            id.includes("node_modules/scheduler/")
+          ) {
+            return "react-vendor";
+          }
+          if (id.includes("node_modules/lucide-react/")) {
+            return "icons";
+          }
+          if (id.includes("/src/i18n/") || id.includes("/catalog/")) {
+            return "i18n-catalog";
+          }
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

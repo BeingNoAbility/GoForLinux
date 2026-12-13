@@ -31,6 +31,7 @@ import type {
   WifiImportOutcome,
 } from "../types/gfl.ts";
 import { enrichBundledCatalog } from "./catalogOverlay.ts";
+import { collectSelectedSoftware, pickBestMirrorUrl } from "./ventoyBundleZip.ts";
 import {
   encodeRecipeShareHash,
   importRecipeTextOrShare,
@@ -674,20 +675,84 @@ export const mockBridge = {
       BUNDLED_CATALOG.distros.find((d) => d.id === intent.target.distro_id) ??
       BUNDLED_CATALOG.distros[0];
 
+    const region = intent.localization.region_profile;
+    const kbVariant = intent.localization.keyboard_variant?.trim() || null;
+    const pkgMirror =
+      intent.mirrors.pkg[0] ??
+      pickBestMirrorUrl(BUNDLED_CATALOG, distro.pools.pkg, region);
+    const rpmfusionMirror =
+      intent.mirrors.rpmfusion[0] ??
+      pickBestMirrorUrl(BUNDLED_CATALOG, distro.pools.rpmfusion, region);
+    const flathubMirror =
+      intent.mirrors.flathub[0] ??
+      pickBestMirrorUrl(BUNDLED_CATALOG, distro.pools.flathub, region);
+    const resolvedSw = collectSelectedSoftware(
+      BUNDLED_CATALOG,
+      distro,
+      intent.software,
+    );
+    const sshKeysCount = intent.identity.ssh_authorized_keys?.length ?? 0;
+    const enableSsh = Boolean(intent.identity.enable_ssh_server);
+    const containerRuntime = intent.experience.container_runtime ?? "none";
+    const dotfilesRepo = intent.experience.dotfiles_repo?.trim() || "";
+    const hasWifi = Boolean(intent.network.wifi && intent.network.wifi.ssid.trim());
+    const hasProxy =
+      intent.network.proxy.mode === "manual" &&
+      Boolean(
+        intent.network.proxy.http_url?.trim() ||
+          intent.network.proxy.https_url?.trim(),
+      );
+    const shQ = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+    const bashArr = (items: string[]) =>
+      `(${items.map(shQ).join(" ")})`;
+
+    const summaryComments = [
+      ...(pkgMirror ? [`# Package Mirror: ${pkgMirror}`] : []),
+      ...(flathubMirror ? [`# Flathub Mirror: ${flathubMirror}`] : []),
+      ...(resolvedSw.aptPkgs.length > 0
+        ? [`# Selected APT Packages: ${resolvedSw.aptPkgs.join(", ")}`]
+        : []),
+      ...(resolvedSw.dnfPkgs.length > 0
+        ? [`# Selected DNF Packages: ${resolvedSw.dnfPkgs.join(", ")}${resolvedSw.dnfNeedsRpmfusion && rpmfusionMirror ? ` (RPM Fusion: ${rpmfusionMirror})` : ""}`]
+        : []),
+      ...(resolvedSw.directDebUrls.length > 0
+        ? [`# Official .deb Packages: ${resolvedSw.directDebUrls.map((d) => d.id).join(", ")}`]
+        : []),
+      ...(resolvedSw.directRpmUrls.length > 0
+        ? [`# Official .rpm Packages: ${resolvedSw.directRpmUrls.map((d) => d.id).join(", ")}`]
+        : []),
+      ...(resolvedSw.flatpakIds.length > 0
+        ? [`# Selected Flatpaks (${resolvedSw.flatpakIds.length}): ${resolvedSw.flatpakIds.join(", ")}`]
+        : []),
+      `# Experience: ime=${intent.experience.ime_preset}, cjk_fonts=${intent.experience.cjk_font_tuning}, auto_gpu=${intent.experience.auto_gpu_driver}, codecs=${intent.experience.multimedia_codecs}, gaming=${intent.experience.gaming_ready}, windows_like=${intent.experience.windows_like_desktop}, dev_toolchain=${Boolean(intent.experience.dev_toolchain)}, container=${containerRuntime}`,
+      ...(dotfilesRepo ? [`# Sandboxed Dotfiles: ${dotfilesRepo}`] : []),
+      ...(sshKeysCount > 0 || enableSsh
+        ? [`# OpenSSH: authorized_keys=${sshKeysCount}, sshd_enabled=${enableSsh}`]
+        : []),
+      ...(hasWifi
+        ? [`# Pre-seeded Wi-Fi (0600 .nmconnection): SSID=${JSON.stringify(intent.network.wifi!.ssid)} (<redacted-psk>)`]
+        : []),
+      ...(hasProxy
+        ? [`# Manual Proxy (0600 isolated drop-in): mode=manual, no_proxy=${intent.network.proxy.no_proxy}`]
+        : []),
+    ];
+
     if (intent.output.mode === "linux_to_go") {
+      const togoOverlays = [
+        "gfl/togo/gfl.env",
+        "gfl/togo/password.sha512",
+        "gfl/togo/gfl-togo-init.sh",
+        "gfl/togo/gfl-togo-early.service",
+        "gfl/togo/provision.sh",
+        "gfl/togo/gfl-firstboot.service",
+        ...(hasWifi ? ["gfl/togo/goforlinux-wifi.nmconnection"] : []),
+        "gfl/togo/intent.redacted.json",
+      ];
       return {
         adapter_id: `${distro.adapter}+togo-v1`,
         distro_id: distro.id,
         volume_label: "GFLSEED",
-        overlay_paths: [
-          "gfl/togo/gfl.env",
-          "gfl/togo/password.sha512",
-          "gfl/togo/gfl-togo-init.sh",
-          "gfl/togo/gfl-togo-early.service",
-          "gfl/togo/provision.sh",
-          "gfl/togo/gfl-firstboot.service",
-          "gfl/togo/intent.redacted.json",
-        ],
+        overlay_paths: togoOverlays,
         grub_cfg_preview: [
           `# Linux To Go Portable SSD Workstation (${distro.name})`,
           "# UEFI Removable Media Path: /EFI/BOOT/BOOTX64.EFI",
@@ -695,7 +760,7 @@ export const mockBridge = {
           "set timeout=2",
           `menuentry "${distro.name} — GoForLinux Portable SSD Workstation" {`,
           "    # Rootfs: btrfs (compress=zstd:1, noatime, ssd) + zram + journald SystemMaxUse=64M",
-          "    # First boot (<3s): gfl-togo-early.service auto-expands rootfs, imports GFLSEED & GFLCACHE, and wipes GFLSEED",
+          "    # First boot (<3s): gfl-togo-early.service auto-expands rootfs, applies account/locale/Wi-Fi, arms gfl-firstboot.service, and wipes GFLSEED",
           "}",
         ].join("\n"),
         primary_manifest_path: "gfl/togo/gfl.env",
@@ -703,16 +768,34 @@ export const mockBridge = {
           "# Generated by GoForLinux 0.4.0 — Linux To Go Portable SSD Seed (GFLSEED)",
           "GFL_TOGO='1'",
           "GFL_DUALBOOT_SAFE='0'",
-          `GFL_DISTRO_ID='${distro.id}'`,
-          `GFL_USERNAME='${intent.identity.username}'`,
-          `GFL_DISPLAY_NAME='${intent.identity.display_name}'`,
-          `GFL_HOSTNAME='${intent.identity.hostname}'`,
-          `GFL_PASSWORD_SHA512='${intent.identity.password_sha512}'`,
-          `GFL_LOCALE='${intent.localization.locale}'`,
-          `GFL_TIMEZONE='${intent.localization.timezone}'`,
-          `GFL_KEYBOARD_LAYOUT='${intent.localization.keyboard_layout}'`,
-          "# Storage profile: btrfs compress=zstd:1,noatime,ssd + zram + journald 64M cap",
-          "# Hardware profile: universal Wayland KMS drivers + internal disks left unmounted by default",
+          `GFL_DISTRO_ID=${shQ(distro.id)}`,
+          `GFL_FAMILY=${shQ(distro.adapter === "fedora-atomic-v1" ? "fedora-atomic" : distro.family)}`,
+          `GFL_ATOMIC=${shQ(distro.adapter === "fedora-atomic-v1" ? "1" : "0")}`,
+          `GFL_REGION=${shQ(region)}`,
+          `GFL_USERNAME=${shQ(intent.identity.username)}`,
+          `GFL_DISPLAY_NAME=${shQ(intent.identity.display_name)}`,
+          `GFL_HOSTNAME=${shQ(intent.identity.hostname)}`,
+          `GFL_AUTOLOGIN=${shQ(intent.identity.auto_login ? "1" : "0")}`,
+          `GFL_PASSWORD_SHA512=${shQ(intent.identity.password_sha512)}`,
+          `GFL_LOCALE=${shQ(intent.localization.locale)}`,
+          `GFL_TIMEZONE=${shQ(intent.localization.timezone)}`,
+          `GFL_KEYBOARD_LAYOUT=${shQ(intent.localization.keyboard_layout)}`,
+          `GFL_KEYBOARD_VARIANT=${shQ(kbVariant ?? "")}`,
+          `GFL_IME=${shQ(intent.experience.ime_preset)}`,
+          `GFL_CJK_FONTS=${shQ(intent.experience.cjk_font_tuning ? "1" : "0")}`,
+          `GFL_AUTO_GPU=${shQ(intent.experience.auto_gpu_driver ? "1" : "0")}`,
+          `GFL_CODECS=${shQ(intent.experience.multimedia_codecs ? "1" : "0")}`,
+          `GFL_GAMING=${shQ(intent.experience.gaming_ready ? "1" : "0")}`,
+          `GFL_WINDOWS_LIKE=${shQ(intent.experience.windows_like_desktop ? "1" : "0")}`,
+          `GFL_DEV_TOOLCHAIN=${shQ(intent.experience.dev_toolchain ? "1" : "0")}`,
+          `GFL_CONTAINER_RUNTIME=${shQ(containerRuntime)}`,
+          `GFL_DOTFILES_REPO=${shQ(dotfilesRepo)}`,
+          `GFL_SSH_SERVER=${shQ(enableSsh ? "1" : "0")}`,
+          `GFL_APT_PACKAGES=${bashArr(resolvedSw.aptPkgs)}`,
+          `GFL_DNF_PACKAGES=${bashArr(resolvedSw.dnfPkgs)}`,
+          `GFL_DIRECT_IDS=${bashArr([...resolvedSw.directDebUrls, ...resolvedSw.directRpmUrls].map((d) => d.id))}`,
+          `GFL_FLATPAKS=${bashArr(resolvedSw.flatpakIds)}`,
+          ...summaryComments,
         ].join("\n"),
       };
     }
@@ -729,23 +812,31 @@ export const mockBridge = {
         ? "gfl/seed-wipe/user-data"
         : "gfl/seed/user-data";
 
+    const ksXlayout = kbVariant
+      ? `${intent.localization.keyboard_layout} (${kbVariant})`
+      : intent.localization.keyboard_layout;
+
     const primary_manifest_preview = isFedora
       ? [
           `# Generated by GoForLinux 0.4.0 for ${distro.id} (${distro.adapter})`,
+          ...summaryComments,
           ...(isAtomic
             ? [
                 "# Immutable Fedora Atomic (bootc / OSTree): preserves upstream ostreecontainer & post-scripts, zero dnf calls",
-                "%include /tmp/gfl-upstream-defaults.ks",
               ]
             : []),
+          "%include /tmp/gfl-upstream-defaults.ks",
           "graphical",
           `lang ${intent.localization.locale}`,
-          `keyboard --xlayouts='${intent.localization.keyboard_layout}'`,
+          `keyboard --xlayouts='${ksXlayout}'`,
           `timezone ${intent.localization.timezone}`,
           "rootpw --lock",
           `user --name=${intent.identity.username} --gecos="${intent.identity.display_name}" --groups=wheel --iscrypted --password=${intent.identity.password_sha512}`,
           `network --hostname=${intent.identity.hostname}`,
           "firstboot --disable",
+          ...(intent.identity.auto_login
+            ? [`# Auto-login enabled for ${intent.identity.username} (SDDM / Plasma Login Manager)`]
+            : []),
           ...(wipe
             ? [
                 "# Single-Internal-Disk Wipe Guard: %pre verifies 1 internal non-USB disk (excludes GOFORLINUX + GFLCACHE)",
@@ -756,8 +847,8 @@ export const mockBridge = {
               ]),
           "reboot",
           "",
-          "%post --nochroot --log=/mnt/sysimage/var/log/goforlinux-ks-cache.log",
-          "# Auto-mounts LABEL=GFLCACHE read-only to /mnt/sysimage/run/gfl-offline-cache for zero-network offline sideloading",
+          "%post --nochroot --log=/tmp/goforlinux-ks-cache-mount.log",
+          "# Auto-mounts LABEL=GFLCACHE read-only to /mnt/sysroot/run/gfl-offline-cache for zero-network offline sideloading",
           "%end",
           "",
           "%post --log=/var/log/goforlinux-ks-post.log",
@@ -768,12 +859,13 @@ export const mockBridge = {
       : [
           "#cloud-config",
           "# Generated by GoForLinux 0.4.0 (Staged Payload + GFLCACHE Offline Sideload Architecture)",
+          ...summaryComments,
           "autoinstall:",
           "  version: 1",
           "  refresh-installer: { update: false }",
           `  locale: ${intent.localization.locale}`,
           `  timezone: ${intent.localization.timezone}`,
-          `  keyboard: { layout: ${intent.localization.keyboard_layout} }`,
+          `  keyboard: { layout: ${intent.localization.keyboard_layout}${kbVariant ? `, variant: ${kbVariant}` : ""} }`,
           ...(wipe
             ? [
                 "  # Single-Internal-Disk Wipe Guard: verifies 1 internal non-USB drive in early-commands;",
@@ -787,6 +879,16 @@ export const mockBridge = {
           `    username: ${intent.identity.username}`,
           `    hostname: ${intent.identity.hostname}`,
           `    password: "${intent.identity.password_sha512}"`,
+          ...(pkgMirror && region !== "global"
+            ? [
+                "  apt:",
+                "    geoip: false",
+                "    fallback: offline-install",
+                "    primary:",
+                "      - arches: [amd64, i386]",
+                `        uri: ${JSON.stringify(pkgMirror)}`,
+              ]
+            : ["  apt:", "    geoip: false", "    fallback: offline-install"]),
           "  drivers: { install: false }",
           "  oem: { install: false }",
           "  codecs: { install: false }",
@@ -799,7 +901,7 @@ export const mockBridge = {
         ].join("\n");
 
     const linuxBootLine = isAtomic
-      ? "/images/pxeboot/vmlinuz inst.stage2=hd:LABEL=GOFORLINUX inst.ks=hd:LABEL=GOFORLINUX:/gfl/ks-safe.cfg quiet"
+      ? "/images/pxeboot/vmlinuz inst.stage2=hd:LABEL=GOFORLINUX inst.updates=hd:LABEL=GOFORLINUX:/gfl/updates-safe.img quiet"
       : isFedora
         ? "/boot/x86_64/loader/linux root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb inst.updates=file:///run/initramfs/live/gfl/updates-safe.img liveinst"
         : '/casper/vmlinuz autoinstall "ds=nocloud;s=/cdrom/gfl/seed/" --- quiet splash';
@@ -812,14 +914,16 @@ export const mockBridge = {
     const grubEntries = [
       `menuentry "GoForLinux: Safe Preconfigured Install of ${distro.name} (Confirm Disk Only)" --id gfl-safe-install-0 {\n    set gfxpayload=keep\n    linux ${linuxBootLine}\n    initrd ${initrdPath}\n}`,
     ];
-    if (intent.target.include_live_entry && !isAtomic) {
+    if (intent.target.include_live_entry) {
       grubEntries.push(
-        `menuentry "Try ${distro.name} Live Desktop (No Changes to This PC)" --id gfl-try-live-1 {\n    set gfxpayload=keep\n    linux ${isFedora ? "/boot/x86_64/loader/linux root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb" : "/casper/vmlinuz --- quiet splash"}\n    initrd ${initrdPath}\n}`,
+        isAtomic
+          ? `menuentry "Original ${distro.name} Installer / Rescue Menu" --id gfl-try-live-1 {\n    set gfxpayload=keep\n    linux /images/pxeboot/vmlinuz inst.stage2=hd:LABEL=GOFORLINUX quiet\n    initrd ${initrdPath}\n}`
+          : `menuentry "Try ${distro.name} Live Desktop (No Changes to This PC)" --id gfl-try-live-1 {\n    set gfxpayload=keep\n    linux ${isFedora ? "/boot/x86_64/loader/linux root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb" : "/casper/vmlinuz --- quiet splash"}\n    initrd ${initrdPath}\n}`,
       );
     }
     if (wipe) {
       const wipeBootLine = isAtomic
-        ? "/images/pxeboot/vmlinuz inst.stage2=hd:LABEL=GOFORLINUX inst.ks=hd:LABEL=GOFORLINUX:/gfl/ks-wipe.cfg quiet"
+        ? "/images/pxeboot/vmlinuz inst.stage2=hd:LABEL=GOFORLINUX inst.updates=hd:LABEL=GOFORLINUX:/gfl/updates-wipe.img quiet"
         : isFedora
           ? "/boot/x86_64/loader/linux root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb inst.updates=file:///run/initramfs/live/gfl/updates-wipe.img liveinst"
           : '/casper/vmlinuz autoinstall "ds=nocloud;s=/cdrom/gfl/seed-wipe/" --- quiet splash';
@@ -834,6 +938,7 @@ export const mockBridge = {
           "gfl/updates-safe.img",
           ...(wipe ? ["gfl/ks-wipe.cfg", "gfl/updates-wipe.img"] : []),
           ...(isAtomic ? ["gfl/payload/distro-fedora-atomic.sh"] : []),
+          ...(hasWifi ? ["gfl/payload/goforlinux-wifi.nmconnection"] : []),
           "gfl/README.txt",
           "gfl/intent.redacted.json",
           "EFI/BOOT/grub.cfg",
@@ -847,6 +952,7 @@ export const mockBridge = {
             : []),
           "gfl/payload/00-gfl.env",
           "gfl/payload/provision.sh",
+          ...(hasWifi ? ["gfl/payload/08-goforlinux-wifi.nmconnection"] : []),
           ...(wipe ? ["gfl/payload/ubuntu-storage-guard.sh"] : []),
           "gfl/README.txt",
           "gfl/intent.redacted.json",

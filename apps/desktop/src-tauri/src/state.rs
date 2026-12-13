@@ -1,7 +1,7 @@
 //! Shared application state for the GoForLinux Tauri v2 backend.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -137,6 +137,7 @@ impl Default for AppState {
     }
 }
 
+#[cfg(any(not(unix), test))]
 fn fallback_temp_cache_dirname(username: Option<&str>) -> String {
     let clean_user = username
         .map(|u| {
@@ -153,6 +154,44 @@ fn fallback_temp_cache_dirname(username: Option<&str>) -> String {
     }
 }
 
+#[cfg(unix)]
+fn ensure_private_unix_temp_cache_dir(root: &Path, expected_uid: u32) -> PathBuf {
+    use std::fs::{DirBuilder, Permissions};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    let candidate = root.join(format!("goforlinux-cache-uid-{expected_uid}"));
+    let _ = DirBuilder::new().mode(0o700).create(&candidate);
+
+    if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == expected_uid
+    {
+        let _ = std::fs::set_permissions(&candidate, Permissions::from_mode(0o700));
+        if std::fs::symlink_metadata(&candidate)
+            .is_ok_and(|m| !m.file_type().is_symlink() && (m.mode() & 0o077) == 0)
+        {
+            return candidate;
+        }
+    }
+
+    // If `/tmp/goforlinux-cache-uid-<uid>` was pre-created by a different user or planted as a
+    // symlink, allocate an unpredictable `0700` directory so multi-user `/tmp` squatting fails closed.
+    for _ in 0..8 {
+        let mut rnd = [0u8; 8];
+        if getrandom::fill(&mut rnd).is_ok() {
+            let fresh = root.join(format!(
+                "goforlinux-cache-uid-{expected_uid}-{}",
+                hex::encode(rnd)
+            ));
+            if DirBuilder::new().mode(0o700).create(&fresh).is_ok() {
+                return fresh;
+            }
+        }
+    }
+    candidate
+}
+
 fn default_data_dir() -> PathBuf {
     #[cfg(windows)]
     {
@@ -167,20 +206,41 @@ fn default_data_dir() -> PathBuf {
     {
         return PathBuf::from(xdg).join("goforlinux");
     }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("GoForLinux");
+        }
+    }
     if let Ok(home) = std::env::var("HOME")
         && !home.trim().is_empty()
     {
         return PathBuf::from(home).join(".cache").join("goforlinux");
     }
-    let user = std::env::var("USER")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            std::env::var("USERNAME")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-        });
-    std::env::temp_dir().join(fallback_temp_cache_dirname(user.as_deref()))
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID of this process.
+        let euid = unsafe { libc::geteuid() };
+        ensure_private_unix_temp_cache_dir(&std::env::temp_dir(), euid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = Path::new("");
+        let user = std::env::var("USER")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("USERNAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        std::env::temp_dir().join(fallback_temp_cache_dirname(user.as_deref()))
+    }
 }
 
 #[cfg(test)]
@@ -207,5 +267,33 @@ mod tests {
         );
         assert_eq!(fallback_temp_cache_dirname(Some("   ")), "goforlinux-cache");
         assert_eq!(fallback_temp_cache_dirname(None), "goforlinux-cache");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_unix_temp_cache_dir_enforces_0700_and_defeats_symlink_squatting() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        // SAFETY: `geteuid` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+
+        let created = ensure_private_unix_temp_cache_dir(tmp.path(), euid);
+        let meta = std::fs::symlink_metadata(&created).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.mode() & 0o777, 0o700);
+
+        // Simulate a squatter planting a symlink at `goforlinux-cache-uid-<other>`
+        let tmp2 = tempfile::tempdir().unwrap();
+        let decoy = tmp2.path().join("decoy");
+        std::fs::create_dir(&decoy).unwrap();
+        let squatted = tmp2.path().join(format!("goforlinux-cache-uid-{euid}"));
+        symlink(&decoy, &squatted).unwrap();
+
+        let safe_fallback = ensure_private_unix_temp_cache_dir(tmp2.path(), euid);
+        assert_ne!(safe_fallback, squatted, "must bypass pre-planted symlink");
+        let fb_meta = std::fs::symlink_metadata(&safe_fallback).unwrap();
+        assert!(fb_meta.is_dir() && !fb_meta.file_type().is_symlink());
+        assert_eq!(fb_meta.mode() & 0o777, 0o700);
     }
 }

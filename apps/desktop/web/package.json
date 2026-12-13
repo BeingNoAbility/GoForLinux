@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
     "typecheck": "tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/workbench.test.ts",
+    "test": "node ../scripts/run-web-tests.mjs",
     "prebuild": "node ../scripts/ensure-icons.mjs",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 1420"

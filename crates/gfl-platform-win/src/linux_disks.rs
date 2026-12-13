@@ -636,10 +636,16 @@ fn find_mounted_partitions_for_disk(
     found
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn detect_disk_logical_sector_size(sys_root: &Path, disk_kname: &str) -> usize {
+    let q = sys_root.join("block").join(disk_kname).join("queue");
+    read_u64_sysfs(&q.join("logical_block_size")).unwrap_or(512) as usize
+}
+
 #[cfg(target_os = "linux")]
 fn detect_disk_sector_align(sys_root: &Path, disk_kname: &str) -> usize {
     let q = sys_root.join("block").join(disk_kname).join("queue");
-    let logical = read_u64_sysfs(&q.join("logical_block_size")).unwrap_or(512) as usize;
+    let logical = detect_disk_logical_sector_size(sys_root, disk_kname);
     let physical = read_u64_sysfs(&q.join("physical_block_size")).unwrap_or(512) as usize;
     let raw = logical.max(physical).max(4096);
     raw.next_power_of_two().clamp(512, 65536)
@@ -816,6 +822,10 @@ impl DiskService for LinuxDiskService {
             .disk_id
             .strip_prefix("/dev/")
             .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+        crate::mapping::ensure_512b_logical_sector(
+            &found.disk_id,
+            detect_disk_logical_sector_size(sys, kname),
+        )?;
         let dev_pair_str = read_trimmed_sysfs(&sys.join("block").join(kname).join("dev"))
             .ok_or_else(|| PlatformError::DiskNotFound(found.disk_id.clone()))?;
         let expected_maj_min = parse_major_minor_pair(&dev_pair_str)
@@ -897,6 +907,10 @@ impl DiskService for LinuxDiskService {
         check_disk_safety(post_found, allow_fixed_usb)?;
         verify_disk_identity(post_found, Some(pinned_size), pinned_serial)?;
 
+        crate::mapping::ensure_512b_logical_sector(
+            &post_found.disk_id,
+            detect_disk_logical_sector_size(sys, kname),
+        )?;
         let sector_align = detect_disk_sector_align(sys, kname);
         Ok(RawUsbDevice::new_unix(
             post_found.disk_id.clone(),

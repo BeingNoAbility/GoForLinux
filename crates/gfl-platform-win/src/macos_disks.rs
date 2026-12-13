@@ -906,7 +906,7 @@ impl DiskService for MacOsDiskService {
         use std::ffi::CString;
         use std::os::fd::FromRawFd;
 
-        let (safe_disks, _) = Self::probe_live_usb_disks(allow_fixed_usb)?;
+        let (safe_disks, pre_infos) = Self::probe_live_usb_disks(allow_fixed_usb)?;
         let found = safe_disks
             .iter()
             .find(|d| disk_ids_match(&d.disk_id, disk_id))
@@ -919,6 +919,16 @@ impl DiskService for MacOsDiskService {
 
         let bsd = macos_whole_disk_name(&found.disk_id)
             .ok_or_else(|| PlatformError::DiskNotFound(found.disk_id.clone()))?;
+        let pre_block_size = pre_infos
+            .get(&bsd)
+            .and_then(|xml| parse_plist_xml(xml).ok())
+            .and_then(|v| {
+                v.as_dict()
+                    .and_then(|d| d.get("DeviceBlockSize"))
+                    .and_then(PlistValue::as_u64)
+            })
+            .unwrap_or(512) as usize;
+        crate::mapping::ensure_512b_logical_sector(&found.disk_id, pre_block_size)?;
         let block_dev_path = format!("/dev/{bsd}");
         let raw_char_path = format!("/dev/r{bsd}");
 
@@ -945,19 +955,35 @@ impl DiskService for MacOsDiskService {
                     .and_then(PlistValue::as_u64)
             })
             .unwrap_or(512) as usize;
+        crate::mapping::ensure_512b_logical_sector(&post_found.disk_id, dev_block_size)?;
         let sector_align = dev_block_size.max(4096).next_power_of_two();
 
         let open_excl = |p: &str| -> std::io::Result<std::fs::File> {
             let c_p = CString::new(p.as_bytes()).map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid device path")
             })?;
-            let fd =
-                unsafe { libc::open(c_p.as_ptr(), libc::O_RDWR | libc::O_EXCL | libc::O_CLOEXEC) };
+            let fd = unsafe {
+                libc::open(
+                    c_p.as_ptr(),
+                    libc::O_RDWR | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
             if fd < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+                return Err(std::io::Error::last_os_error());
             }
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let fmt = st.st_mode & libc::S_IFMT;
+            if fmt != libc::S_IFCHR && fmt != libc::S_IFBLK {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "opened macOS raw disk descriptor is neither a character nor block device",
+                ));
+            }
+            Ok(file)
         };
 
         let file = match open_excl(&raw_char_path) {

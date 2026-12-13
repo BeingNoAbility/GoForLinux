@@ -18,11 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install system verification tools
+      - name: Install system verification & Linux Tauri v2 dev libraries
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cpio dosfstools gcc-mingw-w64-x86-64 mtools shellcheck
+            cpio dosfstools gcc-mingw-w64-x86-64 libayatana-appindicator3-dev \
+            librsvg2-dev libssl-dev libwebkit2gtk-4.1-dev libxdo-dev \
+            mtools patchelf pkg-config shellcheck
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -30,6 +32,10 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
 
       - name: Check workspace Rust formatting
         run: cargo fmt --all -- --check
@@ -46,7 +52,18 @@ jobs:
       - name: Clippy workspace (Windows GNU cross-target all-targets)
         run: cargo clippy --workspace --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
-      - name: Run full Rust test suite (Linux)
+      - name: Prepare Tauri icons & placeholder frontendDist for Linux backend check
+        run: |
+          node apps/desktop/scripts/ensure-icons.mjs
+          mkdir -p apps/desktop/web/dist
+          [ -f apps/desktop/web/dist/index.html ] || printf '<!doctype html><title>GoForLinux</title>' >apps/desktop/web/dist/index.html
+
+      - name: Clippy Tauri v2 backend on Linux (native & Windows GNU cross-target)
+        run: |
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+
+      - name: Run full Rust test suite (Linux workspace + Tauri v2 backend)
         run: |
           set -o pipefail
           if ! CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
@@ -54,6 +71,7 @@ jobs:
             echo "::error title=cargo test failed::${SUMMARY}"
             exit 101
           fi
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
 
   qemu-uefi-secure-boot:
     name: QEMU + OVMF Microsoft UEFI Secure Boot Smoke

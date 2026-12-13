@@ -148,47 +148,10 @@ impl ProvisionContext {
     /// Deterministic, path-safe `[a-z0-9-]` slug identifying this setup profile on a multi-recipe
     /// Ventoy stick (for example `"alex"` or `"alex-devrig"`).
     pub fn ventoy_profile_slug(&self) -> String {
-        fn clean_token(raw: &str) -> String {
-            let mut out = String::new();
-            let mut prev_dash = false;
-            for c in raw.chars() {
-                let lc = c.to_ascii_lowercase();
-                if lc.is_ascii_alphanumeric() {
-                    out.push(lc);
-                    prev_dash = false;
-                } else if !prev_dash && !out.is_empty() {
-                    out.push('-');
-                    prev_dash = true;
-                }
-            }
-            out.trim_matches('-').to_string()
-        }
-
-        let u = clean_token(&self.intent.identity.username);
-        let h = clean_token(&self.intent.identity.hostname);
-        let base_u = if u.is_empty() {
-            "profile".to_string()
-        } else {
-            u
-        };
-        let default_hosts = [
-            format!("{base_u}-pc"),
-            format!("{base_u}-linux"),
-            format!("{base_u}-linux-pc"),
-            base_u.clone(),
-        ];
-        let combined = if h.is_empty() || default_hosts.contains(&h) {
-            base_u
-        } else if let Some(rest) = h.strip_prefix(&format!("{base_u}-")) {
-            format!("{base_u}-{rest}")
-        } else {
-            format!("{base_u}-{h}")
-        };
-        if combined.len() <= 36 {
-            combined
-        } else {
-            combined[..36].trim_end_matches('-').to_string()
-        }
+        compute_ventoy_profile_slug(
+            &self.intent.identity.username,
+            &self.intent.identity.hostname,
+        )
     }
 
     /// Zero-secret `#r=<base64url>` Online Recipe Workshop URL representing this exact distro,
@@ -439,5 +402,55 @@ impl ProvisionContext {
             id = self.distro.id,
             ver = env!("CARGO_PKG_VERSION"),
         )
+    }
+}
+
+/// Pure helper computing the deterministic Ventoy `[a-z0-9-]` profile slug for `(username, hostname)`.
+pub fn compute_ventoy_profile_slug(username: &str, hostname: &str) -> String {
+    fn clean_token(raw: &str) -> String {
+        let mut out = String::new();
+        let mut prev_dash = false;
+        for c in raw.chars() {
+            let lc = c.to_ascii_lowercase();
+            if lc.is_ascii_alphanumeric() {
+                out.push(lc);
+                prev_dash = false;
+            } else if !prev_dash && !out.is_empty() {
+                out.push('-');
+                prev_dash = true;
+            }
+        }
+        out.trim_matches('-').to_string()
+    }
+
+    let u = clean_token(username);
+    let h = clean_token(hostname);
+    let base_u = if u.is_empty() {
+        "profile".to_string()
+    } else {
+        u
+    };
+    let default_hosts = [
+        format!("{base_u}-pc"),
+        format!("{base_u}-linux"),
+        format!("{base_u}-linux-pc"),
+        base_u.clone(),
+    ];
+    let combined = if h.is_empty() || default_hosts.contains(&h) {
+        base_u
+    } else if let Some(rest) = h.strip_prefix(&format!("{base_u}-")) {
+        format!("{base_u}-{rest}")
+    } else {
+        format!("{base_u}-{h}")
+    };
+    let clipped = if combined.len() <= 36 {
+        combined
+    } else {
+        combined[..36].trim_end_matches('-').to_string()
+    };
+    if clipped.is_empty() {
+        "profile".to_string()
+    } else {
+        clipped
     }
 }

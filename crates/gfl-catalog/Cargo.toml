@@ -19,6 +19,7 @@ tracing.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+gfl-adapter.workspace = true
 gfl-testkit.workspace = true
 minisign.workspace = true
 tempfile.workspace = true

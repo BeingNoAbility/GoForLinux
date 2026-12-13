@@ -78,6 +78,7 @@ EOF
         gfl_write_sources "$m"
         if gfl_apt_update_ok; then
             gfl_log "APT mirror selected: $m"
+            apt-get -f install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold >>"$GFL_LOG" 2>&1 || true
             command -v curl >/dev/null 2>&1 || gfl_pm_install curl || true
             return 0
         fi
