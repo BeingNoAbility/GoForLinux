@@ -1349,7 +1349,7 @@ async fn download_togo_golden_image(
         &client,
         &tg.pool,
         pool,
-        Some(&tg.relative_path),
+        None,
         &tags,
         &ProbeConfig::default(),
     )
