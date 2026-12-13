@@ -385,12 +385,21 @@ fn run_secure_boot_case(layout: UsbLayout) {
         "Access Denied",
         "BdsDxe: failed to load",
         "GFL_QEMU_ROOT_MISSING",
-        "error: file",
     ] {
         assert!(
             !clean_serial.contains(forbidden),
             "QEMU Secure Boot [{layout:?}] failed with `{forbidden}` in serial output:\n{clean_serial}"
         );
+    }
+    // Fail on any missing config/payload file errors while ignoring optional `.mod` dynamic
+    // module warnings (e.g. GRUB 2.14 probing `/boot/grub/x86_64-efi/all_video.mod` on a
+    // synthetic minimal ISO that does not bundle external GRUB module directories).
+    for line in clean_serial.lines() {
+        if line.contains("error: file") && !line.contains(".mod' not found") {
+            panic!(
+                "QEMU Secure Boot [{layout:?}] reported unexpected file error `{line}`:\n{clean_serial}"
+            );
+        }
     }
 
     let expected_gpt_part = match layout {
