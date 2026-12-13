@@ -791,3 +791,345 @@ fn ventoy_auto_discovers_iso_in_subfolder_and_merges_injection_plugin() {
         "/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"
     );
 }
+
+#[test]
+fn verify_usb_image_passes_single_and_dual_with_gflcache_and_catches_1byte_bitflips() {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+    let d = tempfile::tempdir().unwrap();
+    let iso = d.path().join("u.iso");
+    ubuntu_iso(&iso);
+    let p = payload("ubuntu-global.json");
+
+    // 1. SingleFat32 build + OS auto-mount noise (`System Volume Information`, `.Spotlight-V100`)
+    let single_img = d.path().join("single.img");
+    build_virtual_usb(&iso, &p, &single_img, &mut |_| {}).unwrap();
+    {
+        let (off, len) = partition_bounds(&single_img);
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&single_img)
+            .unwrap();
+        let fs = fatfs::FileSystem::new(
+            gfl_usb::PartitionSlice::new(&f, off, len),
+            fatfs::FsOptions::new(),
+        )
+        .unwrap();
+        {
+            let svi = fs
+                .root_dir()
+                .create_dir("System Volume Information")
+                .unwrap();
+            svi.create_file("WPSettings.dat")
+                .unwrap()
+                .write_all(b"WIN_NOISE")
+                .unwrap();
+            let sp = fs.root_dir().create_dir(".Spotlight-V100").unwrap();
+            sp.create_file("Store-V2")
+                .unwrap()
+                .write_all(b"MAC_NOISE")
+                .unwrap();
+        }
+        fs.unmount().unwrap();
+    }
+
+    let single_len = std::fs::metadata(&single_img).unwrap().len();
+    {
+        let mut rd = std::fs::File::open(&single_img).unwrap();
+        let rep = gfl_usb::verify_usb_image(&mut rd, single_len).unwrap();
+        assert!(rep.gpt_valid);
+        assert_eq!(rep.layout, UsbLayout::SingleFat32);
+        assert_eq!(rep.distro_id, "ubuntu-26.04-lts-desktop");
+        assert!(!rep.has_offline_cache);
+        assert!(rep.verified_files_count >= 10);
+    }
+
+    // Flip 1 byte in `boot/grub/grub.cfg` on SingleFat32 -> `verify_usb_image` MUST fail!
+    let grub_corrupted = d.path().join("single-grub-bitflip.img");
+    std::fs::copy(&single_img, &grub_corrupted).unwrap();
+    {
+        let raw = std::fs::read(&grub_corrupted).unwrap();
+        let needle = b"search --no-floppy --set=root --label GOFORLINUX";
+        let pos = raw
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("located rendered grub.cfg bytes in SingleFat32 image");
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&grub_corrupted)
+            .unwrap();
+        f.seek(SeekFrom::Start(pos as u64 + 10)).unwrap();
+        f.write_all(&[raw[pos + 10] ^ 0x01]).unwrap();
+        f.flush().unwrap();
+
+        f.seek(SeekFrom::Start(0)).unwrap();
+        let err = gfl_usb::verify_usb_image(&mut f, single_len).unwrap_err();
+        assert!(
+            err.to_string().contains("grub.cfg"),
+            "expected grub.cfg SHA-256 mismatch, got: {err}"
+        );
+    }
+
+    // 2. DualEspIso9660 + GFLCACHE build + 1-byte bitflip in `gfl.env` (`00-gfl.env`)!
+    let cache_dir = d.path().join("stage-cache");
+    std::fs::create_dir_all(cache_dir.join("direct")).unwrap();
+    std::fs::write(cache_dir.join("direct/chrome.deb"), b"!<arch>\nCHROME_PKG").unwrap();
+    std::fs::write(
+        cache_dir.join("gfl-cache-manifest.json"),
+        br#"{"schema_version":1,"distro_id":"ubuntu-26.04-lts-desktop"}"#,
+    )
+    .unwrap();
+
+    let dual_img = d.path().join("dual-cache.img");
+    let dual_bytes = 280 * 1024 * 1024u64;
+    let mut dual_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&dual_img)
+        .unwrap();
+    dual_file.set_len(dual_bytes).unwrap();
+
+    write_usb_device_with_options(
+        &dual_file,
+        dual_bytes,
+        4096,
+        &iso,
+        &p,
+        UsbWriteOptions {
+            max_single_fat32_bytes: None,
+            force_layout: Some(UsbLayout::DualEspIso9660),
+            iso9660_max_extent_bytes: None,
+            offline_cache_dir: Some(cache_dir),
+        },
+        &mut |_| {},
+    )
+    .unwrap();
+    dual_file.sync_all().unwrap();
+
+    dual_file.seek(SeekFrom::Start(0)).unwrap();
+    let dual_rep = gfl_usb::verify_usb_image(&mut dual_file, dual_bytes).unwrap();
+    assert!(dual_rep.gpt_valid);
+    assert_eq!(dual_rep.layout, UsbLayout::DualEspIso9660);
+    assert!(dual_rep.has_offline_cache);
+
+    // Locate `00-gfl.env` contents (`GFL_DISTRO_ID=`) inside Partition 2 and flip 1 bit!
+    let mut raw_dual = Vec::new();
+    dual_file.seek(SeekFrom::Start(0)).unwrap();
+    dual_file.read_to_end(&mut raw_dual).unwrap();
+    let env_needle = b"GFL_DISTRO_ID='ubuntu-26.04-lts-desktop'";
+    let env_pos = raw_dual
+        .windows(env_needle.len())
+        .rposition(|w| w == env_needle)
+        .expect("located staged 00-gfl.env bytes in DualEspIso9660 Partition 2");
+    dual_file.seek(SeekFrom::Start(env_pos as u64 + 4)).unwrap();
+    dual_file
+        .write_all(&[raw_dual[env_pos + 4] ^ 0x01])
+        .unwrap();
+    dual_file.flush().unwrap();
+
+    dual_file.seek(SeekFrom::Start(0)).unwrap();
+    let env_err = gfl_usb::verify_usb_image(&mut dual_file, dual_bytes).unwrap_err();
+    assert!(
+        env_err.to_string().contains("gfl.env"),
+        "expected gfl.env SHA-256 mismatch, got: {env_err}"
+    );
+}
+
+#[test]
+fn ventoy_multi_recipe_lifecycle_sidecars_inspect_cache_merge_and_granular_removal() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(d.path().join("ISO")).unwrap();
+    std::fs::create_dir_all(d.path().join("ventoy")).unwrap();
+    std::fs::write(
+        d.path()
+            .join("ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"),
+        b"stub-fedora-iso",
+    )
+    .unwrap();
+
+    // Seed an existing custom user injection rule for the SAME Fedora ISO + another ISO to prove
+    // `replace_templates == false` deduplicates `(image, archive)` without clobbering unrelated rules!
+    std::fs::write(
+        d.path().join("ventoy/ventoy.json"),
+        r#"{
+  "injection": [
+    { "image": "/ISO/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso", "archive": "/custom/user-drivers.tar.gz" },
+    { "image": "/ISO/other.iso", "archive": "/custom/other.tar.gz" }
+  ]
+}"#,
+    )
+    .unwrap();
+
+    // 1. Export Fedora recipe #1 (`fedora-global`, user `alex`) and Ubuntu recipe (`ubuntu-global`).
+    let p_fed1 = payload("fedora-global.json");
+    let p_ubu = payload("ubuntu-global.json");
+    export_ventoy_bundle(&p_fed1, d.path()).unwrap();
+    export_ventoy_bundle(&p_ubu, d.path()).unwrap();
+
+    // Export Fedora recipe #2 (`gamer@gamer-rig`) on the SAME Fedora ISO (`replace_templates = false`).
+    let mut fed2_intent: UserIntent = serde_json::from_str(
+        &std::fs::read_to_string(root().join("tests/fixtures/fedora-global.json")).unwrap(),
+    )
+    .unwrap();
+    fed2_intent.identity.username = "gamer".into();
+    fed2_intent.identity.hostname = "gamer-rig".into();
+    let cat: RemoteCatalog = serde_json::from_str(
+        &std::fs::read_to_string(root().join("catalog/catalog.v1.json")).unwrap(),
+    )
+    .unwrap();
+    let p_fed2 = gfl_adapter::generate_payload(&fed2_intent, &cat).unwrap();
+    export_ventoy_bundle(&p_fed2, d.path()).unwrap();
+
+    // Verify zero-secret `.meta.json` sidecar was created with zero password/Wi-Fi secrets!
+    let meta_files: Vec<_> = std::fs::read_dir(d.path().join("gfl/ventoy"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".meta.json"))
+        .collect();
+    assert_eq!(meta_files.len(), 3);
+    for mf in &meta_files {
+        let txt = std::fs::read_to_string(mf.path()).unwrap();
+        assert!(
+            !txt.contains("$6$"),
+            "sidecar must never contain password hashes"
+        );
+    }
+
+    // Verify `injection` preserved `/custom/user-drivers.tar.gz` and `/custom/other.tar.gz`
+    // AND deduplicated `(Fedora.iso, /gfl/ventoy/fedora-kde-45-live-bridge.tar.gz)` to 1 entry!
+    let vjson: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(d.path().join("ventoy/ventoy.json")).unwrap(),
+    )
+    .unwrap();
+    let injs = vjson["injection"].as_array().unwrap();
+    assert_eq!(
+        injs.len(),
+        3,
+        "expected 2 custom + 1 deduplicated GFL bridge: {injs:?}"
+    );
+
+    // 2. Verify `export_offline_cache_to_ventoy` merges `gfl/cache/direct/` across coexisting recipes!
+    let cache1 = d.path().join("stage1");
+    std::fs::create_dir_all(cache1.join("direct")).unwrap();
+    std::fs::write(cache1.join("direct/chrome.deb"), b"!<arch>\nDEB").unwrap();
+    std::fs::write(
+        cache1.join("gfl-cache-manifest.json"),
+        r#"{"schema_version":1,"distro_id":"ubuntu-26.04-lts-desktop","direct_packages":[{"app_id":"chrome","filename":"chrome.deb","sha256":"aa","size_bytes":11}],"flatpak_apps":[],"ostree_refs":[],"total_bytes":11}"#,
+    )
+    .unwrap();
+    gfl_usb::export_offline_cache_to_ventoy(&cache1, d.path()).unwrap();
+
+    let cache2 = d.path().join("stage2");
+    std::fs::create_dir_all(cache2.join("direct")).unwrap();
+    std::fs::write(
+        cache2.join("direct/discord.rpm"),
+        [0xED, 0xAB, 0xEE, 0xDB, 1, 2, 3, 4],
+    )
+    .unwrap();
+    std::fs::write(
+        cache2.join("gfl-cache-manifest.json"),
+        r#"{"schema_version":1,"distro_id":"fedora-kde-45","direct_packages":[{"app_id":"discord","filename":"discord.rpm","sha256":"bb","size_bytes":8}],"flatpak_apps":[],"ostree_refs":[],"total_bytes":8}"#,
+    )
+    .unwrap();
+    gfl_usb::export_offline_cache_to_ventoy(&cache2, d.path()).unwrap();
+
+    assert!(d.path().join("gfl/cache/direct/chrome.deb").is_file());
+    assert!(d.path().join("gfl/cache/direct/discord.rpm").is_file());
+    let merged_cache_mf: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(d.path().join("gfl/cache/gfl-cache-manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        merged_cache_mf["direct_packages"].as_array().unwrap().len(),
+        2,
+        "merged manifest must retain direct installers from both coexisting recipes"
+    );
+
+    // 3. `inspect_ventoy_recipes` surfaces all 3 recipes with `iso_exists_on_drive` accuracy!
+    let recipes = gfl_usb::inspect_ventoy_recipes(d.path()).unwrap();
+    assert_eq!(recipes.len(), 3);
+    let gamer_rec = recipes
+        .iter()
+        .find(|r| r.template_path.contains("gamer-rig"))
+        .unwrap();
+    assert_eq!(gamer_rec.distro_id.as_deref(), Some("fedora-kde-45"));
+    assert_eq!(
+        gamer_rec.safety_mode.as_deref(),
+        Some("interactive_storage")
+    );
+    assert!(gamer_rec.profile_label.contains("gamer@gamer-rig"));
+    assert!(gamer_rec.iso_exists_on_drive);
+    let ubu_rec = recipes
+        .iter()
+        .find(|r| r.distro_id.as_deref() == Some("ubuntu-26.04-lts-desktop"))
+        .unwrap();
+    assert!(!ubu_rec.iso_exists_on_drive);
+
+    // 4. `remove_ventoy_recipe` rejects traversal / non-GFL paths and removes recipes granularly!
+    for bad in [
+        "/gfl/ventoy/../../ventoy/ventoy.json",
+        "/custom/user.ks",
+        "gfl/ventoy/no-leading-slash.ks",
+    ] {
+        assert!(
+            gfl_usb::remove_ventoy_recipe(d.path(), bad).is_err(),
+            "{bad}"
+        );
+    }
+
+    // Remove Fedora recipe #1; Fedora recipe #2 still needs `fedora-kde-45-live-bridge.tar.gz`!
+    let fed1_tpl = recipes
+        .iter()
+        .find(|r| {
+            r.distro_id.as_deref() == Some("fedora-kde-45")
+                && !r.template_path.contains("gamer-rig")
+        })
+        .unwrap()
+        .template_path
+        .clone();
+    assert!(gfl_usb::remove_ventoy_recipe(d.path(), &fed1_tpl).unwrap());
+    assert!(!d.path().join(fed1_tpl.trim_start_matches('/')).exists());
+    assert!(
+        d.path()
+            .join("gfl/ventoy/fedora-kde-45-live-bridge.tar.gz")
+            .exists()
+    );
+
+    // Now remove the LAST Fedora recipe (`gamer-rig`): GoForLinux bridge injection + tar.gz are pruned,
+    // while `/custom/user-drivers.tar.gz` and Ubuntu remain untouched!
+    assert!(gfl_usb::remove_ventoy_recipe(d.path(), &gamer_rec.template_path).unwrap());
+    assert!(
+        !d.path()
+            .join("gfl/ventoy/fedora-kde-45-live-bridge.tar.gz")
+            .exists()
+    );
+    let remaining = gfl_usb::inspect_ventoy_recipes(d.path()).unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0].distro_id.as_deref(),
+        Some("ubuntu-26.04-lts-desktop")
+    );
+
+    // 5. `replace_templates = true` deletes replaced template + `.meta.json` files from disk (zero orphans)!
+    let mut ubu2_intent: UserIntent = serde_json::from_str(
+        &std::fs::read_to_string(root().join("tests/fixtures/ubuntu-global.json")).unwrap(),
+    )
+    .unwrap();
+    ubu2_intent.identity.username = "bob".into();
+    ubu2_intent.identity.hostname = "bob-laptop".into();
+    let p_ubu2 = gfl_adapter::generate_payload(&ubu2_intent, &cat).unwrap();
+    let old_ubu_rel = ubu_rec.template_path.trim_start_matches('/').to_string();
+    let old_ubu_meta = old_ubu_rel.replace(".yaml", ".meta.json");
+    assert!(d.path().join(&old_ubu_rel).exists());
+    assert!(d.path().join(&old_ubu_meta).exists());
+
+    gfl_usb::export_ventoy_bundle_with_mode(&p_ubu2, d.path(), None, true).unwrap();
+    assert!(
+        !d.path().join(&old_ubu_rel).exists() && !d.path().join(&old_ubu_meta).exists(),
+        "replace_templates=true must delete superseded template and .meta.json from disk"
+    );
+}
