@@ -13,9 +13,10 @@
 //!   elevated helper processes never inherit an untrusted `Downloads` working directory, and
 //!   client handles open with `SECURITY_ANONYMOUS` QoS so no local pipe server can impersonate
 //!   the elevated helper's token.
-//! - On Unix, `0700` socket directories reject symlinks and verify the connecting peer UID via
-//!   kernel `SO_PEERCRED` (Linux) / `getpeereid` (macOS), accepting only `root` (`0`) or the
-//!   parent UID (`geteuid()`).
+//! - On Unix, `0700` socket directories reject symlinks, deliver `auth_token` via a `0600`
+//!   `O_NOFOLLOW` file (`auth.tok`) instead of world-readable process `argv`, and verify the
+//!   connecting peer UID via kernel `SO_PEERCRED` (Linux) / `getpeereid` (macOS), accepting
+//!   strictly `root` (`uid == 0`) in production.
 //! - `flash-usb-raw` and `flash-togo-raw` use a client-first authentication handshake
 //!   (`ClientHello`) over a duplex channel: the parent never transmits `auth_token` or job
 //!   secrets (Wi-Fi PSK, proxy credentials, SSH public keys) until the connected client proves
@@ -39,6 +40,9 @@ const MAX_FLASH_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum byte length of the initial `ClientHello` authentication line (`<= 4096` bytes).
 #[cfg(any(windows, unix, test))]
 const MAX_CLIENT_HELLO_BYTES: usize = 4096;
+/// Maximum byte length of a single NDJSON progress/outcome line (`256 KiB`) from `--gfl-helper`.
+#[cfg(any(windows, unix, test))]
+const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -66,6 +70,10 @@ pub struct FlashUsbJob {
     pub max_single_fat32_bytes: Option<u64>,
     #[serde(default)]
     pub offline_cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub expected_iso_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_offline_direct_sha256: std::collections::BTreeMap<String, String>,
 }
 
 /// Verified outcome returned upon completion of raw installer USB flashing.
@@ -95,6 +103,8 @@ pub struct FlashToGoJob {
     pub expected_compressed_sha256: Option<String>,
     #[serde(default)]
     pub offline_cache_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub expected_offline_direct_sha256: std::collections::BTreeMap<String, String>,
 }
 
 /// Verified outcome returned upon completion of `Linux To Go` portable SSD streaming.
@@ -186,6 +196,7 @@ fn parse_validated_stream_line<O: DeserializeOwned>(
 struct ParsedHelperFlags {
     pipe: Option<String>,
     token: Option<String>,
+    token_file: Option<String>,
     disk: Option<String>,
     label: Option<String>,
     allow_fixed_usb: bool,
@@ -215,6 +226,45 @@ pub fn is_valid_elev_pipe_name(s: &str) -> bool {
             .is_some_and(is_valid_hex_128)
 }
 
+pub fn is_valid_elev_token_file_path(s: &str) -> bool {
+    s.strip_prefix("/tmp/gfl-elev-")
+        .and_then(|rest| rest.strip_suffix("/auth.tok"))
+        .is_some_and(is_valid_hex_128)
+}
+
+fn read_elev_token_file(path_str: &str) -> Result<String, &'static str> {
+    if !is_valid_elev_token_file_path(path_str) {
+        return Err("invalid --token-file path");
+    }
+    let p = Path::new(path_str);
+    let parent = p.parent().ok_or("missing token directory")?;
+    let parent_meta =
+        std::fs::symlink_metadata(parent).map_err(|_| "unreadable token directory")?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        return Err("refusing symlinked token directory");
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(p).map_err(|_| "cannot open --token-file")?;
+    let f_meta = f.metadata().map_err(|_| "cannot stat --token-file")?;
+    if !f_meta.file_type().is_file() || f_meta.len() > 128 {
+        return Err("invalid --token-file metadata");
+    }
+    let mut raw = String::new();
+    f.read_to_string(&mut raw)
+        .map_err(|_| "failed reading --token-file")?;
+    let tok = raw.trim().to_string();
+    if !is_valid_hex_128(&tok) {
+        return Err("malformed token in --token-file");
+    }
+    Ok(tok)
+}
+
 fn parse_helper_flags(args: &[String]) -> Result<ParsedHelperFlags, &'static str> {
     let mut out = ParsedHelperFlags::default();
     let mut it = args.iter();
@@ -222,6 +272,9 @@ fn parse_helper_flags(args: &[String]) -> Result<ParsedHelperFlags, &'static str
         match flag.as_str() {
             "--pipe" => out.pipe = Some(it.next().ok_or("missing --pipe value")?.clone()),
             "--token" => out.token = Some(it.next().ok_or("missing --token value")?.clone()),
+            "--token-file" => {
+                out.token_file = Some(it.next().ok_or("missing --token-file value")?.clone())
+            }
             "--disk" => out.disk = Some(it.next().ok_or("missing --disk value")?.clone()),
             "--label" => out.label = Some(it.next().ok_or("missing --label value")?.clone()),
             "--allow-fixed-usb" => out.allow_fixed_usb = true,
@@ -277,8 +330,15 @@ fn connect_unix_helper_socket(sock_path: &Path) -> std::io::Result<std::os::unix
 
 #[cfg(unix)]
 fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
+    verify_unix_peer_uid_expected(stream, 0)
+}
+
+#[cfg(unix)]
+fn verify_unix_peer_uid_expected(
+    stream: &std::os::unix::net::UnixStream,
+    expected_uid: libc::uid_t,
+) -> bool {
     use std::os::fd::AsRawFd;
-    let self_uid = unsafe { libc::geteuid() };
     let fd = stream.as_raw_fd();
 
     #[cfg(target_os = "linux")]
@@ -297,7 +357,7 @@ fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
         if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
             return false;
         }
-        cred.uid == 0 || cred.uid == self_uid
+        cred.uid == expected_uid
     }
 
     #[cfg(target_os = "macos")]
@@ -308,13 +368,13 @@ fn verify_unix_peer_uid(stream: &std::os::unix::net::UnixStream) -> bool {
         if rc != 0 {
             return false;
         }
-        euid == 0 || euid == self_uid
+        euid == expected_uid
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = (fd, self_uid);
-        true
+        let _ = (fd, expected_uid);
+        false
     }
 }
 
@@ -397,20 +457,127 @@ fn benchmark_usb_checked(
         .map_err(|e| e.to_string())
 }
 
+fn open_locked_source_file(path: &Path, label: &str) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `FILE_SHARE_READ` (`0x1`) ONLY — deny concurrent write/delete across UAC TOCTOU window!
+        opts.share_mode(0x0000_0001);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(path).map_err(|e| {
+        format!(
+            "Cannot open {label} `{}` from elevated helper ({e}). If the file is on a mapped network drive, copy it to a local folder first.",
+            path.display()
+        )
+    })?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("Cannot stat {label} `{}` ({e})", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Refusing non-regular {label} path `{}`",
+            path.display()
+        ));
+    }
+    Ok(f)
+}
+
+fn verify_stream_sha256(
+    file: &mut std::fs::File,
+    expected_sha256: &str,
+    label: &str,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let progress_label = format!("Verifying {label} SHA-256");
+    let actual = gfl_usb::sha256_reader_with_progress(file, total, &progress_label, on_progress)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "{label} SHA-256 mismatch in elevated helper (expected {}, got {actual}) — refusing to flash modified cache file",
+            expected_sha256.to_ascii_lowercase()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_pinned_offline_direct_packages(
+    cache_dir: Option<&Path>,
+    expected_direct: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    let Some(dir) = cache_dir else {
+        return Ok(());
+    };
+    if expected_direct.is_empty() {
+        return Ok(());
+    }
+    let direct_dir = dir.join("direct");
+    for (app_id, exp_sha) in expected_direct {
+        let mut matched_any = false;
+        for ext in ["deb", "rpm"] {
+            let candidate = direct_dir.join(format!("{app_id}.{ext}"));
+            if candidate.exists() {
+                let mut f = open_locked_source_file(&candidate, "staged offline installer")?;
+                let actual = gfl_usb::sha256_reader_with_progress(&mut f, 0, app_id, &mut |_| {})
+                    .map_err(|e| e.to_string())?;
+                if !actual.eq_ignore_ascii_case(exp_sha) {
+                    return Err(format!(
+                        "Offline cached package `{app_id}.{ext}` SHA-256 mismatch across elevation boundary (expected {}, got {actual})",
+                        exp_sha.to_ascii_lowercase()
+                    ));
+                }
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            return Err(format!(
+                "Expected staged offline installer for `{app_id}` is missing from `{}`",
+                direct_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn execute_raw_flash_job(
     req: &FlashUsbJob,
     on_progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<FlashUsbOutcome, String> {
-    // Verify `iso_path` is accessible and valid inside the elevated token BEFORE opening or
-    // resetting the physical USB partition table (`IOCTL_DISK_CREATE_DISK` `PARTITION_STYLE_RAW`),
-    // protecting users whose ISO resides on a split-token unlinked per-user SMB mapped drive.
-    std::fs::File::open(&req.iso_path).map_err(|e| {
-        format!(
-            "Cannot open ISO `{}` from elevated helper ({e}). If the ISO is on a mapped network drive, copy it to a local folder first.",
-            req.iso_path.display()
-        )
-    })?;
-    gfl_usb::preflight_iso(&req.iso_path, &req.payload, None).map_err(|e| e.to_string())?;
+    // Hold a write-deny handle on `iso_path` and verify pinned SHA-256 + ISO/GFLCACHE capacity
+    // BEFORE opening or resetting the physical USB partition table (`IOCTL_DISK_CREATE_DISK`).
+    let mut locked_iso = open_locked_source_file(&req.iso_path, "ISO")?;
+    if let Some(ref exp_sha) = req.expected_iso_sha256 {
+        verify_stream_sha256(&mut locked_iso, exp_sha, "ISO", on_progress)?;
+    }
+    verify_pinned_offline_direct_packages(
+        req.offline_cache_dir.as_deref(),
+        &req.expected_offline_direct_sha256,
+    )?;
+
+    let write_opts = gfl_usb::UsbWriteOptions {
+        max_single_fat32_bytes: req.max_single_fat32_bytes,
+        force_layout: None,
+        iso9660_max_extent_bytes: None,
+        offline_cache_dir: req.offline_cache_dir.clone(),
+    };
+    gfl_usb::preflight_iso_with_options(
+        &req.iso_path,
+        &req.payload,
+        req.expected_size,
+        &write_opts,
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut raw = native_disk_service()
         .open_raw_usb_verified(
@@ -427,25 +594,22 @@ fn execute_raw_flash_job(
         raw.sector_align,
         &req.iso_path,
         &req.payload,
-        gfl_usb::UsbWriteOptions {
-            max_single_fat32_bytes: req.max_single_fat32_bytes,
-            force_layout: None,
-            iso9660_max_extent_bytes: None,
-            offline_cache_dir: req.offline_cache_dir.clone(),
-        },
+        write_opts,
         on_progress,
     )
     .map_err(|e| e.to_string())?;
+    drop(locked_iso);
 
     // REL-01: Post-flash Primary & Backup GPT CRC-32 + `/gfl/flash-manifest.json` cryptographic
-    // verification before releasing the physical USB lock.
+    // verification using explicit physical `raw.sector_align` before releasing the USB lock.
     on_progress(WriteProgress {
         bytes_done: report.bytes_written,
         bytes_total: report.bytes_written,
         current: "Verifying flashed GPT & SHA-256 manifest".to_string(),
     });
     let verify_report =
-        gfl_usb::verify_usb_image(&mut raw.file, raw.size_bytes).map_err(|e| e.to_string())?;
+        gfl_usb::verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align)
+            .map_err(|e| e.to_string())?;
     raw.finish().map_err(|e| e.to_string())?;
     Ok(FlashUsbOutcome {
         disk_id,
@@ -462,14 +626,29 @@ fn execute_raw_togo_job(
     req: &FlashToGoJob,
     on_progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<FlashToGoOutcome, String> {
-    // Verify `image_path` is readable inside the elevated token BEFORE opening or overwriting
-    // raw sectors on the target USB SSD.
-    std::fs::File::open(&req.image_path).map_err(|e| {
-        format!(
-            "Cannot open Linux To Go image `{}` from elevated helper ({e}). If the image is on a mapped network drive, copy it to a local folder first.",
-            req.image_path.display()
-        )
-    })?;
+    // Hold a write-deny handle on `image_path` and run non-destructive SHA-256 + GPT + ESP
+    // `/EFI/BOOT/BOOTX64.EFI` + capacity pre-flight BEFORE opening or overwriting raw sectors on
+    // the target USB SSD!
+    let locked_image = open_locked_source_file(&req.image_path, "Linux To Go image")?;
+    verify_pinned_offline_direct_packages(
+        req.offline_cache_dir.as_deref(),
+        &req.expected_offline_direct_sha256,
+    )?;
+
+    let togo_opts = ToGoWriteOptions {
+        expected_compressed_sha256: req.expected_compressed_sha256.clone(),
+        offline_cache_dir: req.offline_cache_dir.clone(),
+        ..ToGoWriteOptions::default()
+    };
+    gfl_usb::preflight_linux_togo_image(
+        &req.image_path,
+        &req.seed_files,
+        &togo_opts,
+        req.expected_size,
+        None,
+        on_progress,
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut raw = native_disk_service()
         .open_raw_usb_verified(
@@ -486,13 +665,24 @@ fn execute_raw_togo_job(
         raw.sector_align,
         &req.image_path,
         &req.seed_files,
-        ToGoWriteOptions {
-            expected_compressed_sha256: req.expected_compressed_sha256.clone(),
-            offline_cache_dir: req.offline_cache_dir.clone(),
-            ..ToGoWriteOptions::default()
-        },
+        togo_opts,
         None,
         on_progress,
+    )
+    .map_err(|e| e.to_string())?;
+    drop(locked_image);
+
+    on_progress(WriteProgress {
+        bytes_done: report.raw_image_bytes,
+        bytes_total: report.raw_image_bytes.max(1),
+        current: "Verifying relocated Linux To Go GPT, ESP & GFLSEED".to_string(),
+    });
+    gfl_usb::verify_linux_togo_device(
+        &mut raw.file,
+        raw.size_bytes,
+        raw.sector_align,
+        &req.seed_files,
+        report.has_offline_cache,
     )
     .map_err(|e| e.to_string())?;
     raw.finish().map_err(|e| e.to_string())?;
@@ -685,9 +875,15 @@ fn run_helper_cli(args: &[String]) -> i32 {
     let Some(pipe_str) = flags.pipe.as_deref() else {
         return 2;
     };
-    let Some(token) = flags.token.as_deref() else {
-        return 2;
+    let resolved_token = match (&flags.token, &flags.token_file) {
+        (Some(t), None) => t.clone(),
+        (None, Some(tf)) => match read_elev_token_file(tf) {
+            Ok(t) => t,
+            Err(_) => return 2,
+        },
+        _ => return 2,
     };
+    let token = resolved_token.as_str();
     if !is_valid_elev_pipe_name(pipe_str) || !is_valid_hex_128(token) {
         return 2;
     }
@@ -1519,7 +1715,6 @@ where
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
     const PIPE_BUF_BYTES: u32 = 64 * 1024;
-    const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
     const MAX_PIPE_AUTH_ATTEMPTS: usize = 8;
     const FLASH_TIMEOUT: Duration = Duration::from_millis(1_800_000); // 30 minutes
 
@@ -1940,13 +2135,14 @@ fn is_unix_root() -> bool {
 struct UnixElevSocketGuard {
     dir_path: PathBuf,
     sock_path: PathBuf,
+    tok_path: PathBuf,
     listener: std::os::unix::net::UnixListener,
 }
 
 #[cfg(unix)]
 impl UnixElevSocketGuard {
     fn create_fresh() -> Result<(Self, String), String> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
         let mut pipe_rand = [0u8; 16];
         let mut tok_rand = [0u8; 16];
@@ -1966,10 +2162,28 @@ impl UnixElevSocketGuard {
                 )
             })?;
 
+        let tok_path = dir_path.join("auth.tok");
+        let write_tok_res = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tok_path)
+            .and_then(|mut f| {
+                f.write_all(token.as_bytes())?;
+                f.flush()
+            });
+        if let Err(e) = write_tok_res {
+            let _ = std::fs::remove_file(&tok_path);
+            let _ = std::fs::remove_dir(&dir_path);
+            return Err(format!("failed to stage 0600 elevation token file: {e}"));
+        }
+
         let sock_path = dir_path.join("ipc.sock");
         let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
             Ok(l) => l,
             Err(e) => {
+                let _ = std::fs::remove_file(&tok_path);
                 let _ = std::fs::remove_dir(&dir_path);
                 return Err(format!("failed to bind Unix elevation socket: {e}"));
             }
@@ -1983,6 +2197,7 @@ impl UnixElevSocketGuard {
             Self {
                 dir_path,
                 sock_path,
+                tok_path,
                 listener,
             },
             token,
@@ -1993,6 +2208,8 @@ impl UnixElevSocketGuard {
 #[cfg(unix)]
 impl Drop for UnixElevSocketGuard {
     fn drop(&mut self) {
+        let _ = std::fs::write(&self.tok_path, [0u8; 32]);
+        let _ = std::fs::remove_file(&self.tok_path);
         let _ = std::fs::remove_file(&self.sock_path);
         let _ = std::fs::remove_dir(&self.dir_path);
     }
@@ -2065,11 +2282,17 @@ fn invoke_unix_elevated_helper<T: serde::de::DeserializeOwned>(
         .ok_or_else(|| "invalid socket path".to_string())?
         .to_string();
 
+    let tok_str = guard
+        .tok_path
+        .to_str()
+        .ok_or_else(|| "invalid token file path".to_string())?
+        .to_string();
+
     let mut helper_args = base_args.to_vec();
     helper_args.push("--pipe".into());
     helper_args.push(sock_str);
-    helper_args.push("--token".into());
-    helper_args.push(token.clone());
+    helper_args.push("--token-file".into());
+    helper_args.push(tok_str);
 
     let mut child = spawn_unix_elevated_child(&helper_args)?;
     let deadline = Instant::now() + Duration::from_secs(300);
@@ -2162,13 +2385,29 @@ where
     J: Serialize + Clone,
     O: DeserializeOwned,
 {
+    serve_unix_stream_handshake_once_for_uid(guard, token, req, aborted, 0, on_progress)
+}
+
+#[cfg(unix)]
+fn serve_unix_stream_handshake_once_for_uid<J, O>(
+    guard: &UnixElevSocketGuard,
+    token: &str,
+    req: &J,
+    aborted: &std::sync::atomic::AtomicBool,
+    expected_peer_uid: libc::uid_t,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<Option<Result<O, String>>, String>
+where
+    J: Serialize + Clone,
+    O: DeserializeOwned,
+{
     use std::sync::atomic::Ordering;
 
     let deadline = Instant::now() + Duration::from_secs(1800);
     while !aborted.load(Ordering::SeqCst) && Instant::now() < deadline {
         match guard.listener.accept() {
             Ok((mut stream, _)) => {
-                if !verify_unix_peer_uid(&stream) {
+                if !verify_unix_peer_uid_expected(&stream, expected_peer_uid) {
                     continue;
                 }
                 let _ = stream.set_nonblocking(false);
@@ -2208,16 +2447,22 @@ where
                     .and_then(|_| stream.flush())
                     .map_err(|e| format!("failed to send flash job to elevated helper: {e}"))?;
 
-                let mut line = String::new();
+                let mut line_buf = Vec::with_capacity(1024);
                 loop {
-                    line.clear();
-                    let n = reader
-                        .read_line(&mut line)
+                    line_buf.clear();
+                    let n = (&mut reader)
+                        .take((MAX_STREAM_LINE_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut line_buf)
                         .map_err(|e| format!("lost connection to elevated flash helper: {e}"))?;
                     if n == 0 {
                         return Ok(None);
                     }
-                    match parse_validated_stream_line::<O>(&line, token)? {
+                    if line_buf.len() > MAX_STREAM_LINE_BYTES {
+                        return Err("Elevated helper stream line exceeded 256 KiB cap".into());
+                    }
+                    let line = std::str::from_utf8(&line_buf)
+                        .map_err(|_| "Elevated helper emitted non-UTF-8 stream line".to_string())?;
+                    match parse_validated_stream_line::<O>(line, token)? {
                         ValidatedStreamEvent::Progress(wp) => on_progress(wp),
                         ValidatedStreamEvent::Outcome(res) => return Ok(Some(res)),
                     }
@@ -2253,12 +2498,18 @@ where
         .ok_or_else(|| "invalid socket path".to_string())?
         .to_string();
 
+    let tok_str = guard
+        .tok_path
+        .to_str()
+        .ok_or_else(|| "invalid token file path".to_string())?
+        .to_string();
+
     let helper_args = vec![
         subcmd.to_string(),
         "--pipe".to_string(),
         sock_str,
-        "--token".to_string(),
-        token.clone(),
+        "--token-file".to_string(),
+        tok_str,
     ];
 
     let mut child = spawn_unix_elevated_child(&helper_args)?;
@@ -2504,6 +2755,8 @@ mod tests {
             expected_serial: None,
             max_single_fat32_bytes: None,
             offline_cache_dir: None,
+            expected_iso_sha256: None,
+            expected_offline_direct_sha256: Default::default(),
         };
         let err = execute_raw_flash_job(&job, &mut |_| {}).unwrap_err();
         assert!(
@@ -2520,6 +2773,7 @@ mod tests {
             expected_serial: None,
             expected_compressed_sha256: None,
             offline_cache_dir: None,
+            expected_offline_direct_sha256: Default::default(),
         };
         let togo_err = execute_raw_togo_job(&togo_job, &mut |_| {}).unwrap_err();
         assert!(
@@ -2661,14 +2915,27 @@ mod tests {
             expected_serial: None,
             max_single_fat32_bytes: None,
             offline_cache_dir: None,
+            expected_iso_sha256: None,
+            expected_offline_direct_sha256: Default::default(),
         };
+
+        let self_uid = unsafe { libc::geteuid() };
+        let tok_from_file = read_elev_token_file(guard.tok_path.to_str().unwrap())
+            .expect("0600 auth.tok inside 0700 socket dir must parse cleanly");
+        assert_eq!(tok_from_file, token);
 
         let tok_for_client = token.clone();
         let sock_for_client = sock_path.clone();
         let client_thread = std::thread::spawn(move || {
             {
                 let mut rogue = std::os::unix::net::UnixStream::connect(&sock_for_client).unwrap();
-                assert!(verify_unix_peer_uid(&rogue));
+                if self_uid != 0 {
+                    assert!(
+                        !verify_unix_peer_uid(&rogue),
+                        "production verify_unix_peer_uid MUST reject non-root same-UID peers!"
+                    );
+                }
+                assert!(verify_unix_peer_uid_expected(&rogue, self_uid));
                 rogue
                     .write_all(br#"{"token":"00000000000000000000000000000000"}"#)
                     .and_then(|_| rogue.write_all(b"\n"))
@@ -2686,11 +2953,12 @@ mod tests {
         });
 
         let aborted = AtomicBool::new(false);
-        let outcome = serve_unix_stream_handshake_once::<FlashUsbJob, FlashUsbOutcome>(
+        let outcome = serve_unix_stream_handshake_once_for_uid::<FlashUsbJob, FlashUsbOutcome>(
             &guard,
             &token,
             &dummy_job,
             &aborted,
+            self_uid,
             &mut |_| {},
         )
         .unwrap()
@@ -2717,18 +2985,21 @@ mod tests {
             expected_serial: None,
             expected_compressed_sha256: None,
             offline_cache_dir: None,
+            expected_offline_direct_sha256: Default::default(),
         };
         let tok2 = togo_token.clone();
         let togo_client = std::thread::spawn(move || run_flash_togo_raw_helper(&togo_sock, &tok2));
-        let togo_outcome = serve_unix_stream_handshake_once::<FlashToGoJob, FlashToGoOutcome>(
-            &togo_guard,
-            &togo_token,
-            &togo_job,
-            &aborted,
-            &mut |_| {},
-        )
-        .unwrap()
-        .expect("expected authenticated To-Go helper outcome");
+        let togo_outcome =
+            serve_unix_stream_handshake_once_for_uid::<FlashToGoJob, FlashToGoOutcome>(
+                &togo_guard,
+                &togo_token,
+                &togo_job,
+                &aborted,
+                self_uid,
+                &mut |_| {},
+            )
+            .unwrap()
+            .expect("expected authenticated To-Go helper outcome");
         assert!(
             togo_outcome
                 .unwrap_err()
