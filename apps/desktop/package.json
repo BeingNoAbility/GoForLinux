@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "npm --prefix web run dev",
     "build": "npm --prefix web run build",
+    "build:desktop": "npm --prefix web run build:desktop",
+    "build:web": "npm --prefix web run build:web",
     "tauri": "tauri"
   },
   "devDependencies": {

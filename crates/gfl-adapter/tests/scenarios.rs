@@ -9,7 +9,7 @@ use std::process::Command;
 
 use flate2::read::GzDecoder;
 use gfl_adapter::context::GFL_AGENT_BIN;
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use gfl_adapter::context::{GFL_AGENT_PATH, PLAN_META_PATH, PLAN_SECRETS_PATH};
 use gfl_adapter::fedora::{
     ANACONDA_LIVE_DEFAULTS_KS, KS_SAFE, KS_WIPE, UPDATES_SAFE, UPDATES_WIPE,
