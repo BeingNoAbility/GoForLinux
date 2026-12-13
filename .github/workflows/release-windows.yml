@@ -1,69 +1,134 @@
-name: Release Windows Desktop
+name: Release Multi-Platform Desktop & CLI
 
 on:
   push:
+    branches:
+      - main
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release-windows:
-    name: Build Windows NSIS/MSI Installers & Portable Binaries
+  check-release-needed:
+    name: Check Version Alignment & Release Gate
     if: >-
       github.event_name == 'workflow_dispatch' ||
       github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      should_release: ${{ steps.gate.outputs.should_release }}
+      version: ${{ steps.gate.outputs.version }}
+      tag_name: ${{ steps.gate.outputs.tag_name }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Prune merged historical branches on main
         if: ${{ github.ref == 'refs/heads/main' }}
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $false
-          $openHeads = @(gh api "repos/$env:REPO/pulls?state=open&per_page=100" --jq '.[].head.ref')
-          $branches = @(gh api --paginate "repos/$env:REPO/branches?per_page=100" --jq '.[].name')
-          foreach ($b in $branches) {
-            if ([string]::IsNullOrWhiteSpace($b) -or $b -eq "main") { continue }
-            if ($b -notmatch '^(feat|sync|release|fix)/') { continue }
-            if ($openHeads -contains $b) { continue }
-            Write-Host "Pruning merged historical branch: $b"
-            cmd /c "gh api -X DELETE repos/$env:REPO/git/refs/heads/$b >nul 2>&1"
-          }
+          set -euo pipefail
+          OPEN_HEADS="$(gh api "repos/${REPO}/pulls?state=open&per_page=100" --jq '.[].head.ref' || true)"
+          BRANCHES="$(gh api --paginate "repos/${REPO}/branches?per_page=100" --jq '.[].name' || true)"
+          while IFS= read -r b; do
+            [[ -z "$b" || "$b" == "main" ]] && continue
+            [[ "$b" =~ ^(feat|sync|release|fix)/ ]] || continue
+            if grep -Fxq "$b" <<<"$OPEN_HEADS"; then
+              continue
+            fi
+            echo "Pruning merged historical branch: $b"
+            gh api -X DELETE "repos/${REPO}/git/refs/heads/${b}" >/dev/null 2>&1 || true
+          done <<<"$BRANCHES"
 
-      - name: Verify release tag matches Cargo.toml version
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
-        shell: pwsh
+      - name: Verify Cargo/Tauri versions and decide whether 3-OS release build is needed
+        id: gate
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          FULL_REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $true
-          $rootToml = Get-Content -Raw "Cargo.toml"
-          if ($rootToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not parse workspace version from Cargo.toml"
-          }
-          $cargoVer = $Matches[1]
-          $tauriToml = Get-Content -Raw "apps/desktop/src-tauri/Cargo.toml"
-          if ($tauriToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not parse package version from apps/desktop/src-tauri/Cargo.toml"
-          }
-          $tauriVer = $Matches[1]
-          if ($cargoVer -ne $tauriVer) {
-            throw "Version mismatch: Cargo.toml ($cargoVer) != apps/desktop/src-tauri/Cargo.toml ($tauriVer)"
-          }
-          $expectedTag = "v$cargoVer"
-          if ($env:TAG_NAME -ne $expectedTag) {
-            throw "Git tag '$($env:TAG_NAME)' does not match Cargo.toml version '$expectedTag'"
-          }
-          Write-Host "Verified release tag $($env:TAG_NAME) matches Cargo.toml version $cargoVer"
+          set -euo pipefail
+          VER="$(python3 - << 'PY'
+          import json, pathlib, re, sys
+
+          root_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m_root = re.search(r'(?m)^version\s*=\s*"([^"]+)"', root_toml)
+          if not m_root:
+              sys.exit("Could not parse workspace version from Cargo.toml")
+          cargo_ver = m_root.group(1)
+
+          tauri_toml = pathlib.Path("apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8")
+          m_tauri = re.search(r'(?m)^version\s*=\s*"([^"]+)"', tauri_toml)
+          if not m_tauri:
+              sys.exit("Could not parse version from apps/desktop/src-tauri/Cargo.toml")
+          tauri_cargo_ver = m_tauri.group(1)
+
+          tauri_conf = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+          tauri_conf_ver = tauri_conf.get("version", "")
+
+          if not (cargo_ver == tauri_cargo_ver == tauri_conf_ver):
+              sys.exit(
+                  f"Version mismatch: Cargo.toml={cargo_ver}, "
+                  f"src-tauri/Cargo.toml={tauri_cargo_ver}, tauri.conf.json={tauri_conf_ver}"
+              )
+          print(cargo_ver)
+          PY
+          )"
+
+          EXPECTED_TAG="v${VER}"
+          if [[ "$FULL_REF" == refs/tags/v* ]]; then
+            if [[ "$REF_NAME" != "$EXPECTED_TAG" ]]; then
+              echo "::error::Git tag '$REF_NAME' does not match workspace version '$EXPECTED_TAG'"
+              exit 1
+            fi
+            TAG_NAME="$REF_NAME"
+          else
+            TAG_NAME="$EXPECTED_TAG"
+          fi
+
+          RELEASE_EXISTS="false"
+          if gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            RELEASE_EXISTS="true"
+          fi
+
+          SHOULD_RELEASE="false"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" || "$FULL_REF" == refs/tags/v* ]]; then
+            SHOULD_RELEASE="true"
+          elif [[ "$FULL_REF" == "refs/heads/main" && "$RELEASE_EXISTS" == "false" ]]; then
+            SHOULD_RELEASE="true"
+          else
+            echo "GitHub Release ${TAG_NAME} already exists; skipping 3-OS installer rebuild on routine main commit."
+          fi
+
+          {
+            echo "version=${VER}"
+            echo "tag_name=${TAG_NAME}"
+            echo "should_release=${SHOULD_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Gate decision: version=${VER}, tag_name=${TAG_NAME}, release_exists=${RELEASE_EXISTS}, should_release=${SHOULD_RELEASE}"
+
+  build-windows-x64:
+    name: Build Windows x64 (NSIS, MSI, Portable & CLI)
+    needs: check-release-needed
+    if: needs.check-release-needed.outputs.should_release == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -164,7 +229,6 @@ jobs:
 
           "GFL_SIGN_HELPER=$helper" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-          # Sign standalone CLI before packaging; Tauri hook signs desktop exe + NSIS/MSI bundles during build.
           & pwsh -NoProfile -File $helper -FilePath "target/release/gfl.exe"
           if ($LASTEXITCODE -ne 0) { throw "CLI signing helper exited with code $LASTEXITCODE" }
 
@@ -186,114 +250,383 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           if ($env:GFL_SIGN_OVERRIDE_PATH) {
-            npx --no-install tauri build --config "$env:GFL_SIGN_OVERRIDE_PATH"
+            npx --no-install tauri build --bundles nsis,msi --config "$env:GFL_SIGN_OVERRIDE_PATH"
           } else {
-            npx --no-install tauri build
+            npx --no-install tauri build --bundles nsis,msi
           }
           if ($LASTEXITCODE -ne 0) {
             throw "tauri build failed with exit code $LASTEXITCODE"
           }
 
-      - name: Stage portable desktop executable & generate SHA256SUMS.txt
+      - name: Stage Windows release assets & stable aliases
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $desktopExe = "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe"
-          $portableExe = "apps/desktop/src-tauri/target/release/GoForLinux-portable-x64.exe"
-          Copy-Item -Path $desktopExe -Destination $portableExe -Force
+          New-Item -ItemType Directory -Force -Path "dist-release" | Out-Null
 
           $nsisFiles = @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*.exe")
           $msiFiles  = @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/msi/*.msi")
           if ($nsisFiles.Count -eq 0) { throw "Expected NSIS .exe installer bundle was not produced" }
           if ($msiFiles.Count -eq 0)  { throw "Expected MSI .msi installer bundle was not produced" }
 
-          $targets = @(
-            (Get-Item "target/release/gfl.exe"),
-            (Get-Item $portableExe)
-          ) + $nsisFiles + $msiFiles
-
-          $lines = foreach ($file in $targets) {
-            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($file.Name)"
+          foreach ($f in $nsisFiles) {
+            Copy-Item -Path $f.FullName -Destination (Join-Path "dist-release" $f.Name) -Force
           }
-          $lines | Set-Content -Path "SHA256SUMS.txt" -Encoding ASCII
-          Get-Content "SHA256SUMS.txt"
+          Copy-Item -Path $nsisFiles[0].FullName -Destination "dist-release/GoForLinux-setup-x64.exe" -Force
 
-      - name: Publish GitHub Release with installers, portable binary, CLI & SHA256SUMS.txt
-        if: ${{ startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main' }}
-        shell: pwsh
+          foreach ($f in $msiFiles) {
+            Copy-Item -Path $f.FullName -Destination (Join-Path "dist-release" $f.Name) -Force
+          }
+          Copy-Item -Path $msiFiles[0].FullName -Destination "dist-release/GoForLinux-x64.msi" -Force
+
+          Copy-Item -Path "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe" `
+            -Destination "dist-release/GoForLinux-portable-x64.exe" -Force
+          Copy-Item -Path "target/release/gfl.exe" `
+            -Destination "dist-release/gfl.exe" -Force
+
+          Get-ChildItem "dist-release" | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows x64 release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-linux-x64:
+    name: Build Linux x86_64 (.deb, .rpm, Portable & CLI)
+    needs: check-release-needed
+    if: needs.check-release-needed.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Linux WebKitGTK & DEB/RPM packaging libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libxdo-dev libssl-dev pkg-config patchelf rpm file
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install Tauri v2 CLI wrapper
+        working-directory: apps/desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop/web
+        run: npm install --no-audit --no-fund
+
+      - name: Materialize Tauri bundle icons
+        working-directory: apps/desktop
+        run: node scripts/ensure-icons.mjs
+
+      - name: Build standalone headless CLI (`gfl-linux-x86_64`)
+        run: cargo build --release -p gfl-cli
+
+      - name: Build Tauri v2 Linux .deb & .rpm packages
+        working-directory: apps/desktop
+        run: npx --no-install tauri build --bundles deb,rpm
+
+      - name: Stage Linux release assets & stable aliases
+        env:
+          VER: ${{ needs.check-release-needed.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+
+          shopt -s nullglob
+          DEB_FILES=(apps/desktop/src-tauri/target/release/bundle/deb/*.deb)
+          RPM_FILES=(apps/desktop/src-tauri/target/release/bundle/rpm/*.rpm)
+          if (( ${#DEB_FILES[@]} == 0 )); then
+            echo "::error::Expected Linux .deb package was not produced"
+            exit 1
+          fi
+          if (( ${#RPM_FILES[@]} == 0 )); then
+            echo "::error::Expected Linux .rpm package was not produced"
+            exit 1
+          fi
+
+          DEB_SRC="${DEB_FILES[0]}"
+          DEB_BASE="$(basename "$DEB_SRC")"
+          if [[ "$DEB_BASE" == GoForLinux_*_amd64.deb ]]; then
+            cp -f "$DEB_SRC" "dist-release/${DEB_BASE}"
+          else
+            cp -f "$DEB_SRC" "dist-release/GoForLinux_${VER}_amd64.deb"
+          fi
+          cp -f "$DEB_SRC" "dist-release/GoForLinux-linux-amd64.deb"
+
+          RPM_SRC="${RPM_FILES[0]}"
+          RPM_BASE="$(basename "$RPM_SRC")"
+          if [[ "$RPM_BASE" == GoForLinux-*.x86_64.rpm ]]; then
+            cp -f "$RPM_SRC" "dist-release/${RPM_BASE}"
+          else
+            cp -f "$RPM_SRC" "dist-release/GoForLinux-${VER}-1.x86_64.rpm"
+          fi
+          cp -f "$RPM_SRC" "dist-release/GoForLinux-linux-x86_64.rpm"
+
+          install -m 0755 "apps/desktop/src-tauri/target/release/goforlinux-desktop" \
+            "dist-release/GoForLinux-portable-linux-x86_64"
+          install -m 0755 "target/release/gfl" \
+            "dist-release/gfl-linux-x86_64"
+
+          ls -lh dist-release
+
+      - name: Upload Linux x86_64 release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-linux-x64
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-macos-arm64:
+    name: Build macOS Apple Silicon (.dmg, .app.tar.gz & CLI)
+    needs: check-release-needed
+    if: needs.check-release-needed.outputs.should_release == 'true'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Install Tauri v2 CLI wrapper
+        working-directory: apps/desktop
+        run: npm install --no-audit --no-fund
+
+      - name: Install frontend dependencies
+        working-directory: apps/desktop/web
+        run: npm install --no-audit --no-fund
+
+      - name: Materialize Tauri bundle icons (`icon.icns`)
+        working-directory: apps/desktop
+        run: node scripts/ensure-icons.mjs
+
+      - name: Build standalone headless CLI (`gfl-macos-arm64`)
+        run: cargo build --release -p gfl-cli
+
+      - name: Build Tauri v2 macOS .dmg & .app bundles
+        working-directory: apps/desktop
+        run: npx --no-install tauri build --bundles dmg,app
+
+      - name: Ad-hoc sign community bundles & stage macOS release assets
+        env:
+          VER: ${{ needs.check-release-needed.outputs.version }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+
+          APP_BUNDLE="apps/desktop/src-tauri/target/release/bundle/macos/GoForLinux.app"
+          if [[ ! -d "$APP_BUNDLE" ]]; then
+            echo "::error::Expected macOS GoForLinux.app bundle was not produced"
+            exit 1
+          fi
+
+          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            codesign --force --deep --sign - "$APP_BUNDLE"
+            codesign --force --sign - "target/release/gfl"
+          fi
+
+          tar -czf "dist-release/GoForLinux_${VER}_aarch64.app.tar.gz" \
+            -C "apps/desktop/src-tauri/target/release/bundle/macos" "GoForLinux.app"
+
+          shopt -s nullglob
+          DMG_FILES=(apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg)
+          if (( ${#DMG_FILES[@]} == 0 )); then
+            echo "::error::Expected macOS .dmg disk image was not produced"
+            exit 1
+          fi
+          DMG_SRC="${DMG_FILES[0]}"
+          DMG_BASE="$(basename "$DMG_SRC")"
+          if [[ "$DMG_BASE" == GoForLinux_*_aarch64.dmg ]]; then
+            cp -f "$DMG_SRC" "dist-release/${DMG_BASE}"
+          else
+            cp -f "$DMG_SRC" "dist-release/GoForLinux_${VER}_aarch64.dmg"
+          fi
+          cp -f "$DMG_SRC" "dist-release/GoForLinux-macos-arm64.dmg"
+
+          install -m 0755 "target/release/gfl" "dist-release/gfl-macos-arm64"
+          ls -lh dist-release
+
+      - name: Upload macOS arm64 release bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-macos-arm64
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Fan-In Checksums, SLSA Provenance & Atomic GitHub Release
+    needs:
+      - check-release-needed
+      - build-windows-x64
+      - build-linux-x64
+      - build-macos-arm64
+    if: needs.check-release-needed.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download Windows x64 artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-windows-x64
+          path: release-assets
+
+      - name: Download Linux x86_64 artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-linux-x64
+          path: release-assets
+
+      - name: Download macOS arm64 artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-macos-arm64
+          path: release-assets
+
+      - name: Verify all 3-OS release bundles & generate unified sorted SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          chmod +x \
+            release-assets/GoForLinux-portable-linux-x86_64 \
+            release-assets/gfl-linux-x86_64 \
+            release-assets/gfl-macos-arm64
+
+          REQUIRED_FILES=(
+            "GoForLinux-setup-x64.exe"
+            "GoForLinux-portable-x64.exe"
+            "GoForLinux-x64.msi"
+            "gfl.exe"
+            "GoForLinux-linux-amd64.deb"
+            "GoForLinux-linux-x86_64.rpm"
+            "GoForLinux-portable-linux-x86_64"
+            "gfl-linux-x86_64"
+            "GoForLinux-macos-arm64.dmg"
+            "gfl-macos-arm64"
+          )
+          for req in "${REQUIRED_FILES[@]}"; do
+            if [[ ! -s "release-assets/${req}" ]]; then
+              echo "::error::Missing or empty required release asset: release-assets/${req}"
+              exit 1
+            fi
+          done
+
+          shopt -s nullglob
+          for glob_pat in \
+            "release-assets/GoForLinux_*_x64-setup.exe" \
+            "release-assets/GoForLinux_*_x64_en-US.msi" \
+            "release-assets/GoForLinux_*_amd64.deb" \
+            "release-assets/GoForLinux-*.x86_64.rpm" \
+            "release-assets/GoForLinux_*_aarch64.dmg" \
+            "release-assets/GoForLinux_*_aarch64.app.tar.gz"
+          do
+            matches=( $glob_pat )
+            if (( ${#matches[@]} == 0 )) || [[ ! -s "${matches[0]}" ]]; then
+              echo "::error::Missing or empty versioned release bundle matching: ${glob_pat}"
+              exit 1
+            fi
+          done
+
+          (
+            cd release-assets
+            find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -printf '%f\n' \
+              | LC_ALL=C sort \
+              | xargs sha256sum > SHA256SUMS.txt
+            echo "=== Unified Sorted SHA256SUMS.txt ==="
+            cat SHA256SUMS.txt
+          )
+
+      - name: Attest SLSA Build Provenance for all release binaries
+        uses: actions/attest-build-provenance@v2
+        continue-on-error: true
+        with:
+          subject-path: "release-assets/*"
+
+      - name: Atomically publish multi-platform GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          FULL_REF: ${{ github.ref }}
-          REF_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ needs.check-release-needed.outputs.tag_name }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          $ErrorActionPreference = "Stop"
-          $PSNativeCommandUseErrorActionPreference = $false
-          $isTagPush = $env:FULL_REF.StartsWith("refs/tags/v")
-          if ($isTagPush) {
-            $tagName = $env:REF_NAME
-          } else {
-            $rootToml = Get-Content -Raw "Cargo.toml"
-            if ($rootToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-              throw "Could not parse workspace version from Cargo.toml"
-            }
-            $tagName = "v$($Matches[1])"
-          }
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat <<'EOF' > "$NOTES_FILE"
+          ## Which File Should I Download? / 下载文件选哪一个？
 
-          cmd /c "gh release view $tagName --repo $env:REPO >nul 2>&1"
-          $releaseExists = ($LASTEXITCODE -eq 0)
+          ### Windows 10 / 11 (x64)
+          - **`GoForLinux-setup-x64.exe` / `GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数 Windows 用户)** — Graphical Windows 10/11 desktop wizard + registers `goforlinux://` 1-click recipe links from the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/). / 图形化桌面装机向导，支持从在线配方工坊一键唤醒导入装机配方。
+          - **`GoForLinux-portable-x64.exe` (Portable GUI / 免安装单文件版)** — Zero-install graphical desktop wizard (paste `#r=` recipe links directly after launch). / 双击即用的免安装图形客户端，支持剪贴板一键粘贴 `#r=` 配方。
+          - **`GoForLinux-x64.msi` / `GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package.
+          - **`gfl.exe` (Headless CLI Only / 仅限终端命令行)** — Command-line automation tool for PowerShell / lab deployment.
 
-          if ((-not $isTagPush) -and $releaseExists) {
-            Write-Host "GitHub Release $tagName already exists; skipping automatic release cut on main push."
-            exit 0
-          }
+          ### macOS Apple Silicon (M1 / M2 / M3 / M4 `arm64`)
+          - **`GoForLinux-macos-arm64.dmg` / `GoForLinux_*_aarch64.dmg` (Recommended / 推荐 Mac 用户)** — Graphical macOS desktop wizard for flashing pre-configured **x86_64 UEFI Linux USB installers** & **Linux To Go** drives for Intel/AMD PCs. / 适用于 Apple Silicon Mac 的图形化制盘向导，刷入的 U 盘可直接原生引导任意 Intel/AMD (x86_64) 电脑。
+          - **`GoForLinux_*_aarch64.app.tar.gz`** — Portable `.app` bundle archive.
+          - **`gfl-macos-arm64`** — Standalone macOS `arm64` headless CLI binary.
 
-          $assets = @(
-            (Get-Item "target/release/gfl.exe").FullName,
-            (Get-Item "apps/desktop/src-tauri/target/release/GoForLinux-portable-x64.exe").FullName,
-            (Get-Item "SHA256SUMS.txt").FullName
-          ) + @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/nsis/*.exe" | ForEach-Object { $_.FullName }) `
-            + @(Get-ChildItem "apps/desktop/src-tauri/target/release/bundle/msi/*.msi" | ForEach-Object { $_.FullName })
+          ### Linux (`x86_64` / `amd64`)
+          - **`GoForLinux-linux-amd64.deb` / `GoForLinux_*_amd64.deb` (Ubuntu / Debian / Linux Mint)** — Install via `sudo apt install ./GoForLinux-linux-amd64.deb` (uses Polkit `UDisks2` authorization for unprivileged USB flashing).
+          - **`GoForLinux-linux-x86_64.rpm` / `GoForLinux-*.x86_64.rpm` (Fedora / RHEL / openSUSE)** — Install via `sudo dnf install ./GoForLinux-linux-x86_64.rpm`.
+          - **`GoForLinux-portable-linux-x86_64` & `gfl-linux-x86_64`** — Standalone desktop GUI and headless CLI binaries.
 
-          $tempDir = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-          $notesFile = Join-Path $tempDir "release-notes.md"
-          $notesLines = @(
-            '## Which File Should I Download? / 下载文件选哪一个？',
-            '',
-            '- **`GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数个人用户)** — Graphical Windows 10/11 desktop wizard + registers `goforlinux://` 1-click recipe links from the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/). / 图形化桌面装机向导，支持从在线配方工坊一键唤醒导入装机配方。',
-            '- **`GoForLinux-portable-x64.exe` (Portable GUI / 免安装单文件版)** — Zero-install graphical desktop wizard (paste `#r=` recipe links directly after launch). / 双击即用的免安装图形客户端，支持剪贴板一键粘贴 `#r=` 配方。',
-            '- **`GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package.',
-            '- **`gfl.exe` (Headless CLI Only / 仅限终端命令行)** — Command-line automation tool for PowerShell / lab deployment (no graphical window when double-clicked). / 纯命令行工具，双击无图形窗口，普通用户请下载上方 `*-setup.exe`。',
-            '',
-            '> **Windows SmartScreen Tip / 蓝框拦截提示**: On unsigned community builds, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info -> Run anyway** (**更多信息 -> 仍要运行**).'
-          )
-          [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), (New-Object System.Text.UTF8Encoding($false)))
+          ---
 
-          if (-not $releaseExists) {
-            & gh release create $tagName @assets `
-              --repo $env:REPO `
-              --target $env:COMMIT_SHA `
-              --title "GoForLinux $tagName" `
-              --notes-file $notesFile
-            if ($LASTEXITCODE -ne 0) { throw "gh release create failed with code $LASTEXITCODE" }
-          } else {
-            & gh release upload $tagName @assets --repo $env:REPO --clobber
-            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed with code $LASTEXITCODE" }
-            & gh release edit $tagName --repo $env:REPO --draft=false --notes-file $notesFile
-            if ($LASTEXITCODE -ne 0) { throw "gh release edit failed with code $LASTEXITCODE" }
-          }
+          > **Unsigned Community Build Tips / 社区构建安全提示**:
+          > - **Windows SmartScreen**: Verify the SHA-256 checksum against `SHA256SUMS.txt`, then click **More info -> Run anyway** (**更多信息 -> 仍要运行**).
+          > - **macOS Gatekeeper**: On ad-hoc signed builds, run `xattr -cr /Applications/GoForLinux.app` in Terminal or allow in **System Settings -> Privacy & Security -> Open Anyway** (**系统设置 -> 隐私与安全性 -> 仍要打开**).
+          > - **SLSA Build Provenance**: Verify cryptographic GitHub Actions provenance with `gh attestation verify <downloaded-file> --repo BeingNoAbility/GoForLinux`.
+          EOF
 
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: GoForLinux-windows-x64
-          path: |
-            target/release/gfl.exe
-            apps/desktop/src-tauri/target/release/goforlinux-desktop.exe
-            apps/desktop/src-tauri/target/release/GoForLinux-portable-x64.exe
-            apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
-            apps/desktop/src-tauri/target/release/bundle/msi/*.msi
-            SHA256SUMS.txt
+          # Strip leading 10-space indentation from heredoc block
+          sed -i 's/^          //' "$NOTES_FILE"
+
+          if ! gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG_NAME" release-assets/* \
+              --repo "$REPO" \
+              --target "$COMMIT_SHA" \
+              --title "GoForLinux ${TAG_NAME}" \
+              --notes-file "$NOTES_FILE" \
+              --draft
+            gh release edit "$TAG_NAME" \
+              --repo "$REPO" \
+              --draft=false
+          else
+            gh release upload "$TAG_NAME" release-assets/* \
+              --repo "$REPO" \
+              --clobber
+            gh release edit "$TAG_NAME" \
+              --repo "$REPO" \
+              --title "GoForLinux ${TAG_NAME}" \
+              --notes-file "$NOTES_FILE" \
+              --draft=false
+          fi

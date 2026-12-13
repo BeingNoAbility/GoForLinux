@@ -1,6 +1,6 @@
 [package]
 name = "goforlinux-desktop"
-version = "0.3.0"
+version = "0.4.0"
 description = "GoForLinux — Plain-English Linux Pre-Configured USB & VM Wizard"
 edition = "2024"
 license = "MIT"
@@ -36,6 +36,7 @@ futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "socks"] }
 getrandom = "0.3"
 hex = "0.4"
+tempfile = "3"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
