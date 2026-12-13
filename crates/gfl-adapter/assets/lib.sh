@@ -161,7 +161,7 @@ gfl_download() {
     case "$dest" in
     *.deb)
         # Debian binary archive magic: `!<arch>\n` (21 3c 61 72 63 68 3e 0a).
-        magic=$(od -An -t x1 -N 8 "$dest" 2>/dev/null | tr -d ' \t\n' | tr 'A-F' 'a-f')
+        magic=$(od -An -t x1 -N 8 "$dest" 2>/dev/null | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')
         if [ "$magic" != "213c617263683e0a" ]; then
             gfl_log "invalid .deb magic bytes for $url (got '${magic:-empty}'; captive portal or corrupt body)"
             rm -f "$dest"
@@ -170,7 +170,7 @@ gfl_download() {
         ;;
     *.rpm)
         # RPM lead magic: `ed ab ee db`.
-        magic=$(od -An -t x1 -N 4 "$dest" 2>/dev/null | tr -d ' \t\n' | tr 'A-F' 'a-f')
+        magic=$(od -An -t x1 -N 4 "$dest" 2>/dev/null | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')
         if [ "$magic" != "edabeedb" ]; then
             gfl_log "invalid .rpm magic bytes for $url (got '${magic:-empty}'; captive portal or corrupt body)"
             rm -f "$dest"
@@ -235,6 +235,11 @@ gfl_dualboot_tuning() {
 gfl_sync_gamemode_group() {
     if [ "${GFL_GAMING:-0}" = 1 ] && [ -z "${GFL_ROOT_PREFIX:-}" ] &&
         [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+        getent group gamemode >/devnull 2>&1 && command -v usermod >/dev/null 2>&1; then
+        :
+    fi
+    if [ "${GFL_GAMING:-0}" = 1 ] && [ -z "${GFL_ROOT_PREFIX:-}" ] &&
+        [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
         getent group gamemode >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
         if ! id -nG "$GFL_USERNAME" 2>/dev/null | tr ' ' '\n' | grep -qx 'gamemode'; then
             gfl_log "adding $GFL_USERNAME to gamemode group"
@@ -243,9 +248,55 @@ gfl_sync_gamemode_group() {
     fi
 }
 
+# Escape a value for systemd double-quoted `Environment="KEY=VALUE"` directives.
+gfl_systemd_env_escape() {
+    local v=$1
+    v=${v//\\/\\\\}
+    v=${v//\"/\\\"}
+    v=${v//%/%%}
+    printf '%s' "$v"
+}
+
+# Write a `0600` systemd drop-in for `docker.service` when manual proxy settings are configured
+# alongside `GFL_CONTAINER_RUNTIME=docker` (protecting any embedded proxy credentials).
+gfl_configure_docker_proxy() {
+    local root_prefix=${GFL_ROOT_PREFIX:-}
+    [ "${GFL_CONTAINER_RUNTIME:-none}" = "docker" ] || return 0
+    [ -n "${GFL_PROXY_HTTP:-}${GFL_PROXY_HTTPS:-}" ] || return 0
+
+    local dropin_dir="$root_prefix/etc/systemd/system/docker.service.d"
+    local dropin="$dropin_dir/95-goforlinux-proxy.conf"
+    mkdir -p "$dropin_dir"
+    (
+        umask 077
+        {
+            printf '# Managed by GoForLinux (mode 0600 to protect any proxy credentials).\n'
+            printf '[Service]\n'
+            if [ -n "${GFL_PROXY_HTTP:-}" ]; then
+                printf 'Environment="HTTP_PROXY=%s"\n' "$(gfl_systemd_env_escape "$GFL_PROXY_HTTP")"
+                printf 'Environment="http_proxy=%s"\n' "$(gfl_systemd_env_escape "$GFL_PROXY_HTTP")"
+            fi
+            if [ -n "${GFL_PROXY_HTTPS:-}" ]; then
+                printf 'Environment="HTTPS_PROXY=%s"\n' "$(gfl_systemd_env_escape "$GFL_PROXY_HTTPS")"
+                printf 'Environment="https_proxy=%s"\n' "$(gfl_systemd_env_escape "$GFL_PROXY_HTTPS")"
+            fi
+            if [ -n "${GFL_NO_PROXY:-}" ]; then
+                printf 'Environment="NO_PROXY=%s"\n' "$(gfl_systemd_env_escape "$GFL_NO_PROXY")"
+                printf 'Environment="no_proxy=%s"\n' "$(gfl_systemd_env_escape "$GFL_NO_PROXY")"
+            fi
+        } >"$dropin"
+    )
+    chmod 0600 "$dropin"
+    if [ -z "$root_prefix" ] && ! gfl_in_chroot && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
+        command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload 2>/dev/null || true
+    fi
+}
+
 # Unlocked post-package container access sync:
 # - `podman_rootless`: ensures /etc/subuid & /etc/subgid mappings exist for $GFL_USERNAME.
-# - `docker`: adds $GFL_USERNAME to the `docker` group once the engine package creates it.
+# - `docker`: writes `0600` systemd proxy drop-in if manual proxy is configured, and adds
+#   $GFL_USERNAME to the `docker` group once the engine package creates it.
 gfl_sync_container_access() {
     local rt=${GFL_CONTAINER_RUNTIME:-none}
     local root_prefix=${GFL_ROOT_PREFIX:-}
@@ -279,6 +330,7 @@ gfl_sync_container_access() {
         fi
         ;;
     docker)
+        gfl_configure_docker_proxy
         if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
             getent group docker >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
             if ! id -nG "$GFL_USERNAME" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
@@ -402,35 +454,70 @@ EOF
     return 0
 }
 
-# Pre-configure CN developer registry mirrors (PyPI/uv & Cargo crates.io sparse index)
-# using trusted static academic mirrors (zero user-supplied arbitrary URLs).
+# Pre-configure CN developer registry mirrors (pip, Astral uv, Cargo crates.io sparse index,
+# GOPROXY, and container registries when a container runtime is enabled) using trusted static
+# endpoints (zero user-supplied arbitrary URLs).
 gfl_dev_cn_mirrors() {
     local root_prefix=${GFL_ROOT_PREFIX:-}
     [ "${GFL_REGION:-}" = "cn" ] || return 0
-    if [ -n "$root_prefix" ]; then
-        mkdir -p "$root_prefix/etc/skel/.config/pip" "$root_prefix/etc/skel/.cargo"
-        cat >"$root_prefix/etc/skel/.config/pip/pip.conf" <<'EOF'
-[global]
+
+    local pip_body="[global]
 index-url = https://pypi.tuna.tsinghua.edu.cn/simple
-trusted-host = pypi.tuna.tsinghua.edu.cn
-EOF
-        cat >"$root_prefix/etc/skel/.cargo/config.toml" <<'EOF'
-[source.crates-io]
+trusted-host = pypi.tuna.tsinghua.edu.cn"
+    local uv_body="[[index]]
+url = \"https://pypi.tuna.tsinghua.edu.cn/simple\"
+default = true"
+    local cargo_body="[source.crates-io]
 replace-with = 'tuna'
 
 [source.tuna]
-registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"
+registry = \"sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/\""
+
+    mkdir -p "$root_prefix/etc/environment.d"
+    cat >"$root_prefix/etc/environment.d/60-goforlinux-cn-dev.conf" <<'EOF'
+# Managed by GoForLinux: Go module proxy for Mainland China developer workflows.
+GOPROXY=https://goproxy.cn,direct
 EOF
+    chmod 0644 "$root_prefix/etc/environment.d/60-goforlinux-cn-dev.conf" 2>/dev/null || true
+
+    if [ -n "${GFL_CONTAINER_RUNTIME:-}" ] && [ "${GFL_CONTAINER_RUNTIME:-none}" != "none" ]; then
+        mkdir -p "$root_prefix/etc/containers/registries.conf.d"
+        cat >"$root_prefix/etc/containers/registries.conf.d/60-goforlinux-cn.conf" <<'EOF'
+# Managed by GoForLinux: Mainland China container registry mirror configuration.
+[[registry]]
+prefix = "docker.io"
+location = "docker.io"
+
+[[registry.mirror]]
+location = "docker.m.daocloud.io"
+EOF
+        chmod 0644 "$root_prefix/etc/containers/registries.conf.d/60-goforlinux-cn.conf" 2>/dev/null || true
+    fi
+
+    if [ -n "$root_prefix" ]; then
+        mkdir -p \
+            "$root_prefix/etc/skel/.config/pip" \
+            "$root_prefix/etc/skel/.config/uv" \
+            "$root_prefix/etc/skel/.cargo"
+        printf '%s\n' "$pip_body" >"$root_prefix/etc/skel/.config/pip/pip.conf"
+        printf '%s\n' "$uv_body" >"$root_prefix/etc/skel/.config/uv/uv.toml"
+        printf '%s\n' "$cargo_body" >"$root_prefix/etc/skel/.cargo/config.toml"
+        if [ -n "${GFL_USERNAME:-}" ] && [ -d "$root_prefix/home/$GFL_USERNAME" ]; then
+            local user_home="$root_prefix/home/$GFL_USERNAME"
+            mkdir -p \
+                "$user_home/.config/pip" \
+                "$user_home/.config/uv" \
+                "$user_home/.cargo"
+            printf '%s\n' "$pip_body" >"$user_home/.config/pip/pip.conf"
+            printf '%s\n' "$uv_body" >"$user_home/.config/uv/uv.toml"
+            printf '%s\n' "$cargo_body" >"$user_home/.cargo/config.toml"
+        fi
         return 0
     fi
-    gfl_write_user_file ".config/pip/pip.conf" "[global]
-index-url = https://pypi.tuna.tsinghua.edu.cn/simple
-trusted-host = pypi.tuna.tsinghua.edu.cn" || true
-    gfl_write_user_file ".cargo/config.toml" "[source.crates-io]
-replace-with = 'tuna'
 
-[source.tuna]
-registry = \"sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/\"" || true
+    gfl_write_user_file ".config/pip/pip.conf" "$pip_body" || true
+    gfl_write_user_file ".config/uv/uv.toml" "$uv_body" || true
+    gfl_write_user_file ".cargo/config.toml" "$cargo_body" || true
     return 0
 }
 
@@ -465,14 +552,30 @@ gfl_apply_wifi_regdom() {
 # Probe repository metadata directly so campus/hotel captive portals returning 200 OK HTML
 # login pages are rejected immediately rather than stalling package managers for 15 minutes.
 gfl_probe_any_repo() {
-    local url=""
-    if [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_UBUNTU_CODENAME:-}" ]; then
-        url="${GFL_PKG_MIRRORS[0]%/}/dists/${GFL_UBUNTU_CODENAME}/InRelease"
-        gfl_probe "$url" && return 0
-    elif [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_FEDORA_VERSION:-}" ]; then
-        url="${GFL_PKG_MIRRORS[0]%/}/releases/${GFL_FEDORA_VERSION}/Everything/x86_64/os/repodata/repomd.xml"
-        gfl_probe "$url" && return 0
-    fi
+    local url="" codename="${GFL_UBUNTU_CODENAME:-}"
+    case "${GFL_FAMILY:-}" in
+    ubuntu)
+        if [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "$codename" ]; then
+            url="${GFL_PKG_MIRRORS[0]%/}/dists/${codename}/InRelease"
+            gfl_probe "$url" && return 0
+        fi
+        ;;
+    fedora)
+        if [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_FEDORA_VERSION:-}" ]; then
+            url="${GFL_PKG_MIRRORS[0]%/}/releases/${GFL_FEDORA_VERSION}/Everything/x86_64/os/repodata/repomd.xml"
+            gfl_probe "$url" && return 0
+        fi
+        ;;
+    *)
+        if [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "$codename" ]; then
+            url="${GFL_PKG_MIRRORS[0]%/}/dists/${codename}/InRelease"
+            gfl_probe "$url" && return 0
+        elif [ -n "${GFL_PKG_MIRRORS[0]:-}" ] && [ -n "${GFL_FEDORA_VERSION:-}" ]; then
+            url="${GFL_PKG_MIRRORS[0]%/}/releases/${GFL_FEDORA_VERSION}/Everything/x86_64/os/repodata/repomd.xml"
+            gfl_probe "$url" && return 0
+        fi
+        ;;
+    esac
     if [ -n "${GFL_FLATHUB_MIRRORS[0]:-}" ]; then
         url="${GFL_FLATHUB_MIRRORS[0]%/}/summary.idx"
         gfl_probe "$url" && return 0
@@ -928,15 +1031,44 @@ gfl_flatpak_stage() {
 # Offline Package & Flatpak OSTree Sideload (`GFLCACHE`) + Sandboxed Dotfiles
 # ---------------------------------------------------------------------------
 
+# Mount `LABEL=GFLCACHE` read-only with `nosuid,nodev,noexec` hardening.
+gfl_mount_offline_cache() {
+    local cdev=${1:-} mp=${2:-/run/gfl-offline-cache}
+    local by_label=${GFL_BY_LABEL_DIR:-/dev/disk/by-label}
+    if [ -z "$cdev" ]; then
+        if [ -e "$by_label/GFLCACHE" ]; then
+            cdev="$by_label/GFLCACHE"
+        elif command -v blkid >/dev/null 2>&1; then
+            cdev=$(blkid -L GFLCACHE 2>/dev/null || true)
+        fi
+    fi
+    if [ -n "$cdev" ] && [ -b "$cdev" ]; then
+        mkdir -p "$mp" 2>/dev/null || true
+        if mount -o ro,nosuid,nodev,noexec "$cdev" "$mp" 2>/dev/null; then
+            printf '%s' "$mp"
+            return 0
+        fi
+    fi
+    return 1
+}
+
 # Locate the `GFLCACHE` directory mounted by `%post --nochroot` / `late-commands`, or mount
 # `LABEL=GFLCACHE` on demand during `firstboot` / `retry` when the USB stick is still inserted.
 gfl_locate_offline_cache() {
-    local cand cdev
+    local cand
     if [ -n "${GFL_OFFLINE_CACHE_DIR:-}" ] && [ -d "$GFL_OFFLINE_CACHE_DIR" ]; then
         printf '%s' "$GFL_OFFLINE_CACHE_DIR"
         return 0
     fi
-    for cand in         /run/gfl-offline-cache         /cdrom/gfl/cache         /run/initramfs/live/gfl/cache         /run/install/repo/gfl/cache         /run/install/source/gfl/cache         /isodevice/gfl/cache; do
+    for cand in \
+        /run/gfl-offline-cache \
+        /cdrom/gfl/cache \
+        /hd-media/gfl/cache \
+        /media/gfl/cache \
+        /run/initramfs/live/gfl/cache \
+        /run/install/repo/gfl/cache \
+        /run/install/source/gfl/cache \
+        /isodevice/gfl/cache; do
         if [ -d "$cand/direct" ] || [ -f "$cand/.ostree/repo/summary.idx" ] || [ -f "$cand/gfl-cache-manifest.json" ]; then
             printf '%s' "$cand"
             return 0
@@ -944,36 +1076,54 @@ gfl_locate_offline_cache() {
     done
 
     if [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
-        cdev=""
-        if [ -e /dev/disk/by-label/GFLCACHE ]; then
-            cdev=/dev/disk/by-label/GFLCACHE
-        elif command -v blkid >/dev/null 2>&1; then
-            cdev=$(blkid -L GFLCACHE 2>/dev/null || true)
-        fi
-        if [ -n "$cdev" ] && [ -b "$cdev" ]; then
-            mkdir -p /run/gfl-offline-cache 2>/dev/null || true
-            if mount -o ro "$cdev" /run/gfl-offline-cache 2>/dev/null; then
-                printf '/run/gfl-offline-cache'
-                return 0
-            fi
+        if gfl_mount_offline_cache "" /run/gfl-offline-cache; then
+            return 0
         fi
     fi
     return 1
 }
 
 # Echo the path to a pre-downloaded direct `.deb`/`.rpm` inside `GFLCACHE/direct/` after
-# verifying optional SHA-256 (`$3`).
+# verifying binary archive magic bytes (`!<arch>` for `.deb`, `edabeedb` for `.rpm`) and
+# optional SHA-256 (`$3`).
 gfl_offline_direct_pkg() {
-    local id=$1 ext=$2 exp_sha=${3:-} cache_dir pkg actual
+    local id=$1 ext=$2 exp_sha=${3:-} cache_dir pkg magic actual exp_lower
     cache_dir=$(gfl_locate_offline_cache) || return 1
     pkg="$cache_dir/direct/${id}.${ext}"
     [ -s "$pkg" ] || return 1
-    if [ -n "$exp_sha" ] && command -v sha256sum >/dev/null 2>&1; then
-        actual=$(sha256sum "$pkg" 2>/dev/null | awk '{print tolower($1)}')
-        local exp_lower
+
+    case "$ext" in
+    deb)
+        # Debian binary archive header starts with 7-byte ASCII `!<arch>` (21 3c 61 72 63 68 3e).
+        magic=$(od -An -t x1 -N 7 "$pkg" 2>/dev/null | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')
+        if [ "$magic" != "213c617263683e" ]; then
+            gfl_log "offline cache invalid .deb magic bytes for $pkg (got '${magic:-empty}')"
+            return 1
+        fi
+        ;;
+    rpm)
+        # RPM lead magic: `ed ab ee db`.
+        magic=$(od -An -t x1 -N 4 "$pkg" 2>/dev/null | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')
+        if [ "$magic" != "edabeedb" ]; then
+            gfl_log "offline cache invalid .rpm magic bytes for $pkg (got '${magic:-empty}')"
+            return 1
+        fi
+        ;;
+    *)
+        gfl_log "offline cache unsupported direct package extension: $ext"
+        return 1
+        ;;
+    esac
+
+    if [ -n "$exp_sha" ]; then
+        if ! command -v sha256sum >/dev/null 2>&1; then
+            gfl_log "sha256sum unavailable to verify $pkg"
+            return 1
+        fi
+        actual=$(sha256sum "$pkg" 2>/dev/null | awk '{print $1}' | tr '[:upper:]' '[:lower:]')
         exp_lower=$(printf '%s' "$exp_sha" | tr '[:upper:]' '[:lower:]')
-        if [ "$actual" != "$exp_lower" ]; then
-            gfl_log "offline cache checksum mismatch for $pkg (expected $exp_sha, got $actual)"
+        if [ -z "$actual" ] || [ "$actual" != "$exp_lower" ]; then
+            gfl_log "offline cache checksum mismatch for $pkg (expected $exp_sha, got ${actual:-empty})"
             return 1
         fi
     fi
@@ -1036,7 +1186,8 @@ gfl_flatpak_offline_sideload() {
         done < <(flatpak list --system --runtime --columns=application,branch 2>/dev/null |
             awk '$1 == "org.freedesktop.Platform" && $2 != "" { print $2 }' | sort -u)
         for br in "${branches[@]}"; do
-            flatpak install --system -y --noninteractive flathub                 "org.freedesktop.Platform.VulkanLayer.MangoHud//${br}" >>"$GFL_LOG" 2>&1 || true
+            flatpak install --system -y --noninteractive flathub \
+                "org.freedesktop.Platform.VulkanLayer.MangoHud//${br}" >>"$GFL_LOG" 2>&1 || true
         done
     fi
 
@@ -1068,7 +1219,7 @@ gfl_clone_dotfiles() {
         [[ "$repo" == *".."* ]] || [[ "$repo" =~ [[:space:]] ]]; then
         gfl_log "refusing unsafe dotfiles repository URL: $repo"
         return 1
-    fi
+        fi
 
     command -v git >/dev/null 2>&1 || {
         gfl_log "git binary not yet available for ~/dotfiles clone"
@@ -1091,13 +1242,25 @@ gfl_clone_dotfiles() {
 
     gfl_progress "Cloning read-only ~/dotfiles (hooks & submodules disabled)"
     if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && command -v runuser >/dev/null 2>&1; then
-        if runuser -u "$GFL_USERNAME" -- env             GIT_TERMINAL_PROMPT=0             GIT_LFS_SKIP_SMUDGE=1             git clone --depth 1 --no-recurse-submodules             -c core.hooksPath=/dev/null             -c protocol.allow=never             -c protocol.https.allow=always             -- "$repo" "$dest" >>"$GFL_LOG" 2>&1; then
+        if runuser -u "$GFL_USERNAME" -- env \
+            GIT_TERMINAL_PROMPT=0 \
+            GIT_LFS_SKIP_SMUDGE=1 \
+            git clone --depth 1 --no-recurse-submodules \
+            -c core.hooksPath=/dev/null \
+            -c protocol.allow=never \
+            -c protocol.https.allow=always \
+            -- "$repo" "$dest" >>"$GFL_LOG" 2>&1; then
             gfl_mark dotfiles
             gfl_clear_failure "step:dotfiles"
             return 0
         fi
     else
-        if env GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1             git clone --depth 1 --no-recurse-submodules             -c core.hooksPath=/dev/null             -c protocol.allow=never             -c protocol.https.allow=always             -- "$repo" "$dest" >>"$GFL_LOG" 2>&1; then
+        if env GIT_TERMINAL_PROMPT=0 GIT_LFS_SKIP_SMUDGE=1 \
+            git clone --depth 1 --no-recurse-submodules \
+            -c core.hooksPath=/dev/null \
+            -c protocol.allow=never \
+            -c protocol.https.allow=always \
+            -- "$repo" "$dest" >>"$GFL_LOG" 2>&1; then
             if [ -z "$root_prefix" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
                 chown -R "$GFL_USERNAME:" "$dest" 2>/dev/null || true
             fi

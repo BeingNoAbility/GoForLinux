@@ -35,8 +35,9 @@ gfl_offline_stage() {
         gfl_sync_gamemode_group || true
         gfl_install_ntfs_steam_shortcut || true
     fi
-    if [ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ] && [ "${GFL_REGION:-}" = "cn" ]; then
-        gfl_step dev-cn-mirrors "Configuring CN PyPI & Cargo mirrors" gfl_dev_cn_mirrors || true
+    if [ "${GFL_REGION:-}" = "cn" ] &&
+        { [ "${GFL_DEV_TOOLCHAIN:-0}" = 1 ] || [ "${GFL_CONTAINER_RUNTIME:-none}" != "none" ]; }; then
+        gfl_step dev-cn-mirrors "Configuring CN PyPI, uv, Go, Cargo & container mirrors" gfl_dev_cn_mirrors || true
     fi
     if [ "${GFL_CONTAINER_RUNTIME:-none}" != "none" ]; then
         gfl_sync_container_access || true
@@ -308,8 +309,8 @@ gfl_cmd_desktop_check() {
         return 0
     fi
 
-    # Do NOT claim NVIDIA drivers are installed when Fedora Secure Boot deferred unsigned akmod-nvidia
-    # to the interactive MOK enrollment wizard.
+    # Do NOT claim NVIDIA drivers are installed when Fedora Secure Boot deferred unsigned
+    # NVIDIA kernel modules to the interactive MOK enrollment wizard.
     if [ -e "$GFL_STATE_DIR/nvidia-mok-pending" ] && ! command -v nvidia-smi >/dev/null 2>&1; then
         if [ ! -f "$mok_seen_file" ]; then
             mkdir -p "$cache_dir" 2>/dev/null || true
