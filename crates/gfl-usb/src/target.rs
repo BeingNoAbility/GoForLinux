@@ -169,11 +169,11 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
                 format!("sector_align ({sector_align}) must be a power of two >= 512"),
             ));
         }
-        if !device_len.is_multiple_of(sector_align as u64) {
+        if !device_len.is_multiple_of(crate::gpt::LBA) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "device_len ({device_len}) must be an integer multiple of sector_align ({sector_align})"
+                    "device_len ({device_len}) must be an integer multiple of 512-byte logical sectors"
                 ),
             ));
         }
@@ -205,13 +205,23 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
         Ok(self.inner)
     }
 
+    /// Physical I/O transfer size for the block starting at `block_off` (`sector_align` for all
+    /// interior blocks, or the exact 512B-aligned tail remainder on 512e drives whose total 512B
+    /// sector count is not an integer multiple of `sector_align / 512`).
+    #[inline]
+    fn block_io_len(&self, block_off: u64) -> usize {
+        debug_assert_eq!(block_off % self.sector_align as u64, 0);
+        let rem_dev = self.device_len.saturating_sub(block_off);
+        (self.sector_align as u64).min(rem_dev) as usize
+    }
+
     fn flush_window(&mut self) -> io::Result<()> {
         if self.win_dirty && self.win_len > 0 {
             write_aligned_all(
                 &mut self.inner,
                 self.win_start,
                 &self.buf[..self.win_len],
-                self.sector_align,
+                crate::gpt::LBA as usize,
             )?;
             self.win_dirty = false;
         }
@@ -311,18 +321,19 @@ impl<T: Read + Write + Seek> Read for AlignedSectorDevice<T> {
                 continue;
             }
 
-            // Load single aligned sector into clean cache window.
+            // Load single aligned sector (or 512B-aligned tail block) into clean cache window.
+            let blk_len = self.block_io_len(block_off);
             self.win_start = block_off;
             self.win_len = 0;
             self.win_dirty = false;
             read_aligned_into(
                 &mut self.inner,
                 block_off,
-                &mut self.buf[..self.sector_align],
-                self.sector_align,
+                &mut self.buf[..blk_len],
+                crate::gpt::LBA as usize,
             )?;
-            self.win_len = self.sector_align;
-            let n = rem.len().min(self.sector_align - in_block);
+            self.win_len = blk_len;
+            let n = rem.len().min(blk_len - in_block);
             rem[..n].copy_from_slice(&self.buf[in_block..in_block + n]);
             self.pos += n as u64;
             rem = &mut rem[n..];
@@ -398,18 +409,19 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
                         self.win_len = 0;
                     }
                     continue;
-                } else {
-                    // Trailing `< sector_align` tail: read the aligned sector once to preserve
-                    // its untouched tail bytes, then patch the prefix in place.
+                } else if self.win_len.is_multiple_of(self.sector_align) {
+                    // Trailing `< sector_align` tail: read the aligned block (or 512B-aligned
+                    // end-of-disk tail block) once to preserve untouched tail bytes, then patch.
+                    let blk_len = self.block_io_len(self.pos);
                     read_aligned_into(
                         &mut self.inner,
                         self.pos,
-                        &mut self.buf[self.win_len..self.win_len + self.sector_align],
-                        self.sector_align,
+                        &mut self.buf[self.win_len..self.win_len + blk_len],
+                        crate::gpt::LBA as usize,
                     )?;
-                    let n = rem.len();
-                    self.buf[self.win_len..self.win_len + n].copy_from_slice(rem);
-                    self.win_len += self.sector_align;
+                    let n = rem.len().min(blk_len);
+                    self.buf[self.win_len..self.win_len + n].copy_from_slice(&rem[..n]);
+                    self.win_len += blk_len;
                     self.pos += n as u64;
                     rem = &rem[n..];
                     continue;
@@ -451,16 +463,17 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
                 continue;
             }
 
-            // Partial sector read-modify-write.
+            // Partial sector (or 512B-aligned tail block) read-modify-write.
+            let blk_len = self.block_io_len(block_off);
             self.win_start = block_off;
             read_aligned_into(
                 &mut self.inner,
                 block_off,
-                &mut self.buf[..self.sector_align],
-                self.sector_align,
+                &mut self.buf[..blk_len],
+                crate::gpt::LBA as usize,
             )?;
-            self.win_len = self.sector_align;
-            let n = rem.len().min(self.sector_align - in_block);
+            self.win_len = blk_len;
+            let n = rem.len().min(blk_len - in_block);
             self.buf[in_block..in_block + n].copy_from_slice(&rem[..n]);
             self.win_dirty = true;
             self.pos += n as u64;
@@ -785,5 +798,90 @@ mod tests {
 
         let raw = dev.into_inner().unwrap();
         assert!(raw.writes > 0);
+    }
+
+    #[test]
+    fn non_4k_multiple_512e_capacity_places_backup_gpt_at_true_last_lba() {
+        /// Emulates a 512e USB drive (`logical_sector = 512`, `physical_align = 4096`) whose
+        /// total 512-byte sector count is NOT a multiple of 8 (`total_bytes % 4096 == 3 * 512`):
+        /// interior I/O remains 4096-aligned while the final partial 4K block transfers exact
+        /// 512-byte sectors without ever exceeding physical end-of-disk.
+        struct Strict512eOddTailStorage {
+            data: Vec<u8>,
+            pos: u64,
+        }
+        impl Seek for Strict512eOddTailStorage {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                match pos {
+                    SeekFrom::Start(off) => {
+                        assert_eq!(off % 4096, 0, "seek offset {off} must stay 4K-aligned");
+                        assert!(off <= self.data.len() as u64);
+                        self.pos = off;
+                        Ok(off)
+                    }
+                    other => panic!("unexpected non-Start seek: {other:?}"),
+                }
+            }
+        }
+        impl Read for Strict512eOddTailStorage {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert_eq!(self.pos % 4096, 0);
+                let start = self.pos as usize;
+                let end = start + buf.len();
+                assert!(
+                    end <= self.data.len(),
+                    "read {start}..{end} past disk end {}",
+                    self.data.len()
+                );
+                if end < self.data.len() {
+                    assert_eq!(buf.len() % 4096, 0, "interior read must be 4K-aligned");
+                } else {
+                    assert_eq!(buf.len() % 512, 0, "tail read must be 512B-aligned");
+                }
+                buf.copy_from_slice(&self.data[start..end]);
+                self.pos = end as u64;
+                Ok(buf.len())
+            }
+        }
+        impl Write for Strict512eOddTailStorage {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                assert_eq!(self.pos % 4096, 0);
+                let start = self.pos as usize;
+                let end = start + buf.len();
+                assert!(
+                    end <= self.data.len(),
+                    "write {start}..{end} past disk end {}",
+                    self.data.len()
+                );
+                if end < self.data.len() {
+                    assert_eq!(buf.len() % 4096, 0, "interior write must be 4K-aligned");
+                } else {
+                    assert_eq!(buf.len() % 512, 0, "tail write must be 512B-aligned");
+                }
+                self.data[start..end].copy_from_slice(buf);
+                self.pos = end as u64;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let total_bytes = 8 * 1024 * 1024 + 3 * 512; // total_lbas % 8 == 3
+        let raw = Strict512eOddTailStorage {
+            data: vec![0xCCu8; total_bytes],
+            pos: 0,
+        };
+        let mut dev = AlignedSectorDevice::new(raw, total_bytes as u64, 4096).unwrap();
+        let total_lbas = (total_bytes as u64) / gpt::LBA;
+        let part = gpt::single_partition(total_lbas, gpt::BASIC_DATA, "GOFORLINUX");
+        gpt::write_gpt(&mut dev, total_lbas, &[part], "odd-tail-512e").unwrap();
+
+        let raw = dev.into_inner().unwrap();
+        let mut cur = io::Cursor::new(&raw.data);
+        let verified = gpt::verify_gpt(&mut cur, total_bytes as u64)
+            .expect("Backup GPT must sit at physical last 512B LBA and verify cleanly");
+        assert_eq!(verified.len(), 1);
+        assert_eq!(verified[0].name, "GOFORLINUX");
     }
 }

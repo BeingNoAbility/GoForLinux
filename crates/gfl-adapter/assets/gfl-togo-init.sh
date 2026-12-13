@@ -258,6 +258,19 @@ togo_seed_system_identity_and_locale() {
     printf 'LANG=%s\n' "$loc" >"$r/etc/locale.conf"
     printf 'LANG=%s\n' "$loc" >"$r/etc/default/locale"
     chmod 0644 "$r/etc/locale.conf" "$r/etc/default/locale"
+    if [ -z "$r" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ]; then
+        case "$loc" in
+        C | C.* | POSIX) ;;
+        *)
+            if [ -f /etc/locale.gen ] && grep -qE "^#[[:space:]]*${loc}[[:space:]]+UTF-8" /etc/locale.gen 2>/dev/null; then
+                sed -i -E "s/^#[[:space:]]*(${loc}[[:space:]]+UTF-8)/\1/" /etc/locale.gen 2>/dev/null || true
+            fi
+            if command -v locale-gen >/dev/null 2>&1; then
+                locale-gen "$loc" >>"$GFL_LOG" 2>&1 || true
+            fi
+            ;;
+        esac
+    fi
 
     ln -snf "/usr/share/zoneinfo/$tz" "$r/etc/localtime"
     printf '%s\n' "$tz" >"$r/etc/timezone"
@@ -419,6 +432,16 @@ togo_grow_and_seed() {
                 "$r/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection"
         )
         chmod 0600 "$r/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection"
+        if [ -z "$r" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && command -v nmcli >/dev/null 2>&1; then
+            nmcli connection reload >>"$GFL_LOG" 2>&1 || true
+        fi
+    fi
+
+    # Regenerate unique OpenSSH host keys if golden image cleared build-time keys.
+    if [ -z "$r" ] && [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && [ -d /etc/ssh ] && command -v ssh-keygen >/dev/null 2>&1; then
+        if ! compgen -G "/etc/ssh/ssh_host_*_key" >/dev/null 2>&1; then
+            ssh-keygen -A >>"$GFL_LOG" 2>&1 || true
+        fi
     fi
 
     # Apply offline SSH keys + key-only sshd drop-in, gaming sysctl, CN dev mirrors, Docker proxy drop-in, and autologin.
@@ -452,66 +475,11 @@ togo_grow_and_seed() {
         fi
     fi
 
-    # 5. Offline `LABEL=GFLCACHE` (`ro,nosuid,nodev,noexec`) sideload of Flatpaks & verified direct packages.
-    local cache_mounted_here=0 cache_mp="${r}/run/gfl-offline-cache"
-    if [ -z "${GFL_OFFLINE_CACHE_DIR:-}" ]; then
-        if declare -F gfl_mount_offline_cache >/dev/null 2>&1 &&
-            gfl_mount_offline_cache "" "$cache_mp" >/dev/null 2>&1; then
-            GFL_OFFLINE_CACHE_DIR="$cache_mp"
-            export GFL_OFFLINE_CACHE_DIR
-            cache_mounted_here=1
-        fi
-    fi
-
-    if [ -n "${GFL_OFFLINE_CACHE_DIR:-}" ] || declare -F gfl_locate_offline_cache >/dev/null 2>&1; then
-        if declare -F gfl_locate_offline_cache >/dev/null 2>&1 && gfl_locate_offline_cache >/dev/null 2>&1; then
-            togo_log "sideloading offline packages & Flatpaks from GFLCACHE at USB 3.2 SSD speed"
-            if [ "${#GFL_DIRECT_IDS[@]}" -gt 0 ] && declare -F gfl_offline_direct_pkg >/dev/null 2>&1; then
-                local ext="" i id cached pkg_tmp f
-                case "${GFL_FAMILY:-}" in
-                ubuntu) ext=deb ;;
-                fedora) ext=rpm ;;
-                esac
-                if [ -n "$ext" ]; then
-                    pkg_tmp=$(mktemp -d "${TMPDIR:-/tmp}/gfl-togo-pkg.XXXXXX")
-                    chmod 0755 "$pkg_tmp"
-                    for i in "${!GFL_DIRECT_IDS[@]}"; do
-                        id=${GFL_DIRECT_IDS[$i]}
-                        gfl_is_done "direct-$id" && continue
-                        cached=$(gfl_offline_direct_pkg "$id" "$ext" "${GFL_DIRECT_SHA256[$i]:-}" || true)
-                        [ -n "$cached" ] || continue
-                        f="$pkg_tmp/gfl-offline-$i.$ext"
-                        if cp -f "$cached" "$f" && chmod 0644 "$f"; then
-                            if [ "$ext" = deb ] && command -v dpkg >/dev/null 2>&1 && dpkg -i "$f" >>"$GFL_LOG" 2>&1; then
-                                gfl_mark "direct-$id"
-                                gfl_clear_failure "app:$id"
-                            elif [ "$ext" = rpm ] && command -v rpm >/dev/null 2>&1 && rpm -Uvh --replacepkgs "$f" >>"$GFL_LOG" 2>&1; then
-                                gfl_mark "direct-$id"
-                                gfl_clear_failure "app:$id"
-                            fi
-                        fi
-                        rm -f "$f"
-                    done
-                    rm -rf "$pkg_tmp"
-                fi
-            fi
-            if declare -F gfl_flatpak_offline_sideload >/dev/null 2>&1; then
-                gfl_flatpak_offline_sideload || true
-            fi
-        fi
-    fi
-
-    if [ "$cache_mounted_here" = 1 ]; then
-        umount "$cache_mp" 2>/dev/null || true
-        rmdir "$cache_mp" 2>/dev/null || true
-    fi
-
-    # Arm background `gfl-firstboot.service` & welcome notifier for any remaining online tasks.
+    # 5. Arm background `gfl-firstboot.service` BEFORE wiping `GFLSEED` or running any package work.
+    #    Never prematurely mark `native` on `GFL_ATOMIC=1` so Bazzite To-Go always runs
+    #    `distro-fedora-atomic.sh` (Wayland Fcitx5 IME, sshd, docker, and offline Flatpak sideload).
     if declare -F gfl_install_welcome_autostart >/dev/null 2>&1; then
         gfl_install_welcome_autostart || true
-    fi
-    if [ "${GFL_ATOMIC:-0}" = 1 ]; then
-        gfl_mark native
     fi
     if [ -z "$r" ] && [ -f "$GFL_LIB_DIR/provision.sh" ]; then
         /usr/bin/bash "$GFL_LIB_DIR/provision.sh" register-firstboot >>"$GFL_LOG" 2>&1 || true
@@ -522,8 +490,9 @@ togo_grow_and_seed() {
             "$r/etc/systemd/system/multi-user.target.wants/gfl-firstboot.service"
     fi
 
-    # 6. Cryptographic `GFLSEED` Secret Wipe: zero & delete secrets, write `/gfl-seeded.done`,
-    #    unmount `GFLSEED`, and discard/zero the `GFLSEED` partition block device.
+    # 6. Immediate Cryptographic `GFLSEED` Secret Wipe (< 1s into boot, BEFORE any multi-GiB
+    #    package/Flatpak sideloading so `TimeoutStartSec=45` can NEVER leave secrets on disk or
+    #    cause a recurring boot-stall loop).
     togo_wipe_file "$togo_dir/gfl.env"
     togo_wipe_file "$togo_dir/password.sha512"
     togo_wipe_file "$togo_dir/goforlinux-wifi.nmconnection"
@@ -557,6 +526,80 @@ togo_grow_and_seed() {
     fi
 
     : >"$GFL_STATE_DIR/togo-seeded.done"
+
+    # 7. On live systemd early boot (`[ -z "$r" ]`), exit immediately so `display-manager.service`
+    #    starts in < 2 seconds while background `gfl-firstboot.service` (`TimeoutStartSec=900`)
+    #    mounts `LABEL=GFLCACHE` and sideloads multi-GiB `.deb`/`.rpm` and Flatpaks non-blockingly.
+    #    Inline sideloading runs only in sandboxed chroot/offline staging (`[ -n "$r" ]`) or when
+    #    `GFL_TOGO_EARLY_SIDELOAD=1` is explicitly requested.
+    if { [ -z "$r" ] || [ "${GFL_TOGO_DEFER_SIDELOAD:-0}" = 1 ]; } && [ "${GFL_TOGO_EARLY_SIDELOAD:-0}" != 1 ]; then
+        togo_log "GFLSEED wiped; deferring GFLCACHE package & Flatpak sideloading to background gfl-firstboot.service"
+        return 0
+    fi
+
+    local cache_mounted_here=0 cache_mp="${r}/run/gfl-offline-cache"
+    if [ -z "${GFL_OFFLINE_CACHE_DIR:-}" ]; then
+        if declare -F gfl_mount_offline_cache >/dev/null 2>&1 &&
+            gfl_mount_offline_cache "" "$cache_mp" >/dev/null 2>&1; then
+            GFL_OFFLINE_CACHE_DIR="$cache_mp"
+            export GFL_OFFLINE_CACHE_DIR
+            cache_mounted_here=1
+        fi
+    fi
+
+    if [ -n "${GFL_OFFLINE_CACHE_DIR:-}" ] || declare -F gfl_locate_offline_cache >/dev/null 2>&1; then
+        if declare -F gfl_locate_offline_cache >/dev/null 2>&1 && gfl_locate_offline_cache >/dev/null 2>&1; then
+            togo_log "sideloading offline packages & Flatpaks from GFLCACHE"
+            if [ "${#GFL_DIRECT_IDS[@]}" -gt 0 ] && declare -F gfl_offline_direct_pkg >/dev/null 2>&1; then
+                local ext="" i id cached pkg_tmp f pkg_name
+                case "${GFL_FAMILY:-}" in
+                ubuntu) ext=deb ;;
+                fedora) ext=rpm ;;
+                esac
+                if [ -n "$ext" ]; then
+                    pkg_tmp=$(mktemp -d "${TMPDIR:-/tmp}/gfl-togo-pkg.XXXXXX")
+                    chmod 0755 "$pkg_tmp"
+                    for i in "${!GFL_DIRECT_IDS[@]}"; do
+                        id=${GFL_DIRECT_IDS[$i]}
+                        gfl_is_done "direct-$id" && continue
+                        cached=$(gfl_offline_direct_pkg "$id" "$ext" "${GFL_DIRECT_SHA256[$i]:-}" || true)
+                        [ -n "$cached" ] || continue
+                        f="$pkg_tmp/gfl-offline-$i.$ext"
+                        if cp -f "$cached" "$f" && chmod 0644 "$f"; then
+                            if [ "$ext" = deb ] && command -v dpkg >/dev/null 2>&1; then
+                                if dpkg -i "$f" >>"$GFL_LOG" 2>&1; then
+                                    gfl_mark "direct-$id"
+                                    gfl_clear_failure "app:$id"
+                                else
+                                    pkg_name=""
+                                    if command -v dpkg-deb >/dev/null 2>&1; then
+                                        pkg_name=$(dpkg-deb -f "$f" Package 2>/dev/null || true)
+                                    fi
+                                    if [ -n "$pkg_name" ]; then
+                                        dpkg --remove --force-remove-reinstreq "$pkg_name" >>"$GFL_LOG" 2>&1 || true
+                                    fi
+                                fi
+                            elif [ "$ext" = rpm ] && command -v rpm >/dev/null 2>&1 && rpm -Uvh --replacepkgs "$f" >>"$GFL_LOG" 2>&1; then
+                                gfl_mark "direct-$id"
+                                gfl_clear_failure "app:$id"
+                            fi
+                        fi
+                        rm -f "$f"
+                    done
+                    rm -rf "$pkg_tmp"
+                fi
+            fi
+            if declare -F gfl_flatpak_offline_sideload >/dev/null 2>&1; then
+                gfl_flatpak_offline_sideload || true
+            fi
+        fi
+    fi
+
+    if [ "$cache_mounted_here" = 1 ]; then
+        umount "$cache_mp" 2>/dev/null || true
+        rmdir "$cache_mp" 2>/dev/null || true
+    fi
+
     togo_log "Linux To Go grow-and-seed completed cleanly"
     return 0
 }

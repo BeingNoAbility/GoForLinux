@@ -119,9 +119,19 @@ gfl_try_offline_direct_only() {
         [ -n "$cached" ] || continue
         f="$tmpdir/gfl-offline-$i.$ext"
         if cp -f "$cached" "$f" && chmod 0644 "$f"; then
-            if [ "$ext" = deb ] && dpkg -i "$f" >>"$GFL_LOG" 2>&1; then
-                gfl_mark "direct-$id"
-                gfl_clear_failure "app:$id"
+            if [ "$ext" = deb ]; then
+                if dpkg -i "$f" >>"$GFL_LOG" 2>&1; then
+                    gfl_mark "direct-$id"
+                    gfl_clear_failure "app:$id"
+                else
+                    local pkg_name=""
+                    if command -v dpkg-deb >/dev/null 2>&1; then
+                        pkg_name=$(dpkg-deb -f "$f" Package 2>/dev/null || true)
+                    fi
+                    if [ -n "$pkg_name" ]; then
+                        dpkg --remove --force-remove-reinstreq "$pkg_name" >>"$GFL_LOG" 2>&1 || true
+                    fi
+                fi
             elif [ "$ext" = rpm ] && rpm -Uvh --replacepkgs "$f" >>"$GFL_LOG" 2>&1; then
                 gfl_mark "direct-$id"
                 gfl_clear_failure "app:$id"

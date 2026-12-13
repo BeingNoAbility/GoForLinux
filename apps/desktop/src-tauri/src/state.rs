@@ -103,7 +103,7 @@ impl AppState {
             build_lock: Mutex::new(()),
             togo_benchmarks: Mutex::new(HashMap::new()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            startup_recipe_consumed: AtomicBool::new(false)),
+            startup_recipe_consumed: AtomicBool::new(false),
             remote_catalog_url,
             trusted_public_keys,
         }
