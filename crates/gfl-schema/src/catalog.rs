@@ -62,7 +62,25 @@ pub struct DistroSpec {
     #[serde(default)]
     pub summary_i18n: BTreeMap<String, String>,
     pub iso: IsoSpec,
+    /// Optional pre-installed `.raw.zst` Golden Portable SSD image for `OutputMode::LinuxToGo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo: Option<ToGoImageSpec>,
     pub pools: DistroPools,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToGoImageSpec {
+    pub filename: String,
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    /// Optional pinned SHA-256 of the `.raw.zst` stream; when `None`, resolved via `checksum_url`.
+    #[serde(default)]
+    pub sha256: Option<String>,
+    pub checksum_url: String,
+    pub relative_path: String,
+    pub pool: String,
+    pub root_fs: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -475,14 +493,14 @@ impl RemoteCatalog {
                     d.version, d.id
                 )));
             }
-            if d.family == DistroFamily::Ubuntu
+            if matches!(d.family, DistroFamily::Ubuntu)
                 && !d
                     .codename
                     .as_deref()
                     .is_some_and(|c| CODENAME_RE.is_match(c))
             {
                 return Err(CatalogLookupError::InvalidEntry(format!(
-                    "Ubuntu distro `{}` must define a valid ASCII codename",
+                    "APT distro `{}` must define a valid ASCII codename",
                     d.id
                 )));
             }
@@ -517,6 +535,43 @@ impl RemoteCatalog {
             self.pool(d, &d.pools.flathub)?;
             if let Some(rf) = &d.pools.rpmfusion {
                 self.pool(d, rf)?;
+            }
+            if let Some(tg) = &d.togo {
+                if !is_safe_iso_filename(&tg.filename)
+                    || !(tg.filename.ends_with(".raw.zst") || tg.filename.ends_with(".img.zst"))
+                {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "unsafe or non-.zst Linux To Go filename `{}` on distro `{}`",
+                        tg.filename, d.id
+                    )));
+                }
+                if tg.compressed_bytes == 0 || tg.uncompressed_bytes < tg.compressed_bytes {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "invalid Linux To Go byte sizes on distro `{}`",
+                        d.id
+                    )));
+                }
+                if !is_safe_relative_repo_path(&tg.relative_path) {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "unsafe Linux To Go relative_path `{}` on distro `{}`",
+                        tg.relative_path, d.id
+                    )));
+                }
+                if !tg.checksum_url.starts_with("https://") || !is_safe_url(&tg.checksum_url) {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "unsafe or non-HTTPS Linux To Go checksum_url on distro `{}`",
+                        d.id
+                    )));
+                }
+                if let Some(sha) = &tg.sha256
+                    && !is_valid_sha256(sha)
+                {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "invalid Linux To Go sha256 on distro `{}`",
+                        d.id
+                    )));
+                }
+                self.pool(d, &tg.pool)?;
             }
         }
 
@@ -813,6 +868,7 @@ mod tests {
                     checksum_url: "https://releases.ubuntu.com/26.04/SHA256SUMS".to_string(),
                     relative_path: "26.04/ubuntu-26.04.1-desktop-amd64.iso".to_string(),
                 },
+                togo: None,
                 pools: DistroPools {
                     iso: "iso-pool".to_string(),
                     pkg: "pkg-pool".to_string(),

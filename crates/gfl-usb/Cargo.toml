@@ -13,11 +13,16 @@ hadris-iso.workspace = true
 hadris-io.workspace = true
 fatfs.workspace = true
 crc32fast.workspace = true
+hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+ruzstd = "0.8"
 thiserror.workspace = true
 tracing.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 gpt.workspace = true

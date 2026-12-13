@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
 };
@@ -26,10 +27,13 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW;
 
 use crate::mapping::{
     WlanXmlClassification, classify_gpu_device, classify_wifi_device, classify_wlan_profile_xml,
-    evaluate_preflight_advisories_with_storage, infer_oem_boot_hotkey, klid_to_xkb,
+    evaluate_preflight_advisories_full, infer_oem_boot_hotkey, klid_to_xkb,
     windows_locale_to_posix, windows_tz_to_iana,
 };
-use crate::win_disks::{has_locked_bitlocker_fixed_volume, probe_max_internal_unallocated_bytes};
+use crate::win_disks::{
+    has_locked_bitlocker_fixed_volume, probe_max_internal_unallocated_bytes,
+    query_win_cache_free_bytes,
+};
 use crate::{
     DetectedGpu, DetectedWifiAdapter, FirmwareMode, HostDefaults, HostInfoService,
     HostPreflightReport, PlatformError, WifiImportOutcome,
@@ -86,6 +90,13 @@ fn detect_keyboard() -> (&'static str, Option<&'static str>) {
     } else {
         ("us", None)
     }
+}
+
+fn detect_total_ram_bytes() -> Option<u64> {
+    let mut ms: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut ms) };
+    (ok != 0 && ms.ullTotalPhys > 0).then_some(ms.ullTotalPhys)
 }
 
 struct RegKey(HKEY);
@@ -259,8 +270,20 @@ fn detect_bios_manufacturer_and_hotkey() -> (Option<String>, Option<String>) {
     };
     let vendor = query_reg_string(&bios_key, "SystemManufacturer")
         .or_else(|| query_reg_string(&bios_key, "BaseBoardManufacturer"));
-    let product = query_reg_string(&bios_key, "SystemProductName")
-        .or_else(|| query_reg_string(&bios_key, "BaseBoardProduct"));
+    let mut prod_parts = Vec::new();
+    for key_name in [
+        "SystemProductName",
+        "SystemVersion",
+        "SystemFamily",
+        "BaseBoardProduct",
+    ] {
+        if let Some(v) = query_reg_string(&bios_key, key_name)
+            && !prod_parts.contains(&v)
+        {
+            prod_parts.push(v);
+        }
+    }
+    let product = (!prod_parts.is_empty()).then(|| prod_parts.join(" "));
     let Some(raw_vendor) = vendor else {
         return (None, None);
     };
@@ -580,7 +603,10 @@ impl HostInfoService for WindowsHostInfoService {
         let gpus = detect_gpus();
         let wifi_adapters = detect_wifi_adapters();
         let max_internal_unallocated_bytes = probe_max_internal_unallocated_bytes();
-        let advisories = evaluate_preflight_advisories_with_storage(
+        let total_ram_bytes = detect_total_ram_bytes();
+        let cache_free_bytes = query_win_cache_free_bytes();
+        let host_arch = Some(std::env::consts::ARCH.to_string());
+        let advisories = evaluate_preflight_advisories_full(
             firmware,
             secure_boot,
             &gpus,
@@ -589,6 +615,8 @@ impl HostInfoService for WindowsHostInfoService {
             bitlocker_active,
             &wifi_adapters,
             max_internal_unallocated_bytes,
+            total_ram_bytes,
+            false,
         );
 
         HostPreflightReport {
@@ -603,6 +631,9 @@ impl HostInfoService for WindowsHostInfoService {
             system_manufacturer,
             boot_menu_hotkey,
             max_internal_unallocated_bytes,
+            host_arch,
+            total_ram_bytes,
+            cache_free_bytes,
         }
     }
 }
