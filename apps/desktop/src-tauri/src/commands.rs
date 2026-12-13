@@ -1514,7 +1514,7 @@ async fn acquire_verified_togo_image(
                 http_client,
                 &tg.pool,
                 togo_pool,
-                Some(&tg.relative_path),
+                None,
                 &tags,
                 &ProbeConfig::default(),
             )

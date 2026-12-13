@@ -43,7 +43,19 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: apps/desktop/web
-        run: npm install --no-audit --no-fund
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              SUMMARY=$(tail -n 30 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
+              echo "::error title=npm install failed (Pages)::${SUMMARY}"
+              exit 1
+            fi
+            sleep 5
+          done
 
       - name: Typecheck, test & build static Web Recipe Hub
         working-directory: apps/desktop/web

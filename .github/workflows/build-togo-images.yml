@@ -22,7 +22,7 @@ on:
           - bazzite-nvidia
           - all
       publish_release:
-        description: "Publish `.raw.zst` + `SHA256SUMS` to the `togo-images-v1` GitHub Release"
+        description: "Publish `.raw.zst` / `.partNN` + `SHA256SUMS` to the `togo-images-v1` GitHub Release"
         required: false
         type: boolean
         default: false
@@ -75,18 +75,26 @@ jobs:
         env:
           TARGET_DISTRO: ${{ matrix.distro }}
         run: |
+          set -o pipefail
           chmod +x scripts/build-togo-image.sh
-          sudo ./scripts/build-togo-image.sh --distro "$TARGET_DISTRO" --out ./dist-togo
+          if ! sudo ./scripts/build-togo-image.sh \
+            --distro "$TARGET_DISTRO" \
+            --out ./dist-togo \
+            --split-for-github-release 2>&1 | tee "$RUNNER_TEMP/build-togo.log"; then
+            SUMMARY=$(tail -n 35 "$RUNNER_TEMP/build-togo.log" | tr '\r\n' '  ')
+            echo "::error title=build-togo-image.sh failed (${TARGET_DISTRO})::${SUMMARY}"
+            exit 1
+          fi
           ls -lh ./dist-togo
 
-      - name: Attest SLSA build provenance for `.raw.zst` image
+      - name: Attest SLSA build provenance for `.raw.zst` image & parts
         if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: ./dist-togo/*.raw.zst
+          subject-checksums: ./dist-togo/SHA256SUMS
 
-      - name: Upload `.raw.zst` & per-distro checksum to `togo-images-v1`
+      - name: Upload `.raw.zst` (or `<=1900 MiB` `.partNN` chunks) & checksum sidecar to `togo-images-v1`
         if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -94,22 +102,50 @@ jobs:
         run: |
           set -euo pipefail
           TAG="togo-images-v1"
-          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off)."
+          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --repo "$REPO" \
               --title "GoForLinux — Reproducible Linux To Go Golden Images (v1)" \
               --notes "$NOTES" || true
           fi
+
+          shopt -s nullglob
+          SIDECARS=(./dist-togo/*.raw.zst.sha256)
+          if (( ${#SIDECARS[@]} != 1 )); then
+            echo "::error title=Missing sidecar::Expected exactly 1 .raw.zst.sha256 in ./dist-togo"
+            exit 1
+          fi
+          ZST_BASE="$(basename "${SIDECARS[0]}" .sha256)"
+
+          # Remove any stale single-file or split-part assets for this distro before uploading fresh parts.
+          EXISTING_ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          while IFS= read -r asset; do
+            [ -n "$asset" ] || continue
+            if [[ "$asset" == "$ZST_BASE" || "$asset" == "${ZST_BASE}".part* ]]; then
+              gh release delete-asset "$TAG" "$asset" --repo "$REPO" --yes || true
+            fi
+          done <<< "$EXISTING_ASSETS"
+
+          UPLOAD_FILES=()
+          if [ -f "./dist-togo/$ZST_BASE" ]; then
+            UPLOAD_FILES+=("./dist-togo/$ZST_BASE")
+          fi
+          for part_file in ./dist-togo/"${ZST_BASE}".part*; do
+            [ -f "$part_file" ] && UPLOAD_FILES+=("$part_file")
+          done
+          UPLOAD_FILES+=("${SIDECARS[0]}")
+
+          echo "Uploading ${#UPLOAD_FILES[@]} release asset(s) for ${ZST_BASE}: ${UPLOAD_FILES[*]}"
           for attempt in 1 2 3; do
-            if gh release upload "$TAG" \
-              ./dist-togo/*.raw.zst \
-              ./dist-togo/*.raw.zst.sha256 \
-              --repo "$REPO" \
-              --clobber; then
+            if gh release upload "$TAG" "${UPLOAD_FILES[@]}" --repo "$REPO" --clobber 2>&1 | tee "$RUNNER_TEMP/gh-upload.log"; then
               break
             fi
-            [ "$attempt" -lt 3 ] || exit 1
+            if [ "$attempt" -eq 3 ]; then
+              SUMMARY=$(tail -n 25 "$RUNNER_TEMP/gh-upload.log" | tr '\r\n' '  ')
+              echo "::error title=gh release upload failed (${ZST_BASE})::${SUMMARY}"
+              exit 1
+            fi
             sleep 5
           done
 
@@ -126,6 +162,9 @@ jobs:
         run: |
           set -euo pipefail
           TAG="togo-images-v1"
+          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
+          gh release edit "$TAG" --repo "$REPO" --notes "$NOTES" >/dev/null 2>&1 || true
+
           WORK="$(mktemp -d)"
           gh release download "$TAG" --repo "$REPO" --pattern "SHA256SUMS" --dir "$WORK" 2>/dev/null || true
           gh release download "$TAG" --repo "$REPO" --pattern "*.raw.zst.sha256" --dir "$WORK"
@@ -136,12 +175,15 @@ jobs:
           work = pathlib.Path(sys.argv[1])
           entries: dict[str, str] = {}
 
+          def is_togo_entry(fname: str) -> bool:
+              return fname.endswith(".raw.zst") or bool(re.search(r"\.raw\.zst\.part\d+$", fname))
+
           def ingest(text: str) -> None:
               for line in text.splitlines():
                   m = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?([^\s]+)\s*$", line)
                   if m:
                       digest, fname = m.group(1).lower(), pathlib.Path(m.group(2)).name
-                      if fname.endswith(".raw.zst"):
+                      if is_togo_entry(fname):
                           entries[fname] = digest
 
           existing = work / "SHA256SUMS"
@@ -149,6 +191,11 @@ jobs:
               ingest(existing.read_text(encoding="utf-8"))
 
           for sidecar in sorted(work.glob("*.raw.zst.sha256")):
+              base = sidecar.name[: -len(".sha256")]
+              # Drop stale part entries for `base` before ingesting the fresh sidecar.
+              for k in list(entries.keys()):
+                  if k == base or k.startswith(f"{base}.part"):
+                      del entries[k]
               ingest(sidecar.read_text(encoding="utf-8"))
 
           if not entries:
