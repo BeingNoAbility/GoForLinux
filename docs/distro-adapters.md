@@ -1,6 +1,6 @@
-# GoForLinux — 双发行版 Adapter 与注入规范（Global-First · 实现同步版）
+# GoForLinux — 发行版 Adapter 与注入规范
 
-> 本文档与 `crates/gfl-adapter` 及 `crates/gfl-usb` 实际代码保持严格一致，定义 **Ubuntu 26.04 LTS Desktop** 与 **Fedora KDE Plasma Desktop 45 Live** 的无人值守配置、安装器凭据零落盘隔离、单内盘防误抹保护、UEFI GRUB 菜单渲染、多镜像源防劫持故障切换及后台非阻塞首次开机（First-Boot）收尾流水线。
+> 本文档与 `crates/gfl-adapter` 及 `crates/gfl-usb` 代码实现同步，说明 **Ubuntu 26.04 LTS Desktop**、**Fedora KDE Plasma 45** 与 **Bazzite (Fedora Atomic)** 的无人值守配置、凭据隔离、单内置盘清盘守卫、UEFI GRUB 菜单渲染、首次开机后台收尾以及 **`Linux To Go` 随身系统首启流水线**。
 
 ## 1. 通用架构约束（所有 Adapter 强制遵守）
 
@@ -29,7 +29,7 @@
 ### 2.1 U 盘与 CIDATA 种子注入布局（`gfl/payload/` 凭据隔离）
 
 Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目标系统的 `/var/log/installer/autoinstall-user-data` 与 `subiquity-server-debug.log`。为彻底杜绝 Wi-Fi 明文密码与带认证代理凭据落入安装器日志：
-- 所有 `InstalledFile` 独立暂存于安装介质 `gfl/payload/{idx:02}-{basename}`（以及 `export-vm` 的 `CIDATA` 种子镜像 `gfl-payload/{idx:02}-{basename}`），且带 `user:pass@` 的代理地址绝不写入 `autoinstall.proxy`：
+- 所有 `InstalledFile` 独立暂存于安装介质 `gfl/payload/{idx:02}-{basename}`（以及 `export-vm` 的 `CIDATA` 种子镜像 `gfl-payload/{idx:02}-{basename}`），带 `user:pass@` 的认证代理仅写入 `0600` 权限独立配置文件而不写入 `autoinstall.proxy`：
 
 ```text
 /                                 (FAT32, LABEL=GOFORLINUX)
@@ -77,12 +77,12 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
   - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `disabled`、`enabled` 或 `unknown`。
   - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
     - `disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
-    - `enabled` 时绝不强装未签名驱动导致黑屏，而是写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；用户首次登录图形桌面时，`desktop-check` 会检测 `nvidia-mok-pending` 并弹出精准的“需双击 MOK 签名向导启用 NVIDIA 独显”提示（而非误导性的“全部驱动已装好”假成功通知）。
+    - `enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
 - `gfl_gaming` 在安装 `steam-devices` 手柄规则包前强制先确保 `gfl_rpmfusion` 就绪；代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 与 KWin VRR（可变刷新率）配置均幂等落盘。
 
 ## 4. 非阻塞首次开机收尾、游戏沙箱连通与预装辅助工具
 
-1. **后台非阻塞运行（绝不卡黑屏）与休眠防中断**：
+1. **后台异步运行与休眠防中断**：
    - `gfl-firstboot.service` 仅声明 `After=NetworkManager.service network-online.target ...`，**严禁声明 `Before=display-manager.service`**，确保用户首次开机秒进图形登录界面与桌面，后台异步完成 Flatpak 下载与收尾。
    - `provision.sh firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:shutdown:idle` 保护安装过程不被笔记本合盖休眠打断；硬超时 `TimeoutStartSec=1200` + `ExecStopPost=finalize-firstboot` 确保永不死循环，超时未完成项自动生成 `Finish GoForLinux Setup` 一键补装快捷方式。
 2. **本地化桌面目录自动同步（`gfl_sync_localized_desktop_shortcuts`）**：
@@ -91,8 +91,8 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
    - **动态 Flatpak MangoHud 分支匹配**：`gfl_flatpak_stage` 安装完游戏应用后，动态查询已安装的 `org.freedesktop.Platform` 运行时分支（如 `24.08`、`25.08` 等，默认兜底 `24.08`），按实际分支逐一安装 `org.freedesktop.Platform.VulkanLayer.MangoHud//<branch>`，并为 Flatpak Steam / Heroic / Lutris 注入 `--filesystem=xdg-config/MangoHud:ro`，为 ProtonUp-Qt（`net.davidotek.pupgui2`）打通 Steam（原生 + Flatpak）、Heroic 与 Lutris 的 `compatibilitytools.d` 沙箱目录权限。
    - **`gamemode` 组时序保障**：在 `gfl_native_stage` 安装完 `gamemode` 软件包后再次无锁执行 `gfl_sync_gamemode_group`，确保安装前尚不存在 `gamemode` 系统组时也能把目标用户可靠加入 `gamemode` 组。
 4. **预装系统自检与双系统游戏库助手**：
-   - **`/usr/share/goforlinux/setup-receipt.html`（离线装机成绩单与同款 `#r=` 二维码）**：构建期纯 Rust 离线生成内嵌 ISO/IEC 18004 SVG 二维码的零机密装机成绩单网页与应用菜单快捷方式（`goforlinux-receipt.desktop`），扫码即可在在线配方工坊复刻同款软件与驱动配置。
-   - **`/usr/local/bin/gfl-doctor`**：支持人类可读终端输出与 `--json` 机房自动化验收输出（涵盖 `firstboot_done`、`nvidia_mok_pending`、`gamemode_group_member`、`dev_toolchain`、`container_runtime`、`container_ready`、`ssh_server_enabled`、`receipt_present` 与零机密 `recipe_share_url`）。
+   - **`/usr/share/goforlinux/setup-receipt.html`（离线装机成绩单与同款 `#r=` 二维码）**：构建期离线生成内嵌 ISO/IEC 18004 SVG 二维码的装机配置摘要页与应用菜单快捷方式（`goforlinux-receipt.desktop`），扫码即可在在线配方工坊打开同款软件与驱动配置。
+   - **`/usr/local/bin/gfl-doctor`**：支持终端可读输出与 `--json` 自动化验收输出（涵盖 `firstboot_done`、`nvidia_mok_pending`、`gamemode_group_member`、`dev_toolchain`、`container_runtime`、`container_ready`、`ssh_server_enabled`、`receipt_present` 与 `recipe_share_url`）。
    - **`/usr/local/bin/gfl-ntfs-steam-helper`**（含应用程序菜单快捷方式 `goforlinux-ntfs-steam.desktop`）：拒绝 `sudo` / `root` 直接执行以防污染 `/root`，支持 `--interactive` 自动扫描已挂载 NTFS 分区上的 `SteamLibrary`，将 `steamapps/compatdata` 与 `steamapps/shadercache` 双目录安全软链接至 `~/.local/share/Steam/ntfs-*`，并支持 `--print-fstab` / `--setup-fstab` 幂等生成带 `nofail,windows_names` 防卡开机保护的 `/etc/fstab` (`ntfs3`) 持久化自动挂载规则。
 
 ## `fedora-atomic-v1` — Bazzite (Fedora Atomic / `bootc` / OSTree)

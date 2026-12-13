@@ -578,8 +578,8 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
     <span class="eyebrow">GoForLinux Setup Receipt · 装机成绩单</span>
     <h1>{distro}</h1>
     <p class="sub">
-      Preconfigured by GoForLinux. Scan the QR code or share the zero-secret <code>#r=</code> recipe link below so friends or classmates can clone this exact software &amp; driver setup (zero passwords, Wi-Fi keys, or SSH keys are ever included).<br>
-      由 GoForLinux 预配置生成。扫码或复制下方零机密 <code>#r=</code> 配方链接，即可让同学或朋友一键复刻同款系统与软件清单（绝不包含任何密码、Wi-Fi 密钥或 SSH 公钥）。
+      Configured with GoForLinux. Scan the QR code or share the <code>#r=</code> recipe link below to open or share this distro, driver, and software setup in the Online Recipe Workshop.<br>
+      通过 GoForLinux 预配置生成。扫码或复制下方 <code>#r=</code> 配方链接，即可在在线配方工坊打开或分享同款系统与软件配置。
     </p>
     <div class="grid">
       <div>
@@ -635,8 +635,8 @@ pub fn render_setup_receipt_desktop() -> &'static str {
      Type=Application\n\
      Name=GoForLinux Setup Receipt & Recipe QR\n\
      Name[zh_CN]=GoForLinux 装机成绩单与同款配方码\n\
-     Comment=View your provisioned drivers/apps and share a zero-secret #r= clone QR code\n\
-     Comment[zh_CN]=离线查看本机预配置清单，并扫码分享零密码泄露的同款 #r= 装机配方\n\
+     Comment=View your configured drivers/apps and share a #r= setup recipe QR code\n\
+     Comment[zh_CN]=查看本机预配置软件清单并扫码分享同款 #r= 装机配方\n\
      Exec=xdg-open /usr/share/goforlinux/setup-receipt.html\n\
      Icon=emblem-default\n\
      Terminal=false\n\
@@ -651,8 +651,8 @@ pub fn render_setup_receipt_desktop_for_path(receipt_html_path: &str) -> String 
          Type=Application\n\
          Name=GoForLinux Setup Receipt & Recipe QR\n\
          Name[zh_CN]=GoForLinux 装机成绩单与同款配方码\n\
-         Comment=View your provisioned drivers/apps and share a zero-secret #r= clone QR code\n\
-         Comment[zh_CN]=离线查看本机预配置清单，并扫码分享零密码泄露的同款 #r= 装机配方\n\
+         Comment=View your configured drivers/apps and share a #r= setup recipe QR code\n\
+         Comment[zh_CN]=查看本机预配置软件清单并扫码分享同款 #r= 装机配方\n\
          Exec=xdg-open {receipt_html_path}\n\
          Icon=emblem-default\n\
          Terminal=false\n\
