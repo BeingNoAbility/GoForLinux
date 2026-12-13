@@ -246,6 +246,9 @@ jobs:
         working-directory: apps/desktop/web
         run: npm run build:desktop
 
+      - name: Materialize Tauri bundle icons (`32x32.png`, `icon.icns`, `icon.ico`)
+        run: node apps/desktop/scripts/ensure-icons.mjs
+
       - name: Clippy workspace on macOS (all-targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -317,6 +320,9 @@ jobs:
       - name: Build desktop frontend dist for Tauri asset embedding
         working-directory: apps/desktop/web
         run: npm run build:desktop
+
+      - name: Materialize Tauri bundle icons (`32x32.png`, `icon.icns`, `icon.ico`)
+        run: node apps/desktop/scripts/ensure-icons.mjs
 
       - name: Clippy workspace on Windows (all-targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
