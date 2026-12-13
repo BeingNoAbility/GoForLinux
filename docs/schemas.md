@@ -157,3 +157,12 @@ pub struct GeneratedPayload {
     pub ventoy_files: Vec<OverlayFile>,
 }
 ```
+
+## 5. Phase 6 (`v0.4.0`) 扩展数据契约：`OutputMode::LinuxToGo`、`ToGoImageSpec` 与 `FlashDigestManifest`
+
+1. **`OutputMode::LinuxToGo`（`"linux_to_go"`）**：
+   - `UserIntent.output.mode` 新增 `linux_to_go` 变体，指示引擎跳过传统 ISO 安装器制作，改为流式解压 `.raw.zst` 随身固态黄金镜像并通过 `GFLSEED` 分区交付用户配置。
+2. **`DistroSpec.togo: Option<ToGoImageSpec>`**：
+   - 为支持随身固态工作站的发行版声明可复现 `.raw.zst` 黄金镜像元数据（`filename`、`compressed_bytes`、`uncompressed_bytes`、`sha256`、`checksum_url`、`relative_path`、`pool`、`root_fs`），全部字段同样受 HTTPS、`is_safe_relative_repo_path` 与 `mirror_pools` 引用完整性校验约束。
+3. **盘后回读校验清单 `FlashDigestManifest`（`/gfl/flash-manifest.json`）**：
+   - 在 `SingleFat32` 与 `DualEspIso9660` 写盘阶段自动生成并嵌入，记录 `distro_id`、`adapter_id`、`layout`、`has_offline_cache` 以及全部分区核心 EFI/GRUB/无人值守载荷的预期 SHA-256，供 `gfl_usb::verify_usb_image` 在释放物理句柄前逐字节回读核验。
