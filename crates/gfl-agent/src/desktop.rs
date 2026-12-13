@@ -586,7 +586,7 @@ pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_p
     println!("============================================================");
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use gfl_schema::{ImePreset, RegionProfile};

@@ -434,7 +434,7 @@ pub fn apply_fedora_kickstart(
     Ok(selected)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

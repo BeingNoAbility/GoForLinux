@@ -591,6 +591,7 @@ mod tests {
         assert_eq!(raw.matches("UUID=A1B2-C3D4-9988").count(), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn link_steam_subdir_migrates_existing_and_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
