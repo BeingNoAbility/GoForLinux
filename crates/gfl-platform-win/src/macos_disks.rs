@@ -26,7 +26,8 @@ use crate::{PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
 
 #[cfg(target_os = "macos")]
 use crate::{
-    DiskService, FormattedUsb, MountedVentoyVolume, RawUsbDevice, RestoredUsb, check_disk_safety,
+    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, FormattedUsb, MountedVentoyVolume, RawUsbDevice,
+    RestoredUsb, UsbSpeedBenchmarkReport, benchmark_4k_random_writes_on_device, check_disk_safety,
     disk_ids_match, verify_disk_identity,
 };
 #[cfg(target_os = "macos")]
@@ -693,6 +694,11 @@ pub fn evaluate_macos_disks_from_plists(
             .to_string();
 
         let serial = serial_map.get(&bsd).cloned();
+        let model_up = model.to_ascii_uppercase();
+        let is_ssd_like = info
+            .get("SolidState")
+            .and_then(PlistValue::as_bool)
+            .or_else(|| Some(!removable || model_up.contains("SSD") || model_up.contains("NVME")));
 
         candidates.push(PhysicalDisk {
             disk_number: disk_num,
@@ -703,6 +709,7 @@ pub fn evaluate_macos_disks_from_plists(
             bus,
             removable,
             is_system_disk,
+            is_ssd_like,
         });
     }
 
@@ -1010,6 +1017,51 @@ impl DiskService for MacOsDiskService {
             volume_label: report.volume_label,
             size_bytes: report.partition_bytes,
         })
+    }
+
+    fn benchmark_usb_for_togo(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
+        use std::os::fd::AsRawFd;
+
+        let is_ssd_candidate = self
+            .list_usb_disks(allow_fixed_usb)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|d| disk_ids_match(&d.disk_id, disk_id))
+                    .map(|d| d.is_ssd_like.unwrap_or(!d.removable))
+            })
+            .unwrap_or(false);
+
+        let mut raw =
+            self.open_raw_usb_verified(disk_id, allow_fixed_usb, expected_size, expected_serial)?;
+        unsafe {
+            let _ = libc::fcntl(raw.file.as_raw_fd(), libc::F_NOCACHE, 1);
+        }
+        let canonical_id = raw.disk_id.clone();
+        let size_bytes = raw.size_bytes;
+        let res = benchmark_4k_random_writes_on_device(
+            &mut raw.file,
+            size_bytes,
+            DEFAULT_TOGO_BENCHMARK_BUDGET,
+            &canonical_id,
+            is_ssd_candidate,
+            |f| {
+                let fd = f.as_raw_fd();
+                if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } < 0 {
+                    f.sync_all()?;
+                }
+                Ok(())
+            },
+        );
+        drop(raw);
+        let _ = run_macos_cmd("/usr/sbin/diskutil", &["mountDisk", &canonical_id]);
+        Ok(res?)
     }
 }
 
