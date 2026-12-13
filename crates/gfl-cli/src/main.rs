@@ -35,11 +35,11 @@ use gfl_schema::{
     region_tags,
 };
 use gfl_usb::{
-    MIN_TOGO_DISK_BYTES, TOGO_ROOT_LABEL, TOGO_SEED_LABEL, ToGoWriteOptions, UsbLayout,
-    UsbWriteOptions, analyze, build_virtual_usb_with_cache, check_layout,
-    export_offline_cache_to_ventoy, export_ventoy_bundle_with_mode, export_vm_seed_iso,
-    inspect_ventoy_recipes, preflight_iso, remove_ventoy_recipe, select_usb_layout,
-    verify_usb_image, write_linux_togo_device, write_to_directory, write_usb_device_with_options,
+    MIN_TOGO_DISK_BYTES, TOGO_ROOT_LABEL, TOGO_SEED_LABEL, ToGoWriteOptions, UsbWriteOptions,
+    analyze, build_virtual_usb_with_cache, check_layout, export_offline_cache_to_ventoy,
+    export_ventoy_bundle_with_mode, export_vm_seed_iso, inspect_ventoy_recipes, preflight_iso,
+    remove_ventoy_recipe, select_usb_layout, verify_usb_image, write_linux_togo_device,
+    write_to_directory, write_usb_device_with_options,
 };
 use thiserror::Error;
 
@@ -157,6 +157,16 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
+    /// Materialize `catalog/builtins.v04.json` into a standalone `catalog.v1.json` ready for cold-key signing.
+    ExportEnrichedCatalog {
+        /// Base catalog JSON (defaults to the bundled `catalog/catalog.v1.json` when omitted).
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        set_generated_at: Option<String>,
+    },
     /// Validate and sign a `catalog.v1.json` file with a Minisign secret key, producing `<catalog>.minisig`.
     SignCatalog {
         #[arg(long)]
@@ -167,6 +177,9 @@ enum Command {
         out_sig: Option<PathBuf>,
         #[arg(long)]
         set_generated_at: Option<String>,
+        /// Materialize `catalog/builtins.v04.json` (Bazzite, To-Go, 4-locale i18n) into `--catalog` before signing.
+        #[arg(long)]
+        enrich_builtins: bool,
         #[arg(long)]
         trusted_comment: Option<String>,
         #[arg(long)]
@@ -526,7 +539,7 @@ fn default_minisig_path(catalog_path: &Path) -> PathBuf {
 fn togo_as_iso_spec(tg: &ToGoImageSpec) -> IsoSpec {
     IsoSpec {
         filename: tg.filename.clone(),
-        size_bytes: tg.compressed_bytes,
+        size_bytes: 0,
         sha256: tg.sha256.clone(),
         checksum_url: tg.checksum_url.clone(),
         relative_path: tg.relative_path.clone(),
@@ -620,20 +633,49 @@ fn generate_catalog_keypair_files(
     Ok(pk_b64)
 }
 
+fn export_enriched_catalog_file(
+    base_catalog_path: Option<&Path>,
+    out_path: &Path,
+    set_generated_at: Option<&str>,
+) -> Result<RemoteCatalog, CliError> {
+    let mut parsed: RemoteCatalog = match base_catalog_path {
+        Some(p) => serde_json::from_slice(&std::fs::read(p)?)?,
+        None => serde_json::from_str(gfl_catalog::BUNDLED_CATALOG_JSON)?,
+    };
+    gfl_catalog::augment_v04_builtins(&mut parsed);
+    if let Some(ts) = set_generated_at {
+        parsed.generated_at = ts.trim().to_string();
+    }
+    parsed.validate()?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut pretty = serde_json::to_string_pretty(&parsed)?;
+    pretty.push('\n');
+    std::fs::write(out_path, pretty.as_bytes())?;
+    Ok(parsed)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sign_catalog_file(
     catalog_path: &Path,
     secret_key_path: &Path,
     out_sig: Option<PathBuf>,
     set_generated_at: Option<&str>,
+    enrich_builtins: bool,
     trusted_comment: Option<&str>,
     untrusted_comment: Option<&str>,
     password: Option<String>,
     verify_trusted_ring: bool,
 ) -> Result<(PathBuf, String, RemoteCatalog), CliError> {
-    if let Some(ts) = set_generated_at {
+    if set_generated_at.is_some() || enrich_builtins {
         let mut parsed: RemoteCatalog = serde_json::from_slice(&std::fs::read(catalog_path)?)?;
-        parsed.generated_at = ts.trim().to_string();
+        if enrich_builtins {
+            gfl_catalog::augment_v04_builtins(&mut parsed);
+        }
+        if let Some(ts) = set_generated_at {
+            parsed.generated_at = ts.trim().to_string();
+        }
         parsed.validate()?;
         let mut pretty = serde_json::to_string_pretty(&parsed)?;
         pretty.push('\n');
@@ -1426,11 +1468,31 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             println!("  Public key file    : {}", out_pub.display());
             println!("  Secret key file    : {}", out_key.display());
         }
+        Command::ExportEnrichedCatalog {
+            catalog,
+            out,
+            set_generated_at,
+        } => {
+            let enriched = export_enriched_catalog_file(
+                catalog.as_deref(),
+                &out,
+                set_generated_at.as_deref(),
+            )?;
+            println!(
+                "OK exported enriched catalog -> `{}` ({} distros, {} pools, {} apps, generated {})",
+                out.display(),
+                enriched.distros.len(),
+                enriched.mirror_pools.len(),
+                enriched.curated_apps.len(),
+                enriched.generated_at
+            );
+        }
         Command::SignCatalog {
             catalog,
             secret_key,
             out_sig,
             set_generated_at,
+            enrich_builtins,
             trusted_comment,
             untrusted_comment,
             verify_trusted_ring,
@@ -1443,6 +1505,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 &secret_key,
                 out_sig,
                 set_generated_at.as_deref(),
+                enrich_builtins,
                 trusted_comment.as_deref(),
                 untrusted_comment.as_deref(),
                 pw,
@@ -2193,18 +2256,23 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 .ok_or_else(|| gfl_platform_win::PlatformError::DiskNotFound(disk.clone()))?;
             verify_disk_identity(found, expected_size, expected_serial.as_deref())?;
 
-            let (analysis, _) = analyze(&iso)?;
-            let planned_layout = select_usb_layout(&analysis)?;
-            let effective_cap = match planned_layout {
-                UsbLayout::SingleFat32 => found.size_bytes.min(MAX_WIN_FAT32_PART_BYTES),
-                UsbLayout::DualEspIso9660 => found.size_bytes,
-            };
-            preflight_iso(&iso, &pre_payload, Some(effective_cap))?;
+            preflight_iso(&iso, &pre_payload, None)?;
 
             let (cache_dir, pinned_shas, _temp_guard) =
                 resolve_cli_offline_cache(&intent, &cat, bundle_packages, offline_cache_dir)
                     .await?;
             let payload = generate_payload_with_pinned_hashes(&intent, &cat, &pinned_shas)?;
+            gfl_usb::preflight_iso_with_options(
+                &iso,
+                &payload,
+                Some(found.size_bytes),
+                &UsbWriteOptions {
+                    max_single_fat32_bytes: Some(MAX_WIN_FAT32_PART_BYTES),
+                    force_layout: None,
+                    iso9660_max_extent_bytes: None,
+                    offline_cache_dir: cache_dir.clone(),
+                },
+            )?;
 
             let pinned_serial = expected_serial.as_deref().or(found.serial.as_deref());
             let mut raw = svc.open_raw_usb_verified(
@@ -2237,7 +2305,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     }
                 },
             )?;
-            let verified = verify_usb_image(&mut raw.file, raw.size_bytes)?;
+            let verified =
+                gfl_usb::verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align)?;
             raw.finish()?;
             println!(
                 "Flashed & verified {} ({}, layout={:?}, {} files, {} verified hashes, GRUB: {:?})",
@@ -2350,6 +2419,19 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 resolve_cli_offline_cache(&intent, &cat, bundle_packages, offline_cache_dir)
                     .await?;
             let seed_files = generate_togo_seed_files(&intent, &spec, &cat, &pinned_shas)?;
+            let togo_opts = ToGoWriteOptions {
+                expected_compressed_sha256: expected_zst_sha,
+                offline_cache_dir: cache_dir,
+                ..ToGoWriteOptions::default()
+            };
+            gfl_usb::preflight_linux_togo_image(
+                &image_path,
+                &seed_files,
+                &togo_opts,
+                Some(found.size_bytes),
+                None,
+                &mut |_| {},
+            )?;
 
             let mut raw = svc.open_raw_usb_verified(
                 &disk,
@@ -2365,11 +2447,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 raw.sector_align,
                 &image_path,
                 &seed_files,
-                ToGoWriteOptions {
-                    expected_compressed_sha256: expected_zst_sha,
-                    offline_cache_dir: cache_dir,
-                    ..ToGoWriteOptions::default()
-                },
+                togo_opts,
                 None,
                 &mut |p| {
                     if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total)
@@ -2380,6 +2458,13 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         last_pct = pct;
                     }
                 },
+            )?;
+            gfl_usb::verify_linux_togo_device(
+                &mut raw.file,
+                raw.size_bytes,
+                raw.sector_align,
+                &seed_files,
+                report.has_offline_cache,
             )?;
             raw.finish()?;
             println!(
@@ -2770,12 +2855,20 @@ mod tests {
             &key_path,
             None,
             Some("2027-01-15T12:00:00Z"),
+            true,
             None,
             None,
             None,
             false,
         )
         .unwrap();
+        let on_disk_cat: RemoteCatalog =
+            serde_json::from_slice(&std::fs::read(&cat_path).unwrap()).unwrap();
+        assert_eq!(
+            on_disk_cat.distros.len(),
+            4,
+            "--enrich-builtins must materialize all 4 distros into signed JSON"
+        );
         assert_eq!(signed_pk, pk_b64);
         assert_eq!(verified.generated_at, "2027-01-15T12:00:00Z");
 
@@ -2788,7 +2881,10 @@ mod tests {
         let bad_cat = dir.path().join("bad-catalog.json");
         std::fs::write(&bad_cat, br#"{"schema_version":1,"generated_at":"not-a-timestamp","distros":[],"mirror_pools":{}}"#).unwrap();
         assert!(
-            sign_catalog_file(&bad_cat, &key_path, None, None, None, None, None, false).is_err()
+            sign_catalog_file(
+                &bad_cat, &key_path, None, None, false, None, None, None, false
+            )
+            .is_err()
         );
     }
 }
