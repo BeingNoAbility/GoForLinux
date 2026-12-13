@@ -705,8 +705,8 @@ fn fedora_global_kickstart_and_live_updates_archive() {
     assert_eq!(p.boot_menu.default_initrd, "/boot/x86_64/loader/initrd");
     assert_eq!(
         p.vm_seed_kernel_args,
-        ["inst.ks=hd:LABEL=OEMDRV:/ks.cfg"],
-        "VM OEMDRV seed uses standard inst.ks"
+        ["inst.updates=hd:LABEL=OEMDRV:/updates.img", "liveinst"],
+        "VM OEMDRV seed overlays interactive-defaults.ks via inst.updates + liveinst on Fedora Live ISOs"
     );
     let safe = &p.boot_menu.entries[0];
     assert_eq!(
@@ -3248,4 +3248,262 @@ fn phase6_doctor_multi_gpu_sysfs_bazzite_receipt_path_and_docker_systemd_check()
         active_json["container_ready"], true,
         "Docker must report container_ready=true when docker.socket is active"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn phase6_togo_live_boot_wipes_gflseed_before_sideload_and_keeps_atomic_firstboot_armed() {
+    use std::collections::BTreeMap;
+
+    let mut i = intent("ubuntu-cn-wipe.json");
+    i.target.distro_id = "bazzite-kde".into();
+    i.output.mode = gfl_schema::OutputMode::LinuxToGo;
+    i.identity.enable_ssh_server = true;
+    i.experience.ime_preset = gfl_schema::ImePreset::Pinyin;
+    i.experience.container_runtime = gfl_schema::ContainerRuntime::Docker;
+    i.software.curated_ids.clear();
+    i.software.flatpak_ids = vec!["org.videolan.VLC".into()];
+
+    let mut cat = catalog();
+    cat.distros.push(gfl_schema::DistroSpec {
+        id: "bazzite-kde".into(),
+        family: gfl_schema::DistroFamily::Fedora,
+        adapter: "fedora-atomic-v1".into(),
+        name: "Bazzite Desktop".into(),
+        version: "45".into(),
+        codename: None,
+        arch: "x86_64".into(),
+        scene_badge_i18n: Default::default(),
+        summary_i18n: Default::default(),
+        iso: gfl_schema::IsoSpec {
+            filename: "bazzite-stable-amd64.iso".into(),
+            size_bytes: 7_907_770_368,
+            sha256: None,
+            checksum_url: "https://download.bazzite.gg/bazzite-stable-amd64.iso-CHECKSUM".into(),
+            relative_path: "bazzite-stable-amd64.iso".into(),
+        },
+        togo: None,
+        pools: gfl_schema::DistroPools {
+            iso: "fedora".into(),
+            pkg: "fedora".into(),
+            rpmfusion: None,
+            flathub: "flathub".into(),
+        },
+    });
+    let distro = cat.distro("bazzite-kde").unwrap();
+    let seed_files =
+        gfl_adapter::generate_togo_seed_files(&i, distro, &cat, &BTreeMap::new()).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seed_dir = tmp.path().join("gflseed");
+    for f in &seed_files {
+        let dst = seed_dir.join(&f.path);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, &f.contents).unwrap();
+        if f.executable {
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let cache_dir = tmp.path().join("gflcache");
+    std::fs::create_dir_all(cache_dir.join(".ostree/repo")).unwrap();
+    std::fs::write(cache_dir.join(".ostree/repo/summary.idx"), b"IDX").unwrap();
+
+    let fake_root = tmp.path().join("atomic-rootfs");
+    std::fs::create_dir_all(fake_root.join("etc")).unwrap();
+    std::fs::write(
+        fake_root.join("etc/fstab"),
+        "LABEL=GFLROOT / btrfs defaults 0 0\n",
+    )
+    .unwrap();
+
+    let mock_bin = tmp.path().join("mock-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let calls_log = tmp.path().join("calls.log");
+    std::fs::write(&calls_log, "").unwrap();
+    for tool in [
+        "btrfs", "swapoff", "useradd", "usermod", "chpasswd", "flatpak",
+    ] {
+        write_exec(
+            &mock_bin.join(tool),
+            &format!(
+                "#!/usr/bin/env bash\necho \"{tool} $*\" >> '{}'\nexit 0\n",
+                calls_log.display()
+            ),
+        );
+    }
+
+    let seed_dev_img = tmp.path().join("gflseed-part.img");
+    std::fs::write(&seed_dev_img, vec![0xA5_u8; 4096]).unwrap();
+
+    let test_path = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let init_script = seed_dir.join("gfl/togo/gfl-togo-init.sh");
+    let out = Command::new("bash")
+        .arg(&init_script)
+        .arg("grow-and-seed")
+        .env("PATH", &test_path)
+        .env("GFL_ROOT_PREFIX", &fake_root)
+        .env("GFL_SEED_DIR", &seed_dir)
+        .env("GFL_OFFLINE_CACHE_DIR", &cache_dir)
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .env("GFL_TOGO_DEFER_SIDELOAD", "1")
+        .env("GFL_TEST_SEED_BLOCK_DEV", &seed_dev_img)
+        .env("GFL_TEST_WIPE_SEED_DEV_FILE", &seed_dev_img)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "gfl-togo-init.sh live-defer mode failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let calls = std::fs::read_to_string(&calls_log).unwrap();
+    assert!(
+        !calls.contains("flatpak "),
+        "live early boot (< 45s) MUST NOT synchronously sideload multi-GiB Flatpaks before wiping GFLSEED:\n{calls}"
+    );
+
+    let state_dir = fake_root.join("var/lib/goforlinux");
+    assert!(
+        !state_dir.join("native.done").exists(),
+        "Bazzite To-Go must NOT prematurely mark native.done before distro-fedora-atomic.sh runs IME/sshd/docker"
+    );
+    assert!(
+        fake_root
+            .join("etc/systemd/system/multi-user.target.wants/gfl-firstboot.service")
+            .is_symlink(),
+        "gfl-firstboot.service must be armed to handle GFLCACHE sideload + Atomic IME/sshd/docker"
+    );
+    assert!(state_dir.join("togo-seeded.done").is_file());
+    assert!(!seed_dir.join("gfl/togo/gfl.env").exists());
+    assert!(!seed_dir.join("gfl/togo/password.sha512").exists());
+    let wiped = std::fs::read(&seed_dev_img).unwrap();
+    assert!(wiped.iter().all(|&b| b == 0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bazzite_ventoy_dracut_hook_prevents_duplicate_interactive_defaults_execution() {
+    let mut cat = catalog();
+    cat.distros.push(gfl_schema::DistroSpec {
+        id: "bazzite-kde".into(),
+        family: gfl_schema::DistroFamily::Fedora,
+        adapter: "fedora-atomic-v1".into(),
+        name: "Bazzite KDE".into(),
+        version: "45".into(),
+        codename: None,
+        arch: "x86_64".into(),
+        scene_badge_i18n: Default::default(),
+        summary_i18n: Default::default(),
+        iso: gfl_schema::IsoSpec {
+            filename: "bazzite-stable-amd64.iso".into(),
+            size_bytes: 7_907_770_368,
+            sha256: None,
+            checksum_url: "https://download.bazzite.gg/bazzite-stable-amd64.iso-CHECKSUM".into(),
+            relative_path: "bazzite-stable-amd64.iso".into(),
+        },
+        togo: None,
+        pools: gfl_schema::DistroPools {
+            iso: "fedora".into(),
+            pkg: "fedora".into(),
+            rpmfusion: None,
+            flathub: "flathub".into(),
+        },
+    });
+    let mut i = intent("fedora-global.json");
+    i.target.distro_id = "bazzite-kde".into();
+    let payload = generate_payload(&i, &cat).unwrap();
+
+    let bridge = payload
+        .ventoy_files
+        .iter()
+        .find(|f| f.path.ends_with("-live-bridge.tar.gz"))
+        .expect("bazzite live-bridge.tar.gz");
+    let tmp = tempfile::tempdir().unwrap();
+    let gz_path = tmp.path().join("bridge.tar.gz");
+    std::fs::write(&gz_path, &bridge.contents).unwrap();
+    let gunzip_out = Command::new("gzip")
+        .args(["-dc", gz_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(gunzip_out.status.success());
+    let tar_str = String::from_utf8_lossy(&gunzip_out.stdout);
+    let hook_start = tar_str.find("#!/bin/sh").expect("hook shebang");
+    let hook_end = tar_str[hook_start..]
+        .find('\0')
+        .map(|off| hook_start + off)
+        .unwrap_or(tar_str.len());
+    let hook_body = &tar_str[hook_start..hook_end];
+    bash_syntax_ok("bazzite-ventoy-dracut-hook", hook_body);
+
+    // Simulate an inst.stage2 Bazzite sysroot (NO /sysroot/usr/bin/liveinst) with upstream interactive-defaults.ks
+    let fake_root = tmp.path();
+    let sysroot_anaconda = fake_root.join("sysroot/usr/share/anaconda");
+    let ventoy_dir = fake_root.join("ventoy");
+    std::fs::create_dir_all(&sysroot_anaconda).unwrap();
+    std::fs::create_dir_all(&ventoy_dir).unwrap();
+
+    let upstream_ks_content = "lang en_US.UTF-8\nostreecontainer --url=/run/install/repo/bazzite-stable --transport=oci --no-signature-verification\n%post\nbootc usr-overlay || true\n%end\n";
+    std::fs::write(
+        sysroot_anaconda.join("interactive-defaults.ks"),
+        upstream_ks_content,
+    )
+    .unwrap();
+    let safe_ks = payload
+        .ventoy_files
+        .iter()
+        .find(|f| f.path.ends_with("-safe.ks"))
+        .unwrap();
+    std::fs::write(ventoy_dir.join("autoinstall"), &safe_ks.contents).unwrap();
+
+    // Rewrite absolute /ventoy and /sysroot paths to fake_root for unprivileged host execution
+    let relocated_hook = hook_body
+        .replace("/ventoy", ventoy_dir.to_str().unwrap())
+        .replace("/sysroot", fake_root.join("sysroot").to_str().unwrap());
+    let hook_path = fake_root.join("run-hook.sh");
+    std::fs::write(&hook_path, relocated_hook).unwrap();
+
+    let status = Command::new("sh").arg(&hook_path).status().unwrap();
+    assert!(status.success());
+
+    // 1. Upstream interactive-defaults.ks is backed up to gfl-orig-interactive-defaults.ks
+    let backed_up =
+        std::fs::read_to_string(sysroot_anaconda.join("gfl-orig-interactive-defaults.ks")).unwrap();
+    assert_eq!(backed_up, upstream_ks_content);
+    // 2. Active interactive-defaults.ks is truncated to 0 bytes so Anaconda does not execute it twice alongside inst.ks
+    let active_len = std::fs::metadata(sysroot_anaconda.join("interactive-defaults.ks"))
+        .unwrap()
+        .len();
+    assert_eq!(active_len, 0);
+
+    // 3. Running %pre with GFL_ORIG_KS pointing to gfl-orig-interactive-defaults.ks extracts ostreecontainer once
+    let ks_str = std::str::from_utf8(&safe_ks.contents).unwrap();
+    let pre_script = extract_kickstart_pre(ks_str);
+    let ks_tmp = fake_root.join("ks-tmp");
+    let pre_path = fake_root.join("run-pre.sh");
+    std::fs::write(&pre_path, pre_script).unwrap();
+    let pre_status = Command::new("bash")
+        .arg(&pre_path)
+        .env("GFL_KS_TMP_DIR", &ks_tmp)
+        .env("GFL_ROOTFSBASE", fake_root.join("empty-rootfsbase"))
+        .env("GFL_INSTALL_REPO", fake_root.join("empty-repo"))
+        .env("GFL_ANACONDA_POST_SCRIPTS", fake_root.join("empty-post"))
+        .env(
+            "GFL_ORIG_KS",
+            sysroot_anaconda.join("gfl-orig-interactive-defaults.ks"),
+        )
+        .status()
+        .unwrap();
+    assert!(pre_status.success());
+    let extracted = std::fs::read_to_string(ks_tmp.join("gfl-upstream-defaults.ks")).unwrap();
+    assert_eq!(
+        extracted.matches("ostreecontainer ").count(),
+        1,
+        "expected exactly one ostreecontainer directive in:\n{extracted}"
+    );
+    assert!(extracted.contains("bootc usr-overlay"));
 }
