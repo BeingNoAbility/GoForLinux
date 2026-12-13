@@ -41,6 +41,7 @@ export const zhCN: Dictionary = {
       appsUnit: "款应用",
       appsClean: "纯净原版桌面",
       safeInstall: "安全选盘模式",
+      toGoPortable: "随身固态工作站",
       webExportReady: "配方可一键带走",
       wipeArmed: "高危清盘已上膛",
     },
@@ -90,6 +91,16 @@ export const zhCN: Dictionary = {
     sshKeyOnlyBadge: "仅公钥免密加固",
     sshKeyInvalid:
       "请输入合法的单行 OpenSSH 公钥（支持 ssh-ed25519 / ecdsa / ssh-rsa，最多 16 条，禁止附带 command= 选项）",
+    keyboardLayouts: {
+      us: "美式英语 (US QWERTY)",
+      gb: "英式英语 (UK QWERTY)",
+      de: "德语 (QWERTZ)",
+      fr: "法语 (AZERTY)",
+      es: "西班牙语",
+      br: "巴西葡萄牙语 (ABNT2)",
+      jp: "日语 (JIS)",
+      kr: "韩语 (2-Set)",
+    },
   },
   networkExtras: {
     sectionTitle: "预置 Wi-Fi 自动联网、多源测速与代理",
@@ -131,11 +142,19 @@ export const zhCN: Dictionary = {
     readinessPass: "全部必填配置与目标输出介质均已就绪",
     readinessMsgs: {
       passwordPending: "尚未设置 Linux 管理员登录密码",
-      usbTargetMissing: "尚未选择目标 U 盘（请插入 U 盘或切换文件导出模式）",
+      usbTargetMissing: "尚未选择目标 U 盘 / 移动固态硬盘（请插入设备或切换输出模式）",
       outputPathMissing: "尚未填写导出镜像或目录路径",
       localIsoMissing: "尚未选择本地官方 Linux ISO 镜像文件",
       localIsoLayoutInvalid: "本地 ISO 未通过 UEFI x86_64 引导结构校验",
       localIsoChecksumMismatch: "本地 ISO 的 SHA-256 哈希与官方发布版本不一致",
+      togoDiskTooSmall:
+        "Linux To Go 随身工作站要求容量 >= 32 GB 的 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘",
+      togoSpeedTooSlow:
+        "所选 U 盘未达到 Linux To Go 5.0 MB/s 4K 随机写性能红线，已自动拦截防卡死",
+      localToGoImageMissing:
+        "请选择本地 Linux To Go 黄金镜像文件 (.raw.zst / .img.zst / .raw)",
+      localToGoImageInvalidExt:
+        "请选择合法的 .raw.zst、.img.zst、.raw 或 .img 随身系统镜像",
     },
     armingSafeBadge: "安全守护中",
     armingSafeSummary:
@@ -200,7 +219,7 @@ export const zhCN: Dictionary = {
     antiFormatTitle:
       "重要防坑提醒：若 Windows 弹出“使用驱动器中的光盘之前需要将其格式化”，请务必点击【取消】！",
     antiFormatBody:
-      "Windows 资源管理器无法直接识别 Linux 的 ISO 9660 系统分区，因此可能误报“需要格式化”。一旦点击格式化将直接毁掉刚做好的启动盘，直接点取消或忽略即可！",
+      "Windows 资源管理器无法直接识别 Linux 的 ISO 9660 / Btrfs 系统分区，因此可能误报“需要格式化”。一旦点击格式化将直接毁掉刚做好的系统盘，直接点取消或忽略即可！",
     shiftRestartTip:
       "免狂按热键技巧：在 Windows 开始菜单按住 Shift 键点击【重启】 -> 选择【使用设备 (Use a device)】 -> 选中 EFI USB Device 即可直达启动菜单。",
     cheatSheetTitle:
@@ -217,7 +236,7 @@ export const zhCN: Dictionary = {
     webHandoffBody:
       "网页运行在浏览器安全沙箱中，不会伪造硬件检测，也无法直接读写物理 U 盘扇区。请选择最顺手的方式将当前零机密配方带入桌面客户端或命令行完成制盘：",
     webCopyAndDownloadBtn: "复制配方并下载 Windows 客户端",
-    webCopiedAndDownloading: "配方已复制！正在打开下载页…",
+    webCopiedAndDownloading: "配方已复制！正在开始下载…",
     webMobileCopyLinkBtn: "一键复制装机配方链接（发到电脑打开）",
     webMobileCopiedLink: "已复制链接！请发送到电脑浏览器打开",
     ventoyCoexistHint:
@@ -239,7 +258,105 @@ export const zhCN: Dictionary = {
       "将压缩包直接解压至 Ventoy U 盘根目录，并将未修改的官方原版 ISO 放入 /ISO/（或根目录）即可在启动时选择该配方。",
     nativeSteamRecommendedBadge: "共享 NTFS 游戏盘推荐",
     webDownloadGuideNote:
-      "下载提示：在 GitHub Releases 页面请下载 GoForLinux_*_x64-setup.exe（图形安装包，推荐）或 GoForLinux-portable-x64.exe 免安装版（注：gfl.exe 仅为无界面命令行工具）。打开客户端后点击左下角「装机配方 -> 从剪贴板粘贴配方」（或直接点下方“已装客户端？直接唤起”）即可秒导入。",
+      "打开 GoForLinux 桌面客户端后，点击左下角「装机配方 -> 从剪贴板粘贴配方」（或直接点上方“已装客户端？直接唤起”）即可一秒导入当前配置。",
+    linuxToGo: {
+      modeBadge: "零双系统风险 · 插上即进完整持久化桌面",
+      panelTitle: "Linux To Go 随身固态工作站（四大底层工程铁律）",
+      panelSubtitle:
+        "直接把完整 Linux 桌面装进高速 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（PSSD）——不分区本机硬盘、免跑漫长安装器、零污染主板 Windows EFI 引导项，拔盘即走无痕。",
+      ironLaw1Title: "1. 4K 随机写 >= 5.0 MB/s 与 >= 32 GB 硬件红线",
+      ironLaw1Desc:
+        "硬核拦截廉价慢速普通 U 盘（4K 随机写仅 0.05–0.5 MB/s 必卡死）；底层采用 Btrfs zstd:1 压缩 + zram + journald 64M 限流全面护航闪存寿命。",
+      ironLaw2Title: "2. .raw.zst 一步流式直刷 · 零污染宿主 Windows EFI",
+      ironLaw2Desc:
+        "免安装直刷预装黄金镜像，纯 Rust 重定位 GPT 分区表，独立使用微软签名 /EFI/BOOT/BOOTX64.EFI 可移动介质路径，绝不触碰内置硬盘或 BIOS NVRAM。",
+      ironLaw3Title: "3. 首次启动 < 3 秒无感满盘扩容与本地秒装",
+      ironLaw3Desc:
+        "开机自动将根分区在线扩满 256 GB / 1 TB 整盘空间，导入你的账号、Wi-Fi、SSH 公钥与 GFLCACHE 离线应用包，并即时擦除临时 GFLSEED 分区。",
+      ironLaw4Title: "4. 跨电脑显卡漫游与宿主内置硬盘物理隔离",
+      ironLaw4Desc:
+        "预置 AMD/Intel/NVIDIA 通用 Wayland KMS 图形栈支持跨主机即插即用；默认禁止自动挂载宿主电脑内置 Windows 磁盘并禁用休眠防串盘。",
+      safetyBypassBadge: "随身成品系统 · 不运行内置盘安装器",
+      safetyBypassTitle: "Linux To Go 模式下无需配置“内置硬盘安装/清盘策略”",
+      safetyBypassDesc:
+        "“安全手动选盘 vs 全自动清盘”仅适用于往电脑内置硬盘装系统的安装器 U 盘；Linux To Go 本身就是装在移动固态盘里的完整成品系统，开机直接进桌面，绝不会对电脑内置硬盘运行安装程序。",
+      imageSourceTitle: "Linux To Go 预装黄金镜像来源 (.raw.zst)",
+      imageDownload: "自动拉取官方签名 .raw.zst 黄金镜像并边解压边流式直刷",
+      imageLocal: "使用本地已下载的 .raw.zst / .img.zst / .raw 随身系统镜像",
+      browseImage: "选择镜像...",
+      compressedBadge: "压缩体积",
+      expandedBadge: "首次开机自动扩满全盘",
+      capacityBlockedBadge: "< 32 GB 容量不足已拦截",
+      capacityBlockedDesc:
+        "容量低于 32 GB 红线（强烈推荐使用 128 GB – 1 TB USB 3.2 固态 U 盘或 NVMe 移动固态硬盘）。",
+      benchBtn: "运行 1 秒 4K 随机写 SSD 测速",
+      benchRetestBtn: "重测 4K 速度",
+      benchRunning: "正在实测 4K IOPS…",
+      benchPassBadge: "SSD 达标通过 (>= 5.0 MB/s)",
+      benchFailBadge: "普通慢速 U 盘已红牌拦截 (< 5.0 MB/s)",
+      benchFailExplain:
+        "普通廉价 U 盘的 4K 随机写入仅 0.05–0.5 MB/s，直接运行完整桌面系统会导致频繁假死卡顿并迅速写穿闪存颗粒！请换用 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（>= 5.0 MB/s），或改用上方“写入 UEFI 启动安装盘”模式。",
+      switchToInstallerBtn: "改用普通 UEFI 安装 U 盘模式",
+      topologyTitle: "Linux To Go 随身固态盘 GPT 物理拓扑蓝图",
+      topologyEfi: "ESP · BOOTX64.EFI",
+      topologyRoot: "Btrfs zstd:1 根分区 (首次开机扩满整盘)",
+      topologySeed: "GFLSEED (<3秒即焚)",
+      startToGoBtn: "一键流式制作 Linux To Go 随身固态盘",
+      eraseModalTitle: "确认清空并刷入 Linux To Go 随身固态工作站？",
+      eraseModalBody:
+        "所选外置 USB 固态硬盘上的原有分区与文件将被永久覆盖为预装好的 GoForLinux 随身工作站（当前电脑内置 Windows/macOS 系统盘与主板 BIOS NVRAM 严格物理隔离，100% 零改动）。",
+    },
+    webOsDownload: {
+      targetOsLabel: "当前电脑系统：",
+      primaryBtn: {
+        windows: "复制配方并下载 Windows 客户端 (.exe)",
+        macos: "复制配方并下载 macOS 客户端 (.dmg)",
+        linux: "复制配方并下载 Linux 客户端 (.deb)",
+      },
+      topBarBtn: {
+        windows: "复制并下载 Windows 版",
+        macos: "复制并下载 macOS .dmg",
+        linux: "复制并下载 Linux .deb",
+      },
+      altFormatsLabel: "其他安装包：",
+      cliBinaryLabel: "命令行 CLI：",
+      trustTipTitle: {
+        windows: "Windows SmartScreen 首次运行提示",
+        macos: "macOS Gatekeeper 首次运行提示 (Apple Silicon)",
+        linux: "Linux 安装包命令行提示 (.deb / .rpm)",
+      },
+      trustTipBody: {
+        windows:
+          "若 Windows Defender SmartScreen 弹出“Windows 已保护你的电脑”，点击【更多信息】->【仍要运行】即可；客户端仅在实际写物理 U 盘扇区时按需申请管理员权限。",
+        macos:
+          "打开 GoForLinux-macos-arm64.dmg 拖入“应用程序”。若 macOS 提示开源未公证应用无法打开，在终端执行一次：xattr -cr /Applications/GoForLinux.app",
+        linux:
+          "Ubuntu / Debian 终端执行：sudo apt install ./GoForLinux-linux-amd64.deb（Fedora 执行：sudo dnf install ./GoForLinux-linux-x86_64.rpm）。",
+      },
+    },
+    oemQr: {
+      brandPickerLabel: "目标电脑品牌（点击即实时切换热键、VMD 解锁提示与二维码）：",
+      biosSetupKeyLabel: "进 BIOS 设置键",
+      vmdTipLabel: "认不到固态 (Intel VMD) 与 Secure Boot 指引",
+    },
+    ventoyManager: {
+      title: "管理此 Ventoy 盘上已安装的装机配方",
+      refreshBtn: "刷新",
+      empty: "当前 Ventoy 启动盘的 ventoy/ventoy.json 中尚未登记任何 GoForLinux 自动安装配方。",
+      isoPresentBadge: "ISO 就绪",
+      isoMissingBadge: "缺对应 ISO",
+      removeBtn: "移除配方",
+    },
+    cacheDrawer: {
+      title: "本地镜像与离线软件缓存管理 (ISO / To-Go & GFLCACHE)",
+      isoSection: "已缓存系统镜像",
+      isoEmpty: "本地暂无已缓存的 ISO 或 Linux To Go 镜像文件。",
+      offlineSection: "GFLCACHE 离线直装包与 Flatpak OSTree 仓库",
+      offlineSummary: "个直装包 · Flatpak OSTree 对象已缓存",
+      offlineEmpty: "本地暂无已缓存的离线软件包。",
+      clearOfflineBtn: "清空 GFLCACHE",
+      clearingBtn: "正在清理…",
+    },
   },
   previewExtras: {
     unsetPasswordBanner:
@@ -293,7 +410,7 @@ export const zhCN: Dictionary = {
     copiedCliCmd: "CLI 命令已复制！",
     webHubBadge: "在线配方工坊",
     webHubSubtitle:
-      "在浏览器中免安装定制发行版与软件清单（零密码与隐私），一键复制并下载 Windows 客户端刷盘。",
+      "在浏览器中免安装定制发行版与软件清单（零密码与隐私），一键复制并下载桌面客户端刷盘。",
     openInDesktopBtn: "已装客户端？直接唤起",
     downloadWindowsBtn: "复制配方并下载客户端",
     close: "关闭",
@@ -351,6 +468,16 @@ export const zhCN: Dictionary = {
         title: "本机内置硬盘当前未分配空闲空间不足 25 GiB",
         detail:
           "若打算在本机与 Windows 组成双系统，请打开 Windows“磁盘管理 (diskmgmt.msc)”右键 C 盘或 D 盘选择【压缩卷】腾出 50–80 GiB 空间。重要防呆：压缩出黑色【未分配 (Unallocated)】空间后到此为止，切勿右键新建简单卷或格式化！（切勿在外部工具强行缩放 BitLocker 加密分区；若为其他电脑制盘可忽略。）",
+      },
+      low_system_ram: {
+        title: "检测到当前电脑物理内存低于 4 GiB",
+        detail:
+          "现代 GNOME/KDE 桌面与图形安装程序建议至少具备 4–8 GiB 内存。Linux To Go 模式已默认启用 zram 内存压缩；在本机安装期间建议关闭占用内存较大的浏览器标签页。",
+      },
+      apple_silicon_target_pc_note: {
+        title: "Apple Silicon Mac 制盘提示 — 产物用于 x86_64 目标电脑引导",
+        detail:
+          "当前正在 Apple M 系列 (ARM64) Mac 上运行制盘工具：刷出的 UEFI 安装盘与 Linux To Go 随身固态硬盘供标准 x86_64 PC 台式机/笔记本及 Intel Mac 启动使用（Apple Silicon Mac 不支持直接引导 x86_64 UEFI 外置盘）。",
       },
     },
   },
@@ -501,7 +628,7 @@ export const zhCN: Dictionary = {
   step4: {
     title: "磁盘安全策略与启动盘制作",
     subtitle:
-      "默认采用“安全半自动选盘”：除最后一步由你亲手确认装到哪块硬盘外其余全自动，绝不误删 Windows 双系统数据。",
+      "默认采用“安全半自动选盘”保护 Windows 双系统；或者直接选择「Linux To Go 随身固态工作站」，把完整 Linux 桌面装进移动固态硬盘即插即用、零触碰本机内置硬盘。",
     safetyTitle: "目标电脑硬盘安全模式",
     safeModeTitle: "安全预配置安装（强烈推荐 · 仅需确认目标硬盘）",
     safeModeDesc:
@@ -515,6 +642,8 @@ export const zhCN: Dictionary = {
     modes: {
       usb_uefi:
         "写入 UEFI 启动 U 盘（自适应 FAT32 / >=4 GiB 双分区，兼容 Secure Boot）",
+      linux_to_go:
+        "Linux To Go 随身固态工作站（免双系统 · 插上即进完整桌面）",
       virtual_usb_image: "生成虚拟 UEFI 启动盘镜像（.img，供 QEMU / dd 测试）",
       vm_seed: "导出轻量虚拟机种子镜像（CIDATA / OEMDRV，约 1 MiB）",
       ventoy_bundle: "导出 Ventoy 自动安装配置包（兼容老主板 Legacy BIOS）",
@@ -532,12 +661,12 @@ export const zhCN: Dictionary = {
     shaVerified: "官方 SHA-256 哈希完全一致",
     shaMismatch: "SHA-256 与官方发布版本不一致！",
     skipChecksumLabel: "允许使用自定义 / 修改版 ISO（跳过官方 SHA-256 校验）",
-    usbPickerTitle: "目标 U 盘（已自动屏蔽系统盘与内置 NVMe/SATA 硬盘）",
+    usbPickerTitle: "目标 U 盘 / 移动固态盘（已物理屏蔽内置系统硬盘）",
     refreshUsb: "刷新列表",
     fixedUsbBadge: "外置移动硬盘 / SSD",
-    includeFixedUsb: "显示外置移动硬盘 / USB SSD（请务必谨慎确认！）",
+    includeFixedUsb: "显示外置移动硬盘 / USB SSD（移动固态盒必勾，请核对型号！）",
     noUsbFound:
-      "未检测到可移动 U 盘。请插入 >= 8 GB 的 U 盘（或在上方切换为“虚拟 UEFI 镜像 / VM 种子 ISO”进行测试）。",
+      "未检测到可移动 U 盘。请插入设备（若使用 NVMe 移动固态硬盘盒，请勾选下方“显示外置移动硬盘 / USB SSD”）。",
     outputPathLabel: "导出文件 / 目录路径",
     browseOutput: "浏览...",
     idleHint: "卷标：GOFORLINUX · 原样保留微软签名 Secure Boot shim/GRUB",
@@ -552,6 +681,8 @@ export const zhCN: Dictionary = {
     doneTitle: "GoForLinux 预配置启动介质制作完成！",
     nextBootGuide:
       "将 U 盘插入目标电脑，开机连按 UEFI 启动菜单热键（戴尔/联想 F12、微星/华擎 F11、华硕 F8/Esc、惠普 F9），选择“GoForLinux: Safe Preconfigured Install”即可。",
+    nextToGoGuide:
+      "将 Linux To Go 随身固态硬盘插入目标电脑的 USB 3.2 (10Gbps/20Gbps) 或雷电接口，开机按 UEFI 启动菜单热键选中该外置 SSD。首次启动 (< 3 秒) 将自动把 Btrfs 根分区扩满整盘、导入你的账号/Wi-Fi/SSH/离线软件并销毁 GFLSEED 分区——全程零触碰本机 Windows 硬盘与主板 NVRAM。",
     nextFileGuide: {
       virtual_usb_image:
         "可将该 UEFI GPT 原始磁盘镜像 (.img) 挂载至 QEMU/KVM (OVMF) 虚拟机（搭配一块空白虚拟目标硬盘）进行演练，或通过 dd 直接写入物理 U 盘。",
@@ -561,14 +692,14 @@ export const zhCN: Dictionary = {
         "将生成的目录内容（含 ventoy/ventoy.json 与 gfl/）连同官方原版 Linux ISO 一起复制到 Ventoy U 盘的数据分区根目录即可。",
     },
     phases: {
-      generatingPayload: "正在生成无人值守安装清单",
+      generatingPayload: "正在生成无人值守清单与配置载荷",
       resolvingChecksum: "正在获取官方 SHA-256 校验值",
-      downloadingIso: "正在从镜像站下载官方 ISO：",
+      downloadingIso: "正在从镜像站下载官方镜像：",
       downloadingOfflinePackages: "正在预下载离线安装包与 Flatpak 仓库",
       mirrorSwitched: "镜像源自动故障切换",
-      verifyingChecksum: "正在流式校验 ISO SHA-256 完整性",
+      verifyingChecksum: "正在流式校验镜像 SHA-256 完整性",
       checksumVerified: "官方 SHA-256 校验通过",
-      formattingUsb: "正在格式化 UEFI GPT (GOFORLINUX)：",
+      formattingUsb: "正在写入 UEFI GPT 分区结构：",
       writingFiles: "正在写入",
     },
   },

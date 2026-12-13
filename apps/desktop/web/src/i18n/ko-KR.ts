@@ -41,6 +41,7 @@ export const koKR: Dictionary = {
       appsUnit: "개 앱",
       appsClean: "클린 데스크톱",
       safeInstall: "안전 디스크 선택",
+      toGoPortable: "포터블 SSD",
       webExportReady: "레시피 내보내기 준비됨",
       wipeArmed: "전체 초기화 활성화됨",
     },
@@ -91,6 +92,16 @@ export const koKR: Dictionary = {
     sshKeyOnlyBadge: "공개 키 전용 인증 강화됨",
     sshKeyInvalid:
       "유효한 단일 줄 OpenSSH 공개 키를 입력하세요 (ssh-ed25519 / ecdsa / ssh-rsa, 최대 16개, command= 옵션 불가)",
+    keyboardLayouts: {
+      us: "영어 US (QWERTY)",
+      gb: "영어 UK (QWERTY)",
+      de: "독일어 (QWERTZ)",
+      fr: "프랑스어 (AZERTY)",
+      es: "스페인어",
+      br: "브라질 포르투갈어 (ABNT2)",
+      jp: "일본어 (JIS)",
+      kr: "한국어 (두벌식)",
+    },
   },
   networkExtras: {
     sectionTitle: "사전 Wi-Fi 자동 연결, 미러 속도 테스트 및 프록시",
@@ -133,13 +144,21 @@ export const koKR: Dictionary = {
     readinessMsgs: {
       passwordPending: "Linux 관리자 로그인 비밀번호가 아직 설정되지 않았습니다",
       usbTargetMissing:
-        "대상 USB 플래시 드라이브를 선택하세요 (또는 출력 모드 변경)",
+        "대상 USB 드라이브 / 외장 SSD를 선택하세요 (또는 출력 모드 변경)",
       outputPathMissing: "대상 파일 또는 폴더 경로를 지정하세요",
       localIsoMissing: "로컬 공식 Linux ISO 파일을 선택하세요",
       localIsoLayoutInvalid:
         "로컬 ISO가 UEFI x86_64 부팅 레이아웃 검증에 실패했습니다",
       localIsoChecksumMismatch:
         "로컬 ISO의 SHA-256 해시가 공식 릴리스와 일치하지 않습니다",
+      togoDiskTooSmall:
+        "Linux To Go는 32 GB 이상의 USB 3.2 SSD 또는 NVMe 포터블 SSD가 필요합니다",
+      togoSpeedTooSlow:
+        "선택한 USB 드라이브가 Linux To Go 5.0 MB/s 4K 랜덤 쓰기 기준에 미달합니다",
+      localToGoImageMissing:
+        "로컬 Linux To Go 골든 이미지(.raw.zst / .img.zst / .raw)를 선택하세요",
+      localToGoImageInvalidExt:
+        "유효한 .raw.zst, .img.zst, .raw 또는 .img 이미지를 선택하세요",
     },
     armingSafeBadge: "안전 보호 모드",
     armingSafeSummary:
@@ -205,7 +224,7 @@ export const koKR: Dictionary = {
     antiFormatTitle:
       "중요: Windows에서 '디스크를 포맷해야 합니다' 팝업이 뜨면 반드시 [취소]를 누르세요!",
     antiFormatBody:
-      "Windows 탐색기는 Linux ISO 9660 시스템 파티션을 읽지 못해 포맷을 요청할 수 있습니다. 포맷을 누르면 방금 제작한 Linux 부팅 USB가 지워집니다!",
+      "Windows 탐색기는 Linux ISO 9660 / Btrfs 파티션을 읽지 못해 포맷을 요청할 수 있습니다. 포맷을 누르면 방금 제작한 Linux 드라이브가 지워집니다!",
     shiftRestartTip:
       "Windows 11 단축 팁: Shift 키를 누른 채 [다시 시작] -> [장치 사용] -> [EFI USB Device]를 선택하면 바로 부팅됩니다.",
     cheatSheetTitle:
@@ -222,7 +241,7 @@ export const koKR: Dictionary = {
     webHandoffBody:
       "웹 브라우저는 보안 샌드박스에서 실행되므로 메인보드 UEFI 상태를 검사하거나 물리적 USB 섹터에 직접 쓸 수 없습니다. 민감 정보가 없는 이 레시피를 원클릭으로 데스크톱 앱이나 CLI로 가져오세요:",
     webCopyAndDownloadBtn: "레시피 복사 및 Windows 앱 다운로드",
-    webCopiedAndDownloading: "레시피 복사됨! GitHub Releases 여는 중…",
+    webCopiedAndDownloading: "레시피 복사됨! 다운로드 시작 중…",
     webMobileCopyLinkBtn: "레시피 링크 복사 (내 PC로 전송)",
     webMobileCopiedLink: "링크 복사됨! PC 브라우저에서 열어주세요",
     ventoyCoexistHint:
@@ -245,7 +264,109 @@ export const koKR: Dictionary = {
       "Ventoy USB 루트에 압축을 풀고 원본 공식 ISO를 /ISO/ (또는 루트)에 넣으세요.",
     nativeSteamRecommendedBadge: "NTFS 공유 및 Proton 권장",
     webDownloadGuideNote:
-      "GitHub Releases 페이지에서 GoForLinux_*_x64-setup.exe(설치형) 또는 GoForLinux-portable-x64.exe(무설치형)를 다운로드하세요(gfl.exe는 명령줄 CLI입니다). 앱 실행 후 '레시피 공유 -> 클립보드에서 붙여넣기'를 클릭하세요.",
+      "GoForLinux 데스크톱 앱 실행 후 '레시피 공유 -> 클립보드에서 붙여넣기'(또는 위의 '앱이 설치되어 있나요? 바로 열기')를 클릭하면 설정이 즉시 적용됩니다.",
+    linuxToGo: {
+      modeBadge: "듀얼부팅 위험 제로 · 꽂으면 바로 켜지는 완성형 데스크톱",
+      panelTitle: "Linux To Go 포터블 SSD 워크스테이션 (4대 엔지니어링 철칙)",
+      panelSubtitle:
+        "고속 USB 3.2 SSD 또는 NVMe 외장 SSD에서 완전한 영구 저장 Linux 데스크톱을 즉시 실행합니다 — 내장 디스크 파티션 불필요, 설치 대기 제로, 호스트 Windows EFI 및 BIOS NVRAM 오염 제로.",
+      ironLaw1Title: "1. 4K 랜덤 쓰기 >= 5.0 MB/s & >= 32 GB 하드웨어 기준",
+      ironLaw1Desc:
+        "프리징을 유발하는 저속 일반 USB 메모리(0.05~0.5 MB/s)를 자동 차단하며, Btrfs zstd:1 압축 + zram + journald 64M 제한으로 플래시 수명을 보호합니다.",
+      ironLaw2Title: "2. 1단계 .raw.zst 스트리밍 & 호스트 Windows EFI 무오염",
+      ironLaw2Desc:
+        "사전 설치된 골든 이미지를 직접 스트리밍하고 GPT를 자동 재배치합니다. Microsoft 서명 /EFI/BOOT/BOOTX64.EFI 경로로 독립 부팅되어 내장 SSD를 절대 건드리지 않습니다.",
+      ironLaw3Title: "3. 첫 부팅 < 3초 자동 전체 확장 & 오프라인 앱 사이드로드",
+      ironLaw3Desc:
+        "첫 로그인 전에 루트 파일시스템을 256 GB / 1 TB 전체 용량으로 자동 확장하고 계정·Wi-Fi·SSH·GFLCACHE 오프라인 앱을 적용한 뒤 GFLSEED를 즉시 삭제합니다.",
+      ironLaw4Title: "4. 교차 PC GPU 로밍 & 호스트 내장 디스크 격리",
+      ironLaw4Desc:
+        "범용 AMD/Intel/NVIDIA Wayland KMS 드라이버로 여러 PC에서 바로 부팅되며, 호스트 내장 Windows 디스크 자동 마운트와 최대 절전 모드를 차단합니다.",
+      safetyBypassBadge: "포터블 완성형 OS · 내장 디스크 설치기 미사용",
+      safetyBypassTitle:
+        "Linux To Go 모드에서는 내장 디스크 삭제/선택 정책이 적용되지 않습니다",
+      safetyBypassDesc:
+        "'안전 디스크 선택 vs 전체 초기화'는 내장 드라이브에 OS를 설치하는 설치용 USB 전용입니다. Linux To Go는 외장 SSD에 완성된 OS로 직접 부팅되므로 내장 드라이브에 설치기를 실행하지 않습니다.",
+      imageSourceTitle: "Linux To Go 골든 이미지 (.raw.zst)",
+      imageDownload:
+        "공식 서명된 .raw.zst 골든 이미지 자동 다운로드 및 직접 스트리밍",
+      imageLocal:
+        "이미 다운로드한 로컬 .raw.zst / .img.zst / .raw 골든 이미지 사용",
+      browseImage: "이미지 선택...",
+      compressedBadge: "다운로드 용량",
+      expandedBadge: "첫 부팅 시 SSD 전체 용량으로 확장",
+      capacityBlockedBadge: "< 32 GB 용량 미달 차단",
+      capacityBlockedDesc:
+        "Linux To Go 최소 용량은 32 GB입니다 (128 GB ~ 1 TB USB 3.2 SSD / NVMe 외장 SSD 권장).",
+      benchBtn: "1초 4K 랜덤 쓰기 SSD 속도 테스트 실행",
+      benchRetestBtn: "4K 속도 재측정",
+      benchRunning: "4K IOPS 측정 중…",
+      benchPassBadge: "SSD 적합 통과 (>= 5.0 MB/s)",
+      benchFailBadge: "저속 플래시 차단됨 (< 5.0 MB/s)",
+      benchFailExplain:
+        "일반 저가형 USB 메모리는 4K 랜덤 쓰기가 0.05~0.5 MB/s에 불과해 심각한 화면 멈춤과 급격한 수명 저하가 발생합니다. USB 3.2 SSD 또는 NVMe 포터블 SSD(>= 5.0 MB/s)를 사용하거나 '부팅 가능한 UEFI 설치 USB' 모드로 전환하세요.",
+      switchToInstallerBtn: "일반 UEFI 설치 USB 모드로 전환",
+      topologyTitle: "Linux To Go 포터블 SSD GPT 설계도",
+      topologyEfi: "ESP · BOOTX64.EFI",
+      topologyRoot: "Btrfs zstd:1 Rootfs (자동 확장)",
+      topologySeed: "GFLSEED (<3초 삭제)",
+      startToGoBtn: "Linux To Go 포터블 SSD 제작 시작",
+      eraseModalTitle: "외장 USB SSD를 지우고 Linux To Go를 기록하시겠습니까?",
+      eraseModalBody:
+        "선택한 포터블 USB SSD의 기존 파티션과 파일이 사전 설치된 GoForLinux 워크스테이션으로 영구 덮어쓰여집니다 (PC 내장 Windows/macOS 드라이브와 BIOS NVRAM은 100% 안전하게 보호됩니다).",
+    },
+    webOsDownload: {
+      targetOsLabel: "현재 OS:",
+      primaryBtn: {
+        windows: "레시피 복사 및 Windows 앱 다운로드 (.exe)",
+        macos: "레시피 복사 및 macOS 앱 다운로드 (.dmg)",
+        linux: "레시피 복사 및 Linux 앱 다운로드 (.deb)",
+      },
+      topBarBtn: {
+        windows: "복사 & Windows 앱 받기",
+        macos: "복사 & macOS .dmg 받기",
+        linux: "복사 & Linux .deb 받기",
+      },
+      altFormatsLabel: "기타 패키지:",
+      cliBinaryLabel: "헤드리스 CLI:",
+      trustTipTitle: {
+        windows: "Windows SmartScreen 첫 실행 안내",
+        macos: "macOS Gatekeeper 첫 실행 안내 (Apple Silicon)",
+        linux: "Linux 패키지 설치 명령 (.deb / .rpm)",
+      },
+      trustTipBody: {
+        windows:
+          "Windows Defender SmartScreen에서 'Windows의 PC 보호' 창이 나타나면 '추가 정보' -> '실행'을 클릭하세요. 관리자 권한은 물리적 USB 섹터 기록 시에만 요청됩니다.",
+        macos:
+          "GoForLinux-macos-arm64.dmg를 열어 Applications로 드래그하세요. 오픈소스 미공증 빌드가 차단되면 터미널에서 실행: xattr -cr /Applications/GoForLinux.app",
+        linux:
+          "Ubuntu/Debian: sudo apt install ./GoForLinux-linux-amd64.deb (Fedora: sudo dnf install ./GoForLinux-linux-x86_64.rpm).",
+      },
+    },
+    oemQr: {
+      brandPickerLabel: "대상 PC 브랜드 (부팅 키, VMD 팁 및 QR 실시간 업데이트):",
+      biosSetupKeyLabel: "BIOS 설정 키",
+      vmdTipLabel: "NVMe / Intel VMD & Secure Boot 안내",
+    },
+    ventoyManager: {
+      title: "Ventoy 드라이브의 기존 레시피 관리",
+      refreshBtn: "새로고침",
+      empty:
+        "이 드라이브의 ventoy/ventoy.json에 등록된 GoForLinux 자동 설치 레시피가 아직 없습니다.",
+      isoPresentBadge: "ISO 확인됨",
+      isoMissingBadge: "ISO 없음",
+      removeBtn: "제거",
+    },
+    cacheDrawer: {
+      title: "로컬 캐시 관리 (ISO / To-Go 이미지 & GFLCACHE 오프라인 패키지)",
+      isoSection: "캐시된 시스템 이미지",
+      isoEmpty: "로컬에 캐시된 ISO 또는 Linux To Go 이미지가 없습니다.",
+      offlineSection: "GFLCACHE 오프라인 패키지 & Flatpak OSTree",
+      offlineSummary: "개 직접 패키지 · Flatpak OSTree 객체",
+      offlineEmpty: "로컬에 캐시된 오프라인 패키지가 없습니다.",
+      clearOfflineBtn: "GFLCACHE 비우기",
+      clearingBtn: "비우는 중…",
+    },
   },
   previewExtras: {
     unsetPasswordBanner:
@@ -298,9 +419,9 @@ export const koKR: Dictionary = {
     copiedCliCmd: "CLI 복사됨!",
     webHubBadge: "온라인 레시피 공방",
     webHubSubtitle:
-      "온라인에서 배포판과 앱을 안전하게 구성(민감 정보 제로)한 뒤 Windows 앱으로 바로 가져가세요.",
+      "온라인에서 배포판과 앱을 안전하게 구성(민감 정보 제로)한 뒤 데스크톱 앱으로 바로 가져가세요.",
     openInDesktopBtn: "앱이 설치되어 있나요? 바로 열기",
-    downloadWindowsBtn: "레시피 복사 및 Windows 앱 다운로드",
+    downloadWindowsBtn: "레시피 복사 및 앱 다운로드",
     close: "닫기",
   },
   preflight: {
@@ -356,6 +477,16 @@ export const koKR: Dictionary = {
         title: "내장 디스크의 할당되지 않은 공간이 25 GiB 미만입니다",
         detail:
           "이 PC에 듀얼 부팅하려면 Windows 디스크 관리(diskmgmt.msc)에서 C: 또는 D:를 우클릭해 '볼륨 축소'로 50~80 GiB를 확보하세요. 중요: 확보된 검은색 '할당되지 않음' 공간을 그대로 두고 새 단순 볼륨 만들기나 포맷을 하지 마세요!",
+      },
+      low_system_ram: {
+        title: "호스트 시스템 RAM이 4 GiB 미만으로 감지됨",
+        detail:
+          "최신 GNOME/KDE 데스크톱 및 설치 프로그램은 최소 4~8 GiB RAM을 권장합니다. Linux To Go 모드에서는 zram 압축 스왑이 자동으로 활성화됩니다.",
+      },
+      apple_silicon_target_pc_note: {
+        title: "Apple Silicon Mac 호스트 — x86_64 대상 PC용 부팅 미디어 제작",
+        detail:
+          "Apple Silicon(ARM64) Mac에서 실행 중입니다. 제작된 UEFI USB 및 Linux To Go 포터블 SSD는 표준 x86_64 PC 및 Intel Mac 부팅용입니다 (M 시리즈 Mac은 x86_64 UEFI 미디어를 직접 부팅하지 않습니다).",
       },
     },
   },
@@ -506,7 +637,7 @@ export const koKR: Dictionary = {
   step4: {
     title: "디스크 안전 정책 및 부팅 미디어 제작",
     subtitle:
-      "기본 안전 모드는 '어느 디스크에 설치할지' 선택하는 마지막 단계만 제외하고 모두 자동화하여 듀얼 부팅 Windows 드라이브를 안전하게 보호합니다.",
+      "기본 안전 모드로 Windows 드라이브를 보호하거나, 'Linux To Go 포터블 SSD'를 선택해 내장 드라이브를 전혀 건드리지 않고 외장 SSD에서 완성된 Linux 데스크톱을 바로 실행하세요.",
     safetyTitle: "대상 PC 디스크 안전 정책",
     safeModeTitle: "안전 사전 설정 설치 (권장)",
     safeModeDesc:
@@ -521,6 +652,8 @@ export const koKR: Dictionary = {
     modes: {
       usb_uefi:
         "부팅 가능한 UEFI USB 메모리 (적응형 FAT32 / 듀얼 ESP + ISO 9660)",
+      linux_to_go:
+        "Linux To Go (포터블 SSD 워크스테이션)",
       virtual_usb_image: "가상 UEFI 디스크 이미지 (QEMU / dd용 .img)",
       vm_seed: "초경량 VM 시드 ISO (CIDATA / OEMDRV, 약 1 MiB)",
       ventoy_bundle: "Ventoy 자동 설치 번들 (레거시 BIOS 호환)",
@@ -537,12 +670,12 @@ export const koKR: Dictionary = {
     shaVerified: "공식 SHA-256 해시 일치",
     shaMismatch: "SHA-256이 공식 릴리스와 일치하지 않습니다!",
     skipChecksumLabel: "사용자 지정 / 수정된 ISO 허용 (공식 SHA-256 검증 건너뛰기)",
-    usbPickerTitle: "대상 USB 플래시 드라이브 (내장 시스템 디스크 자동 차단)",
+    usbPickerTitle: "대상 USB 드라이브 / 포터블 SSD (내장 디스크 자동 차단)",
     refreshUsb: "새로고침",
     fixedUsbBadge: "외장 USB SSD/HDD",
-    includeFixedUsb: "외장 USB SSD / HDD 표시 (주의해서 선택하세요!)",
+    includeFixedUsb: "외장 USB SSD / HDD 표시 (포터블 NVMe SSD 사용 시 체크!)",
     noUsbFound:
-      "이동식 USB 플래시 드라이브가 감지되지 않았습니다. 8 GB 이상의 USB를 삽입하세요 (테스트 시 가상 UEFI 이미지 / VM 시드 ISO로 전환 가능).",
+      "이동식 USB 드라이브가 감지되지 않았습니다. USB를 삽입하세요 (외장 NVMe SSD는 아래 '외장 USB SSD / HDD 표시'를 켜세요).",
     outputPathLabel: "대상 파일 / 폴더 경로",
     browseOutput: "찾아보기...",
     idleHint: "볼륨: GOFORLINUX · Microsoft 서명 Secure Boot shim/GRUB 원본 보존",
@@ -557,6 +690,8 @@ export const koKR: Dictionary = {
     doneTitle: "GoForLinux 부팅 미디어가 준비되었습니다!",
     nextBootGuide:
       "대상 PC에 USB를 꽂고 전원을 켠 직후 UEFI 부팅 메뉴 키(Dell/Lenovo F12, MSI/ASRock F11, ASUS F8/Esc, HP F9)를 눌러 'GoForLinux: Safe Preconfigured Install'을 선택하세요.",
+    nextToGoGuide:
+      "Linux To Go 포터블 SSD를 USB 3.2(10Gbps/20Gbps) 또는 Thunderbolt 포트에 연결하고 전원 직후 UEFI 부팅 메뉴에서 외장 SSD를 선택하세요. 첫 부팅(< 3초) 시 Btrfs 루트 파일시스템이 SSD 전체 용량으로 자동 확장되며 계정·Wi-Fi·SSH·오프라인 앱을 가져온 뒤 GFLSEED를 삭제합니다(내장 Windows 드라이브 및 NVRAM 미접촉).",
     nextFileGuide: {
       virtual_usb_image:
         "이 UEFI GPT 디스크 이미지(.img)를 QEMU/KVM(OVMF) 가상 머신에 연결하거나 dd로 물리 USB에 직접 기록하세요.",
@@ -566,14 +701,14 @@ export const koKR: Dictionary = {
         "생성된 Ventoy 폴더 내용물(ventoy/ventoy.json 및 gfl/)을 공식 Linux ISO와 함께 Ventoy USB 데이터 파티션 루트에 복사하세요.",
     },
     phases: {
-      generatingPayload: "무인 설치 매니페스트 생성 중",
+      generatingPayload: "무인 설정 페이로드 생성 중",
       resolvingChecksum: "공식 SHA-256 체크섬 확인 중",
-      downloadingIso: "미러에서 공식 ISO 다운로드 중:",
+      downloadingIso: "미러에서 공식 이미지 다운로드 중:",
       downloadingOfflinePackages: "오프라인 앱 및 Flatpak 사전 번들링 중",
       mirrorSwitched: "미러 자동 전환됨",
-      verifyingChecksum: "ISO SHA-256 무결성 검증 중",
+      verifyingChecksum: "이미지 SHA-256 무결성 검증 중",
       checksumVerified: "공식 SHA-256 검증 완료",
-      formattingUsb: "UEFI GPT (GOFORLINUX) 포맷 중:",
+      formattingUsb: "UEFI GPT 파티션 포맷 중:",
       writingFiles: "파일 기록 중:",
     },
   },
