@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use gfl_schema::WifiConfig;
 
+#[cfg(any(not(target_os = "macos"), test))]
+use crate::DetectedWifiAdapter;
 #[cfg(any(target_os = "macos", test))]
 use crate::GpuVendor;
 #[cfg(any(not(target_os = "macos"), test))]
@@ -20,8 +22,7 @@ use crate::mapping::{
 };
 use crate::mapping::{evaluate_preflight_advisories_full, windows_locale_to_posix};
 use crate::{
-    DetectedGpu, DetectedWifiAdapter, FirmwareMode, HostDefaults, HostInfoService,
-    HostPreflightReport, PlatformError,
+    DetectedGpu, FirmwareMode, HostDefaults, HostInfoService, HostPreflightReport, PlatformError,
 };
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 use crate::{
