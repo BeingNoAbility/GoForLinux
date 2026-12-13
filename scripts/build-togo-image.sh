@@ -158,8 +158,9 @@ compression-algorithm = zstd
 swap-priority = 100
 EOF
 
-    rm -f "$etc_root/etc/X11/xorg.conf" "$etc_root/etc/machine-id"
-    touch "$etc_root/etc/machine-id"
+    rm -f "$etc_root/etc/X11/xorg.conf" "$etc_root/etc/machine-id" "$etc_root/etc/ssh/ssh_host_"*
+    printf 'uninitialized\n' > "$etc_root/etc/machine-id"
+    chmod 0444 "$etc_root/etc/machine-id"
     install -d -m 0755 "$etc_root/etc/dracut.conf.d" "$etc_root/etc/initramfs-tools/conf.d" \
                        "$etc_root/etc/udev/rules.d" "$etc_root/etc/systemd/sleep.conf.d"
     printf 'hostonly="no"\nadd_drivers+=" btrfs uas usb_storage nvme vmd thunderbolt xhci_pci ehci_pci "\n' \
@@ -228,14 +229,23 @@ EOF
     chroot "$WORK_MNT" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euo pipefail -c '
         apt-get update
         apt-get install -y --no-install-recommends \
-            ubuntu-desktop-minimal linux-generic linux-firmware \
+            ubuntu-desktop-minimal linux-generic linux-firmware locales \
             btrfs-progs systemd-zram-generator flatpak network-manager \
             shim-signed grub-efi-amd64-signed grub-efi-amd64-bin
+        for loc in en_US.UTF-8 zh_CN.UTF-8 ja_JP.UTF-8 ko_KR.UTF-8; do
+            locale-gen "$loc" || true
+        done
+        rm -f /etc/ssh/ssh_host_*
         update-initramfs -u -k all
         grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram
         mkdir -p /boot/efi/EFI/BOOT /boot/efi/EFI/ubuntu
         cp -f /usr/lib/shim/shimx64.efi.signed /boot/efi/EFI/BOOT/BOOTX64.EFI
         cp -f /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed /boot/efi/EFI/BOOT/grubx64.efi
+        if [ -f /usr/lib/shim/mmx64.efi.signed ]; then
+            cp -f /usr/lib/shim/mmx64.efi.signed /boot/efi/EFI/BOOT/mmx64.efi
+        elif [ -f /usr/lib/shim/mmx64.efi ]; then
+            cp -f /usr/lib/shim/mmx64.efi /boot/efi/EFI/BOOT/mmx64.efi
+        fi
         update-grub
         if [ -f /boot/efi/EFI/BOOT/grub.cfg ]; then
             cp -f /boot/efi/EFI/BOOT/grub.cfg /boot/efi/EFI/ubuntu/grub.cfg
@@ -266,6 +276,7 @@ elif [ "$FAMILY" = "fedora" ]; then
                 shim-x64 grub2-efi-x64 grub2-efi-x64-modules grub2-tools
             dnf --installroot=/target clean all
         '
+    podman image prune -af >/dev/null 2>&1 || true
 
     install_gfl_togo_hooks "$WORK_MNT"
     cp -Lf /etc/resolv.conf "$WORK_MNT/etc/resolv.conf"
@@ -275,21 +286,63 @@ elif [ "$FAMILY" = "fedora" ]; then
     mount --bind /proc "$WORK_MNT/proc"
     mount --bind /sys "$WORK_MNT/sys"
 
-    # shellcheck disable=SC2016 # variables expand inside target chroot shell
+    # Disable container-fragile BLS machine-id entry indirection so `/boot/grub2/grub.cfg` carries
+    # self-contained `menuentry` blocks while `/boot/efi/EFI/{fedora,BOOT}/grub.cfg` forward by label.
+    # shellcheck disable=SC2016 # variables expand inside target chroot shell and target grub.cfg
     chroot "$WORK_MNT" bash -euo pipefail -c '
+        rm -f /etc/ssh/ssh_host_*
         KVER=$(find /lib/modules -mindepth 1 -maxdepth 1 -printf "%f\n" | sort -V | tail -n 1)
+        if [ -f /lib/modules/"$KVER"/vmlinuz ] && [ ! -f /boot/vmlinuz-"$KVER" ]; then
+            cp -f /lib/modules/"$KVER"/vmlinuz /boot/vmlinuz-"$KVER"
+        fi
         dracut --force --no-hostonly "/boot/initramfs-${KVER}.img" "$KVER"
-        mkdir -p /boot/efi/EFI/BOOT /boot/efi/EFI/fedora
+        mkdir -p /etc/default /boot/grub2 /boot/efi/EFI/BOOT /boot/efi/EFI/fedora
+        cat > /etc/default/grub << "EOGRUB"
+GRUB_TIMEOUT=3
+GRUB_DISTRIBUTOR="Fedora"
+GRUB_DEFAULT=saved
+GRUB_DISABLE_SUBMENU=true
+GRUB_TERMINAL_OUTPUT="console"
+GRUB_CMDLINE_LINUX="rhgb quiet rootflags=compress=zstd:1,noatime,ssd"
+GRUB_DISABLE_RECOVERY="true"
+GRUB_ENABLE_BLSCFG=false
+EOGRUB
+        grub2-mkconfig -o /boot/grub2/grub.cfg
         SHIM_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "shimx64*.efi" | head -n 1)
         GRUB_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "grubx64*.efi" | head -n 1)
+        MOK_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "mmx64*.efi" | head -n 1)
         cp -f "$SHIM_BIN" /boot/efi/EFI/BOOT/BOOTX64.EFI
         cp -f "$GRUB_BIN" /boot/efi/EFI/BOOT/grubx64.efi
-        grub2-mkconfig -o /boot/efi/EFI/fedora/grub.cfg
+        if [ -n "$MOK_BIN" ]; then
+            cp -f "$MOK_BIN" /boot/efi/EFI/BOOT/mmx64.efi
+        fi
+        cat > /boot/efi/EFI/fedora/grub.cfg << "EOFWD"
+search --no-floppy --label --set=dev GFLROOT
+set prefix=($dev)/boot/grub2
+export $prefix
+configfile $prefix/grub.cfg
+EOFWD
         cp -f /boot/efi/EFI/fedora/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
     '
 
 elif [ "$FAMILY" = "fedora-atomic" ]; then
-    echo "[gfl-togo] Allocating ${RAW_SIZE_GIB} GiB sparse image and deploying $OCI_REF via bootc..."
+    echo "[gfl-togo] Building derived bootc OCI image from $OCI_REF with GoForLinux portable SSD hooks..."
+    DERIVED_CTX="$(mktemp -d /tmp/gfl-togo-bootc.XXXXXX)"
+    DERIVED_TAG="localhost/gfl-togo-${DISTRO_ID}:build"
+    install_gfl_togo_hooks "$DERIVED_CTX/stage" "$DERIVED_CTX/stage/var/usrlocal" 0
+    cat > "$DERIVED_CTX/Containerfile" << EOCF
+FROM ${OCI_REF}
+COPY stage/etc/ /etc/
+COPY stage/var/usrlocal/ /var/usrlocal/
+RUN rm -f /etc/ssh/ssh_host_* && \
+    printf 'uninitialized\n' > /etc/machine-id && \
+    chmod 0444 /etc/machine-id && \
+    bootc container lint --fatal-warnings || true
+EOCF
+    podman build -t "$DERIVED_TAG" "$DERIVED_CTX"
+    rm -rf "$DERIVED_CTX"
+
+    echo "[gfl-togo] Allocating ${RAW_SIZE_GIB} GiB sparse image and deploying $DERIVED_TAG via bootc..."
     rm -f "$RAW_PATH"
     truncate -s "${RAW_SIZE_GIB}G" "$RAW_PATH"
     podman run --rm --privileged --pid=host \
@@ -297,12 +350,15 @@ elif [ "$FAMILY" = "fedora-atomic" ]; then
         -v /dev:/dev \
         -v /var/lib/containers:/var/lib/containers \
         -v "$OUT_DIR_ABS:/output" \
-        "$OCI_REF" \
+        "$DERIVED_TAG" \
         bootc install to-disk \
             --filesystem btrfs \
             --generic-image \
             --via-loopback \
             "/output/$OUT_NAME"
+
+    # Reclaim ~14-18 GB of OCI container layers immediately before multi-GB zstd compression!
+    podman image prune -af >/dev/null 2>&1 || true
 
     LOOP_DEV="$(losetup --find --partscan --show "$RAW_PATH")"
     udevadm settle 2>/dev/null || sleep 1
@@ -328,33 +384,33 @@ elif [ "$FAMILY" = "fedora-atomic" ]; then
     mount -o compress=zstd:1,noatime,ssd "$ROOT_PART" "$WORK_MNT"
     mount "$ESP_PART" "$ESP_MNT"
 
-    DEPLOY_DIR="$(find "$WORK_MNT/ostree/deploy" -maxdepth 4 -type d -name '*.0' | head -n 1)"
-    if [ -z "$DEPLOY_DIR" ]; then
-        echo "error: failed to locate deployed ostree checkout inside $WORK_MNT/ostree/deploy" >&2
-        exit 1
-    fi
-    STATEROOT_DIR="$(dirname "$(dirname "$DEPLOY_DIR")")"
-    install -d -m 0755 "$STATEROOT_DIR/var/usrlocal"
-    mount -o remount,rw "$DEPLOY_DIR" 2>/dev/null || true
-    install_gfl_togo_hooks "$DEPLOY_DIR" "$STATEROOT_DIR/var/usrlocal" 0
-
     mkdir -p "$ESP_MNT/EFI/BOOT"
-    if [ ! -s "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ]; then
-        FALLBACK_SHIM="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'shimx64*.efi' | head -n 1)"
-        FALLBACK_GRUB="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grubx64*.efi' | head -n 1)"
-        if [ -n "$FALLBACK_SHIM" ]; then
-            cp -f "$FALLBACK_SHIM" "$ESP_MNT/EFI/BOOT/BOOTX64.EFI"
-        fi
-        if [ -n "$FALLBACK_GRUB" ] && [ ! -s "$ESP_MNT/EFI/BOOT/grubx64.efi" ]; then
-            cp -f "$FALLBACK_GRUB" "$ESP_MNT/EFI/BOOT/grubx64.efi"
-        fi
+    FALLBACK_SHIM="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'shimx64*.efi' | head -n 1)"
+    FALLBACK_GRUB="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grubx64*.efi' | head -n 1)"
+    FALLBACK_MOK="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'mmx64*.efi' | head -n 1)"
+    FALLBACK_CFG="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grub.cfg' ! -path "$ESP_MNT/EFI/BOOT/*" | head -n 1)"
+    if [ ! -s "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ] && [ -n "$FALLBACK_SHIM" ]; then
+        cp -f "$FALLBACK_SHIM" "$ESP_MNT/EFI/BOOT/BOOTX64.EFI"
+    fi
+    if [ ! -s "$ESP_MNT/EFI/BOOT/grubx64.efi" ] && [ -n "$FALLBACK_GRUB" ]; then
+        cp -f "$FALLBACK_GRUB" "$ESP_MNT/EFI/BOOT/grubx64.efi"
+    fi
+    if [ ! -s "$ESP_MNT/EFI/BOOT/mmx64.efi" ] && [ -n "$FALLBACK_MOK" ]; then
+        cp -f "$FALLBACK_MOK" "$ESP_MNT/EFI/BOOT/mmx64.efi"
+    fi
+    if [ ! -s "$ESP_MNT/EFI/BOOT/grub.cfg" ] && [ -n "$FALLBACK_CFG" ]; then
+        cp -f "$FALLBACK_CFG" "$ESP_MNT/EFI/BOOT/grub.cfg"
+    fi
+    if [ ! -s "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ] || [ ! -s "$ESP_MNT/EFI/BOOT/grub.cfg" ]; then
+        echo "error: built bootc image is missing /EFI/BOOT/BOOTX64.EFI or /EFI/BOOT/grub.cfg on ESP" >&2
+        exit 1
     fi
     umount -R "$ESP_MNT"
 fi
 
 if [ -d "$WORK_MNT/boot/efi" ] && mountpoint -q "$WORK_MNT/boot/efi"; then
-    if [ ! -s "$WORK_MNT/boot/efi/EFI/BOOT/BOOTX64.EFI" ]; then
-        echo "error: built image is missing /EFI/BOOT/BOOTX64.EFI on ESP" >&2
+    if [ ! -s "$WORK_MNT/boot/efi/EFI/BOOT/BOOTX64.EFI" ] || [ ! -s "$WORK_MNT/boot/efi/EFI/BOOT/grub.cfg" ]; then
+        echo "error: built image is missing /EFI/BOOT/BOOTX64.EFI or /EFI/BOOT/grub.cfg on ESP" >&2
         exit 1
     fi
 fi

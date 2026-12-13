@@ -93,7 +93,9 @@
 | `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 自动映射 IBus，Fedora KDE 自动映射 Fcitx 5） |
 | `experience.container_runtime` | `"none"`（默认，序列化省略）\| `"podman_rootless"`（预装 `podman` 并自动配置 `/etc/subuid` 与 `/etc/subgid` 无守护进程普通用户容器）\| `"docker"`（预装 Docker Engine + Compose 并自动将目标用户加入 `docker` 组）；严格三选一枚举，零远程脚本执行面，可安全随 `GflRecipe` 分享 |
 | `experience.dev_toolchain` | `bool`（默认 `false`，为 `false` 时序列化省略以兼容旧客户端）：安装 `git`、C/C++ 编译工具链、`cmake`、`pkg-config`、`python3-venv`、`ripgrep`、`fd`、`jq`、`tmux`、JetBrains Mono 字体，并在 `region_profile == "cn"` 时为用户预置 PyPI 与 Cargo 国内镜像 |
+| `experience.dotfiles_repo` | `Option<String>`（默认省略）：仅接受无内嵌凭据、无查询参数/锚点、非回环与非内网地址的公开 `https://` Git 仓库 URL；首启以普通用户身份在禁用 Git Hooks（`core.hooksPath=/dev/null`）与子模块递归的沙箱参数下浅克隆至 `~/dotfiles` |
 | `output.mode` | `usb_uefi` \| `linux_to_go` \| `virtual_usb_image` \| `vm_seed` \| `ventoy_bundle` |
+| `output.bundle_offline_packages` | `bool`（默认 `false`）：启用后在宿主机预拉取所选直装 `.deb`/`.rpm` 包与 Flatpak OSTree 静态增量，随刷盘写入独立 `GFLCACHE` 分区（或导出至 Ventoy `/gfl/cache`）以实现目标机零外网侧载 |
 
 ## 2. 可分享装机配方：`GflRecipe` (`.gfl.json` / `#r=` / `goforlinux://`)
 
@@ -128,7 +130,7 @@
 - **三种无服务端分享编码（100% 互通解码）**：
   1. **`.gfl.json` 纯文本配方文件**：供 Git 仓库归档或离线传输；
   2. **网页锚点 / 查询参数链接**：`https://beingnoability.github.io/GoForLinux/#r=<base64url>`（同时兼容社交平台改写后的 `?r=<base64url>` 查询参数，配方载荷从不上传任何后台服务器）；
-  3. **桌面客户端唤醒深链**：`goforlinux://recipe?r=<base64url>`（支持 Windows 已安装客户端冷启动直达或通过 Tauri `single-instance` 插件热唤醒并自动校验导入）。
+  3. **桌面客户端唤醒深链**：`goforlinux://recipe?r=<base64url>`（支持 Windows / Linux / macOS 已安装桌面客户端冷启动直达或通过 Tauri `single-instance` 插件热唤醒并自动校验导入）。
 - **声明式字段边界**：
   - `GflRecipe` 仅包含发行版、区域、桌面体验开关与软件 ID 列表，不包含 `identity`（用户名、密码哈希、`ssh_authorized_keys`、`enable_ssh_server`）、`network`（Wi-Fi 口令、代理地址）、`output`（磁盘编号）或自定义脚本字段。
   - 直接反序列化启用 `#[serde(deny_unknown_fields)]`（在 `.gfl.json` 中夹带 `ssh_authorized_keys` 等字段会被直接拒绝）；而 `parse_json_or_redacted_intent` 支持兼容导入 U 盘上的 `gfl/intent.redacted.json` 并自动剥离全部本机与身份字段。

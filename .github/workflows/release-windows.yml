@@ -430,11 +430,11 @@ jobs:
       - name: Build standalone headless CLI (`gfl-macos-arm64`)
         run: cargo build --release -p gfl-cli
 
-      - name: Build Tauri v2 macOS .dmg & .app bundles
+      - name: Build Tauri v2 macOS .app bundle
         working-directory: apps/desktop
-        run: npx --no-install tauri build --bundles dmg,app
+        run: npx --no-install tauri build --bundles app
 
-      - name: Ad-hoc sign community bundles & stage macOS release assets
+      - name: Sign .app bundle BEFORE packaging .dmg & .app.tar.gz release assets
         env:
           VER: ${{ needs.check-release-needed.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -452,24 +452,21 @@ jobs:
             codesign --force --deep --sign - "$APP_BUNDLE"
             codesign --force --sign - "target/release/gfl"
           fi
+          codesign --verify --deep --strict "$APP_BUNDLE"
 
           tar -czf "dist-release/GoForLinux_${VER}_aarch64.app.tar.gz" \
             -C "apps/desktop/src-tauri/target/release/bundle/macos" "GoForLinux.app"
+          cp -f "dist-release/GoForLinux_${VER}_aarch64.app.tar.gz" \
+            "dist-release/GoForLinux-macos-arm64.app.tar.gz"
 
-          shopt -s nullglob
-          DMG_FILES=(apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg)
-          if (( ${#DMG_FILES[@]} == 0 )); then
-            echo "::error::Expected macOS .dmg disk image was not produced"
-            exit 1
-          fi
-          DMG_SRC="${DMG_FILES[0]}"
-          DMG_BASE="$(basename "$DMG_SRC")"
-          if [[ "$DMG_BASE" == GoForLinux_*_aarch64.dmg ]]; then
-            cp -f "$DMG_SRC" "dist-release/${DMG_BASE}"
-          else
-            cp -f "$DMG_SRC" "dist-release/GoForLinux_${VER}_aarch64.dmg"
-          fi
-          cp -f "$DMG_SRC" "dist-release/GoForLinux-macos-arm64.dmg"
+          DMG_STAGE="$(mktemp -d)"
+          cp -R "$APP_BUNDLE" "$DMG_STAGE/GoForLinux.app"
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create -volname "GoForLinux" -srcfolder "$DMG_STAGE" \
+            -ov -format UDZO "dist-release/GoForLinux_${VER}_aarch64.dmg"
+          rm -rf "$DMG_STAGE"
+          cp -f "dist-release/GoForLinux_${VER}_aarch64.dmg" \
+            "dist-release/GoForLinux-macos-arm64.dmg"
 
           install -m 0755 "target/release/gfl" "dist-release/gfl-macos-arm64"
           ls -lh dist-release
@@ -531,6 +528,7 @@ jobs:
             "GoForLinux-portable-linux-x86_64"
             "gfl-linux-x86_64"
             "GoForLinux-macos-arm64.dmg"
+            "GoForLinux-macos-arm64.app.tar.gz"
             "gfl-macos-arm64"
           )
           for req in "${REQUIRED_FILES[@]}"; do

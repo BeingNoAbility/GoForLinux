@@ -8,6 +8,8 @@ on:
       - "apps/desktop/web/**"
       - "apps/desktop/scripts/**"
       - "catalog/**"
+      - "crates/gfl-catalog/**"
+      - "tests/fixtures/cross-stack-vectors.json"
   workflow_dispatch:
 
 permissions:
@@ -30,11 +32,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Verify Minisign signature on catalog/catalog.v1.json
-        run: >-
-          cargo run -p gfl-cli -- verify-catalog
-          --catalog catalog/catalog.v1.json
-          --sig catalog/catalog.v1.json.minisig
+      - name: Verify Minisign signature & Cross-Stack Golden Equivalence
+        run: |
+          cargo run -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig
+          cargo test -p gfl-catalog --test cross_stack_parity
 
       - uses: actions/setup-node@v7
         with:

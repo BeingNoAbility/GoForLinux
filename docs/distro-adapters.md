@@ -74,17 +74,17 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
 - `gfl-adapter` 纯 Rust 生成标准 RFC 1952 gzip 封装的 SVR4 `newc` (`070701`) cpio 归档 `gfl/updates-safe.img`（及可选 `gfl/updates-wipe.img`），内含 `usr/share/anaconda/interactive-defaults.ks`。
 - Kickstart 内置 `%pre --log=/tmp/goforlinux-ks-pre.log` 并在正文头部引入 `%include /tmp/gfl-upstream-defaults.ks` 与 `%include /tmp/gfl-storage.ks`，无损保留上游 `liveimg`/`selinux` 等默认指令，并在全自动模式下执行相同的单内盘门禁守护。
 - **Chroot 感知的 NVIDIA + Secure Boot 三态决策与诚实桌面提醒（`gfl_secure_boot_state`）**：
-  - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `disabled`、`enabled` 或 `unknown`。
-  - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
-    - `disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
-    - `enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
+   - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `disabled`、`enabled` 或 `unknown`。
+   - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
+     - `disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
+     - `enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
 - `gfl_gaming` 在安装 `steam-devices` 手柄规则包前强制先确保 `gfl_rpmfusion` 就绪；代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 与 KWin VRR（可变刷新率）配置均幂等落盘。
 
 ## 4. 非阻塞首次开机收尾、游戏沙箱连通与预装辅助工具
 
 1. **后台异步运行与休眠防中断**：
    - `gfl-firstboot.service` 仅声明 `After=NetworkManager.service network-online.target ...`，**严禁声明 `Before=display-manager.service`**，确保用户首次开机秒进图形登录界面与桌面，后台异步完成 Flatpak 下载与收尾。
-   - `provision.sh firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:shutdown:idle` 保护安装过程不被笔记本合盖休眠打断；硬超时 `TimeoutStartSec=1200` + `ExecStopPost=finalize-firstboot` 确保永不死循环，超时未完成项自动生成 `Finish GoForLinux Setup` 一键补装快捷方式。
+   - `provision.sh firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:idle` 保护安装过程不被笔记本合盖休眠打断；硬超时 `TimeoutStartSec=1200` + `ExecStopPost=finalize-firstboot` 确保永不死循环，超时未完成项自动生成 `Finish GoForLinux Setup` 一键补装快捷方式。
 2. **本地化桌面目录自动同步（`gfl_sync_localized_desktop_shortcuts`）**：
    - 安装期与 root 首次开机时尚未运行 `xdg-user-dirs-update`，中文等语言用户首次登录图形会话后才会生成 `~/桌面`。`/etc/xdg/autostart/goforlinux-desktop-check.desktop` 在用户登录后运行 `provision.sh desktop-check`，自动解析 `xdg-user-dir DESKTOP` 并将 `~/Desktop/goforlinux-*.desktop` 待办向导无缝迁移至真实本地化桌面目录（如 `~/桌面`），在 KDE / GNOME 下自动标记可执行与 `metadata::trusted`。
 3. **游戏栈多分支自适应与 `gamemode` 后置加组**：
@@ -109,5 +109,5 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
   1. 在 `display-manager.service` 启动前在线将 `GFLROOT` 扩容至整块移动固态盘物理上限（Btrfs 执行 `btrfs filesystem resize max /`，ext4 执行 `resize2fs`），并确保重新生成唯一 `/etc/machine-id` 与 OpenSSH 主机密钥。
   2. 创建/配置目标管理员账户、`$6$` SHA-512 密码哈希、免密 `authorized_keys`（强制关闭密码 SSH 登录防爆破）、主机名、Locale、时区、键盘布局、预置 Wi-Fi 与桌面显示管理器自动登录。
   3. 写入闪存延寿与宿主隔离策略：`btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram`（零磁盘 Swap）、`journald` `SystemMaxUse=64M`、`ENV{UDISKS_AUTO}="0"`（禁止自动挂载宿主电脑内置非 USB 硬盘）与 `AllowHibernation=no`。
-  4. 若尾部存在 `LABEL=GFLCACHE` 分区，以 `ro,nosuid,nodev,noexec` 只读安全挂载，在本地 USB 3.2 高速总线下完成 Flatpak OSTree 静态增量与验签 `.deb`/`.rpm` 直装包离线侧载。
-  5. 首启配置落盘后立即对 `GFLSEED` 分区内的敏感文件与分区超级块执行覆写销毁（`wipefs` / 零填充擦除）并写入 `/var/lib/goforlinux/togo-initialized` 幂等哨兵，后续跨电脑启动零额外开销直接进入桌面。
+  4. 账号、Locale、时区、键盘、预置 Wi-Fi 与宿主隔离规则落盘后，立即注册后台 `gfl-firstboot.service`，对 `GFLSEED` 分区内的敏感文件与分区超级块执行覆写销毁（`wipefs` + 零填充擦除）并写入 `/var/lib/goforlinux/togo-seeded.done` 幂等哨兵，确保 `< 3 秒` 放行图形登录界面且后续跨电脑启动零额外开销。
+  5. 进入图形桌面的同时，后台 `gfl-firstboot.service`（`TimeoutStartSec=900`）自动以 `ro,nosuid,nodev,noexec` 只读安全挂载尾部 `LABEL=GFLCACHE` 分区，在本地 USB 3.2 总线下异步完成 Flatpak OSTree 静态增量与验签 `.deb`/`.rpm` 直装包离线侧载，并完成输入法与可选服务收尾。

@@ -1,6 +1,13 @@
 name: Build Linux To Go Golden Portable Images
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/build-togo-images.yml"
+      - "scripts/build-togo-image.sh"
+      - "crates/gfl-adapter/assets/gfl-togo-early.service"
+      - "crates/gfl-adapter/assets/gfl-togo-init.sh"
   workflow_dispatch:
     inputs:
       distro:
@@ -25,6 +32,10 @@ permissions:
   id-token: write
   attestations: write
 
+concurrency:
+  group: build-togo-images-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-togo-golden:
     name: Reproducible `.raw.zst` Linux To Go Builder (${{ matrix.distro }})
@@ -34,7 +45,7 @@ jobs:
       matrix:
         distro: >-
           ${{
-            (github.event.inputs.distro == 'all' && fromJSON('["ubuntu-26.04-lts-desktop","fedora-kde-45","bazzite-kde","bazzite-nvidia"]')) ||
+            ((github.event_name == 'push' || github.event.inputs.distro == 'all') && fromJSON('["ubuntu-26.04-lts-desktop","fedora-kde-45","bazzite-kde","bazzite-nvidia"]')) ||
             (github.event.inputs.distro == 'fedora-kde-45' && fromJSON('["fedora-kde-45"]')) ||
             (github.event.inputs.distro == 'bazzite-kde' && fromJSON('["bazzite-kde"]')) ||
             (github.event.inputs.distro == 'bazzite-nvidia' && fromJSON('["bazzite-nvidia"]')) ||
@@ -69,14 +80,14 @@ jobs:
           ls -lh ./dist-togo
 
       - name: Attest SLSA build provenance for `.raw.zst` image
-        if: ${{ inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
+        if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ./dist-togo/*.raw.zst
 
       - name: Upload `.raw.zst` & per-distro checksum to `togo-images-v1`
-        if: ${{ inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
+        if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -90,16 +101,22 @@ jobs:
               --title "GoForLinux — Reproducible Linux To Go Golden Images (v1)" \
               --notes "$NOTES" || true
           fi
-          gh release upload "$TAG" \
-            ./dist-togo/*.raw.zst \
-            ./dist-togo/*.raw.zst.sha256 \
-            --repo "$REPO" \
-            --clobber
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" \
+              ./dist-togo/*.raw.zst \
+              ./dist-togo/*.raw.zst.sha256 \
+              --repo "$REPO" \
+              --clobber; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 5
+          done
 
   finalize-togo-checksums:
     name: Merge & Publish Unified `SHA256SUMS`
     needs: [build-togo-golden]
-    if: ${{ inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
+    if: ${{ github.event_name == 'push' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Merge per-distro `.sha256` sidecars into `SHA256SUMS`
