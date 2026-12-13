@@ -1243,9 +1243,11 @@ pub async fn inspect_local_iso(
 }
 
 fn togo_as_iso_spec(tg: &ToGoImageSpec) -> IsoSpec {
+    // `tg.compressed_bytes` is an estimated UI storage hint; set `size_bytes: 0` so
+    // `gfl-download` accepts actual HTTP `Content-Length` and verifies strictly via `SHA256SUMS`.
     IsoSpec {
         filename: tg.filename.clone(),
-        size_bytes: tg.compressed_bytes,
+        size_bytes: 0,
         sha256: tg.sha256.clone(),
         checksum_url: tg.checksum_url.clone(),
         relative_path: tg.relative_path.clone(),
@@ -1981,6 +1983,30 @@ pub async fn execute_build(
             generate_togo_seed_files(&request.intent, &spec, &cat, &pinned_direct_shas)
                 .map_err(|e| e.to_string())?;
 
+        {
+            let img_for_pre = togo_image_path.clone();
+            let seeds_for_pre = seed_files.clone();
+            let stage_for_pre = offline_stage_dir.clone();
+            let cancel_for_pre = Arc::clone(&state.cancel_flag);
+            tokio::task::spawn_blocking(move || {
+                gfl_usb::preflight_linux_togo_image(
+                    &img_for_pre,
+                    &seeds_for_pre,
+                    &gfl_usb::ToGoWriteOptions {
+                        offline_cache_dir: stage_for_pre,
+                        ..gfl_usb::ToGoWriteOptions::default()
+                    },
+                    pinned_size,
+                    Some(&cancel_for_pre),
+                    &mut |_| {},
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        }
+        ensure_not_cancelled(&state.cancel_flag)?;
+
         let _ = on_event.send(PipelineEvent::FormattingUsb {
             disk_id: canonical_disk_id.clone(),
         });
@@ -1994,6 +2020,7 @@ pub async fn execute_build(
             expected_serial: pinned_serial,
             expected_compressed_sha256: verified_sha.clone(),
             offline_cache_dir: offline_stage_dir,
+            expected_offline_direct_sha256: pinned_direct_shas,
         };
         let ch = on_event.clone();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -2160,48 +2187,49 @@ pub async fn execute_build(
 
             let iso_for_preflight = iso_path.clone();
             let payload_for_preflight = payload.clone();
+            let stage_for_preflight = offline_stage_dir.clone();
             let disk_for_preflight = disk_id.clone();
             let exp_serial_for_preflight = expected_serial.clone();
             let (pinned_size, pinned_serial) =
                 tokio::task::spawn_blocking(move || -> Result<_, String> {
                     let _ = normalize_disk_id(&disk_for_preflight).map_err(|e| e.to_string())?;
-                    let (a, _) = analyze(&iso_for_preflight).map_err(|e| e.to_string())?;
-                    let planned_layout = select_usb_layout(&a).map_err(|e| e.to_string())?;
-                    let effective_avail = |sz: u64| match planned_layout {
-                        UsbLayout::SingleFat32 => sz.min(MAX_WIN_FAT32_PART_BYTES),
-                        UsbLayout::DualEspIso9660 => sz,
-                    };
-
-                    let (avail_cap, pin_sz, pin_ser) =
-                        match native_disk_service().list_usb_disks(allow_fixed) {
-                            Ok(disks) => {
-                                let found = disks
-                                    .iter()
-                                    .find(|d| disk_ids_match(&d.disk_id, &disk_for_preflight))
-                                    .ok_or_else(|| {
-                                        format!("USB drive `{disk_for_preflight}` not found")
-                                    })?;
-                                verify_disk_identity(
-                                    found,
-                                    expected_size,
-                                    exp_serial_for_preflight.as_deref(),
-                                )
-                                .map_err(|e| e.to_string())?;
-                                (
-                                    Some(effective_avail(found.size_bytes)),
-                                    Some(found.size_bytes),
-                                    exp_serial_for_preflight.or_else(|| found.serial.clone()),
-                                )
-                            }
-                            Err(PlatformError::Unsupported(_)) => (
-                                expected_size.map(effective_avail),
+                    let (pin_sz, pin_ser) = match native_disk_service().list_usb_disks(allow_fixed)
+                    {
+                        Ok(disks) => {
+                            let found = disks
+                                .iter()
+                                .find(|d| disk_ids_match(&d.disk_id, &disk_for_preflight))
+                                .ok_or_else(|| {
+                                    format!("USB drive `{disk_for_preflight}` not found")
+                                })?;
+                            verify_disk_identity(
+                                found,
                                 expected_size,
-                                exp_serial_for_preflight,
-                            ),
-                            Err(e) => return Err(e.to_string()),
-                        };
-                    preflight_iso(&iso_for_preflight, &payload_for_preflight, avail_cap)
-                        .map_err(|e| e.to_string())?;
+                                exp_serial_for_preflight.as_deref(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            (
+                                Some(found.size_bytes),
+                                exp_serial_for_preflight.or_else(|| found.serial.clone()),
+                            )
+                        }
+                        Err(PlatformError::Unsupported(_)) => {
+                            (expected_size, exp_serial_for_preflight)
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    gfl_usb::preflight_iso_with_options(
+                        &iso_for_preflight,
+                        &payload_for_preflight,
+                        pin_sz,
+                        &gfl_usb::UsbWriteOptions {
+                            max_single_fat32_bytes: Some(MAX_WIN_FAT32_PART_BYTES),
+                            force_layout: None,
+                            iso9660_max_extent_bytes: None,
+                            offline_cache_dir: stage_for_preflight,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
                     Ok((pin_sz, pin_ser))
                 })
                 .await
@@ -2222,6 +2250,8 @@ pub async fn execute_build(
                 expected_serial: pinned_serial,
                 max_single_fat32_bytes: Some(MAX_WIN_FAT32_PART_BYTES),
                 offline_cache_dir: offline_stage_dir,
+                expected_iso_sha256: verified_sha.clone(),
+                expected_offline_direct_sha256: pinned_direct_shas,
             };
             let ch = on_event.clone();
             let outcome = tokio::task::spawn_blocking(move || {
