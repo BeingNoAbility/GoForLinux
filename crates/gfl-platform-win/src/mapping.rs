@@ -1,7 +1,8 @@
-//! Pure-Rust mapping, hardware classification, and parsing helpers for Windows host data.
+//! Pure-Rust mapping, hardware classification, and parsing helpers for host data across Windows,
+//! Linux, and macOS.
 //!
 //! Kept platform-independent so every mapping table, XML parser, hardware risk classifier, and
-//! DiskPart script generator is covered by unit tests on Linux as well as Windows.
+//! DiskPart script generator is covered by unit tests on all platforms.
 
 use gfl_schema::{RegionProfile, WifiConfig, WifiSecurity};
 
@@ -15,6 +16,9 @@ use crate::{
 /// 64 GiB / 128 GiB / 256 GiB USB sticks.
 pub const WINDOWS_FAT32_CAP_MIB: u64 = 32_000;
 const MIB: u64 = 1024 * 1024;
+
+/// Minimum recommended host RAM (`4 GiB`) below which `AdvisoryCode::LowSystemRam` is emitted.
+pub const MIN_RECOMMENDED_RAM_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Maximum trusted physical sector alignment (1 MiB) accepted from USB storage bridge descriptors.
 pub const MAX_SECTOR_ALIGN_BYTES: usize = 1024 * 1024;
@@ -349,8 +353,12 @@ pub fn parse_wlan_profile_xml(xml: &str) -> Option<WifiConfig> {
     }
 }
 
-/// Map a BIOS/DMI manufacturer and optional product name to a canonical PC brand and its
-/// standard one-time UEFI Boot Menu hotkey.
+/// Map a BIOS/DMI manufacturer and optional product/version string to a canonical PC brand and its
+/// standard one-time UEFI Boot Menu + BIOS Setup hotkey hint.
+///
+/// Distinguishes business **ThinkPad** laptops (`F12`, BIOS Setup `F1 / Enter`) from consumer
+/// **Lenovo** models (`Legion`, `IdeaPad`, `Yoga`, `ThinkBook` -> `F12 / Novo`, BIOS Setup
+/// `F2 / Fn+F2`).
 pub fn infer_oem_boot_hotkey(
     manufacturer: &str,
     product: Option<&str>,
@@ -360,15 +368,18 @@ pub fn infer_oem_boot_hotkey(
     if combined.trim().is_empty() {
         return None;
     }
-    if combined.contains("LENOVO")
-        || combined.contains("THINKPAD")
+    if combined.contains("THINKPAD") {
+        Some(("ThinkPad", "F12 (BIOS Setup: F1 / Enter)"))
+    } else if combined.contains("LENOVO")
         || combined.contains("THINKBOOK")
         || combined.contains("LEGION")
         || combined.contains("IDEAPAD")
+        || combined.contains("YOGA")
+        || combined.contains("LOQ")
     {
-        Some(("Lenovo", "F12"))
+        Some(("Lenovo", "F12 / Novo (BIOS Setup: F2 / Fn+F2)"))
     } else if combined.contains("DELL") || combined.contains("ALIENWARE") {
-        Some(("Dell", "F12"))
+        Some(("Dell", "F12 (BIOS Setup: F2)"))
     } else if combined.contains("HEWLETT-PACKARD")
         || combined.starts_with("HP ")
         || combined == "HP"
@@ -376,50 +387,58 @@ pub fn infer_oem_boot_hotkey(
         || combined.contains("OMEN")
         || combined.contains("VICTUS")
     {
-        Some(("HP", "F9 (or Esc -> F9)"))
+        Some(("HP", "F9 (or Esc -> F9, BIOS Setup: F10)"))
     } else if combined.contains("ASUS")
         || combined.contains("ROG ")
         || combined.contains("TUF GAMING")
     {
-        Some(("ASUS", "F8 or Esc"))
+        Some(("ASUS", "F8 or Esc (BIOS Setup: F2 / Del)"))
     } else if combined.contains("MICRO-STAR") || combined.contains("MSI") {
-        Some(("MSI", "F11"))
+        Some(("MSI", "F11 (BIOS Setup: Del)"))
     } else if combined.contains("ASROCK") {
-        Some(("ASRock", "F11"))
+        Some(("ASRock", "F11 (BIOS Setup: F2 / Del)"))
     } else if combined.contains("GIGABYTE") || combined.contains("AORUS") {
-        Some(("Gigabyte", "F12"))
+        Some(("Gigabyte", "F12 (BIOS Setup: Del)"))
     } else if combined.contains("ACER")
         || combined.contains("PREDATOR")
         || combined.contains("NITRO")
     {
-        Some(("Acer", "F12"))
+        Some(("Acer", "F12 (BIOS Setup: F2)"))
     } else if combined.contains("SURFACE")
         || (combined.contains("MICROSOFT") && !combined.contains("VIRTUAL"))
     {
-        Some(("Microsoft Surface", "Volume Down + Power"))
+        Some((
+            "Microsoft Surface",
+            "Volume Down + Power (UEFI Setup: Volume Up + Power)",
+        ))
     } else if combined.contains("FRAMEWORK") {
-        Some(("Framework", "F12"))
+        Some(("Framework", "F12 (BIOS Setup: F2)"))
     } else if combined.contains("RAZER") {
-        Some(("Razer", "F12"))
+        Some(("Razer", "F12 (BIOS Setup: F1 / Del)"))
     } else if combined.contains("HUAWEI") || combined.contains("HONOR") {
-        Some(("Huawei / Honor", "F12"))
+        Some(("Huawei / Honor", "F12 (BIOS Setup: F2)"))
     } else if combined.contains("XIAOMI") || combined.contains("TIMI") || combined.contains("REDMI")
     {
-        Some(("Xiaomi", "F12"))
+        Some(("Xiaomi", "F12 (BIOS Setup: F2)"))
     } else if combined.contains("SAMSUNG") {
-        Some(("Samsung", "F10 or Esc"))
+        Some(("Samsung", "F10 or Esc (BIOS Setup: F2)"))
     } else if combined.contains("VALVE")
         || combined.contains("JUPITER")
         || combined.contains("GALILEO")
     {
         Some(("Steam Deck", "Volume Down + Power"))
+    } else if combined.contains("APPLE")
+        || combined.contains("MACBOOK")
+        || combined.contains("IMAC")
+    {
+        Some(("Apple", "Option (Alt)"))
     } else {
         None
     }
 }
 
 /// Minimum free unallocated internal disk extent (`25 GiB`) below which dual-boot users get a
-/// gentle pre-flight reminder to shrink a Windows partition (`>= 40 GiB` recommended).
+/// gentle pre-flight reminder to shrink a partition (`>= 40 GiB` recommended).
 pub const MIN_DUALBOOT_UNALLOCATED_BYTES: u64 = 25 * 1024 * 1024 * 1024;
 
 /// Compute the largest contiguous unallocated byte gap inside `[usable_start, usable_end]` given
@@ -465,8 +484,8 @@ pub fn compute_largest_unallocated_extent(
     max_gap
 }
 
-/// Classify a Windows display class entry (`DriverDesc` + `MatchingDeviceId`) into a physical GPU,
-/// ignoring virtual RDP / Hyper-V / Microsoft Basic Display software adapters.
+/// Classify a display device entry (`DriverDesc` + `MatchingDeviceId` / PCI ID) into a physical
+/// GPU, ignoring virtual RDP / Hyper-V / Microsoft Basic Display software adapters.
 pub fn classify_gpu_device(desc: &str, pnp_id: &str) -> Option<DetectedGpu> {
     let clean_desc = desc.trim();
     let clean_pnp = pnp_id.trim();
@@ -524,7 +543,7 @@ pub fn classify_gpu_device(desc: &str, pnp_id: &str) -> Option<DetectedGpu> {
     })
 }
 
-/// Classify a Windows network class entry (`DriverDesc` + `MatchingDeviceId`) into a physical
+/// Classify a network device entry (`DriverDesc` + `MatchingDeviceId` / PCI ID) into a physical
 /// Wi-Fi adapter and its out-of-the-box Linux driver support level.
 ///
 /// Ignores wired Ethernet, Bluetooth PAN, Virtual Wi-Fi Direct, and WAN miniports.
@@ -640,6 +659,34 @@ pub fn evaluate_preflight_advisories_with_storage(
     wifi_adapters: &[DetectedWifiAdapter],
     max_internal_unallocated_bytes: Option<u64>,
 ) -> Vec<PreflightAdvisory> {
+    evaluate_preflight_advisories_full(
+        firmware,
+        secure_boot,
+        gpus,
+        intel_rst_vmd_active,
+        fast_startup_enabled,
+        bitlocker_active,
+        wifi_adapters,
+        max_internal_unallocated_bytes,
+        None,
+        false,
+    )
+}
+
+/// Evaluate all pre-flight advisories including host RAM (`< 4 GiB`) and Apple Silicon host notes.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_preflight_advisories_full(
+    firmware: FirmwareMode,
+    secure_boot: Option<bool>,
+    gpus: &[DetectedGpu],
+    intel_rst_vmd_active: bool,
+    fast_startup_enabled: Option<bool>,
+    bitlocker_active: Option<bool>,
+    wifi_adapters: &[DetectedWifiAdapter],
+    max_internal_unallocated_bytes: Option<u64>,
+    total_ram_bytes: Option<u64>,
+    is_apple_silicon_mac: bool,
+) -> Vec<PreflightAdvisory> {
     let mut advisories = Vec::new();
 
     if firmware == FirmwareMode::LegacyBios {
@@ -736,7 +783,31 @@ pub fn evaluate_preflight_advisories_with_storage(
             title: format!(
                 "Less than 25 GiB of unallocated space on internal drives ({unalloc_gib:.1} GiB free)"
             ),
-            detail: "If dual-booting on this PC, open Windows Disk Management (`diskmgmt.msc`) and shrink an internal partition by at least 40–60 GiB to leave unallocated space for Linux (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive.".to_string(),
+            detail: "If dual-booting on this PC, shrink an internal partition by at least 40–60 GiB to leave unallocated space for Linux (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive.".to_string(),
+            recommended_distro_id: None,
+        });
+    }
+
+    if let Some(ram) = total_ram_bytes
+        && ram > 0
+        && ram < MIN_RECOMMENDED_RAM_BYTES
+    {
+        let ram_gib = ram as f64 / (1024.0 * 1024.0 * 1024.0);
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::LowSystemRam,
+            severity: AdvisorySeverity::Warning,
+            title: format!("Less than 4 GiB of system memory detected ({ram_gib:.1} GiB RAM)"),
+            detail: "Modern desktop Linux live environments (GNOME / KDE Plasma) recommend at least 4 GiB of RAM (8 GiB+ ideal). Close memory-heavy applications while flashing, or target a PC with >= 4 GiB RAM.".to_string(),
+            recommended_distro_id: None,
+        });
+    }
+
+    if is_apple_silicon_mac {
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::AppleSiliconTargetPcNote,
+            severity: AdvisorySeverity::Info,
+            title: "Apple Silicon Mac host — flashed USB boots Intel/AMD (x86_64) PCs".to_string(),
+            detail: "USB drives flashed on Apple Silicon (M-series) Macs boot Intel and AMD x86_64 UEFI PCs natively (including Secure Boot). Apple Silicon Macs themselves use ARM64 boot firmware and cannot boot x86_64 USB media directly.".to_string(),
             recommended_distro_id: None,
         });
     }
@@ -1238,7 +1309,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_8021x_enterprise_wifi_and_oem_hotkeys_and_unallocated_extents() {
+    fn classifies_8021x_enterprise_wifi_and_thinkpad_vs_lenovo_oem_hotkeys_and_ram_advisories() {
         let eduroam = r#"<WLANProfile><SSIDConfig><SSID><name>eduroam</name></SSID></SSIDConfig>
 <MSM><security><authEncryption><authentication>WPA2</authentication><useOneX>true</useOneX></authEncryption></security></MSM></WLANProfile>"#;
         assert_eq!(
@@ -1249,21 +1320,31 @@ mod tests {
             }
         );
 
+        // Business ThinkPad (often DMI sys_vendor="LENOVO", product_name="21HM002GUS",
+        // product_version="ThinkPad X1 Carbon Gen 11") vs consumer Lenovo Legion/IdeaPad:
+        assert_eq!(
+            infer_oem_boot_hotkey("LENOVO", Some("21HM002GUS ThinkPad X1 Carbon Gen 11")),
+            Some(("ThinkPad", "F12 (BIOS Setup: F1 / Enter)"))
+        );
         assert_eq!(
             infer_oem_boot_hotkey("LENOVO", Some("82Y7 Legion Slim 5")),
-            Some(("Lenovo", "F12"))
+            Some(("Lenovo", "F12 / Novo (BIOS Setup: F2 / Fn+F2)"))
         );
         assert_eq!(
             infer_oem_boot_hotkey("ASUSTeK COMPUTER INC.", Some("ROG Zephyrus G14")),
-            Some(("ASUS", "F8 or Esc"))
+            Some(("ASUS", "F8 or Esc (BIOS Setup: F2 / Del)"))
         );
         assert_eq!(
             infer_oem_boot_hotkey("Micro-Star International Co., Ltd.", None),
-            Some(("MSI", "F11"))
+            Some(("MSI", "F11 (BIOS Setup: Del)"))
         );
         assert_eq!(
             infer_oem_boot_hotkey("HP", Some("OMEN Transcend 14")),
-            Some(("HP", "F9 (or Esc -> F9)"))
+            Some(("HP", "F9 (or Esc -> F9, BIOS Setup: F10)"))
+        );
+        assert_eq!(
+            infer_oem_boot_hotkey("Framework", Some("Laptop 13 (AMD Ryzen 7040Series)")),
+            Some(("Framework", "F12 (BIOS Setup: F2)"))
         );
 
         let gib = 1024 * 1024 * 1024u64;
@@ -1275,8 +1356,8 @@ mod tests {
         );
         assert_eq!(free, 82 * gib);
 
-        // Full disk leaves < 25 GiB -> emits LowUnallocatedDiskSpace advisory
-        let advs = evaluate_preflight_advisories_with_storage(
+        // Full disk (< 25 GiB) + Low RAM (2 GiB) + Apple Silicon note => emits all 3 advisories
+        let advs = evaluate_preflight_advisories_full(
             FirmwareMode::Uefi,
             Some(true),
             &[],
@@ -1285,9 +1366,29 @@ mod tests {
             Some(false),
             &[],
             Some(512 * MIB),
+            Some(2 * gib),
+            true,
         );
-        assert_eq!(advs.len(), 1);
+        assert_eq!(advs.len(), 3);
         assert_eq!(advs[0].code, AdvisoryCode::LowUnallocatedDiskSpace);
-        assert_eq!(advs[0].severity, AdvisorySeverity::Warning);
+        assert_eq!(advs[1].code, AdvisoryCode::LowSystemRam);
+        assert_eq!(advs[1].severity, AdvisorySeverity::Warning);
+        assert_eq!(advs[2].code, AdvisoryCode::AppleSiliconTargetPcNote);
+        assert_eq!(advs[2].severity, AdvisorySeverity::Info);
+        assert!(advs[2].detail.contains("x86_64"));
+
+        let advs_8g = evaluate_preflight_advisories_full(
+            FirmwareMode::Uefi,
+            None,
+            &[],
+            false,
+            None,
+            None,
+            &[],
+            None,
+            Some(8 * gib),
+            false,
+        );
+        assert!(advs_8g.is_empty());
     }
 }

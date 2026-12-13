@@ -17,6 +17,7 @@ import {
   CURATED_NATIVE_META,
   PRESET_FLATPAK_SEEDS,
   deriveMonogram,
+  localizeFlatpakCard,
   mapCuratedCategoryToUnified,
   mapFlathubCategoryToUnified,
   resolveSeedText,
@@ -161,10 +162,25 @@ export function PanelApps() {
 
     for (const app of curatedApps) {
       const meta = CURATED_NATIVE_META[app.id];
+      const localizedName = meta
+        ? resolveSeedText(meta.shortName, uiLang, app.name)
+        : app.name;
       const summary = pickI18n(app.description_i18n, uiLang, app.name);
       const cat = mapCuratedCategoryToUnified(app.id, app.category);
+      const delegatedIconUrl = meta?.delegatedFlatpakId
+        ? (knownFlatpaks[meta.delegatedFlatpakId]?.icon_url ?? null)
+        : null;
+
+      if (
+        meta?.delegatedFlatpakId &&
+        !software.flatpak_ids.includes(meta.delegatedFlatpakId)
+      ) {
+        seenFlatpaks.add(meta.delegatedFlatpakId);
+      }
+
       const matchesQuery =
         !q ||
+        localizedName.toLowerCase().includes(q) ||
         app.name.toLowerCase().includes(q) ||
         app.id.toLowerCase().includes(q) ||
         summary.toLowerCase().includes(q);
@@ -176,10 +192,10 @@ export function PanelApps() {
           key: `curated:${app.id}`,
           kind: "curated",
           id: app.id,
-          name: app.name,
+          name: localizedName,
           summary,
           category: cat,
-          iconUrl: null,
+          iconUrl: delegatedIconUrl,
           monogram: meta?.monogram ?? deriveMonogram(app.name, app.id),
           verified: true,
           selected: software.curated_ids.includes(app.id),
@@ -222,15 +238,10 @@ export function PanelApps() {
       if (seenFlatpaks.has(card.app_id)) continue;
       seenFlatpaks.add(card.app_id);
 
+      const localizedCard = localizeFlatpakCard(card, uiLang);
       const seed = PRESET_FLATPAK_SEEDS[card.app_id];
-      const displayName =
-        seed && uiLang !== "en" && !card.icon_url
-          ? resolveSeedText(seed.shortName, uiLang, card.name)
-          : card.name;
-      const displaySummary =
-        seed && uiLang !== "en"
-          ? resolveSeedText(seed.summary, uiLang, card.summary)
-          : card.summary;
+      const displayName = localizedCard.name;
+      const displaySummary = localizedCard.summary;
       const cat = mapFlathubCategoryToUnified(card.app_id, card.category);
       const matchesQuery =
         !q ||
@@ -249,11 +260,14 @@ export function PanelApps() {
           name: displayName,
           summary: displaySummary,
           category: cat,
-          iconUrl: card.icon_url ?? knownFlatpaks[card.app_id]?.icon_url ?? null,
+          iconUrl:
+            localizedCard.icon_url ??
+            knownFlatpaks[card.app_id]?.icon_url ??
+            null,
           monogram: seed?.monogram ?? deriveMonogram(displayName, card.app_id),
           verified: card.verified,
           selected: software.flatpak_ids.includes(card.app_id),
-          cardRef: card,
+          cardRef: localizedCard,
         });
       }
     }

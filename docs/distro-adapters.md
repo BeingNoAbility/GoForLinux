@@ -100,3 +100,14 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
 - **Variants**: `bazzite-kde` (`bazzite-stable-amd64.iso`) and `bazzite-nvidia` (`bazzite-nvidia-open-stable-amd64.iso`).
 - **Boot & Kickstart Architecture**: Preserves `inst.stage2=hd:LABEL=GOFORLINUX` on netinst/OCI ISOs (and `root=live:CDLABEL=GOFORLINUX rd.live.image` on Titanoboa Live ISOs), retains upstream `%pre` (BitLocker check), `%pre-install` (`bazzite_xboot`), `%onerror`, `ostreecontainer`, and `%include /usr/share/anaconda/post-scripts/*.ks`, and auto-discovers `/run/install/repo/*/oci-layout` when needed.
 - **Immutable Filesystem Contract**: Zero `dnf` or `rpm-ostree install` package layering. Pre-baked Steam/Proton/drivers are used directly; Chrome, VS Code, and WeChat map automatically to verified Flathub IDs (`com.google.Chrome`, `com.visualstudio.code`, `com.tencent.WeChat`) and sideload offline from `LABEL=GFLCACHE` during `%post`. `setup-receipt.html` and desktop launchers are written under `/usr/local/share/...` (`/var/usrlocal/share/...`).
+
+## 5. `Linux To Go` 随身固态工作站种子与首启引擎（`gfl_adapter::togo` + `gfl-togo-early.service`）
+
+- **`GFLSEED` 交付载荷（`generate_togo_seed_files`）**：
+  - 生成一次性 `32 MiB` FAT32 分区（卷标 `GFLSEED`）所需的 `gfl.env`（标记 `GFL_TOGO='1'`、`GFL_DUALBOOT_SAFE='0'`，并注入 `SC-01` 宿主锁定的 `GFL_DIRECT_SHA256`）、`lib.sh`、`provision.sh`、对应发行版脚本、`gfl-togo-init.sh`、`gfl-togo-early.service`、预置 Wi-Fi `.nmconnection`（`0600`）、离线装机成绩单 `setup-receipt.html` 与 `gfl-doctor`。
+- **首启 `< 3 秒` 早启动流水线（`gfl-togo-early.service` -> `gfl-togo-init.sh`）**：
+  1. 在 `display-manager.service` 启动前在线将 `GFLROOT` 扩容至整块移动固态盘物理上限（Btrfs 执行 `btrfs filesystem resize max /`，ext4 执行 `resize2fs`），并确保重新生成唯一 `/etc/machine-id` 与 OpenSSH 主机密钥。
+  2. 创建/配置目标管理员账户、`$6$` SHA-512 密码哈希、免密 `authorized_keys`（强制关闭密码 SSH 登录防爆破）、主机名、Locale、时区、键盘布局、预置 Wi-Fi 与桌面显示管理器自动登录。
+  3. 写入闪存延寿与宿主隔离策略：`btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram`（零磁盘 Swap）、`journald` `SystemMaxUse=64M`、`ENV{UDISKS_AUTO}="0"`（禁止自动挂载宿主电脑内置非 USB 硬盘）与 `AllowHibernation=no`。
+  4. 若尾部存在 `LABEL=GFLCACHE` 分区，以 `ro,nosuid,nodev,noexec` 只读安全挂载，在本地 USB 3.2 高速总线下完成 Flatpak OSTree 静态增量与验签 `.deb`/`.rpm` 直装包离线侧载。
+  5. 首启配置落盘后立即对 `GFLSEED` 分区内的敏感文件与分区超级块执行覆写销毁（`wipefs` / 零填充擦除）并写入 `/var/lib/goforlinux/togo-initialized` 幂等哨兵，后续跨电脑启动零额外开销直接进入桌面。

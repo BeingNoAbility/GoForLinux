@@ -1,6 +1,7 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  BenchmarkUsbRequest,
   BuildRequest,
   BuildResult,
   CatalogResponse,
@@ -10,6 +11,7 @@ import type {
   HostPreflightReport,
   IsoCacheStatus,
   IsoInspectResult,
+  OfflineCacheStatus,
   PayloadPreview,
   PhysicalDisk,
   PipelineEvent,
@@ -19,7 +21,9 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
+  UsbSpeedBenchmarkReport,
   UserIntent,
+  VentoyInstalledRecipe,
   VentoyTargetCandidate,
   WifiConfig,
   WifiImportOutcome,
@@ -74,6 +78,15 @@ export const gflApi = {
     return invoke<PhysicalDisk[]>("list_usb_disks", { includeFixedUsb });
   },
 
+  async benchmarkUsbForToGo(
+    req: BenchmarkUsbRequest,
+  ): Promise<UsbSpeedBenchmarkReport> {
+    if (!isTauriRuntime()) return mockBridge.benchmarkUsbForToGo(req);
+    return invoke<UsbSpeedBenchmarkReport>("benchmark_usb_disk", {
+      request: req,
+    });
+  },
+
   async listIsoCache(): Promise<IsoCacheStatus> {
     if (!isTauriRuntime()) return mockBridge.listIsoCache();
     return invoke<IsoCacheStatus>("list_iso_cache");
@@ -82,6 +95,20 @@ export const gflApi = {
   async deleteCachedIso(filename: string): Promise<IsoCacheStatus> {
     if (!isTauriRuntime()) return mockBridge.deleteCachedIso(filename);
     return invoke<IsoCacheStatus>("delete_cached_iso", { filename });
+  },
+
+  async inspectOfflineCache(): Promise<OfflineCacheStatus> {
+    if (!isTauriRuntime()) return mockBridge.inspectOfflineCache();
+    try {
+      return await invoke<OfflineCacheStatus>("inspect_offline_cache");
+    } catch {
+      return mockBridge.inspectOfflineCache();
+    }
+  },
+
+  async clearOfflineCache(): Promise<number> {
+    if (!isTauriRuntime()) return mockBridge.clearOfflineCache();
+    return invoke<number>("clear_offline_cache");
   },
 
   async scanVentoyTargets(
@@ -94,6 +121,32 @@ export const gflApi = {
     return invoke<VentoyTargetCandidate[]>("scan_ventoy_targets", {
       distroId,
       customDir: customDir ?? null,
+    });
+  },
+
+  async listVentoyRecipes(
+    ventoyRoot: string,
+  ): Promise<VentoyInstalledRecipe[]> {
+    if (!isTauriRuntime()) return mockBridge.listVentoyRecipes(ventoyRoot);
+    try {
+      return await invoke<VentoyInstalledRecipe[]>("list_ventoy_recipes", {
+        ventoyRoot,
+      });
+    } catch {
+      return [];
+    }
+  },
+
+  async removeVentoyRecipe(
+    ventoyRoot: string,
+    templatePath: string,
+  ): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      return mockBridge.removeVentoyRecipe(ventoyRoot, templatePath);
+    }
+    return invoke<boolean>("remove_ventoy_recipe", {
+      ventoyRoot,
+      templatePath,
     });
   },
 
@@ -216,6 +269,21 @@ export const gflApi = {
       multiple: false,
       directory: false,
       filters: [{ name: "Linux ISO Image", extensions: ["iso"] }],
+    });
+    return typeof picked === "string" ? picked : null;
+  },
+
+  async pickToGoImageFile(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [
+        {
+          name: "Linux To Go Disk Image (.raw.zst, .img.zst, .raw)",
+          extensions: ["zst", "raw", "img"],
+        },
+      ],
     });
     return typeof picked === "string" ? picked : null;
   },

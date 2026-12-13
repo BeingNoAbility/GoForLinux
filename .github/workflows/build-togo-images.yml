@@ -1,0 +1,73 @@
+name: Build Linux To Go Golden Portable Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      distro:
+        description: "Distro ID to build (`ubuntu-26.04-lts-desktop`, `fedora-kde-45`, `bazzite-kde`, `bazzite-nvidia`, or `all`)"
+        required: true
+        default: "ubuntu-26.04-lts-desktop"
+      publish_release:
+        description: "Publish `.raw.zst` + `SHA256SUMS` to the `togo-images-v1` GitHub Release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-togo-golden:
+    name: Reproducible `.raw.zst` Linux To Go Builder (${{ matrix.distro }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        distro:
+          - ubuntu-26.04-lts-desktop
+          - fedora-kde-45
+          - bazzite-kde
+          - bazzite-nvidia
+    if: ${{ github.event.inputs.distro == 'all' || github.event.inputs.distro == matrix.distro }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Free runner disk headroom & install image build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            btrfs-progs debootstrap dosfstools gdisk parted podman zstd
+
+      - name: Lint reproducible builder script
+        run: shellcheck scripts/build-togo-image.sh
+
+      - name: Build reproducible `.raw.zst` portable SSD golden image
+        run: |
+          chmod +x scripts/build-togo-image.sh
+          sudo ./scripts/build-togo-image.sh --distro "${{ matrix.distro }}" --out ./dist-togo
+          ls -lh ./dist-togo
+
+      - name: Attest SLSA build provenance for `.raw.zst` image
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        continue-on-error: true
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ./dist-togo/*.raw.zst
+
+      - name: Publish to `togo-images-v1` GitHub Release
+        if: ${{ github.event.inputs.publish_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          TAG="togo-images-v1"
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" ./dist-togo/*.raw.zst ./dist-togo/SHA256SUMS \
+              --repo "$REPO" \
+              --title "GoForLinux — Reproducible Linux To Go Golden Images (v1)" \
+              --notes "Transparently built, UEFI Secure Boot (`/EFI/BOOT/BOOTX64.EFI`) `.raw.zst` portable SSD workstation base images (`btrfs compress=zstd:1,noatime,ssd` + `zram` + `hostonly=no` + host-disk isolation)."
+          else
+            gh release upload "$TAG" ./dist-togo/*.raw.zst ./dist-togo/SHA256SUMS --repo "$REPO" --clobber
+          fi

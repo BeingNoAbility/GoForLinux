@@ -11,10 +11,13 @@ dist
 /apps/desktop/src-tauri/gen
 /apps/desktop/src-tauri/icons/*.png
 /apps/desktop/src-tauri/icons/*.ico
+/apps/desktop/src-tauri/icons/*.icns
 
 # Large binary artifacts (never commit ISOs or disk images)
 *.iso
 *.img
+*.raw
+*.zst
 *.qcow2
 *.part
 *.fd

@@ -60,6 +60,32 @@ pub struct BootEntry {
     pub title: String,
     /// Kernel arguments appended to the distro's base arguments.
     pub extra_args: Vec<String>,
+    /// Optional per-entry kernel path override when an installer entry uses a distinct kernel binary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_override: Option<String>,
+    /// Optional per-entry initrd path override when an installer entry uses a distinct initramfs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrd_override: Option<String>,
+    /// Optional per-entry base kernel arguments override replacing the ISO's entry-0 base args.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_args_override: Option<Vec<String>>,
+}
+
+impl BootEntry {
+    pub fn standard(
+        kind: BootEntryKind,
+        title: impl Into<String>,
+        extra_args: Vec<String>,
+    ) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            extra_args,
+            kernel_override: None,
+            initrd_override: None,
+            base_args_override: None,
+        }
+    }
 }
 
 /// A GRUB menu description, rendered against the ISO's original `grub.cfg` at write time

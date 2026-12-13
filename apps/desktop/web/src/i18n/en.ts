@@ -39,6 +39,7 @@ export const en = {
       appsUnit: "apps",
       appsClean: "Clean desktop",
       safeInstall: "Safe disk picker",
+      toGoPortable: "Portable SSD",
       webExportReady: "Recipe ready to export",
       wipeArmed: "WIPE ARMED",
     },
@@ -89,6 +90,16 @@ export const en = {
     sshKeyOnlyBadge: "Key-Only Auth Hardened",
     sshKeyInvalid:
       "Enter valid single-line OpenSSH public keys (ssh-ed25519 / ecdsa / ssh-rsa, max 16, no command= options)",
+    keyboardLayouts: {
+      us: "US (QWERTY)",
+      gb: "UK (QWERTY)",
+      de: "German (QWERTZ)",
+      fr: "French (AZERTY)",
+      es: "Spanish",
+      br: "Brazilian ABNT2",
+      jp: "Japanese (JIS)",
+      kr: "Korean (2-Set)",
+    },
   },
   networkExtras: {
     sectionTitle: "Pre-Seeded Wi-Fi, Mirror Speedtest & Proxy",
@@ -136,6 +147,14 @@ export const en = {
       localIsoLayoutInvalid: "Local ISO failed UEFI x86_64 layout verification",
       localIsoChecksumMismatch:
         "Local ISO SHA-256 does not match official release",
+      togoDiskTooSmall:
+        "Linux To Go requires a >= 32 GB USB 3.2 SSD or NVMe Portable SSD",
+      togoSpeedTooSlow:
+        "Selected USB drive failed the 5.0 MB/s 4K random-write Linux To Go redline",
+      localToGoImageMissing:
+        "Choose a local Linux To Go golden image (.raw.zst / .img.zst / .raw)",
+      localToGoImageInvalidExt:
+        "Select a valid .raw.zst, .img.zst, .raw, or .img Linux To Go image",
     },
     armingSafeBadge: "SAFE GUARD",
     armingSafeSummary:
@@ -201,7 +220,7 @@ export const en = {
     antiFormatTitle:
       "Important: Dismiss any Windows 'You need to format the disk' popup!",
     antiFormatBody:
-      "Windows Explorer cannot read the Linux ISO 9660 system partition and may ask to format the drive letter. Click Cancel — clicking Format in Windows will erase your newly flashed Linux USB!",
+      "Windows Explorer cannot read the Linux ISO 9660 / Btrfs system partition and may ask to format the drive letter. Click Cancel — clicking Format in Windows will erase your newly flashed Linux drive!",
     shiftRestartTip:
       "Windows 11 shortcut: Hold Shift while clicking Restart -> Use a device -> EFI USB Device.",
     cheatSheetTitle: "Offline Reboot & BIOS Cheat-Sheet (Scan or Snap a Photo)",
@@ -217,7 +236,7 @@ export const en = {
     webHandoffBody:
       "Web browsers run in a security sandbox and cannot scan motherboard UEFI state or write raw sectors to a physical USB stick. Carry this zero-secret recipe into the Desktop App (or headless CLI) in one click:",
     webCopyAndDownloadBtn: "Copy Recipe & Download Windows App",
-    webCopiedAndDownloading: "Recipe Copied! Opening GitHub Release…",
+    webCopiedAndDownloading: "Recipe Copied! Starting Download…",
     webMobileCopyLinkBtn: "Copy Recipe Link (Send to Your PC)",
     webMobileCopiedLink: "Link Copied! Send It to Your PC Browser",
     ventoyCoexistHint:
@@ -241,7 +260,109 @@ export const en = {
       "Unzip to the root of your Ventoy USB drive and drop the untouched official ISO into /ISO/ (or root).",
     nativeSteamRecommendedBadge: "Recommended for NTFS & Proton",
     webDownloadGuideNote:
-      "On the GitHub Releases page, download GoForLinux_*_x64-setup.exe (Graphical Wizard Installer) or GoForLinux-portable-x64.exe (gfl.exe is the command-line CLI). After launching the app, click 'Recipes & Share -> Paste from Clipboard' (or click 'Already Installed? Open App' below).",
+      "After launching the GoForLinux Desktop App, click 'Recipes & Share -> Paste from Clipboard' (or click 'Already Installed? Open App' above) to load your setup instantly.",
+    linuxToGo: {
+      modeBadge: "Zero Dual-Boot Risk · Plug & Boot Ready Desktop",
+      panelTitle: "Linux To Go — Portable SSD Workstation (4 Engineering Iron Laws)",
+      panelSubtitle:
+        "Run a real, full-speed persistent Linux desktop directly from a USB 3.2 SSD or NVMe Portable SSD — zero internal disk partitioning, zero installer wait, and zero host Windows EFI modifications.",
+      ironLaw1Title: "1. 4K Random Write >= 5.0 MB/s & >= 32 GB Redline",
+      ironLaw1Desc:
+        "Blocks slow thumb drives (0.05–0.5 MB/s 4K write) that freeze desktops; protects flash lifespan with Btrfs zstd:1 + zram + 64M journald cap.",
+      ironLaw2Title: "2. 1-Step .raw.zst Stream & Zero Host EFI Pollution",
+      ironLaw2Desc:
+        "Streams a pre-installed golden image with pure-Rust GPT relocation and standalone Microsoft-signed /EFI/BOOT/BOOTX64.EFI — never touches internal SSDs or BIOS NVRAM.",
+      ironLaw3Title: "3. < 3s First-Boot Auto-Expand & Local App Sideload",
+      ironLaw3Desc:
+        "Auto-grows rootfs to full 256 GB / 1 TB SSD capacity and imports your account, Wi-Fi, SSH keys, and GFLCACHE offline apps before first login, then wipes GFLSEED.",
+      ironLaw4Title: "4. Cross-PC GPU Roaming & Host-Disk Isolation",
+      ironLaw4Desc:
+        "Universal AMD/Intel/NVIDIA Wayland KMS drivers roam across PCs cleanly while blocking host internal Windows drives from auto-mounting and disabling hibernation.",
+      safetyBypassBadge: "PORTABLE SSD OS · NO INTERNAL INSTALLER",
+      safetyBypassTitle:
+        "Internal Disk Safety Policy Not Applicable in Linux To Go Mode",
+      safetyBypassDesc:
+        "Interactive Disk Picker vs. Full-Disk Wipe applies only to installer USB sticks. Linux To Go boots directly as a finished OS on your external SSD and never runs an installer against internal drives.",
+      imageSourceTitle: "Linux To Go Golden Image (.raw.zst)",
+      imageDownload:
+        "Auto-download official signed .raw.zst golden image & stream directly",
+      imageLocal:
+        "Use an already downloaded .raw.zst / .img.zst / .raw golden image",
+      browseImage: "Choose Image...",
+      compressedBadge: "Download",
+      expandedBadge: "Auto-Expands to Full SSD",
+      capacityBlockedBadge: "< 32 GB BLOCKED",
+      capacityBlockedDesc:
+        "Too small for Linux To Go (minimum 32 GB; 128 GB – 1 TB USB 3.2 SSD / NVMe PSSD recommended).",
+      benchBtn: "Run 1s 4K Random-Write SSD Test",
+      benchRetestBtn: "Re-Test 4K Speed",
+      benchRunning: "Benchmarking 4K IOPS…",
+      benchPassBadge: "SSD QUALIFIED (>= 5.0 MB/s)",
+      benchFailBadge: "SLOW FLASH BLOCKED (< 5.0 MB/s)",
+      benchFailExplain:
+        "Ordinary USB thumb drives stall at 0.05–0.5 MB/s in 4K random writes, causing multi-second UI freezes and rapid NAND wear under a live OS. Use a USB 3.2 SSD Flash Drive or NVMe Portable SSD (>= 5.0 MB/s), or switch to Bootable UEFI Installer USB.",
+      switchToInstallerBtn: "Switch to UEFI Installer USB",
+      topologyTitle: "Linux To Go Portable SSD GPT Blueprint",
+      topologyEfi: "ESP · BOOTX64.EFI",
+      topologyRoot: "Btrfs zstd:1 Rootfs (Auto-Expands)",
+      topologySeed: "GFLSEED (<3s Wipe)",
+      startToGoBtn: "Stream Linux To Go Portable SSD",
+      eraseModalTitle: "Erase & Stream Linux To Go Portable SSD?",
+      eraseModalBody:
+        "All existing partitions and files on this portable USB SSD will be permanently overwritten with your pre-installed GoForLinux workstation (your PC's internal Windows/macOS drives and BIOS NVRAM remain 100% untouched).",
+    },
+    webOsDownload: {
+      targetOsLabel: "Host OS:",
+      primaryBtn: {
+        windows: "Copy Recipe & Download for Windows (.exe)",
+        macos: "Copy Recipe & Download for macOS (.dmg)",
+        linux: "Copy Recipe & Download for Linux (.deb)",
+      },
+      topBarBtn: {
+        windows: "Copy & Get Windows App",
+        macos: "Copy & Get macOS .dmg",
+        linux: "Copy & Get Linux .deb",
+      },
+      altFormatsLabel: "Alternate packages:",
+      cliBinaryLabel: "Headless CLI:",
+      trustTipTitle: {
+        windows: "Windows SmartScreen First-Run Tip",
+        macos: "macOS Gatekeeper First-Run Tip (Apple Silicon)",
+        linux: "Linux Package Install Tip (.deb / .rpm)",
+      },
+      trustTipBody: {
+        windows:
+          "If Windows Defender SmartScreen shows 'Windows protected your PC', click 'More info' -> 'Run anyway'. USB flashing requests Administrator elevation only when writing physical sectors.",
+        macos:
+          "Open GoForLinux-macos-arm64.dmg and drag GoForLinux to Applications. If macOS Gatekeeper blocks the unsigned open-source build, run: xattr -cr /Applications/GoForLinux.app",
+        linux:
+          "Install on Ubuntu/Debian via: sudo apt install ./GoForLinux-linux-amd64.deb (or on Fedora via: sudo dnf install ./GoForLinux-linux-x86_64.rpm).",
+      },
+    },
+    oemQr: {
+      brandPickerLabel: "Target PC Brand (Updates Boot Keys, VMD Tip & QR Live):",
+      biosSetupKeyLabel: "BIOS Setup Key",
+      vmdTipLabel: "NVMe / Intel VMD & Secure Boot Guide",
+    },
+    ventoyManager: {
+      title: "Manage Existing Recipes on Ventoy Drive",
+      refreshBtn: "Refresh",
+      empty:
+        "No GoForLinux auto-install recipes registered in ventoy/ventoy.json on this drive yet.",
+      isoPresentBadge: "ISO OK",
+      isoMissingBadge: "ISO Missing",
+      removeBtn: "Remove",
+    },
+    cacheDrawer: {
+      title: "Local Cache (ISO / To-Go Images & GFLCACHE Offline Packages)",
+      isoSection: "Cached System Images",
+      isoEmpty: "No cached ISO or Linux To Go images on disk.",
+      offlineSection: "GFLCACHE Offline Packages & Flatpak OSTree",
+      offlineSummary: "direct packages · Flatpak OSTree objects",
+      offlineEmpty: "No cached offline packages on disk.",
+      clearOfflineBtn: "Clear GFLCACHE",
+      clearingBtn: "Clearing…",
+    },
   },
   previewExtras: {
     unsetPasswordBanner:
@@ -295,7 +416,7 @@ export const en = {
     copiedCliCmd: "CLI Copied!",
     webHubBadge: "Online Recipe Workshop",
     webHubSubtitle:
-      "Customize your Linux distro & apps online (zero secrets), then copy & download the Windows app or export .gfl.json.",
+      "Customize your Linux distro & apps online (zero secrets), then copy & download the Desktop App or export .gfl.json.",
     openInDesktopBtn: "Already Installed? Open App",
     downloadWindowsBtn: "Copy Recipe & Download Windows App",
     close: "Close",
@@ -353,6 +474,16 @@ export const en = {
         title: "Less Than 25 GiB of Unallocated Space on Internal Disks",
         detail:
           "If dual-booting on this PC, open Windows Disk Management (diskmgmt.msc), right-click C: or D:, and 'Shrink Volume' by 50–80 GiB. IMPORTANT: Leave the freed black bar as 'Unallocated' — do NOT click 'New Simple Volume' or format it! (Never resize BitLocker drives from outside Windows.)",
+      },
+      low_system_ram: {
+        title: "Less Than 4 GiB System RAM Detected on This Host",
+        detail:
+          "Modern GNOME/KDE desktops and live installers recommend at least 4–8 GiB RAM. Enable zram swap (automatic in Linux To Go) and avoid running heavy browser tabs during OS installation.",
+      },
+      apple_silicon_target_pc_note: {
+        title: "Apple Silicon Mac Host — Building Media for x86_64 Target PCs",
+        detail:
+          "You are running GoForLinux on an Apple Silicon (ARM64) Mac. Flashed UEFI USB sticks and Linux To Go portable SSDs boot standard x86_64 PCs and Intel Macs (Apple M-series Macs do not boot x86_64 UEFI media natively).",
       },
     },
   },
@@ -503,7 +634,7 @@ export const en = {
   step4: {
     title: "Disk Safety Policy & Boot Media Creation",
     subtitle:
-      "Default Safe Mode automates everything except choosing which disk to install to — protecting dual-boot Windows drives from accidental erasure.",
+      "Default Safe Mode automates everything except choosing which disk to install to — or pick Linux To Go to run a full workstation OS directly from a portable USB SSD without touching internal drives.",
     safetyTitle: "Target PC Disk Safety Policy",
     safeModeTitle: "Safe Pre-Configured Install (Recommended)",
     safeModeDesc:
@@ -517,6 +648,8 @@ export const en = {
     modes: {
       usb_uefi:
         "Bootable UEFI USB Stick (Adaptive FAT32 / Dual ESP + ISO 9660)",
+      linux_to_go:
+        "Linux To Go (Portable SSD Workstation)",
       virtual_usb_image: "Virtual UEFI Disk Image (.img for QEMU / dd)",
       vm_seed: "Tiny VM Seed ISO (CIDATA / OEMDRV, ~1 MiB)",
       ventoy_bundle: "Ventoy Auto-Install Bundle (Legacy BIOS Fallback)",
@@ -539,7 +672,7 @@ export const en = {
     fixedUsbBadge: "Fixed USB SSD/HDD",
     includeFixedUsb: "Show external USB SSDs / HDDs (use caution!)",
     noUsbFound:
-      "No removable USB flash drives detected. Insert a >= 8 GB USB drive (or switch to Virtual UEFI Image / VM Seed ISO for testing).",
+      "No removable USB drives detected. Insert a USB drive (or enable 'Show external USB SSDs' below for Portable NVMe SSDs).",
     outputPathLabel: "Destination File / Folder Path",
     browseOutput: "Browse...",
     idleHint:
@@ -554,7 +687,9 @@ export const en = {
     confirmWipe: "Arm Full-Wipe Mode",
     doneTitle: "Your GoForLinux Boot Media Is Ready!",
     nextBootGuide:
-      "Plug the USB stick into your target PC, press the UEFI Boot Menu key at power-on (F12 on Dell/Lenovo, F11 on MSI/ASRock, F8 on ASUS, F9 on HP), and select 'GoForLinux: Safe Preconfigured Install'.",
+      "Plug the USB stick into your target PC, press the UEFI Boot Menu key at power-on (F12 on Dell/Lenovo, F11 on MSI/ASRock, F8/Esc on ASUS, F9 on HP), and select 'GoForLinux: Safe Preconfigured Install'.",
+    nextToGoGuide:
+      "Plug your Linux To Go Portable SSD into a USB 3.2 (10Gbps/20Gbps) or Thunderbolt port, press the UEFI Boot Menu key at power-on, and pick your USB SSD. On first boot (< 3s), GoForLinux auto-expands the Btrfs rootfs to full SSD capacity, imports your account/Wi-Fi/SSH/offline apps, and wipes GFLSEED — without ever touching internal Windows drives or motherboard NVRAM.",
     nextFileGuide: {
       virtual_usb_image:
         "Attach this raw UEFI GPT disk image (.img) to a QEMU/KVM OVMF virtual machine (with a separate blank virtual target disk) or write it directly to a USB stick via dd.",
@@ -566,12 +701,12 @@ export const en = {
     phases: {
       generatingPayload: "Rendering unattended manifest",
       resolvingChecksum: "Fetching official SHA-256 checksum",
-      downloadingIso: "Downloading official ISO from",
+      downloadingIso: "Downloading official image from",
       downloadingOfflinePackages: "Pre-bundling offline apps & Flatpaks",
       mirrorSwitched: "Switched mirror",
-      verifyingChecksum: "Verifying ISO SHA-256 integrity",
+      verifyingChecksum: "Verifying image SHA-256 integrity",
       checksumVerified: "Official SHA-256 verified",
-      formattingUsb: "Formatting UEFI GPT (GOFORLINUX) on",
+      formattingUsb: "Formatting UEFI GPT on",
       writingFiles: "Writing",
     },
   },

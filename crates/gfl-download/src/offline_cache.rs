@@ -7,7 +7,8 @@
 //! with mandatory cryptographic SHA-256 & magic-header verification.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::gunzip::gunzip_bounded;
+pub use crate::gvariant::is_safe_ostree_ref;
 use crate::gvariant::{
     SummaryRefEntry, ostree_delta_key, parse_arch_summary, parse_delta_index_from_scratch,
     parse_delta_superblock, parse_summary_idx,
@@ -26,7 +28,7 @@ use crate::{DownloadError, is_cancelled, sha256_file};
 /// Maximum uncompressed size (`64 MiB`) allowed for `summaries/<arch-sha256>.gz`.
 const MAX_ARCH_SUMMARY_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum metadata object size (`16 MiB`) for `summary.idx`, `.index`, `superblock`, `.commitmeta`.
-const MAX_OSTREE_META_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_OSTREE_META_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum single direct vendor package / delta part size (`2 GiB`).
 const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
@@ -48,6 +50,21 @@ pub struct OfflineCacheManifest {
     pub total_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineCacheDirectEntry {
+    pub filename: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfflineCacheStatus {
+    pub cache_dir: String,
+    pub total_bytes: u64,
+    pub direct_packages: Vec<OfflineCacheDirectEntry>,
+    pub ostree_objects_count: usize,
+    pub ostree_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfflineCacheEvent {
     ResolvingFlathubIndex {
@@ -63,6 +80,177 @@ pub enum OfflineCacheEvent {
     Completed {
         manifest: OfflineCacheManifest,
     },
+}
+
+/// Inspect the persistent offline package & Flatpak OSTree cache under `cache_root` without
+/// following symlinks. Returns an empty zero-byte status if `cache_root` does not exist yet.
+pub fn inspect_offline_cache_dir(cache_root: &Path) -> std::io::Result<OfflineCacheStatus> {
+    let cache_dir = cache_root.to_string_lossy().into_owned();
+    let root_meta = match std::fs::symlink_metadata(cache_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(OfflineCacheStatus {
+                cache_dir,
+                total_bytes: 0,
+                direct_packages: Vec::new(),
+                ostree_objects_count: 0,
+                ostree_bytes: 0,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Ok(OfflineCacheStatus {
+            cache_dir,
+            total_bytes: 0,
+            direct_packages: Vec::new(),
+            ostree_objects_count: 0,
+            ostree_bytes: 0,
+        });
+    }
+
+    let mut direct_packages = Vec::new();
+    let mut direct_bytes = 0u64;
+    let direct_dir = cache_root.join("direct");
+    if let Ok(dmeta) = std::fs::symlink_metadata(&direct_dir)
+        && !dmeta.file_type().is_symlink()
+        && dmeta.is_dir()
+    {
+        for entry in std::fs::read_dir(&direct_dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() || !ft.is_file() {
+                continue;
+            }
+            let filename = entry.file_name().to_string_lossy().into_owned();
+            if filename.contains(".part.") || filename.ends_with(".part") {
+                continue;
+            }
+            let sz = std::fs::symlink_metadata(entry.path())?.len();
+            direct_bytes = direct_bytes.saturating_add(sz);
+            direct_packages.push(OfflineCacheDirectEntry {
+                filename,
+                size_bytes: sz,
+            });
+        }
+        direct_packages.sort_by(|a, b| a.filename.cmp(&b.filename));
+    }
+
+    fn walk_ostree(dir: &Path, count: &mut usize, bytes: &mut u64) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                walk_ostree(&p, count, bytes)?;
+            } else if ft.is_file() {
+                let name = entry.file_name();
+                let name_lossy = name.to_string_lossy();
+                if name_lossy.contains(".part.") || name_lossy.ends_with(".part") {
+                    continue;
+                }
+                let sz = std::fs::symlink_metadata(&p)?.len();
+                *count += 1;
+                *bytes = bytes.saturating_add(sz);
+            }
+        }
+        Ok(())
+    }
+
+    let mut ostree_objects_count = 0usize;
+    let mut ostree_bytes = 0u64;
+    let ostree_dir = cache_root.join("ostree");
+    if let Ok(ometa) = std::fs::symlink_metadata(&ostree_dir)
+        && !ometa.file_type().is_symlink()
+        && ometa.is_dir()
+    {
+        walk_ostree(&ostree_dir, &mut ostree_objects_count, &mut ostree_bytes)?;
+    }
+
+    Ok(OfflineCacheStatus {
+        cache_dir,
+        total_bytes: direct_bytes.saturating_add(ostree_bytes),
+        direct_packages,
+        ostree_objects_count,
+        ostree_bytes,
+    })
+}
+
+fn remove_symlink_only(p: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(windows)]
+            {
+                if std::fs::remove_dir(p).is_ok() {
+                    return Ok(());
+                }
+            }
+            Err(e)
+        }
+    }
+}
+
+fn clear_dir_nofollow(dir: &Path) -> std::io::Result<u64> {
+    let mut freed = 0u64;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let p = entry.path();
+        if ft.is_symlink() {
+            remove_symlink_only(&p)?;
+        } else if ft.is_dir() {
+            freed = freed.saturating_add(clear_dir_nofollow(&p)?);
+            std::fs::remove_dir(&p)?;
+        } else {
+            let sz = std::fs::symlink_metadata(&p).map(|m| m.len()).unwrap_or(0);
+            std::fs::remove_file(&p)?;
+            freed = freed.saturating_add(sz);
+        }
+    }
+    Ok(freed)
+}
+
+/// Safely remove cached `direct/` and `ostree/` contents inside `cache_root` without following
+/// symlinks, returning the total bytes freed from regular files.
+pub fn clear_offline_cache_dir(cache_root: &Path) -> std::io::Result<u64> {
+    let root_meta = match std::fs::symlink_metadata(cache_root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    if root_meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "refusing to clear symlinked offline cache root `{}`",
+                cache_root.display()
+            ),
+        ));
+    }
+    if !root_meta.is_dir() {
+        return Ok(0);
+    }
+
+    let mut freed = 0u64;
+    for sub_name in ["direct", "ostree"] {
+        let sub = cache_root.join(sub_name);
+        let meta = match std::fs::symlink_metadata(&sub) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() {
+            remove_symlink_only(&sub)?;
+        } else if meta.is_dir() {
+            freed = freed.saturating_add(clear_dir_nofollow(&sub)?);
+            std::fs::remove_dir(&sub)?;
+        }
+    }
+    Ok(freed)
 }
 
 /// Returns `true` when `intent` selects at least one direct `.deb`/`.rpm` package or Flatpak app
@@ -107,23 +295,125 @@ fn looks_like_captive_html(prefix: &[u8]) -> bool {
 }
 
 fn verify_pkg_magic(ext: &str, prefix: &[u8]) -> Result<(), String> {
-    match ext {
-        "deb" => {
-            if prefix.starts_with(b"!<arch>\n") {
-                Ok(())
-            } else {
-                Err("downloaded `.deb` lacks Debian `!<arch>` archive magic header".into())
-            }
+    if ext.eq_ignore_ascii_case("deb") {
+        if prefix.starts_with(b"!<arch>\n") {
+            Ok(())
+        } else {
+            Err("downloaded `.deb` lacks Debian `!<arch>` archive magic header".into())
         }
-        "rpm" => {
-            if prefix.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) {
-                Ok(())
-            } else {
-                Err("downloaded `.rpm` lacks RPM `0xEDABEEDB` lead magic header".into())
-            }
+    } else if ext.eq_ignore_ascii_case("rpm") {
+        if prefix.starts_with(&[0xED, 0xAB, 0xEE, 0xDB]) {
+            Ok(())
+        } else {
+            Err("downloaded `.rpm` lacks RPM `0xEDABEEDB` lead magic header".into())
         }
-        _ => Ok(()),
+    } else {
+        Ok(())
     }
+}
+
+/// Zero-allocation stack-buffer (`[0u8; 16]`) header check for cached artifacts.
+/// Verifies `.deb` (`!<arch>\n`) / `.rpm` (`0xEDABEEDB`) magic bytes when expected by `magic_ext`
+/// or by `cache_dest` filename extension, and rejects HTML captive-portal bodies.
+fn verify_cached_file_magic_noalloc(cache_dest: &Path, magic_ext: Option<&str>) -> bool {
+    let mut f = match std::fs::File::open(cache_dest) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut hdr = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < hdr.len() {
+        match f.read(&mut hdr[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    let slice = &hdr[..filled];
+    if looks_like_captive_html(slice) {
+        return false;
+    }
+    let inferred_ext = magic_ext.or_else(|| {
+        cache_dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.eq_ignore_ascii_case("deb") || e.eq_ignore_ascii_case("rpm"))
+    });
+    match inferred_ext {
+        Some(ext) => verify_pkg_magic(ext, slice).is_ok(),
+        None => true,
+    }
+}
+
+/// Read an OSTree metadata file into memory only after enforcing `metadata().len() <= max_bytes`.
+fn read_bounded_meta_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, DownloadError> {
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if len > max_bytes as u64 {
+        return Err(DownloadError::Checksum(format!(
+            "OSTree metadata file `{}` ({len} bytes) exceeds {max_bytes}-byte safety cap",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::with_capacity(len as usize);
+    f.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(DownloadError::Checksum(format!(
+            "OSTree metadata file `{}` grew past {max_bytes}-byte safety cap while reading",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+fn ensure_bounded_meta_len(path: &Path, max_bytes: usize) -> Result<(), DownloadError> {
+    let len = std::fs::metadata(path)?.len();
+    if len > max_bytes as u64 {
+        return Err(DownloadError::Checksum(format!(
+            "OSTree metadata file `{}` ({len} bytes) exceeds {max_bytes}-byte safety cap",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Write `commit_hex\n` to `<stage_repo>/<prefix>/<ref_name>` after enforcing `is_safe_ostree_ref`
+/// and verifying every path component stays strictly inside `stage_repo`.
+fn write_staged_ostree_ref(
+    stage_repo: &Path,
+    prefix: &Path,
+    ref_name: &str,
+    commit_hex: &str,
+) -> Result<(), DownloadError> {
+    if !is_safe_ostree_ref(ref_name) {
+        return Err(DownloadError::Checksum(format!(
+            "refused to write unsafe OSTree ref `{ref_name}` outside staging repo"
+        )));
+    }
+    let mut rel_target = PathBuf::new();
+    for comp in prefix.components().chain(Path::new(ref_name).components()) {
+        match comp {
+            Component::Normal(seg) => rel_target.push(seg),
+            _ => {
+                return Err(DownloadError::Checksum(format!(
+                    "refused non-normal path component in OSTree ref `{ref_name}`"
+                )));
+            }
+        }
+    }
+    let ref_file = stage_repo.join(&rel_target);
+    if !ref_file.starts_with(stage_repo) {
+        return Err(DownloadError::Checksum(format!(
+            "OSTree ref `{ref_name}` escaped staging repository"
+        )));
+    }
+    if let Some(p) = ref_file.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(&ref_file, format!("{commit_hex}\n").as_bytes())?;
+    Ok(())
 }
 
 async fn fetch_bounded_bytes(
@@ -180,6 +470,7 @@ async fn download_verified_file(
     cache_dest: &Path,
     expected_sha256: Option<&str>,
     magic_ext: Option<&str>,
+    max_bytes: u64,
     cancel_flag: Option<&AtomicBool>,
     mut on_chunk: impl FnMut(u64, u64),
 ) -> Result<(String, u64), DownloadError> {
@@ -187,21 +478,16 @@ async fn download_verified_file(
         return Err(DownloadError::Cancelled);
     }
 
-    // Reuse persistent host cache if already valid!
+    // Reuse persistent host cache if already valid (bounded & zero-allocation magic header check).
     if cache_dest.is_file()
         && let Ok(meta) = std::fs::metadata(cache_dest)
         && meta.len() > 0
+        && meta.len() <= max_bytes
+        && verify_cached_file_magic_noalloc(cache_dest, magic_ext)
         && let Ok(existing_sha) = sha256_file(cache_dest)
     {
         let sha_ok = expected_sha256.is_none_or(|exp| existing_sha.eq_ignore_ascii_case(exp));
-        let magic_ok = if let Some(ext) = magic_ext {
-            std::fs::read(cache_dest)
-                .ok()
-                .is_some_and(|b| verify_pkg_magic(ext, &b[..b.len().min(16)]).is_ok())
-        } else {
-            true
-        };
-        if sha_ok && magic_ok {
+        if sha_ok {
             on_chunk(meta.len(), meta.len());
             return Ok((existing_sha, meta.len()));
         }
@@ -237,8 +523,10 @@ async fn download_verified_file(
         };
 
         let total = resp.content_length().unwrap_or(0);
-        if total > MAX_ASSET_BYTES {
-            errors.push(format!("{url}: asset size {total} exceeds 2 GiB cap"));
+        if total > max_bytes {
+            errors.push(format!(
+                "{url}: asset size {total} exceeds {max_bytes}-byte cap"
+            ));
             continue;
         }
 
@@ -258,8 +546,8 @@ async fn download_verified_file(
             match item {
                 Ok(chunk) => {
                     written = written.saturating_add(chunk.len() as u64);
-                    if written > MAX_ASSET_BYTES {
-                        stream_err = Some(format!("{url}: exceeded 2 GiB cap"));
+                    if written > max_bytes {
+                        stream_err = Some(format!("{url}: exceeded {max_bytes}-byte cap"));
                         break;
                     }
                     if head_sample.len() < 32 {
@@ -293,7 +581,13 @@ async fn download_verified_file(
             errors.push(format!("{url}: intercepted by HTML captive portal"));
             continue;
         }
-        if let Some(ext) = magic_ext
+        let effective_ext = magic_ext.or_else(|| {
+            cache_dest
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| e.eq_ignore_ascii_case("deb") || e.eq_ignore_ascii_case("rpm"))
+        });
+        if let Some(ext) = effective_ext
             && let Err(reason) = verify_pkg_magic(ext, &head_sample)
         {
             let _ = std::fs::remove_file(&tmp_dest);
@@ -355,14 +649,31 @@ fn resolve_transitive_ostree_refs(
                 "Flatpak `{app_id}` ({arch}) not found in Flathub summary"
             ))
         })?;
+        if !is_safe_ostree_ref(&entry.ref_name) {
+            return Err(DownloadError::Checksum(format!(
+                "unsafe OSTree ref `{}` in Flathub summary",
+                entry.ref_name
+            )));
+        }
         if visited.insert(entry.ref_name.clone()) {
             queue.push_back(entry.clone());
         }
     }
 
     while let Some(cur) = queue.pop_front() {
+        if !is_safe_ostree_ref(&cur.ref_name) {
+            return Err(DownloadError::Checksum(format!(
+                "unsafe OSTree ref `{}` in dependency graph",
+                cur.ref_name
+            )));
+        }
         if let Some(rt_short) = &cur.required_runtime {
             let rt_ref = format!("runtime/{rt_short}");
+            if !is_safe_ostree_ref(&rt_ref) {
+                return Err(DownloadError::Checksum(format!(
+                    "unsafe OSTree runtime ref `{rt_ref}` in xa.data"
+                )));
+            }
             if let Some(rt_entry) = arch_refs.get(&rt_ref)
                 && visited.insert(rt_entry.ref_name.clone())
             {
@@ -373,7 +684,7 @@ fn resolve_transitive_ostree_refs(
         // Parse INI `[Extension ...]` blocks for `org.freedesktop.Platform.GL.default` version(s)
         // so Mesa drivers needed by KDE/GNOME/Freedesktop runtimes are bundled offline!
         if let Some(ini) = &cur.flatpak_metadata_ini {
-            for ext_ref in extract_gl_extension_refs(ini, arch) {
+            for ext_ref in extract_gl_extension_refs(ini, arch)? {
                 if let Some(ext_entry) = arch_refs.get(&ext_ref)
                     && visited.insert(ext_entry.ref_name.clone())
                 {
@@ -398,14 +709,26 @@ fn resolve_transitive_ostree_refs(
             let mh_prefix =
                 format!("runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/{arch}/");
             if let Some((_, mh_entry)) = arch_refs.iter().rfind(|(k, _)| k.starts_with(&mh_prefix))
-                && visited.insert(mh_entry.ref_name.clone())
             {
-                ordered.push(mh_entry.clone());
+                if !is_safe_ostree_ref(&mh_entry.ref_name) {
+                    return Err(DownloadError::Checksum(format!(
+                        "unsafe MangoHud OSTree ref `{}`",
+                        mh_entry.ref_name
+                    )));
+                }
+                if visited.insert(mh_entry.ref_name.clone()) {
+                    ordered.push(mh_entry.clone());
+                }
             }
         } else {
             for br in fdo_branches {
                 let mh_ref =
                     format!("runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/{arch}/{br}");
+                if !is_safe_ostree_ref(&mh_ref) {
+                    return Err(DownloadError::Checksum(format!(
+                        "unsafe MangoHud OSTree ref `{mh_ref}`"
+                    )));
+                }
                 if let Some(mh_entry) = arch_refs.get(&mh_ref)
                     && visited.insert(mh_entry.ref_name.clone())
                 {
@@ -418,26 +741,31 @@ fn resolve_transitive_ostree_refs(
     Ok(ordered)
 }
 
-fn extract_gl_extension_refs(ini: &str, arch: &str) -> Vec<String> {
+fn extract_gl_extension_refs(ini: &str, arch: &str) -> Result<Vec<String>, DownloadError> {
     let mut out = Vec::new();
     let mut in_gl = false;
     let mut versions: Vec<String> = Vec::new();
 
-    let flush = |versions: &mut Vec<String>, out: &mut Vec<String>| {
+    let flush = |versions: &mut Vec<String>, out: &mut Vec<String>| -> Result<(), DownloadError> {
         for v in versions.drain(..) {
             for tok in v.split(';').map(str::trim).filter(|s| !s.is_empty()) {
-                out.push(format!(
-                    "runtime/org.freedesktop.Platform.GL.default/{arch}/{tok}"
-                ));
+                let ext_ref = format!("runtime/org.freedesktop.Platform.GL.default/{arch}/{tok}");
+                if !is_safe_ostree_ref(&ext_ref) {
+                    return Err(DownloadError::Checksum(format!(
+                        "unsafe OSTree GL extension ref `{ext_ref}` in xa.data"
+                    )));
+                }
+                out.push(ext_ref);
             }
         }
+        Ok(())
     };
 
     for raw in ini.lines() {
         let line = raw.trim();
         if line.starts_with('[') && line.ends_with(']') {
             if in_gl {
-                flush(&mut versions, &mut out);
+                flush(&mut versions, &mut out)?;
             }
             in_gl = line == "[Extension org.freedesktop.Platform.GL.default]";
             continue;
@@ -451,9 +779,9 @@ fn extract_gl_extension_refs(ini: &str, arch: &str) -> Vec<String> {
         }
     }
     if in_gl {
-        flush(&mut versions, &mut out);
+        flush(&mut versions, &mut out)?;
     }
-    out
+    Ok(out)
 }
 
 fn sanitized_app_id(id: &str) -> String {
@@ -528,6 +856,7 @@ pub async fn prefetch_offline_bundle(
             &cache_file,
             sha_opt.as_deref(),
             Some(ext),
+            MAX_ASSET_BYTES,
             cancel_flag,
             |done, tot| {
                 on_event(OfflineCacheEvent::DownloadingAsset {
@@ -649,14 +978,15 @@ pub async fn prefetch_offline_bundle(
             &cache_sub_gz,
             Some(&sub_sha),
             None,
+            MAX_ARCH_SUMMARY_BYTES as u64,
             cancel_flag,
             |_, _| {},
         )
         .await?;
+        let sub_gz_bytes = read_bounded_meta_file(&cache_sub_gz, MAX_ARCH_SUMMARY_BYTES)?;
         let stage_sub_gz = stage_repo.join("summaries").join(format!("{sub_sha}.gz"));
         total_bytes = total_bytes.saturating_add(link_or_copy(&cache_sub_gz, &stage_sub_gz)?);
 
-        let sub_gz_bytes = std::fs::read(&cache_sub_gz)?;
         let sub_raw = gunzip_bounded(&sub_gz_bytes, MAX_ARCH_SUMMARY_BYTES).map_err(|e| {
             DownloadError::Checksum(format!("corrupt Flathub `{sub_sha}.gz` sub-summary: {e}"))
         })?;
@@ -674,11 +1004,17 @@ pub async fn prefetch_offline_bundle(
         let total_items = direct_jobs.len() + resolved_refs.len();
 
         for (r_idx, ref_entry) in resolved_refs.iter().enumerate() {
+            if !is_safe_ostree_ref(&ref_entry.ref_name) {
+                return Err(DownloadError::Checksum(format!(
+                    "refused unsafe OSTree ref `{}`",
+                    ref_entry.ref_name
+                )));
+            }
             let item_no = direct_jobs.len() + r_idx + 1;
             let commit_hex = &ref_entry.commit_sha256;
             let (c0, c1) = (&commit_hex[..2], &commit_hex[2..]);
 
-            // 1. `.commitmeta` (detached GPG signature & metadata for this commit)
+            // 1. `.commitmeta` (detached GPG signature & metadata for this commit, capped at 16 MiB)
             let cmeta_rel = format!("objects/{c0}/{c1}.commitmeta");
             let cmeta_urls: Vec<String> = fh_mirrors
                 .iter()
@@ -691,14 +1027,16 @@ pub async fn prefetch_offline_bundle(
                 &cache_cmeta,
                 None,
                 None,
+                MAX_OSTREE_META_BYTES as u64,
                 cancel_flag,
                 |_, _| {},
             )
             .await?;
+            ensure_bounded_meta_len(&cache_cmeta, MAX_OSTREE_META_BYTES)?;
             total_bytes = total_bytes
                 .saturating_add(link_or_copy(&cache_cmeta, &stage_repo.join(&cmeta_rel))?);
 
-            // 2. `.index` + from-scratch `superblock`
+            // 2. `.index` + from-scratch `superblock` (each strictly capped at 16 MiB)
             let (d0, d1) = ostree_delta_key(&ref_entry.commit_bytes);
             let didx_rel = format!("delta-indexes/{d0}/{d1}.index");
             let didx_urls: Vec<String> = fh_mirrors
@@ -712,14 +1050,15 @@ pub async fn prefetch_offline_bundle(
                 &cache_didx,
                 None,
                 None,
+                MAX_OSTREE_META_BYTES as u64,
                 cancel_flag,
                 |_, _| {},
             )
             .await?;
+            let didx_bytes = read_bounded_meta_file(&cache_didx, MAX_OSTREE_META_BYTES)?;
             total_bytes =
                 total_bytes.saturating_add(link_or_copy(&cache_didx, &stage_repo.join(&didx_rel))?);
 
-            let didx_bytes = std::fs::read(&cache_didx)?;
             let sb_expected_sha = parse_delta_index_from_scratch(&didx_bytes, commit_hex)
                 .map_err(|e| DownloadError::Checksum(format!("bad delta index `{didx_rel}`: {e}")))?
                 .ok_or_else(|| {
@@ -741,14 +1080,15 @@ pub async fn prefetch_offline_bundle(
                 &cache_sb,
                 Some(&sb_expected_sha),
                 None,
+                MAX_OSTREE_META_BYTES as u64,
                 cancel_flag,
                 |_, _| {},
             )
             .await?;
+            let sb_bytes = read_bounded_meta_file(&cache_sb, MAX_OSTREE_META_BYTES)?;
             total_bytes =
                 total_bytes.saturating_add(link_or_copy(&cache_sb, &stage_repo.join(&sb_rel))?);
 
-            let sb_bytes = std::fs::read(&cache_sb)?;
             let parsed_sb = parse_delta_superblock(&sb_bytes).map_err(|e| {
                 DownloadError::Checksum(format!("invalid superblock `{sb_rel}`: {e}"))
             })?;
@@ -775,6 +1115,7 @@ pub async fn prefetch_offline_bundle(
                     &cache_commit,
                     Some(commit_hex),
                     None,
+                    MAX_OSTREE_META_BYTES as u64,
                     cancel_flag,
                     |_, _| {},
                 )
@@ -814,6 +1155,7 @@ pub async fn prefetch_offline_bundle(
                     &cache_part,
                     Some(&part.sha256),
                     None,
+                    MAX_ASSET_BYTES,
                     cancel_flag,
                     |done, _| {
                         on_event(OfflineCacheEvent::DownloadingAsset {
@@ -849,6 +1191,7 @@ pub async fn prefetch_offline_bundle(
                     &cache_fb,
                     Some(&fb.sha256),
                     None,
+                    MAX_ASSET_BYTES,
                     cancel_flag,
                     |done, _| {
                         on_event(OfflineCacheEvent::DownloadingAsset {
@@ -866,18 +1209,15 @@ pub async fn prefetch_offline_bundle(
                     total_bytes.saturating_add(link_or_copy(&cache_fb, &stage_repo.join(&fb_rel))?);
             }
 
-            // 5. Write both `refs/heads/<ref>` and `refs/mirrors/org.flathub.Stable/<ref>`
+            // 5. Double-check `is_safe_ostree_ref` right before writing `refs/heads/<ref>`
+            //    and `refs/mirrors/org.flathub.Stable/<ref>`.
             for prefix in [
                 PathBuf::from("refs").join("heads"),
                 PathBuf::from("refs")
                     .join("mirrors")
                     .join("org.flathub.Stable"),
             ] {
-                let ref_file = stage_repo.join(prefix).join(&ref_entry.ref_name);
-                if let Some(p) = ref_file.parent() {
-                    std::fs::create_dir_all(p)?;
-                }
-                std::fs::write(&ref_file, format!("{commit_hex}\n").as_bytes())?;
+                write_staged_ostree_ref(&stage_repo, &prefix, &ref_entry.ref_name, commit_hex)?;
             }
             staged_refs.push(ref_entry.ref_name.clone());
         }
@@ -905,7 +1245,43 @@ pub async fn prefetch_offline_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gvariant::FieldSpec;
+    use crate::gvariant::test_helpers::{
+        build_synthetic_arch_summary, gv_str, gv_tuple, gv_var_array,
+    };
     use gfl_testkit::{MockServer, Route};
+
+    fn gzip_uncompressed_blocks(raw: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+        let chunks: Vec<&[u8]> = if raw.is_empty() {
+            vec![&[]]
+        } else {
+            raw.chunks(65_535).collect()
+        };
+        for (i, c) in chunks.iter().enumerate() {
+            let is_last = u8::from(i + 1 == chunks.len());
+            out.push(is_last);
+            let len = c.len() as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(c);
+        }
+        let crc = crc32fast::hash(raw);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn build_summary_idx_for_x86_64(arch_gz_sha256: &[u8; 32]) -> Vec<u8> {
+        let arch_key = gv_str("x86_64");
+        let inner = gv_tuple(&[
+            (arch_gz_sha256.as_slice(), FieldSpec::VAR_1),
+            (&[], FieldSpec::VAR_8),
+        ]);
+        let kv = gv_tuple(&[(&arch_key, FieldSpec::VAR_1), (&inner, FieldSpec::VAR_8)]);
+        let dict = gv_var_array(&[kv], 8);
+        gv_tuple(&[(&dict, FieldSpec::VAR_8), (&[], FieldSpec::VAR_8)])
+    }
 
     #[tokio::test]
     async fn prefetches_direct_deb_and_transitive_flathub_ostree_static_deltas() {
@@ -1091,5 +1467,215 @@ mod tests {
                 .is_file()
         );
         assert!(!events.is_empty());
+
+        // Inspect and clear the populated cache directory.
+        let status = inspect_offline_cache_dir(&cache_dir).unwrap();
+        assert_eq!(status.direct_packages.len(), 1);
+        assert!(status.direct_packages[0].filename.starts_with("chrome-"));
+        assert!(status.ostree_objects_count >= 7);
+        assert_eq!(
+            status.total_bytes,
+            status.direct_packages[0].size_bytes + status.ostree_bytes
+        );
+
+        let freed = clear_offline_cache_dir(&cache_dir).unwrap();
+        assert_eq!(freed, status.total_bytes);
+        let after = inspect_offline_cache_dir(&cache_dir).unwrap();
+        assert_eq!(after.total_bytes, 0);
+        assert!(after.direct_packages.is_empty());
+        assert_eq!(after.ostree_objects_count, 0);
+    }
+
+    #[tokio::test]
+    async fn adversarial_ostree_ref_traversal_is_rejected_cleanly_at_every_layer() {
+        let evil_ref = "app/org.evil.App/x86_64/../../../../tmp/pwn";
+        assert!(!is_safe_ostree_ref(evil_ref));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stage_repo = tmp.path().join("stage/.ostree/repo");
+        std::fs::create_dir_all(&stage_repo).unwrap();
+
+        // Layer 2 guard: direct ref-writer rejects traversal before touching filesystem.
+        let direct_err = write_staged_ostree_ref(
+            &stage_repo,
+            Path::new("refs/heads"),
+            evil_ref,
+            "19fc9274d48d55510bd0ffea6b48ada77553a73c8a4e7a4e3955971be503b388",
+        )
+        .unwrap_err();
+        assert!(direct_err.to_string().contains("unsafe"), "{direct_err}");
+
+        // Layer 1 guard: MITM Flathub summary serving `app/org.evil.App/x86_64/../../../../tmp/pwn`
+        // is rejected cleanly during `prefetch_offline_bundle`.
+        let raw_summary = build_synthetic_arch_summary(&[(evil_ref, [0xAA; 32], None)]);
+        let gz_summary = gzip_uncompressed_blocks(&raw_summary);
+        let gz_digest_bytes: [u8; 32] = Sha256::digest(&gz_summary).into();
+        let gz_sha_hex = hex::encode(gz_digest_bytes);
+        let summary_idx = build_summary_idx_for_x86_64(&gz_digest_bytes);
+
+        let routes: Vec<(String, Route)> = vec![
+            ("/flathub/summary.idx".into(), Route::ok(summary_idx)),
+            (
+                "/flathub/summary.idx.sig".into(),
+                Route::ok(b"FAKE_SIG".to_vec()),
+            ),
+            (
+                format!("/flathub/summaries/{gz_sha_hex}.gz"),
+                Route::ok(gz_summary),
+            ),
+        ];
+        let leaked: Vec<(&'static str, Route)> = routes
+            .into_iter()
+            .map(|(k, v)| (&*Box::leak(k.into_boxed_str()), v))
+            .collect();
+        let srv = MockServer::start(leaked).await;
+
+        let mut cat: RemoteCatalog =
+            serde_json::from_str(include_str!("../../../catalog/catalog.v1.json")).unwrap();
+        cat.mirror_pools.get_mut("flathub").unwrap().mirrors = vec![gfl_schema::MirrorEntry {
+            id: "official".into(),
+            name: "MITM Flathub".into(),
+            regions: vec!["global".into()],
+            base_url: srv.url("/flathub"),
+            official: true,
+        }];
+
+        let intent = UserIntent {
+            schema_version: gfl_schema::SCHEMA_VERSION,
+            target: gfl_schema::TargetConfig {
+                distro_id: "ubuntu-26.04-lts-desktop".into(),
+                safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
+                include_live_entry: true,
+            },
+            identity: gfl_schema::IdentityConfig {
+                display_name: "Alex".into(),
+                username: "alex".into(),
+                password_sha512: gfl_schema::hash_password_sha512("correct-horse").unwrap(),
+                hostname: "alex-pc".into(),
+                auto_login: false,
+                ssh_authorized_keys: Vec::new(),
+                enable_ssh_server: false,
+            },
+            localization: gfl_schema::LocalizationConfig {
+                locale: "en_US.UTF-8".into(),
+                timezone: "UTC".into(),
+                keyboard_layout: "us".into(),
+                keyboard_variant: None,
+                region_profile: gfl_schema::RegionProfile::Global,
+            },
+            network: Default::default(),
+            mirrors: gfl_schema::MirrorSelection {
+                flathub: vec![srv.url("/flathub")],
+                ..Default::default()
+            },
+            experience: Default::default(),
+            software: gfl_schema::SoftwareSelection {
+                preset_ids: Vec::new(),
+                curated_ids: Vec::new(),
+                flatpak_ids: vec!["org.videolan.VLC".into()],
+            },
+            output: gfl_schema::OutputConfig {
+                bundle_offline_packages: true,
+                ..Default::default()
+            },
+        };
+
+        let err = prefetch_offline_bundle(
+            &reqwest::Client::new(),
+            &intent,
+            &cat,
+            &tmp.path().join("cache"),
+            &tmp.path().join("stage2"),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("unsafe"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn sc03_enforces_16mib_metadata_cap_zero_alloc_magic_check_and_symlink_safe_clear() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Metadata > 16 MiB is rejected before reading into memory.
+        let oversized_meta = tmp.path().join("giant.index");
+        {
+            let f = std::fs::File::create(&oversized_meta).unwrap();
+            f.set_len((MAX_OSTREE_META_BYTES as u64) + 1).unwrap();
+        }
+        let meta_err = read_bounded_meta_file(&oversized_meta, MAX_OSTREE_META_BYTES).unwrap_err();
+        assert!(meta_err.to_string().contains("exceeds"), "{meta_err}");
+
+        // 2. Zero-allocation `[0u8; 16]` cache-hit magic check rejects bad `.deb`/`.rpm` headers
+        //    and re-fetches valid magic bytes from mirror.
+        let bad_cached_deb = tmp.path().join("cache/direct/pkg.deb");
+        std::fs::create_dir_all(bad_cached_deb.parent().unwrap()).unwrap();
+        std::fs::write(&bad_cached_deb, b"NOT_A_DEBIAN_ARCHIVE").unwrap();
+        assert!(!verify_cached_file_magic_noalloc(&bad_cached_deb, None));
+
+        let valid_rpm = vec![0xED, 0xAB, 0xEE, 0xDB, 0x03, 0x00, 0x00, 0x00];
+        let bad_cached_rpm = tmp.path().join("cache/direct/pkg.rpm");
+        std::fs::write(&bad_cached_rpm, b"WRONG_RPM_MAGIC!").unwrap();
+        assert!(!verify_cached_file_magic_noalloc(&bad_cached_rpm, None));
+
+        let srv = MockServer::start([("/pkg.rpm", Route::ok(valid_rpm.clone()))]).await;
+        let (sha, sz) = download_verified_file(
+            &reqwest::Client::new(),
+            &[srv.url("/pkg.rpm")],
+            &bad_cached_rpm,
+            None,
+            None, // inferred from `.rpm` filename!
+            MAX_ASSET_BYTES,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(sz, valid_rpm.len() as u64);
+        assert_eq!(srv.hits("/pkg.rpm"), 1);
+        assert!(verify_cached_file_magic_noalloc(&bad_cached_rpm, None));
+
+        // Second call hits persistent cache without network fetch!
+        let (sha2, _) = download_verified_file(
+            &reqwest::Client::new(),
+            &[srv.url("/pkg.rpm")],
+            &bad_cached_rpm,
+            Some(&sha),
+            Some("rpm"),
+            MAX_ASSET_BYTES,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(sha2, sha);
+        assert_eq!(srv.hits("/pkg.rpm"), 1);
+
+        // 3. `clear_offline_cache_dir` removes symlinks without traversing into target directory!
+        #[cfg(unix)]
+        {
+            let external_dir = tmp.path().join("external-precious");
+            std::fs::create_dir_all(&external_dir).unwrap();
+            let precious_file = external_dir.join("keep.txt");
+            std::fs::write(&precious_file, b"DO_NOT_DELETE").unwrap();
+
+            let cache_root = tmp.path().join("cache");
+            std::fs::create_dir_all(cache_root.join("ostree")).unwrap();
+            std::os::unix::fs::symlink(&external_dir, cache_root.join("ostree/escaped-dir"))
+                .unwrap();
+
+            let status = inspect_offline_cache_dir(&cache_root).unwrap();
+            assert_eq!(
+                status.ostree_objects_count, 0,
+                "symlinked directory must not be traversed during inspect"
+            );
+
+            let _ = clear_offline_cache_dir(&cache_root).unwrap();
+            assert!(
+                precious_file.is_file(),
+                "clear_offline_cache_dir must never traverse symlinks outside cache_root"
+            );
+        }
     }
 }

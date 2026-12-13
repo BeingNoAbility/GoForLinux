@@ -3,8 +3,25 @@ import type {
   OutputConfig,
   PhysicalDisk,
   ProxyConfig,
+  UsbSpeedBenchmarkReport,
   WifiConfig,
 } from "../types/gfl";
+
+/** Minimum physical capacity (`32 GB` decimal = `32_000_000_000` bytes) required for `Linux To Go`. */
+export const MIN_LINUX_TO_GO_DISK_BYTES = 32_000_000_000;
+/** Minimum physical 4 KiB random-write throughput (`5.0 MB/s`) required for `Linux To Go`. */
+export const MIN_LINUX_TO_GO_RANDOM_4K_MBPS = 5.0;
+
+export function isValidLocalToGoImagePath(rawPath: string): boolean {
+  const lower = rawPath.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    lower.endsWith(".raw.zst") ||
+    lower.endsWith(".img.zst") ||
+    lower.endsWith(".raw") ||
+    lower.endsWith(".img")
+  );
+}
 
 /** Exact 36 reserved system accounts mirrored from `crates/gfl-schema/src/validation.rs`. */
 export const RESERVED_USERNAMES = new Set<string>([
@@ -440,6 +457,10 @@ export interface ReadinessMessages extends ValidationMessages {
   localIsoMissing: string;
   localIsoLayoutInvalid: string;
   localIsoChecksumMismatch: string;
+  togoDiskTooSmall?: string;
+  togoSpeedTooSlow?: string;
+  localToGoImageMissing?: string;
+  localToGoImageInvalidExt?: string;
 }
 
 export interface WorkbenchReadinessSummary {
@@ -528,6 +549,7 @@ export function evaluateWorkbenchReadiness(
     output: OutputConfig;
     outputPath: string;
     usbDisks: PhysicalDisk[];
+    usbBenchmarks?: Record<string, UsbSpeedBenchmarkReport>;
     isoInspection: IsoInspectResult | null;
     skipLocalChecksum: boolean;
     copyIsoToVentoy?: boolean;
@@ -563,12 +585,34 @@ export function evaluateWorkbenchReadiness(
     }
   }
 
+  const isToGo = input.output.mode === "linux_to_go";
   const needsIso =
     input.output.mode === "usb_uefi" ||
     input.output.mode === "virtual_usb_image" ||
     (input.output.mode === "ventoy_bundle" && Boolean(input.copyIsoToVentoy));
 
-  if (needsIso && input.output.iso_source.kind === "local") {
+  if (isToGo && input.output.iso_source.kind === "local") {
+    const localPath = input.output.iso_source.local_path?.trim() ?? "";
+    if (!localPath) {
+      issues.push({
+        field: "output.local_iso",
+        section: "flash",
+        domId: "gfl-input-local-iso",
+        kind: "incomplete",
+        message: msg.localToGoImageMissing ?? msg.localIsoMissing,
+      });
+    } else if (!isValidLocalToGoImagePath(localPath)) {
+      issues.push({
+        field: "output.local_iso",
+        section: "flash",
+        domId: "gfl-input-local-iso",
+        kind: "invalid",
+        message:
+          msg.localToGoImageInvalidExt ??
+          "Select a valid .raw.zst, .img.zst, .raw, or .img Linux To Go image",
+      });
+    }
+  } else if (needsIso && input.output.iso_source.kind === "local") {
     const localPath = input.output.iso_source.local_path?.trim() ?? "";
     if (!localPath) {
       issues.push({
@@ -613,6 +657,43 @@ export function evaluateWorkbenchReadiness(
         kind: "incomplete",
         message: msg.usbTargetMissing,
       });
+    }
+  } else if (isToGo) {
+    const selectedDisk = input.output.target_disk_id
+      ? input.usbDisks.find((d) => d.disk_id === input.output.target_disk_id)
+      : undefined;
+    if (!selectedDisk) {
+      issues.push({
+        field: "output.target_disk_id",
+        section: "flash",
+        domId: "gfl-flash-target-section",
+        kind: "incomplete",
+        message: msg.usbTargetMissing,
+      });
+    } else if (selectedDisk.size_bytes < MIN_LINUX_TO_GO_DISK_BYTES) {
+      issues.push({
+        field: "output.target_disk_id",
+        section: "flash",
+        domId: "gfl-flash-target-section",
+        kind: "invalid",
+        message:
+          msg.togoDiskTooSmall ??
+          "Linux To Go requires a >= 32 GB USB SSD or Portable NVMe SSD",
+      });
+    } else {
+      const bench = input.usbBenchmarks?.[selectedDisk.disk_id];
+      if (bench && !bench.qualified_for_linux_to_go) {
+        issues.push({
+          field: "output.target_disk_id",
+          section: "flash",
+          domId: "gfl-flash-target-section",
+          kind: "invalid",
+          message:
+            msg.togoSpeedTooSlow ??
+            bench.rejection_reason ??
+            "Selected USB drive failed the 5.0 MB/s 4K random-write Linux To Go redline",
+        });
+      }
     }
   } else if (!input.outputPath.trim()) {
     issues.push({

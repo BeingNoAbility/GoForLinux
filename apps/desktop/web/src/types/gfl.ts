@@ -10,6 +10,7 @@ export type ImePreset = "none" | "pinyin" | "mozc" | "hangul";
 export type ContainerRuntime = "none" | "podman_rootless" | "docker";
 export type OutputMode =
   | "usb_uefi"
+  | "linux_to_go"
   | "virtual_usb_image"
   | "vm_seed"
   | "ventoy_bundle";
@@ -46,7 +47,9 @@ export type AdvisoryCode =
   | "fast_startup_enabled"
   | "bit_locker_enabled"
   | "unsupported_wifi_chipset"
-  | "low_unallocated_disk_space";
+  | "low_unallocated_disk_space"
+  | "low_system_ram"
+  | "apple_silicon_target_pc_note";
 
 export interface PreflightAdvisory {
   code: AdvisoryCode;
@@ -68,6 +71,9 @@ export interface HostPreflightReport {
   system_manufacturer?: string | null;
   boot_menu_hotkey?: string | null;
   max_internal_unallocated_bytes?: number | null;
+  host_arch?: string | null;
+  total_ram_bytes?: number | null;
+  cache_free_bytes?: number | null;
 }
 
 export type WifiImportOutcome =
@@ -96,6 +102,49 @@ export interface VentoyTargetCandidate {
   total_bytes: number;
   matching_isos: string[];
   existing_templates?: string[];
+}
+
+export interface VentoyInstalledRecipe {
+  image: string;
+  template_path: string;
+  distro_id: string | null;
+  safety_mode: string | null;
+  profile_label: string;
+  iso_exists_on_drive: boolean;
+}
+
+export interface OfflineCacheDirectEntry {
+  filename: string;
+  size_bytes: number;
+}
+
+export interface OfflineCacheStatus {
+  cache_dir: string;
+  total_bytes: number;
+  direct_packages: OfflineCacheDirectEntry[];
+  ostree_objects_count: number;
+  ostree_bytes: number;
+}
+
+export interface BenchmarkUsbRequest {
+  disk_id: string;
+  allow_fixed_usb: boolean;
+  expected_disk_size?: number | null;
+  expected_disk_serial?: string | null;
+}
+
+export interface UsbSpeedBenchmarkReport {
+  disk_id: string;
+  size_bytes: number;
+  random_4k_write_mbps: number;
+  iops_4k: number;
+  samples_written: number;
+  elapsed_ms: number;
+  is_usb_ssd_candidate: boolean;
+  passes_capacity_gate: boolean;
+  passes_speed_gate: boolean;
+  qualified_for_linux_to_go: boolean;
+  rejection_reason: string | null;
 }
 
 export interface RestoreUsbRequest {
@@ -221,6 +270,17 @@ export interface IsoSpec {
   relative_path: string;
 }
 
+export interface ToGoImageSpec {
+  filename: string;
+  compressed_bytes: number;
+  uncompressed_bytes: number;
+  sha256?: string | null;
+  checksum_url: string;
+  relative_path: string;
+  pool: string;
+  root_fs: string;
+}
+
 export interface DistroPools {
   iso: string;
   pkg: string;
@@ -239,6 +299,7 @@ export interface DistroSpec {
   scene_badge_i18n: Record<string, string>;
   summary_i18n: Record<string, string>;
   iso: IsoSpec;
+  togo?: ToGoImageSpec | null;
   pools: DistroPools;
 }
 
@@ -311,6 +372,7 @@ export interface PhysicalDisk {
   bus: "usb" | "sata" | "nvme" | "scsi" | "virtual" | { other: number };
   removable: boolean;
   is_system_disk: boolean;
+  is_ssd_like?: boolean | null;
 }
 
 export interface MirrorProbeResult {

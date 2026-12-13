@@ -619,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-adapter"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gfl-schema",
  "hex",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-catalog"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures",
  "getrandom 0.3.4",
@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "gfl-adapter",
@@ -664,6 +664,7 @@ dependencies = [
  "gfl-usb",
  "minisign",
  "serde_json",
+ "tempfile",
  "thiserror",
  "tokio",
  "tracing",
@@ -672,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-download"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "futures",
@@ -691,19 +692,23 @@ dependencies = [
 
 [[package]]
 name = "gfl-mirror"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "futures",
  "gfl-schema",
  "gfl-testkit",
+ "hex",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
 [[package]]
 name = "gfl-platform-win"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "gfl-schema",
  "gfl-usb",
@@ -716,7 +721,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-schema"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.3.4",
  "regex",
@@ -728,14 +733,14 @@ dependencies = [
 
 [[package]]
 name = "gfl-testkit"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "gfl-usb"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crc32fast",
  "fatfs",
@@ -744,6 +749,9 @@ dependencies = [
  "gpt",
  "hadris-io",
  "hadris-iso",
+ "hex",
+ "libc",
+ "ruzstd",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1643,6 +1651,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7c1c839d570d835527c9a5e4db7cb2198683a988cb9d7293fc8674e6bd58fc8"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2112,6 +2129,12 @@ name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
+
+[[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typenum"

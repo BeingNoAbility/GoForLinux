@@ -13,6 +13,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import type { DesktopDownloadOs } from "../lib/hostPlatform";
 import {
   buildCliInitSnippet,
   encodeRecipeDeepLink,
@@ -57,7 +58,7 @@ export function makeSafeRecipeFilename(
 }
 
 export function RecipeModal({ onClose }: { onClose: () => void }) {
-  const { isTauri, t, catalog } = useEnvironment();
+  const { isTauri, t, catalog, hostInfo, webDownloadOs } = useEnvironment();
   const {
     distroId,
     username,
@@ -66,6 +67,16 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     exportCurrentRecipe,
     importRecipeFromInput,
   } = useIntentConfig();
+
+  const effectiveCliOs: DesktopDownloadOs | undefined = isTauri
+    ? hostInfo?.host_os === "macos"
+      ? "macos"
+      : hostInfo?.host_os === "linux"
+        ? "linux"
+        : hostInfo?.host_os === "windows"
+          ? "windows"
+          : undefined
+    : webDownloadOs;
 
   const titleId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -195,7 +206,9 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
   const handleCopyCli = async () => {
     if (!exportData) return;
     const shareUrl = buildCopyableShareValue(exportData.share_code);
-    await copyTextToClipboard(buildCliInitSnippet(shareUrl, username));
+    await copyTextToClipboard(
+      buildCliInitSnippet(shareUrl, username, effectiveCliOs),
+    );
     setCopiedKind("cli");
     window.setTimeout(() => setCopiedKind(null), 2000);
   };

@@ -215,3 +215,15 @@ goforlinux/
 - **对外开放“装机配方（Recipe）”导入/导出与社区分享**（如 “Win10 Refugee Pack” / “Living Room Gaming PC” / “长辈看剧版”）。
 - **Windows 免 U 盘安全双系统向导**（含 BitLocker 检测、快速启动关闭、一键安全回退）。
 - **扩展第 3 个场景发行版**（优先考虑海外呼声极高的 **Bazzite** 游戏掌机/桌面不可变发行版，或轻量级老机发行版）。
+
+## 8. Phase 6 (`v0.4.0`)：`Linux To Go` 随身固态工作站引擎与全平台供应链闭环
+
+1. **`Linux To Go`（`OutputMode::LinuxToGo`）四大底层工程铁律**：
+   - **铁律 1（硬件 4K 随机写准入与闪存延寿）**：在 `gfl-platform-win` 中实现跨平台（Windows `FILE_FLAG_NO_BUFFERING`、Linux `O_DIRECT` + `fdatasync`、macOS `/dev/rdiskN` + `F_NOCACHE` + `F_FULLFSYNC`）64 位点无损先读后写原样恢复的 4 KiB 随机写入测速器；硬性要求外置盘容量 `>= 32 GB` 且物理 4K 随机写入 `>= 5.0 MB/s`，红牌拦截普通慢速 U 盘；系统内启用 `btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram` 与 `journald` `64M` 限额。
+   - **铁律 2（`.raw.zst` 流式直刷 + 纯 Rust GPT 重定位 + 零宿主 EFI 污染）**：通过 `.github/workflows/build-togo-images.yml` + `scripts/build-togo-image.sh` 可复现构建 Ubuntu 26.04 LTS、Fedora KDE 45 与 Bazzite `.raw.zst` 黄金镜像；`gfl-usb::togo` 使用纯 Rust `ruzstd` 流式直刷扇区，将备用 GPT 头重定位至任意容量 SSD 物理末尾，在尾部追加 `GFLSEED`（`32 MiB` FAT32）与可选 `GFLCACHE` 分区，将第 2 分区 `GFLROOT` 一步拉满中间全部空间，并严格使用可移动介质标准引导路径 `/EFI/BOOT/BOOTX64.EFI`（微软签名 shim），零修改宿主内置盘与主板 NVRAM。
+   - **铁律 3（首次启动 `< 3 秒` 在线满盘扩容与本地高速侧载）**：`gfl-togo-early.service` 在 `display-manager.service` 之前运行 `gfl-togo-init.sh`，在线扩容 `GFLROOT`（`btrfs filesystem resize max` / `resize2fs`）、应用账号/`$6$` 密码哈希/语言时区/Wi-Fi/SSH 公钥、以 USB 3.2 速度侧载 `GFLCACHE` 离线包，并擦除销毁 `GFLSEED`。
+   - **铁律 4（跨主机漫游与宿主内置盘安全隔离）**：全驱动通用 `initramfs` + 纯动态 Wayland KMS（零静态 `xorg.conf`），配合 `99-gfl-togo-host-disk-guard.rules`（`ENV{UDISKS_AUTO}="0"` 禁止自动挂载宿主内置 Windows/BitLocker 磁盘）与 `99-gfl-togo-no-hibernate.conf`（`AllowHibernation=no`）。
+2. **供应链加固、盘后自校验与三端原生分发**：
+   - `SC-01/02/03` & `IPC-01/02`：`GFLCACHE` 离线直装包强制绑定宿主端 SHA-256（`GFL_DIRECT_SHA256`）并以 `ro,nosuid,nodev,noexec` 挂载；OSTree ref 严格过滤防路径穿越；`O_NOFOLLOW` 阻断符号链接置换；Unix 提权套接字增加内核 `SO_PEERCRED` / `getpeereid` UID 强校验，Windows 提权固定 `System32` 工作目录。
+   - `REL-01`（`verify_usb_image`）：常规 UEFI 安装盘写入完成后嵌入 `/gfl/flash-manifest.json`，并在释放设备前自动回读校验主备 GPT CRC-32 与全部分区关键载荷 SHA-256。
+   - 三端 Fan-In 发布流水线：GitHub Actions 原生构建 Windows（`.exe`/`.msi`/便携版）、macOS Apple Silicon（`.dmg`/`.app.tar.gz`）与 Linux（`.deb`/`.rpm`）桌面端及三端 `gfl` CLI，统一签发 `SHA256SUMS.txt` 与 SLSA Build Provenance 证明。

@@ -9,6 +9,7 @@ GFL_ROOT_PREFIX=${GFL_ROOT_PREFIX:-}
 GFL_LIB_DIR=${GFL_LIB_DIR:-${GFL_ROOT_PREFIX}/usr/local/lib/goforlinux}
 GFL_STATE_DIR=${GFL_STATE_DIR:-${GFL_ROOT_PREFIX}/var/lib/goforlinux}
 GFL_SYS_EFI_DIR=${GFL_SYS_EFI_DIR:-${GFL_ROOT_PREFIX}/sys/firmware/efi}
+GFL_SYS_PCI_DIR=${GFL_SYS_PCI_DIR:-${GFL_ROOT_PREFIX}/sys/bus/pci/devices}
 
 if [ -r "$GFL_LIB_DIR/gfl.env" ]; then
     # shellcheck source=/dev/null
@@ -84,12 +85,85 @@ detect_windows_efi() {
     printf 'not_detected'
 }
 
+pci_vendor_label() {
+    local ven=$1
+    case "$ven" in
+    0x10de) printf 'NVIDIA' ;;
+    0x1002) printf 'AMD/ATI' ;;
+    0x8086) printf 'Intel' ;;
+    0x1af4) printf 'VirtIO' ;;
+    0x1234) printf 'QEMU' ;;
+    0x15ad) printf 'VMware' ;;
+    *) printf 'PCI' ;;
+    esac
+}
+
+# Enumerate ALL PCI 0x0300 (VGA) and 0x0302 (3D controller, e.g. Optimus laptop dGPUs) devices
+# and their bound kernel drivers from `/sys/bus/pci/devices/*`, enriching with `lspci` when on live host.
+GPU_JSON_ARRAY="[]"
 detect_gpu_summary() {
-    if command -v lspci >/dev/null 2>&1 && [ -z "$GFL_ROOT_PREFIX" ]; then
-        lspci 2>/dev/null | grep -iE 'vga|3d|display' | head -n 1 | sed 's/^[^ ]* //' || true
-    else
-        printf 'n/a'
+    local summary="" json_items="" dev_dir cls ven dev drv_link drv bdf ven_lbl ven_hex dev_hex desc entry
+    if [ -d "$GFL_SYS_PCI_DIR" ]; then
+        for dev_dir in "$GFL_SYS_PCI_DIR"/*; do
+            [ -r "$dev_dir/class" ] || continue
+            cls=$(tr -d ' \t\r\n' <"$dev_dir/class" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+            case "$cls" in
+            0x0300* | 0x0302*) ;;
+            *) continue ;;
+            esac
+            bdf=${dev_dir##*/}
+            ven=$(tr -d ' \t\r\n' <"$dev_dir/vendor" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+            dev=$(tr -d ' \t\r\n' <"$dev_dir/device" 2>/dev/null | tr '[:upper:]' '[:lower:]')
+            drv_link=$(readlink "$dev_dir/driver" 2>/dev/null || true)
+            drv=${drv_link##*/}
+            [ -n "$drv" ] || drv="unbound"
+
+            desc=""
+            if [ -z "$GFL_ROOT_PREFIX" ] && [ "$GFL_SYS_PCI_DIR" = "/sys/bus/pci/devices" ] &&
+                command -v lspci >/dev/null 2>&1; then
+                desc=$(lspci -s "$bdf" 2>/dev/null | head -n 1 | sed 's/^[^ ]* //' || true)
+            fi
+            if [ -z "$desc" ]; then
+                ven_lbl=$(pci_vendor_label "$ven")
+                ven_hex=${ven#0x}
+                dev_hex=${dev#0x}
+                desc="${ven_lbl} [${ven_hex}:${dev_hex}]"
+            fi
+            entry="${bdf} ${desc} (driver: ${drv})"
+            if [ -n "$summary" ]; then
+                summary="${summary}; ${entry}"
+            else
+                summary="${entry}"
+            fi
+
+            local item
+            item=$(printf '{"bdf":"%s","class":"%s","vendor":"%s","device":"%s","driver":"%s"}' \
+                "$(json_escape "$bdf")" \
+                "$(json_escape "$cls")" \
+                "$(json_escape "$ven")" \
+                "$(json_escape "$dev")" \
+                "$(json_escape "$drv")")
+            if [ -n "$json_items" ]; then
+                json_items="${json_items}, ${item}"
+            else
+                json_items="${item}"
+            fi
+        done
     fi
+
+    if [ -n "$summary" ]; then
+        GPU_JSON_ARRAY="[${json_items}]"
+        GPU_INFO="$summary"
+        return 0
+    fi
+
+    if command -v lspci >/dev/null 2>&1 && [ -z "$GFL_ROOT_PREFIX" ]; then
+        summary=$(lspci 2>/dev/null | grep -iE 'vga|3d|display' | sed 's/^[^ ]* //' | paste -sd ';' - | sed 's/;/; /g' || true)
+        GPU_INFO=${summary:-n/a}
+        return 0
+    fi
+
+    GPU_INFO="n/a"
 }
 
 detect_max_map_count() {
@@ -129,7 +203,10 @@ detect_container_ready() {
                 printf 'false'
             fi
         elif command -v docker >/dev/null 2>&1 &&
-            id -nG "${GFL_USERNAME:-}" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
+            id -nG "${GFL_USERNAME:-}" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker' &&
+            command -v systemctl >/dev/null 2>&1 &&
+            { systemctl is-active --quiet docker.service 2>/dev/null ||
+                systemctl is-active --quiet docker.socket 2>/dev/null; }; then
             printf 'true'
         else
             printf 'false'
@@ -156,7 +233,8 @@ KERNEL_VER=$(uname -r 2>/dev/null || printf 'unknown')
 SB_STATE=$(detect_secure_boot)
 RTC_MODE=$(detect_rtc_mode)
 WIN_EFI=$(detect_windows_efi)
-GPU_INFO=$(detect_gpu_summary)
+GPU_INFO="n/a"
+detect_gpu_summary
 MAX_MAP=$(detect_max_map_count)
 CONTAINER_RT=${GFL_CONTAINER_RUNTIME:-none}
 CONTAINER_READY=$(detect_container_ready)
@@ -173,8 +251,16 @@ RECIPE_URL=${GFL_RECIPE_SHARE_URL:-https://beingnoability.github.io/GoForLinux/}
 RECEIPT_HTML="$GFL_ROOT_PREFIX/usr/share/goforlinux/setup-receipt.html"
 RECEIPT_LOCAL_HTML="$GFL_ROOT_PREFIX/usr/local/share/goforlinux/setup-receipt.html"
 RECEIPT_PRESENT=false
-if [ -f "$RECEIPT_HTML" ] || [ -f "$RECEIPT_LOCAL_HTML" ]; then
+RECEIPT_DISPLAY_PATH=""
+if [ "${GFL_ATOMIC:-0}" = 1 ] && [ -f "$RECEIPT_LOCAL_HTML" ]; then
     RECEIPT_PRESENT=true
+    RECEIPT_DISPLAY_PATH="/usr/local/share/goforlinux/setup-receipt.html"
+elif [ -f "$RECEIPT_LOCAL_HTML" ] && [ ! -f "$RECEIPT_HTML" ]; then
+    RECEIPT_PRESENT=true
+    RECEIPT_DISPLAY_PATH="/usr/local/share/goforlinux/setup-receipt.html"
+elif [ -f "$RECEIPT_HTML" ]; then
+    RECEIPT_PRESENT=true
+    RECEIPT_DISPLAY_PATH="/usr/share/goforlinux/setup-receipt.html"
 fi
 ATOMIC_BOOL=false
 [ "${GFL_ATOMIC:-0}" = 1 ] && ATOMIC_BOOL=true
@@ -228,6 +314,7 @@ if [ "$JSON_MODE" = 1 ]; then
     printf '  "rtc_clock": "%s",\n' "$(json_escape "$RTC_MODE")"
     printf '  "windows_boot_manager": "%s",\n' "$(json_escape "$WIN_EFI")"
     printf '  "gpu": "%s",\n' "$(json_escape "${GPU_INFO:-n/a}")"
+    printf '  "gpus": %s,\n' "$GPU_JSON_ARRAY"
     printf '  "nvidia_mok_pending": %s,\n' "$NVIDIA_MOK_PENDING"
     printf '  "vm_max_map_count": %s,\n' "${MAX_MAP:-65530}"
     printf '  "gamemode_group_member": %s,\n' "$GAMEMODE_MEMBER"
@@ -245,6 +332,7 @@ if [ "$JSON_MODE" = 1 ]; then
     printf '  "offline_cache_used": %s,\n' "$OFFLINE_CACHE_USED"
     printf '  "dotfiles_cloned": %s,\n' "$DOTFILES_CLONED"
     printf '  "receipt_present": %s,\n' "$RECEIPT_PRESENT"
+    printf '  "receipt_path": "%s",\n' "$(json_escape "$RECEIPT_DISPLAY_PATH")"
     printf '  "recipe_share_url": "%s"\n' "$(json_escape "$RECIPE_URL")"
     printf '}\n'
     exit 0
@@ -267,15 +355,16 @@ elif [ "$NATIVE_DONE" = "true" ]; then
 else
     echo " Status            : [IN PROGRESS] Background provisioning has not completed yet."
 fi
-if [ "$NVIDIA_MOK_PENDING" = "true" ] || { [ "${GFL_FAMILY:-}" = "fedora" ] && [ "$SB_STATE" = "enabled" ] &&
+if [ "$NVIDIA_MOK_PENDING" = "true" ] || { [ "${GFL_FAMILY:-}" = "fedora" ] &&
+    [ "$SB_STATE" = "enabled" ] &&
     printf '%s' "${GPU_INFO:-}" | grep -qi 'nvidia' && ! command -v nvidia-smi >/dev/null 2>&1; }; then
-    echo " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable akmod-nvidia."
+    echo " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable NVIDIA driver."
 fi
 if [ "${GFL_GAMING:-0}" = 1 ] && [ "$WIN_EFI" = "present" ]; then
     echo " Steam NTFS Tip    : Sharing a Windows NTFS Steam drive? Run 'gfl-ntfs-steam-helper --interactive' first."
 fi
 if [ "$RECEIPT_PRESENT" = "true" ]; then
-    echo " Setup Receipt QR  : xdg-open /usr/share/goforlinux/setup-receipt.html"
+    echo " Setup Receipt QR  : xdg-open ${RECEIPT_DISPLAY_PATH}"
 fi
 echo " Clone Recipe URL  : ${RECIPE_URL}"
 echo "============================================================"

@@ -2377,6 +2377,7 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
             checksum_url: "https://download.bazzite.gg/bazzite-stable-amd64.iso-CHECKSUM".into(),
             relative_path: "bazzite-stable-amd64.iso".into(),
         },
+        togo: None,
         pools: gfl_schema::DistroPools {
             iso: "bazzite-releases".into(),
             pkg: "fedora".into(),
@@ -2588,4 +2589,663 @@ fn sprint_54_bazzite_atomic_offline_gflcache_sideload_and_sandboxed_dotfiles() {
     assert_eq!(doc_json["offline_cache_used"], true);
     assert_eq!(doc_json["dotfiles_cloned"], true);
     assert_eq!(doc_json["receipt_present"], true);
+}
+
+#[test]
+fn phase6_togo_seed_renderer_and_sc01_pinned_hashes() {
+    use std::collections::BTreeMap;
+
+    let ids: Vec<&str> = gfl_adapter::adapters()
+        .into_iter()
+        .map(|a| a.adapter_id())
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "ubuntu-subiquity-v1",
+            "fedora-anaconda-live-v1",
+            "fedora-atomic-v1"
+        ]
+    );
+
+    let cat = catalog();
+    let i = intent("ubuntu-global.json");
+    let chrome_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let vscode_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    let mut pinned = BTreeMap::new();
+    pinned.insert("chrome".to_string(), chrome_sha.to_string());
+    pinned.insert("vscode".to_string(), vscode_sha.to_string());
+
+    let p = gfl_adapter::generate_payload_with_pinned_hashes(&i, &cat, &pinned).unwrap();
+    let ud = text(&p, "gfl/seed/user-data");
+    assert!(
+        ud.contains("mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/GFLCACHE"),
+        "Ubuntu late-commands must mount GFLCACHE with ro,nosuid,nodev,noexec:\n{ud}"
+    );
+    let env = String::from_utf8(staged_overlay_file(&p, "-gfl.env").to_vec()).unwrap();
+    assert!(
+        env.contains(&format!(
+            "GFL_DIRECT_SHA256=(\n  '{chrome_sha}'\n  '{vscode_sha}'\n)\n"
+        )),
+        "pinned direct SHA-256 hashes must populate GFL_DIRECT_SHA256 in gfl.env:\n{env}"
+    );
+
+    let distro = cat.distro(&i.target.distro_id).unwrap();
+    let seed_files =
+        gfl_adapter::generate_togo_seed_files(&i, distro, &cat, &pinned).expect("togo seed files");
+
+    let find_seed = |rel: &str| -> &gfl_schema::OverlayFile {
+        seed_files
+            .iter()
+            .find(|f| f.path == rel)
+            .unwrap_or_else(|| panic!("missing togo seed file {rel}"))
+    };
+
+    for f in &seed_files {
+        assert!(
+            !f.contents.contains(&b'\r'),
+            "togo seed asset {} must not contain CR bytes",
+            f.path
+        );
+    }
+
+    let togo_env = find_seed("gfl/togo/gfl.env").as_str().unwrap();
+    assert!(togo_env.contains("GFL_TOGO='1'\n"), "{togo_env}");
+    assert!(
+        togo_env.contains("GFL_DUALBOOT_SAFE='0'\n"),
+        "Linux To Go must keep UTC RTC instead of mutating borrowed host PC clocks:\n{togo_env}"
+    );
+    assert!(togo_env.contains(chrome_sha) && togo_env.contains(vscode_sha));
+    assert!(!togo_env.contains(&i.identity.password_sha512));
+
+    let pw_file = find_seed("gfl/togo/password.sha512").as_str().unwrap();
+    assert_eq!(pw_file.trim(), i.identity.password_sha512);
+
+    assert!(find_seed("gfl/togo/lib.sh").executable);
+    assert!(find_seed("gfl/togo/provision.sh").executable);
+    assert!(find_seed("gfl/togo/distro-ubuntu.sh").executable);
+    assert!(find_seed("gfl/togo/gfl-togo-init.sh").executable);
+    assert!(find_seed("gfl/togo/gfl-doctor").executable);
+    assert!(find_seed("gfl/togo/gfl-ntfs-steam-helper").executable);
+
+    let early_unit = find_seed("gfl/togo/gfl-togo-early.service")
+        .as_str()
+        .unwrap();
+    assert!(early_unit.contains("Before=systemd-user-sessions.service display-manager.service"));
+    assert!(early_unit.contains("ConditionPathExists=!/var/lib/goforlinux/togo-seeded.done"));
+    assert!(early_unit.contains(
+        "ExecStart=/usr/bin/bash /usr/local/lib/goforlinux/gfl-togo-init.sh grow-and-seed"
+    ));
+
+    let wifi_kf = find_seed("gfl/togo/goforlinux-wifi.nmconnection")
+        .as_str()
+        .unwrap();
+    assert!(wifi_kf.contains("psk=pa$$ 'word' \"x\" `id`"));
+
+    let receipt = find_seed("gfl/togo/setup-receipt.html").as_str().unwrap();
+    assert!(receipt.contains("<svg "));
+    assert!(!receipt.contains("$6$") && !receipt.contains("pa$$"));
+
+    let desktop = find_seed("gfl/togo/goforlinux-receipt.desktop")
+        .as_str()
+        .unwrap();
+    assert!(
+        desktop.lines().all(|l| !l.starts_with(char::is_whitespace)),
+        "desktop entry lines must have no leading whitespace:\n{desktop}"
+    );
+
+    let redacted = find_seed("gfl/togo/intent.redacted.json").as_str().unwrap();
+    assert!(!redacted.contains("$6$") && !redacted.contains("pa$$"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn phase6_togo_init_enforces_iron_laws_1_3_4_and_wipes_gflseed_secrets() {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    let togo_init_src =
+        std::fs::read_to_string(root().join("crates/gfl-adapter/assets/gfl-togo-init.sh")).unwrap();
+    bash_syntax_ok("gfl-togo-init.sh", &togo_init_src);
+
+    let mut i = intent("ubuntu-cn-wipe.json");
+    i.output.mode = gfl_schema::OutputMode::LinuxToGo;
+    i.identity.auto_login = true;
+    i.identity.enable_ssh_server = true;
+    i.identity.ssh_authorized_keys = vec![
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl togo@ssd"
+            .into(),
+    ];
+    i.experience.dev_toolchain = true;
+    i.experience.gaming_ready = true;
+    i.experience.container_runtime = gfl_schema::ContainerRuntime::Docker;
+    i.network.proxy.mode = ProxyMode::Manual;
+    i.network.proxy.http_url = Some("http://devuser:SecretProxyPass99@10.0.0.2:7890".into());
+    i.network.proxy.https_url = None;
+    i.software.curated_ids = vec!["chrome".into(), "vscode".into()];
+
+    let valid_chrome_deb =
+        b"!<arch>\ndebian-binary   1700000000  0     0     100644  4         `\n2.0\n";
+    let chrome_sha = hex::encode(Sha256::digest(valid_chrome_deb));
+    let wrong_wechat_sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    let mut pinned = BTreeMap::new();
+    pinned.insert("chrome".into(), chrome_sha);
+    pinned.insert("vscode".into(), wrong_wechat_sha.into());
+    pinned.insert("wechat".into(), wrong_wechat_sha.into());
+
+    let cat = catalog();
+    let distro = cat.distro(&i.target.distro_id).unwrap();
+    let seed_files = gfl_adapter::generate_togo_seed_files(&i, distro, &cat, &pinned).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let seed_dir = tmp.path().join("gflseed");
+    for f in &seed_files {
+        let dst = seed_dir.join(&f.path);
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::write(&dst, &f.contents).unwrap();
+        if f.executable {
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    // Prepare GFLCACHE with:
+    //  - `chrome.deb`: valid `!<arch>` magic + matching pinned SHA-256 -> MUST install!
+    //  - `vscode.deb`: HTML captive portal body -> MUST be rejected by magic-byte check!
+    //  - `wechat.deb`: valid `!<arch>` magic + mismatched pinned SHA-256 -> MUST be rejected!
+    //  - `.ostree/repo/summary.idx`: Flatpak offline repository -> MUST sideload!
+    let cache_dir = tmp.path().join("gflcache");
+    std::fs::create_dir_all(cache_dir.join("direct")).unwrap();
+    std::fs::create_dir_all(cache_dir.join(".ostree/repo")).unwrap();
+    std::fs::write(cache_dir.join("direct/chrome.deb"), valid_chrome_deb).unwrap();
+    std::fs::write(
+        cache_dir.join("direct/vscode.deb"),
+        b"<!DOCTYPE html><html>Captive Portal</html>",
+    )
+    .unwrap();
+    std::fs::write(
+        cache_dir.join("direct/wechat.deb"),
+        b"!<arch>\ndebian-binary   tampered-payload\n",
+    )
+    .unwrap();
+    std::fs::write(cache_dir.join(".ostree/repo/summary.idx"), b"IDX").unwrap();
+
+    // Prepare target root filesystem with stale swap + btrfs defaults + static NVIDIA xorg.conf
+    let fake_root = tmp.path().join("rootfs");
+    std::fs::create_dir_all(fake_root.join("etc/X11/xorg.conf.d")).unwrap();
+    std::fs::create_dir_all(fake_root.join("etc/gdm3")).unwrap();
+    std::fs::write(
+        fake_root.join("etc/fstab"),
+        "# Initial golden image fstab\n\
+         UUID=1111-2222 /boot/efi vfat umask=0077 0 1\n\
+         UUID=aaaa-bbbb / btrfs defaults,relatime 0 0\n\
+         UUID=dead-swap none swap sw 0 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_root.join("etc/X11/xorg.conf"),
+        "Section \"Device\"\n  Driver \"nvidia\"\nEndSection\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fake_root.join("etc/X11/xorg.conf.d/20-nvidia-static.conf"),
+        "Section \"OutputClass\"\n  Driver \"nvidia\"\nEndSection\n",
+    )
+    .unwrap();
+
+    // Mock system tools to observe exact invocations
+    let mock_bin = tmp.path().join("mock-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    let calls_log = tmp.path().join("calls.log");
+
+    for tool in ["btrfs", "swapoff", "useradd", "usermod"] {
+        write_exec(
+            &mock_bin.join(tool),
+            &format!(
+                "#!/usr/bin/env bash\necho \"{tool} $*\" >> '{}'\nexit 0\n",
+                calls_log.display()
+            ),
+        );
+    }
+    write_exec(
+        &mock_bin.join("id"),
+        "#!/usr/bin/env bash\nif [ \"$1\" = \"-u\" ]; then exit 1; fi\nexec /usr/bin/id \"$@\"\n",
+    );
+    write_exec(
+        &mock_bin.join("getent"),
+        "#!/usr/bin/env bash\n\
+         if [ \"$1\" = \"group\" ] && { [ \"$2\" = \"sudo\" ] || [ \"$2\" = \"wheel\" ]; }; then\n\
+           echo \"$2:x:27:\"; exit 0\n\
+         fi\n\
+         exit 1\n",
+    );
+    write_exec(
+        &mock_bin.join("chpasswd"),
+        &format!(
+            "#!/usr/bin/env bash\nread -r line\necho \"chpasswd $* < $line\" >> '{}'\nexit 0\n",
+            calls_log.display()
+        ),
+    );
+    write_exec(
+        &mock_bin.join("dpkg"),
+        &format!(
+            "#!/usr/bin/env bash\necho \"dpkg $*\" >> '{}'\nexit 0\n",
+            calls_log.display()
+        ),
+    );
+    let fp_db = tmp.path().join("fp-db");
+    std::fs::create_dir_all(&fp_db).unwrap();
+    write_exec(
+        &mock_bin.join("flatpak"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             echo \"flatpak $*\" >> '{}'\n\
+             case \"$1\" in\n\
+               install)\n\
+                 for app; do :; done\n\
+                 touch '{}/'\"${{app%%//*}}\"\n\
+                 exit 0 ;;\n\
+               info)\n\
+                 for app; do :; done\n\
+                 [ -f '{}/'\"$app\" ] && exit 0 || exit 1 ;;\n\
+               list) exit 0 ;;\n\
+             esac\n\
+             exit 0\n",
+            calls_log.display(),
+            fp_db.display(),
+            fp_db.display()
+        ),
+    );
+
+    let seed_dev_img = tmp.path().join("gflseed-part.img");
+    std::fs::write(&seed_dev_img, vec![0xA5_u8; 4096]).unwrap();
+
+    let test_path = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let init_script = seed_dir.join("gfl/togo/gfl-togo-init.sh");
+    let out = Command::new("bash")
+        .arg(&init_script)
+        .arg("grow-and-seed")
+        .env("PATH", &test_path)
+        .env("GFL_ROOT_PREFIX", &fake_root)
+        .env("GFL_SEED_DIR", &seed_dir)
+        .env("GFL_OFFLINE_CACHE_DIR", &cache_dir)
+        .env("GFL_SKIP_HOST_PROBES", "1")
+        .env("GFL_TEST_RUN_GROWFS", "1")
+        .env("GFL_TEST_ROOT_FSTYPE", "btrfs")
+        .env("GFL_TEST_RUN_SWAPOFF", "1")
+        .env("GFL_TEST_RUN_USER_TOOLS", "1")
+        .env("GFL_TEST_SEED_BLOCK_DEV", &seed_dev_img)
+        .env("GFL_TEST_WIPE_SEED_DEV_FILE", &seed_dev_img)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "gfl-togo-init.sh failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let calls = std::fs::read_to_string(&calls_log).unwrap();
+
+    // 1. Online rootfs expansion
+    assert!(
+        calls.contains("btrfs filesystem resize max /"),
+        "expected online btrfs resize in:\n{calls}"
+    );
+
+    // 2. Iron Law 1: Flash Wear Protection
+    assert!(
+        calls.contains("swapoff -a"),
+        "expected swapoff -a:\n{calls}"
+    );
+    let fstab = std::fs::read_to_string(fake_root.join("etc/fstab")).unwrap();
+    assert!(
+        !fstab.contains("dead-swap") && !fstab.contains(" swap "),
+        "disk swap must be stripped from /etc/fstab:\n{fstab}"
+    );
+    assert!(
+        fstab.contains("compress=zstd:1")
+            && fstab.contains("noatime")
+            && fstab.contains("ssd")
+            && !fstab.contains("relatime"),
+        "btrfs root must enforce compress=zstd:1,noatime,ssd:\n{fstab}"
+    );
+    let journald =
+        std::fs::read_to_string(fake_root.join("etc/systemd/journald.conf.d/90-gfl-togo.conf"))
+            .unwrap();
+    assert!(journald.contains("SystemMaxUse=64M") && journald.contains("RuntimeMaxUse=32M"));
+    let zram = std::fs::read_to_string(fake_root.join("etc/systemd/zram-generator.conf")).unwrap();
+    assert!(zram.contains("[zram0]") && zram.contains("compression-algorithm = zstd"));
+
+    // 3. Iron Law 4: Cross-Machine Roaming & Host-Disk Isolation
+    assert!(
+        !fake_root.join("etc/X11/xorg.conf").exists()
+            && !fake_root
+                .join("etc/X11/xorg.conf.d/20-nvidia-static.conf")
+                .exists(),
+        "static Xorg GPU configs must be removed for cross-PC GPU roaming"
+    );
+    let dracut =
+        std::fs::read_to_string(fake_root.join("etc/dracut.conf.d/90-gfl-togo-universal.conf"))
+            .unwrap();
+    assert!(dracut.contains("hostonly=\"no\""));
+    let initramfs = std::fs::read_to_string(
+        fake_root.join("etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf"),
+    )
+    .unwrap();
+    assert!(initramfs.contains("MODULES=most"));
+    let udev_rule = std::fs::read_to_string(
+        fake_root.join("etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules"),
+    )
+    .unwrap();
+    assert!(udev_rule.contains(
+        "SUBSYSTEM==\"block\", ENV{ID_BUS}!=\"usb\", KERNEL==\"nvme*|sd*|vd*|mmcblk*\", ENV{UDISKS_AUTO}=\"0\""
+    ));
+    let sleep_conf =
+        std::fs::read_to_string(fake_root.join("etc/systemd/sleep.conf.d/90-gfl-togo.conf"))
+            .unwrap();
+    assert!(
+        sleep_conf.contains("AllowHibernation=no")
+            && sleep_conf.contains("AllowHybridSleep=no")
+            && sleep_conf.contains("AllowSuspendThenHibernate=no")
+    );
+
+    // 4. Iron Law 3: Identity, Locale, UTC RTC, 0600 Secrets & CN/Docker Proxy Drop-ins
+    assert!(calls.contains("useradd -m -s /bin/bash -c Zhang San zhangsan"));
+    assert!(calls.contains(&format!(
+        "chpasswd -e < zhangsan:{}",
+        i.identity.password_sha512
+    )));
+    let shadow = std::fs::read_to_string(fake_root.join("etc/shadow")).unwrap();
+    assert!(shadow.contains(&format!("zhangsan:{}:", i.identity.password_sha512)));
+    assert_eq!(
+        std::fs::metadata(fake_root.join("etc/shadow"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake_root.join("etc/hostname"))
+            .unwrap()
+            .trim(),
+        "zhangsan-pc"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake_root.join("etc/locale.conf"))
+            .unwrap()
+            .trim(),
+        "LANG=zh_CN.UTF-8"
+    );
+    assert!(
+        std::fs::read_to_string(fake_root.join("etc/adjtime"))
+            .unwrap()
+            .ends_with("UTC\n"),
+        "To-Go SSD must use UTC RTC so borrowed host Windows clocks are not shifted"
+    );
+    assert_eq!(
+        std::fs::read_link(fake_root.join("etc/localtime"))
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/usr/share/zoneinfo/Asia/Shanghai"
+    );
+
+    for secret_target in [
+        fake_root.join("usr/local/lib/goforlinux/gfl.env"),
+        fake_root.join("etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection"),
+        fake_root.join("home/zhangsan/.ssh/authorized_keys"),
+        fake_root.join("etc/systemd/system/docker.service.d/95-goforlinux-proxy.conf"),
+    ] {
+        assert!(
+            secret_target.is_file(),
+            "missing expected secret file {}",
+            secret_target.display()
+        );
+        let mode = std::fs::metadata(&secret_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "{} must be strictly 0600, got {:o}",
+            secret_target.display(),
+            mode
+        );
+    }
+    let docker_proxy = std::fs::read_to_string(
+        fake_root.join("etc/systemd/system/docker.service.d/95-goforlinux-proxy.conf"),
+    )
+    .unwrap();
+    assert!(docker_proxy.contains("http://devuser:SecretProxyPass99@10.0.0.2:7890"));
+
+    // Verify CN Astral uv, GOPROXY, and container registry mirror files
+    for uv_path in [
+        fake_root.join("etc/skel/.config/uv/uv.toml"),
+        fake_root.join("home/zhangsan/.config/uv/uv.toml"),
+    ] {
+        let uv_toml = std::fs::read_to_string(&uv_path).unwrap();
+        assert!(uv_toml.contains("[[index]]"));
+        assert!(uv_toml.contains("url = \"https://pypi.tuna.tsinghua.edu.cn/simple\""));
+        assert!(uv_toml.contains("default = true"));
+    }
+    let cn_env =
+        std::fs::read_to_string(fake_root.join("etc/environment.d/60-goforlinux-cn-dev.conf"))
+            .unwrap();
+    assert!(cn_env.contains("GOPROXY=https://goproxy.cn,direct"));
+    let cn_reg = std::fs::read_to_string(
+        fake_root.join("etc/containers/registries.conf.d/60-goforlinux-cn.conf"),
+    )
+    .unwrap();
+    assert!(cn_reg.contains("prefix = \"docker.io\""));
+
+    // 5. SC-01 Direct package magic + pinned SHA-256 verification & Flatpak offline sideload
+    let state_dir = fake_root.join("var/lib/goforlinux");
+    assert!(
+        state_dir.join("direct-chrome.done").is_file(),
+        "valid magic + matching SHA-256 chrome.deb must install from GFLCACHE"
+    );
+    assert!(
+        !state_dir.join("direct-vscode.done").is_file(),
+        "HTML captive-portal vscode.deb must be rejected by magic-byte check"
+    );
+    assert!(
+        !state_dir.join("direct-wechat.done").is_file(),
+        "hash-mismatched wechat.deb must be rejected by pinned SHA-256 check"
+    );
+    assert!(fp_db.join("com.qq.QQ").is_file());
+    assert!(fp_db.join("org.videolan.VLC").is_file());
+
+    // 6. Cryptographic GFLSEED Secret Wipe
+    assert!(
+        !seed_dir.join("gfl/togo/gfl.env").exists(),
+        "gfl.env must be wiped from GFLSEED"
+    );
+    assert!(
+        !seed_dir.join("gfl/togo/password.sha512").exists(),
+        "password.sha512 must be wiped from GFLSEED"
+    );
+    assert!(
+        !seed_dir
+            .join("gfl/togo/goforlinux-wifi.nmconnection")
+            .exists(),
+        "Wi-Fi nmconnection must be wiped from GFLSEED"
+    );
+    assert!(seed_dir.join("gfl-seeded.done").is_file());
+    assert!(state_dir.join("togo-seeded.done").is_file());
+    let wiped_bytes = std::fs::read(&seed_dev_img).unwrap();
+    assert!(
+        wiped_bytes.iter().all(|&b| b == 0),
+        "backing GFLSEED partition device must be completely zero-filled"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn phase6_doctor_multi_gpu_sysfs_bazzite_receipt_path_and_docker_systemd_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_dir = tmp.path().join("atomic-root");
+    let lib_dir = root_dir.join("usr/local/lib/goforlinux");
+    let state_dir = root_dir.join("var/lib/goforlinux");
+    let pci_dir = root_dir.join("sys/bus/pci/devices");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&pci_dir).unwrap();
+
+    // Install gfl-doctor and simulate Bazzite /usr/local/share/goforlinux/setup-receipt.html
+    let doctor_src =
+        std::fs::read_to_string(root().join("crates/gfl-adapter/assets/gfl-doctor.sh")).unwrap();
+    let doctor_bin = tmp.path().join("gfl-doctor");
+    write_exec(&doctor_bin, &doctor_src);
+
+    std::fs::write(
+        lib_dir.join("gfl.env"),
+        "GFL_DISTRO_ID='bazzite-nvidia'\n\
+         GFL_ATOMIC='1'\n\
+         GFL_USERNAME='gamer'\n\
+         GFL_CONTAINER_RUNTIME='docker'\n",
+    )
+    .unwrap();
+    std::fs::write(state_dir.join("native.done"), b"").unwrap();
+    std::fs::write(state_dir.join("firstboot.done"), b"").unwrap();
+    std::fs::write(state_dir.join("step-container-runtime.done"), b"").unwrap();
+    let local_receipt = root_dir.join("usr/local/share/goforlinux/setup-receipt.html");
+    std::fs::create_dir_all(local_receipt.parent().unwrap()).unwrap();
+    std::fs::write(&local_receipt, "<html>receipt</html>").unwrap();
+
+    // Synthetic hybrid laptop sysfs: Intel iGPU (0x030000 -> i915) + NVIDIA dGPU (0x030200 -> nvidia) + NIC (0x020000)
+    let drv_root = tmp.path().join("drivers");
+    std::fs::create_dir_all(drv_root.join("i915")).unwrap();
+    std::fs::create_dir_all(drv_root.join("nvidia")).unwrap();
+
+    let igpu = pci_dir.join("0000:00:02.0");
+    std::fs::create_dir_all(&igpu).unwrap();
+    std::fs::write(igpu.join("class"), "0x030000\n").unwrap();
+    std::fs::write(igpu.join("vendor"), "0x8086\n").unwrap();
+    std::fs::write(igpu.join("device"), "0x46a6\n").unwrap();
+    std::os::unix::fs::symlink(drv_root.join("i915"), igpu.join("driver")).unwrap();
+
+    let dgpu = pci_dir.join("0000:01:00.0");
+    std::fs::create_dir_all(&dgpu).unwrap();
+    std::fs::write(dgpu.join("class"), "0x030200\n").unwrap();
+    std::fs::write(dgpu.join("vendor"), "0x10de\n").unwrap();
+    std::fs::write(dgpu.join("device"), "0x28e0\n").unwrap();
+    std::os::unix::fs::symlink(drv_root.join("nvidia"), dgpu.join("driver")).unwrap();
+
+    let nic = pci_dir.join("0000:02:00.0");
+    std::fs::create_dir_all(&nic).unwrap();
+    std::fs::write(nic.join("class"), "0x020000\n").unwrap();
+    std::fs::write(nic.join("vendor"), "0x8086\n").unwrap();
+    std::fs::write(nic.join("device"), "0x15f3\n").unwrap();
+
+    let human_out = Command::new("bash")
+        .arg(&doctor_bin)
+        .env("GFL_ROOT_PREFIX", &root_dir)
+        .output()
+        .unwrap();
+    assert!(human_out.status.success());
+    let human = String::from_utf8(human_out.stdout).unwrap();
+    assert!(
+        human.contains("xdg-open /usr/local/share/goforlinux/setup-receipt.html"),
+        "Bazzite receipt path must point to /usr/local/share:\n{human}"
+    );
+    assert!(
+        !human.contains("xdg-open /usr/share/goforlinux/setup-receipt.html"),
+        "must not print non-existent /usr/share receipt path:\n{human}"
+    );
+    assert!(
+        human.contains("0000:00:02.0")
+            && human.contains("driver: i915")
+            && human.contains("0000:01:00.0")
+            && human.contains("driver: nvidia"),
+        "all 0x0300/0x0302 GPUs and bound drivers must appear:\n{human}"
+    );
+
+    let json_out = Command::new("bash")
+        .arg(&doctor_bin)
+        .arg("--json")
+        .env("GFL_ROOT_PREFIX", &root_dir)
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let doc_json: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(
+        doc_json["receipt_path"],
+        "/usr/local/share/goforlinux/setup-receipt.html"
+    );
+    let gpus = doc_json["gpus"].as_array().unwrap();
+    assert_eq!(gpus.len(), 2);
+    assert_eq!(gpus[0]["driver"], "i915");
+    assert_eq!(gpus[1]["driver"], "nvidia");
+
+    // Verify live Docker readiness checks `systemctl is-active --quiet docker.service || docker.socket`
+    let mock_bin = tmp.path().join("docker-bin");
+    std::fs::create_dir_all(&mock_bin).unwrap();
+    write_exec(&mock_bin.join("docker"), "#!/usr/bin/env bash\nexit 0\n");
+    write_exec(
+        &mock_bin.join("id"),
+        "#!/usr/bin/env bash\nif [ \"$1\" = \"-nG\" ]; then echo 'wheel docker'; exit 0; fi\nexec /usr/bin/id \"$@\"\n",
+    );
+    let active_unit_file = tmp.path().join("active-unit");
+    std::fs::write(&active_unit_file, "none").unwrap();
+    write_exec(
+        &mock_bin.join("systemctl"),
+        &format!(
+            "#!/usr/bin/env bash\n\
+             if [ \"$1\" = \"is-active\" ]; then\n\
+               for u; do :; done\n\
+               [ \"$u\" = \"$(cat '{}')\" ] && exit 0 || exit 3\n\
+             fi\n\
+             exit 0\n",
+            active_unit_file.display()
+        ),
+    );
+    let test_path = format!(
+        "{}:{}",
+        mock_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // Neither docker.service nor docker.socket active -> container_ready = false
+    let inactive_out = Command::new("bash")
+        .arg(&doctor_bin)
+        .arg("--json")
+        .env("PATH", &test_path)
+        .env("GFL_ROOT_PREFIX", "")
+        .env("GFL_LIB_DIR", &lib_dir)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_SYS_PCI_DIR", &pci_dir)
+        .output()
+        .unwrap();
+    assert!(inactive_out.status.success());
+    let inactive_json: serde_json::Value = serde_json::from_slice(&inactive_out.stdout).unwrap();
+    assert_eq!(
+        inactive_json["container_ready"], false,
+        "Docker must report container_ready=false when neither docker.service nor docker.socket is active"
+    );
+
+    // Activate docker.socket -> container_ready = true
+    std::fs::write(&active_unit_file, "docker.socket").unwrap();
+    let active_out = Command::new("bash")
+        .arg(&doctor_bin)
+        .arg("--json")
+        .env("PATH", &test_path)
+        .env("GFL_ROOT_PREFIX", "")
+        .env("GFL_LIB_DIR", &lib_dir)
+        .env("GFL_STATE_DIR", &state_dir)
+        .env("GFL_SYS_PCI_DIR", &pci_dir)
+        .output()
+        .unwrap();
+    assert!(active_out.status.success());
+    let active_json: serde_json::Value = serde_json::from_slice(&active_out.stdout).unwrap();
+    assert_eq!(
+        active_json["container_ready"], true,
+        "Docker must report container_ready=true when docker.socket is active"
+    );
 }

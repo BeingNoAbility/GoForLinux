@@ -41,6 +41,7 @@ export const jaJP: Dictionary = {
       appsUnit: "個",
       appsClean: "クリーン構成",
       safeInstall: "安全なディスク確認",
+      toGoPortable: "ポータブルSSD",
       webExportReady: "レシピ出力可能",
       wipeArmed: "全消去モード有効",
     },
@@ -91,6 +92,16 @@ export const jaJP: Dictionary = {
     sshKeyOnlyBadge: "公開鍵認証のみに強化済",
     sshKeyInvalid:
       "有効な1行形式の OpenSSH 公開鍵を入力してください（ssh-ed25519 / ecdsa / ssh-rsa、最大16鍵、command= 不可）",
+    keyboardLayouts: {
+      us: "英語 US (QWERTY)",
+      gb: "英語 UK (QWERTY)",
+      de: "ドイツ語 (QWERTZ)",
+      fr: "フランス語 (AZERTY)",
+      es: "スペイン語",
+      br: "ブラジル・ポルトガル語 (ABNT2)",
+      jp: "日本語 (JIS配列)",
+      kr: "韓国語 (2ボル式)",
+    },
   },
   networkExtras: {
     sectionTitle: "Wi-Fi 自動接続、ミラー速度テスト、プロキシ",
@@ -133,13 +144,21 @@ export const jaJP: Dictionary = {
     readinessMsgs: {
       passwordPending: "Linux 管理者パスワードが未入力です",
       usbTargetMissing:
-        "書き込み先のUSBメモリを選択してください（または出力モードを変更）",
+        "書き込み先のUSBメモリ／外付けSSDを選択してください（または出力モードを変更）",
       outputPathMissing: "出力先のファイルまたはフォルダパスを指定してください",
       localIsoMissing: "ローカルの公式 Linux ISO ファイルを選択してください",
       localIsoLayoutInvalid:
         "ローカル ISO が UEFI x86_64 構造検証に合格しませんでした",
       localIsoChecksumMismatch:
         "ローカル ISO の SHA-256 が公式リリースと一致しません",
+      togoDiskTooSmall:
+        "Linux To Go には 32 GB 以上の USB 3.2 SSD または NVMe ポータブル SSD が必要です",
+      togoSpeedTooSlow:
+        "選択したUSBドライブが Linux To Go の 5.0 MB/s 4Kランダム書込基準を満たしていません",
+      localToGoImageMissing:
+        "ローカルの Linux To Go イメージ (.raw.zst / .img.zst / .raw) を選択してください",
+      localToGoImageInvalidExt:
+        "有効な .raw.zst、.img.zst、.raw、または .img イメージを選択してください",
     },
     armingSafeBadge: "安全保護モード",
     armingSafeSummary:
@@ -205,7 +224,7 @@ export const jaJP: Dictionary = {
     antiFormatTitle:
       "重要：Windowsで「ディスクをフォーマットする必要があります」と表示されたら必ず【キャンセル】を押してください！",
     antiFormatBody:
-      "Windows エクスプローラーは Linux の ISO 9660 パーティションを読めないためフォーマットを促すことがあります。フォーマットすると作成した起動USBが消去されてしまいます。",
+      "Windows エクスプローラーは Linux の ISO 9660 / Btrfs パーティションを読めないためフォーマットを促すことがあります。フォーマットすると作成した起動ドライブが消去されてしまいます。",
     shiftRestartTip:
       "Windows 11 の裏技：Shift キーを押しながら「再起動」→「デバイスの使用」→「EFI USB Device」で直接USB起動できます。",
     cheatSheetTitle:
@@ -222,7 +241,7 @@ export const jaJP: Dictionary = {
     webHandoffBody:
       "Webブラウザはセキュリティサンドボックス内で動作するため、UEFI状態の検査や物理USBへの直接書き込みはできません。秘密情報を含まないこのレシピをワンクリックでデスクトップ版またはCLIへ引き継げます：",
     webCopyAndDownloadBtn: "レシピをコピーして Windows 版をダウンロード",
-    webCopiedAndDownloading: "コピー完了！GitHub Releases を開いています…",
+    webCopiedAndDownloading: "コピー完了！ダウンロードを開始しています…",
     webMobileCopyLinkBtn: "レシピのリンクをコピー（PCへ送る）",
     webMobileCopiedLink: "リンクをコピーしました！PCのブラウザで開いてください",
     ventoyCoexistHint:
@@ -246,7 +265,109 @@ export const jaJP: Dictionary = {
       "Ventoy USB のルートに解凍し、未改変の公式 ISO を /ISO/（またはルート）に配置してください。",
     nativeSteamRecommendedBadge: "NTFS共有＆Proton推奨",
     webDownloadGuideNote:
-      "GitHub Releases ページで GoForLinux_*_x64-setup.exe（インストーラ版）または GoForLinux-portable-x64.exe をダウンロードしてください（gfl.exe はCLI専用です）。起動後「レシピ共有 -> クリップボードから貼り付け」で即座に読み込めます。",
+      "GoForLinux デスクトップアプリを起動後、「レシピ共有 -> クリップボードから貼り付け」（または上の「アプリ導入済み？直接開く」）をクリックすると設定が即座に読み込まれます。",
+    linuxToGo: {
+      modeBadge: "デュアルブートリスクゼロ · 挿すだけで完成デスクトップ起動",
+      panelTitle: "Linux To Go ポータブルSSDワークステーション（4つの設計鉄則）",
+      panelSubtitle:
+        "高速 USB 3.2 SSD や NVMe ポータブルSSDからフル機能の永続 Linux デスクトップを直接起動。内蔵ドライブのパーティション変更不要、インストーラ不要、Windows EFI や BIOS NVRAM も一切汚しません。",
+      ironLaw1Title: "1. 4Kランダム書込 >= 5.0 MB/s ＆ >= 32 GB 必須基準",
+      ironLaw1Desc:
+        "フリーズの原因となる低速USBメモリ（0.05〜0.5 MB/s）を自動ブロック。Btrfs zstd:1 圧縮 + zram + journald 64M制限でフラッシュ寿命を保護します。",
+      ironLaw2Title: "2. .raw.zst ダイレクト書込・Windows EFI 汚染ゼロ",
+      ironLaw2Desc:
+        "構築済みゴールデンイメージを直接ストリーム書込し、GPTを自動再配置。Microsoft署名済み /EFI/BOOT/BOOTX64.EFI で独立起動し内蔵SSDに一切触れません。",
+      ironLaw3Title: "3. 初回起動 < 3秒でSSD全容量拡張＆オフライン導入",
+      ironLaw3Desc:
+        "初回ログイン前にルート領域を 256 GB / 1 TB 全容量へ自動拡張し、アカウント・Wi-Fi・SSH鍵・GFLCACHEアプリを取り込んだ後 GFLSEED を自動消去します。",
+      ironLaw4Title: "4. 複数PC間のGPUローミング＆内蔵ディスク隔離",
+      ironLaw4Desc:
+        "AMD/Intel/NVIDIA 汎用 Wayland KMS ドライバにより異なるPC間でもそのまま起動。ホストPC内蔵の Windows ドライブ自動マウントとハイバネートを遮断します。",
+      safetyBypassBadge: "ポータブル完成OS · 内蔵インストーラ不使用",
+      safetyBypassTitle:
+        "Linux To Go モードでは内蔵ディスク消去／選択ポリシーは不要です",
+      safetyBypassDesc:
+        "「安全なディスク確認 vs 全自動消去」は内蔵ドライブへOSを入れるインストーラUSB専用です。Linux To Go は外付けSSD上の完成済みOSを直接起動するため、内蔵ドライブに対してインストーラを実行しません。",
+      imageSourceTitle: "Linux To Go ゴールデンイメージ (.raw.zst)",
+      imageDownload:
+        "署名済み公式 .raw.zst ゴールデンイメージを自動取得して直接ストリーム書込",
+      imageLocal:
+        "ダウンロード済みの .raw.zst / .img.zst / .raw イメージファイルを使用",
+      browseImage: "イメージを選択...",
+      compressedBadge: "ダウンロード容量",
+      expandedBadge: "初回起動時にSSD全容量へ自動拡張",
+      capacityBlockedBadge: "< 32 GB 容量不足ブロック",
+      capacityBlockedDesc:
+        "Linux To Go には 32 GB 以上が必要です（128 GB〜1 TB の USB 3.2 SSD / NVMe ポータブルSSDを推奨）。",
+      benchBtn: "1秒 4Kランダム書込 SSD 速度テストを実行",
+      benchRetestBtn: "4K速度を再テスト",
+      benchRunning: "4K IOPS を計測中…",
+      benchPassBadge: "SSD 合格 (>= 5.0 MB/s)",
+      benchFailBadge: "低速USBメモリ ブロック (< 5.0 MB/s)",
+      benchFailExplain:
+        "一般的な安価なUSBメモリは 4Kランダム書込が 0.05〜0.5 MB/s しか出ず、デスクトップの深刻なフリーズとNAND寿命の急激な劣化を招きます。USB 3.2 SSD または NVMe ポータブルSSD (>= 5.0 MB/s) をご使用いただくか、「起動可能な UEFI USB メモリ」モードへ切り替えてください。",
+      switchToInstallerBtn: "通常の UEFI インストーラUSBに切り替える",
+      topologyTitle: "Linux To Go ポータブルSSD GPT構成図",
+      topologyEfi: "ESP · BOOTX64.EFI",
+      topologyRoot: "Btrfs zstd:1 Rootfs (全容量へ自動拡張)",
+      topologySeed: "GFLSEED (<3秒で消去)",
+      startToGoBtn: "Linux To Go ポータブルSSDを作成",
+      eraseModalTitle: "外付けUSB SSDを消去して Linux To Go を書き込みますか？",
+      eraseModalBody:
+        "選択したポータブルUSB SSD内の既存パーティションとデータはすべて GoForLinux ワークステーション環境で上書きされます（PC内蔵の Windows/macOS ドライブと BIOS NVRAM は 100% 保護され一切変更されません）。",
+    },
+    webOsDownload: {
+      targetOsLabel: "ご利用中のOS:",
+      primaryBtn: {
+        windows: "レシピをコピー＆Windows版をダウンロード (.exe)",
+        macos: "レシピをコピー＆macOS版をダウンロード (.dmg)",
+        linux: "レシピをコピー＆Linux版をダウンロード (.deb)",
+      },
+      topBarBtn: {
+        windows: "コピー＆Windows版入手",
+        macos: "コピー＆macOS .dmg入手",
+        linux: "コピー＆Linux .deb入手",
+      },
+      altFormatsLabel: "その他の形式:",
+      cliBinaryLabel: "CLIバイナリ:",
+      trustTipTitle: {
+        windows: "Windows SmartScreen 初回起動ヒント",
+        macos: "macOS Gatekeeper 初回起動ヒント (Apple Silicon)",
+        linux: "Linux パッケージ導入コマンド (.deb / .rpm)",
+      },
+      trustTipBody: {
+        windows:
+          "Windows Defender SmartScreen で「Windows によって PC が保護されました」と表示された場合は、「詳細情報」→「実行」をクリックしてください。管理者権限はUSB物理書き込み時のみ要求されます。",
+        macos:
+          "GoForLinux-macos-arm64.dmg を開いて Applications へドラッグしてください。未公証ビルドがブロックされた場合はターミナルで次を実行: xattr -cr /Applications/GoForLinux.app",
+        linux:
+          "Ubuntu/Debian では sudo apt install ./GoForLinux-linux-amd64.deb、Fedora では sudo dnf install ./GoForLinux-linux-x86_64.rpm で導入できます。",
+      },
+    },
+    oemQr: {
+      brandPickerLabel: "ターゲットPCメーカー（起動キー・VMD対策・QRを即時更新）:",
+      biosSetupKeyLabel: "BIOS設定キー",
+      vmdTipLabel: "NVMe / Intel VMD ＆ Secure Boot 対策メモ",
+    },
+    ventoyManager: {
+      title: "Ventoy ドライブ上の登録済みレシピを管理",
+      refreshBtn: "更新",
+      empty:
+        "このドライブの ventoy/ventoy.json には GoForLinux 自動インストールレシピがまだ登録されていません。",
+      isoPresentBadge: "ISO 確認済",
+      isoMissingBadge: "ISO 未配置",
+      removeBtn: "削除",
+    },
+    cacheDrawer: {
+      title: "ローカルキャッシュ管理 (ISO / To-Go イメージ ＆ GFLCACHE)",
+      isoSection: "キャッシュ済みシステムイメージ",
+      isoEmpty: "ローカルにキャッシュされた ISO / To-Go イメージはありません。",
+      offlineSection: "GFLCACHE オフラインパッケージ ＆ Flatpak OSTree",
+      offlineSummary: "個のパッケージ · Flatpak OSTree オブジェクト",
+      offlineEmpty: "キャッシュ済みのオフラインパッケージはありません。",
+      clearOfflineBtn: "GFLCACHE を削除",
+      clearingBtn: "削除中…",
+    },
   },
   previewExtras: {
     unsetPasswordBanner:
@@ -301,9 +422,9 @@ export const jaJP: Dictionary = {
     copiedCliCmd: "CLI コマンドをコピーしました！",
     webHubBadge: "オンラインレシピ工房",
     webHubSubtitle:
-      "ブラウザ上でOSとアプリを安全にカスタマイズ（秘密情報ゼロ）し、Windows版アプリへ引き継げます。",
+      "ブラウザ上でOSとアプリを安全にカスタマイズ（秘密情報ゼロ）し、デスクトップ版アプリへ引き継げます。",
     openInDesktopBtn: "アプリ導入済み？直接開く",
-    downloadWindowsBtn: "レシピをコピー＆Windows版入手",
+    downloadWindowsBtn: "レシピをコピー＆アプリ入手",
     close: "閉じる",
   },
   preflight: {
@@ -360,6 +481,16 @@ export const jaJP: Dictionary = {
         title: "内蔵ディスクの未割り当て空き領域が 25 GiB 未満です",
         detail:
           "このPCでデュアルブートする場合は「ディスクの管理 (diskmgmt.msc)」で C: または D: を右クリックし「ボリュームの縮小」で 50〜80 GiB 空けてください。重要：黒い「未割り当て」のまま残し、新しいシンプルボリュームの作成やフォーマットは行わないでください！",
+      },
+      low_system_ram: {
+        title: "ホストPCのシステムメモリが 4 GiB 未満です",
+        detail:
+          "最新の GNOME/KDE デスクトップおよびインストーラは 4〜8 GiB 以上の RAM を推奨します。Linux To Go では zram 圧縮スワップが自動有効化されます。",
+      },
+      apple_silicon_target_pc_note: {
+        title: "Apple Silicon Mac ホスト — x86_64 ターゲットPC向けメディア作成",
+        detail:
+          "Apple Silicon (ARM64) Mac 上で動作しています。作成される UEFI USB および Linux To Go ポータブルSSDは一般的な x86_64 PC や Intel Mac 起動用です（MシリーズMac本体では x86_64 UEFI メディアをネイティブ起動できません）。",
       },
     },
   },
@@ -513,7 +644,7 @@ export const jaJP: Dictionary = {
   step4: {
     title: "ディスク安全ポリシーと起動メディア作成",
     subtitle:
-      "標準の安全モードでは「どのディスクにインストールするか」の確認以外をすべて自動化し、デュアルブート時の Windows 誤消去を防ぎます。",
+      "標準の安全モードでWindowsドライブを保護するか、「Linux To Go ポータブルSSD」を選んで内蔵ドライブに一切触れず外付けSSDから完成デスクトップを直接起動できます。",
     safetyTitle: "ターゲットPC ディスク安全ポリシー",
     safeModeTitle: "安全な事前設定インストール（推奨）",
     safeModeDesc:
@@ -527,6 +658,7 @@ export const jaJP: Dictionary = {
     outputTitle: "出力メディア形式",
     modes: {
       usb_uefi: "起動可能な UEFI USB メモリ (自動 FAT32 / デュアル ESP + ISO 9660)",
+      linux_to_go: "Linux To Go (ポータブルSSDワークステーション)",
       virtual_usb_image: "仮想 UEFI ディスクイメージ (QEMU / dd 用 .img)",
       vm_seed: "軽量 VM シード ISO (CIDATA / OEMDRV, 約 1 MiB)",
       ventoy_bundle: "Ventoy 自動インストールバンドル (レガシー BIOS 対応)",
@@ -544,12 +676,12 @@ export const jaJP: Dictionary = {
     shaVerified: "公式 SHA-256 チェックサム一致",
     shaMismatch: "SHA-256 が公式リリースと一致しません！",
     skipChecksumLabel: "カスタム／改変済み ISO を許可（公式 SHA-256 検証を省略）",
-    usbPickerTitle: "書き込み先 USB メモリ（内蔵システムドライブは自動除外）",
+    usbPickerTitle: "書き込み先 USB メモリ／ポータブル SSD（内蔵ドライブ除外）",
     refreshUsb: "更新",
     fixedUsbBadge: "外付け USB SSD/HDD",
-    includeFixedUsb: "外付け USB SSD / HDD も表示する（十分ご注意ください！）",
+    includeFixedUsb: "外付け USB SSD / HDD も表示する（ポータブルSSD利用時はチェック！）",
     noUsbFound:
-      "リムーバブル USB メモリが見つかりません。8 GB 以上の USB メモリを挿入してください（テスト時は仮想 UEFI イメージ／VM シード ISO を選択できます）。",
+      "リムーバブル USB ドライブが見つかりません。USB を挿入してください（外付け NVMe SSD の場合は下の「外付け USB SSD も表示する」を有効にしてください）。",
     outputPathLabel: "出力先ファイル／フォルダパス",
     browseOutput: "参照...",
     idleHint:
@@ -565,6 +697,8 @@ export const jaJP: Dictionary = {
     doneTitle: "GoForLinux 起動メディアの作成が完了しました！",
     nextBootGuide:
       "対象PCにUSBメモリを挿し、電源投入時に UEFI ブートメニューキー（Dell/Lenovo は F12、MSI/ASRock は F11、ASUS は F8/Esc、HP は F9）を連打して『GoForLinux: Safe Preconfigured Install』を選択してください。",
+    nextToGoGuide:
+      "Linux To Go ポータブルSSDを USB 3.2 (10Gbps/20Gbps) または Thunderbolt ポートへ接続し、電源投入時に UEFI ブートメニューから外付けSSDを選択してください。初回起動時（3秒未満）に Btrfs ルート領域がSSD全容量へ自動拡張され、アカウント・Wi-Fi・SSH・オフラインアプリを取り込んで GFLSEED を消去します（内蔵 Windows ドライブや NVRAM には一切触れません）。",
     nextFileGuide: {
       virtual_usb_image:
         "この UEFI GPT ディスクイメージ (.img) を QEMU/KVM (OVMF) 仮想マシンに接続するか、dd コマンドで物理USBへ書き込んでください。",
@@ -574,15 +708,15 @@ export const jaJP: Dictionary = {
         "生成されたフォルダ内容（ventoy/ventoy.json と gfl/）を公式 Linux ISO とともに Ventoy USB ドライブのデータ領域ルートへコピーしてください。",
     },
     phases: {
-      generatingPayload: "無人インストール定義を生成中",
+      generatingPayload: "無人設定ペイロードを生成中",
       resolvingChecksum: "公式 SHA-256 チェックサムを取得中",
-      downloadingIso: "ミラーから公式 ISO をダウンロード中:",
+      downloadingIso: "ミラーから公式イメージをダウンロード中:",
       downloadingOfflinePackages:
         "オフラインアプリ＆Flatpakパッケージを事前取得中",
       mirrorSwitched: "ミラーを自動切替",
-      verifyingChecksum: "ISO の SHA-256 整合性を検証中",
+      verifyingChecksum: "イメージの SHA-256 整合性を検証中",
       checksumVerified: "公式 SHA-256 検証完了",
-      formattingUsb: "UEFI GPT (GOFORLINUX) をフォーマット中:",
+      formattingUsb: "UEFI GPT パーティションを構成中:",
       writingFiles: "書き込み中:",
     },
   },

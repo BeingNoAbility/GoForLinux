@@ -37,8 +37,8 @@ jobs:
       - name: Check Tauri backend Rust formatting
         run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
 
-      - name: Lint provisioning & QEMU shell scripts
-        run: shellcheck crates/gfl-adapter/assets/*.sh tests/e2e-qemu/run.sh
+      - name: Lint provisioning, QEMU & To-Go builder shell scripts
+        run: shellcheck crates/gfl-adapter/assets/*.sh tests/e2e-qemu/run.sh scripts/build-togo-image.sh
 
       - name: Clippy workspace (Linux all-targets)
         run: cargo clippy --workspace --all-targets -- -D warnings

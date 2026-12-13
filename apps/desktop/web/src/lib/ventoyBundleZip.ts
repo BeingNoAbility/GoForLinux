@@ -8,6 +8,7 @@
 
 import type {
   ContainerRuntime,
+  DistroFamily,
   DistroSpec,
   ExperienceConfig,
   LocalizationConfig,
@@ -283,6 +284,9 @@ function collectSelectedSoftware(
       if (cid === "chrome") fpSet.add("com.google.Chrome");
       else if (cid === "vscode") fpSet.add("com.visualstudio.code");
       else if (cid === "wechat") fpSet.add("com.tencent.WeChat");
+      else if (cid === "firefox") fpSet.add("org.mozilla.firefox");
+      else if (cid === "lutris") fpSet.add("net.lutris.Lutris");
+      else if (cid === "bottles") fpSet.add("com.usebottles.bottles");
       continue;
     }
 
@@ -315,7 +319,7 @@ function collectSelectedSoftware(
 }
 
 function buildFirstbootProvisionScript(params: {
-  family: "ubuntu" | "fedora";
+  family: DistroFamily;
   isAtomic: boolean;
   username: string;
   region: string;

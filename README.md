@@ -2,151 +2,133 @@
 
 **English** | **[简体中文](README.zh-CN.md)**
 
-**The Raspberry Pi Imager for PCs** — a Global-First, plain-language desktop workbench (Windows, Linux & macOS native physical USB engine + Online Recipe Workshop + headless CLI) that turns an untouched official Linux ISO into a preconfigured, ready-to-use UEFI desktop installation USB stick, VM seed ISO, or Ventoy bundle.
+**The Raspberry Pi Imager for PCs — plus a Full-Speed `Linux To Go` Portable SSD Workstation Engine** — a Global-First, plain-language desktop workbench (Windows, macOS & Linux native physical USB/SSD engine + Online Recipe Workshop + headless CLI) that turns an untouched official Linux ISO into a preconfigured UEFI installation USB stick (with post-flash GPT & SHA-256 verification), **or streams a pre-installed `.raw.zst` Golden Portable Linux Workstation directly onto a USB 3.2 SSD / NVMe Portable SSD with zero dual-boot partitioning and zero host Windows EFI modifications**.
 
 - **Online Recipe Workshop (No Install Needed)**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — browse Official Starter Recipes, customize your software stack on phone or desktop, and share zero-secret `#r=` or `goforlinux://` setup links.
-- **Download Windows Desktop App**: [Latest GitHub Release](https://github.com/BeingNoAbility/GoForLinux/releases/latest)
+- **Download Desktop App (Windows · macOS Apple Silicon · Linux `.deb`/`.rpm`)**: [Latest GitHub Release](https://github.com/BeingNoAbility/GoForLinux/releases/latest)
 
-## Which Windows File Should I Download?
+## Which Release Asset Should I Download?
 
-| Release Asset | Audience | What It Does |
+| OS | Release Asset | Audience & Notes |
 | :--- | :--- | :--- |
-| **`GoForLinux_*_x64-setup.exe`** *(Recommended)* | Everyday Windows 10/11 users & dual-boot newcomers | Full graphical desktop wizard + registers `goforlinux://` 1-click recipe deep-links from browsers |
-| **`GoForLinux-portable-x64.exe`** | Portable / zero-install desktop users | Single-file graphical desktop wizard (no installer required; paste `#r=` recipe links directly) |
-| **`GoForLinux_*_x64_en-US.msi`** | Enterprise / lab deployment | Standard Windows Installer MSI package for managed workstations |
-| **`gfl.exe`** | Sysadmins, lab TAs & CI scripts **only** | Headless command-line engine (no graphical window — run from PowerShell or Windows Terminal) |
+| **Windows 10/11 (x64)** | **`GoForLinux-setup-x64.exe`** *(Recommended)* | Full graphical desktop wizard + registers `goforlinux://` 1-click recipe deep-links |
+| **Windows 10/11 (x64)** | **`GoForLinux-portable-x64.exe`** / **`GoForLinux-x64.msi`** | Zero-install single-file portable GUI / Enterprise MSI package |
+| **macOS (Apple Silicon)** | **`GoForLinux-macos-arm64.dmg`** | Native ARM64 desktop wizard for building x86_64 PC UEFI USBs & Linux To Go Portable SSDs (`xattr -cr /Applications/GoForLinux.app` on first run) |
+| **Linux (x86_64)** | **`GoForLinux-linux-amd64.deb`** / **`GoForLinux-linux-x86_64.rpm`** | Native Ubuntu/Debian (`.deb`) and Fedora (`.rpm`) desktop packages with `UDisks2` Polkit flashing |
+| **Headless CLI** | **`gfl.exe`** / **`gfl-macos-arm64`** / **`gfl-linux-x86_64`** | Headless command-line engine for sysadmins, university labs & CI pipelines |
 
-> **Windows SmartScreen Note**: If Windows Defender SmartScreen shows *"Windows protected your PC"* on unsigned community builds, verify the SHA-256 hash against `SHA256SUMS.txt` on the Release page, then click **More info -> Run anyway**.
+> **First-Run Trust Note**: Every release publishes `SHA256SUMS.txt` and GitHub Actions **SLSA Build Provenance Attestations** (`gh attestation verify <file> --repo BeingNoAbility/GoForLinux`). On Windows SmartScreen, click **More info -> Run anyway** after verifying the checksum.
 
-## 3-Step Safe Windows Dual-Boot Quickstart
+## `Linux To Go` Portable SSD Workstation (`v0.4.0` Flagship)
+
+Don't want to shrink your Windows `C:` drive, disable BitLocker, or risk dual-boot EFI conflicts? Plug in a **USB 3.2 SSD Flash Drive or NVMe Portable SSD (PSSD)** and choose **Linux To Go (Portable SSD Workstation)**. GoForLinux enforces **4 Engineering Iron Laws**:
+
+1. **Iron Law 1 — Hardware `>= 5.0 MB/s` 4K Random-Write & `>= 32 GB` Redline (Blocks Slow Thumb Drives)**:
+   - Runs a ~1-second non-destructive, page-cache-bypassed 4 KiB random-write benchmark (`FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` + `fdatasync` on Linux, `/dev/rdiskN` + `F_NOCACHE` + `F_FULLFSYNC` on macOS) across 64 spread-out save-and-restore NAND slots.
+   - Automatically blocks ordinary DRAM-less USB thumb drives (`0.05–0.5 MB/s` 4K write) that freeze under live desktop I/O, and configures `btrfs compress=zstd:1,noatime,ssd`, pure-RAM `zram` (zero disk swap), and `journald` `SystemMaxUse=64M` flash-wear protection.
+2. **Iron Law 2 — 1-Step `.raw.zst` Streaming Direct-Flash & Pure-Rust GPT Relocation (Zero Host EFI Pollution)**:
+   - Abandons slow ISO installers for external drives: streams reproducible `.raw.zst` Golden Images (built transparently via `.github/workflows/build-togo-images.yml` + `scripts/build-togo-image.sh` for Ubuntu 26.04 LTS, Fedora KDE 45, and Bazzite) directly onto the SSD using pure-Rust `ruzstd`.
+   - Relocates the Backup GPT header to the physical end of any `64 GB` / `256 GB` / `1 TB` SSD, expands `GFLROOT`, appends `GFLSEED` + optional `GFLCACHE`, and boots strictly via the removable UEFI fallback path `/EFI/BOOT/BOOTX64.EFI` (Microsoft-signed shim — **zero host motherboard NVRAM or Windows ESP edits**).
+3. **Iron Law 3 — `< 3s` First-Boot Auto-Expand & Local USB 3.2 Sideload**:
+   - Before `display-manager.service` starts, `gfl-togo-early.service` grows `GFLROOT` online to 100% of your SSD capacity (`btrfs filesystem resize max` / `resize2fs`), applies your account, `$6$` SHA-512 password hash, locale, Wi-Fi, and SSH keys from `GFLSEED`, sideloads `GFLCACHE` Flatpaks & packages at `300+ MB/s`, and cryptographically wipes `GFLSEED`.
+4. **Iron Law 4 — Cross-PC GPU Roaming & Host Internal Disk Isolation**:
+   - Universal initramfs (`dracut` `hostonly="no"` / `MODULES=most` + full `linux-firmware`) and dynamic Wayland KMS (zero static `xorg.conf`) roam seamlessly across AMD, Intel, and NVIDIA PCs, while `ENV{UDISKS_AUTO}="0"` blocks host internal Windows/BitLocker disks from auto-mounting and `AllowHibernation=no` prevents cross-PC resume corruption.
+
+## 3-Step Safe Windows Dual-Boot Quickstart (Standard UEFI Installer Mode)
 
 1. **Prepare Free Space Safely in Windows**:
    - Open Windows Disk Management (`Win + X -> Disk Management` or click **Open Disk Management** inside GoForLinux), right-click your C:/D: partition, choose **Shrink Volume** (60 GB+ recommended), and **leave the freed space as black "Unallocated" space — do NOT create a New Simple Volume or format it**.
    - Disable **Windows Fast Startup** (`powercfg.cpl -> Choose what the power buttons do -> uncheck Turn on fast startup`) so Linux can cleanly access Wi-Fi cards and shared disks.
 2. **Pick or Customize Your Recipe & Flash USB**:
-   - Launch GoForLinux (or customize a recipe in the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/) and click **Copy Recipe & Download Windows App** — the desktop app detects your copied `#r=` recipe on startup).
-   - Set your Linux username & password, review the read-only Hardware Pre-Flight card, insert an 8 GB+ USB stick, and click **Flash Preconfigured USB**.
+   - Launch GoForLinux (or customize a recipe in the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/) and click **Copy Recipe & Download** — the desktop app detects your copied `#r=` recipe on startup).
+   - Set your Linux username & password, review the read-only Hardware Pre-Flight card, insert an 8 GB+ USB stick, and click **Create Pre-Configured Boot Media**.
 3. **Reboot & Confirm Only the Target Disk**:
-   - Scan the on-screen **Offline Boot Cheat-Sheet QR Code** with your phone before rebooting.
+   - Scan the on-screen **Offline Boot Cheat-Sheet QR Code** (with 1-click **9-Brand OEM BIOS/VMD switcher** for ASUS, Lenovo, Dell, HP, Acer, MSI, Gigabyte, ASRock, and Framework) with your phone before rebooting.
    - Boot from USB and select **`GoForLinux: Safe Preconfigured Install ... (Confirm Disk Only)`**:
      - **Ubuntu 26.04 LTS**: select **`Install Ubuntu alongside Windows Boot Manager`**.
-     - **Fedora KDE 45**: check **only** your internal SSD and leave Storage Configuration set to **`Automatic`** (automatically claims only your unallocated space without touching Windows).
+     - **Fedora KDE 45 / Bazzite**: check **only** your internal SSD and leave Storage Configuration set to **`Automatic`**.
 
-## Why GoForLinux?
+## Core Architecture Highlights
 
-Trying Linux from Windows usually fails at three points:
-1. **Distro paralysis** — too many choices, no clear guidance for dual-boot students, developers, or gamers.
-2. **Hardware, disk & mirror anxiety** — Intel RST/VMD RAID hiding SSDs, NVIDIA + Secure Boot surprises, dual-boot UTC clock drift, fear of wiping the wrong drive, or watching an installer stall for 30 minutes on a slow mirror.
-3. **Post-install friction** — missing NVIDIA/Vulkan drivers, multimedia codecs, Steam/Proton/MangoHud, VS Code & compiler toolchains, HiDPI scaling, or CJK input methods.
-
-GoForLinux solves all three without repacking official ISOs or breaking Secure Boot:
-- **Curated dual-distro core** via a clean `DistroAdapter` plugin architecture:
-  - **Ubuntu 26.04 LTS Desktop** (`ubuntu-subiquity-v1`, cloud-init NoCloud `autoinstall` with staged `/cdrom/gfl/payload/` secret isolation) — broad hardware compatibility, Microsoft-compatible Secure Boot NVIDIA drivers, fractional Xwayland scaling, and optional Windows-like bottom taskbar.
-  - **Fedora KDE Plasma Desktop 45** (`fedora-anaconda-live-v1`, Anaconda Kickstart delivered offline via gzipped SVR4 `newc` cpio `inst.updates=file:///run/initramfs/live/gfl/updates-*.img`) — familiar bottom taskbar & Wayland VRR out of the box, modern Mesa/gaming stack, no Snap, plus chroot-safe kernel `efivars` Secure Boot detection and guided MOK enrollment.
-- **Read-only Windows Pre-Flight Hardware & Dual-Boot Scanner**: detects UEFI vs. Legacy BIOS, Secure Boot, NVIDIA/AMD/Intel GPUs, Intel RST/VMD RAID (`iaStorVD`), Windows Fast Startup, BitLocker protection, OEM boot menu hotkeys, and unsupported Linux Wi-Fi chipsets (e.g. MediaTek MT7902) in `< 5 ms` with zero UAC elevation and zero writes to host Windows partitions.
-- **Safe by default**: every step is automated *except* disk selection (`interactive_storage`), with a Live Desktop entry preserved; opt-in `full_wipe_unattended` mode enforces a hardware single-internal-disk guard (automatically falling back to interactive disk confirmation if multiple internal drives are present) and automatically corrects Windows dual-boot RTC clock drift (`timedatectl set-local-rtc 1`).
-- **Adaptive `< 4 GiB` / `>= 4 GiB` raw streaming USB engine + 1-click USB restore**:
-  - Automatically streams GPT + single FAT32 (`GOFORLINUX`) when all ISO files are `< 4 GiB`, or GPT + `96 MiB` FAT32 ESP (`GFLBOOT`) + pure-Rust streaming ISO 9660 Level 3 multi-extent + Rock Ridge (`GOFORLINUX`) when any file is `>= 4 GiB` — keeping Microsoft-signed `shimx64.efi`/`grubx64.efi` byte-for-byte intact.
-  - Native cross-platform physical USB flashing & 1-click **Restore USB to Full Capacity (`FAT32` `<= 32,000 MiB` / pure-Rust `exFAT` `> 32,000 MiB`)** across **Windows** (`\\.\PhysicalDriveN` aligned raw streaming), **Linux** (Fail-Closed `/proc/self/mountinfo` + `/sys/class/block/*/slaves` LVM/LUKS/Live-USB root guard + `UDisks2` Polkit `OwnedFd` / `BLKRRPART`), and **macOS** (`diskutil -plist` + `APFSPhysicalStores` Fail-Closed boot guard + `/dev/rdiskN`).
-- **Non-blocking First-Boot & Built-in Post-Install Helpers**:
-  - `gfl-firstboot.service` installs Flatpak apps in the background *after* network bring-up without blocking `display-manager.service`, syncs localized desktop shortcuts (including `~/桌面`), and warns cleanly if Secure Boot MOK enrollment is pending.
-  - Pre-installs **`gfl-doctor`** (`gfl-doctor --json` health verification) and **`gfl-ntfs-steam-helper`** (safe non-root ext4/btrfs `compatdata` + `shadercache` symlinking so Linux Steam can run Windows NTFS `SteamLibrary` games without Proton corruption).
-- **Zero-Secret Recipes (`.gfl.json` / `#r=` / `goforlinux://`) & Minisign Catalog**:
-  - Shareable recipes strip all passwords, Wi-Fi PSKs, proxy credentials, and SSH keys, and unconditionally clamp disk safety back to `interactive_storage`.
-  - Remote catalog updates verify against a compile-time 2-key Ed25519 Minisign rotation ring (`catalog.v1.json.minisig`) with monotonic RFC 3339 rollback protection.
+- **Curated 4-Distro Core** via `DistroAdapter`:
+  - **Ubuntu 26.04 LTS Desktop** (`ubuntu-subiquity-v1`) — broad hardware compatibility, Canonical-signed Secure Boot NVIDIA drivers, fractional Xwayland scaling, and optional Windows-like bottom taskbar.
+  - **Fedora KDE Plasma Desktop 45** (`fedora-anaconda-live-v1`) — familiar bottom taskbar & Wayland VRR out of the box, modern Mesa/gaming stack, no Snap, plus chroot-safe `efivars` Secure Boot detection and guided MOK enrollment.
+  - **Bazzite Desktop KDE & Bazzite NVIDIA RTX** (`fedora-atomic-v1`) — immutable `bootc`/OSTree gaming desktops with Steam, Proton, MangoHud, GameMode, codecs, and AMD/Intel or NVIDIA Open RTX drivers pre-baked.
+- **Cross-Platform Read-Only Hardware Pre-Flight Scanner**: detects UEFI vs. Legacy BIOS, Secure Boot, NVIDIA/AMD/Intel GPUs, Intel RST/VMD RAID, Windows Fast Startup, BitLocker, RAM/cache disk budgets, Apple Silicon target-PC notes, and unsupported Linux Wi-Fi chipsets across Windows, Linux, and macOS with zero root privileges.
+- **Adaptive `< 4 GiB` / `>= 4 GiB` Raw Streaming USB Engine + Post-Flash Cryptographic Verification (`verify_usb_image`) + 1-Click Restore**:
+  - Streams GPT + single FAT32 (`GOFORLINUX`) or GPT + `96 MiB` FAT32 ESP (`GFLBOOT`) + ISO 9660 Level 3 (`GOFORLINUX`) + optional `GFLCACHE`, embeds `/gfl/flash-manifest.json`, and **re-reads and verifies Primary & Backup GPT CRC-32s plus every critical boot/manifest SHA-256 hash on disk before releasing the USB handle**.
+  - 1-click **Restore USB to Full Capacity** (`FAT32` `<= 32,000 MiB` / pure-Rust `exFAT` `> 32,000 MiB`).
+- **Zero-Wait `GFLCACHE` Offline App & Flatpak Sideloading (`--bundle-packages`)**: pure-Rust GVariant + OSTree `indexed-deltas` fetcher pre-bundles Flathub apps and host-SHA-256-pinned `.deb`/`.rpm` packages onto `GFLCACHE` (mounted `ro,nosuid,nodev,noexec`).
 
 ## Repository Layout
 
 ```text
 ├── apps/
 │   └── desktop/
-│       ├── src-tauri/               # Tauri v2 Rust backend, single-instance deep-link & Named Pipe UAC helper
+│       ├── src-tauri/               # Tauri v2 Rust backend, elevated USB/To-Go helper & post-flash verifier
 │       └── web/                     # React 19 + TypeScript + Tailwind v4 5-module workbench & Web Recipe Workshop
 ├── catalog/
 │   ├── catalog.v1.json              # Signed, hot-updatable distro/mirror/app metadata
 │   └── catalog.v1.json.minisig      # Minisign Ed25519 signature verified by compile-time key ring
 ├── crates/
-│   ├── gfl-schema/                  # UserIntent, RemoteCatalog, GflRecipe, validation & SHA-512 crypt
-│   ├── gfl-mirror/                  # Geo-aware concurrent mirror speedtest & fallback chains
-│   ├── gfl-catalog/                 # 2-key Minisign catalog loader & Flathub v2 API client
-│   ├── gfl-download/                # Resumable multi-mirror ISO downloader + official SHA-256 check
-│   ├── gfl-adapter/                 # Ubuntu Subiquity & Fedora Anaconda Live adapters + provisioning scripts
-│   ├── gfl-usb/                     # Pure-Rust ISO 9660 reader/Level-3 writer, FAT32 & aligned raw USB
-│   ├── gfl-platform-win/            # Windows/Linux/macOS physical USB engine & host pre-flight scanner
+│   ├── gfl-schema/                  # UserIntent, OutputMode::LinuxToGo, ToGoImageSpec, GflRecipe & validation
+│   ├── gfl-mirror/                  # Geo-aware concurrent mirror speedtest & downgrade-safe HTTP policy
+│   ├── gfl-catalog/                 # 2-key Minisign catalog loader, v0.4 To-Go builtins & Flathub v2 client
+│   ├── gfl-download/                # Resumable multi-mirror ISO/To-Go downloader + GFLCACHE OSTree prefetcher
+│   ├── gfl-adapter/                 # Ubuntu, Fedora & Bazzite adapters + Linux To Go GFLSEED & init engine
+│   ├── gfl-usb/                     # Pure-Rust .raw.zst To-Go streamer, GPT relocator, ISO9660/FAT32/exFAT & verifier
+│   ├── gfl-platform-win/            # Windows/Linux/macOS raw USB engine, 4K random-write SSD benchmark & preflight
 │   ├── gfl-cli/                     # Headless CLI (`gfl`) driving the full core engine
 │   └── gfl-testkit/                 # Local programmable HTTP mock server for deterministic tests
+├── scripts/
+│   └── build-togo-image.sh          # Reproducible .raw.zst Golden Portable SSD image builder
 ├── docs/                            # Architecture blueprint, schemas & distro adapter specs
-├── .github/workflows/               # Cross-platform CI, Pages deployment, daily catalog & Windows release
+├── .github/workflows/               # Cross-platform CI, Pages, 3-OS SLSA release & To-Go image builder
 └── tests/
     ├── fixtures/                    # Reference intents (Ubuntu/Fedora × global/cn × safe/wipe)
     └── e2e-qemu/run.sh              # QEMU + KVM + OVMF (Microsoft Secure Boot) E2E runner
 ```
 
-## Developer & CLI Quick Start
-
-### 1. Web Recipe Workshop & Desktop Workbench (`apps/desktop`)
+## Headless Core CLI (`gfl`) Quick Start
 
 ```bash
-cd apps/desktop/web
-npm install
-npm run dev          # Interactive Online Recipe Workshop on http://localhost:1420
-
-# Run frontend unit tests, TypeScript check & production build:
-npm test && npm run typecheck && npm run build
-
-# Build native Windows desktop installer (on Windows with Rust + Node 22):
-cd .. && npx @tauri-apps/cli build
-```
-
-### 2. Headless Core CLI (`gfl`)
-
-```bash
-# Inspect distros, presets and curated apps (global default, or --region cn|jp|kr)
+# Inspect distros (including [To-Go] golden images), presets & curated apps
 cargo run -p gfl-cli -- catalog --region global
 
-# Verify catalog schema, Minisign signature, and optional --live upstream mirror/URL health
-cargo run -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig
+# Run non-destructive 1s 4K random-write SSD qualification benchmark for Linux To Go
+cargo run -p gfl-cli -- benchmark-disk --disk /dev/sdb --allow-fixed-usb
 
-# Detect host locale/timezone/keyboard and run read-only hardware pre-flight scan
-cargo run -p gfl-cli -- host-info --preflight
+# Stream a Linux To Go Portable SSD Workstation (enforces >= 32 GB & >= 5.0 MB/s 4K write gate)
+cargo run -p gfl-cli -- flash-togo \
+  --intent /path/to/intent.json \
+  --disk /dev/sdb \
+  --allow-fixed-usb \
+  --bundle-packages \
+  --yes
 
-# Probe fastest regional mirrors (ISO, APT/DNF, RPM Fusion, Flathub)
-cargo run -p gfl-cli -- speedtest --distro fedora-kde-45 --region global --timezone America/New_York
+# Build a rootless 64 GiB virtual Linux To Go SSD image (.img) for QEMU/OVMF testing
+cargo run -p gfl-cli -- build-virtual-togo \
+  --intent tests/fixtures/ubuntu-global.json \
+  --image /path/to/gfl-togo-ubuntu-26.04-amd64.raw.zst \
+  --out /path/to/portable-ssd.img \
+  --size-gib 64
 
-# Materialize a deployable UserIntent from a shared #r= / goforlinux:// / .gfl.json recipe (great for labs!)
-cargo run -p gfl-cli -- init-intent \
-  --recipe "https://beingnoability.github.io/GoForLinux/#r=..." \
-  --user student01 \
-  --ssh-key-file ~/.ssh/id_ed25519.pub \
-  --enable-sshd \
-  --out /tmp/lab-intent.json
+# Verify a flashed GoForLinux UEFI USB stick or virtual .img (GPT CRC-32 + /gfl/flash-manifest.json)
+cargo run -p gfl-cli -- verify-usb --disk /path/to/goforlinux-usb.img
 
-# Export a secret-free shareable setup recipe (.gfl.json or #r=<base64url>)
-cargo run -p gfl-cli -- recipe-export --intent tests/fixtures/ubuntu-global.json --name "Everyday Linux" --share-code
-
-# Generate unattended manifests + provisioning scripts + preview grub.cfg
-cargo run -p gfl-cli -- generate --intent tests/fixtures/ubuntu-global.json --out /tmp/gfl-out
-
-# Export a tiny VM seed ISO (CIDATA / OEMDRV) or non-destructive Ventoy auto-install bundle
-cargo run -p gfl-cli -- export-vm --intent tests/fixtures/fedora-global.json --out /tmp/oemdrv.iso
-cargo run -p gfl-cli -- export-ventoy --intent tests/fixtures/ubuntu-cn-wipe.json --out /tmp/ventoy-bundle
-
-# Build a rootless UEFI bootable disk image (auto-selects SingleFat32 or DualEspIso9660 >= 4 GiB)
-cargo run -p gfl-cli -- build-virtual-usb \
-  --intent tests/fixtures/fedora-global.json \
-  --iso /path/to/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso \
-  --out /tmp/goforlinux-usb.img
+# Inspect or remove registered auto-install recipes on an existing Ventoy USB drive
+cargo run -p gfl-cli -- ventoy-list --dir /Volumes/Ventoy
+cargo run -p gfl-cli -- ventoy-remove --dir /Volumes/Ventoy --template /gfl/ventoy/ubuntu-26.04-lts-desktop--alex.yaml
 ```
 
 ## Verification & Quality Gates
 
 ```bash
 cargo fmt --all -- --check
-shellcheck crates/gfl-adapter/assets/*.sh tests/e2e-qemu/run.sh
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+shellcheck crates/gfl-adapter/assets/*.sh tests/e2e-qemu/run.sh scripts/build-togo-image.sh
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings
 cargo test --workspace
-cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-gnu -- -D warnings
 cd apps/desktop/web && npm test && npm run typecheck && npm run build
 ```
 
@@ -155,9 +137,3 @@ See [docs/architecture-and-mvp.md](docs/architecture-and-mvp.md), [docs/schemas.
 ## License
 
 [MIT](LICENSE)
-
-### v0.3 Highlights — Zero-Wait Offline `GFLCACHE`, Bazzite (`fedora-atomic-v1`), Sandboxed `~/dotfiles` & 4-Language UI
-- **Zero-Wait `GFLCACHE` Offline App & Flatpak Sideloading (`--bundle-packages` / `gfl prefetch-packages`)**: Pure-Rust GVariant + OSTree `indexed-deltas` static-delta fetcher pre-downloads Flathub apps, runtimes, GL drivers, and direct `.deb`/`.rpm` vendor installers onto a dedicated `GFLCACHE` FAT32 GPT partition (or `<ventoy_root>/gfl/cache/`). Everything installs **100% offline during OS setup** (`curtin in-target` / Anaconda `%post`), so your desktop is completely ready at `T=0s` on first login with zero download progress bars.
-- **Bazzite (Fedora Atomic) `fedora-atomic-v1` Adapter (`bazzite-kde` & `bazzite-nvidia`)**: Official immutable `bootc`/OSTree gaming desktops with Steam, Proton, MangoHud, GameMode, codecs, and AMD/Intel or NVIDIA Open RTX drivers pre-baked in the OCI image, zero `dnf` calls, preserved Titanoboa `%pre`/`ostreecontainer` hooks, and writable `/usr/local/share/...` receipts.
-- **Sandboxed Zero-Hook Read-Only `~/dotfiles` (`--dotfiles-repo`)**: Optional public `https://` Git repository cloned unprivileged to `~/dotfiles` with `core.hooksPath=/dev/null`, `--no-recurse-submodules`, `protocol.https.allow=always`, and `GIT_LFS_SKIP_SMUDGE=1` (stripped by default when importing external `#r=` / `.gfl.json` recipes unless explicitly opted in).
-- **4-Language UI (`en`, `zh-CN`, `ja-JP`, `ko-KR`)**: Full English, Simplified Chinese, Japanese, and Korean localization across the Desktop Workbench, Online Recipe Workshop, and offline QR boot cards.

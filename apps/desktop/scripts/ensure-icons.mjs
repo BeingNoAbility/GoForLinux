@@ -136,30 +136,97 @@ function buildIco(entries) {
   return Buffer.concat([header, dir, ...entries.map((e) => e.png)]);
 }
 
+/**
+ * Build a spec-compliant Apple Icon Image (`icon.icns`) container:
+ * - 8-byte file header: `"icns"` ASCII magic + UInt32BE total file length
+ * - Repeating PNG-encoded icon elements: 4-byte OSType (`icp5`, `ic07`, `ic08`, `ic09`)
+ *   + UInt32BE element byte length (`8 + png.length`) + raw PNG payload.
+ */
+function buildIcns(elements) {
+  const chunks = elements.map(({ ostype, png }) => {
+    if (Buffer.byteLength(ostype, "ascii") !== 4) {
+      throw new Error(`ICNS OSType must be 4 ASCII bytes, got: ${ostype}`);
+    }
+    const elemHeader = Buffer.alloc(8);
+    elemHeader.write(ostype, 0, 4, "ascii");
+    elemHeader.writeUInt32BE(8 + png.length, 4);
+    return Buffer.concat([elemHeader, png]);
+  });
+
+  const payloadLength = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const fileHeader = Buffer.alloc(8);
+  fileHeader.write("icns", 0, 4, "ascii");
+  fileHeader.writeUInt32BE(8 + payloadLength, 4);
+  return Buffer.concat([fileHeader, ...chunks]);
+}
+
+function hasExpectedHeader(filePath, expectedPngSize, isIcns = false) {
+  if (!fs.existsSync(filePath)) {
+    return false;
+  }
+  try {
+    const existing = fs.readFileSync(filePath);
+    if (isIcns) {
+      return (
+        existing.length >= 16 &&
+        existing.subarray(0, 4).toString("ascii") === "icns" &&
+        existing.readUInt32BE(4) === existing.length
+      );
+    }
+    if (expectedPngSize !== null) {
+      return (
+        existing.length >= 24 &&
+        existing[0] === 0x89 &&
+        existing.subarray(1, 4).toString("ascii") === "PNG" &&
+        existing.readUInt32BE(16) === expectedPngSize &&
+        existing.readUInt32BE(20) === expectedPngSize
+      );
+    }
+    return existing.length > 0;
+  } catch {
+    return false;
+  }
+}
+
 fs.mkdirSync(iconsDir, { recursive: true });
 const png32 = renderRgbaPng(32);
 const png48 = renderRgbaPng(48);
 const png128 = renderRgbaPng(128);
 const png256 = renderRgbaPng(256);
+const png512 = renderRgbaPng(512);
 
 const targets = [
-  ["32x32.png", png32],
-  ["128x128.png", png128],
-  ["128x128@2x.png", png256],
-  ["icon.png", png256],
-  [
-    "icon.ico",
-    buildIco([
+  { name: "32x32.png", buf: png32, pngSize: 32, isIcns: false },
+  { name: "128x128.png", buf: png128, pngSize: 128, isIcns: false },
+  { name: "128x128@2x.png", buf: png256, pngSize: 256, isIcns: false },
+  { name: "icon_512.png", buf: png512, pngSize: 512, isIcns: false },
+  { name: "icon.png", buf: png512, pngSize: 512, isIcns: false },
+  {
+    name: "icon.ico",
+    buf: buildIco([
       { size: 32, png: png32 },
       { size: 48, png: png48 },
       { size: 256, png: png256 },
     ]),
-  ],
+    pngSize: null,
+    isIcns: false,
+  },
+  {
+    name: "icon.icns",
+    buf: buildIcns([
+      { ostype: "icp5", png: png32 },
+      { ostype: "ic07", png: png128 },
+      { ostype: "ic08", png: png256 },
+      { ostype: "ic09", png: png512 },
+    ]),
+    pngSize: null,
+    isIcns: true,
+  },
 ];
 
-for (const [name, buf] of targets) {
+for (const { name, buf, pngSize, isIcns } of targets) {
   const dest = path.join(iconsDir, name);
-  if (!fs.existsSync(dest)) {
+  if (!hasExpectedHeader(dest, pngSize, isIcns)) {
     fs.writeFileSync(dest, buf);
   }
 }

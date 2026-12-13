@@ -1,5 +1,6 @@
 //! Shared application state for the GoForLinux Tauri v2 backend.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -8,6 +9,7 @@ use gfl_catalog::{
     CatalogSource, CatalogStore, DEFAULT_CATALOG_URL, TRUSTED_CATALOG_PUBKEYS, bundled_catalog,
 };
 use gfl_mirror::build_client;
+use gfl_platform_win::UsbSpeedBenchmarkReport;
 use gfl_schema::RemoteCatalog;
 use tokio::sync::{Mutex, RwLock};
 
@@ -32,11 +34,15 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub cache_dir: PathBuf,
     pub iso_cache_dir: PathBuf,
+    pub offline_cache_dir: PathBuf,
     pub catalog: Arc<RwLock<CatalogSnapshot>>,
-    /// Serializes `execute_build`, `restore_usb_disk`, and `delete_cached_iso` runs so concurrent
-    /// IPC requests cannot race on `.part` downloads or physical USB drive formatting/flashing.
+    /// Serializes `execute_build`, `benchmark_usb_disk`, `restore_usb_disk`, `clear_offline_cache`,
+    /// and `delete_cached_iso` runs so concurrent IPC requests cannot race on `.part` downloads or
+    /// physical USB drive formatting/flashing.
     pub build_lock: Mutex<()>,
-    /// Atomic cancellation flag toggled by `cancel_build` to abort active ISO downloads or hashing.
+    /// Verified `Linux To Go` 4K random-write qualification results keyed by canonical `disk_id`.
+    pub togo_benchmarks: Mutex<HashMap<String, UsbSpeedBenchmarkReport>>,
+    /// Atomic cancellation flag toggled by `cancel_build` to abort active downloads or flashing.
     pub cancel_flag: Arc<AtomicBool>,
     pub startup_recipe_consumed: AtomicBool,
     pub remote_catalog_url: Option<String>,
@@ -48,6 +54,7 @@ impl AppState {
         let base_dir = default_data_dir();
         let cache_dir = base_dir.join("catalog-cache");
         let iso_cache_dir = base_dir.join("isos");
+        let offline_cache_dir = base_dir.join("offline-packages");
 
         // Release builds strictly pin the compile-time catalog endpoint and Ed25519 key ring,
         // ignoring `HKCU\Environment` / process environment variables so unprivileged malware
@@ -91,8 +98,10 @@ impl AppState {
             client: build_client(),
             cache_dir,
             iso_cache_dir,
+            offline_cache_dir,
             catalog: Arc::new(RwLock::new(CatalogSnapshot::bundled())),
             build_lock: Mutex::new(()),
+            togo_benchmarks: Mutex::new(HashMap::new()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             startup_recipe_consumed: AtomicBool::new(false),
             remote_catalog_url,
@@ -183,6 +192,7 @@ mod tests {
         let state = AppState::new();
         assert!(state.remote_catalog_url.is_some());
         assert!(!state.trusted_public_keys.is_empty());
+        assert!(state.offline_cache_dir.ends_with("offline-packages"));
     }
 
     #[test]

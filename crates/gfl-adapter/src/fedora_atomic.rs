@@ -9,6 +9,8 @@
 //! - Mounts `LABEL=GFLCACHE` (or `/gfl/cache` on the install medium) into `/mnt/sysroot/run/gfl-offline-cache`
 //!   via `%post --nochroot` so Flatpaks sideload 100% offline during installation without `dnf`.
 
+use std::collections::BTreeMap;
+
 use gfl_schema::{
     BootEntry, BootEntryKind, BootMenu, DistroSpec, GeneratedPayload, OverlayFile, RemoteCatalog,
     SafetyMode, UserIntent, VOLUME_LABEL,
@@ -241,13 +243,15 @@ impl DistroAdapter for FedoraAtomicAdapter {
         "fedora-atomic-v1"
     }
 
-    fn generate(
+    fn generate_with_pinned_hashes(
         &self,
         intent: &UserIntent,
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
+        pinned_direct_shas: &BTreeMap<String, String>,
     ) -> Result<GeneratedPayload, AdapterError> {
-        let ctx = ProvisionContext::build(intent, distro, catalog)?;
+        let ctx = ProvisionContext::build(intent, distro, catalog)?
+            .with_pinned_direct_shas(pinned_direct_shas.clone());
         let wipe_enabled = intent.target.safety_mode == SafetyMode::FullWipeUnattended;
         let safe_ks = render_atomic_kickstart(&ctx, false);
         let safe_updates = build_anaconda_updates_img(&safe_ks);
@@ -273,36 +277,36 @@ impl DistroAdapter for FedoraAtomicAdapter {
         // Use dracut-native `hd:LABEL=GOFORLINUX:/gfl/updates-*.img` so both `inst.stage2`
         // Bazzite ISOs and `rd.live.image` Titanoboa Live ISOs unpack `interactive-defaults.ks`
         // inside initramfs before Anaconda starts.
-        let mut entries = vec![BootEntry {
-            kind: BootEntryKind::SafeInstall,
-            title: format!(
+        let mut entries = vec![BootEntry::standard(
+            BootEntryKind::SafeInstall,
+            format!(
                 "GoForLinux: Safe Preconfigured Install of {} (Confirm Disk Only)",
                 distro.name
             ),
-            extra_args: vec![format!(
+            vec![format!(
                 "inst.updates=hd:LABEL={VOLUME_LABEL}:/{UPDATES_SAFE}"
             )],
-        }];
+        )];
 
         if intent.target.include_live_entry {
-            entries.push(BootEntry {
-                kind: BootEntryKind::TryLive,
-                title: format!("Original {} Installer / Rescue Menu", distro.name),
-                extra_args: vec![],
-            });
+            entries.push(BootEntry::standard(
+                BootEntryKind::TryLive,
+                format!("Original {} Installer / Rescue Menu", distro.name),
+                vec![],
+            ));
         }
 
         if wipe_enabled {
-            entries.push(BootEntry {
-                kind: BootEntryKind::FullWipe,
-                title: format!(
+            entries.push(BootEntry::standard(
+                BootEntryKind::FullWipe,
+                format!(
                     "GoForLinux: Full Unattended Install of {} (ERASES ENTIRE DISK)",
                     distro.name
                 ),
-                extra_args: vec![format!(
+                vec![format!(
                     "inst.updates=hd:LABEL={VOLUME_LABEL}:/{UPDATES_WIPE}"
                 )],
-            });
+            ));
         }
 
         let vt_slug = ctx.ventoy_profile_slug();
@@ -409,6 +413,7 @@ mod tests {
                     .into(),
                 relative_path: "bazzite-stable-amd64.iso".into(),
             },
+            togo: None,
             pools: gfl_schema::DistroPools {
                 iso: "bazzite-releases".into(),
                 pkg: "fedora".into(),
@@ -486,5 +491,6 @@ mod tests {
         assert!(ks.contains("/usr/local/share/goforlinux/setup-receipt.html"));
         assert!(!ks.contains("base64 -d > /usr/share/goforlinux/setup-receipt.html"));
         assert!(ks.contains("ostreecontainer --url="));
+        assert!(ks.contains("mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/GFLCACHE"));
     }
 }

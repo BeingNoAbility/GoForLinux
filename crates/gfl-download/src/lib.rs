@@ -9,8 +9,10 @@ pub mod gunzip;
 pub mod gvariant;
 pub mod offline_cache;
 
+pub use gvariant::is_safe_ostree_ref;
 pub use offline_cache::{
-    OfflineCacheEvent, OfflineCacheManifest, StagedDirectPackage,
+    MAX_OSTREE_META_BYTES, OfflineCacheDirectEntry, OfflineCacheEvent, OfflineCacheManifest,
+    OfflineCacheStatus, StagedDirectPackage, clear_offline_cache_dir, inspect_offline_cache_dir,
     intent_has_offline_bundle_targets, prefetch_offline_bundle,
 };
 

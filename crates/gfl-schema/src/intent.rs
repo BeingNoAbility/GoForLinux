@@ -373,6 +373,8 @@ pub enum OutputMode {
     /// Write a real USB stick (GPT + FAT32, UEFI).
     #[default]
     UsbUefi,
+    /// Stream a pre-installed `.raw.zst` Linux To Go portable workstation directly onto an external USB SSD / PSSD.
+    LinuxToGo,
     /// Build a GPT + FAT32 disk image file (for QEMU / testing / dd).
     VirtualUsbImage,
     /// Tiny CIDATA / OEMDRV seed ISO to pair with the official ISO in a VM.

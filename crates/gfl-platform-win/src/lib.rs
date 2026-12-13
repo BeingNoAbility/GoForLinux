@@ -1,16 +1,20 @@
 //! # gfl-platform-win
 //!
 //! Cross-platform physical USB disk enumeration, raw UEFI sector flashing, full-capacity USB
-//! restoration, and host locale/keyboard/timezone/hardware pre-flight detection across:
+//! restoration, non-destructive 4K random write `Linux To Go` hardware qualification, and host
+//! locale/keyboard/timezone/hardware pre-flight detection across:
 //! - **Windows** (`win_disks`, `win_host`): Win32 `IOCTL_STORAGE_QUERY_PROPERTY`, `GetSystemDirectoryW`
-//!   multi-extent system disk guard, volume lock/dismount, and `diskpart.exe` stdin restore.
-//! - **Linux** (`linux_disks`, `udisks2_dbus`): `/proc/self/mountinfo` + `/sys/class/block/*/slaves`
-//!   recursive Fail-Closed root/live-boot guard, `/sys/block` USB bus topology filter, `UDisks2`
-//!   D-Bus `OpenDevice("rw", O_EXCL)` Polkit `OwnedFd` / direct root raw opening, `BLKRRPART`
-//!   refresh, and pure-Rust `gfl_usb::restore_usb_device` (`FAT32` / `exFAT`).
-//! - **macOS** (`macos_disks`): `diskutil -plist` + `APFSPhysicalStores` Fail-Closed boot-disk
-//!   guard, `system_profiler SPUSBDataType` USB serial cross-check, `diskutil unmountDisk`,
-//!   `/dev/rdiskN` `O_EXCL` raw streaming, and pure-Rust `gfl_usb::restore_usb_device`.
+//!   multi-extent system disk guard, volume lock/dismount, `FILE_FLAG_NO_BUFFERING` 4K benchmark,
+//!   and `diskpart.exe` stdin restore.
+//! - **Linux** (`linux_disks`, `udisks2_dbus`, `non_windows`): `/proc/self/mountinfo` +
+//!   `/sys/class/block/*/slaves` recursive Fail-Closed root/live-boot guard, `/sys/block` USB bus
+//!   topology filter, `UDisks2` D-Bus `OpenDevice("rw", O_EXCL)` Polkit `OwnedFd` / direct root raw
+//!   opening, `O_DIRECT` 4K benchmark, `BLKRRPART` refresh, pure-Rust `gfl_usb::restore_usb_device`
+//!   (`FAT32` / `exFAT`), and zero-privilege `/sys` + `/proc` hardware pre-flight scanner.
+//! - **macOS** (`macos_disks`, `non_windows`): `diskutil -plist` + `APFSPhysicalStores` Fail-Closed
+//!   boot-disk guard, `system_profiler SPUSBDataType` USB serial cross-check, `diskutil unmountDisk`,
+//!   `/dev/rdiskN` `O_EXCL` + `F_NOCACHE` raw streaming & 4K benchmark, pure-Rust
+//!   `gfl_usb::restore_usb_device`, and `sysctl` + `SPDisplaysDataType` host pre-flight scanner.
 
 #[cfg(any(target_os = "linux", test))]
 pub mod linux_disks;
@@ -27,12 +31,24 @@ pub(crate) mod win_disks;
 #[cfg(windows)]
 mod win_host;
 
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use gfl_schema::{RegionProfile, WifiConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+/// Iron Law 1 (`Linux To Go`): `32 GB` (decimal) minimum capacity redline for portable live OS drives.
+pub const MIN_LINUX_TO_GO_DISK_BYTES: u64 = 32_000_000_000;
+
+/// Iron Law 1 (`Linux To Go`): `5.0 MB/s` minimum physical 4 KiB random write throughput redline.
+/// Blocks cheap DRAM-less TLC/QLC USB thumb drives (`0.05..0.5 MB/s` 4K writes) that freeze under
+/// desktop package updates, browser profiles, and journaled filesystem I/O.
+pub const MIN_LINUX_TO_GO_RANDOM_4K_MBPS: f64 = 5.0;
+
+/// Default wall-clock time budget (`900 ms`) for the cache-bypassed 4 KiB random write benchmark.
+pub const DEFAULT_TOGO_BENCHMARK_BUDGET: Duration = Duration::from_millis(900);
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -75,6 +91,257 @@ pub struct PhysicalDisk {
     pub bus: StorageBus,
     pub removable: bool,
     pub is_system_disk: bool,
+    /// Optional OS/bridge hint indicating an external USB SSD / UASP NVMe-SATA enclosure (`true`)
+    /// vs. a conventional removable USB thumb drive (`false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_ssd_like: Option<bool>,
+}
+
+/// Convenience alias for [`PhysicalDisk`].
+pub type UsbDisk = PhysicalDisk;
+
+/// Hardware 4 KiB random write benchmark & capacity gate report for `Linux To Go` qualification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsbSpeedBenchmarkReport {
+    pub disk_id: String,
+    pub size_bytes: u64,
+    pub random_4k_write_mbps: f64,
+    pub iops_4k: f64,
+    pub samples_written: u32,
+    pub elapsed_ms: u64,
+    pub is_usb_ssd_candidate: bool,
+    pub passes_capacity_gate: bool,
+    pub passes_speed_gate: bool,
+    pub qualified_for_linux_to_go: bool,
+    pub rejection_reason: Option<String>,
+}
+
+/// 4096-byte virtual-memory-aligned sector buffer satisfying `O_DIRECT` (Linux) and
+/// `FILE_FLAG_NO_BUFFERING` (Windows) user-space buffer alignment requirements.
+#[repr(C, align(4096))]
+#[derive(Clone)]
+pub struct AlignedBlock4K(pub [u8; 4096]);
+
+impl Default for AlignedBlock4K {
+    fn default() -> Self {
+        Self([0u8; 4096])
+    }
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn fill_high_entropy_4k(block: &mut AlignedBlock4K, seed: u64) {
+    let mut state = seed ^ 0x4746_4C5F_544F_474F;
+    for chunk in block.0.as_chunks_mut::<8>().0 {
+        *chunk = splitmix64_next(&mut state).to_le_bytes();
+    }
+}
+
+/// Select up to `max_slots` (`64`) distinct, spread-out 4096-byte aligned byte offsets inside
+/// `usable_bytes`, avoiding MBR / primary GPT (`first 1 MiB`, `LBA 0..2048`) and backup GPT
+/// (`last 1 MiB`) whenever `usable_bytes >= 4 MiB`, then deterministically permute their order so
+/// consecutive writes jump across distant NAND FTL blocks.
+fn select_benchmark_4k_offsets(usable_bytes: u64, max_slots: usize) -> std::io::Result<Vec<u64>> {
+    const BLOCK_4K: u64 = 4096;
+    const ONE_MIB: u64 = 1024 * 1024;
+    const FOUR_MIB: u64 = 4 * ONE_MIB;
+    const FOUR_GIB: u64 = 4 * 1024 * ONE_MIB;
+
+    if usable_bytes < 8 * BLOCK_4K {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("device usable size ({usable_bytes} B) is too small for 4K benchmark"),
+        ));
+    }
+
+    let (region_start, region_end) = if usable_bytes >= FOUR_MIB {
+        // Probe within `[LBA 2048 (1 MiB), min(usable_bytes, 4 GiB) - 1 MiB)`, keeping primary
+        // and backup GPT headers 100% untouched.
+        let capped_end = usable_bytes.min(FOUR_GIB).saturating_sub(ONE_MIB);
+        let aligned_end = (capped_end / BLOCK_4K) * BLOCK_4K;
+        (ONE_MIB, aligned_end)
+    } else {
+        // Small test buffers (< 4 MiB): skip block 0 and align down to 4 KiB.
+        (BLOCK_4K, (usable_bytes / BLOCK_4K) * BLOCK_4K)
+    };
+
+    let total_blocks = region_end.saturating_sub(region_start) / BLOCK_4K;
+    if total_blocks == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no 4 KiB aligned blocks available in benchmark window",
+        ));
+    }
+
+    let count = (max_slots as u64).min(total_blocks) as usize;
+    let mut offsets = Vec::with_capacity(count);
+    for i in 0..count {
+        let idx = if count <= 1 {
+            0
+        } else {
+            ((i as u128) * ((total_blocks - 1) as u128) / ((count - 1) as u128)) as u64
+        };
+        offsets.push(region_start + idx * BLOCK_4K);
+    }
+
+    // Deterministic SplitMix64 Fisher-Yates shuffle so writes scatter across distant NAND pages.
+    let mut rng = usable_bytes ^ 0xD1B5_4A32_D192_ED03;
+    for i in (1..offsets.len()).rev() {
+        let j = (splitmix64_next(&mut rng) as usize) % (i + 1);
+        offsets.swap(i, j);
+    }
+    Ok(offsets)
+}
+
+struct NonDestructiveRestoreGuard<'a, T: Write + Seek> {
+    dev: &'a mut T,
+    saved: &'a [(u64, AlignedBlock4K)],
+    armed: bool,
+}
+
+impl<T: Write + Seek> Drop for NonDestructiveRestoreGuard<'_, T> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for (offset, orig) in self.saved {
+            if self.dev.seek(SeekFrom::Start(*offset)).is_ok() {
+                let _ = self.dev.write_all(&orig.0);
+            }
+        }
+        let _ = self.dev.flush();
+    }
+}
+
+/// Run a non-destructive 4 KiB random write benchmark on `dev` (`Read + Write + Seek`), saving up
+/// to `64` spread-out 4 KiB sectors (`256 KiB` total) before the timed random write phase and
+/// restoring every probed sector bit-for-bit identically afterward (including via a `Drop` guard
+/// if an error occurs mid-probe).
+///
+/// Evaluates **Iron Law 1 of `Linux To Go`**:
+/// - Capacity gate: `usable_bytes >= MIN_LINUX_TO_GO_DISK_BYTES` (`32 GB`)
+/// - Physical 4K random write gate: `random_4k_write_mbps >= MIN_LINUX_TO_GO_RANDOM_4K_MBPS` (`5.0 MB/s`)
+pub fn benchmark_4k_random_writes_on_device<T: Read + Write + Seek>(
+    dev: &mut T,
+    usable_bytes: u64,
+    duration_budget: Duration,
+    disk_id: &str,
+    is_usb_ssd_candidate: bool,
+    mut sync_fn: impl FnMut(&mut T) -> std::io::Result<()>,
+) -> std::io::Result<UsbSpeedBenchmarkReport> {
+    const MAX_SAVED_SLOTS: usize = 64;
+    const MIN_WRITE_SAMPLES: u32 = 8;
+    const MAX_WRITE_SAMPLES: u32 = 256;
+
+    let offsets = select_benchmark_4k_offsets(usable_bytes, MAX_SAVED_SLOTS)?;
+
+    // Phase 1 (Untimed): Snapshot original 4 KiB sectors into 4096-byte-aligned buffers.
+    let mut saved: Vec<(u64, AlignedBlock4K)> = Vec::with_capacity(offsets.len());
+    for &offset in &offsets {
+        let mut orig = AlignedBlock4K::default();
+        dev.seek(SeekFrom::Start(offset))?;
+        dev.read_exact(&mut orig.0)?;
+        saved.push((offset, orig));
+    }
+
+    // Pre-generate 4 distinct high-entropy 4096-byte-aligned write patterns outside the timer.
+    let mut patterns = [
+        AlignedBlock4K::default(),
+        AlignedBlock4K::default(),
+        AlignedBlock4K::default(),
+        AlignedBlock4K::default(),
+    ];
+    for (idx, pat) in patterns.iter_mut().enumerate() {
+        fill_high_entropy_4k(pat, (idx as u64).wrapping_add(1).wrapping_mul(0x517C_C1B7));
+    }
+
+    // Phase 2 (Timed): Scattered 4 KiB random writes with caller-supplied cache-bypass/sync hook.
+    let min_samples = MIN_WRITE_SAMPLES.min(saved.len() as u32).max(1);
+    let mut samples_written = 0u32;
+    let start_ts;
+    let elapsed = {
+        let mut guard = NonDestructiveRestoreGuard {
+            dev,
+            saved: &saved,
+            armed: true,
+        };
+        start_ts = Instant::now();
+        while samples_written < MAX_WRITE_SAMPLES {
+            let slot_idx = (samples_written as usize) % guard.saved.len();
+            let offset = guard.saved[slot_idx].0;
+            let pat = &patterns[(samples_written as usize) & 3];
+
+            guard.dev.seek(SeekFrom::Start(offset))?;
+            guard.dev.write_all(&pat.0)?;
+            sync_fn(guard.dev)?;
+            samples_written += 1;
+
+            if samples_written >= min_samples && start_ts.elapsed() >= duration_budget {
+                break;
+            }
+        }
+        let measured = start_ts.elapsed();
+
+        // Phase 3 (Untimed): Restore every touched 4 KiB sector back to its exact original bytes.
+        let touched_slots = (samples_written as usize).min(guard.saved.len());
+        for (offset, orig) in &guard.saved[..touched_slots] {
+            guard.dev.seek(SeekFrom::Start(*offset))?;
+            guard.dev.write_all(&orig.0)?;
+        }
+        guard.dev.flush()?;
+        sync_fn(guard.dev)?;
+        guard.armed = false;
+        measured
+    };
+
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    let total_written_bytes = u64::from(samples_written) * 4096;
+    let random_4k_write_mbps = (total_written_bytes as f64) / secs / 1_000_000.0;
+    let iops_4k = f64::from(samples_written) / secs;
+    let elapsed_ms = elapsed.as_millis() as u64;
+
+    let passes_capacity_gate = usable_bytes >= MIN_LINUX_TO_GO_DISK_BYTES;
+    let passes_speed_gate = random_4k_write_mbps >= MIN_LINUX_TO_GO_RANDOM_4K_MBPS;
+    let qualified_for_linux_to_go = passes_capacity_gate && passes_speed_gate;
+
+    let rejection_reason = if qualified_for_linux_to_go {
+        None
+    } else {
+        let mut reasons = Vec::new();
+        if !passes_capacity_gate {
+            let cap_gb = usable_bytes as f64 / 1_000_000_000.0;
+            let min_gb = MIN_LINUX_TO_GO_DISK_BYTES as f64 / 1_000_000_000.0;
+            reasons.push(format!(
+                "drive capacity ({cap_gb:.1} GB) is below the {min_gb:.0} GB Linux To Go minimum"
+            ));
+        }
+        if !passes_speed_gate {
+            reasons.push(format!(
+                "physical 4K random write speed ({random_4k_write_mbps:.2} MB/s, {iops_4k:.0} IOPS) is below the {MIN_LINUX_TO_GO_RANDOM_4K_MBPS:.1} MB/s Linux To Go redline (use a USB 3.2 external SSD / fast UASP drive, or choose standard Installer Mode)"
+            ));
+        }
+        Some(reasons.join("; "))
+    };
+
+    Ok(UsbSpeedBenchmarkReport {
+        disk_id: disk_id.to_string(),
+        size_bytes: usable_bytes,
+        random_4k_write_mbps,
+        iops_4k,
+        samples_written,
+        elapsed_ms,
+        is_usb_ssd_candidate,
+        passes_capacity_gate,
+        passes_speed_gate,
+        qualified_for_linux_to_go,
+        rejection_reason,
+    })
 }
 
 /// Result of formatting a USB stick into GPT + FAT32.
@@ -173,6 +440,24 @@ impl RawUsbDevice {
             locked_volumes: Vec::new(),
             is_physical_disk,
         }
+    }
+
+    /// Run a `< 1s` pre-flash 4 KiB random write benchmark directly on this verified raw USB handle.
+    pub fn benchmark_4k_for_togo(
+        &mut self,
+        duration_budget: Duration,
+        is_usb_ssd_candidate: bool,
+    ) -> std::io::Result<UsbSpeedBenchmarkReport> {
+        let id = self.disk_id.clone();
+        let sz = self.size_bytes;
+        benchmark_4k_random_writes_on_device(
+            &mut self.file,
+            sz,
+            duration_budget,
+            &id,
+            is_usb_ssd_candidate,
+            |f| f.sync_data(),
+        )
     }
 
     /// Flush pending writes, ask the OS partition manager to re-read the newly written GPT table
@@ -286,6 +571,8 @@ pub enum AdvisoryCode {
     BitLockerEnabled,
     UnsupportedWifiChipset,
     LowUnallocatedDiskSpace,
+    LowSystemRam,
+    AppleSiliconTargetPcNote,
 }
 
 /// Actionable hardware or Windows configuration advisory shown before flashing/rebooting.
@@ -315,6 +602,12 @@ pub struct HostPreflightReport {
     pub boot_menu_hotkey: Option<String>,
     #[serde(default)]
     pub max_internal_unallocated_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_ram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_free_bytes: Option<u64>,
 }
 
 /// Hard safety gate shared by both the enumerator and the formatter.
@@ -407,7 +700,7 @@ pub fn parse_disk_number(disk_id: &str) -> Result<u32, PlatformError> {
         .map_err(|_| PlatformError::DiskNotFound(disk_id.to_string()))
 }
 
-fn is_valid_linux_whole_disk_kname(kname: &str) -> bool {
+pub(crate) fn is_valid_linux_whole_disk_kname(kname: &str) -> bool {
     if kname.is_empty()
         || kname.len() > 32
         || !kname
@@ -546,6 +839,17 @@ pub trait DiskService: Send + Sync {
         expected_size: Option<u64>,
         expected_serial: Option<&str>,
     ) -> Result<RestoredUsb, PlatformError>;
+
+    /// Non-destructively benchmark physical 4 KiB random write speed (~900 ms, saving & restoring
+    /// up to 64 spread-out 4 KiB sectors = 256 KiB with OS page-cache bypass) after enforcing full
+    /// boot-disk and TOCTOU safety guards, returning `Linux To Go` qualification results.
+    fn benchmark_usb_for_togo(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<UsbSpeedBenchmarkReport, PlatformError>;
 }
 
 pub trait HostInfoService: Send + Sync {
@@ -567,7 +871,7 @@ pub trait HostInfoService: Send + Sync {
 
     /// Run a read-only, unprivileged pre-flight scan for firmware boot mode, Secure Boot,
     /// GPUs, Intel RST/VMD RAID, Fast Startup, BitLocker, Wi-Fi chipsets, OEM boot hotkey,
-    /// and internal disk unallocated space.
+    /// internal disk unallocated space, host architecture, RAM, and cache free space.
     fn run_preflight_scan(&self) -> HostPreflightReport;
 }
 
@@ -639,6 +943,8 @@ pub fn ensure_url_protocol_registered(exe_path: &std::path::Path) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
     fn disk(num: u32, bus: StorageBus, removable: bool, system: bool, gib: u64) -> PhysicalDisk {
@@ -651,6 +957,100 @@ mod tests {
             bus,
             removable,
             is_system_disk: system,
+            is_ssd_like: Some(!removable),
+        }
+    }
+
+    /// Sparse in-memory block device simulator allowing tests to model 16 GB / 64 GB virtual USB
+    /// drives while tracking every written 4 KiB page and optionally throttling writes.
+    struct SparseSimUsbDevice {
+        virtual_size: u64,
+        pos: u64,
+        pages: std::collections::BTreeMap<u64, [u8; 4096]>,
+        fail_on_write_call: Option<u32>,
+        write_calls: u32,
+    }
+
+    impl SparseSimUsbDevice {
+        fn new(virtual_size: u64) -> Self {
+            Self {
+                virtual_size,
+                pos: 0,
+                pages: std::collections::BTreeMap::new(),
+                fail_on_write_call: None,
+                write_calls: 0,
+            }
+        }
+
+        fn seed_pattern_page(&mut self, page_offset: u64, fill: u8) {
+            assert_eq!(page_offset % 4096, 0);
+            let mut page = [0u8; 4096];
+            for (i, b) in page.iter_mut().enumerate() {
+                *b = fill.wrapping_add((i & 0xFF) as u8);
+            }
+            self.pages.insert(page_offset, page);
+        }
+    }
+
+    impl Read for SparseSimUsbDevice {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert_eq!(self.pos % 4096, 0, "unaligned read offset {}", self.pos);
+            assert_eq!(buf.len(), 4096, "expected 4096-byte read");
+            let page_base = self.pos;
+            if let Some(p) = self.pages.get(&page_base) {
+                buf.copy_from_slice(p);
+            } else {
+                // Deterministic baseline bytes per LBA so unwritten pages also verify integrity.
+                let tag = ((page_base / 4096) & 0xFF) as u8;
+                buf.fill(tag ^ 0x5A);
+            }
+            self.pos += 4096;
+            Ok(4096)
+        }
+    }
+
+    impl Write for SparseSimUsbDevice {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert_eq!(self.pos % 4096, 0, "unaligned write offset {}", self.pos);
+            assert_eq!(buf.len(), 4096, "expected 4096-byte write");
+            // Verify user-space buffer pointer alignment (`O_DIRECT` / `FILE_FLAG_NO_BUFFERING` contract)!
+            assert_eq!(
+                (buf.as_ptr() as usize) % 4096,
+                0,
+                "buffer pointer {:p} must be 4096-byte page-aligned for O_DIRECT / NO_BUFFERING",
+                buf.as_ptr()
+            );
+            self.write_calls += 1;
+            if self.fail_on_write_call == Some(self.write_calls) {
+                return Err(std::io::Error::other("simulated USB write error"));
+            }
+            let mut arr = [0u8; 4096];
+            arr.copy_from_slice(buf);
+            self.pages.insert(self.pos, arr);
+            self.pos += 4096;
+            Ok(4096)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for SparseSimUsbDevice {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            let next = match pos {
+                SeekFrom::Start(o) => o as i128,
+                SeekFrom::End(d) => (self.virtual_size as i128) + (d as i128),
+                SeekFrom::Current(d) => (self.pos as i128) + (d as i128),
+            };
+            if next < 0 || (next as u64) > self.virtual_size {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seek out of bounds",
+                ));
+            }
+            self.pos = next as u64;
+            Ok(self.pos)
         }
     }
 
@@ -801,6 +1201,8 @@ mod tests {
             report.firmware,
             FirmwareMode::Uefi | FirmwareMode::LegacyBios | FirmwareMode::Unknown
         ));
+        assert_eq!(report.host_arch.as_deref(), Some(std::env::consts::ARCH));
+        assert!(report.total_ram_bytes.is_some());
     }
 
     #[test]
@@ -820,5 +1222,135 @@ mod tests {
             format_protocol_open_command(std::path::Path::new("C:\\bad\nline\\gfl.exe")).is_err()
         );
         assert!(format_protocol_open_command(std::path::Path::new("   ")).is_err());
+    }
+
+    #[test]
+    fn togo_4k_benchmark_rejects_slow_thumb_drive_below_5_mbps_redline() {
+        // 1. Slow simulated 64 GB thumb drive (~1.2 MB/s 4K random write => ~3.4 ms per 4096 B write)
+        let mut slow_dev = SparseSimUsbDevice::new(64_000_000_000);
+        let mut sync_calls = 0u32;
+        let report = benchmark_4k_random_writes_on_device(
+            &mut slow_dev,
+            64_000_000_000,
+            Duration::from_millis(25),
+            "/dev/sdb",
+            false,
+            |_| {
+                sync_calls += 1;
+                // Sleep only during the 8 timed write syncs (`4096 B / 0.0034 s` ~= `1.20 MB/s`).
+                if sync_calls <= 8 {
+                    std::thread::sleep(Duration::from_micros(3400));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(report.passes_capacity_gate);
+        assert!(
+            !report.passes_speed_gate,
+            "expected < 5.0 MB/s to fail speed gate, got {report:?}"
+        );
+        assert!(!report.qualified_for_linux_to_go);
+        assert!(report.random_4k_write_mbps < MIN_LINUX_TO_GO_RANDOM_4K_MBPS);
+        let reason = report
+            .rejection_reason
+            .as_deref()
+            .expect("expected rejection reason");
+        assert!(reason.contains("5.0 MB/s"), "{reason}");
+    }
+
+    #[test]
+    fn togo_4k_benchmark_rejects_small_16gb_fast_drive_and_qualifies_64gb_fast_ssd() {
+        // 2. Small 16 GB fast USB drive -> fails 32 GB capacity gate even with fast 4K writes
+        let mut small_fast = SparseSimUsbDevice::new(16_000_000_000);
+        let small_report = benchmark_4k_random_writes_on_device(
+            &mut small_fast,
+            16_000_000_000,
+            Duration::from_millis(5),
+            "/dev/sdc",
+            true,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(!small_report.passes_capacity_gate);
+        assert!(small_report.passes_speed_gate);
+        assert!(!small_report.qualified_for_linux_to_go);
+        assert!(
+            small_report
+                .rejection_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("32 GB")
+        );
+
+        // 3. Fast 64 GB external USB SSD -> passes both capacity and 4K speed gates!
+        let mut fast_ssd = SparseSimUsbDevice::new(64_000_000_000);
+        let ok_report = benchmark_4k_random_writes_on_device(
+            &mut fast_ssd,
+            64_000_000_000,
+            Duration::from_millis(5),
+            "/dev/sdd",
+            true,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(ok_report.passes_capacity_gate);
+        assert!(ok_report.passes_speed_gate);
+        assert!(ok_report.qualified_for_linux_to_go);
+        assert!(ok_report.is_usb_ssd_candidate);
+        assert!(ok_report.random_4k_write_mbps >= MIN_LINUX_TO_GO_RANDOM_4K_MBPS);
+        assert!(ok_report.rejection_reason.is_none());
+    }
+
+    #[test]
+    fn togo_4k_benchmark_non_destructively_preserves_every_byte_even_on_error() {
+        // 4. Full dense 8 MiB disk image populated with unique non-repeating byte sequence:
+        //    verify 100% bit-for-bit preservation after normal completion AND after mid-write I/O error!
+        let disk_len = 8 * 1024 * 1024usize;
+        let mut original = vec![0u8; disk_len];
+        for (i, b) in original.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 9)) & 0xFF) as u8;
+        }
+
+        let mut cursor = Cursor::new(original.clone());
+        let rep = benchmark_4k_random_writes_on_device(
+            &mut cursor,
+            disk_len as u64,
+            Duration::from_millis(10),
+            "/dev/sdb",
+            false,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(rep.samples_written >= 8);
+        assert_eq!(
+            cursor.into_inner(),
+            original,
+            "non-destructive 4K benchmark must restore 100% of disk bytes bit-for-bit!"
+        );
+
+        // Also test `Drop`-safe emergency restoration when a write fails mid-benchmark!
+        let mut err_dev = SparseSimUsbDevice::new(64_000_000_000);
+        let offsets = select_benchmark_4k_offsets(64_000_000_000, 64).unwrap();
+        for (idx, &off) in offsets.iter().enumerate() {
+            err_dev.seed_pattern_page(off, (idx as u8).wrapping_add(0x21));
+        }
+        let snapshot_before = err_dev.pages.clone();
+        err_dev.fail_on_write_call = Some(5); // Fail on 5th 4K random write
+
+        let res = benchmark_4k_random_writes_on_device(
+            &mut err_dev,
+            64_000_000_000,
+            Duration::from_millis(50),
+            "/dev/sdb",
+            false,
+            |_| Ok(()),
+        );
+        assert!(res.is_err());
+        assert_eq!(
+            err_dev.pages, snapshot_before,
+            "Drop guard must restore all previously written 4 KiB sectors on mid-benchmark error"
+        );
     }
 }

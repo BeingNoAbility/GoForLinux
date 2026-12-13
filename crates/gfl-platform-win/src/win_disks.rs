@@ -1,5 +1,6 @@
 //! Windows physical USB disk enumeration, safe GPT + FAT32 formatting, full-capacity restore,
-//! and locked/dismounted raw physical USB handle acquisition.
+//! non-destructive `FILE_FLAG_NO_BUFFERING` 4K random write benchmarking, and locked/dismounted
+//! raw physical USB handle acquisition.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -16,10 +17,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeNvme, BusTypeSata, BusTypeScsi, BusTypeUsb, BusTypeVirtual, CreateFileW,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetLogicalDrives,
-    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-    OPEN_EXISTING, STORAGE_BUS_TYPE,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW,
+    GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, STORAGE_BUS_TYPE,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -41,9 +42,10 @@ use crate::mapping::{
     compute_largest_unallocated_extent, sanitize_volume_label, sanitize_volume_label_or,
 };
 use crate::{
-    DiskService, FormattedUsb, MountedVentoyVolume, PhysicalDisk, PlatformError, RawUsbDevice,
-    RestoredUsb, StorageBus, check_disk_safety, filter_safe_usb_disks, parse_disk_number,
-    verify_disk_identity,
+    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, FormattedUsb, MountedVentoyVolume, PhysicalDisk,
+    PlatformError, RawUsbDevice, RestoredUsb, StorageBus, UsbSpeedBenchmarkReport,
+    benchmark_4k_random_writes_on_device, check_disk_safety, filter_safe_usb_disks,
+    parse_disk_number, verify_disk_identity,
 };
 
 pub struct WindowsDiskService;
@@ -77,6 +79,31 @@ fn wide_nul(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+/// Query free available bytes on the volume hosting `%LOCALAPPDATA%` (or `temp_dir()`) for
+/// pre-flight ISO cache readiness.
+pub(crate) fn query_win_cache_free_bytes() -> Option<u64> {
+    let dir = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(std::env::temp_dir);
+    let dir_w: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail = 0u64;
+    let mut total_bytes = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            dir_w.as_ptr(),
+            &raw mut free_avail,
+            &raw mut total_bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && total_bytes > 0).then_some(free_avail)
 }
 
 /// Resolve the kernel-authoritative `System32` directory via `GetSystemDirectoryW` rather than
@@ -256,6 +283,31 @@ fn read_u32_ne(buf: &[u8], offset: usize) -> u32 {
         .unwrap_or(0)
 }
 
+/// Query `StorageDeviceSeekPenaltyProperty` (`PropertyId = 7`) to check whether the device incurs
+/// mechanical rotational seek penalty (`Some(true)` = HDD, `Some(false)` = flash/SSD).
+fn query_incurs_seek_penalty(handle: &OwnedHandle) -> Option<bool> {
+    const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: i32 = 7;
+    let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
+    query.PropertyId = STORAGE_DEVICE_SEEK_PENALTY_PROPERTY;
+    query.QueryType = PropertyStandardQuery;
+    let mut out = [0u8; 16];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.0,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // `DEVICE_SEEK_PENALTY_DESCRIPTOR`: `Version: u32` (0..4), `Size: u32` (4..8), `IncursSeekPenalty: u8` (8)
+    (ok != 0 && returned >= 9).then(|| out[8] != 0)
+}
+
 /// Query physical disk size in bytes using `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` (`FILE_ANY_ACCESS`,
 /// works without elevation on `dwDesiredAccess = 0` handles), falling back to
 /// `IOCTL_DISK_GET_LENGTH_INFO` if needed.
@@ -370,6 +422,14 @@ fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
         (None, None) => format!("USB Drive #{num}"),
     };
     let serial = cstr_at(valid_buf, serial_off);
+    let model_up = model.to_ascii_uppercase();
+    let model_hints_ssd = model_up.contains("SSD") || model_up.contains("NVME");
+    let is_ssd_like = match query_incurs_seek_penalty(&handle) {
+        Some(true) => Some(false),
+        Some(false) if !removable || model_hints_ssd => Some(true),
+        _ if model_hints_ssd || !removable => Some(true),
+        _ => Some(false),
+    };
 
     Some(PhysicalDisk {
         disk_number: num,
@@ -380,6 +440,7 @@ fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
         bus,
         removable,
         is_system_disk: sys_disks.contains(&num),
+        is_ssd_like,
     })
 }
 
@@ -1131,5 +1192,72 @@ impl DiskService for WindowsDiskService {
                 "timed out waiting for Windows to mount restored volume `{clean_label}` on PhysicalDrive{num}"
             ),
         })
+    }
+
+    fn benchmark_usb_for_togo(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
+        let num = parse_disk_number(disk_id)?;
+        let sys_disks = system_disk_numbers()?;
+        let disk = probe_physical_disk(num, &sys_disks)
+            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+        check_disk_safety(&disk, allow_fixed_usb)?;
+        verify_disk_identity(&disk, expected_size, expected_serial)?;
+
+        // Lock volumes exclusively during the 1s read-save-write-restore test WITHOUT calling
+        // `IOCTL_DISK_CREATE_DISK`, preserving the existing partition table and files 100%!
+        let _locked_volumes = lock_and_dismount_usb_volumes(num, &disk.disk_id)?;
+
+        let dev_path = format!(r"\\.\PhysicalDrive{num}");
+        let dev_w = wide_nul(&dev_path);
+        let raw_h = unsafe {
+            CreateFileW(
+                dev_w.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_h == INVALID_HANDLE_VALUE {
+            let code = unsafe { GetLastError() };
+            return Err(PlatformError::Win32 {
+                api: "CreateFileW(PhysicalDrive, NO_BUFFERING)",
+                code,
+            });
+        }
+        let mut phys_file = unsafe { std::fs::File::from_raw_handle(raw_h as RawHandle) };
+        let phys_handle = phys_file.as_raw_handle() as HANDLE;
+
+        let mut returned = 0u32;
+        let _ = unsafe {
+            DeviceIoControl(
+                phys_handle,
+                FSCTL_ALLOW_EXTENDED_DASD_IO,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &raw mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+
+        let is_ssd_candidate = disk.is_ssd_like.unwrap_or(!disk.removable);
+        let report = benchmark_4k_random_writes_on_device(
+            &mut phys_file,
+            disk.size_bytes,
+            DEFAULT_TOGO_BENCHMARK_BUDGET,
+            &disk.disk_id,
+            is_ssd_candidate,
+            |f| f.sync_all(),
+        )?;
+        Ok(report)
     }
 }

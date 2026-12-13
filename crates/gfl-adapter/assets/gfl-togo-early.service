@@ -1,0 +1,16 @@
+[Unit]
+Description=GoForLinux To-Go Portable SSD First-Boot Expansion, Wear Tuning & Identity Seed
+DefaultDependencies=no
+After=local-fs.target systemd-remount-fs.service systemd-udev-settle.service
+Wants=local-fs.target
+Before=systemd-user-sessions.service display-manager.service gdm.service gdm3.service sddm.service plasmalogin.service gfl-firstboot.service
+ConditionPathExists=!/var/lib/goforlinux/togo-seeded.done
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=45
+ExecStart=/usr/bin/bash /usr/local/lib/goforlinux/gfl-togo-init.sh grow-and-seed
+
+[Install]
+WantedBy=sysinit.target multi-user.target

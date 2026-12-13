@@ -13,6 +13,7 @@ import {
   UserCheck,
   X,
 } from "lucide-react";
+import type { Dictionary } from "../i18n/en";
 import { parseSshAuthorizedKeysInput } from "../lib/validation";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
 import type { RegionProfile } from "../types/gfl";
@@ -30,22 +31,16 @@ const COMMON_LOCALES = [
   { value: "ko_KR.UTF-8", label: "한국어 — ko_KR.UTF-8" },
 ];
 
-const COMMON_LAYOUTS = [
-  { value: "us", label: "US (QWERTY)" },
-  { value: "gb", label: "UK (QWERTY)" },
-  { value: "de", label: "German (QWERTZ)" },
-  { value: "fr", label: "French (AZERTY)" },
-  { value: "es", label: "Spanish" },
-  { value: "br", label: "Brazilian ABNT2" },
-  { value: "jp", label: "Japanese (JIS)" },
-  { value: "kr", label: "Korean" },
-];
+const COMMON_LAYOUT_CODES: Array<
+  keyof Dictionary["accountExtras"]["keyboardLayouts"]
+> = ["us", "gb", "de", "fr", "es", "br", "jp", "kr"];
 
 export function PanelAccount() {
   const { isTauri, t } = useEnvironment();
   const {
     isBusy,
     safetyMode,
+    output,
     displayName,
     setDisplayName,
     username,
@@ -92,6 +87,8 @@ export function PanelAccount() {
   const passwordError = visibleFieldError("password");
   const isPasswordReady = [...plainPassword].length >= 4;
   const sshKeyCount = parseSshAuthorizedKeysInput(sshKeysInput).length;
+  const autoLoginLocked =
+    safetyMode === "full_wipe_unattended" && output.mode !== "linux_to_go";
 
   return (
     <fieldset
@@ -366,8 +363,8 @@ export function PanelAccount() {
                   <select
                     id="gfl-select-keyboard"
                     value={
-                      COMMON_LAYOUTS.some(
-                        (k) => k.value === localization.keyboard_layout,
+                      COMMON_LAYOUT_CODES.includes(
+                        localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
                       )
                         ? localization.keyboard_layout
                         : "__custom__"
@@ -379,13 +376,13 @@ export function PanelAccount() {
                     }}
                     className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
                   >
-                    {COMMON_LAYOUTS.map((k) => (
-                      <option key={k.value} value={k.value}>
-                        {k.label}
+                    {COMMON_LAYOUT_CODES.map((code) => (
+                      <option key={code} value={code}>
+                        {t.accountExtras.keyboardLayouts[code]}
                       </option>
                     ))}
-                    {!COMMON_LAYOUTS.some(
-                      (k) => k.value === localization.keyboard_layout,
+                    {!COMMON_LAYOUT_CODES.includes(
+                      localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
                     ) && (
                       <option value="__custom__">
                         {localization.keyboard_layout}
@@ -477,7 +474,7 @@ export function PanelAccount() {
           type="button"
           role="checkbox"
           aria-checked={autoLogin}
-          disabled={safetyMode === "full_wipe_unattended"}
+          disabled={autoLoginLocked}
           onClick={() => setAutoLogin(!autoLogin)}
           className="text-left inline-flex items-start gap-2 text-xs text-zinc-300 disabled:opacity-40 cursor-pointer"
         >

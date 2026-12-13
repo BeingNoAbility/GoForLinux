@@ -8,13 +8,19 @@ import {
 } from "react";
 import rawCatalog from "../../../../../catalog/catalog.v1.json";
 import {
+  CURATED_NATIVE_META,
   PRESET_FLATPAK_SEEDS,
   buildInitialSeededFlatpaks,
+  localizeFlatpakCard,
   resolveSeedText,
   type UnifiedAppCategory,
 } from "../data/presetFlatpakSeeds";
 import { detectBrowserUiLang, dictionaries, type UiLang } from "../i18n";
 import { enrichBundledCatalog } from "../lib/catalogOverlay";
+import {
+  detectBrowserDesktopOs,
+  type DesktopDownloadOs,
+} from "../lib/hostPlatform";
 import { gflApi, isTauriRuntime } from "../lib/ipc";
 import {
   clearSavedPreferences,
@@ -51,6 +57,7 @@ import type {
   IsoInspectResult,
   LocalizationConfig,
   MirrorSelection,
+  OfflineCacheStatus,
   OutputConfig,
   OutputMode,
   PhysicalDisk,
@@ -63,7 +70,9 @@ import type {
   SafetyMode,
   SoftwareSelection,
   SpeedtestBundle,
+  UsbSpeedBenchmarkReport,
   UserIntent,
+  VentoyInstalledRecipe,
   VentoyTargetCandidate,
   WifiConfig,
 } from "../types/gfl";
@@ -92,7 +101,7 @@ export {
 };
 
 export type WizardStep = 0 | 1 | 2 | 3 | 4;
-type FileOutputMode = Exclude<OutputMode, "usb_uefi">;
+type FileOutputMode = Exclude<OutputMode, "usb_uefi" | "linux_to_go">;
 
 const BUNDLED_CATALOG = enrichBundledCatalog(
   rawCatalog as unknown as RemoteCatalog,
@@ -213,6 +222,13 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     }
     return "en";
   });
+  const uiLangRef = useRef<UiLang>(uiLang);
+  uiLangRef.current = uiLang;
+
+  const [webDownloadOs, setWebDownloadOs] = useState<DesktopDownloadOs>(() =>
+    detectBrowserDesktopOs(),
+  );
+
   const uiLangTouchedRef = useRef<boolean>(Boolean(initialSaved?.uiLang));
   const regionTouchedRef = useRef<boolean>(Boolean(initialSaved?.localization));
   const distroTouchedRef = useRef<boolean>(Boolean(initialSaved?.distroId));
@@ -343,7 +359,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
   const [knownFlatpaks, setKnownFlatpaks] = useState<
     Record<string, FlathubAppCard>
-  >(() => buildInitialSeededFlatpaks("en"));
+  >(() => buildInitialSeededFlatpaks(uiLang));
   const [flathubQuery, setFlathubQuery] = useState<string>("");
   const [flathubCategory, setFlathubCategory] =
     useState<UnifiedAppCategory>("all");
@@ -379,6 +395,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [includeFixedUsb, setIncludeFixedUsbState] = useState<boolean>(false);
   const includeFixedUsbRef = useRef<boolean>(false);
   const [usbDisks, setUsbDisks] = useState<PhysicalDisk[]>([]);
+  const [usbBenchmarks, setUsbBenchmarks] = useState<
+    Record<string, UsbSpeedBenchmarkReport>
+  >({});
+  const [benchmarkingDiskId, setBenchmarkingDiskId] = useState<string | null>(
+    null,
+  );
+  const [benchmarkError, setBenchmarkError] = useState<string | null>(null);
+
   const [restoringUsb, setRestoringUsb] = useState<boolean>(false);
   const [restoreUsbError, setRestoreUsbError] = useState<string | null>(null);
   const [restoreUsbResult, setRestoreUsbResult] = useState<RestoredUsb | null>(
@@ -403,9 +427,19 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   );
 
   const [isoCache, setIsoCache] = useState<IsoCacheStatus | null>(null);
+  const [offlineCache, setOfflineCache] = useState<OfflineCacheStatus | null>(
+    null,
+  );
+  const [clearingOfflineCache, setClearingOfflineCache] =
+    useState<boolean>(false);
   const [ventoyTargets, setVentoyTargets] = useState<VentoyTargetCandidate[]>(
     [],
   );
+  const [ventoyRecipes, setVentoyRecipes] = useState<VentoyInstalledRecipe[]>(
+    [],
+  );
+  const [loadingVentoyRecipes, setLoadingVentoyRecipes] =
+    useState<boolean>(false);
 
   const [pipelineEvents, setPipelineEvents] = useState<PipelineEvent[]>([]);
   const [building, setBuilding] = useState<boolean>(false);
@@ -413,12 +447,13 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   const [buildError, setBuildError] = useState<string | null>(null);
   const [buildResult, setBuildResult] = useState<BuildResult | null>(null);
 
-  const isBusy = building || restoringUsb;
+  const isBusy = building || restoringUsb || benchmarkingDiskId !== null;
   const isBusyRef = useRef<boolean>(false);
   isBusyRef.current = isBusy;
 
   const setUiLang = useCallback((lang: UiLang) => {
     uiLangTouchedRef.current = true;
+    uiLangRef.current = lang;
     setUiLangState(lang);
   }, []);
 
@@ -432,11 +467,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       for (const [id, card] of Object.entries(seeded)) {
         const existing = next[id];
         next[id] = existing
-          ? {
-              ...existing,
-              name: existing.icon_url ? existing.name : card.name,
-              summary: existing.icon_url ? existing.summary : card.summary,
-            }
+          ? localizeFlatpakCard(
+              {
+                ...existing,
+                name: card.name,
+                summary: card.summary,
+              },
+              uiLang,
+            )
           : card;
       }
       return next;
@@ -447,15 +485,17 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setKnownFlatpaks((prev) => {
       let changed = false;
       const next = { ...prev };
+      const lang = uiLangRef.current;
       for (const c of cards) {
         const cur = next[c.app_id];
-        const merged: FlathubAppCard = cur
+        const rawMerged: FlathubAppCard = cur
           ? {
               ...cur,
               ...c,
               icon_url: c.icon_url ?? cur.icon_url,
             }
           : c;
+        const merged = localizeFlatpakCard(rawMerged, lang);
         if (
           !cur ||
           cur.name !== merged.name ||
@@ -523,6 +563,46 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     setIsoCache(status);
   }, []);
 
+  const refreshOfflineCache = useCallback(async () => {
+    try {
+      const status = await gflApi.inspectOfflineCache();
+      setOfflineCache(status);
+    } catch {
+      // Ignore offline cache inspection errors in browser preview
+    }
+  }, []);
+
+  const clearOfflineCacheFiles = useCallback(async () => {
+    if (isBusyRef.current) return;
+    setClearingOfflineCache(true);
+    try {
+      await gflApi.clearOfflineCache();
+      await refreshOfflineCache();
+    } finally {
+      setClearingOfflineCache(false);
+    }
+  }, [refreshOfflineCache]);
+
+  const refreshVentoyRecipes = useCallback(
+    async (ventoyRoot?: string | null) => {
+      const root = (ventoyRoot ?? "").trim();
+      if (!isTauri || !root) {
+        setVentoyRecipes([]);
+        return;
+      }
+      setLoadingVentoyRecipes(true);
+      try {
+        const items = await gflApi.listVentoyRecipes(root);
+        setVentoyRecipes(items);
+      } catch {
+        setVentoyRecipes([]);
+      } finally {
+        setLoadingVentoyRecipes(false);
+      }
+    },
+    [isTauri],
+  );
+
   const refreshVentoyTargets = useCallback(
     async (customDir?: string | null) => {
       try {
@@ -542,12 +622,27 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           if (first.matching_isos.length > 0) {
             setCopyIsoToVentoyState(false);
           }
+          void refreshVentoyRecipes(customDir ?? first.root_path);
+        } else if (customDir) {
+          void refreshVentoyRecipes(customDir);
         }
       } catch {
         setVentoyTargets([]);
       }
     },
-    [outputPathsTouched.ventoy_bundle],
+    [outputPathsTouched.ventoy_bundle, refreshVentoyRecipes],
+  );
+
+  const removeVentoyRecipeEntry = useCallback(
+    async (ventoyRoot: string, templatePath: string) => {
+      if (isBusyRef.current || !ventoyRoot.trim()) return;
+      await gflApi.removeVentoyRecipe(ventoyRoot, templatePath);
+      await Promise.all([
+        refreshVentoyRecipes(ventoyRoot),
+        refreshVentoyTargets(ventoyRoot),
+      ]);
+    },
+    [refreshVentoyRecipes, refreshVentoyTargets],
   );
 
   // Persist non-secret preferences automatically whenever configuration changes.
@@ -605,6 +700,31 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const runUsbBenchmark = useCallback(
+    async (diskId: string): Promise<UsbSpeedBenchmarkReport | null> => {
+      if (isBusyRef.current || !diskId) return null;
+      const disk = usbDisks.find((d) => d.disk_id === diskId);
+      setBenchmarkingDiskId(diskId);
+      setBenchmarkError(null);
+      try {
+        const report = await gflApi.benchmarkUsbForToGo({
+          disk_id: diskId,
+          allow_fixed_usb: includeFixedUsbRef.current,
+          expected_disk_size: disk?.size_bytes ?? null,
+          expected_disk_serial: disk?.serial ?? null,
+        });
+        setUsbBenchmarks((prev) => ({ ...prev, [diskId]: report }));
+        return report;
+      } catch (err: unknown) {
+        setBenchmarkError(err instanceof Error ? err.message : String(err));
+        return null;
+      } finally {
+        setBenchmarkingDiskId(null);
+      }
+    },
+    [usbDisks],
+  );
+
   useEffect(() => {
     let cancelled = false;
     const timer = window.setTimeout(async () => {
@@ -644,6 +764,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
       void refreshUsbDisks(false);
       void refreshIsoCache();
+      void refreshOfflineCache();
       void refreshVentoyTargets(null);
     }
 
@@ -700,6 +821,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       if (!uiLangTouchedRef.current) {
         const detected = detectBrowserUiLang(hostRes.os_locale);
         if (detected !== "en") {
+          uiLangRef.current = detected;
           setUiLangState(detected);
         }
       }
@@ -816,6 +938,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
 
   const resolveAppDisplayName = useCallback(
     (id: string): string => {
+      const nativeMeta = CURATED_NATIVE_META[id];
+      if (nativeMeta) {
+        return resolveSeedText(nativeMeta.shortName, uiLang);
+      }
       const curated = catalog?.curated_apps.find((a) => a.id === id);
       if (curated) return curated.name;
       const seed = PRESET_FLATPAK_SEEDS[id];
@@ -984,7 +1110,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const autoLogin =
-    safetyMode === "full_wipe_unattended" ? false : preferredAutoLogin;
+    safetyMode === "full_wipe_unattended" && output.mode !== "linux_to_go"
+      ? false
+      : preferredAutoLogin;
 
   const setAutoLogin = useCallback((v: boolean) => {
     if (isBusyRef.current) return;
@@ -1161,9 +1289,20 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       if (patch.mode === "ventoy_bundle") {
         void refreshVentoyTargets(null);
       }
+      // Auto-reveal external NVMe Portable SSD enclosures when entering Linux To Go mode
+      if (
+        patch.mode === "linux_to_go" &&
+        !includeFixedUsbRef.current &&
+        isTauri
+      ) {
+        includeFixedUsbRef.current = true;
+        setIncludeFixedUsbState(true);
+        void refreshUsbDisks(true);
+      }
       setOutputState((prev) => {
         if (patch.mode && patch.mode !== prev.mode) {
           setPipelineEvents([]);
+          setBenchmarkError(null);
         }
         if (
           (patch.mode && patch.mode !== prev.mode) ||
@@ -1173,12 +1312,29 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           setRestoreUsbError(null);
           setRestoreUsbResult(null);
         }
-        return { ...prev, ...patch };
+        let nextIsoSource = patch.iso_source ?? prev.iso_source;
+        if (
+          patch.mode &&
+          patch.mode !== prev.mode &&
+          patch.iso_source === undefined &&
+          prev.iso_source.kind === "local"
+        ) {
+          const lp = (prev.iso_source.local_path ?? "").trim().toLowerCase();
+          if (patch.mode === "linux_to_go" && lp.endsWith(".iso")) {
+            nextIsoSource = { kind: "download", local_path: null };
+          } else if (
+            prev.mode === "linux_to_go" &&
+            (lp.endsWith(".zst") || lp.endsWith(".raw"))
+          ) {
+            nextIsoSource = { kind: "download", local_path: null };
+          }
+        }
+        return { ...prev, ...patch, iso_source: nextIsoSource };
       });
       setBuildResult(null);
       setBuildError(null);
     },
-    [refreshVentoyTargets],
+    [isTauri, refreshUsbDisks, refreshVentoyTargets],
   );
 
   const setVentoyImagePath = useCallback((p: string | null) => {
@@ -1197,12 +1353,24 @@ export function WizardProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const outputPath =
-    output.mode === "usb_uefi" ? "" : outputPaths[output.mode];
+    output.mode === "usb_uefi" || output.mode === "linux_to_go"
+      ? ""
+      : outputPaths[output.mode];
+
+  useEffect(() => {
+    if (!isTauri || output.mode !== "ventoy_bundle") return;
+    const trimmed = outputPaths.ventoy_bundle.trim();
+    if (!trimmed) {
+      setVentoyRecipes([]);
+      return;
+    }
+    void refreshVentoyRecipes(trimmed);
+  }, [isTauri, output.mode, outputPaths.ventoy_bundle, refreshVentoyRecipes]);
 
   const setOutputPath = useCallback(
     (p: string) => {
       if (isBusyRef.current) return;
-      if (output.mode === "usb_uefi") return;
+      if (output.mode === "usb_uefi" || output.mode === "linux_to_go") return;
       const m: FileOutputMode = output.mode;
       setOutputPaths((prev) => ({ ...prev, [m]: p }));
       setOutputPathsTouched((prev) => ({ ...prev, [m]: true }));
@@ -1300,6 +1468,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setBuildResult(null);
       setBuildError(null);
       setPipelineEvents([]);
+      void refreshVentoyTargets(null);
 
       const defaults = defaultOutputPathsForDistro(recipe.distro_id);
       setOutputPaths((prev) => ({
@@ -1367,6 +1536,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       localization.timezone,
       outputPathsTouched,
       proxy,
+      refreshVentoyTargets,
       runSpeedtestFor,
     ],
   );
@@ -1526,6 +1696,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         output,
         outputPath,
         usbDisks,
+        usbBenchmarks,
         isoInspection,
         skipLocalChecksum,
         copyIsoToVentoy,
@@ -1553,6 +1724,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         localIsoMissing: rm.localIsoMissing,
         localIsoLayoutInvalid: rm.localIsoLayoutInvalid,
         localIsoChecksumMismatch: rm.localIsoChecksumMismatch,
+        togoDiskTooSmall: rm.togoDiskTooSmall,
+        togoSpeedTooSlow: rm.togoSpeedTooSlow,
+        localToGoImageMissing: rm.localToGoImageMissing,
+        localToGoImageInvalidExt: rm.localToGoImageInvalidExt,
       },
     );
     if (isTauri) {
@@ -1605,6 +1780,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     t.flashExtras.readinessMsgs,
     t.step1.dotfilesInvalid,
     t.step2.validation,
+    usbBenchmarks,
     usbDisks,
     username,
     wifi,
@@ -1662,11 +1838,14 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         delete normalizedExperience.dotfiles_repo;
       }
 
+      const effectiveSafetyMode: SafetyMode =
+        output.mode === "linux_to_go" ? "interactive_storage" : safetyMode;
+
       return {
         schema_version: 1,
         target: {
           distro_id: distroId,
-          safety_mode: safetyMode,
+          safety_mode: effectiveSafetyMode,
           include_live_entry: includeLiveEntry,
         },
         identity: {
@@ -1888,6 +2067,12 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           expected_disk_serial: selectedDisk?.serial ?? null,
         });
         setRestoreUsbResult(res);
+        setUsbBenchmarks((prev) => {
+          if (!(targetId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[targetId];
+          return copy;
+        });
         await refreshUsbDisks();
       } catch (err: unknown) {
         setRestoreUsbError(err instanceof Error ? err.message : String(err));
@@ -1969,15 +2154,24 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setBuilding(false);
       setCancellingBuild(false);
       void refreshIsoCache();
+      void refreshOfflineCache();
+      if (output.mode === "ventoy_bundle" && outputPath.trim()) {
+        void refreshVentoyTargets(outputPath.trim());
+        void refreshVentoyRecipes(outputPath.trim());
+      }
     }
   }, [
     buildMaterializedIntent,
     copyIsoToVentoy,
     includeFixedUsb,
+    output.mode,
     outputPath,
     readiness.canBuild,
     readiness.issues,
     refreshIsoCache,
+    refreshOfflineCache,
+    refreshVentoyRecipes,
+    refreshVentoyTargets,
     replaceVentoyTemplates,
     skipLocalChecksum,
     usbDisks,
@@ -1994,6 +2188,8 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       catalogSource,
       hostInfo,
       hostPreflight,
+      webDownloadOs,
+      setWebDownloadOs,
     }),
     [
       catalog,
@@ -2004,6 +2200,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setUiLang,
       t,
       uiLang,
+      webDownloadOs,
     ],
   );
 
@@ -2176,11 +2373,23 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       setIncludeFixedUsb,
       usbDisks,
       refreshUsbDisks,
+      usbBenchmarks,
+      benchmarkingDiskId,
+      benchmarkError,
+      runUsbBenchmark,
       isoCache,
       refreshIsoCache,
       deleteCachedIsoFile,
+      offlineCache,
+      clearingOfflineCache,
+      refreshOfflineCache,
+      clearOfflineCacheFiles,
       ventoyTargets,
       refreshVentoyTargets,
+      ventoyRecipes,
+      loadingVentoyRecipes,
+      refreshVentoyRecipes,
+      removeVentoyRecipeEntry,
       isoInspection,
       setIsoInspection,
       inspectingIso,
@@ -2203,6 +2412,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       importWindowsWifi,
     }),
     [
+      benchmarkError,
+      benchmarkingDiskId,
+      clearOfflineCacheFiles,
+      clearingOfflineCache,
       deleteCachedIsoFile,
       flathubCategory,
       flathubQuery,
@@ -2217,11 +2430,17 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       isoInspectError,
       isoInspection,
       knownFlatpaks,
+      loadingVentoyRecipes,
       mirrors,
+      offlineCache,
       refreshIsoCache,
+      refreshOfflineCache,
       refreshUsbDisks,
+      refreshVentoyRecipes,
       refreshVentoyTargets,
       registerFlatpakCards,
+      removeVentoyRecipeEntry,
+      runUsbBenchmark,
       setIncludeFixedUsb,
       setSkipLocalChecksum,
       skipLocalChecksum,
@@ -2229,7 +2448,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       speedtestError,
       speedtesting,
       triggerSpeedtest,
+      usbBenchmarks,
       usbDisks,
+      ventoyRecipes,
       ventoyTargets,
       wifiImporting,
       wifiNote,

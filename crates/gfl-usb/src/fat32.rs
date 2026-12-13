@@ -588,6 +588,114 @@ fn lfn_bytes(name: &str, short: &[u8; 11]) -> Vec<u8> {
     out
 }
 
+fn format_label_11(label: &str) -> [u8; 11] {
+    let raw_clean: Vec<u8> = label
+        .trim()
+        .bytes()
+        .map(|b| b.to_ascii_uppercase())
+        .filter(|&b| is_short_char(b) || b == b' ')
+        .collect();
+    let trimmed_start = raw_clean
+        .iter()
+        .position(|&b| b != b' ')
+        .map(|i| &raw_clean[i..])
+        .unwrap_or(&[]);
+    let src = if trimmed_start.is_empty() {
+        &b"GOFORLINUX"[..]
+    } else {
+        trimmed_start
+    };
+    let mut l = [b' '; 11];
+    for (i, &b) in src.iter().take(11).enumerate() {
+        l[i] = b;
+    }
+    l
+}
+
+/// Format a VFAT partition at `[offset .. offset + volume_bytes)` with `label` and populate it
+/// with `files` (`OverlayFile` relative paths).
+///
+/// Uses single-pass [`Fat32Builder`] when `volume_bytes` accommodates `>= 65,525` FAT32 clusters
+/// (`>= 33 MiB`), and falls back to pure-Rust `fatfs::format_volume` (VFAT LFN) for compact
+/// `<= 32 MiB` seed partitions (such as `32 MiB` `GFLSEED`).
+pub fn format_and_populate<W: Read + Write + Seek>(
+    mut dev: W,
+    offset: u64,
+    volume_bytes: u64,
+    label: &str,
+    seed: &str,
+    files: &[gfl_schema::OverlayFile],
+) -> Result<W, UsbError> {
+    for f in files {
+        crate::check_rel_path(&f.path)?;
+        for comp in f.path.split('/') {
+            validate_component_name(comp)?;
+        }
+    }
+
+    if Fat32Geometry::for_size(volume_bytes).is_ok() {
+        let mut builder = Fat32Builder::new(dev, offset, volume_bytes, label, seed)?;
+        for f in files {
+            if let Some((parent, _)) = f.path.rsplit_once('/') {
+                builder.create_dir_all(parent)?;
+            }
+            builder.write_file(&f.path, &mut f.contents.as_slice(), f.contents.len() as u64)?;
+        }
+        return builder.finish();
+    }
+
+    // Compact VFAT volume (e.g. 32 MiB `GFLSEED`, < 65,525 clusters): format & populate via pure-Rust `fatfs`.
+    let label_11 = format_label_11(label);
+    {
+        let mut slice = crate::target::PartitionSlice::new(&mut dev, offset, volume_bytes);
+        fatfs::format_volume(
+            &mut slice,
+            fatfs::FormatVolumeOptions::new().volume_label(label_11),
+        )?;
+        // Write ATTR_VOLUME (0x08) root directory entry so Linux `blkid` / `udevd`
+        // (`/dev/disk/by-label/GFLSEED`) and Windows Mount Manager both see the volume label.
+        let mut bpb = [0u8; 512];
+        slice.seek(SeekFrom::Start(0))?;
+        slice.read_exact(&mut bpb)?;
+        let reserved = u64::from(u16::from_le_bytes([bpb[14], bpb[15]]));
+        let num_fats = u64::from(bpb[16]);
+        let spf16 = u64::from(u16::from_le_bytes([bpb[22], bpb[23]]));
+        if spf16 > 0 {
+            let root_off = (reserved + num_fats * spf16) * SECTOR;
+            let vol_ent = dir_entry(&label_11, ATTR_VOLUME, 0, 0);
+            slice.seek(SeekFrom::Start(root_off))?;
+            slice.write_all(&vol_ent)?;
+        }
+    }
+    {
+        let slice = crate::target::PartitionSlice::new(&mut dev, offset, volume_bytes);
+        let fs = fatfs::FileSystem::new(slice, fatfs::FsOptions::new())?;
+        {
+            let root = fs.root_dir();
+            for f in files {
+                let mut dir = root.clone();
+                if let Some((parent, name)) = f.path.rsplit_once('/') {
+                    for comp in parent.split('/').filter(|c| !c.is_empty()) {
+                        dir = dir.create_dir(comp)?;
+                    }
+                    let mut out = dir.create_file(name)?;
+                    out.truncate()?;
+                    out.write_all(&f.contents)?;
+                    out.flush()?;
+                } else {
+                    let mut out = dir.create_file(&f.path)?;
+                    out.truncate()?;
+                    out.write_all(&f.contents)?;
+                    out.flush()?;
+                }
+            }
+        }
+        fs.unmount()?;
+    }
+    dev.flush()?;
+    Ok(dev)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,12 +1,41 @@
 /**
- * Pure non-mutating v0.3 catalog overlay mirroring `crates/gfl-catalog/src/builtins.rs` 1-to-1.
+ * Pure non-mutating v0.3 & v0.4 catalog overlay mirroring `crates/gfl-catalog/src/builtins.rs` 1-to-1.
  *
  * Keeps `catalog/catalog.v1.json` + `catalog/catalog.v1.json.minisig` byte-for-byte untouched
- * on disk so cold-key Minisign verification always passes while making Bazzite (`fedora-atomic-v1`)
- * and `ja-JP` / `ko-KR` catalog localizations available offline at frame 0 in both Desktop and Web modes.
+ * on disk so cold-key Minisign verification always passes while making Bazzite (`fedora-atomic-v1`),
+ * **Linux To Go** (`.raw.zst` Golden Portable SSD Workstation specs via `gfl-togo-images`),
+ * SJTUG CN Flathub mirror redundancy, expanded curated apps, and 4-language (`en`/`zh-CN`/`ja-JP`/`ko-KR`)
+ * catalog localizations available offline at frame 0 in both Desktop and Web modes.
  */
 
-import type { DistroSpec, MirrorPool, RemoteCatalog } from "../types/gfl.ts";
+import type {
+  CuratedApp,
+  DistroSpec,
+  MirrorEntry,
+  MirrorPool,
+  RemoteCatalog,
+  ToGoImageSpec,
+} from "../types/gfl.ts";
+
+const TOGO_RELEASE_BASE_URL =
+  "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1";
+
+function defaultToGoSpec(
+  filename: string,
+  compressed_bytes: number,
+  uncompressed_bytes: number,
+): ToGoImageSpec {
+  return {
+    filename,
+    compressed_bytes,
+    uncompressed_bytes,
+    sha256: null,
+    checksum_url: `${TOGO_RELEASE_BASE_URL}/SHA256SUMS`,
+    relative_path: filename,
+    pool: "gfl-togo-images",
+    root_fs: "btrfs (compress=zstd:1, noatime, ssd) + zram",
+  };
+}
 
 const BAZZITE_RELEASES_POOL: MirrorPool = {
   kind: "iso",
@@ -20,6 +49,28 @@ const BAZZITE_RELEASES_POOL: MirrorPool = {
       official: true,
     },
   ],
+};
+
+const GFL_TOGO_IMAGES_POOL: MirrorPool = {
+  kind: "iso",
+  probe_path: "SHA256SUMS",
+  mirrors: [
+    {
+      id: "official",
+      name: "GoForLinux Reproducible To-Go Images (GitHub Releases CDN)",
+      regions: ["global", "na", "sa", "eu", "apac", "cn", "jp", "kr", "oc", "af"],
+      base_url: TOGO_RELEASE_BASE_URL,
+      official: true,
+    },
+  ],
+};
+
+const SJTU_FLATHUB_MIRROR: MirrorEntry = {
+  id: "sjtu",
+  name: "SJTUG (Shanghai Jiao Tong Univ., China)",
+  regions: ["cn"],
+  base_url: "https://mirror.sjtu.edu.cn/flathub",
+  official: false,
 };
 
 const BAZZITE_KDE_DISTRO: DistroSpec = {
@@ -52,6 +103,11 @@ const BAZZITE_KDE_DISTRO: DistroSpec = {
     checksum_url: "https://download.bazzite.gg/bazzite-stable-amd64.iso-CHECKSUM",
     relative_path: "bazzite-stable-amd64.iso",
   },
+  togo: defaultToGoSpec(
+    "gfl-togo-bazzite-kde-45-x86_64.raw.zst",
+    6_442_450_944,
+    19_327_352_832,
+  ),
   pools: {
     iso: "bazzite-releases",
     pkg: "fedora",
@@ -91,6 +147,11 @@ const BAZZITE_NVIDIA_DISTRO: DistroSpec = {
       "https://download.bazzite.gg/bazzite-nvidia-open-stable-amd64.iso-CHECKSUM",
     relative_path: "bazzite-nvidia-open-stable-amd64.iso",
   },
+  togo: defaultToGoSpec(
+    "gfl-togo-bazzite-nvidia-45-x86_64.raw.zst",
+    6_979_321_856,
+    21_474_836_480,
+  ),
   pools: {
     iso: "bazzite-releases",
     pkg: "fedora",
@@ -98,6 +159,65 @@ const BAZZITE_NVIDIA_DISTRO: DistroSpec = {
     flathub: "flathub",
   },
 };
+
+function flatpakUbuntuFedora(appId: string): Record<string, unknown> {
+  const inst = { kind: "flatpak", app_id: appId };
+  return {
+    ubuntu: inst,
+    fedora: inst,
+  };
+}
+
+const EXTRA_V04_CURATED_APPS: CuratedApp[] = [
+  {
+    id: "firefox",
+    name: "Mozilla Firefox (No-Snap)",
+    category: "browser",
+    regions: ["*"],
+    description_i18n: {
+      en: "Fast, privacy-first Mozilla Firefox via pure Flathub/native build (no Snap startup lag).",
+      "zh-CN":
+        "纯净无 Snap 版 Mozilla Firefox 浏览器（秒开无卡顿，支持硬件视频加速）。",
+      "ja-JP":
+        "Snapなし高速起動のMozilla Firefoxブラウザ（ハードウェア動画再生対応）。",
+      "ko-KR":
+        "Snap 없는 빠른 실행의 Mozilla Firefox 브라우저 (하드웨어 비디오 가속 지원).",
+    },
+    installers: flatpakUbuntuFedora("org.mozilla.firefox"),
+  },
+  {
+    id: "lutris",
+    name: "Lutris",
+    category: "gaming",
+    regions: ["*"],
+    description_i18n: {
+      en: "Open gaming platform for Battle.net, EA App, Ubisoft Connect, and classic Windows games.",
+      "zh-CN":
+        "全能 Linux 游戏管理器：一键运行暴雪战网、EA、育碧与经典单机 Windows 游戏。",
+      "ja-JP":
+        "Battle.net、EA、Ubisoft、Windows名作ゲームを統合管理するオープンゲーミングランチャー。",
+      "ko-KR":
+        "Battle.net, EA, Ubisoft 및 클래식 Windows 게임을 통합 실행하는 오픈 게이밍 런처.",
+    },
+    installers: flatpakUbuntuFedora("net.lutris.Lutris"),
+  },
+  {
+    id: "bottles",
+    name: "Bottles",
+    category: "gaming",
+    regions: ["*"],
+    description_i18n: {
+      en: "Clean sandboxed Wine/Proton environments for running Windows apps and game launchers.",
+      "zh-CN":
+        "清爽现代的 Wine/Proton 容器管理器，轻松隔离运行各类 Windows 独立软件与游戏。",
+      "ja-JP":
+        "Windowsアプリやゲームをクリーンな独立環境で動かせるモダンなWine/Proton管理ツール。",
+      "ko-KR":
+        "Windows 앱과 게임을 깔끔하게 격리된 Wine/Proton 환경에서 실행하는 관리 도구.",
+    },
+    installers: flatpakUbuntuFedora("com.usebottles.bottles"),
+  },
+];
 
 function withMissingI18n(
   map: Record<string, string>,
@@ -117,6 +237,18 @@ export function enrichBundledCatalog(raw: RemoteCatalog): RemoteCatalog {
   if (!mirror_pools["bazzite-releases"]) {
     mirror_pools["bazzite-releases"] = BAZZITE_RELEASES_POOL;
   }
+  if (!mirror_pools["gfl-togo-images"]) {
+    mirror_pools["gfl-togo-images"] = GFL_TOGO_IMAGES_POOL;
+  }
+  if (
+    mirror_pools.flathub &&
+    !mirror_pools.flathub.mirrors.some((m) => m.id === "sjtu")
+  ) {
+    mirror_pools.flathub = {
+      ...mirror_pools.flathub,
+      mirrors: [...mirror_pools.flathub.mirrors, SJTU_FLATHUB_MIRROR],
+    };
+  }
 
   const distros: DistroSpec[] = raw.distros.map((d) => {
     if (d.id === "ubuntu-26.04-lts-desktop") {
@@ -132,6 +264,13 @@ export function enrichBundledCatalog(raw: RemoteCatalog): RemoteCatalog {
           "ko-KR":
             "일상 업무, 개발, 구형 PC 부활에 가장 무난한 올라운더 배포판으로 5년 무료 보안 업데이트와 가장 큰 커뮤니티를 제공합니다.",
         }),
+        togo:
+          d.togo ??
+          defaultToGoSpec(
+            "gfl-togo-ubuntu-26.04-amd64.raw.zst",
+            4_187_593_113,
+            15_032_385_536,
+          ),
       };
     }
     if (d.id === "fedora-kde-45") {
@@ -147,6 +286,13 @@ export function enrichBundledCatalog(raw: RemoteCatalog): RemoteCatalog {
           "ko-KR":
             "설치 직후 익숙한 하단 작업 표시줄과 시작 메뉴를 제공하며, 최신 그래픽 드라이버와 Snap 없는 쾌적한 환경을 갖췄습니다.",
         }),
+        togo:
+          d.togo ??
+          defaultToGoSpec(
+            "gfl-togo-fedora-kde-45-x86_64.raw.zst",
+            3_543_348_019,
+            13_958_643_712,
+          ),
       };
     }
     return d;
@@ -216,7 +362,7 @@ export function enrichBundledCatalog(raw: RemoteCatalog): RemoteCatalog {
     }
   });
 
-  const curated_apps = raw.curated_apps.map((a) => {
+  const curated_apps: CuratedApp[] = raw.curated_apps.map((a) => {
     switch (a.id) {
       case "chrome":
         return {
@@ -257,6 +403,12 @@ export function enrichBundledCatalog(raw: RemoteCatalog): RemoteCatalog {
         return a;
     }
   });
+
+  for (const extra of EXTRA_V04_CURATED_APPS) {
+    if (!curated_apps.some((a) => a.id === extra.id)) {
+      curated_apps.push(extra);
+    }
+  }
 
   return {
     ...raw,
