@@ -26,7 +26,8 @@ use crate::{PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
 
 #[cfg(target_os = "linux")]
 use crate::{
-    DiskService, FormattedUsb, MountedVentoyVolume, RawUsbDevice, RestoredUsb, check_disk_safety,
+    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, FormattedUsb, MountedVentoyVolume, RawUsbDevice,
+    RestoredUsb, UsbSpeedBenchmarkReport, benchmark_4k_random_writes_on_device, check_disk_safety,
     disk_ids_match, verify_disk_identity,
 };
 
@@ -429,6 +430,35 @@ fn device_path_is_usb_bus(resolved_device_path: &Path) -> bool {
     })
 }
 
+fn detect_linux_usb_ssd_hint(
+    disk_sys: &Path,
+    resolved_dev: Option<&Path>,
+    removable: bool,
+    model: &str,
+) -> Option<bool> {
+    if read_u64_sysfs(&disk_sys.join("queue/rotational")) == Some(1) {
+        return Some(false);
+    }
+    let mut is_uas = false;
+    let mut cur = resolved_dev;
+    for _ in 0..8 {
+        let Some(dir) = cur else { break };
+        if let Ok(drv_link) = std::fs::read_link(dir.join("driver"))
+            && drv_link
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n == "uas")
+        {
+            is_uas = true;
+            break;
+        }
+        cur = dir.parent();
+    }
+    let up = model.to_ascii_uppercase();
+    let model_ssd = up.contains("SSD") || up.contains("NVME");
+    Some(is_uas || !removable || model_ssd)
+}
+
 fn read_usb_ancestor_attr(resolved_device_path: &Path, attr: &str) -> Option<String> {
     let mut cur = Some(resolved_device_path);
     for _ in 0..8 {
@@ -515,6 +545,8 @@ pub fn scan_linux_usb_disks_at(
             .and_then(|p| read_usb_ancestor_attr(p, "serial"));
         let removable = read_u64_sysfs(&disk_sys.join("removable")).unwrap_or(0) == 1;
         let is_system_disk = protected_whole_disks.contains(kname);
+        let is_ssd_like =
+            detect_linux_usb_ssd_hint(&disk_sys, resolved_dev.as_deref(), removable, &model);
 
         all_disks.push(PhysicalDisk {
             disk_number: idx as u32,
@@ -525,6 +557,7 @@ pub fn scan_linux_usb_disks_at(
             bus,
             removable,
             is_system_disk,
+            is_ssd_like,
         });
     }
 
@@ -909,6 +942,71 @@ impl DiskService for LinuxDiskService {
             volume_label: report.volume_label,
             size_bytes: report.partition_bytes,
         })
+    }
+
+    fn benchmark_usb_for_togo(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
+        use std::os::fd::AsRawFd;
+
+        let is_ssd_candidate = self
+            .list_usb_disks(allow_fixed_usb)
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|d| disk_ids_match(&d.disk_id, disk_id))
+                    .map(|d| d.is_ssd_like.unwrap_or(!d.removable))
+            })
+            .unwrap_or(false);
+
+        let mut raw =
+            self.open_raw_usb_verified(disk_id, allow_fixed_usb, expected_size, expected_serial)?;
+        let fd = raw.file.as_raw_fd();
+
+        // Enable `O_DIRECT` page-cache bypass on the block device FD when supported by the kernel
+        // and USB bridge; probe one 4096-byte aligned `pread` at `1 MiB` and fall back to
+        // `fdatasync` per 4K write if `O_DIRECT` returns `EINVAL`.
+        let orig_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if orig_flags >= 0
+            && unsafe { libc::fcntl(fd, libc::F_SETFL, orig_flags | libc::O_DIRECT) } == 0
+        {
+            let mut probe = crate::AlignedBlock4K::default();
+            let probe_rc = unsafe {
+                libc::pread(
+                    fd,
+                    probe.0.as_mut_ptr().cast::<libc::c_void>(),
+                    4096,
+                    1024 * 1024,
+                )
+            };
+            if probe_rc != 4096 {
+                unsafe {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, orig_flags);
+                }
+            }
+        }
+
+        let canonical_id = raw.disk_id.clone();
+        let size_bytes = raw.size_bytes;
+        let res = benchmark_4k_random_writes_on_device(
+            &mut raw.file,
+            size_bytes,
+            DEFAULT_TOGO_BENCHMARK_BUDGET,
+            &canonical_id,
+            is_ssd_candidate,
+            |f| f.sync_data(),
+        );
+        if orig_flags >= 0 {
+            unsafe {
+                let _ = libc::fcntl(fd, libc::F_SETFL, orig_flags);
+            }
+        }
+        let _ = raw.file.sync_all();
+        Ok(res?)
     }
 }
 
