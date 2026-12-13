@@ -74,10 +74,10 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
 - `gfl-adapter` 纯 Rust 生成标准 RFC 1952 gzip 封装的 SVR4 `newc` (`070701`) cpio 归档 `gfl/updates-safe.img`（及可选 `gfl/updates-wipe.img`），内含 `usr/share/anaconda/interactive-defaults.ks`。
 - Kickstart 内置 `%pre --log=/tmp/goforlinux-ks-pre.log` 并在正文头部引入 `%include /tmp/gfl-upstream-defaults.ks` 与 `%include /tmp/gfl-storage.ks`，无损保留上游 `liveimg`/`selinux` 等默认指令，并在全自动模式下执行相同的单内盘门禁守护。
 - **Chroot 感知的 NVIDIA + Secure Boot 三态决策与诚实桌面提醒（`gfl_secure_boot_state`）**：
-   - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `disabled`、`enabled` 或 `unknown`。
-   - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
-     - `disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
-     - `enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
+  - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `disabled`、`enabled` 或 `unknown`。
+  - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
+    - `disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
+    - `enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
 - `gfl_gaming` 在安装 `steam-devices` 手柄规则包前强制先确保 `gfl_rpmfusion` 就绪；代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 与 KWin VRR（可变刷新率）配置均幂等落盘。
 
 ## 4. 非阻塞首次开机收尾、游戏沙箱连通与预装辅助工具
