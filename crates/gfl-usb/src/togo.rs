@@ -621,73 +621,87 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     let mut entries_raw = vec![0u8; GPT_ENTRY_ARRAY_BYTES];
     entries_raw[..base_array_bytes].copy_from_slice(&base_entries_raw);
 
-    // Validate Partition 1 (EFI System Partition containing `/EFI/BOOT/BOOTX64.EFI`).
-    let p1_type = &entries_raw[0..16];
-    let esp_guid = gpt::guid_bytes(gpt::EFI_SYSTEM);
-    if p1_type != esp_guid {
-        return Err(UsbError::Layout(
-            "base Linux To Go Partition 1 is not an EFI System Partition (C12A7328-F81F-11D2-BA4B-00A0C93EC93B)"
-                .into(),
-        ));
+    // Discover contiguous leading base partitions (`2..=4`, e.g. `[ESP, GFLROOT]` or
+    // `bootc install to-disk`'s `[BIOS-Boot, ESP, GFLROOT]`), verify an EFI System Partition exists
+    // ahead of the trailing expandable Linux root partition, and verify remaining slots are free.
+    let mut base_part_count = 0usize;
+    for slot_idx in 0..GPT_NUM_ENTRIES {
+        let off = slot_idx * GPT_ENTRY_SIZE;
+        if entries_raw[off..off + 16] != [0u8; 16] {
+            if slot_idx != base_part_count {
+                return Err(UsbError::Layout(format!(
+                    "base Linux To Go image has non-contiguous GPT slot {} after empty slot",
+                    slot_idx + 1
+                )));
+            }
+            base_part_count += 1;
+        }
     }
-    let p1_first_lba = u64::from_le_bytes(entries_raw[32..40].try_into().unwrap());
-    let p1_last_lba = u64::from_le_bytes(entries_raw[40..48].try_into().unwrap());
-    if p1_first_lba < base_first_usable
-        || p1_first_lba > p1_last_lba
-        || p1_last_lba >= raw_image_lbas
-    {
-        return Err(UsbError::Layout(format!(
-            "base Linux To Go ESP LBA range ({p1_first_lba}..={p1_last_lba}) is out of bounds"
-        )));
-    }
-
-    // Validate Partition 2 (`GFLROOT`, expandable Linux root partition).
-    let p2_off = GPT_ENTRY_SIZE;
-    if entries_raw[p2_off..p2_off + 16] == [0u8; 16] {
+    if base_part_count < 2 {
         return Err(UsbError::Layout(
             "base Linux To Go image is missing Partition 2 (`GFLROOT` Linux root filesystem)"
                 .into(),
         ));
     }
+    if base_part_count > 4 {
+        return Err(UsbError::Layout(format!(
+            "base Linux To Go image unexpectedly defines {base_part_count} partitions (expected 2..=4 partitions)"
+        )));
+    }
+
+    let esp_guid = gpt::guid_bytes(gpt::EFI_SYSTEM);
+    let mut prev_last_lba: Option<u64> = None;
+    let mut esp_range: Option<(u64, u64)> = None;
+    for slot_idx in 0..base_part_count {
+        let off = slot_idx * GPT_ENTRY_SIZE;
+        let first_lba = u64::from_le_bytes(entries_raw[off + 32..off + 40].try_into().unwrap());
+        let last_lba = u64::from_le_bytes(entries_raw[off + 40..off + 48].try_into().unwrap());
+        let min_lba = prev_last_lba.map_or(base_first_usable, |prev| prev.saturating_add(1));
+        if first_lba < min_lba || first_lba > last_lba || last_lba >= raw_image_lbas {
+            return Err(UsbError::Layout(format!(
+                "base Linux To Go Partition {} LBA range ({first_lba}..={last_lba}) is out of bounds",
+                slot_idx + 1
+            )));
+        }
+        if slot_idx + 1 < base_part_count && entries_raw[off..off + 16] == esp_guid {
+            esp_range = Some((first_lba, last_lba));
+        }
+        prev_last_lba = Some(last_lba);
+    }
+
+    let Some((esp_first_lba, esp_last_lba)) = esp_range else {
+        return Err(UsbError::Layout(
+            "base Linux To Go Partition 1 is not an EFI System Partition (C12A7328-F81F-11D2-BA4B-00A0C93EC93B)"
+                .into(),
+        ));
+    };
+
+    // The trailing base partition (`GFLROOT`) is expanded across the middle of the USB SSD.
+    let root_idx = base_part_count - 1;
+    let p2_off = root_idx * GPT_ENTRY_SIZE;
     let p2_first_lba =
         u64::from_le_bytes(entries_raw[p2_off + 32..p2_off + 40].try_into().unwrap());
     let p2_old_last_lba =
         u64::from_le_bytes(entries_raw[p2_off + 40..p2_off + 48].try_into().unwrap());
-    if p2_first_lba <= p1_last_lba
-        || p2_first_lba > p2_old_last_lba
-        || p2_old_last_lba >= raw_image_lbas
-    {
-        return Err(UsbError::Layout(format!(
-            "base Linux To Go Partition 2 LBA range ({p2_first_lba}..={p2_old_last_lba}) is invalid"
-        )));
-    }
     if p2_old_last_lba >= gflseed_start_lba {
         return Err(UsbError::Layout(format!(
-            "target USB SSD has insufficient room after Partition 2 (ends at LBA {p2_old_last_lba}, GFLSEED starts at LBA {gflseed_start_lba})"
+            "target USB SSD has insufficient room after Partition {} (ends at LBA {p2_old_last_lba}, GFLSEED starts at LBA {gflseed_start_lba})",
+            root_idx + 1
         )));
     }
-    for slot_idx in 2..GPT_NUM_ENTRIES {
-        let off = slot_idx * GPT_ENTRY_SIZE;
-        if entries_raw[off..off + 16] != [0u8; 16] {
-            return Err(UsbError::Layout(format!(
-                "base Linux To Go image unexpectedly defines Partition {} (expected 2-partition golden image)",
-                slot_idx + 1
-            )));
-        }
-    }
 
-    // Mount Partition 1 read-only via `fatfs` to guarantee removable-media `/EFI/BOOT/BOOTX64.EFI`
-    // is present (zero host UEFI NVRAM modification required!).
+    // Mount the ESP read-only via `fatfs` to guarantee removable-media `/EFI/BOOT/BOOTX64.EFI`
+    // is present (no host UEFI NVRAM modification required).
     {
-        let p1_byte_off = p1_first_lba * LBA;
-        let p1_byte_len = (p1_last_lba - p1_first_lba + 1) * LBA;
+        let esp_byte_off = esp_first_lba * LBA;
+        let esp_byte_len = (esp_last_lba - esp_first_lba + 1) * LBA;
         let esp_fs = fatfs::FileSystem::new(
-            ReadOnlyFatSlice::new(&mut aligned, p1_byte_off, p1_byte_len),
+            ReadOnlyFatSlice::new(&mut aligned, esp_byte_off, esp_byte_len),
             fatfs::FsOptions::new(),
         )
         .map_err(|e| {
             UsbError::Layout(format!(
-                "base Linux To Go Partition 1 ESP is not a readable FAT filesystem: {e}"
+                "base Linux To Go ESP is not a readable FAT filesystem: {e}"
             ))
         })?;
         let mut loader = esp_fs
@@ -779,9 +793,10 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     let expanded_root_bytes = (p2_new_last_lba - p2_first_lba + 1) * LBA;
 
     let basic_data_guid = gpt::guid_bytes(gpt::BASIC_DATA);
+    let seed_slot = base_part_count;
     let seed_guid = derived_part_guid(&disk_guid, "gflseed");
     encode_gpt_entry(
-        &mut entries_raw[2 * GPT_ENTRY_SIZE..3 * GPT_ENTRY_SIZE],
+        &mut entries_raw[seed_slot * GPT_ENTRY_SIZE..(seed_slot + 1) * GPT_ENTRY_SIZE],
         &basic_data_guid,
         &seed_guid,
         gflseed_start_lba,
@@ -790,9 +805,10 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     );
 
     if let Some((c_start, c_last)) = gflcache_range {
+        let cache_slot = seed_slot + 1;
         let cache_guid = derived_part_guid(&disk_guid, "gflcache");
         encode_gpt_entry(
-            &mut entries_raw[3 * GPT_ENTRY_SIZE..4 * GPT_ENTRY_SIZE],
+            &mut entries_raw[cache_slot * GPT_ENTRY_SIZE..(cache_slot + 1) * GPT_ENTRY_SIZE],
             &basic_data_guid,
             &cache_guid,
             c_start,
@@ -1175,5 +1191,95 @@ mod tests {
         assert_eq!(ext_disk.partitions().len(), 4);
         assert_eq!(ext_disk.partitions()[&3].name, "GFLSEED");
         assert_eq!(ext_disk.partitions()[&4].name, "GFLCACHE");
+    }
+
+    #[test]
+    fn streams_three_partition_bootc_base_image_and_expands_trailing_root() {
+        let raw_bytes = 160 * MIB;
+        let total_lbas = raw_bytes / LBA;
+        let mut cur = io::Cursor::new(vec![0u8; raw_bytes as usize]);
+
+        // Simulate `bootc install to-disk` x86_64 layout:
+        //   p1: 1 MiB BIOS Boot (2048..=4095)
+        //   p2: 96 MiB FAT32 ESP (4096..=200703)
+        //   p3: Btrfs Root (200704..=total_lbas - 2049)
+        let p1 = gpt::GptPartition {
+            type_guid: "21686148-6449-6E6F-744E-656564454649",
+            name: "BIOS-BOOT".into(),
+            first_lba: 2048,
+            last_lba: 4095,
+        };
+        let p2 = gpt::GptPartition {
+            type_guid: gpt::EFI_SYSTEM,
+            name: "EFI-SYSTEM".into(),
+            first_lba: 4096,
+            last_lba: 4096 + (96 * MIB / LBA) - 1,
+        };
+        let p3 = gpt::GptPartition {
+            type_guid: gpt::LINUX_FILESYSTEM_DATA,
+            name: TOGO_ROOT_LABEL.into(),
+            first_lba: p2.last_lba + 1,
+            last_lba: total_lbas - 2048 - 1,
+        };
+        gpt::write_gpt(
+            &mut cur,
+            total_lbas,
+            &[p1, p2.clone(), p3.clone()],
+            "bootc-golden",
+        )
+        .unwrap();
+
+        {
+            let mut esp = Fat32Builder::new(
+                &mut cur,
+                p2.first_lba * LBA,
+                (p2.last_lba - p2.first_lba + 1) * LBA,
+                "GFLTOGOEFI",
+                "bootc-esp",
+            )
+            .unwrap();
+            esp.create_dir_all("EFI/BOOT").unwrap();
+            esp.write_file(
+                "EFI/BOOT/BOOTX64.EFI",
+                &mut &b"MZ\x90\x00_BOOTC_SHIM_X64"[..],
+                19,
+            )
+            .unwrap();
+            esp.finish().unwrap();
+        }
+
+        cur.seek(SeekFrom::Start(p3.first_lba * LBA + 64 * 1024))
+            .unwrap();
+        cur.write_all(b"_BHRfS_M_BOOTC_OSTREE_ROOT").unwrap();
+
+        let raw_img = cur.into_inner();
+        let zst_bytes = compress_to_vec(&raw_img[..], CompressionLevel::Fastest);
+        let ssd_bytes = 512 * MIB;
+        let mut ssd = SparseMemDisk::new(ssd_bytes);
+
+        let report = write_linux_togo_from_reader(
+            &mut ssd,
+            ssd_bytes,
+            4096,
+            &zst_bytes[..],
+            zst_bytes.len() as u64,
+            &[OverlayFile::text("gfl/togo/gfl.env", "GFL_TOGO='1'\n")],
+            ToGoWriteOptions {
+                min_target_bytes: 256 * MIB,
+                ..ToGoWriteOptions::default()
+            },
+            None,
+            &mut |_| {},
+        )
+        .expect("3-partition bootc To-Go image must stream and expand cleanly");
+
+        let parts = gpt::verify_gpt(&mut ssd, ssd_bytes).unwrap();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].name, "BIOS-BOOT");
+        assert_eq!(parts[1].name, "EFI-SYSTEM");
+        assert_eq!(parts[2].name, "GFLROOT");
+        assert_eq!(parts[2].byte_len(), report.expanded_root_bytes);
+        assert_eq!(parts[2].last_lba + 1, parts[3].first_lba);
+        assert_eq!(parts[3].name, "GFLSEED");
     }
 }

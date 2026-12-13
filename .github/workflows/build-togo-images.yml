@@ -4,9 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       distro:
-        description: "Distro ID to build (`ubuntu-26.04-lts-desktop`, `fedora-kde-45`, `bazzite-kde`, `bazzite-nvidia`, or `all`)"
+        description: "Distro ID to build (or `all` for all 4 editions)"
         required: true
+        type: choice
         default: "ubuntu-26.04-lts-desktop"
+        options:
+          - ubuntu-26.04-lts-desktop
+          - fedora-kde-45
+          - bazzite-kde
+          - bazzite-nvidia
+          - all
       publish_release:
         description: "Publish `.raw.zst` + `SHA256SUMS` to the `togo-images-v1` GitHub Release"
         required: false
@@ -25,49 +32,114 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        distro:
-          - ubuntu-26.04-lts-desktop
-          - fedora-kde-45
-          - bazzite-kde
-          - bazzite-nvidia
-    if: ${{ github.event.inputs.distro == 'all' || github.event.inputs.distro == matrix.distro }}
+        distro: >-
+          ${{
+            (github.event.inputs.distro == 'all' && fromJSON('["ubuntu-26.04-lts-desktop","fedora-kde-45","bazzite-kde","bazzite-nvidia"]')) ||
+            (github.event.inputs.distro == 'fedora-kde-45' && fromJSON('["fedora-kde-45"]')) ||
+            (github.event.inputs.distro == 'bazzite-kde' && fromJSON('["bazzite-kde"]')) ||
+            (github.event.inputs.distro == 'bazzite-nvidia' && fromJSON('["bazzite-nvidia"]')) ||
+            fromJSON('["ubuntu-26.04-lts-desktop"]')
+          }}
     steps:
       - uses: actions/checkout@v7
 
       - name: Free runner disk headroom & install image build tools
         run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+          df -h /
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            btrfs-progs debootstrap dosfstools gdisk parted podman zstd
+            btrfs-progs ca-certificates debootstrap dosfstools e2fsprogs \
+            gdisk parted podman shellcheck util-linux zstd
 
       - name: Lint reproducible builder script
         run: shellcheck scripts/build-togo-image.sh
 
       - name: Build reproducible `.raw.zst` portable SSD golden image
+        env:
+          TARGET_DISTRO: ${{ matrix.distro }}
         run: |
           chmod +x scripts/build-togo-image.sh
-          sudo ./scripts/build-togo-image.sh --distro "${{ matrix.distro }}" --out ./dist-togo
+          sudo ./scripts/build-togo-image.sh --distro "$TARGET_DISTRO" --out ./dist-togo
           ls -lh ./dist-togo
 
       - name: Attest SLSA build provenance for `.raw.zst` image
-        if: ${{ github.event.inputs.publish_release == 'true' }}
+        if: ${{ inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         continue-on-error: true
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: ./dist-togo/*.raw.zst
 
-      - name: Publish to `togo-images-v1` GitHub Release
-        if: ${{ github.event.inputs.publish_release == 'true' }}
+      - name: Upload `.raw.zst` & per-distro checksum to `togo-images-v1`
+        if: ${{ inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           TAG="togo-images-v1"
+          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off)."
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" ./dist-togo/*.raw.zst ./dist-togo/SHA256SUMS \
+            gh release create "$TAG" \
               --repo "$REPO" \
               --title "GoForLinux — Reproducible Linux To Go Golden Images (v1)" \
-              --notes "Transparently built, UEFI Secure Boot (`/EFI/BOOT/BOOTX64.EFI`) `.raw.zst` portable SSD workstation base images (`btrfs compress=zstd:1,noatime,ssd` + `zram` + `hostonly=no` + host-disk isolation)."
-          else
-            gh release upload "$TAG" ./dist-togo/*.raw.zst ./dist-togo/SHA256SUMS --repo "$REPO" --clobber
+              --notes "$NOTES" || true
           fi
+          gh release upload "$TAG" \
+            ./dist-togo/*.raw.zst \
+            ./dist-togo/*.raw.zst.sha256 \
+            --repo "$REPO" \
+            --clobber
+
+  finalize-togo-checksums:
+    name: Merge & Publish Unified `SHA256SUMS`
+    needs: [build-togo-golden]
+    if: ${{ inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Merge per-distro `.sha256` sidecars into `SHA256SUMS`
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="togo-images-v1"
+          WORK="$(mktemp -d)"
+          gh release download "$TAG" --repo "$REPO" --pattern "SHA256SUMS" --dir "$WORK" 2>/dev/null || true
+          gh release download "$TAG" --repo "$REPO" --pattern "*.raw.zst.sha256" --dir "$WORK"
+
+          python3 - "$WORK" << 'PY'
+          import pathlib, re, sys
+
+          work = pathlib.Path(sys.argv[1])
+          entries: dict[str, str] = {}
+
+          def ingest(text: str) -> None:
+              for line in text.splitlines():
+                  m = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?([^\s]+)\s*$", line)
+                  if m:
+                      digest, fname = m.group(1).lower(), pathlib.Path(m.group(2)).name
+                      if fname.endswith(".raw.zst"):
+                          entries[fname] = digest
+
+          existing = work / "SHA256SUMS"
+          if existing.is_file():
+              ingest(existing.read_text(encoding="utf-8"))
+
+          for sidecar in sorted(work.glob("*.raw.zst.sha256")):
+              ingest(sidecar.read_text(encoding="utf-8"))
+
+          if not entries:
+              sys.exit("No .raw.zst checksum entries found to publish")
+
+          merged = "".join(f"{digest}  {fname}\n" for fname, digest in sorted(entries.items()))
+          existing.write_text(merged, encoding="utf-8")
+          print(merged, end="")
+          PY
+
+          gh release upload "$TAG" "$WORK/SHA256SUMS" --repo "$REPO" --clobber
