@@ -7,6 +7,8 @@ import {
   Film,
   Gamepad2,
   GitBranch,
+  HardDrive,
+  Info,
   Keyboard,
   LayoutPanelTop,
   ShieldAlert,
@@ -28,6 +30,8 @@ function formatGiB(bytes: number): string {
 const SYSTEM_CRITICAL_ADVISORIES = new Set<AdvisoryCode>([
   "legacy_bios_detected",
   "intel_rst_vmd_active",
+  "low_system_ram",
+  "apple_silicon_target_pc_note",
 ]);
 
 function MiniDesktopWireframe({
@@ -100,11 +104,12 @@ function MiniDesktopWireframe({
 }
 
 export function PanelSystem() {
-  const { uiLang, t, catalog, hostPreflight } = useEnvironment();
+  const { isTauri, uiLang, t, catalog, hostPreflight } = useEnvironment();
   const {
     isBusy,
     distroId,
     setDistroId,
+    output,
     localization,
     experience,
     setExperience,
@@ -117,6 +122,7 @@ export function PanelSystem() {
     visibleFieldError,
   } = useIntentConfig();
 
+  const isToGoMode = isTauri && output.mode === "linux_to_go";
   const distros = catalog?.distros ?? [];
   const ubuntuDistro = distros.find((d) => d.family === "ubuntu");
   const bazziteNvidiaDistro = distros.find((d) => d.id === "bazzite-nvidia");
@@ -154,6 +160,21 @@ export function PanelSystem() {
           {t.step1.subtitle}
         </p>
       </div>
+
+      {/* Linux To Go Active Mode Clarification Banner */}
+      {isToGoMode && (
+        <div className="rounded-lg p-3 border bg-emerald-500/[0.07] border-emerald-500/35 text-xs flex items-start gap-2.5">
+          <HardDrive className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="space-y-0.5 min-w-0">
+            <div className="font-semibold text-emerald-200">
+              {t.flashExtras.linuxToGo.safetyBypassTitle}
+            </div>
+            <p className="text-zinc-300 leading-relaxed">
+              {t.flashExtras.linuxToGo.safetyBypassDesc}
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* 1-Click Starter Recipes Gallery */}
       <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
@@ -207,11 +228,12 @@ export function PanelSystem() {
         </div>
       </section>
 
-      {/* Critical Firmware/Storage Advisories */}
+      {/* Critical Firmware, Storage & Host Architecture Advisories */}
       {criticalAdvisories.length > 0 && (
         <div className="space-y-2">
           {criticalAdvisories.map((adv) => {
             const isBlocker = adv.severity === "blocker";
+            const isInfo = adv.severity === "info";
             const recommendedDistro = adv.recommended_distro_id
               ? distros.find((d) => d.id === adv.recommended_distro_id)
               : undefined;
@@ -234,15 +256,21 @@ export function PanelSystem() {
                 className={`rounded-lg p-3 border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
                   isBlocker
                     ? "bg-rose-500/[0.08] border-rose-500/35 text-rose-100"
-                    : "bg-amber-500/[0.07] border-amber-500/30 text-amber-100"
+                    : isInfo
+                      ? "bg-emerald-500/[0.06] border-emerald-500/30 text-emerald-100"
+                      : "bg-amber-500/[0.07] border-amber-500/30 text-amber-100"
                 }`}
               >
                 <div className="flex items-start gap-2.5">
-                  <AlertTriangle
-                    className={`w-4 h-4 shrink-0 mt-0.5 ${
-                      isBlocker ? "text-rose-400" : "text-amber-400"
-                    }`}
-                  />
+                  {isInfo ? (
+                    <Info className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                  ) : (
+                    <AlertTriangle
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        isBlocker ? "text-rose-400" : "text-amber-400"
+                      }`}
+                    />
+                  )}
                   <div className="space-y-0.5">
                     <div className="font-semibold text-zinc-100">{advTitle}</div>
                     <p className="text-xs text-zinc-300 leading-relaxed">
@@ -346,12 +374,21 @@ export function PanelSystem() {
               </div>
 
               <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 font-mono tabular-nums">
-                <span>
-                  {t.step1.isoSize}:{" "}
-                  <strong className="text-zinc-200 font-semibold">
-                    {formatGiB(d.iso.size_bytes)}
-                  </strong>
-                </span>
+                {isToGoMode && d.togo ? (
+                  <span>
+                    To-Go .raw.zst:{" "}
+                    <strong className="text-emerald-300 font-semibold">
+                      {formatGiB(d.togo.compressed_bytes)}
+                    </strong>
+                  </span>
+                ) : (
+                  <span>
+                    {t.step1.isoSize}:{" "}
+                    <strong className="text-zinc-200 font-semibold">
+                      {formatGiB(d.iso.size_bytes)}
+                    </strong>
+                  </span>
+                )}
                 <span>{d.arch.toUpperCase()}</span>
               </div>
             </button>
