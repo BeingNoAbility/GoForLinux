@@ -235,11 +235,6 @@ gfl_dualboot_tuning() {
 gfl_sync_gamemode_group() {
     if [ "${GFL_GAMING:-0}" = 1 ] && [ -z "${GFL_ROOT_PREFIX:-}" ] &&
         [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
-        getent group gamemode >/devnull 2>&1 && command -v usermod >/dev/null 2>&1; then
-        :
-    fi
-    if [ "${GFL_GAMING:-0}" = 1 ] && [ -z "${GFL_ROOT_PREFIX:-}" ] &&
-        [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] &&
         getent group gamemode >/dev/null 2>&1 && command -v usermod >/dev/null 2>&1; then
         if ! id -nG "$GFL_USERNAME" 2>/dev/null | tr ' ' '\n' | grep -qx 'gamemode'; then
             gfl_log "adding $GFL_USERNAME to gamemode group"
@@ -1219,7 +1214,7 @@ gfl_clone_dotfiles() {
         [[ "$repo" == *".."* ]] || [[ "$repo" =~ [[:space:]] ]]; then
         gfl_log "refusing unsafe dotfiles repository URL: $repo"
         return 1
-        fi
+    fi
 
     command -v git >/dev/null 2>&1 || {
         gfl_log "git binary not yet available for ~/dotfiles clone"

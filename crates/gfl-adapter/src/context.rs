@@ -1,8 +1,10 @@
 //! Distro-independent provisioning context: resolved mirrors and software, plus the
 //! files installed into the target system (`/usr/local/lib/goforlinux/...` and `/usr/local/bin/...`).
 
+use std::collections::BTreeMap;
+
 use gfl_schema::{
-    AppInstaller, DistroFamily, DistroSpec, ProxyMode, RegionProfile, RemoteCatalog,
+    AppInstaller, DistroFamily, DistroSpec, OutputMode, ProxyMode, RegionProfile, RemoteCatalog,
     ResolvedSoftware, UserIntent, region_tags,
 };
 
@@ -21,6 +23,8 @@ pub const DOCTOR_SH: &str = include_str!("../assets/gfl-doctor.sh");
 pub const NTFS_STEAM_SH: &str = include_str!("../assets/gfl-ntfs-steam-helper.sh");
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
 pub const FLATHUB_REPO: &str = include_str!("../assets/flathub.flatpakrepo");
+pub const TOGO_INIT_SH: &str = include_str!("../assets/gfl-togo-init.sh");
+pub const TOGO_EARLY_UNIT: &str = include_str!("../assets/gfl-togo-early.service");
 
 /// A file written into the installed system.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +64,10 @@ pub struct ProvisionContext {
     pub rpmfusion_mirrors: Vec<String>,
     pub flathub_mirrors: Vec<String>,
     pub software: ResolvedSoftware,
+    /// Host-side SHA-256 hashes computed when pre-downloading direct `.deb`/`.rpm` packages
+    /// into `GFLCACHE/direct/`, pinned into `0600 gfl.env` (`GFL_DIRECT_SHA256`) so the target
+    /// Linux installer verifies exact package integrity even when the catalog omits static hashes.
+    pub pinned_direct_shas: BTreeMap<String, String>,
 }
 
 /// Use the speed-tested chain if present, else the catalog's regional order; always make
@@ -117,7 +125,15 @@ impl ProvisionContext {
             rpmfusion_mirrors,
             flathub_mirrors,
             software,
+            pinned_direct_shas: BTreeMap::new(),
         })
+    }
+
+    /// Attach host-pinned SHA-256 digests (`app_id -> hex_sha256`) for `DirectDeb` / `DirectRpm`
+    /// packages staged into `GFLCACHE`.
+    pub fn with_pinned_direct_shas(mut self, pinned_direct_shas: BTreeMap<String, String>) -> Self {
+        self.pinned_direct_shas = pinned_direct_shas;
+        self
     }
 
     /// `true` when targeting an immutable OSTree / `bootc` distro (`fedora-atomic-v1`, e.g. Bazzite).
@@ -185,10 +201,23 @@ impl ProvisionContext {
         }
     }
 
+    /// Distro provisioning backend script `(filename, contents)`.
+    pub fn distro_script(&self) -> (&'static str, &'static str) {
+        if self.is_atomic() {
+            ("distro-fedora-atomic.sh", DISTRO_FEDORA_ATOMIC_SH)
+        } else {
+            match self.family {
+                DistroFamily::Ubuntu => ("distro-ubuntu.sh", DISTRO_UBUNTU_SH),
+                DistroFamily::Fedora => ("distro-fedora.sh", DISTRO_FEDORA_SH),
+            }
+        }
+    }
+
     /// `gfl.env`: the only file carrying user-specific values into the scripts.
     pub fn render_env(&self) -> String {
         let i = &self.intent;
         let x = &i.experience;
+        let is_togo = i.output.mode == OutputMode::LinuxToGo;
         let mut e = EnvFile::new(&format!(
             "GoForLinux provisioning values (generated; sourced by provision.sh).\n\
              distro: {} | region: {}",
@@ -215,7 +244,10 @@ impl ProvisionContext {
             .var("GFL_FEDORA_VERSION", &self.distro.version)
             .var("GFL_REGION", i.localization.region_profile.as_str())
             .var("GFL_USERNAME", &i.identity.username)
+            .var("GFL_DISPLAY_NAME", &i.identity.display_name)
+            .var("GFL_HOSTNAME", &i.identity.hostname)
             .var("GFL_LOCALE", &i.localization.locale)
+            .var("GFL_TIMEZONE", &i.localization.timezone)
             .var("GFL_KEYBOARD_LAYOUT", &i.localization.keyboard_layout)
             .var(
                 "GFL_KEYBOARD_VARIANT",
@@ -230,6 +262,7 @@ impl ProvisionContext {
             .flag("GFL_DEV_TOOLCHAIN", x.dev_toolchain)
             .var("GFL_CONTAINER_RUNTIME", x.container_runtime.as_str())
             .flag("GFL_ATOMIC", self.is_atomic())
+            .flag("GFL_TOGO", is_togo)
             .var(
                 "GFL_DOTFILES_REPO",
                 x.dotfiles_repo.as_deref().unwrap_or(""),
@@ -239,7 +272,7 @@ impl ProvisionContext {
             .flag("GFL_SSH_SERVER", i.identity.enable_ssh_server)
             .flag(
                 "GFL_DUALBOOT_SAFE",
-                i.target.safety_mode == gfl_schema::SafetyMode::InteractiveStorage,
+                !is_togo && i.target.safety_mode == gfl_schema::SafetyMode::InteractiveStorage,
             )
             // Fedora: keep MirrorManager metalinks for global users (excellent geo-routing +
             // metalink integrity); pin the tested chain where MirrorManager is unreliable.
@@ -270,7 +303,18 @@ impl ProvisionContext {
                 | AppInstaller::DirectRpm { url, sha256 } => {
                     ids.push(app.id.clone());
                     urls.push(url.clone());
-                    shas.push(sha256.clone().unwrap_or_default());
+                    let resolved_sha = sha256
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            self.pinned_direct_shas
+                                .get(&app.id)
+                                .map(String::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or_default()
+                        .to_string();
+                    shas.push(resolved_sha);
                 }
                 AppInstaller::Flatpak { .. } => {}
             }
@@ -310,14 +354,7 @@ impl ProvisionContext {
 
     /// Files written into the target system by every adapter.
     pub fn installed_files(&self) -> Vec<InstalledFile> {
-        let distro_sh = if self.is_atomic() {
-            ("distro-fedora-atomic.sh", DISTRO_FEDORA_ATOMIC_SH)
-        } else {
-            match self.family {
-                DistroFamily::Ubuntu => ("distro-ubuntu.sh", DISTRO_UBUNTU_SH),
-                DistroFamily::Fedora => ("distro-fedora.sh", DISTRO_FEDORA_SH),
-            }
-        };
+        let distro_sh = self.distro_script();
         let (receipt_html_path, receipt_desktop_path, receipt_desktop_body) = if self.is_atomic() {
             let html = "/usr/local/share/goforlinux/setup-receipt.html";
             (
