@@ -194,7 +194,7 @@ if [ -r "$mounts_file" ]; then
         ;;
     esac
   done <"$mounts_file"
-}
+fi
 for lbl in GOFORLINUX GFLBOOT GFLCACHE OEMDRV oemdrv CIDATA cidata VENTOY Ventoy VTOYEFI vtoyefi; do
   if [ -e "$by_label/$lbl" ] || [ -L "$by_label/$lbl" ]; then
     add_excluded_dev "$by_label/$lbl"

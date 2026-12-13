@@ -6,6 +6,59 @@
 
 use std::collections::BTreeMap;
 
+/// Strict 4-segment OSTree ref validator (`app/<id>/<arch>/<branch>` or
+/// `runtime/<id>/<arch>/<branch>`):
+/// - `1..=255` ASCII bytes total
+/// - Zero `..`, `/\`, `:`, or leading `.` on any segment
+/// - Non-empty segments composed exclusively of `[A-Za-z0-9_.-]`
+pub fn is_safe_ostree_ref(r: &str) -> bool {
+    if r.is_empty() || r.len() > 255 || r.contains("..") || r.contains('\\') || r.contains(':') {
+        return false;
+    }
+    let mut segs = r.split('/');
+    let (Some(kind), Some(id), Some(arch), Some(branch), None) = (
+        segs.next(),
+        segs.next(),
+        segs.next(),
+        segs.next(),
+        segs.next(),
+    ) else {
+        return false;
+    };
+    if !matches!(kind, "app" | "runtime") {
+        return false;
+    }
+    [kind, id, arch, branch].into_iter().all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('.')
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    })
+}
+
+/// Non-deployable auxiliary branches legitimately published in Flathub `summaries/<arch>.gz`
+/// (`appstream/<arch>`, `appstream2/<arch>`, `screenshots/<arch>`, `ostree-metadata`).
+/// These are skipped (never staged to disk), while any malformed or traversal ref fails closed.
+fn is_ignorable_flathub_aux_ref(r: &str) -> bool {
+    if r == "ostree-metadata" {
+        return true;
+    }
+    if r.is_empty() || r.len() > 255 || r.contains("..") || r.contains('\\') || r.contains(':') {
+        return false;
+    }
+    let mut segs = r.split('/');
+    let (Some(prefix), Some(arch), None) = (segs.next(), segs.next(), segs.next()) else {
+        return false;
+    };
+    matches!(prefix, "appstream" | "appstream2" | "screenshots")
+        && !arch.is_empty()
+        && !arch.starts_with('.')
+        && arch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Static field layout descriptor for a GVariant tuple/struct.
 #[derive(Debug, Clone, Copy)]
 pub struct FieldSpec {
@@ -222,6 +275,15 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
     for item in split_var_array(root[0], 8)? {
         let pair = split_tuple(item, &[FieldSpec::VAR_1, FieldSpec::VAR_8])?;
         let ref_name = decode_str(pair[0])?.to_string();
+        if !is_safe_ostree_ref(&ref_name) {
+            if is_ignorable_flathub_aux_ref(&ref_name) {
+                continue;
+            }
+            return Err(format!(
+                "unsafe or malformed OSTree ref `{ref_name}` in summary"
+            ));
+        }
+
         let info = split_tuple(
             pair[1],
             &[FieldSpec::U64, FieldSpec::VAR_1, FieldSpec::VAR_8],
@@ -245,7 +307,7 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
             )
             && let Ok(ini_str) = decode_str(xa_fields[2])
         {
-            required_runtime = extract_ini_runtime(ini_str);
+            required_runtime = extract_ini_runtime(ini_str)?;
             flatpak_metadata_ini = Some(ini_str.to_string());
         }
 
@@ -264,7 +326,7 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
     Ok(out)
 }
 
-fn extract_ini_runtime(ini: &str) -> Option<String> {
+fn extract_ini_runtime(ini: &str) -> Result<Option<String>, String> {
     let mut in_app_or_rt = false;
     for raw_line in ini.lines() {
         let line = raw_line.trim();
@@ -275,11 +337,18 @@ fn extract_ini_runtime(ini: &str) -> Option<String> {
         if in_app_or_rt && let Some(val) = line.strip_prefix("runtime=") {
             let clean = val.trim();
             if !clean.is_empty() {
-                return Some(clean.strip_prefix("runtime/").unwrap_or(clean).to_string());
+                let short = clean.strip_prefix("runtime/").unwrap_or(clean);
+                let full_ref = format!("runtime/{short}");
+                if !is_safe_ostree_ref(&full_ref) {
+                    return Err(format!(
+                        "unsafe OSTree runtime ref `{clean}` in xa.data metadata"
+                    ));
+                }
+                return Ok(Some(short.to_string()));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 /// Encode a 32-byte OSTree SHA-256 digest into OSTree's modified Base64 delta directory key
@@ -451,4 +520,196 @@ pub fn parse_delta_superblock(buf: &[u8]) -> Result<ParsedDeltaSuperblock, Strin
         parts,
         fallbacks,
     })
+}
+
+#[cfg(test)]
+pub(crate) mod test_helpers {
+    use super::*;
+
+    fn write_offset(out: &mut Vec<u8>, val: usize, width: usize) {
+        match width {
+            1 => out.push(val as u8),
+            2 => out.extend_from_slice(&(val as u16).to_le_bytes()),
+            4 => out.extend_from_slice(&(val as u32).to_le_bytes()),
+            8 => out.extend_from_slice(&(val as u64).to_le_bytes()),
+            _ => unreachable!(),
+        }
+    }
+
+    pub fn gv_str(s: &str) -> Vec<u8> {
+        let mut b = s.as_bytes().to_vec();
+        b.push(0);
+        b
+    }
+
+    pub fn gv_variant(val: &[u8], sig: &str) -> Vec<u8> {
+        let mut b = val.to_vec();
+        b.push(0);
+        b.extend_from_slice(sig.as_bytes());
+        b
+    }
+
+    pub fn gv_tuple(fields: &[(&[u8], FieldSpec)]) -> Vec<u8> {
+        let non_last_vars = if fields.is_empty() {
+            0
+        } else {
+            fields[..fields.len() - 1]
+                .iter()
+                .filter(|(_, s)| s.fixed_size.is_none())
+                .count()
+        };
+        let mut body = Vec::new();
+        let mut ends = Vec::new();
+        for (idx, (bytes, spec)) in fields.iter().enumerate() {
+            let aligned = align_up(body.len(), spec.align).unwrap();
+            body.resize(aligned, 0);
+            body.extend_from_slice(bytes);
+            if spec.fixed_size.is_none() && idx + 1 < fields.len() {
+                ends.push(body.len());
+            }
+        }
+        if non_last_vars == 0 {
+            return body;
+        }
+        let mut w = 1usize;
+        loop {
+            let total = body.len() + non_last_vars * w;
+            let needed = offset_width(total);
+            if needed <= w {
+                break;
+            }
+            w = needed;
+        }
+        let mut out = body;
+        for &end in ends.iter().rev() {
+            write_offset(&mut out, end, w);
+        }
+        out
+    }
+
+    pub fn gv_var_array(items: &[Vec<u8>], elem_align: usize) -> Vec<u8> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut body = Vec::new();
+        let mut ends = Vec::with_capacity(items.len());
+        for item in items {
+            let aligned = align_up(body.len(), elem_align).unwrap();
+            body.resize(aligned, 0);
+            body.extend_from_slice(item);
+            ends.push(body.len());
+        }
+        let mut w = 1usize;
+        loop {
+            let total = body.len() + items.len() * w;
+            let needed = offset_width(total);
+            if needed <= w {
+                break;
+            }
+            w = needed;
+        }
+        let mut out = body;
+        for end in ends {
+            write_offset(&mut out, end, w);
+        }
+        out
+    }
+
+    /// Encode a synthetic uncompressed GVariant arch summary `(a(s(taya{sv}))a{sv})`.
+    pub fn build_synthetic_arch_summary(entries: &[(&str, [u8; 32], Option<&str>)]) -> Vec<u8> {
+        let mut encoded_entries = Vec::new();
+        for (ref_name, csum, ini_opt) in entries {
+            let asv = if let Some(ini) = ini_opt {
+                let ini_s = gv_str(ini);
+                let xa_tuple = gv_tuple(&[
+                    (&0u64.to_le_bytes(), FieldSpec::U64),
+                    (&0u64.to_le_bytes(), FieldSpec::U64),
+                    (&ini_s, FieldSpec::VAR_1),
+                ]);
+                let xa_v = gv_variant(&xa_tuple, "(tts)");
+                let key_s = gv_str("xa.data");
+                let kv = gv_tuple(&[(&key_s, FieldSpec::VAR_1), (&xa_v, FieldSpec::VAR_8)]);
+                gv_var_array(&[kv], 8)
+            } else {
+                Vec::new()
+            };
+            let info = gv_tuple(&[
+                (&1024u64.to_le_bytes(), FieldSpec::U64),
+                (csum.as_slice(), FieldSpec::VAR_1),
+                (&asv, FieldSpec::VAR_8),
+            ]);
+            let ref_s = gv_str(ref_name);
+            let pair = gv_tuple(&[(&ref_s, FieldSpec::VAR_1), (&info, FieldSpec::VAR_8)]);
+            encoded_entries.push(pair);
+        }
+        let arr = gv_var_array(&encoded_entries, 8);
+        gv_tuple(&[(&arr, FieldSpec::VAR_8), (&[], FieldSpec::VAR_8)])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_helpers::build_synthetic_arch_summary;
+    use super::*;
+
+    #[test]
+    fn validates_safe_ostree_refs_and_blocks_traversal() {
+        for good in [
+            "app/org.videolan.VLC/x86_64/stable",
+            "runtime/org.freedesktop.Platform/x86_64/24.08",
+            "runtime/org.freedesktop.Platform.GL.default/x86_64/24.08-extra",
+            "app/io.github.foo_bar-1/aarch64/beta",
+        ] {
+            assert!(is_safe_ostree_ref(good), "expected valid ref: {good}");
+        }
+
+        for bad in [
+            "",
+            "app/org.evil.App/x86_64/../../../../tmp/pwn",
+            "app/org.evil.App/x86_64/..",
+            "app/.hidden/x86_64/stable",
+            "app/org..evil/x86_64/stable",
+            "app/org.evil\\App/x86_64/stable",
+            "app/C:evil/x86_64/stable",
+            "/app/org.videolan.VLC/x86_64/stable",
+            "app/org.videolan.VLC/x86_64/stable/",
+            "app/org.videolan.VLC/x86_64",
+            "other/org.videolan.VLC/x86_64/stable",
+            &format!("app/{}/x86_64/stable", "a".repeat(250)),
+        ] {
+            assert!(!is_safe_ostree_ref(bad), "expected rejected ref: {bad}");
+        }
+    }
+
+    #[test]
+    fn parse_arch_summary_rejects_path_traversal_in_ref_name_and_xa_runtime() {
+        let evil_ref_buf = build_synthetic_arch_summary(&[(
+            "app/org.evil.App/x86_64/../../../../tmp/pwn",
+            [0x11; 32],
+            None,
+        )]);
+        let err = parse_arch_summary(&evil_ref_buf).unwrap_err();
+        assert!(err.contains("unsafe"), "{err}");
+
+        let evil_rt_buf = build_synthetic_arch_summary(&[(
+            "app/org.videolan.VLC/x86_64/stable",
+            [0x22; 32],
+            Some("[Application]\nruntime=org.evil.Platform/x86_64/../../../../tmp/pwn\n"),
+        )]);
+        let err_rt = parse_arch_summary(&evil_rt_buf).unwrap_err();
+        assert!(err_rt.contains("unsafe"), "{err_rt}");
+
+        // Benign Flathub auxiliary ref (`appstream2/x86_64`) is ignored while valid app ref parses.
+        let valid_with_aux = build_synthetic_arch_summary(&[
+            ("appstream2/x86_64", [0x33; 32], None),
+            (
+                "app/org.videolan.VLC/x86_64/stable",
+                [0x44; 32],
+                Some("[Application]\nruntime=org.freedesktop.Platform/x86_64/24.08\n"),
+            ),
+        ]);
+        let parsed = parse_arch_summary(&valid_with_aux).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed.contains_key("app/org.videolan.VLC/x86_64/stable"));
+    }
 }
