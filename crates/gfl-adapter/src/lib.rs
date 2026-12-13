@@ -2,7 +2,8 @@
 //!
 //! Translates a validated [`UserIntent`] into a distro-agnostic [`GeneratedPayload`]:
 //! unattended-install manifests (Subiquity autoinstall / Anaconda Kickstart), an
-//! English GRUB menu description, and the shared two-stage provisioning scripts.
+//! English GRUB menu description, shared two-stage provisioning scripts, and
+//! **Linux To Go** (`GFLSEED`) portable SSD workstation first-boot seeds.
 //!
 //! Architecture:
 //! - **Static scripts** (`assets/*.sh`) contain all logic and are checked with `bash -n`.
@@ -16,7 +17,10 @@ pub mod grub;
 pub mod nm;
 pub mod receipt;
 pub mod shell;
+pub mod togo;
 pub mod ubuntu;
+
+use std::collections::BTreeMap;
 
 use gfl_schema::{
     CatalogLookupError, DistroSpec, GeneratedPayload, RemoteCatalog, UserIntent, ValidationError,
@@ -24,6 +28,7 @@ use gfl_schema::{
 use thiserror::Error;
 
 pub use context::{InstalledFile, ProvisionContext};
+pub use togo::generate_togo_seed_files;
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -46,6 +51,16 @@ pub trait DistroAdapter: Send + Sync {
         intent: &UserIntent,
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
+    ) -> Result<GeneratedPayload, AdapterError> {
+        self.generate_with_pinned_hashes(intent, distro, catalog, &BTreeMap::new())
+    }
+
+    fn generate_with_pinned_hashes(
+        &self,
+        intent: &UserIntent,
+        distro: &DistroSpec,
+        catalog: &RemoteCatalog,
+        pinned_direct_shas: &BTreeMap<String, String>,
     ) -> Result<GeneratedPayload, AdapterError>;
 }
 
@@ -70,7 +85,22 @@ pub fn generate_payload(
     intent: &UserIntent,
     catalog: &RemoteCatalog,
 ) -> Result<GeneratedPayload, AdapterError> {
+    generate_payload_with_pinned_hashes(intent, catalog, &BTreeMap::new())
+}
+
+/// Validate the intent, look up the distro, and run its adapter with host-pinned SHA-256 digests
+/// (`app_id -> hex_sha256`) for pre-downloaded `DirectDeb` / `DirectRpm` packages.
+pub fn generate_payload_with_pinned_hashes(
+    intent: &UserIntent,
+    catalog: &RemoteCatalog,
+    pinned_direct_shas: &BTreeMap<String, String>,
+) -> Result<GeneratedPayload, AdapterError> {
     intent.validate().map_err(AdapterError::Invalid)?;
     let distro = catalog.distro(&intent.target.distro_id)?;
-    adapter_for(&distro.adapter)?.generate(intent, distro, catalog)
+    adapter_for(&distro.adapter)?.generate_with_pinned_hashes(
+        intent,
+        distro,
+        catalog,
+        pinned_direct_shas,
+    )
 }

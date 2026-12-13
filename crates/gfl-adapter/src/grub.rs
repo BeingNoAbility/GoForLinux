@@ -321,15 +321,20 @@ pub fn render_grub_cfg(
             BootEntryKind::TryLive => "gfl-try-live",
             BootEntryKind::FullWipe => "gfl-full-wipe",
         };
-        let mut args: Vec<String> = pre.iter().map(|a| grub_quote(a)).collect();
+        let entry_kernel = e.kernel_override.as_deref().unwrap_or(&kernel);
+        let entry_pre = e.base_args_override.as_deref().unwrap_or(&pre);
+        let mut args: Vec<String> = entry_pre.iter().map(|a| grub_quote(a)).collect();
         args.extend(e.extra_args.iter().map(|a| grub_quote(a)));
         if menu.uses_triple_dash {
             args.push("---".into());
             args.extend(post.iter().map(|a| grub_quote(a)));
         }
-        let mut linux_line = vec![linux_cmd.clone(), grub_quote(&kernel)];
+        let mut linux_line = vec![linux_cmd.clone(), grub_quote(entry_kernel)];
         linux_line.extend(args);
-        let quoted_initrds: Vec<String> = initrds.iter().map(|p| grub_quote(p)).collect();
+        let quoted_initrds: Vec<String> = match &e.initrd_override {
+            Some(ov) => vec![grub_quote(ov)],
+            None => initrds.iter().map(|p| grub_quote(p)).collect(),
+        };
         s.push_str(&format!(
             "menuentry \"{}\" --id {id}-{i} {{\n",
             grub_title(&e.title)
@@ -366,6 +371,16 @@ menuentry \"Ubuntu (safe graphics)\" {\n\tset gfxpayload=keep\n\tlinux\t/casper/
 search --no-floppy --set=root -l 'Fedora-KDE-Live-45'\n\
 menuentry 'Start Fedora-KDE-Live 45' --class fedora {\n\tlinux /images/pxeboot/vmlinuz 'root=live:CDLABEL=Fedora-KDE-Live-45' rd.live.image quiet rhgb\n\tinitrd /images/pxeboot/initrd.img\n}\n\
 menuentry 'Test this media & start Fedora-KDE-Live 45' --class fedora {\n\tlinux /images/pxeboot/vmlinuz root=live:CDLABEL=Fedora-KDE-Live-45 rd.live.image rd.live.check quiet\n\tinitrd /images/pxeboot/initrd.img\n}\n";
+
+    const MULTI_KERNEL_LIVE_CFG: &str = "loadfont $prefix/fonts/unicode.pf2\n\
+menuentry \"Custom Linux Live (kernel 6.12.27-amd64)\" {\n\
+\tlinux /live/vmlinuz-6.12.27-amd64 boot=live components quiet splash\n\
+\tinitrd /live/initrd.img-6.12.27-amd64\n\
+}\n\
+menuentry \"Dedicated Installer Kernel\" {\n\
+\tlinux /installer/vmlinuz append video=vesa:ywrap,mtrr vga=788 quiet\n\
+\tinitrd /installer/initrd.gz\n\
+}\n";
 
     fn menu(triple: bool, entries: Vec<BootEntry>) -> BootMenu {
         BootMenu {
@@ -439,6 +454,9 @@ menuentry 'Real Entry' {
                 kind: BootEntryKind::SafeInstall,
                 title: "GoForLinux: Safe".into(),
                 extra_args: vec!["autoinstall".into(), "ds=nocloud;s=/cdrom/gfl/seed/".into()],
+                kernel_override: None,
+                initrd_override: None,
+                base_args_override: None,
             }],
         );
         let cfg = render_grub_cfg(&m, Some(UBUNTU_CFG), None);
@@ -465,6 +483,9 @@ menuentry 'Real Entry' {
                 extra_args: vec![
                     "inst.updates=file:///run/initramfs/live/gfl/updates-safe.img".into(),
                 ],
+                kernel_override: None,
+                initrd_override: None,
+                base_args_override: None,
             }],
         );
         let cfg = render_grub_cfg(&m, Some(FEDORA_CFG), Some("Fedora-KDE-Live-45"));
@@ -483,6 +504,88 @@ menuentry 'Real Entry' {
             "closing single quote in submenu must not be eaten:\n{cfg}"
         );
         assert!(cfg.contains("-l 'GOFORLINUX'"));
+    }
+
+    #[test]
+    fn live_entry0_coexists_with_per_entry_installer_kernel_overrides() {
+        let m = BootMenu {
+            grub_cfg_paths: vec!["boot/grub/grub.cfg".into(), "EFI/boot/grub.cfg".into()],
+            timeout_secs: 15,
+            default_kernel: "/live/vmlinuz".into(),
+            default_initrd: "/live/initrd.img".into(),
+            default_base_args: vec![
+                "boot=live".into(),
+                "components".into(),
+                "quiet".into(),
+                "splash".into(),
+            ],
+            default_post_args: vec![],
+            uses_triple_dash: false,
+            entries: vec![
+                BootEntry {
+                    kind: BootEntryKind::SafeInstall,
+                    title: "GoForLinux: Safe Preconfigured Install (Confirm Disk Only)".into(),
+                    extra_args: vec!["auto=true".into(), "gfl.profile=safe".into()],
+                    kernel_override: Some("/installer/vmlinuz".into()),
+                    initrd_override: Some("/installer/initrd.gz".into()),
+                    base_args_override: Some(vec!["vga=788".into(), "quiet".into()]),
+                },
+                BootEntry::standard(
+                    BootEntryKind::TryLive,
+                    "Try Live Desktop (No Changes to This PC)",
+                    vec![],
+                ),
+                BootEntry {
+                    kind: BootEntryKind::FullWipe,
+                    title: "GoForLinux: Full Unattended Install (ERASES ENTIRE DISK)".into(),
+                    extra_args: vec!["auto=true".into(), "gfl.profile=wipe".into()],
+                    kernel_override: Some("/installer/vmlinuz".into()),
+                    initrd_override: Some("/installer/initrd.gz".into()),
+                    base_args_override: Some(vec!["vga=788".into(), "quiet".into()]),
+                },
+            ],
+        };
+
+        let cfg = render_grub_cfg(
+            &m,
+            Some(MULTI_KERNEL_LIVE_CFG),
+            Some("custom-live 1.0 amd64"),
+        );
+        assert!(
+            cfg.contains(
+                "linux /installer/vmlinuz vga=788 quiet auto=true gfl.profile=safe\n    initrd /installer/initrd.gz"
+            ),
+            "SafeInstall must use /installer overrides without live args:\n{cfg}"
+        );
+        assert!(
+            cfg.contains(
+                "linux /live/vmlinuz-6.12.27-amd64 boot=live components quiet splash\n    initrd /live/initrd.img-6.12.27-amd64"
+            ),
+            "TryLive must inherit parsed entry-0 /live/vmlinuz-6.12.27-amd64:\n{cfg}"
+        );
+        assert!(
+            cfg.contains(
+                "linux /installer/vmlinuz vga=788 quiet auto=true gfl.profile=wipe\n    initrd /installer/initrd.gz"
+            ),
+            "FullWipe must use /installer overrides:\n{cfg}"
+        );
+        assert!(
+            !cfg.contains("/installer/vmlinuz boot=live"),
+            "boot=live must never leak into overridden installer entries:\n{cfg}"
+        );
+
+        // Fallback without original grub.cfg also respects overrides and defaults cleanly.
+        let fallback_cfg = render_grub_cfg(&m, None, None);
+        assert!(
+            fallback_cfg.contains("linux /installer/vmlinuz vga=788 quiet auto=true"),
+            "{fallback_cfg}"
+        );
+        assert!(
+            fallback_cfg.contains(
+                "linux /live/vmlinuz boot=live components quiet splash\n    initrd /live/initrd.img"
+            ),
+            "{fallback_cfg}"
+        );
     }
 
     #[test]
@@ -505,6 +608,9 @@ menuentry 'Real Entry' {
                 kind: BootEntryKind::TryLive,
                 title: "Try".into(),
                 extra_args: vec![],
+                kernel_override: None,
+                initrd_override: None,
+                base_args_override: None,
             }],
         );
         let cfg = render_grub_cfg(&m, None, None);
