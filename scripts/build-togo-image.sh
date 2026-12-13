@@ -1,27 +1,27 @@
 #!/usr/bin/env bash
 # GoForLinux Reproducible `.raw.zst` Linux To Go Golden Portable SSD Image Builder
 #
-# Builds a clean, hardware-agnostic, UEFI Secure Boot-compatible GPT disk image:
-#   - Partition 1 (256 MiB, FAT32 ESP, label `GFLTOGOEFI`):
+# Builds a hardware-agnostic, UEFI Secure Boot-compatible GPT disk image:
+#   - FAT32 EFI System Partition (`GFLTOGOEFI`):
 #       Standard removable fallback path `/EFI/BOOT/BOOTX64.EFI` (Microsoft-signed shim) +
-#       signed `grubx64.efi` — ZERO host motherboard NVRAM modifications.
-#   - Partition 2 (Btrfs rootfs, label `GFLROOT`, mounted with `compress=zstd:1,noatime,ssd`):
+#       signed `grubx64.efi` (no host motherboard NVRAM modifications).
+#   - Btrfs root filesystem (`GFLROOT`, mounted with `compress=zstd:1,noatime,ssd`):
 #       Pre-installed upstream Ubuntu 26.04 LTS / Fedora KDE 45 / Bazzite Atomic desktop with:
 #         * `gfl-togo-early.service` + `/usr/local/lib/goforlinux/gfl-togo-init.sh`
-#           (first-boot 3s online rootfs expansion + `GFLSEED` account/Wi-Fi/SSH import +
-#            `GFLCACHE` local USB 3.2 app sideloading + cryptographic `GFLSEED` secret wipe)
-#         * Flash wear protection: pure-RAM `zram`, zero disk swap, `journald` 64M cap
+#           (first-boot online rootfs expansion + `GFLSEED` account/Wi-Fi/SSH import +
+#            `GFLCACHE` local USB 3.2 app sideloading + `GFLSEED` wipe)
+#         * Flash wear tuning: RAM-backed `zram`, disk swap disabled, `journald` 64M cap
 #         * Cross-PC roaming: universal initramfs (`hostonly="no"` / `MODULES=most`),
-#           zero static `/etc/X11/xorg.conf`, host internal disks `UDISKS_AUTO=0`, hibernation off.
+#           no static `/etc/X11/xorg.conf`, internal non-USB disks `UDISKS_AUTO=0`, hibernation off.
 #
-# Usage (requires Linux root/loopback in GitHub Actions `ubuntu-latest` or local builder):
+# Usage (requires Linux root/loopback in GitHub Actions `ubuntu-latest` or local Linux builder):
 #   sudo ./scripts/build-togo-image.sh --distro ubuntu-26.04-lts-desktop --out ./dist-togo
 
 set -euo pipefail
 
 DISTRO_ID=""
 OUT_DIR="./dist-togo"
-RAW_SIZE_GIB="14"
+RAW_SIZE_GIB="22"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -34,7 +34,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --size-gib)
-            RAW_SIZE_GIB="${2:-14}"
+            RAW_SIZE_GIB="${2:-22}"
             shift 2
             ;;
         *)
@@ -58,6 +58,7 @@ fi
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ASSETS_DIR="$REPO_ROOT/crates/gfl-adapter/assets"
 mkdir -p "$OUT_DIR"
+OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd)"
 
 case "$DISTRO_ID" in
     ubuntu-26.04-lts-desktop)
@@ -84,94 +85,92 @@ case "$DISTRO_ID" in
         ;;
 esac
 
-RAW_PATH="$OUT_DIR/$OUT_NAME"
+RAW_PATH="$OUT_DIR_ABS/$OUT_NAME"
 ZST_PATH="${RAW_PATH}.zst"
 WORK_MNT="$(mktemp -d /tmp/gfl-togo-mnt.XXXXXX)"
+ESP_MNT="$(mktemp -d /tmp/gfl-togo-esp.XXXXXX)"
 LOOP_DEV=""
 
 cleanup() {
     set +e
-    if mountpoint -q "$WORK_MNT/boot/efi" 2>/dev/null; then
-        umount -R "$WORK_MNT/boot/efi"
+    rm -f "$WORK_MNT/usr/sbin/policy-rc.d" 2>/dev/null || true
+    if mountpoint -q "$ESP_MNT" 2>/dev/null; then
+        umount -R "$ESP_MNT" 2>/dev/null || true
     fi
+    for sub in dev/pts dev proc sys boot/efi; do
+        if mountpoint -q "$WORK_MNT/$sub" 2>/dev/null; then
+            umount -R "$WORK_MNT/$sub" 2>/dev/null || true
+        fi
+    done
     if mountpoint -q "$WORK_MNT" 2>/dev/null; then
-        umount -R "$WORK_MNT"
+        umount -R "$WORK_MNT" 2>/dev/null || true
     fi
     if [ -n "$LOOP_DEV" ]; then
         losetup -d "$LOOP_DEV" 2>/dev/null || true
     fi
-    rmdir "$WORK_MNT" 2>/dev/null || true
+    rmdir "$ESP_MNT" "$WORK_MNT" 2>/dev/null || true
 }
 trap cleanup EXIT
 
-echo "[gfl-togo] Allocating ${RAW_SIZE_GIB} GiB sparse GPT image at $RAW_PATH..."
-truncate -s "${RAW_SIZE_GIB}G" "$RAW_PATH"
-sgdisk --clear \
-    --new=1:2048:+256M --typecode=1:EF00 --change-name=1:GFLTOGOEFI \
-    --new=2:0:0        --typecode=2:8304 --change-name=2:GFLROOT \
-    "$RAW_PATH"
-
-LOOP_DEV="$(losetup --find --partscan --show "$RAW_PATH")"
-ESP_PART="${LOOP_DEV}p1"
-ROOT_PART="${LOOP_DEV}p2"
-
-mkfs.vfat -F 32 -n GFLTOGOEFI "$ESP_PART"
-mkfs.btrfs -f -L GFLROOT "$ROOT_PART"
-
-mount -o compress=zstd:1,noatime,ssd "$ROOT_PART" "$WORK_MNT"
-mkdir -p "$WORK_MNT/boot/efi"
-mount "$ESP_PART" "$WORK_MNT/boot/efi"
-
 install_gfl_togo_hooks() {
-    local root=$1
-    install -d -m 0755 "$root/usr/local/lib/goforlinux" "$root/usr/local/bin" "$root/etc/systemd/system"
-    install -m 0755 "$ASSETS_DIR/lib.sh" "$root/usr/local/lib/goforlinux/lib.sh"
-    install -m 0755 "$ASSETS_DIR/provision.sh" "$root/usr/local/lib/goforlinux/provision.sh"
-    install -m 0755 "$ASSETS_DIR/distro-ubuntu.sh" "$root/usr/local/lib/goforlinux/distro-ubuntu.sh"
-    install -m 0755 "$ASSETS_DIR/distro-fedora.sh" "$root/usr/local/lib/goforlinux/distro-fedora.sh"
-    install -m 0755 "$ASSETS_DIR/distro-fedora-atomic.sh" "$root/usr/local/lib/goforlinux/distro-fedora-atomic.sh"
-    install -m 0755 "$ASSETS_DIR/gfl-togo-init.sh" "$root/usr/local/lib/goforlinux/gfl-togo-init.sh"
-    install -m 0755 "$ASSETS_DIR/gfl-doctor.sh" "$root/usr/local/bin/gfl-doctor"
-    install -m 0755 "$ASSETS_DIR/gfl-ntfs-steam-helper.sh" "$root/usr/local/bin/gfl-ntfs-steam-helper"
-    install -m 0644 "$ASSETS_DIR/gfl-togo-early.service" "$root/etc/systemd/system/gfl-togo-early.service"
-    install -m 0644 "$ASSETS_DIR/gfl-firstboot.service" "$root/etc/systemd/system/gfl-firstboot.service"
+    local etc_root=$1
+    local usrlocal_root=${2:-"$1/usr/local"}
+    local write_fstab=${3:-1}
 
-    mkdir -p "$root/etc/systemd/system/sysinit.target.wants" \
-             "$root/etc/systemd/system/multi-user.target.wants"
+    install -d -m 0755 \
+        "$usrlocal_root/lib/goforlinux" \
+        "$usrlocal_root/bin" \
+        "$etc_root/etc/systemd/system"
+    install -m 0755 "$ASSETS_DIR/lib.sh" "$usrlocal_root/lib/goforlinux/lib.sh"
+    install -m 0755 "$ASSETS_DIR/provision.sh" "$usrlocal_root/lib/goforlinux/provision.sh"
+    install -m 0755 "$ASSETS_DIR/distro-ubuntu.sh" "$usrlocal_root/lib/goforlinux/distro-ubuntu.sh"
+    install -m 0755 "$ASSETS_DIR/distro-fedora.sh" "$usrlocal_root/lib/goforlinux/distro-fedora.sh"
+    install -m 0755 "$ASSETS_DIR/distro-fedora-atomic.sh" "$usrlocal_root/lib/goforlinux/distro-fedora-atomic.sh"
+    install -m 0755 "$ASSETS_DIR/gfl-togo-init.sh" "$usrlocal_root/lib/goforlinux/gfl-togo-init.sh"
+    install -m 0755 "$ASSETS_DIR/gfl-doctor.sh" "$usrlocal_root/bin/gfl-doctor"
+    install -m 0755 "$ASSETS_DIR/gfl-ntfs-steam-helper.sh" "$usrlocal_root/bin/gfl-ntfs-steam-helper"
+    install -m 0644 "$ASSETS_DIR/gfl-togo-early.service" "$etc_root/etc/systemd/system/gfl-togo-early.service"
+    install -m 0644 "$ASSETS_DIR/gfl-firstboot.service" "$etc_root/etc/systemd/system/gfl-firstboot.service"
+
+    mkdir -p "$etc_root/etc/systemd/system/sysinit.target.wants" \
+             "$etc_root/etc/systemd/system/multi-user.target.wants"
     ln -sfn /etc/systemd/system/gfl-togo-early.service \
-        "$root/etc/systemd/system/multi-user.target.wants/gfl-togo-early.service"
+        "$etc_root/etc/systemd/system/multi-user.target.wants/gfl-togo-early.service"
 
-    # Iron Law 1: Flash wear protection (Btrfs zstd:1 + noatime + ssd, pure-RAM zram, journald cap)
-    cat > "$root/etc/fstab" << 'EOF'
+    if [ "$write_fstab" = "1" ]; then
+        cat > "$etc_root/etc/fstab" << 'EOF'
 LABEL=GFLROOT    /          btrfs  defaults,compress=zstd:1,noatime,ssd  0 0
 LABEL=GFLTOGOEFI /boot/efi  vfat   umask=0077,shortname=winnt            0 2
 EOF
-    install -d -m 0755 "$root/etc/systemd/journald.conf.d"
-    cat > "$root/etc/systemd/journald.conf.d/90-gfl-togo.conf" << 'EOF'
+    fi
+
+    install -d -m 0755 "$etc_root/etc/systemd/journald.conf.d"
+    cat > "$etc_root/etc/systemd/journald.conf.d/90-gfl-togo.conf" << 'EOF'
 [Journal]
 SystemMaxUse=64M
 RuntimeMaxUse=32M
+SystemMaxFileSize=16M
 EOF
-    cat > "$root/etc/systemd/zram-generator.conf" << 'EOF'
+    cat > "$etc_root/etc/systemd/zram-generator.conf" << 'EOF'
 [zram0]
 zram-size = min(ram / 2, 8192)
 compression-algorithm = zstd
+swap-priority = 100
 EOF
 
-    # Iron Law 4: Universal hardware roaming & host internal disk isolation
-    rm -f "$root/etc/X11/xorg.conf" "$root/etc/machine-id"
-    touch "$root/etc/machine-id"
-    install -d -m 0755 "$root/etc/dracut.conf.d" "$root/etc/initramfs-tools/conf.d" \
-                       "$root/etc/udev/rules.d" "$root/etc/systemd/sleep.conf.d"
-    printf 'hostonly="no"\nadd_drivers+=" btrfs uas usb_storage nvme xhci_pci "\n' \
-        > "$root/etc/dracut.conf.d/90-gfl-togo-universal.conf"
+    rm -f "$etc_root/etc/X11/xorg.conf" "$etc_root/etc/machine-id"
+    touch "$etc_root/etc/machine-id"
+    install -d -m 0755 "$etc_root/etc/dracut.conf.d" "$etc_root/etc/initramfs-tools/conf.d" \
+                       "$etc_root/etc/udev/rules.d" "$etc_root/etc/systemd/sleep.conf.d"
+    printf 'hostonly="no"\nadd_drivers+=" btrfs uas usb_storage nvme vmd thunderbolt xhci_pci ehci_pci "\n' \
+        > "$etc_root/etc/dracut.conf.d/90-gfl-togo-universal.conf"
     printf 'MODULES=most\n' \
-        > "$root/etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf"
-    cat > "$root/etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules" << 'EOF'
-# Prevent automatic mounting of the host PC's internal Windows/BitLocker NVMe & SATA drives.
+        > "$etc_root/etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf"
+    cat > "$etc_root/etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules" << 'EOF'
+# Leave internal non-USB host PC drives unmounted by default when roaming across machines.
 SUBSYSTEM=="block", ENV{ID_BUS}!="usb", KERNEL=="nvme*|sd*|vd*|mmcblk*", ENV{UDISKS_AUTO}="0"
 EOF
-    cat > "$root/etc/systemd/sleep.conf.d/90-gfl-togo.conf" << 'EOF'
+    cat > "$etc_root/etc/systemd/sleep.conf.d/90-gfl-togo.conf" << 'EOF'
 [Sleep]
 AllowHibernation=no
 AllowHybridSleep=no
@@ -179,13 +178,53 @@ AllowSuspendThenHibernate=no
 EOF
 }
 
+prepare_two_partition_gpt() {
+    echo "[gfl-togo] Allocating ${RAW_SIZE_GIB} GiB sparse 2-partition GPT image at $RAW_PATH..."
+    rm -f "$RAW_PATH"
+    truncate -s "${RAW_SIZE_GIB}G" "$RAW_PATH"
+    sgdisk --clear \
+        --new=1:2048:+512M --typecode=1:EF00 --change-name=1:GFLTOGOEFI \
+        --new=2:0:-2048    --typecode=2:8304 --change-name=2:GFLROOT \
+        "$RAW_PATH"
+
+    LOOP_DEV="$(losetup --find --partscan --show "$RAW_PATH")"
+    ESP_PART="${LOOP_DEV}p1"
+    ROOT_PART="${LOOP_DEV}p2"
+
+    mkfs.vfat -F 32 -n GFLTOGOEFI "$ESP_PART"
+    mkfs.btrfs -f -L GFLROOT "$ROOT_PART"
+
+    mount -o compress=zstd:1,noatime,ssd "$ROOT_PART" "$WORK_MNT"
+    mkdir -p "$WORK_MNT/boot/efi"
+    mount "$ESP_PART" "$WORK_MNT/boot/efi"
+}
+
 if [ "$FAMILY" = "ubuntu" ]; then
+    prepare_two_partition_gpt
     echo "[gfl-togo] Bootstrapping official Ubuntu 26.04 (resolute) portable desktop..."
-    debootstrap --arch=amd64 resolute "$WORK_MNT" https://archive.ubuntu.com/ubuntu
+    DEBOOTSTRAP_SCRIPT="/usr/share/debootstrap/scripts/resolute"
+    if [ ! -e "$DEBOOTSTRAP_SCRIPT" ]; then
+        DEBOOTSTRAP_SCRIPT="/usr/share/debootstrap/scripts/gutsy"
+    fi
+    debootstrap --arch=amd64 resolute "$WORK_MNT" https://archive.ubuntu.com/ubuntu "$DEBOOTSTRAP_SCRIPT"
+
+    mkdir -p "$WORK_MNT/etc/apt" "$WORK_MNT/usr/sbin" "$WORK_MNT/dev/pts"
+    cp -Lf /etc/resolv.conf "$WORK_MNT/etc/resolv.conf"
+    cat > "$WORK_MNT/etc/apt/sources.list" << 'EOF'
+deb https://archive.ubuntu.com/ubuntu resolute main restricted universe multiverse
+deb https://archive.ubuntu.com/ubuntu resolute-updates main restricted universe multiverse
+deb https://security.ubuntu.com/ubuntu resolute-security main restricted universe multiverse
+EOF
+    printf '#!/bin/sh\nexit 101\n' > "$WORK_MNT/usr/sbin/policy-rc.d"
+    chmod 0755 "$WORK_MNT/usr/sbin/policy-rc.d"
+
     mount --bind /dev "$WORK_MNT/dev"
+    mount -t devpts devpts "$WORK_MNT/dev/pts"
     mount --bind /proc "$WORK_MNT/proc"
     mount --bind /sys "$WORK_MNT/sys"
     install_gfl_togo_hooks "$WORK_MNT"
+
+    # shellcheck disable=SC2016 # GRUB config variables ($root, $prefix) expand inside target grub.cfg
     chroot "$WORK_MNT" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euo pipefail -c '
         apt-get update
         apt-get install -y --no-install-recommends \
@@ -193,43 +232,139 @@ if [ "$FAMILY" = "ubuntu" ]; then
             btrfs-progs systemd-zram-generator flatpak network-manager \
             shim-signed grub-efi-amd64-signed grub-efi-amd64-bin
         update-initramfs -u -k all
-        # Iron Law 2: Removable fallback EFI path ONLY (--removable --no-nvram)
         grub-install --target=x86_64-efi --efi-directory=/boot/efi --removable --no-nvram
+        mkdir -p /boot/efi/EFI/BOOT /boot/efi/EFI/ubuntu
         cp -f /usr/lib/shim/shimx64.efi.signed /boot/efi/EFI/BOOT/BOOTX64.EFI
         cp -f /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed /boot/efi/EFI/BOOT/grubx64.efi
         update-grub
+        if [ -f /boot/efi/EFI/BOOT/grub.cfg ]; then
+            cp -f /boot/efi/EFI/BOOT/grub.cfg /boot/efi/EFI/ubuntu/grub.cfg
+        else
+            cat > /boot/efi/EFI/ubuntu/grub.cfg << "EOCFG"
+search.fs_label GFLROOT root
+set prefix=($root)"/boot/grub"
+configfile $prefix/grub.cfg
+EOCFG
+            cp -f /boot/efi/EFI/ubuntu/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
+        fi
         apt-get clean
     '
+    rm -f "$WORK_MNT/usr/sbin/policy-rc.d"
+
 elif [ "$FAMILY" = "fedora" ]; then
-    echo "[gfl-togo] Bootstrapping official Fedora KDE 45 portable desktop..."
-    dnf --installroot="$WORK_MNT" --releasever=45 --use-host-config -y groupinstall "KDE Plasma Workspaces"
-    dnf --installroot="$WORK_MNT" --releasever=45 --use-host-config -y install \
-        kernel linux-firmware btrfs-progs zram-generator-defaults flatpak NetworkManager \
-        shim-x64 grub2-efi-x64 grub2-efi-x64-modules
+    prepare_two_partition_gpt
+    echo "[gfl-togo] Bootstrapping official Fedora KDE 45 portable desktop via official Fedora 45 container..."
+    podman run --rm --privileged \
+        -v /dev:/dev \
+        -v "$WORK_MNT:/target" \
+        registry.fedoraproject.org/fedora:45 \
+        bash -euo pipefail -c '
+            dnf --installroot=/target --releasever=45 --setopt=install_weak_deps=False -y \
+                install @kde-desktop-environment \
+                kernel linux-firmware dracut btrfs-progs zram-generator-defaults \
+                flatpak NetworkManager sudo shadow-utils util-linux \
+                shim-x64 grub2-efi-x64 grub2-efi-x64-modules grub2-tools
+            dnf --installroot=/target clean all
+        '
+
     install_gfl_togo_hooks "$WORK_MNT"
+    cp -Lf /etc/resolv.conf "$WORK_MNT/etc/resolv.conf"
+    mkdir -p "$WORK_MNT/dev/pts"
     mount --bind /dev "$WORK_MNT/dev"
+    mount -t devpts devpts "$WORK_MNT/dev/pts"
     mount --bind /proc "$WORK_MNT/proc"
     mount --bind /sys "$WORK_MNT/sys"
+
     # shellcheck disable=SC2016 # variables expand inside target chroot shell
     chroot "$WORK_MNT" bash -euo pipefail -c '
-        KVER=$(ls /lib/modules | sort -V | tail -n 1)
+        KVER=$(find /lib/modules -mindepth 1 -maxdepth 1 -printf "%f\n" | sort -V | tail -n 1)
         dracut --force --no-hostonly "/boot/initramfs-${KVER}.img" "$KVER"
-        mkdir -p /boot/efi/EFI/BOOT
-        cp -f /boot/efi/EFI/fedora/shimx64.efi /boot/efi/EFI/BOOT/BOOTX64.EFI
-        cp -f /boot/efi/EFI/fedora/grubx64.efi /boot/efi/EFI/BOOT/grubx64.efi
+        mkdir -p /boot/efi/EFI/BOOT /boot/efi/EFI/fedora
+        SHIM_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "shimx64*.efi" | head -n 1)
+        GRUB_BIN=$(find /boot/efi/EFI/fedora -maxdepth 1 -iname "grubx64*.efi" | head -n 1)
+        cp -f "$SHIM_BIN" /boot/efi/EFI/BOOT/BOOTX64.EFI
+        cp -f "$GRUB_BIN" /boot/efi/EFI/BOOT/grubx64.efi
         grub2-mkconfig -o /boot/efi/EFI/fedora/grub.cfg
         cp -f /boot/efi/EFI/fedora/grub.cfg /boot/efi/EFI/BOOT/grub.cfg
-        dnf clean all
     '
+
 elif [ "$FAMILY" = "fedora-atomic" ]; then
-    echo "[gfl-togo] Deploying official Bazzite OCI container ($OCI_REF) via bootc..."
-    podman run --rm --privileged -v /dev:/dev -v "$RAW_PATH:/output.raw" \
-        "$OCI_REF" bootc install to-disk --filesystem btrfs --generic-image --via-loopback /output.raw
-    install_gfl_togo_hooks "$WORK_MNT"
+    echo "[gfl-togo] Allocating ${RAW_SIZE_GIB} GiB sparse image and deploying $OCI_REF via bootc..."
+    rm -f "$RAW_PATH"
+    truncate -s "${RAW_SIZE_GIB}G" "$RAW_PATH"
+    podman run --rm --privileged --pid=host \
+        --security-opt label=type:unconfined_t \
+        -v /dev:/dev \
+        -v /var/lib/containers:/var/lib/containers \
+        -v "$OUT_DIR_ABS:/output" \
+        "$OCI_REF" \
+        bootc install to-disk \
+            --filesystem btrfs \
+            --generic-image \
+            --via-loopback \
+            "/output/$OUT_NAME"
+
+    LOOP_DEV="$(losetup --find --partscan --show "$RAW_PATH")"
+    udevadm settle 2>/dev/null || sleep 1
+
+    ESP_PART=""
+    ROOT_PART=""
+    for part in "${LOOP_DEV}"p*; do
+        [ -b "$part" ] || continue
+        fstype="$(blkid -s TYPE -o value "$part" 2>/dev/null || true)"
+        case "$fstype" in
+            vfat)  ESP_PART="$part" ;;
+            btrfs) ROOT_PART="$part" ;;
+        esac
+    done
+    if [ -z "$ESP_PART" ] || [ -z "$ROOT_PART" ]; then
+        echo "error: failed to locate vfat ESP and btrfs root partitions in bootc image" >&2
+        exit 1
+    fi
+
+    btrfs filesystem label "$ROOT_PART" GFLROOT || true
+    dosfslabel "$ESP_PART" GFLTOGOEFI >/dev/null 2>&1 || true
+
+    mount -o compress=zstd:1,noatime,ssd "$ROOT_PART" "$WORK_MNT"
+    mount "$ESP_PART" "$ESP_MNT"
+
+    DEPLOY_DIR="$(find "$WORK_MNT/ostree/deploy" -maxdepth 4 -type d -name '*.0' | head -n 1)"
+    if [ -z "$DEPLOY_DIR" ]; then
+        echo "error: failed to locate deployed ostree checkout inside $WORK_MNT/ostree/deploy" >&2
+        exit 1
+    fi
+    STATEROOT_DIR="$(dirname "$(dirname "$DEPLOY_DIR")")"
+    install -d -m 0755 "$STATEROOT_DIR/var/usrlocal"
+    mount -o remount,rw "$DEPLOY_DIR" 2>/dev/null || true
+    install_gfl_togo_hooks "$DEPLOY_DIR" "$STATEROOT_DIR/var/usrlocal" 0
+
+    mkdir -p "$ESP_MNT/EFI/BOOT"
+    if [ ! -s "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ]; then
+        FALLBACK_SHIM="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'shimx64*.efi' | head -n 1)"
+        FALLBACK_GRUB="$(find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grubx64*.efi' | head -n 1)"
+        if [ -n "$FALLBACK_SHIM" ]; then
+            cp -f "$FALLBACK_SHIM" "$ESP_MNT/EFI/BOOT/BOOTX64.EFI"
+        fi
+        if [ -n "$FALLBACK_GRUB" ] && [ ! -s "$ESP_MNT/EFI/BOOT/grubx64.efi" ]; then
+            cp -f "$FALLBACK_GRUB" "$ESP_MNT/EFI/BOOT/grubx64.efi"
+        fi
+    fi
+    umount -R "$ESP_MNT"
+fi
+
+if [ -d "$WORK_MNT/boot/efi" ] && mountpoint -q "$WORK_MNT/boot/efi"; then
+    if [ ! -s "$WORK_MNT/boot/efi/EFI/BOOT/BOOTX64.EFI" ]; then
+        echo "error: built image is missing /EFI/BOOT/BOOTX64.EFI on ESP" >&2
+        exit 1
+    fi
 fi
 
 sync
-umount -R "$WORK_MNT/boot/efi" 2>/dev/null || true
+for sub in dev/pts dev proc sys boot/efi; do
+    if mountpoint -q "$WORK_MNT/$sub" 2>/dev/null; then
+        umount -R "$WORK_MNT/$sub" 2>/dev/null || true
+    fi
+done
 umount -R "$WORK_MNT"
 losetup -d "$LOOP_DEV"
 LOOP_DEV=""
@@ -238,7 +373,13 @@ echo "[gfl-togo] Compressing $RAW_PATH -> $ZST_PATH (Zstandard level 15, multi-t
 zstd -T0 -15 --rm -f "$RAW_PATH" -o "$ZST_PATH"
 
 (
-    cd "$OUT_DIR"
-    sha256sum "$(basename "$ZST_PATH")" >> SHA256SUMS
+    cd "$OUT_DIR_ABS"
+    ZST_BASE="$(basename "$ZST_PATH")"
+    sha256sum "$ZST_BASE" > "${ZST_BASE}.sha256"
+    touch SHA256SUMS
+    grep -v "  ${ZST_BASE}\$" SHA256SUMS > SHA256SUMS.tmp || true
+    cat "${ZST_BASE}.sha256" >> SHA256SUMS.tmp
+    sort -k2 SHA256SUMS.tmp > SHA256SUMS
+    rm -f SHA256SUMS.tmp
 )
 echo "[gfl-togo] Ready: $ZST_PATH"
