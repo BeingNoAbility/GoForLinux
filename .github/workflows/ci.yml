@@ -106,7 +106,15 @@ jobs:
           node-version: 22
 
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: |
+          set -o pipefail
+          node -v
+          npm -v
+          if ! npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            SUMMARY=$(tail -n 35 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
+            echo "::error title=npm install failed::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Typecheck frontend
         run: npm run typecheck
@@ -139,7 +147,13 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: apps/desktop/web
-        run: npm install --no-audit --no-fund
+        run: |
+          set -o pipefail
+          if ! npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            SUMMARY=$(tail -n 35 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
+            echo "::error title=npm install failed (macOS)::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Build frontend dist for Tauri asset embedding
         working-directory: apps/desktop/web
@@ -185,7 +199,14 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: apps/desktop/web
-        run: npm install --no-audit --no-fund
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            SUMMARY=$(tail -n 35 "$RUNNER_TEMP/npm-install.log" | tr '\r\n' '  ')
+            echo "::error title=npm install failed (Windows)::${SUMMARY}"
+            exit 1
+          fi
 
       - name: Build frontend dist for Tauri asset embedding
         working-directory: apps/desktop/web
