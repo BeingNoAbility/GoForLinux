@@ -17,8 +17,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    LocalFree, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -28,8 +28,9 @@ use windows_sys::Win32::Security::{
     TokenElevation,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND,
-    ReadFile, WriteFile,
+    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FlushFileBuffers,
+    PIPE_ACCESS_DUPLEX, PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
@@ -51,8 +52,9 @@ use crate::elevate::protocol::{
     verify_client_hello_line,
 };
 
-/// Restrictive SDDL DACL allowing ONLY Owner (`OW`), LocalSystem (`SY`), and Built-in Admins (`BA`).
-const RESTRICTED_IPC_SDDL: &str = "D:(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)";
+/// Restrictive SDDL DACL allowing ONLY Owner (`OW`), LocalSystem (`SY`), and Built-in Admins (`BA`),
+/// with `P` (protected) so permissive parent `%TEMP%` ACLs are never inherited.
+const RESTRICTED_IPC_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)";
 
 pub fn is_current_process_elevated() -> bool {
     let mut token: HANDLE = std::ptr::null_mut();
@@ -147,22 +149,45 @@ struct WinTokenFileGuard {
 
 impl WinTokenFileGuard {
     fn create(pipe_id: &str, token: &str) -> Result<Self, String> {
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+
+        let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL)?;
+        let mut sa = sd.as_security_attributes();
+
         let dir_path = std::env::temp_dir().join(format!("gfl-elev-{pipe_id}"));
-        std::fs::create_dir(&dir_path).map_err(|e| {
-            format!(
-                "failed to create Windows elevation directory `{}`: {e}",
+        let dir_w = encode_wide_nul(&dir_path.to_string_lossy());
+        let mk_ok = unsafe { CreateDirectoryW(dir_w.as_ptr(), &raw mut sa) };
+        if mk_ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "failed to create Windows elevation directory `{}` (Win32 error {err})",
                 dir_path.display()
-            )
-        })?;
+            ));
+        }
+
         let tok_path = dir_path.join("auth.tok");
-        let write_res = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tok_path)
-            .and_then(|mut f| {
-                f.write_all(token.as_bytes())?;
-                f.flush()
-            });
+        let tok_w = encode_wide_nul(&tok_path.to_string_lossy());
+        let h = unsafe {
+            CreateFileW(
+                tok_w.as_ptr(),
+                GENERIC_WRITE,
+                0,
+                &raw mut sa,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE || h.is_null() {
+            let err = unsafe { GetLastError() };
+            let _ = std::fs::remove_dir(&dir_path);
+            return Err(format!(
+                "failed to create private Windows elevation token file (Win32 error {err})"
+            ));
+        }
+        let mut f = unsafe { std::fs::File::from_raw_handle(h as RawHandle) };
+        let write_res = f.write_all(token.as_bytes()).and_then(|_| f.flush());
+        drop(f);
         if let Err(e) = write_res {
             let _ = std::fs::remove_file(&tok_path);
             let _ = std::fs::remove_dir(&dir_path);
@@ -219,12 +244,31 @@ pub fn poll_pipe_cancelled_or_broken(file: &std::fs::File, expected_token: &str)
         let err = unsafe { GetLastError() };
         return err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED;
     }
-    if bytes_read > 0
-        && let Ok(text) = std::str::from_utf8(&peek_buf[..bytes_read as usize])
-    {
-        for line in text.lines() {
-            if verify_cancel_control_line(line, expected_token) {
-                return true;
+    if bytes_read > 0 {
+        // Consume the peeked bytes so server writes never stall on a full pipe buffer.
+        let to_read = (total_avail as usize).min(peek_buf.len()) as u32;
+        let mut got = 0u32;
+        if to_read > 0 {
+            let _ = unsafe {
+                ReadFile(
+                    h,
+                    peek_buf.as_mut_ptr().cast(),
+                    to_read,
+                    &raw mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+        }
+        let slice_len = if got > 0 {
+            got as usize
+        } else {
+            bytes_read as usize
+        };
+        if let Ok(text) = std::str::from_utf8(&peek_buf[..slice_len]) {
+            for line in text.lines() {
+                if verify_cancel_control_line(line, expected_token) {
+                    return true;
+                }
             }
         }
     }
@@ -246,9 +290,10 @@ fn send_win_cancel_and_disconnect(h: HANDLE, token: &str) {
                 std::ptr::null_mut(),
             )
         };
-        let _ = unsafe { FlushFileBuffers(h) };
-        // Give the helper's 80ms `PeekNamedPipe` poller a brief window to observe the explicit
-        // cancel control frame before tearing down the pipe (which also triggers `ERROR_BROKEN_PIPE`).
+        // NEVER call synchronous `FlushFileBuffers(h)` here: Win32 NPFS blocks `FlushFileBuffers`
+        // until the client drains the pipe, which deadlocks if the helper is hung or busy.
+        // Give the helper's 80ms poller a brief window to observe the cancel frame before tearing
+        // down the pipe (which also triggers `ERROR_BROKEN_PIPE`).
         std::thread::sleep(Duration::from_millis(120));
     }
     unsafe {
@@ -339,6 +384,9 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
     full_args.push("--token-file".to_string());
     full_args.push(tok_guard.tok_path.to_string_lossy().into_owned());
 
+    if full_args.iter().any(|a| a.contains('\0')) {
+        return Err("NUL byte prohibited in Windows elevation helper argument".into());
+    }
     let params_joined = full_args
         .iter()
         .map(|a| quote_windows_arg(a))
@@ -564,6 +612,9 @@ where
         "--token-file".to_string(),
         tok_guard.tok_path.to_string_lossy().into_owned(),
     ];
+    if full_args.iter().any(|a| a.contains('\0')) {
+        return Err("NUL byte prohibited in Windows elevation helper argument".into());
+    }
     let params_joined = full_args
         .iter()
         .map(|a| quote_windows_arg(a))
@@ -770,7 +821,7 @@ where
             line_buf.extend_from_slice(slice);
         }
 
-        if aborted_thread.load(Ordering::SeqCst) {
+        if done_outcome.is_none() && aborted_thread.load(Ordering::SeqCst) {
             send_win_cancel_and_disconnect(h, &auth_token_thread);
             return Ok(None);
         }
@@ -930,12 +981,9 @@ where
         on_progress(wp);
     }
 
-    aborted.store(true, Ordering::SeqCst);
-    unsafe {
-        CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
-    }
-    let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
-
+    // The elevated helper process has ALREADY exited cleanly above (its pipe handle is closed by
+    // the OS, so `io_worker` drains all buffered frames until `ERROR_BROKEN_PIPE`). Do NOT set
+    // `aborted = true` or cancel I/O here — doing so races with and discards `done_outcome`!
     let done_outcome = io_worker
         .join()
         .map_err(|_| "Elevated helper duplex pipe worker panicked".to_string())??;

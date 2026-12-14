@@ -47,11 +47,23 @@ pub async fn read_current_wifi_detailed() -> Result<WifiImportOutcome, String> {
 }
 
 #[cfg(windows)]
+fn trusted_windows_system32() -> Result<std::path::PathBuf, String> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() {
+        return Err("Failed to resolve trusted Windows System32 directory.".into());
+    }
+    Ok(std::path::PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+#[cfg(windows)]
 fn launch_system32_tool(exe: &str, args: &[&str]) -> Result<(), String> {
-    let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let path = std::path::PathBuf::from(sys_root)
-        .join("System32")
-        .join(exe);
+    let sys32 = trusted_windows_system32()?;
+    let path = sys32.join(exe);
     std::process::Command::new(&path)
         .args(args)
         .spawn()
@@ -63,7 +75,9 @@ fn launch_system32_tool(exe: &str, args: &[&str]) -> Result<(), String> {
 pub fn open_disk_management() -> Result<(), String> {
     #[cfg(windows)]
     {
-        launch_system32_tool("mmc.exe", &["diskmgmt.msc"])
+        let msc = trusted_windows_system32()?.join("diskmgmt.msc");
+        let msc_str = msc.to_string_lossy().into_owned();
+        launch_system32_tool("mmc.exe", &[&msc_str])
     }
     #[cfg(target_os = "macos")]
     {

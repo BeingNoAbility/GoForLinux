@@ -557,31 +557,95 @@ fn sync_file_media(file: &std::fs::File) -> std::io::Result<()> {
     }
 }
 
-fn preallocate_benchmark_file(path: &Path, target_bytes: u64) -> std::io::Result<u64> {
-    let write_zeros = |len: u64| -> std::io::Result<()> {
-        let mut init_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(path)?;
+fn create_benchmark_temp_file_exclusive(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        let _ = std::fs::remove_file(path);
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular benchmark temp file",
+        ));
+    }
+    Ok(f)
+}
+
+fn preallocate_benchmark_file(
+    mount_dir: &Path,
+    target_bytes: u64,
+) -> std::io::Result<(PathBuf, u64)> {
+    let mut last_err = None;
+    let mut chosen_path = None;
+    let mut created_file = None;
+    for _ in 0..8 {
+        let mut rnd = [0u8; 16];
+        getrandom::fill(&mut rnd).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let candidate = mount_dir.join(format!(".gfl-4k-bench-{}.tmp", hex::encode(rnd)));
+        match create_benchmark_temp_file_exclusive(&candidate) {
+            Ok(f) => {
+                chosen_path = Some(candidate);
+                created_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let (path, mut init_file) = match (chosen_path, created_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "failed to allocate unique benchmark temp file",
+                )
+            }));
+        }
+    };
+
+    let fill_file = |f: &mut std::fs::File, len: u64| -> std::io::Result<()> {
+        f.set_len(0)?;
+        f.seek(SeekFrom::Start(0))?;
         let zero = vec![0u8; 64 * 1024];
         let mut remaining = len;
         while remaining > 0 {
             let chunk = remaining.min(zero.len() as u64) as usize;
-            init_file.write_all(&zero[..chunk])?;
+            f.write_all(&zero[..chunk])?;
             remaining -= chunk as u64;
         }
-        sync_file_media(&init_file)?;
+        sync_file_media(f)?;
         Ok(())
     };
 
-    match write_zeros(target_bytes) {
-        Ok(()) => Ok(target_bytes),
+    match fill_file(&mut init_file, target_bytes) {
+        Ok(()) => Ok((path, target_bytes)),
         Err(_) if target_bytes > FALLBACK_BENCHMARK_FILE_BYTES => {
-            write_zeros(FALLBACK_BENCHMARK_FILE_BYTES)?;
-            Ok(FALLBACK_BENCHMARK_FILE_BYTES)
+            if let Err(e) = fill_file(&mut init_file, FALLBACK_BENCHMARK_FILE_BYTES) {
+                drop(init_file);
+                let _ = std::fs::remove_file(&path);
+                return Err(e);
+            }
+            Ok((path, FALLBACK_BENCHMARK_FILE_BYTES))
         }
-        Err(e) => Err(e),
+        Err(e) => {
+            drop(init_file);
+            let _ = std::fs::remove_file(&path);
+            Err(e)
+        }
     }
 }
 
@@ -598,10 +662,10 @@ pub fn benchmark_4k_in_mounted_dir(
     disk: &PhysicalDisk,
     duration_budget: Duration,
 ) -> std::io::Result<UsbSpeedBenchmarkReport> {
-    let probe_path = mount_dir.join(format!(".gfl-4k-bench-{}.tmp", std::process::id()));
+    let (probe_path, file_bytes) =
+        preallocate_benchmark_file(mount_dir, TEMP_BENCHMARK_FILE_BYTES)?;
     let _cleanup = TempFileCleanup(probe_path.clone());
 
-    let file_bytes = preallocate_benchmark_file(&probe_path, TEMP_BENCHMARK_FILE_BYTES)?;
     let (mut primary_file, mut direct_io_active) = open_direct_io_temp_file(&probe_path)?;
     let is_ssd = disk.is_ssd_like.unwrap_or(!disk.removable);
 
@@ -753,23 +817,48 @@ pub fn benchmark_4k_in_mounted_dir(
     ))
 }
 
+fn verify_regular_benchmark_file(f: std::fs::File) -> std::io::Result<std::fs::File> {
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular benchmark temp file",
+        ));
+    }
+    Ok(f)
+}
+
 fn open_buffered_temp_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
-        std::fs::OpenOptions::new()
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(path)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        verify_regular_benchmark_file(f)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        std::fs::OpenOptions::new()
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .open(path)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        verify_regular_benchmark_file(f)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        verify_regular_benchmark_file(f)
     }
 }
 
@@ -781,14 +870,15 @@ fn open_direct_io_temp_file(path: &Path) -> std::io::Result<(std::fs::File, bool
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         if let Ok(f) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
+            .and_then(verify_regular_benchmark_file)
         {
             return Ok((f, true));
         }
@@ -801,8 +891,9 @@ fn open_direct_io_temp_file(path: &Path) -> std::io::Result<(std::fs::File, bool
         if let Ok(f) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_DIRECT)
+            .custom_flags(libc::O_DIRECT | libc::O_NOFOLLOW)
             .open(path)
+            .and_then(verify_regular_benchmark_file)
         {
             return Ok((f, true));
         }

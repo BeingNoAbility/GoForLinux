@@ -34,9 +34,13 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let st = handle.state::<AppState>();
                 let cat = st.catalog.read().await.catalog.clone();
-                if let Some(recipe) =
+                let parsed = tokio::task::spawn_blocking(move || {
                     commands::catalog::extract_startup_recipe_from_args(argv.iter().skip(1), &cat)
-                {
+                })
+                .await
+                .ok()
+                .flatten();
+                if let Some(recipe) = parsed {
                     *st.pending_deep_link_recipe.lock().await = Some(recipe.clone());
                     let _ = handle.emit("gfl:deep-link-recipe", &recipe);
                 }
@@ -75,6 +79,34 @@ pub fn run() {
             commands::build::cancel_build,
             commands::build::execute_build,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running GoForLinux desktop wizard");
+        .build(tauri::generate_context!())
+        .expect("error while building GoForLinux desktop wizard")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = event {
+                let raw_urls: Vec<String> = urls.into_iter().map(|u| u.to_string()).collect();
+                if let Some(window) = app_handle.get_webview_window("main") {
+                    let _ = window.unminimize();
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let st = handle.state::<AppState>();
+                    let cat = st.catalog.read().await.catalog.clone();
+                    let parsed = tokio::task::spawn_blocking(move || {
+                        commands::catalog::extract_startup_recipe_from_args(raw_urls.iter(), &cat)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(recipe) = parsed {
+                        *st.pending_deep_link_recipe.lock().await = Some(recipe.clone());
+                        let _ = handle.emit("gfl:deep-link-recipe", &recipe);
+                    }
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }

@@ -115,7 +115,8 @@ pub(crate) fn client_for_proxy(
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("GoForLinux/{}", env!("CARGO_PKG_VERSION")))
         .redirect(safe_redirect_policy(5))
-        .connect_timeout(Duration::from_secs(10));
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30));
     let no_proxy = reqwest::NoProxy::from_string(&proxy.no_proxy);
     if let Some(u) = http {
         let p = reqwest::Proxy::http(u)

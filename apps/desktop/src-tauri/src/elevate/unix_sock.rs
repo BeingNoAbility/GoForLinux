@@ -325,8 +325,16 @@ pub fn invoke_unix_elevated_helper<T: DeserializeOwned>(base_args: &[String]) ->
         }
     }
 
+    // Fallback best-effort kill without unconditional blocking `child.wait()` (which hangs
+    // forever under setuid `/usr/bin/pkexec` when `kill()` returns `EPERM`).
     let _ = child.kill();
-    let _ = child.wait();
+    let reap_end = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < reap_end {
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
     Err("Elevated USB helper timed out.".into())
 }
 
@@ -523,8 +531,8 @@ where
             Err(RecvTimeoutError::Timeout) => {
                 if let Ok(Some(st)) = child.try_wait() {
                     exit_status = Some(st);
-                    std::thread::sleep(Duration::from_millis(80));
-                    aborted.store(true, Ordering::SeqCst);
+                    // Do NOT set `aborted = true` on normal exit: let the socket naturally hit
+                    // EOF so any buffered final `HelperStreamMsg::Done` frame is drained cleanly!
                     break;
                 }
             }
@@ -535,10 +543,12 @@ where
         on_progress(wp);
     }
 
-    aborted.store(true, Ordering::SeqCst);
-    // Join the socket worker FIRST so `{"cmd":"cancel"}` + `Shutdown::Write` + socket EOF are
-    // delivered immediately to the elevated helper (allowing root helper to self-terminate cleanly
-    // without relying on `kill()` against setuid `pkexec` or orphaned `osascript`).
+    if timed_out || cancelled {
+        aborted.store(true, Ordering::SeqCst);
+    }
+    // Join the socket worker FIRST so on cancel/timeout `{"cmd":"cancel"}` + `Shutdown::Write` +
+    // socket EOF are delivered immediately to the elevated helper (and on normal exit, all
+    // buffered frames drain cleanly before reaping the child).
     let worker_out = worker
         .join()
         .map_err(|_| "Unix elevated flash worker thread panicked".to_string())??;

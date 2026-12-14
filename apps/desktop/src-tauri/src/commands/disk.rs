@@ -62,7 +62,7 @@ pub async fn benchmark_usb_disk(
     request: BenchmarkUsbRequest,
     state: State<'_, AppState>,
 ) -> Result<UsbSpeedBenchmarkReport, String> {
-    let _build_guard = state.build_lock.try_lock().map_err(|_| {
+    let _build_guard = state.build_lock.clone().try_lock_owned().map_err(|_| {
         "Another build, download, or USB task is currently running. Please wait for it to finish."
             .to_string()
     })?;
@@ -73,31 +73,42 @@ pub async fn benchmark_usb_disk(
     let allow_fixed = request.allow_fixed_usb;
     let expected_size = request.expected_disk_size;
     let expected_serial = request.expected_disk_serial.clone();
-    let serial_for_key = expected_serial.clone();
 
-    let report = tokio::task::spawn_blocking(move || {
-        benchmark_usb_privileged(
+    let (report, canonical_serial) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+        let resolved_serial = gfl_engine::usb::resolve_and_verify_target_disk(
+            native_disk_service().as_ref(),
             &disk_id,
             allow_fixed,
             expected_size,
             expected_serial.as_deref(),
+            None,
         )
+        .ok()
+        .and_then(|t| t.serial)
+        .or_else(|| expected_serial.clone());
+        let rep = benchmark_usb_privileged(
+            &disk_id,
+            allow_fixed,
+            expected_size,
+            resolved_serial.as_deref(),
+        )?;
+        Ok((rep, resolved_serial))
     })
     .await
     .map_err(|e| e.to_string())??;
 
-    // Cache strictly by `(canonical_disk_id, size_bytes, serial)` so swapping drives of equal size
-    // NEVER reuses a previous drive's qualification report.
+    // Cache strictly by `(canonical_disk_id, size_bytes, canonical_serial)` so swapping drives of
+    // equal size NEVER reuses a previous drive's qualification report.
     let key = BenchmarkCacheKey::new(
         report.disk_id.clone(),
         report.size_bytes,
-        serial_for_key.as_deref(),
+        canonical_serial.as_deref(),
     );
-    state
-        .togo_benchmarks
-        .lock()
-        .await
-        .insert(key, report.clone());
+    let mut cache = state.togo_benchmarks.lock().await;
+    if cache.len() >= 32 {
+        cache.clear();
+    }
+    cache.insert(key, report.clone());
     Ok(report)
 }
 

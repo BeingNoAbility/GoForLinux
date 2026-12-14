@@ -7,7 +7,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+getrandom.workspace = true
 gfl-schema.workspace = true
+hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
@@ -22,6 +24,8 @@ plist.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_NetworkManagement_WiFi",

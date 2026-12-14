@@ -19,7 +19,9 @@ use windows_sys::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegOpenKeyExW,
     RegQueryValueExW, RegSetValueExW,
 };
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows_sys::Win32::System::SystemInformation::{
+    FirmwareTypeBios, FirmwareTypeUefi, GetFirmwareType, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+};
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
 };
@@ -187,24 +189,6 @@ fn query_reg_string(key: &RegKey, value_name: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn reg_key_has_any_subkey(key: &RegKey) -> bool {
-    let mut name_buf = [0u16; 64];
-    let mut cch_name = name_buf.len() as u32;
-    let rc = unsafe {
-        RegEnumKeyExW(
-            key.0,
-            0,
-            name_buf.as_mut_ptr(),
-            &raw mut cch_name,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    rc == ERROR_SUCCESS || rc == ERROR_MORE_DATA
-}
-
 fn enum_numeric_class_subkeys(class_key: &RegKey, max_items: u32) -> Vec<String> {
     let mut subkeys = Vec::new();
     for idx in 0..256u32 {
@@ -248,6 +232,18 @@ fn detect_firmware_and_secure_boot() -> (FirmwareMode, Option<bool>) {
             Some(1) => return (FirmwareMode::Uefi, Some(true)),
             Some(0) => return (FirmwareMode::Uefi, Some(false)),
             _ => {}
+        }
+    }
+
+    // Standard desktop Windows exposes firmware mode via unprivileged `GetFirmwareType`
+    // (`PEFirmwareType` in the registry is only populated under WinPE).
+    let mut fw_type: i32 = 0;
+    if unsafe { GetFirmwareType(&raw mut fw_type) } != 0 {
+        if fw_type == FirmwareTypeBios {
+            return (FirmwareMode::LegacyBios, None);
+        }
+        if fw_type == FirmwareTypeUefi {
+            return (FirmwareMode::Uefi, None);
         }
     }
 
@@ -295,22 +291,14 @@ fn detect_bios_manufacturer_and_hotkey() -> (Option<String>, Option<String>) {
 }
 
 fn detect_intel_rst_vmd() -> bool {
-    for drv in ["iaStorVD", "iaStorAC", "iaStorV"] {
-        let svc_path = format!(r"SYSTEM\CurrentControlSet\Services\{drv}");
-        let enum_path = format!(r"{svc_path}\Enum");
+    // Only report active Intel RST/VMD when Windows PnP actually bound a live storage controller
+    // (`Services\<drv>\Enum\Count > 0`). OEM images commonly ship `Start == 0` with no `Enum`
+    // subkey even on AHCI/NVMe PCs or after the user disables VMD in BIOS.
+    for drv in ["iaStorVD", "iaStorAC", "iaStorAVC", "iaStorV"] {
+        let enum_path = format!(r"SYSTEM\CurrentControlSet\Services\{drv}\Enum");
         if let Some(enum_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, &enum_path)
             && let Some(count) = query_reg_dword(&enum_key, "Count")
-        {
-            if count > 0 {
-                return true;
-            }
-            // `Enum\Count == 0` authoritatively confirms Windows PnP did not bind this driver
-            // to any live storage controller on this boot.
-            continue;
-        }
-        if matches!(drv, "iaStorVD" | "iaStorAC")
-            && let Some(svc_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, &svc_path)
-            && query_reg_dword(&svc_key, "Start") == Some(0)
+            && count > 0
         {
             return true;
         }
@@ -328,7 +316,13 @@ fn detect_fast_startup() -> Option<bool> {
     if hibernate == Some(0) {
         return Some(false);
     }
-    let hiberboot = query_reg_dword(&power_key, "HiberbootEnabled")?;
+    // On Windows 8/10/11, `HiberbootEnabled` lives under `Control\Session Manager\Power`
+    // (NOT `Control\Power`).
+    let session_power_key = open_reg_subkey(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+    )?;
+    let hiberboot = query_reg_dword(&session_power_key, "HiberbootEnabled")?;
     Some(hiberboot == 1 && hibernate.unwrap_or(1) == 1)
 }
 
@@ -339,22 +333,16 @@ fn detect_bitlocker_active() -> Option<bool> {
         r"SYSTEM\CurrentControlSet\Control\BitLockerStatus",
     ) && let Some(boot_status) = query_reg_dword(&bl_key, "BootStatus")
     {
-        if boot_status > 0 {
+        // `BootStatus == 1` indicates active BitLocker protection on the OS volume;
+        // `0` / `2` indicate unprotected or suspended states.
+        if boot_status == 1 {
             return Some(true);
         }
         known = true;
     }
 
-    // Check secondary fixed data drives: locked BitLocker volumes (`ERROR_FVE_LOCKED_VOLUME`)
-    // or registered BitLocker Auto-Unlock data volumes (`FVEAutoUnlock`).
+    // Check secondary fixed internal drives for locked BitLocker volumes (`ERROR_FVE_LOCKED_VOLUME`).
     if has_locked_bitlocker_fixed_volume() {
-        return Some(true);
-    }
-    if let Some(auto_key) = open_reg_subkey(
-        HKEY_LOCAL_MACHINE,
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion\FVEAutoUnlock",
-    ) && reg_key_has_any_subkey(&auto_key)
-    {
         return Some(true);
     }
 

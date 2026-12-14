@@ -8,8 +8,18 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
+    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
+    SetupDiGetDevicePropertyW,
+};
+use windows_sys::Win32::Devices::Properties::{
+    DEVPKEY_Device_InLocalMachineContainer, DEVPROP_TYPE_BOOLEAN,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_MORE_DATA, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    CloseHandle, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NOT_READY,
+    ERROR_UNRECOGNIZED_VOLUME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -23,7 +33,7 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     CREATE_DISK, DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX,
     DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME,
-    FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION, IOCTL_DISK_CREATE_DISK,
+    FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION, GUID_DEVINTERFACE_DISK, IOCTL_DISK_CREATE_DISK,
     IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
     IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
     PARTITION_INFORMATION_EX, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
@@ -31,6 +41,9 @@ use windows_sys::Win32::System::Ioctl::{
     STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
     STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty, StorageDeviceProperty,
     VOLUME_DISK_EXTENTS,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -224,7 +237,313 @@ fn volume_disk_numbers(handle: &OwnedHandle) -> Vec<u32> {
     }
 }
 
-/// Find every physical drive number hosting the Windows system volume (usually `C:`).
+/// EFI System Partition GPT type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`) in mixed-endian
+/// on-disk / Win32 `GUID` byte layout.
+const GPT_EFI_SYSTEM_GUID_BYTES: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// Query `DEVPKEY_Device_InLocalMachineContainer` across present disk device interfaces to
+/// confirm that `PhysicalDrive{disk_number}` lives **outside** the local machine chassis container
+/// (e.g. a real external Thunderbolt / USB4 NVMe enclosure rather than an internal M.2/U.2/PCIe
+/// NVMe slot or VM virtual NVMe controller with BIOS PCIe Hot-Plug enabled).
+///
+/// Fails closed (`false` -> treat as internal `StorageBus::Nvme`) whenever SetupAPI cannot prove
+/// the drive is external.
+fn is_nvme_external_thunderbolt_disk(disk_number: u32) -> bool {
+    let disk_guid = GUID_DEVINTERFACE_DISK;
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            &raw const disk_guid,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if hdev == -1 || hdev == 0 {
+        return false;
+    }
+
+    struct DevInfoGuard(windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+    let _guard = DevInfoGuard(hdev);
+
+    let mut idx = 0u32;
+    loop {
+        let mut iface: SP_DEVICE_INTERFACE_DATA = unsafe { std::mem::zeroed() };
+        iface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+        if unsafe {
+            SetupDiEnumDeviceInterfaces(
+                hdev,
+                std::ptr::null(),
+                &raw const disk_guid,
+                idx,
+                &raw mut iface,
+            )
+        } == 0
+        {
+            break;
+        }
+        idx += 1;
+
+        let mut required = 0u32;
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &raw const iface,
+                std::ptr::null_mut(),
+                0,
+                &raw mut required,
+                std::ptr::null_mut(),
+            );
+        }
+        if required == 0 || required > 65_536 {
+            continue;
+        }
+        let mut detail_buf = vec![0u8; required as usize];
+        let mut dev_info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        dev_info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        // Write `cbSize` of `SP_DEVICE_INTERFACE_DETAIL_DATA_W` (8 on x64, 6 on x86).
+        let cb_size = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+        detail_buf[0..4].copy_from_slice(&cb_size.to_ne_bytes());
+
+        let ok = unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                hdev,
+                &raw const iface,
+                detail_buf.as_mut_ptr().cast(),
+                required,
+                std::ptr::null_mut(),
+                &raw mut dev_info,
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        let path_off = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+        if path_off >= detail_buf.len() {
+            continue;
+        }
+        let wide_slice: Vec<u16> = detail_buf[path_off..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_ne_bytes(c))
+            .take_while(|&u| u != 0)
+            .collect();
+        let dev_path = String::from_utf16_lossy(&wide_slice);
+        let Some(handle) = open_metadata_handle(&dev_path) else {
+            continue;
+        };
+        let mut dev_num: STORAGE_DEVICE_NUMBER = unsafe { std::mem::zeroed() };
+        let mut ret = 0u32;
+        let num_ok = unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                std::ptr::null(),
+                0,
+                (&raw mut dev_num).cast(),
+                size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+                &raw mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if num_ok == 0 || dev_num.DeviceNumber != disk_number {
+            continue;
+        }
+
+        let mut prop_type = 0u32;
+        let mut in_local_container = 0u8;
+        let prop_key = DEVPKEY_Device_InLocalMachineContainer;
+        let prop_ok = unsafe {
+            SetupDiGetDevicePropertyW(
+                hdev,
+                &raw const dev_info,
+                &raw const prop_key,
+                &raw mut prop_type,
+                &raw mut in_local_container,
+                1,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // `DEVPROP_FALSE` (`0`) proves the disk is outside the local machine container (external).
+        return prop_ok != 0 && prop_type == DEVPROP_TYPE_BOOLEAN && in_local_container == 0;
+    }
+    false
+}
+
+/// Returns `true` if `handle` has a GPT EFI System Partition on an internal (non-USB/non-Thunderbolt)
+/// disk, so multi-disk Windows PCs whose UEFI ESP lives on a separate internal disk from `C:`
+/// always protect that boot disk.
+fn internal_disk_hosts_gpt_esp(num: u32, handle: HANDLE) -> bool {
+    let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+    let mut desc_buf = vec![0u8; 4096];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            desc_buf.as_mut_ptr().cast(),
+            desc_buf.len() as u32,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || (returned as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
+        return false;
+    }
+    let valid_desc = &desc_buf[..(returned as usize).min(desc_buf.len())];
+    let raw_bus =
+        read_u32_ne(valid_desc, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType)) as STORAGE_BUS_TYPE;
+    if raw_bus == BusTypeUsb {
+        return false;
+    }
+    if raw_bus == BusTypeNvme
+        && query_device_hotplug_info(handle) == Some(true)
+        && is_nvme_external_thunderbolt_disk(num)
+    {
+        return false;
+    }
+
+    let mut layout_buf = vec![0u8; 16 * 1024];
+    let mut layout_ret = 0u32;
+    let layout_ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+            std::ptr::null(),
+            0,
+            layout_buf.as_mut_ptr().cast(),
+            layout_buf.len() as u32,
+            &raw mut layout_ret,
+            std::ptr::null_mut(),
+        )
+    };
+    if layout_ok == 0
+        || (layout_ret as usize) < offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
+    {
+        return false;
+    }
+    let valid = &layout_buf[..(layout_ret as usize).min(layout_buf.len())];
+    let part_style = read_u32_ne(
+        valid,
+        offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionStyle),
+    );
+    if part_style != PARTITION_STYLE_GPT as u32 {
+        return false;
+    }
+    let part_count = read_u32_ne(
+        valid,
+        offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionCount),
+    ) as usize;
+    let entries_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    let entry_stride = size_of::<PARTITION_INFORMATION_EX>();
+    for idx in 0..part_count.min(128) {
+        let Some(base) = idx
+            .checked_mul(entry_stride)
+            .and_then(|o| entries_off.checked_add(o))
+        else {
+            break;
+        };
+        if base.saturating_add(entry_stride) > valid.len() {
+            break;
+        }
+        let guid_off = base
+            + offset_of!(PARTITION_INFORMATION_EX, Anonymous)
+            + offset_of!(PARTITION_INFORMATION_GPT, PartitionType);
+        if valid.get(guid_off..guid_off + 16) == Some(&GPT_EFI_SYSTEM_GUID_BYTES) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect drive letters referenced by `ExistingPageFiles` (e.g., `\??\D:\pagefile.sys`).
+fn active_pagefile_drive_letters() -> Vec<char> {
+    let subkey = wide_nul(r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management");
+    let mut key = std::ptr::null_mut();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            0,
+            KEY_READ,
+            &raw mut key,
+        )
+    } != 0
+    {
+        return Vec::new();
+    }
+    let val_name = wide_nul("ExistingPageFiles");
+    let mut needed = 0u32;
+    let mut ty = 0u32;
+    let mut letters = Vec::new();
+    if unsafe {
+        RegQueryValueExW(
+            key,
+            val_name.as_ptr(),
+            std::ptr::null(),
+            &raw mut ty,
+            std::ptr::null_mut(),
+            &raw mut needed,
+        )
+    } == 0
+        && (4..=16_384).contains(&needed)
+    {
+        let mut raw = vec![0u8; needed as usize];
+        if unsafe {
+            RegQueryValueExW(
+                key,
+                val_name.as_ptr(),
+                std::ptr::null(),
+                &raw mut ty,
+                raw.as_mut_ptr(),
+                &raw mut needed,
+            )
+        } == 0
+        {
+            let units: Vec<u16> = raw[..(needed as usize).min(raw.len())]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_ne_bytes(c))
+                .collect();
+            for chunk in units.split(|&u| u == 0) {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let s = String::from_utf16_lossy(chunk);
+                let trimmed = s.trim().strip_prefix(r"\??\").unwrap_or(s.trim());
+                let bytes = trimmed.as_bytes();
+                if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                    let ch = (bytes[0] as char).to_ascii_uppercase();
+                    if !letters.contains(&ch) {
+                        letters.push(ch);
+                    }
+                }
+            }
+        }
+    }
+    unsafe {
+        RegCloseKey(key);
+    }
+    letters
+}
+
+/// Find every physical drive number hosting the Windows system volume (usually `C:`), active
+/// pagefiles, or an internal GPT EFI System Partition (ESP).
 /// Fails closed if the system volume cannot be resolved so we never guess `is_system_disk = false`.
 fn system_disk_numbers() -> Result<Vec<u32>, PlatformError> {
     let sys32 = trusted_system32_dir()?;
@@ -251,7 +570,7 @@ fn system_disk_numbers() -> Result<Vec<u32>, PlatformError> {
             code,
         });
     };
-    let nums = volume_disk_numbers(&handle);
+    let mut nums = volume_disk_numbers(&handle);
     if nums.is_empty() {
         let code = unsafe { GetLastError() };
         return Err(PlatformError::Win32 {
@@ -259,6 +578,30 @@ fn system_disk_numbers() -> Result<Vec<u32>, PlatformError> {
             code,
         });
     }
+
+    for pf_letter in active_pagefile_drive_letters() {
+        let pf_vol = format!(r"\\.\{pf_letter}:");
+        if let Some(pf_h) = open_metadata_handle(&pf_vol) {
+            for n in volume_disk_numbers(&pf_h) {
+                if !nums.contains(&n) {
+                    nums.push(n);
+                }
+            }
+        }
+    }
+
+    for num in 0..16u32 {
+        if nums.contains(&num) {
+            continue;
+        }
+        let disk_path = format!(r"\\.\PhysicalDrive{num}");
+        if let Some(dh) = open_metadata_handle(&disk_path)
+            && internal_disk_hosts_gpt_esp(num, dh.0)
+        {
+            nums.push(num);
+        }
+    }
+
     Ok(nums)
 }
 
@@ -429,7 +772,10 @@ fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Op
         x if x == BusTypeUsb => StorageBus::Usb,
         x if x == BusTypeSata => StorageBus::Sata,
         x if x == BusTypeNvme => {
-            if !is_system_disk && query_device_hotplug_info(handle) == Some(true) {
+            if !is_system_disk
+                && query_device_hotplug_info(handle) == Some(true)
+                && is_nvme_external_thunderbolt_disk(num)
+            {
                 StorageBus::Thunderbolt
             } else {
                 StorageBus::Nvme
@@ -751,10 +1097,17 @@ fn lock_and_dismount_usb_volumes(
         };
         if dismount_ok == 0 {
             let code = unsafe { GetLastError() };
-            return Err(PlatformError::Win32 {
-                api: "FSCTL_DISMOUNT_VOLUME",
+            // Letterless RAW / Linux (ext4/Btrfs) volumes on previously flashed USB sticks have no
+            // mounted Windows filesystem and return INVALID_FUNCTION / NOT_READY / UNRECOGNIZED_VOLUME.
+            if !matches!(
                 code,
-            });
+                ERROR_INVALID_FUNCTION | ERROR_NOT_READY | ERROR_UNRECOGNIZED_VOLUME
+            ) {
+                return Err(PlatformError::Win32 {
+                    api: "FSCTL_DISMOUNT_VOLUME",
+                    code,
+                });
+            }
         }
 
         locked_volumes.push(vol_file);
@@ -842,7 +1195,11 @@ pub(crate) fn probe_max_internal_unallocated_bytes() -> Option<u64> {
         let Some(disk) = probe_physical_disk(num, &sys_disks) else {
             continue;
         };
-        if disk.bus == StorageBus::Usb || disk.bus == StorageBus::Virtual || disk.size_bytes == 0 {
+        if matches!(
+            disk.bus,
+            StorageBus::Usb | StorageBus::Thunderbolt | StorageBus::Virtual
+        ) || disk.size_bytes == 0
+        {
             continue;
         }
         let path = format!(r"\\.\PhysicalDrive{num}");
@@ -969,7 +1326,7 @@ pub(crate) fn has_locked_bitlocker_fixed_volume() -> bool {
         let is_internal = open_metadata_handle(&vol_dev)
             .and_then(|h| volume_disk_numbers(&h).into_iter().next())
             .and_then(|num| probe_physical_disk(num, &sys_disks))
-            .is_some_and(|d| d.bus != StorageBus::Usb);
+            .is_some_and(|d| !matches!(d.bus, StorageBus::Usb | StorageBus::Thunderbolt));
         if !is_internal {
             continue;
         }
@@ -1030,10 +1387,10 @@ impl DiskService for WindowsDiskService {
             if backing.is_empty() || backing.iter().any(|n| sys_disks.contains(n)) {
                 continue;
             }
-            let is_usb = backing
-                .iter()
-                .filter_map(|&n| probe_physical_disk(n, &sys_disks))
-                .all(|d| d.bus == StorageBus::Usb);
+            let is_usb = backing.iter().all(|&n| {
+                probe_physical_disk(n, &sys_disks)
+                    .is_some_and(|d| matches!(d.bus, StorageBus::Usb | StorageBus::Thunderbolt))
+            });
             if !is_usb {
                 continue;
             }

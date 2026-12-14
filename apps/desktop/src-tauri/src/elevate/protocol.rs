@@ -174,7 +174,6 @@ pub fn parse_validated_stream_line<O: DeserializeOwned>(
 #[derive(Debug, Default)]
 pub struct ParsedHelperFlags {
     pub pipe: Option<String>,
-    pub token: Option<String>,
     pub token_file: Option<String>,
     pub disk: Option<String>,
     pub label: Option<String>,
@@ -196,7 +195,7 @@ pub fn is_valid_elev_pipe_name(s: &str) -> bool {
 }
 
 /// Validates a private elevation token file path on either Unix (`/tmp/gfl-elev-<hex>/auth.tok`)
-/// or Windows (`<temp>\gfl-elev-<hex>\auth.tok`, rejecting path traversal).
+/// or local Windows drive paths (`<drive>:\...\gfl-elev-<hex>\auth.tok`, rejecting UNC & traversal).
 pub fn is_valid_elev_token_file_path(s: &str) -> bool {
     if s.contains("..") || s.chars().any(char::is_control) {
         return false;
@@ -207,8 +206,14 @@ pub fn is_valid_elev_token_file_path(s: &str) -> bool {
     {
         return true;
     }
-    // Windows temp dir path ending with `\gfl-elev-<32-hex>\auth.tok`
-    if let Some(prefix) = s.strip_suffix(r"\auth.tok")
+    // Local Windows drive path (`C:\...\gfl-elev-<32-hex>\auth.tok`); reject UNC (`\\server\...`).
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+        && !s.starts_with(r"\\")
+        && let Some(prefix) = s.strip_suffix(r"\auth.tok")
         && let Some((_, tail)) = prefix.rsplit_once('\\')
         && let Some(hex_id) = tail.strip_prefix("gfl-elev-")
     {
@@ -235,6 +240,12 @@ pub fn read_elev_token_file(path_str: &str) -> Result<String, &'static str> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let mut f = opts.open(p).map_err(|_| "cannot open --token-file")?;
     let f_meta = f.metadata().map_err(|_| "cannot stat --token-file")?;
     if !f_meta.file_type().is_file() || f_meta.len() > 128 {
@@ -256,7 +267,6 @@ pub fn parse_helper_flags(args: &[String]) -> Result<ParsedHelperFlags, &'static
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--pipe" => out.pipe = Some(it.next().ok_or("missing --pipe value")?.clone()),
-            "--token" => out.token = Some(it.next().ok_or("missing --token value")?.clone()),
             "--token-file" => {
                 out.token_file = Some(it.next().ok_or("missing --token-file value")?.clone())
             }

@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gfl_adapter::{
@@ -245,17 +245,41 @@ fn emit_write_progress(
     }
 }
 
+struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self { flag, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn execute_build(
     request: BuildRequest,
     on_event: Channel<PipelineEvent>,
     state: State<'_, AppState>,
 ) -> Result<BuildResult, String> {
-    let _build_guard = state.build_lock.try_lock().map_err(|_| {
+    let mut build_guard = Some(state.build_lock.clone().try_lock_owned().map_err(|_| {
         "Another build or USB flashing task is already in progress. Please wait for it to finish."
             .to_string()
-    })?;
+    })?);
     state.cancel_flag.store(false, Ordering::SeqCst);
+    let mut drop_guard = CancelOnDrop::new(Arc::clone(&state.cancel_flag));
 
     // Cheap upfront validation before touching network or disk (eliminates double payload builds).
     if let Err(errs) = request.intent.validate() {
@@ -313,6 +337,7 @@ pub async fn execute_build(
         let _ = on_event.send(PipelineEvent::Completed {
             result: result.clone(),
         });
+        drop_guard.disarm();
         return Ok(result);
     }
 
@@ -464,6 +489,7 @@ pub async fn execute_build(
         let _ = on_event.send(PipelineEvent::Completed {
             result: result.clone(),
         });
+        drop_guard.disarm();
         return Ok(result);
     }
 
@@ -501,14 +527,17 @@ pub async fn execute_build(
             target.size_bytes,
             target.serial.as_deref(),
         );
-        // Only reuse a cached benchmark if it previously PASSED; failed reports always re-probe
-        // cleanly so re-mounted partitions or driver fixes are never stuck behind stale failures.
+        // Reuse a cached benchmark if it previously PASSED, OR if it failed the speed gate while
+        // the user explicitly enabled `allow_slow_togo_override` (avoiding a duplicate UAC prompt).
         let cached_bench = state
             .togo_benchmarks
             .lock()
             .await
             .get(&bench_key)
-            .filter(|rep| rep.qualified_for_linux_to_go)
+            .filter(|rep| {
+                rep.qualified_for_linux_to_go
+                    || (request.allow_slow_togo_override && rep.passes_capacity_gate)
+            })
             .cloned();
         let bench_report = match cached_bench {
             Some(rep) => rep,
@@ -529,6 +558,7 @@ pub async fn execute_build(
                 fresh
             }
         };
+        ensure_not_cancelled(&state.cancel_flag)?;
         if !bench_report.passes_capacity_gate {
             return Err(bench_report.rejection_reason.unwrap_or_else(|| {
                 format!(
@@ -631,7 +661,9 @@ pub async fn execute_build(
         };
         let ch = on_event.clone();
         let cancel_for_flash = Arc::clone(&state.cancel_flag);
+        let flash_lock = build_guard.take();
         let outcome = tokio::task::spawn_blocking(move || {
+            let _lock = flash_lock;
             let mut meter = ThroughputMeter::new();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             flash_togo_raw_privileged(job, Some(cancel_for_flash), &mut |wp| {
@@ -672,6 +704,7 @@ pub async fn execute_build(
         let _ = on_event.send(PipelineEvent::Completed {
             result: result.clone(),
         });
+        drop_guard.disarm();
         return Ok(result);
     }
 
@@ -781,6 +814,7 @@ pub async fn execute_build(
             let _ = on_event.send(PipelineEvent::Completed {
                 result: result.clone(),
             });
+            drop_guard.disarm();
             Ok(result)
         }
         OutputMode::UsbUefi => {
@@ -856,7 +890,9 @@ pub async fn execute_build(
             };
             let ch = on_event.clone();
             let cancel_for_flash = Arc::clone(&state.cancel_flag);
+            let flash_lock = build_guard.take();
             let outcome = tokio::task::spawn_blocking(move || {
+                let _lock = flash_lock;
                 let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
                 flash_usb_raw_privileged(job, Some(cancel_for_flash), &mut |wp| {
@@ -895,6 +931,7 @@ pub async fn execute_build(
             let _ = on_event.send(PipelineEvent::Completed {
                 result: result.clone(),
             });
+            drop_guard.disarm();
             Ok(result)
         }
         OutputMode::VmSeed | OutputMode::VentoyBundle | OutputMode::LinuxToGo => unreachable!(),

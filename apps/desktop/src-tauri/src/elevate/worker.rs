@@ -121,28 +121,67 @@ fn verify_stream_sha256(
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     if !actual.eq_ignore_ascii_case(expected_sha256) {
         return Err(format!(
-            "{label} SHA-256 mismatch in elevated helper (expected {}, got {actual}) — refusing to flash modified cache file",
+            "{label} SHA-256 mismatch in elevated helper (expected {}) — refusing to flash modified cache file",
             expected_sha256.to_ascii_lowercase()
         ));
     }
     Ok(())
 }
 
+fn is_safe_offline_app_id(app_id: &str) -> bool {
+    !app_id.is_empty()
+        && app_id.len() <= 64
+        && app_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !app_id.contains("..")
+}
+
 fn verify_offline_cache_directory(
     cache_dir: Option<&Path>,
     expected_direct: &std::collections::BTreeMap<String, String>,
-) -> Result<(), String> {
+) -> Result<Vec<std::fs::File>, String> {
     let Some(dir) = cache_dir else {
-        return Ok(());
+        return Ok(Vec::new());
     };
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|e| {
+        format!(
+            "Cannot inspect offline cache directory `{}` ({e})",
+            dir.display()
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "Refusing symlinked or non-directory offline cache path `{}`",
+            dir.display()
+        ));
+    }
     // Verify `gfl-cache-manifest.json` + all direct package hashes & non-symlink constraints.
     gfl_engine::offline::verify_offline_cache_manifest_hashes(dir).map_err(|e| e.to_string())?;
 
     if expected_direct.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let direct_dir = dir.join("direct");
+    let direct_meta = std::fs::symlink_metadata(&direct_dir).map_err(|e| {
+        format!(
+            "Cannot inspect offline direct cache `{}` ({e})",
+            direct_dir.display()
+        )
+    })?;
+    if direct_meta.file_type().is_symlink() || !direct_meta.file_type().is_dir() {
+        return Err(format!(
+            "Refusing symlinked direct package cache `{}`",
+            direct_dir.display()
+        ));
+    }
+    let mut locked_handles = Vec::with_capacity(expected_direct.len());
     for (app_id, exp_sha) in expected_direct {
+        if !is_safe_offline_app_id(app_id) {
+            return Err(format!(
+                "Refusing invalid offline direct package identifier `{app_id}`"
+            ));
+        }
         let mut matched_any = false;
         for ext in ["deb", "rpm"] {
             let candidate = direct_dir.join(format!("{app_id}.{ext}"));
@@ -152,10 +191,12 @@ fn verify_offline_cache_directory(
                     .map_err(|e| e.to_string())?;
                 if !actual.eq_ignore_ascii_case(exp_sha) {
                     return Err(format!(
-                        "Offline cached package `{app_id}.{ext}` SHA-256 mismatch across elevation boundary (expected {}, got {actual})",
+                        "Offline cached package `{app_id}.{ext}` SHA-256 mismatch across elevation boundary (expected {})",
                         exp_sha.to_ascii_lowercase()
                     ));
                 }
+                // Keep Windows `FILE_SHARE_READ` lock handle alive through flashing.
+                locked_handles.push(f);
                 matched_any = true;
             }
         }
@@ -166,7 +207,7 @@ fn verify_offline_cache_directory(
             ));
         }
     }
-    Ok(())
+    Ok(locked_handles)
 }
 
 pub fn execute_raw_flash_job(
@@ -187,7 +228,7 @@ pub fn execute_raw_flash_job(
             on_progress,
         )?;
     }
-    verify_offline_cache_directory(
+    let _locked_offline_files = verify_offline_cache_directory(
         req.offline_cache_dir.as_deref(),
         &req.expected_offline_direct_sha256,
     )?;
@@ -266,7 +307,7 @@ pub fn execute_raw_togo_job(
     on_progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<FlashToGoOutcome, String> {
     let locked_image = open_locked_source_file(&req.image_path, "Linux To Go image")?;
-    verify_offline_cache_directory(
+    let _locked_offline_files = verify_offline_cache_directory(
         req.offline_cache_dir.as_deref(),
         &req.expected_offline_direct_sha256,
     )?;
@@ -722,13 +763,11 @@ pub fn run_helper_cli(args: &[String]) -> i32 {
     let Some(pipe_str) = flags.pipe.as_deref() else {
         return 2;
     };
-    let resolved_token = match (&flags.token, &flags.token_file) {
-        (Some(t), None) => t.clone(),
-        (None, Some(tf)) => match read_elev_token_file(tf) {
-            Ok(t) => t,
-            Err(_) => return 2,
-        },
-        _ => return 2,
+    let Some(tf) = flags.token_file.as_deref() else {
+        return 2;
+    };
+    let Ok(resolved_token) = read_elev_token_file(tf) else {
+        return 2;
     };
     let token = resolved_token.as_str();
     if !is_valid_elev_pipe_name(pipe_str) || !is_valid_hex_128(token) {

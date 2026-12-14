@@ -61,7 +61,7 @@ pub struct AppState {
     /// Serializes `execute_build`, `benchmark_usb_disk`, `restore_usb_disk`, `clear_offline_cache`,
     /// and `delete_cached_iso` runs so concurrent IPC requests cannot race on `.part` downloads or
     /// physical USB drive formatting/flashing.
-    pub build_lock: Mutex<()>,
+    pub build_lock: Arc<Mutex<()>>,
     /// Verified `Linux To Go` 4K random-write qualification results keyed by `(disk_id, size_bytes, serial)`.
     pub togo_benchmarks: Mutex<HashMap<BenchmarkCacheKey, UsbSpeedBenchmarkReport>>,
     /// Atomic cancellation flag toggled by `cancel_build` to abort active downloads or flashing.
@@ -122,7 +122,7 @@ impl AppState {
             iso_cache_dir,
             offline_cache_dir,
             catalog: Arc::new(RwLock::new(CatalogSnapshot::bundled())),
-            build_lock: Mutex::new(()),
+            build_lock: Arc::new(Mutex::new(())),
             togo_benchmarks: Mutex::new(HashMap::new()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             startup_recipe_consumed: AtomicBool::new(false),

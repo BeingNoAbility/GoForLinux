@@ -56,6 +56,17 @@ pub struct RecipeExportResponse {
     pub share_code: String,
 }
 
+fn parse_deep_link_uri_only(arg: &str, catalog: &RemoteCatalog) -> Option<GflRecipe> {
+    let trimmed = arg.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.len() > MAX_STARTUP_RECIPE_ARG_BYTES {
+        return None;
+    }
+    if trimmed.starts_with("goforlinux://") {
+        return GflRecipe::from_share_code(trimmed, Some(catalog)).ok();
+    }
+    None
+}
+
 fn parse_single_startup_recipe_arg(arg: &str, catalog: &RemoteCatalog) -> Option<GflRecipe> {
     let trimmed = arg.trim().trim_matches('"');
     if trimmed.is_empty() || trimmed.len() > MAX_STARTUP_RECIPE_ARG_BYTES {
@@ -69,10 +80,17 @@ fn parse_single_startup_recipe_arg(arg: &str, catalog: &RemoteCatalog) -> Option
     {
         return GflRecipe::from_share_code(trimmed, Some(catalog)).ok();
     }
-    if trimmed.ends_with(".gfl.json") || trimmed.ends_with(".json") {
+    if (trimmed.ends_with(".gfl.json") || trimmed.ends_with(".json"))
+        && !trimmed.starts_with(r"\\")
+        && !trimmed.starts_with("//")
+    {
         let p = Path::new(trimmed);
-        let meta = std::fs::metadata(p).ok()?;
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_STARTUP_RECIPE_FILE_BYTES {
+        let meta = std::fs::symlink_metadata(p).ok()?;
+        if meta.file_type().is_symlink()
+            || !meta.is_file()
+            || meta.len() == 0
+            || meta.len() > MAX_STARTUP_RECIPE_FILE_BYTES
+        {
             return None;
         }
         let raw = std::fs::read_to_string(p).ok()?;
@@ -94,12 +112,11 @@ where
     while let Some(item) = iter.next() {
         let s = item.as_ref();
         if s == "--open-url" {
-            if let Some(url_arg) = iter.next()
-                && let Some(recipe) = parse_single_startup_recipe_arg(url_arg.as_ref(), catalog)
-            {
-                return Some(recipe);
-            }
-            continue;
+            // Strictly accept only `goforlinux://` deep-link URIs under `--open-url` (never local
+            // or UNC `.json` filesystem paths) and stop scanning trailing untrusted arguments.
+            return iter
+                .next()
+                .and_then(|url_arg| parse_deep_link_uri_only(url_arg.as_ref(), catalog));
         }
         if s.starts_with('-') {
             continue;
@@ -125,8 +142,10 @@ pub async fn get_startup_recipe(state: State<'_, AppState>) -> Result<Option<Gfl
 }
 
 #[tauri::command]
-pub fn ack_startup_recipe(state: State<'_, AppState>) {
+pub async fn ack_startup_recipe(state: State<'_, AppState>) -> Result<(), String> {
     state.startup_recipe_consumed.store(true, Ordering::SeqCst);
+    *state.pending_deep_link_recipe.lock().await = None;
+    Ok(())
 }
 
 #[tauri::command]

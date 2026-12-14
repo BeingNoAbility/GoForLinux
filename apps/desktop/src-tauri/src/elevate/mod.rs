@@ -34,16 +34,27 @@ pub fn should_fallback_to_pkexec_on_linux(err: &str) -> bool {
     if err.contains("refused by safety guard")
         || err.contains("NotAuthorized")
         || err.contains("Dismissed")
+        || err.contains("DeviceBusy")
         || err.contains("Cannot open ISO")
         || err.contains("Cannot open Linux To Go image")
     {
         return false;
     }
-    err.contains("udisks2-dbus")
+    err.contains("udisks2(dbus-connect)")
+        || err.contains("udisks2-dbus")
         || err.contains("cannot connect to system D-Bus socket")
         || err.contains("ServiceUnknown")
         || err.contains("NameHasNoOwner")
-        || err.contains("org.freedesktop.UDisks2")
+        || err.contains("AccessDenied")
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn should_skip_benchmark_elevation(err: &str) -> bool {
+    err.contains("refused by safety guard")
+        || err.contains("disk not found")
+        || err.contains("DiskNotFound")
+        || err.contains("smaller than minimum")
+        || err.contains("below the 32 GB")
 }
 
 pub fn read_wifi_detailed_privileged() -> Result<WifiImportOutcome, String> {
@@ -186,7 +197,8 @@ pub fn benchmark_usb_privileged(
         Err(err) => {
             #[cfg(windows)]
             {
-                if win_pipe::is_current_process_elevated() {
+                if win_pipe::is_current_process_elevated() || should_skip_benchmark_elevation(&err)
+                {
                     return Err(err);
                 }
                 let args = protocol::build_disk_helper_args(
@@ -201,7 +213,7 @@ pub fn benchmark_usb_privileged(
             }
             #[cfg(target_os = "macos")]
             {
-                if unix_sock::is_unix_root() {
+                if unix_sock::is_unix_root() || should_skip_benchmark_elevation(&err) {
                     return Err(err);
                 }
                 let args = protocol::build_disk_helper_args(

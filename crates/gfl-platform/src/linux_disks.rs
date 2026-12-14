@@ -53,6 +53,7 @@ const CRITICAL_PROTECTED_MOUNTS: &[&str] = &[
     "/home",
     "/usr",
     "/var",
+    "/opt",
     "/nix",
     "/nix/store",
     "/ostree",
@@ -60,13 +61,42 @@ const CRITICAL_PROTECTED_MOUNTS: &[&str] = &[
     "/var/home",
     "/cdrom",
     "/isodevice",
+    "/ventoy",
     "/run/initramfs/live",
+    "/run/initramfs/isoscan",
     "/run/live/medium",
+    "/run/rootfsbase",
     "/lib/live/mount/medium",
+    "/usr/lib/live/mount/medium",
     "/run/archiso/bootmnt",
     "/run/archiso/airootfs",
     "/run/miso/bootmnt",
+    "/run/miso/sfs",
 ];
+
+fn is_critical_protected_mount(mp: &str) -> bool {
+    if CRITICAL_PROTECTED_MOUNTS.contains(&mp) {
+        return true;
+    }
+    const PROTECTED_SUBTREE_PREFIXES: &[&str] = &[
+        "/boot/",
+        "/efi/",
+        "/home/",
+        "/var/home/",
+        "/var/lib/",
+        "/usr/local/",
+        "/opt/",
+        "/run/live/",
+        "/lib/live/",
+        "/usr/lib/live/",
+        "/run/archiso/",
+        "/run/miso/",
+        "/ventoy/",
+    ];
+    PROTECTED_SUBTREE_PREFIXES
+        .iter()
+        .any(|prefix| mp.starts_with(prefix))
+}
 
 const DISALLOWED_BLOCK_PREFIXES: &[&str] = &[
     "loop", "ram", "zram", "sr", "fd", "dm-", "md", "nbd", "mtdblock", "pmem", "zd", "drbd", "rbd",
@@ -300,7 +330,39 @@ fn find_parent_whole_disk_in_sysfs(sys_root: &Path, node: &str) -> Option<String
 /// Trace a block device or partition kernel name (`nvme0n1p3`, `dm-1`, `md0`, `sda2`) recursively
 /// through `/sys/class/block/<node>/slaves` and partition parent directories down to all backing
 /// physical whole disks in `/sys/block/*`.
+///
+/// Virtual/pseudo block devices (`loop*`, `zram*`, `ram*`, `nbd*`, `dm-*`, `md*`, etc.) are NEVER
+/// returned as physical whole disks. When `mounts_ctx` is provided, `loop*` devices are resolved via
+/// `/sys/block/<loop>/loop/backing_file` against `mountinfo` to protect the underlying physical USB
+/// or storage disk (essential on Live-USB / Ventoy / loopback roots).
 pub fn trace_block_node_to_whole_disks(sys_root: &Path, start_kname: &str) -> BTreeSet<String> {
+    trace_block_node_to_whole_disks_with_mounts(sys_root, None, start_kname)
+}
+
+fn find_mount_for_path<'a>(
+    mounts: &'a [MountInfoEntry],
+    file_path: &str,
+) -> Option<&'a MountInfoEntry> {
+    mounts
+        .iter()
+        .filter(|m| {
+            if m.mount_point == "/" {
+                file_path.starts_with('/')
+            } else {
+                file_path == m.mount_point
+                    || file_path
+                        .strip_prefix(&m.mount_point)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            }
+        })
+        .max_by_key(|m| m.mount_point.len())
+}
+
+fn trace_block_node_to_whole_disks_with_mounts(
+    sys_root: &Path,
+    mounts_ctx: Option<(&Path, &[MountInfoEntry])>,
+    start_kname: &str,
+) -> BTreeSet<String> {
     let mut whole_disks = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut queue = VecDeque::new();
@@ -336,7 +398,37 @@ pub fn trace_block_node_to_whole_disks(sys_root: &Path, start_kname: &str) -> BT
             continue;
         }
 
-        // 2. If `node` is a partition of a whole disk, step up to the parent whole disk.
+        // 2. If `node` is a `loop*` device, trace `/sys/block/<loop>/loop/backing_file` through
+        //    `mountinfo` back to the backing physical disk so Live-USB / Ventoy roots protect
+        //    their host USB stick (and fail closed if the backing disk cannot be proven).
+        if node.starts_with("loop") {
+            let loop_base = strip_linux_partition_suffix(&node).unwrap_or(node.as_str());
+            if let Some((dev_root, mounts)) = mounts_ctx
+                && let Some(backing_file) = std::fs::read_to_string(
+                    sys_root
+                        .join("block")
+                        .join(loop_base)
+                        .join("loop/backing_file"),
+                )
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                && let Some(backing_mount) = find_mount_for_path(mounts, &backing_file)
+            {
+                if let Some(k) = resolve_major_minor_to_kname(sys_root, &backing_mount.major_minor)
+                {
+                    queue.push_back((k, depth + 1));
+                }
+                if let Some(k) =
+                    resolve_dev_source_to_kname(sys_root, dev_root, &backing_mount.mount_source)
+                {
+                    queue.push_back((k, depth + 1));
+                }
+            }
+            continue;
+        }
+
+        // 3. If `node` is a partition of a whole disk, step up to the parent whole disk.
         if let Some(parent_disk) = find_parent_whole_disk_in_sysfs(sys_root, &node)
             && parent_disk != node
         {
@@ -344,11 +436,9 @@ pub fn trace_block_node_to_whole_disks(sys_root: &Path, start_kname: &str) -> BT
             continue;
         }
 
-        // 3. Leaf whole block device in `/sys/block/<node>`.
-        if sys_root.join("block").join(&node).exists()
-            && !node.starts_with("dm-")
-            && !node.starts_with("md")
-        {
+        // 4. Leaf physical whole block device in `/sys/block/<node>` (strictly rejecting virtual
+        //    `loop*`, `zram*`, `ram*`, `nbd*`, `dm-*`, `md*`, etc.).
+        if sys_root.join("block").join(&node).exists() && !is_disallowed_whole_block_name(&node) {
             whole_disks.insert(node);
         }
     }
@@ -376,7 +466,7 @@ pub fn resolve_protected_whole_disks_at(
     let mut root_proven = false;
 
     for m in &mounts {
-        let is_critical = CRITICAL_PROTECTED_MOUNTS.contains(&m.mount_point.as_str());
+        let is_critical = is_critical_protected_mount(&m.mount_point);
         if !is_critical {
             continue;
         }
@@ -413,7 +503,11 @@ pub fn resolve_protected_whole_disks_at(
         }
 
         for kname in candidate_knames {
-            let disks = trace_block_node_to_whole_disks(sys_root, &kname);
+            let disks = trace_block_node_to_whole_disks_with_mounts(
+                sys_root,
+                Some((dev_root, &mounts)),
+                &kname,
+            );
             if is_root_anchor && !disks.is_empty() {
                 root_proven = true;
             }
@@ -424,7 +518,11 @@ pub fn resolve_protected_whole_disks_at(
     if let Some(swaps) = swaps_text {
         for swap_src in parse_proc_swaps(swaps) {
             if let Some(kname) = resolve_dev_source_to_kname(sys_root, dev_root, &swap_src) {
-                protected.extend(trace_block_node_to_whole_disks(sys_root, &kname));
+                protected.extend(trace_block_node_to_whole_disks_with_mounts(
+                    sys_root,
+                    Some((dev_root, &mounts)),
+                    &kname,
+                ));
             }
         }
     }
@@ -791,8 +889,7 @@ fn detect_disk_sector_align(sys_root: &Path, disk_kname: &str) -> usize {
     let q = sys_root.join("block").join(disk_kname).join("queue");
     let logical = detect_disk_logical_sector_size(sys_root, disk_kname);
     let physical = read_u64_sysfs(&q.join("physical_block_size")).unwrap_or(512) as usize;
-    let raw = logical.max(physical).max(4096);
-    raw.next_power_of_two().clamp(512, 65536)
+    crate::mapping::clamp_sector_alignment(logical.max(physical))
 }
 
 #[cfg(target_os = "linux")]
@@ -981,7 +1078,7 @@ impl DiskService for LinuxDiskService {
             let fd = unsafe {
                 libc::open(
                     c_dev.as_ptr(),
-                    libc::O_RDWR | libc::O_EXCL | libc::O_CLOEXEC,
+                    libc::O_RDWR | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW,
                 )
             };
             if fd < 0 {
@@ -1329,5 +1426,43 @@ mod tests {
         let err =
             scan_linux_usb_disks_at(&sys, &dev, opaque_overlay_mountinfo, None, true).unwrap_err();
         assert!(matches!(err, PlatformError::UnsafeDisk { .. }), "{err:?}");
+
+        // Loopback Live-USB / Ventoy root protection: `dm-9 -> loop0 -> /ventoy/ubuntu.iso` on
+        // `/dev/sda1` MUST trace to and protect `sda`, whereas an unbacked `loop1` root MUST fail
+        // closed (never treat `loop1` as a physical whole disk).
+        let loop0 = sys.join("devices/virtual/block/loop0");
+        std::fs::create_dir_all(loop0.join("loop")).unwrap();
+        std::fs::write(loop0.join("loop/backing_file"), "/ventoy/ubuntu.iso\n").unwrap();
+        symlink(&loop0, sys.join("block/loop0")).unwrap();
+        symlink(&loop0, sys.join("class/block/loop0")).unwrap();
+
+        let dm9 = sys.join("devices/virtual/block/dm-9");
+        std::fs::create_dir_all(dm9.join("slaves")).unwrap();
+        symlink(&loop0, dm9.join("slaves/loop0")).unwrap();
+        symlink(&dm9, sys.join("block/dm-9")).unwrap();
+        symlink(&dm9, sys.join("class/block/dm-9")).unwrap();
+        symlink(&dm9, sys.join("dev/block/253:9")).unwrap();
+
+        let ventoy_mountinfo = "21 1 253:9 / / rw,relatime - ext4 /dev/dm-9 rw\n\
+                                39 21 8:1 / /ventoy ro,relatime - exfat /dev/sda1 ro\n";
+        let protected =
+            resolve_protected_whole_disks_at(&sys, &dev, ventoy_mountinfo, None).unwrap();
+        assert!(
+            protected.contains("sda") && !protected.contains("loop0"),
+            "Ventoy dm->loop root must protect backing physical USB `sda` (got {protected:?})"
+        );
+
+        let loop1 = sys.join("devices/virtual/block/loop1");
+        std::fs::create_dir_all(&loop1).unwrap();
+        symlink(&loop1, sys.join("block/loop1")).unwrap();
+        symlink(&loop1, sys.join("class/block/loop1")).unwrap();
+        symlink(&loop1, sys.join("dev/block/7:1")).unwrap();
+        let unbacked_loop_mountinfo = "21 1 7:1 / / rw,relatime - ext4 /dev/loop1 rw\n";
+        let loop_err = resolve_protected_whole_disks_at(&sys, &dev, unbacked_loop_mountinfo, None)
+            .unwrap_err();
+        assert!(
+            matches!(loop_err, PlatformError::UnsafeDisk { .. }),
+            "unbacked loop root must fail closed instead of marking root_proven=true: {loop_err:?}"
+        );
     }
 }

@@ -826,7 +826,14 @@ impl DiskService for MacOsDiskService {
         };
         let file = match open_ro(&raw_char_path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => open_ro(&block_dev_path)?,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ResourceBusy
+                ) || e.raw_os_error() == Some(libc::EBUSY) =>
+            {
+                open_ro(&block_dev_path)?
+            }
             Err(e) => return Err(PlatformError::Io(e)),
         };
 
