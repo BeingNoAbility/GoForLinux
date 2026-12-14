@@ -11,8 +11,8 @@ use gfl_schema::{AppInstaller, MirrorPool, RemoteCatalog};
 
 use crate::EngineError;
 
-/// Default per-probe HTTP timeout for `verify-catalog --live` (tightened to 8s).
-const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+/// Default per-probe HTTP timeout for `verify-catalog --live`.
+const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub fn default_minisig_path(catalog_path: &Path) -> PathBuf {
     let mut os = catalog_path.as_os_str().to_os_string();
@@ -114,7 +114,13 @@ pub async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), EngineError>
 
     for (pool_id, pool) in &cat.mirror_pools {
         let all_tags = all_pool_tags(pool);
-        let report = rank_pool(&client, pool_id, pool, None, &all_tags, &probe_cfg).await;
+        let mut report = rank_pool(&client, pool_id, pool, None, &all_tags, &probe_cfg).await;
+        if !report.results.iter().any(|r| r.official && r.reachable) && pool_id != "gfl-togo-images"
+        {
+            // Retry once after a brief backoff so MirrorManager/CDN transient redirects don't flake CI.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            report = rank_pool(&client, pool_id, pool, None, &all_tags, &probe_cfg).await;
+        }
         let reachable_count = report.results.iter().filter(|r| r.reachable).count();
         let total_count = report.results.len();
         let official_ok = report.results.iter().any(|r| r.official && r.reachable);
@@ -172,7 +178,7 @@ pub async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), EngineError>
     for distro in &cat.distros {
         let iso_pool = cat.pool(distro, &distro.pools.iso)?;
         let all_tags = all_pool_tags(iso_pool);
-        let report = rank_pool(
+        let mut report = rank_pool(
             &client,
             &distro.pools.iso,
             iso_pool,
@@ -181,6 +187,18 @@ pub async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), EngineError>
             &probe_cfg,
         )
         .await;
+        if !report.results.iter().any(|r| r.official && r.reachable) {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            report = rank_pool(
+                &client,
+                &distro.pools.iso,
+                iso_pool,
+                Some(&distro.iso.relative_path),
+                &all_tags,
+                &probe_cfg,
+            )
+            .await;
+        }
         let reachable_count = report.results.iter().filter(|r| r.reachable).count();
         let total_count = report.results.len();
         let official_ok = report.results.iter().any(|r| r.official && r.reachable);

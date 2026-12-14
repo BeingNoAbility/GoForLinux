@@ -268,16 +268,49 @@ jobs:
       - name: Build Tauri v2 Windows NSIS & MSI installers
         working-directory: apps/desktop
         shell: pwsh
+        env:
+          GFL_VERSION: ${{ needs.check-release-needed.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          if ($env:GFL_SIGN_OVERRIDE_PATH) {
-            npx --no-install tauri build --bundles nsis,msi --config "$env:GFL_SIGN_OVERRIDE_PATH"
+          $ver = "$env:GFL_VERSION"
+          # WiX MSI ProductVersion rejects non-numeric SemVer pre-release tags like `-rc.1`
+          # ("optional pre-release identifier must be numeric-only and <= 65535").
+          # Build NSIS with the exact SemVer string, then build MSI with a numeric pre-release
+          # suffix (e.g. `0.5.0-rc.1` -> `0.5.0-1`) when `GFL_VERSION` contains a non-numeric tag.
+          if ($ver -match '^(\d+\.\d+\.\d+)-([A-Za-z]+)\.?(\d+)$') {
+            $msiVer = "$($Matches[1])-$($Matches[3])"
+            Write-Host "Pre-release SemVer '$ver' detected -> building NSIS with '$ver' and MSI with WiX-compliant '$msiVer'"
+            if ($env:GFL_SIGN_OVERRIDE_PATH) {
+              npx --no-install tauri build --bundles nsis --config "$env:GFL_SIGN_OVERRIDE_PATH"
+            } else {
+              npx --no-install tauri build --bundles nsis
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "tauri NSIS build failed with exit code $LASTEXITCODE"
+            }
+
+            $msiConf = @{ version = $msiVer }
+            if ($env:GFL_SIGN_OVERRIDE_PATH -and (Test-Path $env:GFL_SIGN_OVERRIDE_PATH)) {
+              $signObj = Get-Content $env:GFL_SIGN_OVERRIDE_PATH -Raw | ConvertFrom-Json -AsHashtable
+              $signObj["version"] = $msiVer
+              $msiConf = $signObj
+            }
+            $msiConfPath = Join-Path $env:RUNNER_TEMP "tauri.msi.version.conf.json"
+            Set-Content -Path $msiConfPath -Value ($msiConf | ConvertTo-Json -Depth 6 -Compress) -Encoding UTF8
+            npx --no-install tauri build --bundles msi --config "$msiConfPath"
+            if ($LASTEXITCODE -ne 0) {
+              throw "tauri MSI build failed with exit code $LASTEXITCODE"
+            }
           } else {
-            npx --no-install tauri build --bundles nsis,msi
-          }
-          if ($LASTEXITCODE -ne 0) {
-            throw "tauri build failed with exit code $LASTEXITCODE"
+            if ($env:GFL_SIGN_OVERRIDE_PATH) {
+              npx --no-install tauri build --bundles nsis,msi --config "$env:GFL_SIGN_OVERRIDE_PATH"
+            } else {
+              npx --no-install tauri build --bundles nsis,msi
+            }
+            if ($LASTEXITCODE -ne 0) {
+              throw "tauri build failed with exit code $LASTEXITCODE"
+            }
           }
 
       - name: Stage Windows release assets & stable aliases
