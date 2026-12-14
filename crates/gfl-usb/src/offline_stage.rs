@@ -210,6 +210,17 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn open_regular_file_nofollow_accepts_regular_and_rejects_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("sample.bin");
+        std::fs::write(&file_path, b"gfl-regular").unwrap();
+
+        let (_f, meta) = open_regular_file_nofollow(&file_path).unwrap();
+        assert_eq!(meta.len(), 11);
+        assert!(open_regular_file_nofollow(dir.path()).is_err());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_proc_self_fd_opens_regular_file_while_symlinks_stay_blocked() {

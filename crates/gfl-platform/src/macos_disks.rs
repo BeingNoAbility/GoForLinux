@@ -409,13 +409,11 @@ pub fn evaluate_macos_disks_from_plists(
             .to_string();
 
         let serial = serial_map.get(&bsd).cloned();
-        let model_up = model.to_ascii_uppercase();
         let is_ssd_like = dict_bool(info, "SolidState").or_else(|| {
             Some(
                 !removable
                     || bus == StorageBus::Thunderbolt
-                    || model_up.contains("SSD")
-                    || model_up.contains("NVME"),
+                    || crate::model_hints_external_ssd(&model),
             )
         });
 
