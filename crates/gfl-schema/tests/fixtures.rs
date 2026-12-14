@@ -43,9 +43,17 @@ fn catalog_is_consistent() {
     assert_eq!(cat.schema_version, SCHEMA_VERSION);
     cat.validate().expect("catalog references are consistent");
     for d in &cat.distros {
-        let sha = d.iso.sha256.as_deref().expect("pinned sha256");
-        assert_eq!(sha.len(), 64);
-        assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+        if let Some(sha) = d.iso.sha256.as_deref() {
+            assert_eq!(sha.len(), 64);
+            assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
+        } else {
+            // Rolling Fedora Atomic images (Bazzite) resolve live SHA-256 from official HTTPS CHECKSUM.
+            assert_eq!(
+                d.adapter, "fedora-atomic-v1",
+                "{}: non-atomic distro must pin sha256",
+                d.id
+            );
+        }
         assert!(d.iso.checksum_url.starts_with("https://"));
         for pid in [&d.pools.iso, &d.pools.pkg, &d.pools.flathub] {
             let pool = cat.pool(d, pid).unwrap();
