@@ -308,7 +308,8 @@ jobs:
           done
 
           # Flip draft -> published atomically after every chunk + SHA256SUMS (+ .minisig) is present.
-          gh release edit "$IMMUTABLE_TAG" --repo "$REPO" --draft=false
+          # Keep `--latest=false` so To-Go data snapshots never hijack GitHub's `Latest` badge from desktop releases.
+          gh release edit "$IMMUTABLE_TAG" --repo "$REPO" --draft=false --latest=false
 
       - name: Update moving `togo-images-v1` pointer release in a single serialized job
         env:
@@ -323,10 +324,11 @@ jobs:
           if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG" \
               --repo "$REPO" \
+              --latest=false \
               --title "GoForLinux — Reproducible Linux To Go Golden Images (v1)" \
               --notes "$NOTES"
           else
-            gh release edit "$TAG" --repo "$REPO" --notes "$NOTES"
+            gh release edit "$TAG" --repo "$REPO" --latest=false --notes "$NOTES"
           fi
 
           shopt -s nullglob
