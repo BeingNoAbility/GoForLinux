@@ -25,6 +25,7 @@ import { useEnvStore } from "./envStore";
 let speedtestReqId = 0;
 let inspectReqId = 0;
 let flathubReqId = 0;
+let usbDisksReqId = 0;
 
 export interface HardwareState {
   mirrors: MirrorSelection;
@@ -259,12 +260,15 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
   },
 
   refreshUsbDisks: async (includeFixed) => {
+    const reqId = ++usbDisksReqId;
     const effective = includeFixed ?? get().includeFixedUsb;
     try {
       const disks = await gflApi.listUsbDisks(effective);
+      if (reqId !== usbDisksReqId) return get().usbDisks;
       set({ usbDisks: disks });
       return disks;
     } catch {
+      if (reqId !== usbDisksReqId) return get().usbDisks;
       set({ usbDisks: [] });
       return [];
     }

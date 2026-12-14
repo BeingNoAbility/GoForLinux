@@ -393,9 +393,7 @@ export function UsbTargetCard({
 
                     <LinuxToGoPartitionTopologyBlueprint
                       diskBytes={d.size_bytes}
-                      bundleOffline={Boolean(
-                        output.bundle_offline_packages ?? true,
-                      )}
+                      bundleOffline={Boolean(output.bundle_offline_packages)}
                       t={t}
                     />
                   </div>
@@ -407,9 +405,7 @@ export function UsbTargetCard({
                       diskBytes={d.size_bytes}
                       isoBytes={expectedIsoBytes}
                       layout={effectiveUsbLayout}
-                      bundleOffline={Boolean(
-                        output.bundle_offline_packages ?? true,
-                      )}
+                      bundleOffline={Boolean(output.bundle_offline_packages)}
                       t={t}
                     />
                   </div>

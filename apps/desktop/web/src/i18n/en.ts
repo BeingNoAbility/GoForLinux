@@ -135,6 +135,7 @@ export const en = {
     readinessMsgs: {
       displayNamePending: "Set your Linux admin name & password",
       passwordPending: "Linux admin login password is not set yet",
+      passwordConfirmPending: "Please confirm your Linux admin password",
       usbTargetMissing: "Select a target USB flash drive (or switch output mode)",
       outputPathMissing: "Specify a destination file or directory path",
       localIsoMissing: "Choose a local official Linux ISO file",
@@ -168,8 +169,8 @@ export const en = {
     bundleOfflineTitle:
       "Zero-Wait Offline App & Flatpak Pre-Bundling (GFLCACHE)",
     bundleOfflineDesc:
-      "Pre-downloads your selected Flatpaks and direct DEB/RPM installers onto the USB stick so everything installs 100% offline during OS setup — zero download progress bars on first login.",
-    bundleOfflineBadge: "T=0s Desktop Ready",
+      "Optional (recommended for 16 GB+ USB drives): pre-downloads your selected Flatpaks and direct DEB/RPM installers onto the USB stick so everything installs 100% offline during OS setup. Keep off for 8 GB USB sticks (apps install online automatically).",
+    bundleOfflineBadge: "Optional · 16 GB+ USB",
     stages: {
       payload: "Payload",
       download: "ISO & Packages",
@@ -542,6 +543,7 @@ export const en = {
     displayName: "Full Name",
     username: "Linux Username",
     password: "Login Password (min 4 chars)",
+    passwordConfirm: "Confirm Password",
     hostname: "Computer Name (Hostname)",
     autoLogin: "Log in automatically on startup (disabled in Full-Wipe mode)",
     localeCard: "Language, Timezone & Keyboard",
@@ -588,6 +590,7 @@ export const en = {
         "Lowercase letters, digits, `_` or `-` only (must start with a-z or `_`, max 32)",
       usernameReserved: "Reserved system account name: ",
       passwordShort: "Password must be at least 4 characters",
+      passwordMismatch: "Passwords do not match",
       hostname:
         "Use letters, digits, and `-` only (cannot start or end with `-`)",
       timezone:
@@ -714,6 +717,8 @@ export const en = {
     webRecipeQrTitle: "Scan Recipe QR Code",
     webRecipeQrSubtitle:
       "Zero secrets embedded — scan on another device or open directly in the GoForLinux Desktop App.",
+    webRecipeQrTooLarge:
+      "This recipe includes too many apps to fit in a single QR code. Use Copy Recipe Link or Download .gfl.json instead.",
     modeSelectorTitle: "What are you building today?",
     modeSelectorSubtitle:
       "Choose your target workflow first so GoForLinux adapts safety checks, image format, and disk guidance.",

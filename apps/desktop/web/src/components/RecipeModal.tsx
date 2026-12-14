@@ -17,10 +17,9 @@ import type { DesktopDownloadOs } from "../lib/hostPlatform";
 import {
   buildCliInitSnippet,
   encodeRecipeDeepLink,
-  importRecipeTextOrShare,
 } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
-import type { GflRecipe, RecipeExportResponse } from "../types/gfl";
+import type { RecipeExportResponse } from "../types/gfl";
 import { Modal } from "./ui/Modal";
 
 const CANONICAL_RECIPE_WEB_BASE = "https://beingnoability.github.io/GoForLinux/";
@@ -59,7 +58,7 @@ export function makeSafeRecipeFilename(
 }
 
 export function RecipeModal({ onClose }: { onClose: () => void }) {
-  const { isTauri, t, catalog, hostInfo, webDownloadOs } = useEnvironment();
+  const { isTauri, t, hostInfo, webDownloadOs } = useEnvironment();
   const {
     distroId,
     username,
@@ -97,46 +96,6 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccessMsg, setImportSuccessMsg] = useState<string | null>(null);
-
-  const [clipboardCandidate, setClipboardCandidate] = useState<{
-    raw: string;
-    recipe: GflRecipe;
-  } | null>(null);
-
-  // Only auto-sniff clipboard inside the native Desktop App (`isTauri`) so mobile iOS Safari /
-  // WeChat browsers never trigger an unsolicited system paste-permission popup on modal open!
-  useEffect(() => {
-    if (!isTauri) return;
-    let active = true;
-    if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
-      return;
-    }
-    navigator.clipboard
-      .readText()
-      .then((clip) => {
-        if (!active) return;
-        const trimmed = clip.trim();
-        if (
-          !trimmed ||
-          trimmed.length > 24_576 ||
-          (!trimmed.includes("r=") && !trimmed.includes('"distro_id"'))
-        ) {
-          return;
-        }
-        try {
-          const parsed = importRecipeTextOrShare(trimmed, catalog);
-          setClipboardCandidate({ raw: trimmed, recipe: parsed });
-        } catch {
-          // Ignore non-recipe clipboard text silently.
-        }
-      })
-      .catch(() => {
-        // Ignore clipboard permission denial silently.
-      });
-    return () => {
-      active = false;
-    };
-  }, [catalog, isTauri]);
 
   useEffect(() => {
     if (tab !== "export") return;
@@ -232,7 +191,6 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
     setImportSuccessMsg(null);
     try {
       await importRecipeFromInput(raw);
-      setClipboardCandidate(null);
       setImportSuccessMsg(t.recipes.importSuccess);
     } catch (err: unknown) {
       setImportError(err instanceof Error ? err.message : String(err));
@@ -310,44 +268,6 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
             <X className="w-4 h-4" />
           </button>
         </div>
-
-        {/* Clipboard Bridge Banner (Desktop App Only) */}
-        {clipboardCandidate && (
-          <div className="px-4 sm:px-5 py-2.5 bg-emerald-500/[0.09] border-b border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="inline-flex items-center gap-2 text-emerald-200 min-w-0">
-              <ClipboardPaste className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span className="truncate">
-                {t.recipes.clipboardDetectedPrefix}{" "}
-                <strong className="text-zinc-100">
-                  {clipboardCandidate.recipe.name ||
-                    clipboardCandidate.recipe.distro_id}
-                </strong>
-              </span>
-            </span>
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                disabled={importing}
-                onClick={() => {
-                  setTab("import");
-                  setImportText(clipboardCandidate.raw);
-                  void applyImportPayload(clipboardCandidate.raw);
-                }}
-                className="h-7 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs cursor-pointer"
-              >
-                {t.recipes.clipboardImportBtn}
-              </button>
-              <button
-                type="button"
-                onClick={() => setClipboardCandidate(null)}
-                aria-label={t.recipes.bannerDismiss}
-                className="p-1 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* Tabs */}
         <div className="px-4 sm:px-5 pt-2 border-b border-white/[0.07] flex items-center gap-3 bg-surface-0">

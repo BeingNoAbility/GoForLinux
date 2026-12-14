@@ -418,7 +418,8 @@ export function validateRecipe(
   }
 
   if (catalog) {
-    if (!catalog.distros.some((d) => d.id === distroId)) {
+    const distro = catalog.distros.find((d) => d.id === distroId);
+    if (!distro) {
       throw new Error(`Unknown distribution \`${distroId}\` in recipe.`);
     }
     for (const p of presetIds) {
@@ -446,6 +447,15 @@ export function validateRecipe(
       ) {
         throw new Error(
           `Curated app \`${a}\` is not available in region \`${validRegion}\`.`,
+        );
+      }
+      const hasInstaller =
+        Boolean(app.installers[distro.family]) ||
+        (distro.adapter === "fedora-atomic-v1" &&
+          Boolean(app.immutable_installer));
+      if (!hasInstaller) {
+        throw new Error(
+          `Curated app \`${a}\` has no installer for \`${distro.family}\`.`,
         );
       }
     }

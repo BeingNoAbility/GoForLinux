@@ -112,23 +112,25 @@ export function EmergencyQrCheatSheetCard({
       </div>
 
       <div className="flex flex-col @md:flex-row items-center @md:items-start gap-4">
-        <div className="p-2 rounded-lg bg-white shrink-0 shadow-xs">
-          <svg
-            viewBox={`0 0 ${cheatSheetQr.viewBoxSize} ${cheatSheetQr.viewBoxSize}`}
-            width={168}
-            height={168}
-            shapeRendering="crispEdges"
-            role="img"
-            aria-label={t.flashExtras.cheatSheetTitle}
-          >
-            <rect
-              width={cheatSheetQr.viewBoxSize}
-              height={cheatSheetQr.viewBoxSize}
-              fill="#ffffff"
-            />
-            <path d={cheatSheetQr.pathD} fill="#09090b" />
-          </svg>
-        </div>
+        {cheatSheetQr && (
+          <div className="p-2 rounded-lg bg-white shrink-0 shadow-xs">
+            <svg
+              viewBox={`0 0 ${cheatSheetQr.viewBoxSize} ${cheatSheetQr.viewBoxSize}`}
+              width={168}
+              height={168}
+              shapeRendering="crispEdges"
+              role="img"
+              aria-label={t.flashExtras.cheatSheetTitle}
+            >
+              <rect
+                width={cheatSheetQr.viewBoxSize}
+                height={cheatSheetQr.viewBoxSize}
+                fill="#ffffff"
+              />
+              <path d={cheatSheetQr.pathD} fill="#09090b" />
+            </svg>
+          </div>
+        )}
 
         <div className="min-w-0 flex-1 space-y-2.5 w-full">
           <div>

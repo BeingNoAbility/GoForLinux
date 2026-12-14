@@ -8,9 +8,9 @@
 2. **目录隔离与 Secure Boot 直通**：
    - 官方微软签名 `EFI/BOOT/BOOTX64.EFI`（`shimx64.efi`）与 `grubx64.efi` **原字节保留**。
    - 所有 GoForLinux 生成文件统一收纳于 `/gfl/` 下；唯一重写的官方文件为纯文本 `grub.cfg`（原始菜单完整保留在 `Advanced options (original boot menu)` 子菜单内）。
-3. **静态脚本 + 单一转义环境文件（零命令注入面）**：
-   - 所有逻辑位于静态脚本 `assets/{lib.sh,provision.sh,distro-ubuntu.sh,distro-fedora.sh,gfl-doctor.sh,gfl-ntfs-steam-helper.sh}`，构建与测试期强制通过 `bash -n` 与 `shellcheck`（零警告）。
-   - 用户输入仅写入单引号严格转义的 `/usr/local/lib/goforlinux/gfl.env`（权限 `0600`）；Wi-Fi 预共享密钥仅写入 `/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection`（权限 `0600`，兼容 Netplan UTF-8 `ssid=`、纯数字 SSID 字节数组兜底与 WPA2-PSK / WPA3-SAE `key-mgmt=sae`）。
+3. **纯 Rust 静态 musl 运维代理 (`gfl-agent`) 与凭据分离（零 Shell 注入面）**：
+   - 目标机端所有装机、存储守卫、To-Go 首启、自检与 NTFS 游戏库逻辑已全面收口为单文件静态链接的 `x86_64-unknown-linux-musl` 二进制 `/usr/local/bin/gfl-agent`（附多调用软链 `gfl-doctor`、`gfl-ntfs-steam-helper`、`gfl-setup-nvidia-mok`），由 `gfl-adapter` 编译期校验 ELF 头后直接嵌入，彻底告别数百行内联 Shell/Python 脚本。
+   - 非敏感元数据写入 `0644` 的 `/usr/local/lib/goforlinux/plan-meta.json`，敏感凭据（代理认证、临时哈希等）隔离写入 `0600` 的 `/usr/local/lib/goforlinux/plan-secrets.json`；Wi-Fi 预共享密钥写入 `0600` 的 `/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection`；`/var/log/goforlinux.log` 强制 `0600` 权限并对 URL 凭据脱敏。
 4. **全自动清盘模式的单内盘安全门禁（Single-Internal-Disk Wipe Guard）**：
    - 在 `safety_mode == full_wipe_unattended` 下，**严禁**盲目使用 `size: largest` 或无限制 `clearpart --all`（防止在“512 GB NVMe 系统盘 + 2 TB 机械备份盘”台式机上误抹数据盘）。
    - Ubuntu（`early-commands`）与 Fedora（`%pre`）均扫描 `/sys/block/*`，剔除虚拟块设备（`loop*`/`ram*`/`zram*`/`sr*`/`dm-*`/`md*`/`mmcblk*boot*`/`mmcblk*rpmb*`）、承载安装介质的设备（`/cdrom`、`/run/initramfs/live` 及卷标 `GOFORLINUX`/`GFLBOOT`/`CIDATA`/`OEMDRV`）、USB 总线传输设备（sysfs `/usb` 或 `ID_BUS=usb`）、只读/可移动设备（`ro=1`/`removable=1`）及 `< 8 GiB` 小容量盘：
@@ -18,7 +18,7 @@
      - **若检测到 `0` 块或 `> 1` 块内部磁盘**，自动降级回图形化安装器的磁盘选择界面（Ubuntu `interactive-sections: [storage]` / Fedora `Installation Destination`），并将原因写入日志。
 5. **双系统硬件时钟与 SSH 加固**：
    - `safety_mode == interactive_storage`（双系统主流场景）默认启用本地 RTC 时钟兼容（`timedatectl set-local-rtc 1` / `/etc/adjtime` `LOCAL`），消除切回 Windows 后系统时间偏差 8 小时的经典痛点。
-   - 若配置了 `ssh_authorized_keys`，以目标用户真实 UID/GID 原子落盘 `~/.ssh/authorized_keys`（`0600`）并恢复 SELinux 上下文；若启用 `enable_ssh_server` 且存在公钥，自动写入 `/etc/ssh/sshd_config.d/50-goforlinux.conf` 强制关闭密码 SSH 登录与 root 登录。
+   - 若配置了 `ssh_authorized_keys`，以目标用户真实 UID/GID 原子落盘 `~/.ssh/authorized_keys`（`0600`）并恢复 SELinux 上下文；若启用 `enable_ssh_server` 且公钥实际落盘成功，自动写入高优先级 `/etc/ssh/sshd_config.d/10-goforlinux-keyonly.conf`（优先于 `50-cloud-init.conf` / `50-redhat.conf`）强制关闭密码 SSH 登录与 root 登录。
 6. **全英文 GRUB 菜单标题**（规避主板 UEFI 固件缺中文字库导致方块乱码）：
    - 默认项（5 秒倒计时）：`GoForLinux: Safe Preconfigured Install of <Distro> (Confirm Disk Only)`
    - 体验项：`Try <Distro> Live Desktop (No Changes to This PC)`
@@ -40,15 +40,11 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
     ├── README.txt                # 启动热键说明与 Wi-Fi 隐私提醒
     ├── intent.redacted.json      # 脱敏后的配置快照（供排障或配方复用）
     ├── payload/                  # 独立暂存载荷（避免 user-data 内联 base64 泄露凭据）
-    │   ├── 00-gfl.env
-    │   ├── 01-lib.sh
-    │   ├── 02-provision.sh
-    │   ├── 03-distro-ubuntu.sh
-    │   ├── 04-gfl-firstboot.service
-    │   ├── 05-flathub.flatpakrepo
-    │   ├── 06-gfl-doctor.sh
-    │   ├── 07-gfl-ntfs-steam-helper.sh
-    │   └── 08-goforlinux-wifi.nmconnection
+    │   ├── 00-plan-meta.json     # 0644 非敏感装机元数据
+    │   ├── 01-plan-secrets.json  # 0600 隔离敏感凭据（代理认证等）
+    │   ├── 02-gfl-agent          # 0755 静态 musl 目标机运维代理
+    │   ├── 03-setup-receipt.html # 离线装机成绩单与同款配方二维码
+    │   └── ...                   # 可选 goforlinux-wifi.nmconnection (0600) 等
     ├── seed/                     # 安全半自动模式 NoCloud 种子（零明文/base64 凭据）
     │   ├── meta-data
     │   └── user-data
@@ -104,8 +100,8 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
 ## 5. `Linux To Go` 随身固态工作站种子与首启引擎（`gfl_adapter::togo` + `gfl-togo-early.service`）
 
 - **`GFLSEED` 交付载荷（`generate_togo_seed_files`）**：
-  - 生成一次性 `32 MiB` FAT32 分区（卷标 `GFLSEED`）所需的 `gfl.env`（标记 `GFL_TOGO='1'`、`GFL_DUALBOOT_SAFE='0'`，并注入 `SC-01` 宿主锁定的 `GFL_DIRECT_SHA256`）、`lib.sh`、`provision.sh`、对应发行版脚本、`gfl-togo-init.sh`、`gfl-togo-early.service`、预置 Wi-Fi `.nmconnection`（`0600`）、离线装机成绩单 `setup-receipt.html` 与 `gfl-doctor`。
-- **首启 `< 3 秒` 早启动流水线（`gfl-togo-early.service` -> `gfl-togo-init.sh`）**：
+  - 生成一次性 `32 MiB` FAT32 分区（卷标 `GFLSEED`）所需的 `plan-meta.json`（标记 `is_togo: true` 并注入宿主锁定的 64 位直装包 SHA-256）、`plan-secrets.json`（含一次性 `password_sha512`，导入后立即剥离）、静态 musl `gfl-agent`、预置 Wi-Fi `.nmconnection`（`0600`）与离线装机成绩单 `setup-receipt.html`。
+- **首启 `< 3 秒` 早启动流水线（`gfl-togo-early.service` -> `gfl-agent togo-init --action grow-and-seed`）**：
   1. 在 `display-manager.service` 启动前在线将 `GFLROOT` 扩容至整块移动固态盘物理上限（Btrfs 执行 `btrfs filesystem resize max /`，ext4 执行 `resize2fs`），并确保重新生成唯一 `/etc/machine-id` 与 OpenSSH 主机密钥。
   2. 创建/配置目标管理员账户、`$6$` SHA-512 密码哈希、免密 `authorized_keys`（强制关闭密码 SSH 登录防爆破）、主机名、Locale、时区、键盘布局、预置 Wi-Fi 与桌面显示管理器自动登录。
   3. 写入闪存延寿与宿主隔离策略：`btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram`（零磁盘 Swap）、`journald` `SystemMaxUse=64M`、`ENV{UDISKS_AUTO}="0"`（禁止自动挂载宿主电脑内置非 USB 硬盘）与 `AllowHibernation=no`。

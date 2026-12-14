@@ -20,18 +20,21 @@ qrcode.stringToBytes = (str: string): number[] =>
 
 /**
  * Encode a UTF-8 string into a square boolean QR module matrix (default ECC Level M).
+ *
+ * Returns `null` when `text` exceeds `maxBytes` rather than silently truncating and corrupting
+ * `#r=` base64url recipe links.
  */
 export function encodeQrMatrix(
   text: string,
   ecc: "L" | "M" | "Q" | "H" = "M",
   maxBytes = ecc === "L" ? QR_URL_MAX_UTF8_BYTES : QR_MAX_UTF8_BYTES,
-): boolean[][] {
-  let payload = text;
-  while (utf8Encoder.encode(payload).length > maxBytes && payload.length > 0) {
-    payload = payload.slice(0, -4);
+): boolean[][] | null {
+  const payload = text || "GoForLinux";
+  if (utf8Encoder.encode(payload).length > maxBytes) {
+    return null;
   }
   const qr = qrcode(0, ecc);
-  qr.addData(payload || "GoForLinux", "Byte");
+  qr.addData(payload, "Byte");
   qr.make();
   const count = qr.getModuleCount();
   const matrix: boolean[][] = [];
@@ -48,6 +51,7 @@ export function encodeQrMatrix(
 /**
  * Convert a QR boolean matrix into a single crisp SVG `<path d="..." />` string + viewBox size
  * including the ISO/IEC 18004 standard 4-module quiet zone around the symbol.
+ * Returns `null` if the payload exceeds QR byte capacity for the chosen ECC level.
  */
 export function renderQrSvgPath(
   text: string,
@@ -55,8 +59,11 @@ export function renderQrSvgPath(
 ): {
   viewBoxSize: number;
   pathD: string;
-} {
+} | null {
   const matrix = encodeQrMatrix(text, ecc);
+  if (!matrix) {
+    return null;
+  }
   const quiet = 4;
   const n = matrix.length;
   const parts: string[] = [];

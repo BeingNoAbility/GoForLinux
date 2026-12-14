@@ -136,6 +136,7 @@ export const zhCN: Dictionary = {
     readinessMsgs: {
       displayNamePending: "尚未填写 Linux 管理员姓名与登录密码",
       passwordPending: "尚未设置 Linux 管理员登录密码",
+      passwordConfirmPending: "请再次输入以确认管理员登录密码",
       usbTargetMissing: "尚未选择目标 U 盘 / 移动固态硬盘（请插入设备或切换输出模式）",
       outputPathMissing: "尚未填写导出镜像或目录路径",
       localIsoMissing: "尚未选择本地官方 Linux ISO 镜像文件",
@@ -168,8 +169,8 @@ export const zhCN: Dictionary = {
     bundleOfflineTitle:
       "预下载所选软件与 Flatpak 离线包至 U 盘（GFLCACHE 零等待秒装）",
     bundleOfflineDesc:
-      "制盘时在当前电脑提前拉取并校验 Flathub 静态增量包与官方 DEB/RPM 直装包写入 U 盘；安装系统时 100% 本地离线直装，进桌面第一秒全部软件已就绪，无需再看下载进度条。",
-    bundleOfflineBadge: "T=0s 进桌面即就绪",
+      "可选（推荐 16 GB 以上 U 盘开启）：制盘时提前拉取并校验 Flatpak 与官方 DEB/RPM 离线包写入 U 盘，安装时 100% 离线直装；8 GB U 盘建议保持关闭（系统安装或首次启动时自动联网安装）。",
+    bundleOfflineBadge: "可选 · 推荐 16 GB+ U 盘",
     stages: {
       payload: "生成载荷",
       download: "镜像与离线包",
@@ -537,6 +538,7 @@ export const zhCN: Dictionary = {
     displayName: "显示名称",
     username: "Linux 用户名（小写字母开头）",
     password: "登录密码（至少 4 位）",
+    passwordConfirm: "确认登录密码",
     hostname: "电脑名称（Hostname）",
     autoLogin: "开机自动登录桌面（全自动清盘模式下为安全自动禁用）",
     localeCard: "系统语言、时区与键盘布局",
@@ -583,6 +585,7 @@ export const zhCN: Dictionary = {
         "仅允许小写字母、数字、`_` 或 `-`（必须以小写字母或 `_` 开头，最长 32 位）",
       usernameReserved: "系统保留账号名称，不可使用：",
       passwordShort: "登录密码至少需要 4 个字符",
+      passwordMismatch: "两次输入的密码不一致",
       hostname: "仅允许字母、数字与 `-`（可含点号域名，首尾不能为 `-`）",
       timezone:
         "请输入有效的 IANA 时区（如 Asia/Shanghai、Europe/Berlin、UTC）",
@@ -708,6 +711,8 @@ export const zhCN: Dictionary = {
     webRecipeQrTitle: "扫码带走装机配方",
     webRecipeQrSubtitle:
       "不含任何密码或 Wi-Fi 密钥 — 手机扫码转发或在电脑端 GoForLinux 桌面客户端一键导入。",
+    webRecipeQrTooLarge:
+      "当前配方包含的应用较多，超出单张二维码容量限制。请点击「复制配方链接」或下载 .gfl.json 文件转发。",
     modeSelectorTitle: "今天想制作哪种 Linux 介质？",
     modeSelectorSubtitle:
       "先确定使用方式，GoForLinux 会自动适配安全策略、镜像来源与分区指引。",

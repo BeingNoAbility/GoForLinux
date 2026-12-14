@@ -35,7 +35,7 @@ export interface BuildState {
     expectedDiskSize?: number | null;
     expectedDiskSerial?: string | null;
     onSuccess?: () => Promise<void>;
-  }) => Promise<void>;
+  }) => Promise<boolean>;
 }
 
 export const useBuildStore = create<BuildState>((set, get) => ({
@@ -137,10 +137,12 @@ export const useBuildStore = create<BuildState>((set, get) => ({
       });
       set({ restoreUsbResult: res });
       await onSuccess?.();
+      return true;
     } catch (err: unknown) {
       set({
         restoreUsbError: err instanceof Error ? err.message : String(err),
       });
+      return false;
     } finally {
       set({ restoringUsb: false });
     }

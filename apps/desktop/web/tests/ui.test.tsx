@@ -117,6 +117,7 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
       displayName: "",
       username: "",
       plainPassword: "",
+      confirmPassword: "",
       hostname: "",
       safetyMode: "interactive_storage",
       targetPcScope: "this_pc",
@@ -124,7 +125,7 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
         mode: "usb_uefi",
         iso_source: { kind: "download", local_path: null },
         target_disk_id: null,
-        bundle_offline_packages: true,
+        bundle_offline_packages: false,
       },
       software: { preset_ids: [], curated_ids: ["chrome"], flatpak_ids: [] },
       touchedFields: {},
@@ -204,11 +205,12 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
     expect(nav).toHaveTextContent(`4. ${en.workbench.sections.flash}`);
     expect(screen.getByRole("button", { name: en.v05.toolsBtn })).toBeInTheDocument();
 
-    // Verify PanelAccount has blank defaults (no Alex Morgan) and hides SHA-512 $6$ badge
+    // Verify PanelAccount has blank defaults (no Alex Morgan), hides SHA-512 $6$ badge, and shows Confirm Password
     cleanup();
     render(<PanelAccount />);
     const displayInput = screen.getByLabelText(/Full Name/i);
     expect(displayInput).toHaveValue("");
+    expect(screen.getByLabelText(new RegExp(en.step2.passwordConfirm, "i"))).toHaveValue("");
     expect(screen.queryByText(/Alex Morgan/i)).toBeNull();
     expect(screen.queryByText(/SHA-512 \$6\$/i)).toBeNull();
   });
@@ -311,12 +313,13 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
       displayName: "Sam",
       username: "sam",
       plainPassword: "password123",
+      confirmPassword: "password123",
       hostname: "sam-pc",
       output: {
         mode: "usb_uefi",
         iso_source: { kind: "download", local_path: null },
         target_disk_id: "\\\\.\\PhysicalDrive2",
-        bundle_offline_packages: true,
+        bundle_offline_packages: false,
       },
     });
     useHardwareStore.setState({
@@ -388,7 +391,7 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
     ).toBeInTheDocument();
   });
 
-  it("auto-sniffs `#r=` recipe from clipboard on Desktop startup and shows 1-click import banner", async () => {
+  it("does NOT perform unsolicited clipboard reads on Desktop startup or window focus", async () => {
     useEnvStore.setState({ appMode: "desktop", isTauri: true });
     const shareHash = encodeRecipeShareHash({
       schema_version: 1,
@@ -413,12 +416,10 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
     });
 
     render(<App />);
-    await waitFor(() => {
-      expect(screen.getByText(/Workstation Blueprint/i)).toBeInTheDocument();
-      expect(
-        screen.getByRole("button", { name: en.v05.clipboardBanner.importBtn }),
-      ).toBeInTheDocument();
-    });
+    window.dispatchEvent(new Event("focus"));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(readTextMock).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Workstation Blueprint/i)).toBeNull();
   });
 
   it("hides unset-password banner and fake GRUB tab in Web PayloadPreviewModal", async () => {
@@ -552,5 +553,26 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
     expect(userInput).toHaveAttribute("aria-invalid", "true");
     expect(screen.getByRole("alert")).toHaveTextContent("Username is required");
     expect(screen.getByText(/Warning:/i)).toHaveClass("sr-only");
+  });
+
+  it("blocks Desktop readiness when Confirm Password mismatches and clears error once matched", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({ appMode: "desktop", isTauri: true });
+    render(<PanelAccount />);
+
+    const pwInput = screen.getByLabelText(new RegExp(en.step2.password.replace(/[()]/g, "\\$&"), "i"));
+    const confirmInput = screen.getByLabelText(new RegExp(en.step2.passwordConfirm, "i"));
+
+    await user.type(pwInput, "StrongPass2026!");
+    await user.type(confirmInput, "WrongPass2026!");
+    await user.tab();
+
+    expect(screen.getByRole("alert")).toHaveTextContent(en.step2.validation.passwordMismatch);
+
+    await user.clear(confirmInput);
+    await user.type(confirmInput, "StrongPass2026!");
+    await user.tab();
+
+    expect(screen.queryByText(en.step2.validation.passwordMismatch)).toBeNull();
   });
 });

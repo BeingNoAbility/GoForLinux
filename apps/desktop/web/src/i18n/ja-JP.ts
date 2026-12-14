@@ -137,6 +137,7 @@ export const jaJP: Dictionary = {
     readinessMsgs: {
       displayNamePending: "Linux 管理者名とログインパスワードが未設定です",
       passwordPending: "Linux 管理者パスワードが未入力です",
+      passwordConfirmPending: "確認用パスワードを再入力してください",
       usbTargetMissing:
         "書き込み先のUSBメモリ／外付けSSDを選択してください（または出力モードを変更）",
       outputPathMissing: "出力先のファイルまたはフォルダパスを指定してください",
@@ -172,8 +173,8 @@ export const jaJP: Dictionary = {
     bundleOfflineTitle:
       "選択アプリ＆FlatpakをUSBへ事前同梱（GFLCACHE 待ち時間ゼロ導入）",
     bundleOfflineDesc:
-      "選択したFlatpakおよび公式DEB/RPMパッケージをUSB作成時にPC上で事前ダウンロードして同梱します。OSインストール中に100%オフラインで導入されるため、初回ログイン直後から待ち時間ゼロで使えます。",
-    bundleOfflineBadge: "初回起動 T=0秒で即利用可能",
+      "任意（16 GB 以上の USB 推奨）：選択した Flatpak および公式 DEB/RPM パッケージを事前同梱し、オフライン導入します。8 GB USB ではオフのままを推奨します（初回起動時に自動オンライン導入）。",
+    bundleOfflineBadge: "任意 · 16 GB+ USB 推奨",
     stages: {
       payload: "設定生成",
       download: "ISOとオフライン包",
@@ -548,6 +549,7 @@ export const jaJP: Dictionary = {
     displayName: "表示名（フルネーム）",
     username: "Linux ユーザー名（半角小文字）",
     password: "ログインパスワード（4文字以上）",
+    passwordConfirm: "パスワードの確認",
     hostname: "コンピュータ名（ホスト名）",
     autoLogin: "起動時に自動ログインする（全消去モード時は安全のため無効）",
     localeCard: "システム言語、タイムゾーン、キーボード",
@@ -595,6 +597,7 @@ export const jaJP: Dictionary = {
         "半角英小文字、数字、`_`、`-` のみ（先頭は a-z または `_`、最大32文字）",
       usernameReserved: "システム予約済みアカウント名のため使用できません: ",
       passwordShort: "パスワードは4文字以上で入力してください",
+      passwordMismatch: "パスワードが一致しません",
       hostname:
         "RFC 1123 ホスト名形式で入力してください（英数字と `-`、先頭・末尾の `-` 不可）",
       timezone:
@@ -724,6 +727,8 @@ export const jaJP: Dictionary = {
     webRecipeQrTitle: "レシピ QR コードをスキャン",
     webRecipeQrSubtitle:
       "機密情報は一切含まれません — 別端末へ送信するか、GoForLinux デスクトップアプリで直接開けます。",
+    webRecipeQrTooLarge:
+      "選択アプリが多いため単一の QR コード容量を超えています。「レシピリンクをコピー」または .gfl.json ダウンロードをご利用ください。",
     modeSelectorTitle: "どの起動メディアを作成しますか？",
     modeSelectorSubtitle:
       "用途を先に選ぶことで、安全チェック・取得イメージ・ディスク案内が自動で最適化されます。",

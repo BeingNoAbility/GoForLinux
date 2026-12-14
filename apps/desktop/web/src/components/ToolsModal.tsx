@@ -19,6 +19,7 @@ import {
   useEnvironment,
   useIntentConfig,
 } from "../state/wizardStore";
+import { useBuildStore } from "../stores/buildStore";
 import { formatSize } from "./flash/PartitionBlueprints";
 import { Button } from "./ui/Button";
 import { Field, TextInput } from "./ui/Field";
@@ -101,8 +102,16 @@ export function ToolsModal({
     if (!selectedDisk) return;
     setConfirmStep(false);
     clearRestoreUsbStatus();
-    await restoreSelectedUsb(restoreLabel, selectedDisk.disk_id);
-    announceStatus(t.usbRestore.successTitle, "polite");
+    const ok = await restoreSelectedUsb(restoreLabel, selectedDisk.disk_id);
+    if (ok) {
+      announceStatus(t.usbRestore.successTitle, "polite");
+    } else {
+      const errMsg = useBuildStore.getState().restoreUsbError;
+      announceStatus(
+        errMsg ? translateBackendError(errMsg, uiLang).headline : t.usbRestore.restoring,
+        "assertive",
+      );
+    }
   };
 
   return (

@@ -7,14 +7,17 @@ GoForLinux is a cross-platform Linux boot media and portable system workbench av
 - **Online Recipe Studio**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — customize a Linux setup in your browser (zero secrets collected), share a `#r=` recipe link or QR code, and open it in the Desktop App with one click.
 - **Download Desktop App & CLI**: [Latest GitHub Release](https://github.com/BeingNoAbility/GoForLinux/releases/latest) (Windows x64, macOS Apple Silicon, and Linux x86_64)
 
-## Three Ways to Use GoForLinux
+## Support Tiers & Media Modes
 
+### Tier 1 — Core Recommended Workflows
 1. **Pre-Configured UEFI Installer USB (PC Install & Dual-Boot)**
-   Turns an official Linux ISO into a UEFI Secure Boot-compatible installer USB. Language, account, Wi-Fi, fast regional mirrors, GPU drivers, codecs, input methods, and selected apps are configured automatically; during installation, the installer pauses at disk selection so you choose the target drive or free partition.
+   Turns an official Linux ISO into a UEFI Secure Boot-compatible installer USB for **Ubuntu 26.04 LTS**, **Fedora KDE Plasma 45**, and **Bazzite (KDE / NVIDIA RTX)**. Language, account, Wi-Fi, fast regional mirrors, GPU drivers, codecs, input methods, and selected apps are configured automatically; during installation, the installer pauses at disk selection so you choose the target drive or free partition.
 2. **`Linux To Go` Portable SSD (Run Full Linux from an External USB SSD)**
    Streams a complete, persistent Linux desktop directly onto a 32 GB+ USB 3.2 SSD or NVMe Portable SSD. Boot on any x86_64 PC from the UEFI Boot Menu with your files, apps, and workspace stored on the external drive — without repartitioning the computer.
-3. **Ventoy Multi-Recipe Drives & Virtual Machine Seeds**
-   Add one or more named auto-install setups onto an existing Ventoy USB drive without reformatting (multiple profiles can share a single official ISO), or export a lightweight ~1 MiB `CIDATA` / `OEMDRV` VM seed ISO or virtual `.img` disk.
+
+### Tier 2 — Advanced & Beta Modes
+3. **Ventoy Multi-Recipe Drives, Virtual Machine Seeds & Full-Wipe Unattended *(Beta)***
+   Add one or more named auto-install setups onto an existing Ventoy USB drive without reformatting (multiple profiles can share a single official ISO), export a lightweight ~1 MiB `CIDATA` / `OEMDRV` VM seed ISO or virtual `.img` disk, or arm the single-internal-disk Full-Wipe boot entry for lab imaging.
 
 ## Supported Linux Editions
 
@@ -53,15 +56,15 @@ First-run notes:
 1. **Follow the Built-In Prep Checklist in Step 4**:
    - Choose **For THIS PC** in Step 4 to see interactive host readiness checks (Windows Fast Startup, BitLocker, Intel VMD Safe Mode guide with 1-click `bcdedit` copy, and disk space). Choose **For ANOTHER PC** to hide local host warnings.
    - Open Windows **Disk Management** (`diskmgmt.msc`) to shrink a partition (60 GB+ recommended, leaving **Unallocated** space) and disable **Fast Startup** in **Power Options** (`powercfg.cpl`).
-2. **Configure & Flash USB**: Launch GoForLinux (or copy a `#r=` link from the [Online Recipe Studio](https://beingnoability.github.io/GoForLinux/) — the Desktop app detects `#r=` links on your clipboard automatically), pick your edition and apps, set your Linux username and password, insert an 8 GB+ USB stick (identified by drive letter & volume label), and click **Create Installer USB**. Partition headers and boot files are verified automatically before finishing.
+2. **Configure & Flash USB**: Launch GoForLinux (or open a `goforlinux://` link / paste a `#r=` link from the [Online Recipe Studio](https://beingnoability.github.io/GoForLinux/) via **Recipes & Share -> Paste from Clipboard**), pick your edition and apps, set and confirm your Linux username and password, insert an 8 GB+ USB stick (16 GB+ if you enable optional offline app pre-bundling), and click **Create Pre-Configured Boot Media**. Partition headers and boot files are verified automatically before finishing.
 3. **Scan the Boot-Key Card & Reboot**: On the dedicated Completion Screen, select your PC brand (ASUS, Lenovo, ThinkPad, Dell, HP, Acer, MSI, Gigabyte) and scan the `168×168` offline QR cheat-sheet with your phone for boot-menu hotkeys and target-language disk instructions. Reboot from USB into **`GoForLinux: Safe Preconfigured Install`** and select your free space.
 
 ## Key Capabilities
 
-- **Regional Mirror Speedtest & Offline App Pre-Bundling (`GFLCACHE`)**: Probes ISO, system package, RPM Fusion, and Flathub mirrors concurrently for your region (Global, Mainland China, Japan, Korea). Enabling **Offline App Pre-Bundling (`GFLCACHE`)** downloads your selected Flatpaks and native `.deb`/`.rpm` packages onto the USB drive ahead of time so installation completes offline.
+- **Regional Mirror Speedtest & Optional Offline App Pre-Bundling (`GFLCACHE`)**: Probes ISO, system package, RPM Fusion, and Flathub mirrors concurrently for your region (Global, Mainland China, Japan, Korea). Offline pre-bundling (`GFLCACHE`) is **opt-in** so standard 8 GB USB sticks stay fast and slim (apps install online automatically); enable it on 16 GB+ drives to pre-bundle Flatpaks and verified `.deb`/`.rpm` packages onto the USB for zero-network installation.
 - **Desktop Comfort, Graphics & PC Gaming**: Configures NVIDIA/AMD drivers, MP4/H.264/HEVC codecs, Wayland fractional scaling, Variable Refresh Rate (VRR), 32-bit Vulkan, GameMode, and MangoHud. Includes `gfl-ntfs-steam-helper` for linking existing Windows NTFS `SteamLibrary` folders cleanly under Steam Proton.
 - **Input Methods & Developer Tooling**: Optional Pinyin, Japanese Mozc, and Korean Hangul input methods with crisp CJK font rendering; optional compiler toolchain (Git, C/C++, CMake, Python, `ripgrep`, JetBrains Mono), Rootless Podman or Docker Engine, SSH authorized keys, and `~/dotfiles` repository cloning.
-- **Web Recipe Studio & Top-500 Static Flathub Index**: Search 500 popular Flathub apps with real icons right in the browser (mobile-optimized handoff with QR & `#r=` copy link), and import instantly in the Desktop App via the clipboard banner or `goforlinux://` deep link.
+- **Web Recipe Studio & Top-500 Static Flathub Index**: Search 500 popular Flathub apps with real icons right in the browser (mobile-optimized handoff with QR & `#r=` copy link), and import into the Desktop App via `goforlinux://` deep links or **Recipes & Share -> Paste from Clipboard**.
 - **Disk & Cache Tools + 1-Click USB Capacity Restore**: Manage cached ISOs / `GFLCACHE` bundles and restore any multi-partition boot stick back to a full-capacity `FAT32` or `exFAT` drive inside the dedicated **Disk & Cache Tools** drawer.
 - **Supply-Chain Hardening**: Signed catalogs verified via Ed25519 Minisign key rotation ring; first-party Linux To Go releases publish immutable dated snapshots (`togo-YYYY-MM-DD`) alongside `SHA256SUMS.minisig` enforcement (when `GFL_TOGO_MINISIGN_KEY` is configured).
 
@@ -98,7 +101,7 @@ rustup target add x86_64-unknown-linux-musl
 cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
 # 2. Run frontend tests, typecheck, and both Desktop & Web Recipe Studio builds
-cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run build:desktop && npm run build:web
+cd apps/desktop/web && npm ci && npm test && npm run typecheck && npm run build:desktop && npm run build:web
 
 # 3. Run Rust formatting check, Clippy lints, and workspace test suite
 cargo fmt --all -- --check

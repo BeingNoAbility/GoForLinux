@@ -156,6 +156,8 @@ export function PanelAccount() {
     usernameTouched,
     plainPassword,
     setPlainPassword,
+    confirmPassword,
+    setConfirmPassword,
     hostname,
     setHostname,
     hostnameTouched,
@@ -236,7 +238,10 @@ export function PanelAccount() {
   const effectiveMirrorOpen =
     mirrorDrawerOpen || hasProxyError || Boolean(speedtestError);
   const passwordError = visibleFieldError("password");
+  const confirmPasswordError = visibleFieldError("password.confirm");
   const isPasswordReady = [...plainPassword].length >= 4;
+  const isConfirmPasswordMatched =
+    isPasswordReady && confirmPassword === plainPassword;
   const sshKeyCount = parseSshAuthorizedKeysInput(sshKeysInput).length;
   const autoLoginLocked =
     safetyMode === "full_wipe_unattended" && output.mode !== "linux_to_go";
@@ -364,6 +369,42 @@ export function PanelAccount() {
               </div>
             )}
           </Field>
+
+          {isTauri && (
+            <Field
+              htmlFor="gfl-input-password-confirm"
+              label={t.step2.passwordConfirm}
+              required
+              error={confirmPasswordError}
+              className="@md:col-span-2"
+            >
+              {({ inputId, describedBy, invalid }) => (
+                <div className="relative">
+                  <TextInput
+                    id={inputId}
+                    type={showPassword ? "text" : "password"}
+                    invalid={invalid}
+                    aria-describedby={describedBy}
+                    value={confirmPassword}
+                    placeholder="••••••••"
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    onBlur={() => markFieldTouched("password.confirm")}
+                    className={`pr-10 ${
+                      isConfirmPasswordMatched ? "border-emerald-500/60" : ""
+                    }`}
+                  />
+                  {isConfirmPasswordMatched && (
+                    <div className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
+                      <Check
+                        className="w-3.5 h-3.5 text-emerald-400"
+                        aria-hidden="true"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+            </Field>
+          )}
         </div>
 
         <Disclosure

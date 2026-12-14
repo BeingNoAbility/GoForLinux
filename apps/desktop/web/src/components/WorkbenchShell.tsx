@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -6,7 +6,6 @@ import {
   Boxes,
   Check,
   CheckCircle2,
-  ClipboardPaste,
   Copy,
   Cpu,
   Disc,
@@ -29,10 +28,7 @@ import {
   X,
 } from "lucide-react";
 import { UI_LANG_LABELS, type UiLang } from "../i18n";
-import {
-  encodeRecipeShareHash,
-  importRecipeTextOrShare,
-} from "../lib/recipe";
+import { encodeRecipeShareHash } from "../lib/recipe";
 import type { WorkbenchSection } from "../lib/validation";
 import {
   useBuildPipeline,
@@ -41,7 +37,6 @@ import {
   useIntentConfig,
 } from "../state/wizardStore";
 import { summarizePipelineProgress } from "../stores/pipelineProgress";
-import type { GflRecipe } from "../types/gfl";
 import { PayloadPreviewModal } from "./PayloadPreviewModal";
 import { RecipeModal, copyTextToClipboard } from "./RecipeModal";
 import { ToolsModal } from "./ToolsModal";
@@ -201,7 +196,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     output,
     activeRecipeBanner,
     dismissRecipeBanner,
-    importRecipeFromInput,
     resetSavedPreferences,
     readiness,
   } = useIntentConfig();
@@ -218,50 +212,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
-
-  // Desktop-only startup & window-focus clipboard `#r=` recipe auto-sniff banner
-  const dismissedClipboardRef = useRef<string | null>(null);
-  const [clipboardRecipeBanner, setClipboardRecipeBanner] = useState<{
-    raw: string;
-    recipe: GflRecipe;
-  } | null>(null);
-
-  const probeDesktopClipboard = useCallback(() => {
-    if (!isTauri || isBusy) return;
-    if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
-      return;
-    }
-    navigator.clipboard
-      .readText()
-      .then((clip) => {
-        const trimmed = clip.trim();
-        if (
-          !trimmed ||
-          trimmed.length > 24_576 ||
-          trimmed === dismissedClipboardRef.current ||
-          (!trimmed.includes("r=") && !trimmed.includes('"distro_id"'))
-        ) {
-          return;
-        }
-        try {
-          const parsed = importRecipeTextOrShare(trimmed, catalog);
-          setClipboardRecipeBanner({ raw: trimmed, recipe: parsed });
-        } catch {
-          // Ignore non-recipe clipboard content silently.
-        }
-      })
-      .catch(() => {
-        // Ignore denied clipboard permissions silently.
-      });
-  }, [catalog, isBusy, isTauri]);
-
-  useEffect(() => {
-    if (!isTauri) return;
-    probeDesktopClipboard();
-    const onFocus = () => probeDesktopClipboard();
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [isTauri, probeDesktopClipboard]);
 
   useEffect(() => {
     if (!pendingFocusDomId) return;
@@ -506,19 +456,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     setMobileDrawerOpen(false);
     const label = navItems.find((i) => i.id === next)?.title ?? next;
     announceStatus(label, "polite");
-  };
-
-  const handleImportClipboardBanner = async () => {
-    if (!clipboardRecipeBanner) return;
-    try {
-      await importRecipeFromInput(clipboardRecipeBanner.raw);
-      dismissedClipboardRef.current = clipboardRecipeBanner.raw;
-      setClipboardRecipeBanner(null);
-      announceStatus(t.recipes.importSuccess, "polite");
-    } catch {
-      dismissedClipboardRef.current = clipboardRecipeBanner.raw;
-      setClipboardRecipeBanner(null);
-    }
   };
 
   return (
@@ -957,41 +894,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             </select>
           </div>
         </header>
-
-        {/* Desktop Startup Clipboard `#r=` Auto-Sniff Light Banner */}
-        {isTauri && clipboardRecipeBanner && !isBusy && (
-          <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.09] border-b border-emerald-500/35 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 min-w-0 text-emerald-100">
-              <ClipboardPaste className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span className="truncate">
-                {t.v05.clipboardBanner.detected}{" "}
-                <strong className="text-fg-primary">
-                  {clipboardRecipeBanner.recipe.name ||
-                    clipboardRecipeBanner.recipe.distro_id}
-                </strong>
-              </span>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={() => void handleImportClipboardBanner()}
-              >
-                {t.v05.clipboardBanner.importBtn}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  dismissedClipboardRef.current = clipboardRecipeBanner.raw;
-                  setClipboardRecipeBanner(null);
-                }}
-              >
-                {t.v05.clipboardBanner.dismissBtn}
-              </Button>
-            </div>
-          </div>
-        )}
 
         {/* Slim Web Recipe Studio Banner (Download / OS Picker live cleanly in Step 3) */}
         {webLiveRecipe && (

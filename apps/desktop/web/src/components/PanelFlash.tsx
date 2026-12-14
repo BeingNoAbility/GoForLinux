@@ -816,23 +816,23 @@ export function PanelFlash() {
           <button
             type="button"
             role="checkbox"
-            aria-checked={Boolean(output.bundle_offline_packages ?? true)}
+            aria-checked={Boolean(output.bundle_offline_packages)}
             onClick={() =>
               setOutput({
-                bundle_offline_packages: !(
-                  output.bundle_offline_packages ?? true
+                bundle_offline_packages: !Boolean(
+                  output.bundle_offline_packages,
                 ),
               })
             }
             className={`gfl-touch-target w-full text-left rounded-md p-3 border flex items-start gap-2.5 transition cursor-pointer select-none ${
-              (output.bundle_offline_packages ?? true)
+              output.bundle_offline_packages
                 ? "bg-emerald-500/[0.07] border-emerald-500/45"
                 : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
             }`}
           >
             <span
               className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
-                (output.bundle_offline_packages ?? true)
+                output.bundle_offline_packages
                   ? "bg-emerald-500 border-emerald-500 text-zinc-950"
                   : "bg-surface-2 border-border-control text-transparent"
               }`}

@@ -137,6 +137,7 @@ export const koKR: Dictionary = {
     readinessMsgs: {
       displayNamePending: "Linux 관리자 이름과 로그인 비밀번호가 아직 설정되지 않았습니다",
       passwordPending: "Linux 관리자 로그인 비밀번호가 아직 설정되지 않았습니다",
+      passwordConfirmPending: "확인용 관리자 비밀번호를 한 번 더 입력하세요",
       usbTargetMissing:
         "대상 USB 드라이브 / 외장 SSD를 선택하세요 (또는 출력 모드 변경)",
       outputPathMissing: "대상 파일 또는 폴더 경로를 지정하세요",
@@ -172,8 +173,8 @@ export const koKR: Dictionary = {
     bundleOfflineTitle:
       "선택한 앱 및 Flatpak 오프라인 USB 사전 번들링 (GFLCACHE 대기 시간 제로)",
     bundleOfflineDesc:
-      "선택한 Flatpak 및 공식 DEB/RPM 설치 파일을 USB 제작 시 미리 다운로드하여 USB에 함께 담습니다. OS 설치 단계에서 100% 오프라인으로 즉시 설치되어 첫 부팅 후 다운로드 진행률 표시줄을 기다릴 필요가 없습니다.",
-    bundleOfflineBadge: "첫 부팅 T=0초 즉시 완료",
+      "선택 사항(16 GB 이상 USB 권장): 선택한 Flatpak 및 공식 DEB/RPM 설치 파일을 미리 USB에 담아 오프라인으로 즉시 설치합니다. 8 GB USB는 꺼 둔 상태(온라인 자동 설치)를 권장합니다.",
+    bundleOfflineBadge: "선택 · 16 GB+ USB 권장",
     stages: {
       payload: "페이로드",
       download: "ISO 및 오프라인 앱",
@@ -547,6 +548,7 @@ export const koKR: Dictionary = {
     displayName: "표시 이름",
     username: "Linux 사용자 이름 (소문자 시작)",
     password: "로그인 비밀번호 (최소 4자)",
+    passwordConfirm: "비밀번호 확인",
     hostname: "컴퓨터 이름 (Hostname)",
     autoLogin: "시작 시 자동 로그인 (전체 초기화 모드에서는 안전상 비활성화)",
     localeCard: "언어, 시간대 및 키보드",
@@ -593,6 +595,7 @@ export const koKR: Dictionary = {
         "영문 소문자, 숫자, `_`, `-`만 허용 (a-z 또는 `_`로 시작, 최대 32자)",
       usernameReserved: "시스템 예약 계정 이름은 사용할 수 없습니다: ",
       passwordShort: "비밀번호는 최소 4자 이상이어야 합니다",
+      passwordMismatch: "비밀번호가 일치하지 않습니다",
       hostname:
         "RFC 1123 호스트 이름 형식만 허용됩니다 (영문, 숫자, `-`, 앞뒤 `-` 불가)",
       timezone: "유효한 IANA 시간대를 입력하세요 (예: Asia/Seoul, UTC)",
@@ -717,6 +720,8 @@ export const koKR: Dictionary = {
     webRecipeQrTitle: "레시피 QR 코드 스캔",
     webRecipeQrSubtitle:
       "민감한 비밀 정보는 전혀 포함되지 않습니다 — 다른 기기로 전달하거나 GoForLinux 데스크톱 앱에서 바로 여세요.",
+    webRecipeQrTooLarge:
+      "선택한 앱이 많아 단일 QR 코드 용량을 초과했습니다. 대신 '레시피 링크 복사' 또는 .gfl.json 다운로드를 사용해 주세요.",
     modeSelectorTitle: "어떤 Linux 미디어를 제작할까요?",
     modeSelectorSubtitle:
       "목적을 먼저 선택하면 안전 검사, 이미지 형식 및 디스크 안내가 자동으로 맞춰집니다.",

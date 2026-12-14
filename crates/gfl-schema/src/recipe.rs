@@ -313,7 +313,9 @@ impl GflRecipe {
                         ),
                     ));
                 }
-                if !app.installers.contains_key(&distro.family) {
+                let has_installer = app.installers.contains_key(&distro.family)
+                    || (distro.adapter == "fedora-atomic-v1" && app.immutable_installer.is_some());
+                if !has_installer {
                     return Err(field_err(
                         "software.curated_ids",
                         format!(

@@ -205,6 +205,7 @@ export interface IntentState {
   username: string;
   usernameTouched: boolean;
   plainPassword: string;
+  confirmPassword: string;
   hostname: string;
   hostnameTouched: boolean;
   preferredAutoLogin: boolean;
@@ -250,6 +251,7 @@ export interface IntentState {
   setDisplayName: (name: string) => void;
   setUsername: (u: string) => void;
   setPlainPassword: (p: string) => void;
+  setConfirmPassword: (p: string) => void;
   setHostname: (h: string) => void;
   setAutoLogin: (v: boolean) => void;
   setSshKeysInput: (v: string) => void;
@@ -317,6 +319,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
   username: INITIAL_SAVED?.username ?? "",
   usernameTouched: INITIAL_SAVED?.usernameTouched ?? false,
   plainPassword: "",
+  confirmPassword: "",
   hostname: INITIAL_SAVED?.hostname ?? "",
   hostnameTouched: INITIAL_SAVED?.hostnameTouched ?? false,
   preferredAutoLogin: INITIAL_SAVED?.preferredAutoLogin ?? true,
@@ -361,7 +364,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     mode: "usb_uefi",
     iso_source: { kind: "download", local_path: null },
     target_disk_id: null,
-    bundle_offline_packages: INITIAL_SAVED?.bundleOfflinePackages ?? true,
+    bundle_offline_packages: INITIAL_SAVED?.bundleOfflinePackages ?? false,
   },
   targetPcScope: "this_pc",
   outputPaths: defaultOutputPathsForDistro(INITIAL_DISTRO),
@@ -499,6 +502,12 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     if (isAnyBusy()) return;
     get().clearBackendError("password");
     set({ plainPassword });
+  },
+
+  setConfirmPassword: (confirmPassword) => {
+    if (isAnyBusy()) return;
+    get().clearBackendError("password.confirm");
+    set({ confirmPassword });
   },
 
   setHostname: (hostname) => {
@@ -1102,11 +1111,12 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       distroId: "ubuntu-26.04-lts-desktop",
       safetyMode: "interactive_storage",
       includeLiveEntry: true,
-      output: { ...prev.output, bundle_offline_packages: true },
+      output: { ...prev.output, bundle_offline_packages: false },
       displayName: "",
       username: "",
       usernameTouched: false,
       plainPassword: "",
+      confirmPassword: "",
       hostname: "",
       hostnameTouched: false,
       targetPcScope: "this_pc",

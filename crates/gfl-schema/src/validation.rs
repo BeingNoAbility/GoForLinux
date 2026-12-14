@@ -198,6 +198,21 @@ pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
     {
         return false;
     }
+    let lower_host = host.to_ascii_lowercase();
+    if matches!(
+        lower_host.as_str(),
+        "localhost" | "local" | "internal" | "localdomain"
+    ) || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".localdomain")
+        || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".home.arpa")
+        || lower_host.ends_with(".nip.io")
+        || lower_host.ends_with(".xip.io")
+        || lower_host.ends_with(".sslip.io")
+    {
+        return false;
+    }
     let raw_path = parsed.path().trim_start_matches('/').trim_end_matches('/');
     // Also reject raw `..` segments before URL normalization could collapse them.
     if u.contains("/../") || u.ends_with("/..") || u.contains("/./") {

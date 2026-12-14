@@ -102,11 +102,14 @@ export function WebWorkshopHandoffPanel({
     [shareUrl, username, webDownloadOs],
   );
 
-  // Render QR for the full share URL when within budget (ECC Level L for URLs up to 458 bytes)
+  // Render QR for the full share URL when within Version 12 ECC-L capacity (<= 458 UTF-8 bytes),
+  // or fall back to `#r=` hash if that fits; returns `null` (never silently truncates!) if larger.
   const recipeQr = useMemo(() => {
-    const qrPayload =
-      new TextEncoder().encode(shareUrl).length <= 440 ? shareUrl : shareHash;
-    return renderQrSvgPath(qrPayload, "L");
+    const encoder = new TextEncoder();
+    if (encoder.encode(shareUrl).length <= 458) {
+      return renderQrSvgPath(shareUrl, "L");
+    }
+    return renderQrSvgPath(shareHash, "L");
   }, [shareHash, shareUrl]);
 
   const selectedAppsCount =
@@ -248,29 +251,35 @@ export function WebWorkshopHandoffPanel({
         </Button>
 
         <div className="rounded-lg bg-surface-well border border-border-subtle p-4 flex flex-col items-center gap-3 text-center">
-          <div className="p-2 rounded-lg bg-white shrink-0">
-            <svg
-              viewBox={`0 0 ${recipeQr.viewBoxSize} ${recipeQr.viewBoxSize}`}
-              width={168}
-              height={168}
-              shapeRendering="crispEdges"
-              role="img"
-              aria-label={t.studio.webRecipeQrTitle}
-            >
-              <rect
-                width={recipeQr.viewBoxSize}
-                height={recipeQr.viewBoxSize}
-                fill="#ffffff"
-              />
-              <path d={recipeQr.pathD} fill="#09090b" />
-            </svg>
-          </div>
+          {recipeQr ? (
+            <div className="p-2 rounded-lg bg-white shrink-0">
+              <svg
+                viewBox={`0 0 ${recipeQr.viewBoxSize} ${recipeQr.viewBoxSize}`}
+                width={168}
+                height={168}
+                shapeRendering="crispEdges"
+                role="img"
+                aria-label={t.studio.webRecipeQrTitle}
+              >
+                <rect
+                  width={recipeQr.viewBoxSize}
+                  height={recipeQr.viewBoxSize}
+                  fill="#ffffff"
+                />
+                <path d={recipeQr.pathD} fill="#09090b" />
+              </svg>
+            </div>
+          ) : (
+            <div className="rounded-md bg-surface-2 border border-amber-500/35 px-3 py-2.5 text-xs text-amber-200 leading-relaxed">
+              {t.studio.webRecipeQrTooLarge}
+            </div>
+          )}
           <div className="space-y-1">
             <div className="text-xs font-semibold text-fg-primary">
               {t.studio.webRecipeQrTitle}
             </div>
             <p className="text-xs text-fg-muted leading-relaxed">
-              {t.studio.webRecipeQrSubtitle}
+              {recipeQr ? t.studio.webRecipeQrSubtitle : t.studio.webRecipeQrTooLarge}
             </p>
           </div>
         </div>
@@ -457,30 +466,34 @@ export function WebWorkshopHandoffPanel({
 
           {/* Scannable Zero-Secret Recipe QR Card (with `w-full min-w-0` anti-overflow fix) */}
           <div className="rounded-md bg-surface-2 border border-border-subtle p-3.5 flex flex-col sm:flex-row items-start sm:items-center gap-4">
-            <div className="p-2 rounded-md bg-white shrink-0">
-              <svg
-                viewBox={`0 0 ${recipeQr.viewBoxSize} ${recipeQr.viewBoxSize}`}
-                width={136}
-                height={136}
-                shapeRendering="crispEdges"
-                role="img"
-                aria-label={t.studio.webRecipeQrTitle}
-              >
-                <rect
-                  width={recipeQr.viewBoxSize}
-                  height={recipeQr.viewBoxSize}
-                  fill="#ffffff"
-                />
-                <path d={recipeQr.pathD} fill="#09090b" />
-              </svg>
-            </div>
+            {recipeQr && (
+              <div className="p-2 rounded-md bg-white shrink-0">
+                <svg
+                  viewBox={`0 0 ${recipeQr.viewBoxSize} ${recipeQr.viewBoxSize}`}
+                  width={136}
+                  height={136}
+                  shapeRendering="crispEdges"
+                  role="img"
+                  aria-label={t.studio.webRecipeQrTitle}
+                >
+                  <rect
+                    width={recipeQr.viewBoxSize}
+                    height={recipeQr.viewBoxSize}
+                    fill="#ffffff"
+                  />
+                  <path d={recipeQr.pathD} fill="#09090b" />
+                </svg>
+              </div>
+            )}
             <div className="w-full min-w-0 flex-1 space-y-1.5">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
                 <QrCode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                 <span>{t.studio.webRecipeQrTitle}</span>
               </div>
               <p className="text-xs text-fg-muted leading-relaxed">
-                {t.studio.webRecipeQrSubtitle}
+                {recipeQr
+                  ? t.studio.webRecipeQrSubtitle
+                  : t.studio.webRecipeQrTooLarge}
               </p>
               <code className="block w-full rounded bg-surface-well border border-border-subtle px-2.5 py-1.5 text-[11px] font-mono text-emerald-300 truncate">
                 {cliSnippet}

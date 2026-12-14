@@ -7,14 +7,17 @@ GoForLinux 是一款跨平台 Linux 启动盘与随身系统制作工具，提�
 - **在线配方工坊（免安装网页版）**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 在浏览器中挑选发行版与软件组合（零敏感凭据），一键生成 `#r=` 分享链接或二维码并直接唤醒桌面客户端。
 - **下载桌面客户端与 CLI**：[GitHub Releases 最新版](https://github.com/BeingNoAbility/GoForLinux/releases/latest)（支持 Windows x64、macOS Apple Silicon 与 Linux x86_64）
 
-## 三种使用方式
+## 支持分层与使用方式
 
+### Tier 1 — 核心主力场景（推荐）
 1. **预配置 UEFI 安装 U 盘（装机与双系统）**
-   基于官方原版 ISO 制作兼容 UEFI Secure Boot 的安装启动盘。语言、账户、Wi-Fi、软件源、显卡驱动、输入法与所选应用均在安装过程中自动配置，安装界面停在磁盘确认页，由你选择目标硬盘或双系统空闲分区。
+   基于官方原版 ISO 制作兼容 UEFI Secure Boot 的安装启动盘（支持 **Ubuntu 26.04 LTS**、**Fedora KDE Plasma 45**、**Bazzite KDE / NVIDIA RTX**）。语言、账户、Wi-Fi、软件源、显卡驱动、输入法与所选应用均在安装过程中自动配置，安装界面停在磁盘确认页，由你选择目标硬盘或双系统空闲分区。
 2. **`Linux To Go` 随身固态系统（外置 USB SSD 即插即用）**
    将完整的持久化 Linux 桌面直接写入 32 GB 以上的 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（PSSD）。无需改动电脑内置硬盘分区，插上任意 x86_64 电脑即可通过开机启动菜单进入个人工作站，日常文件与安装的软件随盘保存。
-3. **Ventoy 多配方共存与虚拟机种子**
-   已做好 Ventoy 多系统盘的用户无需重新格式化，可直接向盘内追加一套或多套自动安装配方（同一份官方 ISO 可并存多套不同配置）；虚拟化用户可导出约 1 MiB 的 `CIDATA` / `OEMDRV` 应答种子镜像或完整 `.img` 虚拟启动盘。
+
+### Tier 2 — 进阶与 Beta 场景
+3. **Ventoy 多配方共存、虚拟机种子与全自动清盘（Beta）**
+   已做好 Ventoy 多系统盘的用户无需重新格式化，可直接向盘内追加一套或多套自动安装配方（同一份官方 ISO 可并存多套不同配置）；虚拟化用户可导出约 1 MiB 的 `CIDATA` / `OEMDRV` 应答种子镜像或完整 `.img` 虚拟启动盘；机房/重装用户可按需启用单内置盘守护的全自动清盘启动项。
 
 ## 支持的发行版
 
@@ -53,15 +56,15 @@ GoForLinux 是一款跨平台 Linux 启动盘与随身系统制作工具，提�
 1. **在步骤 4 按装机清单检查本机**：
    - 在步骤 4 顶部选择 **“给当前这台电脑装”** 即可使用交互式 3 步装机准备清单（含 Windows 快速启动、BitLocker、Intel VMD 安全模式切换指引与 `bcdedit` 一键复制、以及重新检测本机按钮）；若给另一台电脑做盘，切至 **“给另一台电脑做盘”** 即可隐藏本机告警。
    - 打开 Windows **磁盘管理**（`diskmgmt.msc`）压缩出 60 GB+ 的黑色 **“未分配（Unallocated）”** 空间，并在 **电源选项**（`powercfg.cpl`）关闭 **“快速启动”**。
-2. **定制并写入 U 盘**：打开 GoForLinux 客户端（若已从[在线配方工坊](https://beingnoability.github.io/GoForLinux/)复制 `#r=` 链接，客户端顶栏会自动提示一键导入），填写用户名与开机密码，按盘符与卷标选中 8 GB+ U 盘，点击 **开始制作**。写入完成后会自动回读校验分区表与引导文件完整性。
+2. **定制并写入 U 盘**：打开 GoForLinux 客户端（支持从[在线配方工坊](https://beingnoability.github.io/GoForLinux/)通过 `goforlinux://` 链接一键唤醒，或在 **配方与分享 -> 从剪贴板粘贴** 导入 `#r=` 链接），填写用户名并两次确认开机密码，按盘符与卷标选中 8 GB+ U 盘（若需开启可选离线软件随盘打包，建议 16 GB+），点击 **开始制作**。写入完成后会自动回读校验分区表与引导文件完整性。
 3. **扫码备忘并重启安装**：在独立完工引导页选择目标电脑品牌（支持华硕、联想、ThinkPad、戴尔、惠普、宏碁、微星、技嘉等），用手机扫描 `168×168` 离线小抄二维码保存启动热键与目标语言选盘指引；重启进入 **`GoForLinux: Safe Preconfigured Install`** 并选择留出的空闲空间即可。
 
 ## 核心功能
 
-- **区域镜像并发测速与 `GFLCACHE` 离线软件随盘打包**：根据所选区域（全球、中国大陆、日本、韩国）并发探测最快的系统镜像、APT/DNF 软件源与 Flathub 源；开启 **预下载离线包（`GFLCACHE`）** 后，所选 Flatpak 与官方直装包会在制盘阶段提前打包进 U 盘，装机现场无需联网等待下载即可装齐软件。
+- **区域镜像并发测速与可选 `GFLCACHE` 离线软件随盘打包**：根据所选区域（全球、中国大陆、日本、韩国）并发探测最快的系统镜像、APT/DNF 软件源与 Flathub 源；**离线预打包（`GFLCACHE`）默认关闭**以适配常规 8 GB U 盘（系统安装/首次启动时自动联网装齐软件），在 16 GB+ U 盘上可按需开启以实现装机现场 100% 离线秒装。
 - **开箱即用的桌面、显卡与游戏环境**：自动配置 NVIDIA / AMD 显卡驱动、MP4/H.264/HEVC 音视频解码器、高分屏缩放与可变刷新率（VRR）、32 位 Vulkan / GameMode / MangoHud 游戏环境；内置 `gfl-ntfs-steam-helper` 助手，方便双系统玩家直接复用 Windows NTFS 硬盘上的 `SteamLibrary` 游戏库。
 - **多语言输入法与开发者工具链**：一键配齐拼音、日语 Mozc、韩语 Hangul 输入法与高清中日韩字体渲染；可选预装 Git / C/C++ / CMake / Python / `ripgrep` / JetBrains Mono 编译套件、Rootless Podman 或 Docker Engine、SSH 登录公钥以及 `~/dotfiles` 公开配置仓库克隆。
-- **在线配方工坊（Top-500 静态 Flathub 索引）与剪贴板接力**：网页版内置每日同步的 500 款热门 Flathub 静态索引与真实图标（移动端自动隐藏桌面包并突出大热区复制/二维码），桌面端启动自动嗅探剪贴板中的 `#r=` 配方一键落位。
+- **在线配方工坊（Top-500 静态 Flathub 索引）与零隐私静默导入**：网页版内置每日同步的 500 款热门 Flathub 静态索引与真实图标（移动端自动隐藏桌面包并突出大热区复制/二维码），桌面端支持 `goforlinux://` 协议直达与手动粘贴导入（绝不后台静默读取剪贴板）。
 - **独立「磁盘与缓存工具」与供应链加固**：在独立工具抽屉中管理本地镜像 / `GFLCACHE` 缓存并一键将启动盘恢复为完整容量 `FAT32` / `exFAT` U 盘；目录更新采用 Ed25519 Minisign 公钥环验签，自有 Linux To Go 产线支持不可变日期快照（`togo-YYYY-MM-DD`）与 `SHA256SUMS.minisig` 强制验签。
 
 ## 命令行 (`gfl`) 常用示例
@@ -97,7 +100,7 @@ rustup target add x86_64-unknown-linux-musl
 cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
 # 2. 运行前端单元测试、类型检查与 Desktop / Web Recipe Studio 双模式构建
-cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run build:desktop && npm run build:web
+cd apps/desktop/web && npm ci && npm test && npm run typecheck && npm run build:desktop && npm run build:web
 
 # 3. 运行 Rust 核心工作区格式检查、Clippy 静态检查与测试套件
 cargo fmt --all -- --check

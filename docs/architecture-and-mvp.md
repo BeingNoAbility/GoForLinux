@@ -10,7 +10,7 @@ GoForLinux 面向希望快速上手桌面 Linux 的普通电脑用户、开发�
 - **核心无头化**：配置校验、镜像测速、下载校验、分区构建、流式写盘与回读校验全部位于跨平台纯 Rust 核心工作区（`crates/*`），桌面端与 CLI 共用同一套引擎。
 - **发行版插件化**：通过统一的 `DistroAdapter` 接口适配 **Ubuntu 26.04 LTS Desktop**（`ubuntu-subiquity-v1`）、**Fedora KDE Plasma 45**（`fedora-anaconda-live-v1`）以及 **Bazzite KDE / NVIDIA RTX**（`fedora-atomic-v1`）。
 - **区域策略数据化**：通过声明式 `RegionProfile`（`global`、`cn`、`jp`、`kr`）路由镜像源池、默认系统语言、输入法预设与区域常用应用。
-- **平台能力隔离**：操作系统相关的只读硬件预检、可移动 USB 枚举、4K 随机写测速与按需提权全部收敛于 `gfl-platform-win` 与 Tauri `--gfl-helper` 边界内。
+- **平台能力隔离**：操作系统相关的只读硬件预检、可移动 USB 枚举、4K 随机写测速与按需提权全部收敛于 `gfl-platform`、`gfl-engine` 与 Tauri `--gfl-helper` 边界内。
 
 ## 2. 总体架构图
 
@@ -18,7 +18,7 @@ GoForLinux 面向希望快速上手桌面 Linux 的普通电脑用户、开发�
 flowchart TB
     subgraph Clients["User Surfaces (4-Language UI & Headless CLI)"]
         DesktopUI["Desktop Workbench (Tauri v2 · Windows / macOS / Linux)"]
-        WebHub["Online Recipe Workshop (GitHub Pages · #r= & Ventoy .zip)"]
+        WebHub["Online Recipe Workshop (GitHub Pages · Zero-Secret #r= & QR)"]
         CLI["Headless CLI (gfl)"]
     end
 
@@ -27,11 +27,13 @@ flowchart TB
         Catalog["gfl-catalog<br/>Minisign Ed25519 Verification + Flathub Client"]
         Mirror["gfl-mirror<br/>Geo-Aware Concurrent Mirror Probing + Fallback"]
         Download["gfl-download<br/>Resumable Image Fetcher + GFLCACHE Offline Prefetcher"]
-        Adapter["gfl-adapter<br/>Ubuntu / Fedora / Bazzite Payloads + Linux To Go Seed"]
-        Usb["gfl-usb<br/>Pure-Rust GPT / FAT32 / ISO9660 / exFAT / .raw.zst Streamer & Verifier"]
+        Agent["gfl-agent<br/>Static musl Target-Side Provisioning, To-Go Init & Storage Guard"]
+        Adapter["gfl-adapter<br/>Ubuntu / Fedora / Bazzite Payloads + Embedded gfl-agent"]
+        Usb["gfl-usb<br/>Pure-Rust GPT / FAT32 / ISO9660 / exFAT / zstd Streamer & Verifier"]
+        Engine["gfl-engine<br/>Shared Build, Download & Flash Orchestration"]
     end
 
-    subgraph Platform["Host Platform Layer (gfl-platform-win)"]
+    subgraph Platform["Host Platform Layer (gfl-platform)"]
         Preflight["Read-Only Hardware Pre-Flight<br/>UEFI / Secure Boot / GPU / VMD / RAM / Free Space"]
         DiskEngine["Physical USB & SSD Engine<br/>Bus Verification / 4K Random-Write Benchmark / Raw Sector I/O"]
     end
@@ -55,12 +57,15 @@ flowchart TB
 │   └── catalog.v1.json.minisig      # Minisign Ed25519 目录签名
 ├── crates/
 │   ├── gfl-schema/                  # 核心数据结构、配方编解码与输入校验
+│   ├── gfl-http/                    # 共享安全 HTTP 客户端工厂与重定向防护
 │   ├── gfl-mirror/                  # 分区域并发镜像测速与安全重定向策略
 │   ├── gfl-catalog/                 # 双公钥环验签加载器、内置扩展项与 Flathub 搜索
 │   ├── gfl-download/                # 多源断点续传下载器与 GFLCACHE 离线仓库预拉取
-│   ├── gfl-adapter/                 # 发行版无人值守配置生成与 Linux To Go 首启种子
-│   ├── gfl-usb/                     # 纯 Rust GPT/FAT32/ISO9660/exFAT 写盘、.raw.zst 流式直刷与回读校验
-│   ├── gfl-platform-win/            # Windows / Linux / macOS 硬件预检、外置盘枚举与 4K 随机写测速
+│   ├── gfl-agent/                   # 目标机端静态 musl 运维代理（装机/To-Go/守卫/自检）
+│   ├── gfl-adapter/                 # 发行版无人值守配置生成与内嵌 gfl-agent 打包
+│   ├── gfl-usb/                     # 纯 Rust GPT/FAT32/ISO9660/exFAT 写盘、zstd 流式直刷与回读校验
+│   ├── gfl-platform/                # Windows / Linux / macOS 硬件预检、外置盘枚举与 4K 随机写测速
+│   ├── gfl-engine/                  # 桌面端与 CLI 共用的端到端编排与下载刷盘引擎
 │   ├── gfl-cli/                     # 命令行入口 (`gfl`)
 │   └── gfl-testkit/                 # 本地可编程 HTTP 测试桩服务
 ├── scripts/
@@ -86,10 +91,10 @@ flowchart TB
 
 ### 4.3 `Linux To Go` 随身固态工作站引擎（`OutputMode::LinuxToGo`）
 - **外置盘准入与闪存调优**：要求外置盘物理容量 `>= 32 GB`，并提供约 1 秒、绕过系统页缓存的 64 位点无损 `4 KiB` 随机写入测速（Windows `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`、Linux `O_DIRECT` + `fdatasync`、macOS `/dev/rdiskN` + `F_NOCACHE` + `F_FULLFSYNC`），以 `>= 5.0 MB/s` 区分高速 USB SSD 与普通慢速闪存盘。系统内部配置 `btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram` 与 `journald` `64M` 日志上限。
-- **`.raw.zst` 流式写盘与分区重定位**：由 `.github/workflows/build-togo-images.yml` 与 `scripts/build-togo-image.sh` 基于上游官方源构建 `.raw.zst` 预装底包；客户端通过纯 Rust `ruzstd` 边解压边写入目标 SSD，将备用 GPT 分区表重定位至磁盘物理末尾，在尾部划出 `GFLSEED`（`32 MiB` FAT32）与可选 `GFLCACHE` 分区，并将第 2 分区 `GFLROOT` 扩展至中间全部可用空间，使用标准可移动介质路径 `/EFI/BOOT/BOOTX64.EFI` 独立引导。
+- **`.raw.zst` 流式写盘与分区重定位**：由 `.github/workflows/build-togo-images.yml` 与 `scripts/build-togo-image.sh` 基于上游官方源构建 `.raw.zst` 预装底包；客户端通过原生多线程 `zstd` 边解压边写入目标 SSD，将备用 GPT 分区表重定位至磁盘物理末尾，在尾部划出 `GFLSEED`（`32 MiB` FAT32）与可选 `GFLCACHE` 分区，并将第 2 分区 `GFLROOT` 扩展至中间全部可用空间，使用标准可移动介质路径 `/EFI/BOOT/BOOTX64.EFI` 独立引导。
 - **首次启动配置注入与跨机漫游**：首次开机在显示管理器启动前由 `gfl-togo-early.service` 在线扩展 `GFLROOT` 文件系统容量，应用用户账户、密码哈希、语言时区、Wi-Fi、SSH 公钥及 `GFLCACHE` 离线软件包，随后清理 `GFLSEED` 分区；系统预置通用 `initramfs` 与动态 Wayland KMS 图形栈，默认不自动挂载宿主电脑内置硬盘并关闭系统休眠。
 
-### 4.4 跨平台硬件预检与按需提权（`gfl-platform-win` & `src-tauri`）
+### 4.4 跨平台硬件预检与按需提权（`gfl-platform` & `src-tauri`）
 - **零权限宿主预检**：在 Windows、Linux 与 macOS 上以普通用户权限检测 UEFI / Legacy 固件模式、Secure Boot 状态、显卡厂商、Intel RST/VMD 状态、Windows 快速启动与 BitLocker 状态、物理内存与本地缓存可用空间。
 - **最小权限写盘模型**：桌面主进程始终以普通用户权限运行；仅在执行物理 USB 读写、容量恢复或测速时按需拉起受令牌与对端身份校验保护的 `--gfl-helper` 子进程（Windows UAC、Linux `UDisks2` D-Bus / Polkit `pkexec`、macOS `osascript`）。
 

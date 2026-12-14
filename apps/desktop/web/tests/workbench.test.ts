@@ -175,13 +175,19 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(text).not.toContain("password");
 
     const matrix = encodeQrMatrix(text);
-    expect(matrix.length).toBeGreaterThanOrEqual(21);
-    expect(matrix.length).toBe(matrix[0].length);
+    expect(matrix).not.toBeNull();
+    expect(matrix!.length).toBeGreaterThanOrEqual(21);
+    expect(matrix!.length).toBe(matrix![0].length);
 
     const svg = renderQrSvgPath(text);
+    expect(svg).not.toBeNull();
     // Standard 4-module quiet zone on each side => viewBoxSize === matrix.length + 8
-    expect(svg.viewBoxSize).toBe(matrix.length + 8);
-    expect(svg.pathD.length).toBeGreaterThan(50);
+    expect(svg!.viewBoxSize).toBe(matrix!.length + 8);
+    expect(svg!.pathD.length).toBeGreaterThan(50);
+
+    // Oversized payloads MUST return null rather than silently truncating `#r=` codes!
+    expect(encodeQrMatrix("A".repeat(600), "L")).toBeNull();
+    expect(renderQrSvgPath("A".repeat(600), "L")).toBeNull();
 
     expect(
       getInstallerDiskStepGuidance("fedora-kde-45", "interactive_storage", "en"),

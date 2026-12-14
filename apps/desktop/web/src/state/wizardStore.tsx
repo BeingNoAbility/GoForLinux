@@ -132,6 +132,7 @@ export function useIntentConfig() {
         displayName: intent.displayName,
         username: intent.username,
         plainPassword: intent.plainPassword,
+        confirmPassword: isTauri ? intent.confirmPassword : undefined,
         hostname: intent.hostname,
         timezone: intent.localization.timezone,
         keyboardVariant: intent.localization.keyboard_variant,
@@ -153,6 +154,7 @@ export function useIntentConfig() {
         usernameFormat: v.usernameFormat,
         usernameReserved: (u) => `${v.usernameReserved}\`${u}\``,
         passwordShort: v.passwordShort,
+        passwordMismatch: v.passwordMismatch,
         hostname: v.hostname,
         timezone: v.timezone,
         keyboardVariant: v.keyboardVariant,
@@ -165,6 +167,7 @@ export function useIntentConfig() {
         dotfilesInvalid: t.step1.dotfilesInvalid,
         displayNamePending: rm.displayNamePending,
         passwordPending: rm.passwordPending,
+        passwordConfirmPending: rm.passwordConfirmPending,
         usbTargetMissing: rm.usbTargetMissing,
         outputPathMissing: rm.outputPathMissing,
         localIsoMissing: rm.localIsoMissing,
@@ -213,6 +216,7 @@ export function useIntentConfig() {
     intent.localization.timezone,
     intent.output,
     intent.plainPassword,
+    intent.confirmPassword,
     intent.proxy,
     intent.username,
     intent.wifi,
@@ -237,6 +241,7 @@ export function useIntentConfig() {
       if (!err) return undefined;
       if (
         (field === "password" && intent.plainPassword.length === 0) ||
+        (field === "password.confirm" && intent.confirmPassword.length === 0) ||
         (field === "identity.display_name" && !intent.displayName.trim()) ||
         (field === "identity.username" && !intent.username.trim()) ||
         (field === "identity.hostname" && !intent.hostname.trim())
@@ -252,9 +257,13 @@ export function useIntentConfig() {
     },
     [
       intent.backendErrors,
+      intent.confirmPassword.length,
+      intent.displayName,
+      intent.hostname,
       intent.plainPassword.length,
       intent.submitAttempted,
       intent.touchedFields,
+      intent.username,
       readiness.fieldErrors,
     ],
   );
@@ -279,6 +288,8 @@ export function useIntentConfig() {
     usernameTouched: intent.usernameTouched,
     plainPassword: intent.plainPassword,
     setPlainPassword: intent.setPlainPassword,
+    confirmPassword: intent.confirmPassword,
+    setConfirmPassword: intent.setConfirmPassword,
     hostname: intent.hostname,
     setHostname: intent.setHostname,
     hostnameTouched: intent.hostnameTouched,
@@ -519,14 +530,14 @@ export function useBuildPipeline() {
   const { readiness, outputPath } = useIntentConfig();
 
   const restoreSelectedUsb = useCallback(
-    async (label?: string, overrideDiskId?: string) => {
-      if (isBusy) return;
+    async (label?: string, overrideDiskId?: string): Promise<boolean> => {
+      if (isBusy) return false;
       const targetId =
         overrideDiskId ?? useIntentStore.getState().output.target_disk_id;
-      if (!targetId) return;
+      if (!targetId) return false;
       const hw = useHardwareStore.getState();
       const selectedDisk = hw.usbDisks.find((d) => d.disk_id === targetId);
-      await useBuildStore.getState().runRestoreUsb({
+      return await useBuildStore.getState().runRestoreUsb({
         diskId: targetId,
         label,
         allowFixedUsb: hw.includeFixedUsb,

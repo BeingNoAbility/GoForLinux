@@ -375,18 +375,10 @@ async function auditDesktopWorkbench(browser) {
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step3-account`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step3-account`)).length > 0) failures++;
 
-      // Fill required account fields (no Alex Morgan prefill!) so Step 4 Flash button can open erase modal.
-      const textInputs = page.locator("main input[type='text']");
-      if ((await textInputs.count()) >= 3) {
-        await textInputs.nth(0).fill("Alice Tester");
-        await textInputs.nth(1).fill("alice");
-        await textInputs.nth(2).fill("alice-pc");
-      }
-      const pwInputs = page.locator("main input[type='password']");
-      if ((await pwInputs.count()) >= 2) {
-        await pwInputs.nth(0).fill("StrongPass2026!");
-        await pwInputs.nth(1).fill("StrongPass2026!");
-      }
+      // Fill required account fields explicitly by ID (no heuristics, no silent skip!) so Step 4 Flash button opens erase modal.
+      await page.locator("#gfl-input-display-name").fill("Alice Tester");
+      await page.locator("#gfl-input-password").fill("StrongPass2026!");
+      await page.locator("#gfl-input-password-confirm").fill("StrongPass2026!");
 
       // Step 4: Review & Create
       await page.locator("nav button").nth(3).click();
@@ -403,10 +395,13 @@ async function auditDesktopWorkbench(browser) {
         console.log("  [DISK OK] Drive volume label 'E: MY_USB (FAT32)' rendered clearly.");
       }
 
-      // Test ToolsModal (Radix Dialog) on 1080x740
+      // Test ToolsModal (Radix Dialog) & Erase Confirm Modal on 1080x740 (hard-asserted, never silently skipped!)
       if (vp.width === 1080) {
         const toolsBtn = page.getByRole("button", { name: /disk.*tools|tools|磁盘与缓存工具/i }).first();
-        if (await toolsBtn.isVisible().catch(() => false)) {
+        if (!(await toolsBtn.isVisible().catch(() => false))) {
+          console.error("[FAIL] Tools button not visible on Desktop 1080x740!");
+          failures++;
+        } else {
           await toolsBtn.click();
           await page.waitForTimeout(250);
           if ((await runAxe(page, `desktop/${vp.name}/tools-modal`)).length > 0) failures++;
@@ -414,28 +409,29 @@ async function auditDesktopWorkbench(browser) {
           await page.waitForTimeout(200);
         }
 
-        // Open Erase Confirm Modal & test continuous typing WIPE preserves focus!
-        const flashCta = page.locator("main button[type='button']").filter({ hasText: /create|flash|制作/i }).last();
-        if (await flashCta.isVisible().catch(() => false)) {
+        // Open Erase Confirm Modal & assert drive details + Radix Dialog accessibility!
+        const flashCta = page.locator("main button[type='button']").filter({ hasText: /create pre-configured|create linux|制作/i }).last();
+        if (!(await flashCta.isVisible().catch(() => false))) {
+          console.error("[FAIL] Primary Flash CTA button not visible on Desktop Step 4!");
+          failures++;
+        } else {
           await flashCta.click();
-          await page.waitForTimeout(250);
+          await page.waitForTimeout(300);
           const dialog = page.getByRole("dialog");
-          if (await dialog.isVisible().catch(() => false)) {
-            if ((await runAxe(page, `desktop/${vp.name}/erase-modal`)).length > 0) failures++;
-            const wipeInput = dialog.locator("input").first();
-            if (await wipeInput.count()) {
-              await wipeInput.click();
-              await page.keyboard.type("WIPE");
-              const val = await wipeInput.inputValue();
-              const isFocused = await wipeInput.evaluate((el) => document.activeElement === el);
-              if (val !== "WIPE" || !isFocused) {
-                console.error(`[FAIL] Radix erase modal focus/input broken: val=${val}, focused=${isFocused}`);
-                failures++;
-              } else {
-                console.log("  [MODAL OK] Continuous typing 'WIPE' preserved focus cleanly in Radix Dialog.");
-              }
+          if (!(await dialog.isVisible().catch(() => false))) {
+            console.error("[FAIL] Clicking Flash CTA did NOT open the USB Erase Confirm Modal (check form readiness / password confirm)!");
+            failures++;
+          } else {
+            const modalHasVol = await dialog.getByText(/E:\s*MY_USB/i).first().isVisible().catch(() => false);
+            if (!modalHasVol) {
+              console.error("[FAIL] Erase Confirm Modal did not display target drive volume label E: MY_USB!");
+              failures++;
+            } else {
+              console.log("  [MODAL OK] Erase Confirm Modal opened and displayed target drive 'E: MY_USB (FAT32)'.");
             }
+            if ((await runAxe(page, `desktop/${vp.name}/erase-modal`)).length > 0) failures++;
             await page.keyboard.press("Escape");
+            await page.waitForTimeout(200);
           }
         }
       }

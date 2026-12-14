@@ -179,6 +179,10 @@
       {
         "input": "ssh-dss AAAAC3NzaC1kc3MAAACBAJ12345678901234567890==",
         "valid": false
+      },
+      {
+        "input": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI bad;comment",
+        "valid": false
       }
     ],
     "proxy_urls": [
@@ -192,6 +196,10 @@
       },
       {
         "input": "socks5h://alice:pass123@proxy.corp.example:1080",
+        "valid": true
+      },
+      {
+        "input": "http://user+tag:token=abc@proxy.corp.example:8080",
         "valid": true
       },
       {
@@ -242,6 +250,18 @@
       },
       {
         "input": "https://github.com/user/dotfiles?ref=main",
+        "valid": false
+      },
+      {
+        "input": "https://router.local/user/dotfiles",
+        "valid": false
+      },
+      {
+        "input": "https://127.0.0.1.nip.io/user/dotfiles",
+        "valid": false
+      },
+      {
+        "input": "https://git.corp.internal/user/dotfiles",
         "valid": false
       }
     ]

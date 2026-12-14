@@ -150,7 +150,10 @@ export function isValidSshPublicKey(line: string): boolean {
   if (!/^[A-Za-z0-9+/]+={0,2}$/.test(blob)) {
     return false;
   }
-  if (comment !== undefined && [...comment].length > 128) {
+  if (
+    comment !== undefined &&
+    ([...comment].length > 128 || /["'`$\\;]/.test(comment))
+  ) {
     return false;
   }
   return true;
@@ -212,6 +215,23 @@ export function isValidDotfilesRepoUrl(u: string): boolean {
   if (tld.length < 2 || !/^[A-Za-z]+$/.test(tld)) {
     return false;
   }
+  const lowerHost = host.toLowerCase();
+  if (
+    lowerHost === "localhost" ||
+    lowerHost === "local" ||
+    lowerHost === "internal" ||
+    lowerHost === "localdomain" ||
+    lowerHost.endsWith(".localhost") ||
+    lowerHost.endsWith(".local") ||
+    lowerHost.endsWith(".localdomain") ||
+    lowerHost.endsWith(".internal") ||
+    lowerHost.endsWith(".home.arpa") ||
+    lowerHost.endsWith(".nip.io") ||
+    lowerHost.endsWith(".xip.io") ||
+    lowerHost.endsWith(".sslip.io")
+  ) {
+    return false;
+  }
   const trimmedPath = rawPath.replace(/\/+$/, "");
   if (!trimmedPath) return false;
   const segs = trimmedPath.split("/");
@@ -258,7 +278,7 @@ export function isValidProxyUrl(u: string): boolean {
     if (
       !userinfo ||
       userinfo.includes("@") ||
-      !/^[A-Za-z0-9._~%:-]+$/.test(userinfo)
+      !/^[A-Za-z0-9._~%:+=-]+$/.test(userinfo)
     ) {
       return false;
     }
@@ -312,6 +332,7 @@ export interface ValidationMessages {
   usernameFormat: string;
   usernameReserved: (u: string) => string;
   passwordShort: string;
+  passwordMismatch?: string;
   hostname: string;
   timezone: string;
   keyboardVariant: string;
@@ -329,6 +350,7 @@ export function validateStep2Fields(
     displayName: string;
     username: string;
     plainPassword: string;
+    confirmPassword?: string;
     hostname: string;
     timezone: string;
     keyboardVariant: string | null;
@@ -362,6 +384,12 @@ export function validateStep2Fields(
     utf8ByteLength(input.plainPassword) > 1024
   ) {
     errs["password"] = msg.passwordShort;
+  } else if (
+    input.confirmPassword !== undefined &&
+    input.confirmPassword !== input.plainPassword
+  ) {
+    errs["password.confirm"] =
+      msg.passwordMismatch ?? "Passwords do not match";
   }
 
   if (!isValidHostname(input.hostname.trim())) {
@@ -464,6 +492,7 @@ export interface ReadinessIssue {
 export interface ReadinessMessages extends ValidationMessages {
   displayNamePending?: string;
   passwordPending: string;
+  passwordConfirmPending?: string;
   usbTargetMissing: string;
   outputPathMissing: string;
   localIsoMissing: string;
@@ -501,6 +530,10 @@ export const FIELD_SECTION_MAP: Record<
   password: {
     section: "account",
     domId: "gfl-input-password",
+  },
+  "password.confirm": {
+    section: "account",
+    domId: "gfl-input-password-confirm",
   },
   "identity.hostname": {
     section: "account",
@@ -553,6 +586,7 @@ export function evaluateWorkbenchReadiness(
     displayName: string;
     username: string;
     plainPassword: string;
+    confirmPassword?: string;
     hostname: string;
     timezone: string;
     keyboardVariant: string | null;
@@ -590,6 +624,17 @@ export function evaluateWorkbenchReadiness(
         domId: target.domId,
         kind: "incomplete",
         message: msg.passwordPending,
+      });
+    } else if (
+      field === "password.confirm" &&
+      (input.confirmPassword?.length ?? 0) === 0
+    ) {
+      issues.push({
+        field,
+        section: target.section,
+        domId: target.domId,
+        kind: "incomplete",
+        message: msg.passwordConfirmPending ?? message,
       });
     } else if (isBlankRequiredIdentity) {
       const pendingMsg =
