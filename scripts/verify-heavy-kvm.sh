@@ -231,8 +231,14 @@ if sudo -n true 2>/dev/null; then
     MNT_ROOT="${WORK_DIR}/mnt-root"
     mkdir -p "$MNT_ROOT"
     sudo mount -o rw,compress=zstd:1 "${LOOP_DEV}p2" "$MNT_ROOT"
+    GRUB_CFG=""
     if [[ -f "${MNT_ROOT}/boot/grub/grub.cfg" ]]; then
-        sudo python3 - "${MNT_ROOT}/boot/grub/grub.cfg" << 'PY'
+        GRUB_CFG="${MNT_ROOT}/boot/grub/grub.cfg"
+    elif [[ -f "${MNT_ROOT}/boot/grub2/grub.cfg" ]]; then
+        GRUB_CFG="${MNT_ROOT}/boot/grub2/grub.cfg"
+    fi
+    if [[ -n "$GRUB_CFG" ]]; then
+        sudo python3 - "$GRUB_CFG" << 'PY'
 import pathlib, re, sys
 p = pathlib.Path(sys.argv[1])
 txt = p.read_text(encoding="utf-8", errors="replace")
@@ -240,10 +246,11 @@ txt = p.read_text(encoding="utf-8", errors="replace")
 # for fast deterministic headless verification without modifying signed shim/grub/vmlinuz.
 header = "serial --unit=0 --speed=115200\nterminal_output console serial\nset timeout=1\n"
 txt = re.sub(r"\b(?:quiet|splash)\b", "", txt)
-txt = re.sub(r"(^\s*linux\s+[^\n]+)", r"\1 console=ttyS0,115200n8 systemd.unit=multi-user.target", txt, flags=re.M)
+txt = re.sub(r"(^\s*linux(?:efi)?\s+[^\n]+)", r"\1 console=ttyS0,115200n8 systemd.unit=multi-user.target", txt, flags=re.M)
 p.write_text(header + txt, encoding="utf-8")
 PY
-    elif [[ -d "${MNT_ROOT}/boot/loader/entries" ]]; then
+    fi
+    if [[ -d "${MNT_ROOT}/boot/loader/entries" ]]; then
         for ent in "${MNT_ROOT}"/boot/loader/entries/*.conf; do
             [[ -f "$ent" ]] || continue
             sudo sed -i 's/^options /options console=ttyS0,115200n8 systemd.unit=multi-user.target /' "$ent"

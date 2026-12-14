@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gfl_catalog::TRUSTED_CHECKSUM_PUBKEYS;
 use gfl_download::{
     DownloadEvent, DownloadOptions, download_iso_with_fallback_cancellable,
-    resolve_expected_sha256_verified, sha256_file, sha256_file_cancellable,
+    resolve_expected_checksum_verified, resolve_expected_sha256_verified, sha256_file,
+    sha256_file_cancellable,
 };
 use gfl_mirror::{ProbeConfig, rank_pool};
 use gfl_schema::{
@@ -69,6 +70,7 @@ pub fn should_require_checksum_signature(iso: &IsoSpec) -> bool {
     if !is_first_party_checksum_url(&iso.checksum_url) {
         return false;
     }
+    #[cfg(debug_assertions)]
     if std::env::var(ALLOW_UNSIGNED_FIRST_PARTY_ENV)
         .ok()
         .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
@@ -76,7 +78,7 @@ pub fn should_require_checksum_signature(iso: &IsoSpec) -> bool {
         tracing::warn!(
             checksum_url = %iso.checksum_url,
             env = ALLOW_UNSIGNED_FIRST_PARTY_ENV,
-            "explicitly allowing unsigned first-party checksum for local/dev testing"
+            "explicitly allowing unsigned first-party checksum for local debug/dev testing"
         );
         return false;
     }
@@ -189,13 +191,14 @@ where
             on_event(MediaAcquireEvent::ResolvingChecksum {
                 distro_id: spec.id.clone(),
             });
-            let expected = resolve_expected_sha256_verified(
+            let resolved = resolve_expected_checksum_verified(
                 client,
                 &spec.iso,
                 TRUSTED_CHECKSUM_PUBKEYS,
                 require_sig,
             )
             .await?;
+            let expected = resolved.sha256;
             check_cancelled(cancel.as_ref())?;
             let dest = iso_cache_dir.join(&spec.iso.filename);
             let mirrors = if !preferred_mirrors.is_empty() {
@@ -216,13 +219,17 @@ where
             };
             check_cancelled(cancel.as_ref())?;
             let mut verified_digest = expected.clone();
+            let dl_opts = DownloadOptions {
+                pre_resolved_multipart: Some(resolved.multipart_parts),
+                ..DownloadOptions::default()
+            };
             let path = download_iso_with_fallback_cancellable(
                 client,
                 &spec.iso,
                 &mirrors,
                 &dest,
                 &expected,
-                &DownloadOptions::default(),
+                &dl_opts,
                 cancel,
                 |ev| {
                     if let DownloadEvent::Verified { ref sha256 } = ev {
@@ -322,13 +329,14 @@ where
             on_event(MediaAcquireEvent::ResolvingChecksum {
                 distro_id: spec.id.clone(),
             });
-            let expected = resolve_expected_sha256_verified(
+            let resolved = resolve_expected_checksum_verified(
                 client,
                 &dl_spec,
                 TRUSTED_CHECKSUM_PUBKEYS,
                 require_sig,
             )
             .await?;
+            let expected = resolved.sha256;
             check_cancelled(cancel.as_ref())?;
             let dest = iso_cache_dir.join(&tg.filename);
             let tags = region_tags(region, timezone);
@@ -346,13 +354,17 @@ where
             check_cancelled(cancel.as_ref())?;
 
             let mut verified_digest = expected.clone();
+            let dl_opts = DownloadOptions {
+                pre_resolved_multipart: Some(resolved.multipart_parts),
+                ..DownloadOptions::default()
+            };
             let path = download_iso_with_fallback_cancellable(
                 client,
                 &dl_spec,
                 &mirrors,
                 &dest,
                 &expected,
-                &DownloadOptions::default(),
+                &dl_opts,
                 cancel,
                 |ev| {
                     if let DownloadEvent::Verified { ref sha256 } = ev {
@@ -403,16 +415,25 @@ where
     };
 
     let require_sig = should_require_checksum_signature(&spec.iso);
-    let expected =
-        resolve_expected_sha256_verified(client, &spec.iso, TRUSTED_CHECKSUM_PUBKEYS, require_sig)
-            .await?;
+    let resolved = resolve_expected_checksum_verified(
+        client,
+        &spec.iso,
+        TRUSTED_CHECKSUM_PUBKEYS,
+        require_sig,
+    )
+    .await?;
+    let expected = resolved.sha256;
+    let dl_opts = DownloadOptions {
+        pre_resolved_multipart: Some(resolved.multipart_parts),
+        ..DownloadOptions::default()
+    };
     let path = download_iso_with_fallback_cancellable(
         client,
         &spec.iso,
         &fallback_urls,
         out,
         &expected,
-        &DownloadOptions::default(),
+        &dl_opts,
         cancel,
         on_event,
     )
@@ -636,10 +657,16 @@ pub fn is_safe_cached_iso_filename(name: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     lower.ends_with(".iso")
         || lower.ends_with(".iso.part")
+        || lower.ends_with(".iso.chunk.part")
+        || lower.ends_with(".iso.parts.state")
         || lower.ends_with(".raw.zst")
         || lower.ends_with(".raw.zst.part")
+        || lower.ends_with(".raw.zst.chunk.part")
+        || lower.ends_with(".raw.zst.parts.state")
         || lower.ends_with(".img.zst")
         || lower.ends_with(".img.zst.part")
+        || lower.ends_with(".img.zst.chunk.part")
+        || lower.ends_with(".img.zst.parts.state")
 }
 
 /// Inspect cached ISOs, `.raw.zst` To-Go golden images, and `.part` resumes in `cache_dir`.
@@ -659,8 +686,13 @@ pub fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCa
             if !is_safe_cached_iso_filename(&filename) {
                 continue;
             }
-            let is_partial = filename.to_ascii_lowercase().ends_with(".part");
-            let base_name = filename.strip_suffix(".part").unwrap_or(&filename);
+            let lower_name = filename.to_ascii_lowercase();
+            let is_partial = lower_name.ends_with(".part") || lower_name.ends_with(".parts.state");
+            let base_name = filename
+                .strip_suffix(".chunk.part")
+                .or_else(|| filename.strip_suffix(".parts.state"))
+                .or_else(|| filename.strip_suffix(".part"))
+                .unwrap_or(&filename);
             let mut distro_id = None;
             let mut expected_bytes = None;
             for d in &catalog.distros {

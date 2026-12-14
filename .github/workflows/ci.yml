@@ -26,7 +26,7 @@ jobs:
 
       - name: Build static PIE musl `gfl-agent` binary
         run: |
-          cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+          cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
           ls -lh target/x86_64-unknown-linux-musl/release-agent/gfl-agent
           file target/x86_64-unknown-linux-musl/release-agent/gfl-agent | grep -qiE "statically linked|static-pie linked"
 
@@ -85,11 +85,11 @@ jobs:
 
       - name: Clippy workspace (Linux all-targets & maintainer-tools)
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings
-          cargo clippy -p gfl-cli --features maintainer-tools --all-targets -- -D warnings
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p gfl-cli --features maintainer-tools --all-targets -- -D warnings
 
       - name: Clippy workspace (Windows GNU cross-target all-targets)
-        run: cargo clippy --workspace --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
       - name: Prepare Tauri icons & placeholder frontendDist for Linux backend check
         run: |
@@ -99,21 +99,21 @@ jobs:
 
       - name: Clippy Tauri v2 backend on Linux (native & Windows GNU cross-target)
         run: |
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 
       - name: Run full Rust test suite (Linux workspace + maintainer-tools + Tauri v2 backend)
         env:
           CI: "true"
         run: |
           set -o pipefail
-          if ! CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
+          if ! CARGO_TERM_COLOR=never cargo test --locked --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
             SUMMARY=$(grep -E "FAILED|panicked at|assertion|error\[" -C 2 "$RUNNER_TEMP/cargo-test.log" | tail -n 30 | tr '\n' '; ')
             echo "::error title=cargo test failed::${SUMMARY}"
             exit 101
           fi
-          cargo test -p gfl-cli --features maintainer-tools
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          cargo test --locked -p gfl-cli --features maintainer-tools
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
       - name: Run real Ubuntu 24.04 + Fedora 41 Docker E2E `gfl-agent` suite
         run: ./tests/e2e-docker/run-agent-tests.sh
@@ -166,7 +166,7 @@ jobs:
         run: |
           set -o pipefail
           for attempt in 1 2 3; do
-            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            if npm ci --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -231,7 +231,7 @@ jobs:
         run: |
           set -o pipefail
           for attempt in 1 2 3; do
-            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            if npm ci --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -250,22 +250,22 @@ jobs:
         run: node apps/desktop/scripts/ensure-icons.mjs
 
       - name: Clippy workspace on macOS (all-targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Clippy Tauri v2 backend on macOS (all-targets)
-        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests on macOS
         run: |
           set -o pipefail
-          if ! CARGO_TERM_COLOR=never cargo test --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
+          if ! CARGO_TERM_COLOR=never cargo test --locked --workspace 2>&1 | tee "$RUNNER_TEMP/cargo-test.log"; then
             SUMMARY=$(grep -E "FAILED|panicked at|assertion|error\[" -C 2 "$RUNNER_TEMP/cargo-test.log" | tail -n 30 | tr '\n' '; ')
             echo "::error title=cargo test failed (macOS)::${SUMMARY}"
             exit 101
           fi
 
       - name: Run Tauri v2 backend unit tests on macOS
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   desktop-windows-check:
     name: Tauri v2 Desktop & Win32 Engine (Windows MSVC)
@@ -306,7 +306,7 @@ jobs:
         run: |
           set -o pipefail
           for attempt in 1 2 3; do
-            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            if npm ci --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then
@@ -325,10 +325,10 @@ jobs:
         run: node apps/desktop/scripts/ensure-icons.mjs
 
       - name: Clippy workspace on Windows (all-targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Clippy Tauri v2 backend on Windows (all-targets)
-        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 
       - name: Run workspace unit & integration tests on Windows
         shell: pwsh
@@ -336,7 +336,7 @@ jobs:
           $ErrorActionPreference = "Continue"
           $PSNativeCommandUseErrorActionPreference = $false
           $env:CARGO_TERM_COLOR = "never"
-          $out = & cargo test --workspace 2>&1
+          $out = & cargo test --locked --workspace 2>&1
           $code = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($code -ne 0) {
@@ -347,4 +347,4 @@ jobs:
           }
 
       - name: Run Tauri v2 backend unit tests on Windows
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml

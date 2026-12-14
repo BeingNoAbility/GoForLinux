@@ -35,8 +35,8 @@ jobs:
 
       - name: Verify Minisign signature & Cross-Stack Golden Equivalence
         run: |
-          cargo run -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig
-          cargo test -p gfl-adapter --test cross_stack_parity
+          cargo run --locked -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig
+          cargo test --locked -p gfl-adapter --test cross_stack_parity
 
       - uses: actions/setup-node@v7
         with:
@@ -47,7 +47,7 @@ jobs:
         run: |
           set -o pipefail
           for attempt in 1 2 3; do
-            if npm install --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
+            if npm ci --no-audit --no-fund 2>&1 | tee "$RUNNER_TEMP/npm-install.log"; then
               break
             fi
             if [ "$attempt" -eq 3 ]; then

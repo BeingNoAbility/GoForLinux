@@ -58,6 +58,10 @@ pub struct DownloadOptions {
     pub min_speed_bps: u64,
     /// Attempts per mirror before moving on (resumes between attempts).
     pub attempts_per_mirror: usize,
+    /// Pre-verified multi-part chunk list `(relative_part_path, sha256)` parsed from the
+    /// Minisign-verified `SHA256SUMS` document. When `Some`, multipart fallback uses these
+    /// verified entries directly without re-fetching an unverified `SHA256SUMS`.
+    pub pre_resolved_multipart: Option<Vec<(String, String)>>,
 }
 
 impl Default for DownloadOptions {
@@ -66,6 +70,7 @@ impl Default for DownloadOptions {
             stall_timeout: Duration::from_secs(20),
             min_speed_bps: 30 * 1024,
             attempts_per_mirror: 2,
+            pre_resolved_multipart: None,
         }
     }
 }
@@ -254,22 +259,33 @@ pub async fn resolve_expected_sha256(
     resolve_expected_sha256_verified(client, iso, &[], false).await
 }
 
-/// Like [`resolve_expected_sha256`], and when `trusted_pubkeys` is non-empty also fetches and
-/// cryptographically verifies `<checksum_url>.minisig` if published (or fails closed when
-/// `require_signature` is `true` and the `.minisig` is absent).
-pub async fn resolve_expected_sha256_verified(
+/// Verified SHA-256 digest and optional multi-part chunk hashes resolved from the same
+/// (Minisign-verified when configured) checksum document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedChecksum {
+    pub sha256: String,
+    pub multipart_parts: Vec<(String, String)>,
+}
+
+/// Like [`resolve_expected_sha256_verified`], returning both the full artifact SHA-256 and any
+/// contiguous `.partNN` multi-part chunk hashes extracted from the **same verified** checksum
+/// document so callers never re-fetch an unverified `SHA256SUMS` on single-file HTTP 404.
+pub async fn resolve_expected_checksum_verified(
     client: &reqwest::Client,
     iso: &IsoSpec,
     trusted_pubkeys: &[&str],
     require_signature: bool,
-) -> Result<String, DownloadError> {
+) -> Result<ResolvedChecksum, DownloadError> {
     if let Some(h) = &iso.sha256 {
         if !is_sha256_hex(h) {
             return Err(DownloadError::Checksum(format!(
                 "catalog hash `{h}` is not SHA-256"
             )));
         }
-        return Ok(h.to_ascii_lowercase());
+        return Ok(ResolvedChecksum {
+            sha256: h.to_ascii_lowercase(),
+            multipart_parts: Vec::new(),
+        });
     }
     let raw = fetch_checksum_document_bytes(client, &iso.checksum_url).await?;
     if !trusted_pubkeys.is_empty() {
@@ -298,7 +314,7 @@ pub async fn resolve_expected_sha256_verified(
             Ok(r) => {
                 if require_signature {
                     return Err(DownloadError::Checksum(format!(
-                        "required checksum signature `{sig_url}` returned HTTP {} (set GFL_TOGO_MINISIGN_KEY in CI to publish `.minisig`, or set GFL_ALLOW_UNSIGNED_FIRST_PARTY_CHECKSUM=1 only for local dev testing)",
+                        "required checksum signature `{sig_url}` returned HTTP {} (set GFL_TOGO_MINISIGN_KEY in CI to publish `.minisig`)",
                         r.status().as_u16()
                     )));
                 }
@@ -313,12 +329,31 @@ pub async fn resolve_expected_sha256_verified(
         }
     }
     let text = String::from_utf8_lossy(&raw);
-    parse_checksum_file(&text, &iso.filename).ok_or_else(|| {
+    let sha256 = parse_checksum_file(&text, &iso.filename).ok_or_else(|| {
         DownloadError::Checksum(format!(
             "{} not listed in {}",
             iso.filename, iso.checksum_url
         ))
+    })?;
+    let multipart_parts = parse_multipart_checksums(&text, &iso.filename, &iso.relative_path);
+    Ok(ResolvedChecksum {
+        sha256,
+        multipart_parts,
     })
+}
+
+/// Like [`resolve_expected_sha256`], and when `trusted_pubkeys` is non-empty also fetches and
+/// cryptographically verifies `<checksum_url>.minisig` if published (or fails closed when
+/// `require_signature` is `true` and the `.minisig` is absent).
+pub async fn resolve_expected_sha256_verified(
+    client: &reqwest::Client,
+    iso: &IsoSpec,
+    trusted_pubkeys: &[&str],
+    require_signature: bool,
+) -> Result<String, DownloadError> {
+    resolve_expected_checksum_verified(client, iso, trusted_pubkeys, require_signature)
+        .await
+        .map(|r| r.sha256)
 }
 
 /// Stream a local file through SHA-256 (for user-supplied ISOs).
@@ -533,7 +568,7 @@ pub async fn download_iso_with_fallback_cancellable(
         .unwrap_or("download.iso");
     let part = dest.with_file_name(format!("{dest_name}.part"));
     let mut failures: Vec<String> = Vec::new();
-    let mut cached_multipart: Option<Vec<(String, String)>> = None;
+    let mut cached_multipart: Option<Vec<(String, String)>> = opts.pre_resolved_multipart.clone();
 
     for base in mirror_bases {
         let url = join_url(base, &iso.relative_path);

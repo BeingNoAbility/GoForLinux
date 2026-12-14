@@ -46,7 +46,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dosfstools exfatprogs mtools ovmf qemu-system-x86 shellcheck xorriso
+            dosfstools exfatprogs grub-efi-amd64-signed mtools ovmf \
+            qemu-system-x86 shellcheck shim-signed xorriso
 
       - name: Build static musl `gfl-agent`
         run: |
