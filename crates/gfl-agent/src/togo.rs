@@ -27,8 +27,8 @@ use crate::apply::{
     setup_ssh_keys, sync_container_access,
 };
 use crate::sys::{
-    AgentPaths, PLAN_META_FILENAME, PLAN_SECRETS_FILENAME, command_exists, find_block_by_label,
-    group_exists, run_logged, write_file_mode,
+    AgentPaths, PLAN_META_FILENAME, PLAN_SECRETS_FILENAME, command_exists, ensure_etc_group_entry,
+    find_block_by_label, group_exists, restorecon_paths, run_logged, write_file_mode,
 };
 
 const MAX_GFLSEED_BYTES: u64 = 128 * 1024 * 1024;
@@ -131,8 +131,18 @@ SystemMaxFileSize=16M\n";
         0o644,
     );
 
-    if !paths.is_sandboxed() && command_exists("swapoff") {
-        let _ = run_logged(paths, "swapoff", &["-a"], &[]);
+    // Disable disk-backed swap ONLY; never run `swapoff -a`, which would disable pure-RAM `/dev/zram*`.
+    if !paths.is_sandboxed()
+        && command_exists("swapoff")
+        && let Ok(swaps) = fs::read_to_string("/proc/swaps")
+    {
+        for line in swaps.lines().skip(1) {
+            if let Some(dev) = line.split_whitespace().next()
+                && !dev.starts_with("/dev/zram")
+            {
+                let _ = run_logged(paths, "swapoff", &[dev], &[]);
+            }
+        }
     }
 
     let fstab = paths.root_path("/etc/fstab");
@@ -176,20 +186,32 @@ SystemMaxFileSize=16M\n";
         let _ = write_file_mode(&fstab, (out_lines.join("\n") + "\n").as_bytes(), 0o644);
     }
 
-    if !paths.is_sandboxed()
-        && command_exists("findmnt")
-        && Command::new("findmnt")
-            .args(["-n", "-o", "FSTYPE", "/"])
-            .output()
-            .ok()
-            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "btrfs")
-    {
-        let _ = run_logged(
-            paths,
-            "mount",
-            &["-o", "remount,compress=zstd:1,noatime,ssd", "/"],
-            &[],
-        );
+    if !paths.is_sandboxed() && command_exists("findmnt") {
+        for mp in ["/", "/var", "/sysroot"] {
+            if let Ok(out) = Command::new("findmnt")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(["-n", "-o", "FSTYPE,OPTIONS", mp])
+                .output()
+                && out.status.success()
+            {
+                let line = String::from_utf8_lossy(&out.stdout);
+                let mut cols = line.split_whitespace();
+                let fstype = cols.next().unwrap_or("");
+                let opts = cols.next().unwrap_or("");
+                if fstype == "btrfs"
+                    && !opts.split(',').any(|o| o == "ro")
+                    && run_logged(
+                        paths,
+                        "mount",
+                        &["-o", "remount,compress=zstd:1,noatime,ssd", mp],
+                        &[],
+                    )
+                {
+                    break;
+                }
+            }
+        }
     }
 
     let zram = "# Managed by GoForLinux (Linux To Go Iron Law 1: Pure-RAM Compressed ZRAM Swap)\n\
@@ -218,7 +240,7 @@ pub fn apply_roaming_and_host_isolation(paths: &AgentPaths) {
 
     let _ = write_file_mode(
         &paths.root_path("/etc/dracut.conf.d/90-gfl-togo-universal.conf"),
-        b"# Managed by GoForLinux (Linux To Go Iron Law 4: Cross-Machine Universal Initramfs)\nhostonly=\"no\"\nadd_drivers+=\" uas usb_storage xhci_pci ehci_pci nvme vmd thunderbolt \"\n",
+        b"# Managed by GoForLinux (Linux To Go Iron Law 4: Cross-Machine Universal Initramfs)\nhostonly=\"no\"\nadd_drivers+=\" uas usb_storage xhci_pci ehci_pci nvme vmd thunderbolt btrfs \"\n",
         0o644,
     );
     let _ = write_file_mode(
@@ -233,6 +255,12 @@ pub fn apply_roaming_and_host_isolation(paths: &AgentPaths) {
     );
     if !paths.is_sandboxed() && command_exists("udevadm") {
         let _ = run_logged(paths, "udevadm", &["control", "--reload-rules"], &[]);
+        let _ = run_logged(
+            paths,
+            "udevadm",
+            &["trigger", "--subsystem-match=block"],
+            &[],
+        );
     }
     let _ = write_file_mode(
         &paths.root_path("/etc/systemd/sleep.conf.d/90-gfl-togo.conf"),
@@ -255,6 +283,8 @@ fn parent_whole_disk_name(dev: &Path) -> Option<String> {
     }
     if command_exists("lsblk")
         && let Ok(out) = Command::new("lsblk")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
             .args(["-no", "PKNAME", &canonical.to_string_lossy()])
             .output()
         && out.status.success()
@@ -372,6 +402,8 @@ fn verify_safe_gflseed_device(
     // Check filesystem type == vfat (fail-closed even when `blkid` is missing).
     if command_exists("blkid") {
         let out = Command::new("blkid")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
             .args(["-s", "TYPE", "-o", "value", &canonical.to_string_lossy()])
             .output()
             .map_err(|e| format!("blkid failed: {e}"))?;
@@ -409,6 +441,8 @@ fn verify_safe_gflseed_device(
     if command_exists("findmnt") {
         for mp in ["/sysroot", "/"] {
             if let Ok(out) = Command::new("findmnt")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
                 .args(["-n", "-o", "SOURCE", mp])
                 .output()
                 && out.status.success()
@@ -483,12 +517,14 @@ fn seed_user_account(
                 "failed to create To-Go user `{username}` via useradd (aborting before wiping GFLSEED)"
             ));
         }
-        // Check NSS / `/etc/group` / `/usr/lib/group` (essential for Bazzite `nss-altfiles`!).
+        // Materialize `/usr/lib/group` entries into `/etc/group` (essential for Bazzite `nss-altfiles`!)
+        // before calling `usermod -aG`.
         let mut granted_admin = false;
         for grp in [
             "wheel", "sudo", "audio", "video", "render", "plugdev", "netdev",
         ] {
             if group_exists(&paths.root_prefix, grp) {
+                let _ = ensure_etc_group_entry(&paths.root_prefix, grp);
                 let ok = run_logged(paths, "usermod", &["-aG", grp, username], &[]);
                 if matches!(grp, "wheel" | "sudo") {
                     if ok {
@@ -544,9 +580,10 @@ fn seed_user_account(
             write_file_mode(&passwd_p, passwd.as_bytes(), 0o644)
                 .map_err(|e| format!("write sandbox /etc/passwd: {e}"))?;
         }
-        // Mirror real-system admin-group lookup in sandbox mode so tests verify `/usr/lib/group`.
+        // Mirror real-system admin-group materialization in sandbox mode so tests verify `/usr/lib/group`.
         for grp in ["wheel", "sudo"] {
             if group_exists(&paths.root_prefix, grp) {
+                let _ = ensure_etc_group_entry(&paths.root_prefix, grp);
                 let etc_group = paths.root_path("/etc/group");
                 let mut lines: Vec<String> = fs::read_to_string(&etc_group)
                     .unwrap_or_default()
@@ -594,6 +631,25 @@ fn seed_system_identity(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
     let _ = write_file_mode(
         &paths.root_path("/etc/hostname"),
         format!("{}\n", meta.hostname).as_bytes(),
+        0o644,
+    );
+    let hosts_path = paths.root_path("/etc/hosts");
+    let hosts_raw = fs::read_to_string(&hosts_path).unwrap_or_default();
+    let mut host_lines: Vec<String> = hosts_raw
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("127.0.1.1"))
+        .map(ToOwned::to_owned)
+        .collect();
+    if !host_lines
+        .iter()
+        .any(|l| l.trim_start().starts_with("127.0.0.1"))
+    {
+        host_lines.insert(0, "127.0.0.1\tlocalhost".to_string());
+    }
+    host_lines.push(format!("127.0.1.1\t{}", meta.hostname));
+    let _ = write_file_mode(
+        &hosts_path,
+        (host_lines.join("\n") + "\n").as_bytes(),
         0o644,
     );
     if !paths.is_sandboxed() && command_exists("hostname") {
@@ -884,18 +940,12 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     install_welcome_autostart(paths);
     register_firstboot_unit(paths);
 
-    // P0 Fix: Restore SELinux contexts on Fedora/Bazzite before display-manager / sshd start!
-    if !paths.is_sandboxed()
-        && Path::new("/sys/fs/selinux").is_dir()
-        && command_exists("restorecon")
-    {
-        let _ = run_logged(
-            paths,
-            "restorecon",
-            &["-RF", "/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
-            &[],
-        );
-    }
+    // P0 Fix: Restore SELinux contexts on Fedora/Bazzite (resolving OSTree `/usr/local -> /var/usrlocal`)
+    // before display-manager / sshd start!
+    restorecon_paths(
+        paths,
+        &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
+    );
 
     // Cryptographically wipe secret files on `GFLSEED` before unmounting.
     overwrite_and_unlink(&seed_secrets_path);
@@ -911,26 +961,30 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         if umount_ok {
             if let Some(ref dev) = seed_dev {
                 paths.log(&format!(
-                    "wiping verified GFLSEED partition `{}`",
+                    "wiping verified GFLSEED partition `{}` (full deterministic zero-fill up to 128 MiB)",
                     dev.display()
                 ));
-                let discarded = command_exists("blkdiscard")
-                    && run_logged(paths, "blkdiscard", &["-f", &dev.to_string_lossy()], &[])
-                    && verify_device_sectors_zeroed(dev);
-                if !discarded {
-                    paths.log("blkdiscard unavailable or USB bridge did not zero sectors; falling back to 128 MiB explicit zero-overwrite");
-                    if let Ok(mut f) = OpenOptions::new().write(true).open(dev) {
-                        let zeros = vec![0u8; 1024 * 1024];
-                        for _ in 0..128 {
-                            if f.write_all(&zeros).is_err() {
-                                break;
-                            }
+                if let Ok(mut f) = OpenOptions::new().write(true).open(dev) {
+                    let zeros = vec![0u8; 1024 * 1024];
+                    for _ in 0..128 {
+                        if f.write_all(&zeros).is_err() {
+                            break;
                         }
-                        let _ = f.sync_all();
                     }
+                    let _ = f.sync_all();
                 }
-                // P0 Fix: Delete the wiped P3 GPT entry via `sfdisk --delete` so Windows never
-                // pops "You need to format the disk in drive X:" when the SSD is plugged in later!
+                if !verify_device_sectors_zeroed(dev) {
+                    paths.log(
+                        "WARNING: post-wipe sample check on GFLSEED detected non-zero sectors",
+                    );
+                }
+                // Issue optional UNMAP/TRIM hint AFTER deterministic zero-overwrite so flash cells
+                // are reclaimed even on USB bridges that ignore `blkdiscard`.
+                if command_exists("blkdiscard") {
+                    let _ = run_logged(paths, "blkdiscard", &["-f", &dev.to_string_lossy()], &[]);
+                }
+                // P0 Fix: Delete the wiped P3 GPT entry via `sfdisk --delete` and drop the live
+                // kernel partition entry via `partx -d` so Windows never pops "Format disk X:".
                 if let Some((ref parent_disk, partnum)) = verified_disk
                     && partnum >= 3
                     && command_exists("sfdisk")
@@ -938,6 +992,10 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
                     let whole_dev = format!("/dev/{parent_disk}");
                     let part_s = partnum.to_string();
                     let _ = run_logged(paths, "sfdisk", &["--delete", &whole_dev, &part_s], &[]);
+                    if command_exists("partx") {
+                        let _ =
+                            run_logged(paths, "partx", &["-d", "--nr", &part_s, &whole_dev], &[]);
+                    }
                 }
             }
         } else {

@@ -38,6 +38,9 @@ fn main() {
         for rel in [
             "target/x86_64-unknown-linux-musl/release-agent/gfl-agent",
             "target/x86_64-unknown-linux-musl/release/gfl-agent",
+            "target/x86_64-unknown-linux-musl/debug/gfl-agent",
+            "crates/gfl-agent/Cargo.toml",
+            "crates/gfl-agent/src",
         ] {
             println!(
                 "cargo:rerun-if-changed={}",
@@ -47,12 +50,17 @@ fn main() {
     }
 
     if let Some(src) = find_agent_binary(&manifest_dir) {
+        println!("cargo:rerun-if-changed={}", src.display());
         let bytes = fs::read(&src).unwrap_or_else(|e| {
             panic!("failed to read static gfl-agent at {}: {e}", src.display())
         });
         assert!(
-            bytes.starts_with(b"\x7fELF"),
-            "gfl-agent binary at {} is not a valid Linux ELF executable",
+            bytes.len() >= 20
+                && bytes.starts_with(b"\x7fELF")
+                && bytes[4] == 2
+                && bytes[5] == 1
+                && u16::from_le_bytes([bytes[18], bytes[19]]) == 0x003E,
+            "gfl-agent binary at {} is not a valid 64-bit little-endian x86_64 Linux ELF executable",
             src.display()
         );
         fs::write(&out_bin, &bytes).expect("write OUT_DIR/gfl-agent.bin");
@@ -61,9 +69,9 @@ fn main() {
     }
 
     let profile = env::var("PROFILE").unwrap_or_default();
-    if profile == "release" {
+    if profile != "debug" {
         panic!(
-            "Release build of gfl-adapter requires the static x86_64-unknown-linux-musl gfl-agent binary.\n\
+            "Non-debug build (PROFILE={profile}) of gfl-adapter requires the static x86_64-unknown-linux-musl gfl-agent binary.\n\
              Build it first with:\n\
                cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl\n\
              or set GFL_AGENT_BIN=/path/to/gfl-agent."

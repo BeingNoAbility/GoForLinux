@@ -88,15 +88,9 @@ impl AgentPaths {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let line = format!("[{secs}] [gfl-agent] {msg}\n");
-        if let Some(parent) = self.log_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
-        {
+        let safe_msg = redact_url_credentials(msg);
+        let line = format!("[{secs}] [gfl-agent] {safe_msg}\n");
+        if let Ok(mut f) = open_agent_log_file(&self.log_path) {
             let _ = f.write_all(line.as_bytes());
         }
         let _ = io::stderr().write_all(line.as_bytes());
@@ -158,6 +152,59 @@ impl AgentPaths {
 
     pub fn has_failures(&self) -> bool {
         !self.failures().is_empty()
+    }
+}
+
+/// Redact embedded credentials (`scheme://user:pass@host`) before logging so proxy passwords
+/// never leak into `/var/log/goforlinux.log` or stderr.
+pub fn redact_url_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_idx) = rest.find("://") {
+        let after_scheme = scheme_idx + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let auth_end = tail
+            .find(|c: char| {
+                matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>') || c.is_whitespace()
+            })
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<redacted>@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Open the agent log file with mode `0600` and `O_NOFOLLOW` so logs never expose diagnostics or
+/// sanitized command traces to unprivileged local users or follow planted symlinks.
+fn open_agent_log_file(path: &Path) -> io::Result<fs::File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    {
+        OpenOptions::new().create(true).append(true).open(path)
     }
 }
 
@@ -326,6 +373,90 @@ pub fn group_exists(root_prefix: &Path, grp: &str) -> bool {
         }
     }
     false
+}
+
+/// Ensure a Unix group that exists in `/usr/lib/group` (or NSS `getent group`) is materialized
+/// inside `/etc/group` before invoking `usermod -aG`.
+///
+/// On Fedora Atomic / Bazzite (`nss-altfiles`), groups such as `wheel` live read-only in
+/// `/usr/lib/group`; `shadow-utils`' `usermod -aG wheel <user>` fails unless `wheel` is first
+/// copied into writable `/etc/group`.
+pub fn ensure_etc_group_entry(root_prefix: &Path, grp: &str) -> bool {
+    if grp.is_empty() || grp.contains(':') || grp.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let etc_group = join_root(root_prefix, "/etc/group");
+    let prefix = format!("{grp}:");
+    let existing = fs::read_to_string(&etc_group).unwrap_or_default();
+    if existing.lines().any(|l| l.starts_with(&prefix)) {
+        return true;
+    }
+
+    let mut source_line = fs::read_to_string(join_root(root_prefix, "/usr/lib/group"))
+        .ok()
+        .and_then(|raw| {
+            raw.lines()
+                .find(|l| l.starts_with(&prefix))
+                .map(str::to_owned)
+        });
+
+    if source_line.is_none()
+        && root_prefix.as_os_str().is_empty()
+        && command_exists("getent")
+        && let Ok(out) = Command::new("getent")
+            .env("LC_ALL", "C")
+            .args(["group", grp])
+            .output()
+        && out.status.success()
+    {
+        let line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if line.starts_with(&prefix) && line.split(':').count() >= 4 {
+            source_line = Some(line);
+        }
+    }
+
+    let Some(entry_line) = source_line else {
+        return false;
+    };
+
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&entry_line);
+    next.push('\n');
+    write_file_mode(&etc_group, next.as_bytes(), 0o644).is_ok()
+}
+
+/// Restore SELinux file labels on Fedora / Bazzite (`restorecon -RF`), resolving the OSTree
+/// `/usr/local -> ../var/usrlocal` symlink so files under `/usr/local` actually get relabeled.
+pub fn restorecon_paths(paths: &AgentPaths, targets: &[&str]) {
+    if paths.is_sandboxed()
+        || !Path::new("/sys/fs/selinux").is_dir()
+        || !command_exists("restorecon")
+    {
+        return;
+    }
+    let mut resolved: Vec<&str> = Vec::with_capacity(targets.len() + 1);
+    resolved.push("-RF");
+    for &t in targets {
+        let mapped = if t == "/usr/local" && Path::new("/var/usrlocal").is_dir() {
+            "/var/usrlocal"
+        } else {
+            t
+        };
+        if Path::new(mapped).exists() && !resolved.contains(&mapped) {
+            resolved.push(mapped);
+        }
+    }
+    if resolved.len() > 1 {
+        let _ = run_logged(paths, "restorecon", &resolved, &[]);
+    }
 }
 
 /// Read effective UID from `/proc/self/status` (pure Rust, zero libc dependency).
@@ -565,20 +696,16 @@ pub fn run_logged_capture(
 }
 
 fn append_output_to_log(paths: &AgentPaths, program: &str, args: &[&str], out: &Output) {
-    if let Some(parent) = paths.log_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log_path)
-    {
-        let _ = writeln!(f, "$ {program} {}", args.join(" "));
+    if let Ok(mut f) = open_agent_log_file(&paths.log_path) {
+        let cmdline = redact_url_credentials(&format!("$ {program} {}", args.join(" ")));
+        let _ = writeln!(f, "{cmdline}");
         if !out.stdout.is_empty() {
-            let _ = f.write_all(&out.stdout);
+            let safe = redact_url_credentials(&String::from_utf8_lossy(&out.stdout));
+            let _ = f.write_all(safe.as_bytes());
         }
         if !out.stderr.is_empty() {
-            let _ = f.write_all(&out.stderr);
+            let safe = redact_url_credentials(&String::from_utf8_lossy(&out.stderr));
+            let _ = f.write_all(safe.as_bytes());
         }
     }
 }
@@ -640,12 +767,15 @@ pub fn probe_url(url: &str, secrets: &TargetPlanSecrets) -> bool {
             &[
                 "-g",
                 "-fsSL",
+                "--max-redirs",
+                "5",
                 "--connect-timeout",
                 "5",
                 "--max-time",
                 "12",
                 "-r",
                 "0-255",
+                "--",
                 url,
             ],
         )
@@ -655,10 +785,13 @@ pub fn probe_url(url: &str, secrets: &TargetPlanSecrets) -> bool {
                 &[
                     "-g",
                     "-fsSL",
+                    "--max-redirs",
+                    "5",
                     "--connect-timeout",
                     "5",
                     "--max-time",
                     "12",
+                    "--",
                     url,
                 ],
             )
@@ -669,7 +802,19 @@ pub fn probe_url(url: &str, secrets: &TargetPlanSecrets) -> bool {
         };
     }
     if command_exists("wget") {
-        let sample = run_probe("wget", &["-q", "--tries=1", "--timeout=10", "-O", "-", url]);
+        let sample = run_probe(
+            "wget",
+            &[
+                "-q",
+                "--max-redirect=5",
+                "--tries=1",
+                "--timeout=10",
+                "-O",
+                "-",
+                "--",
+                url,
+            ],
+        );
         return match sample {
             Some(bytes) => !is_html_snippet(&bytes[..bytes.len().min(512)]),
             None => false,
@@ -759,6 +904,8 @@ pub fn download_verified_file(
                 "=https",
                 "--proto-redir",
                 "=https",
+                "--max-redirs",
+                "5",
                 "--retry",
                 "2",
                 "--connect-timeout",
@@ -769,6 +916,7 @@ pub fn download_verified_file(
                 "20",
                 "-o",
                 &dest_s,
+                "--",
                 url,
             ],
             &env_refs,
@@ -780,10 +928,12 @@ pub fn download_verified_file(
             &[
                 "-q",
                 "--https-only",
+                "--max-redirect=5",
                 "--tries=2",
                 "--timeout=20",
                 "-O",
                 &dest_s,
+                "--",
                 url,
             ],
             &env_refs,
@@ -957,7 +1107,11 @@ pub fn detect_secure_boot(sys_efi_dir: &Path) -> SecureBootState {
         };
     }
     if command_exists("mokutil")
-        && let Ok(out) = Command::new("mokutil").arg("--sb-state").output()
+        && let Ok(out) = Command::new("mokutil")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .arg("--sb-state")
+            .output()
     {
         let txt = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
         if txt.contains("secureboot disabled")
@@ -996,6 +1150,7 @@ pub struct OfflineCacheGuard {
 impl OfflineCacheGuard {
     pub fn locate_or_mount(paths: &AgentPaths) -> Option<Self> {
         let candidates = [
+            paths.root_path("/var/cache/gfl-offline-cache"),
             paths.root_path("/run/gfl-offline-cache"),
             PathBuf::from("/cdrom/gfl/cache"),
             PathBuf::from("/hd-media/gfl/cache"),
@@ -1072,7 +1227,11 @@ pub fn find_block_by_label(label: &str) -> Option<PathBuf> {
         }
     }
     if command_exists("blkid")
-        && let Ok(out) = Command::new("blkid").args(["-L", label]).output()
+        && let Ok(out) = Command::new("blkid")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(["-L", label])
+            .output()
         && out.status.success()
     {
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -1081,4 +1240,42 @@ pub fn find_block_by_label(label: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_url_credentials_scrubs_proxy_passwords_and_keeps_clean_urls() {
+        assert_eq!(
+            redact_url_credentials("proxy http://alice:p@ss123@127.0.0.1:7890/path ok"),
+            "proxy http://<redacted>@127.0.0.1:7890/path ok"
+        );
+        assert_eq!(
+            redact_url_credentials("curl https://example.org/file.deb user@domain.com"),
+            "curl https://example.org/file.deb user@domain.com"
+        );
+    }
+
+    #[test]
+    fn ensure_etc_group_entry_materializes_altfiles_group_with_original_gid() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("etc")).unwrap();
+        fs::create_dir_all(tmp.path().join("usr/lib")).unwrap();
+        fs::write(tmp.path().join("etc/group"), "root:x:0:\n").unwrap();
+        fs::write(
+            tmp.path().join("usr/lib/group"),
+            "wheel:x:10:\nvideo:x:39:\n",
+        )
+        .unwrap();
+
+        assert!(ensure_etc_group_entry(tmp.path(), "wheel"));
+        let etc_group = fs::read_to_string(tmp.path().join("etc/group")).unwrap();
+        assert!(etc_group.contains("wheel:x:10:\n"));
+        // Idempotent second call must not duplicate the entry.
+        assert!(ensure_etc_group_entry(tmp.path(), "wheel"));
+        assert_eq!(etc_group.matches("wheel:").count(), 1);
+        assert!(!ensure_etc_group_entry(tmp.path(), "missing_group"));
+    }
 }

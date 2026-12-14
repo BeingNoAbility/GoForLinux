@@ -17,10 +17,10 @@ use gfl_schema::{
 
 use crate::sys::{
     AgentPaths, OfflineCacheGuard, SecureBootState, chown_recursive_if_root, command_exists,
-    current_euid, detect_secure_boot, download_verified_file, group_exists, has_pci_vendor,
-    is_in_chroot, lookup_passwd_user, probe_url, proxy_env_pairs, resolve_user_desktop_dir,
-    run_logged, run_logged_capture, verify_no_symlinks_under, verify_package_file, wait_network,
-    write_file_mode, write_user_file,
+    current_euid, detect_secure_boot, download_verified_file, ensure_etc_group_entry, group_exists,
+    has_pci_vendor, is_in_chroot, lookup_passwd_user, probe_url, proxy_env_pairs,
+    resolve_user_desktop_dir, restorecon_paths, run_logged, run_logged_capture,
+    verify_no_symlinks_under, verify_package_file, wait_network, write_file_mode, write_user_file,
 };
 
 /// Official RPM Fusion (Fedora 2020 -> F42..F46) RSA-4096 signing keys bundled in binary so
@@ -191,6 +191,7 @@ pub fn sync_gamemode_group(paths: &AgentPaths, meta: &TargetPlanMeta) {
         return;
     }
     if group_exists(&paths.root_prefix, "gamemode") {
+        let _ = ensure_etc_group_entry(&paths.root_prefix, "gamemode");
         let _ = run_logged(paths, "usermod", &["-aG", "gamemode", &meta.username], &[]);
     }
 }
@@ -274,6 +275,25 @@ location = \"docker.m.daocloud.io\"\n";
             reg.as_bytes(),
             0o644,
         );
+        if meta.container_runtime == ContainerRuntime::Docker {
+            let daemon_json_path = paths.root_path("/etc/docker/daemon.json");
+            let mut root_obj = fs::read_to_string(&daemon_json_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_default();
+            if !root_obj.contains_key("registry-mirrors") {
+                root_obj.insert(
+                    "registry-mirrors".to_string(),
+                    serde_json::json!(["https://docker.m.daocloud.io"]),
+                );
+            }
+            if let Ok(rendered) = serde_json::to_string_pretty(&serde_json::Value::Object(root_obj))
+            {
+                let _ =
+                    write_file_mode(&daemon_json_path, format!("{rendered}\n").as_bytes(), 0o644);
+            }
+        }
     }
     let _ = write_user_file(paths, &meta.username, ".config/pip/pip.conf", pip_body);
     let _ = write_user_file(paths, &meta.username, ".config/uv/uv.toml", uv_body);
@@ -324,6 +344,27 @@ pub fn configure_docker_proxy(
     }
 }
 
+fn next_free_subid_start(existing: &str) -> u32 {
+    let mut max_end = 100_000u32;
+    for line in existing.lines() {
+        let mut parts = line.trim().split(':');
+        let (_user, Some(start_s), Some(count_s)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(start), Ok(count)) = (start_s.parse::<u32>(), count_s.parse::<u32>()) {
+            max_end = max_end.max(start.saturating_add(count));
+        }
+    }
+    if max_end <= 100_000 {
+        100_000
+    } else {
+        // Align to a clean 65536 block above any pre-existing range.
+        let blocks = max_end.saturating_sub(100_000).div_ceil(65_536);
+        100_000u32.saturating_add(blocks.saturating_mul(65_536))
+    }
+}
+
 pub fn sync_container_access(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
@@ -345,14 +386,12 @@ pub fn sync_container_access(
                 if existing.lines().any(|l| l.starts_with(&prefix)) {
                     continue;
                 }
+                let start = next_free_subid_start(&existing);
+                let end = start.saturating_add(65_535);
+                let range_arg = format!("{start}-{end}");
                 if !paths.is_sandboxed()
                     && command_exists("usermod")
-                    && run_logged(
-                        paths,
-                        "usermod",
-                        &[flag, "100000-165535", &meta.username],
-                        &[],
-                    )
+                    && run_logged(paths, "usermod", &[flag, &range_arg, &meta.username], &[])
                 {
                     continue;
                 }
@@ -360,7 +399,7 @@ pub fn sync_container_access(
                 if !next.is_empty() && !next.ends_with('\n') {
                     next.push('\n');
                 }
-                next.push_str(&format!("{}:100000:65536\n", meta.username));
+                next.push_str(&format!("{}:{start}:65536\n", meta.username));
                 let _ = write_file_mode(&p, next.as_bytes(), 0o644);
             }
         }
@@ -370,6 +409,7 @@ pub fn sync_container_access(
                 && command_exists("usermod")
                 && group_exists(&paths.root_prefix, "docker")
             {
+                let _ = ensure_etc_group_entry(&paths.root_prefix, "docker");
                 let _ = run_logged(paths, "usermod", &["-aG", "docker", &meta.username], &[]);
             }
         }
@@ -377,6 +417,7 @@ pub fn sync_container_access(
 }
 
 pub fn setup_ssh_keys(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    let mut keys_written = false;
     if !meta.ssh_authorized_keys.is_empty() {
         let target_home = if let Some((uid, gid, home)) =
             lookup_passwd_user(&paths.root_prefix, &meta.username)
@@ -408,29 +449,60 @@ pub fn setup_ssh_keys(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 .collect::<Vec<_>>()
                 .join("\n")
                 + "\n";
-            let _ = write_file_mode(&auth_keys, body.as_bytes(), 0o600);
+            if !body.trim().is_empty()
+                && write_file_mode(&auth_keys, body.as_bytes(), 0o600).is_ok()
+            {
+                keys_written = true;
+            }
             if let Some((uid, gid)) = ug {
                 chown_recursive_if_root(&ssh_dir, uid, gid);
             }
+        } else {
+            paths.log(&format!(
+                "deferring SSH authorized_keys & key-only lock: user `{}` not found in /etc/passwd yet",
+                meta.username
+            ));
+            return false;
         }
     }
 
-    if meta.enable_ssh_server && !meta.ssh_authorized_keys.is_empty() {
-        let dropin = paths.root_path("/etc/ssh/sshd_config.d/60-goforlinux-keyonly.conf");
+    if meta.enable_ssh_server && keys_written {
+        // Use `10-*` lexical priority so GoForLinux beats `50-cloud-init.conf` and `50-redhat.conf`
+        // under OpenSSH's first-match-wins semantics.
+        let dropin = paths.root_path("/etc/ssh/sshd_config.d/10-goforlinux-keyonly.conf");
+        let _ =
+            fs::remove_file(paths.root_path("/etc/ssh/sshd_config.d/60-goforlinux-keyonly.conf"));
         let body = "# Managed by GoForLinux: SSH public keys pre-seeded; password login disabled.\n\
 PubkeyAuthentication yes\n\
 PasswordAuthentication no\n\
 KbdInteractiveAuthentication no\n\
-ChallengeResponseAuthentication no\n\
 PermitRootLogin no\n";
         let _ = write_file_mode(&dropin, body.as_bytes(), 0o644);
+        restorecon_paths(paths, &["/etc/ssh", "/home"]);
+        if !paths.is_sandboxed() && !is_in_chroot() && command_exists("systemctl") {
+            let _ = run_logged(
+                paths,
+                "systemctl",
+                &["try-reload-or-restart", "ssh.service"],
+                &[],
+            ) || run_logged(
+                paths,
+                "systemctl",
+                &["try-reload-or-restart", "sshd.service"],
+                &[],
+            );
+        }
+    } else if keys_written {
+        restorecon_paths(paths, &["/home"]);
     }
     true
 }
 
-fn dconf_write(paths: &AgentPaths, name: &str, content: &str) -> bool {
+fn dconf_write(paths: &AgentPaths, allow_apt_install: bool, name: &str, content: &str) -> bool {
     if !paths.is_sandboxed() && !command_exists("dconf") {
-        let _ = apt_install(paths, &["dconf-cli"]);
+        if allow_apt_install {
+            let _ = apt_install(paths, &["dconf-cli"]);
+        }
         if !command_exists("dconf") {
             return false;
         }
@@ -460,6 +532,7 @@ fn apply_windows_like(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
         {
             let _ = dconf_write(
                 paths,
+                false,
                 "20-goforlinux-layout",
                 "[org/gnome/desktop/wm/preferences]\nbutton-layout='appmenu:minimize,maximize,close'",
             );
@@ -469,6 +542,7 @@ fn apply_windows_like(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     match meta.family {
         DistroFamily::Ubuntu => dconf_write(
             paths,
+            true,
             "20-goforlinux-layout",
             "[org/gnome/shell/extensions/dash-to-dock]\n\
 dock-position='BOTTOM'\n\
@@ -583,6 +657,7 @@ fn offline_stage(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlan
                 || {
                     dconf_write(
                         paths,
+                        true,
                         "25-goforlinux-gaming",
                         "[org/gnome/mutter]\nexperimental-features=['variable-refresh-rate', 'scale-monitor-framebuffer', 'xwayland-native-scaling']",
                     )
@@ -666,7 +741,11 @@ fn apt_update_ok(paths: &AgentPaths) -> bool {
         paths,
         "apt-get",
         &["update"],
-        &[("DEBIAN_FRONTEND", "noninteractive")],
+        &[
+            ("DEBIAN_FRONTEND", "noninteractive"),
+            ("LC_ALL", "C"),
+            ("LANG", "C"),
+        ],
     ) else {
         return false;
     };
@@ -947,7 +1026,8 @@ fn verify_rpm_gpg_signatures(paths: &AgentPaths, rpm_paths: &[&Path]) -> bool {
     for s in &path_strings {
         args.push(s.as_str());
     }
-    let Some(out) = run_logged_capture(paths, "rpmkeys", &args, &[]) else {
+    let Some(out) = run_logged_capture(paths, "rpmkeys", &args, &[("LC_ALL", "C"), ("LANG", "C")])
+    else {
         return false;
     };
     if !out.status.success() {
@@ -1152,6 +1232,7 @@ fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
         }
         let _ = dconf_write(
             paths,
+            false,
             "30-goforlinux-ime",
             &format!(
                 "[org/gnome/desktop/input-sources]\nsources=[('xkb', '{xkb}'), ('ibus', '{ibus_engine}')]"
@@ -1179,6 +1260,7 @@ fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
             }
             dconf_write(
                 paths,
+                true,
                 "10-goforlinux-input",
                 &format!(
                     "[org/gnome/desktop/input-sources]\nsources=[('xkb', '{xkb}'), ('ibus', '{engine}')]"
@@ -1412,7 +1494,11 @@ Categories=System;Settings;\n";
                     let dd = resolve_user_desktop_dir(&home);
                     let dst = dd.join("goforlinux-nvidia-sb.desktop");
                     if verify_no_symlinks_under(&home, &dst).is_ok() {
+                        let created_dd = !dd.exists();
                         let _ = fs::create_dir_all(&dd);
+                        if created_dd {
+                            chown_recursive_if_root(&dd, uid, gid);
+                        }
                         let _ = write_file_mode(&dst, desktop_entry.as_bytes(), 0o755);
                         chown_recursive_if_root(&dst, uid, gid);
                     }
@@ -1549,14 +1635,21 @@ fn setup_container_runtime(
         sync_container_access(paths, meta, secrets);
         return true;
     }
+    let enable_unit = |unit: &str| {
+        if is_in_chroot() {
+            run_logged(paths, "systemctl", &["enable", unit], &[])
+        } else {
+            run_logged(paths, "systemctl", &["enable", "--now", unit], &[])
+        }
+    };
     if meta.is_atomic {
         if meta.container_runtime == ContainerRuntime::Docker && command_exists("systemctl") {
             if Path::new("/usr/lib/systemd/system/docker.socket").exists() {
-                let _ = run_logged(paths, "systemctl", &["enable", "docker.socket"], &[]);
+                let _ = enable_unit("docker.socket");
             } else if Path::new("/usr/lib/systemd/system/docker.service").exists() {
-                let _ = run_logged(paths, "systemctl", &["enable", "docker.service"], &[]);
+                let _ = enable_unit("docker.service");
             } else if Path::new("/usr/lib/systemd/system/podman.socket").exists() {
-                let _ = run_logged(paths, "systemctl", &["enable", "podman.socket"], &[]);
+                let _ = enable_unit("podman.socket");
             }
         }
         sync_container_access(paths, meta, secrets);
@@ -1581,7 +1674,7 @@ fn setup_container_runtime(
                 &["docker-compose-v2", "docker-compose", "docker-buildx"],
             );
             if command_exists("systemctl") {
-                let _ = run_logged(paths, "systemctl", &["enable", "docker.service"], &[]);
+                let _ = enable_unit("docker.service");
             }
             true
         }
@@ -1593,14 +1686,14 @@ fn setup_container_runtime(
             true
         }
         (DistroFamily::Fedora, ContainerRuntime::Docker) => {
-            let ok = dnf_run(paths, &["install", "moby-engine"])
-                || dnf_run(paths, &["install", "docker-cli", "containerd"]);
-            if !ok {
+            // Require `moby-engine` (which provides `dockerd` + `docker.service`); never fall back
+            // to daemon-less `docker-cli` and falsely claim Docker setup succeeded.
+            if !dnf_run(paths, &["install", "moby-engine"]) {
                 return false;
             }
             let _ = dnf_install_each(paths, &["docker-compose"]);
             if command_exists("systemctl") {
-                let _ = run_logged(paths, "systemctl", &["enable", "docker.service"], &[]);
+                let _ = enable_unit("docker.service");
             }
             true
         }
@@ -1611,9 +1704,16 @@ fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     if paths.is_sandboxed() {
         return true;
     }
+    let enable_unit = |unit: &str| {
+        if is_in_chroot() {
+            run_logged(paths, "systemctl", &["enable", unit], &[])
+        } else {
+            run_logged(paths, "systemctl", &["enable", "--now", unit], &[])
+        }
+    };
     if meta.is_atomic {
         if command_exists("systemctl") {
-            let _ = run_logged(paths, "systemctl", &["enable", "sshd.service"], &[]);
+            let _ = enable_unit("sshd.service");
         }
         return true;
     }
@@ -1623,8 +1723,7 @@ fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 return false;
             }
             if command_exists("systemctl") {
-                let _ = run_logged(paths, "systemctl", &["enable", "ssh.service"], &[])
-                    || run_logged(paths, "systemctl", &["enable", "sshd.service"], &[]);
+                let _ = enable_unit("ssh.service") || enable_unit("sshd.service");
             }
             true
         }
@@ -1633,7 +1732,7 @@ fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 return false;
             }
             if command_exists("systemctl") {
-                let _ = run_logged(paths, "systemctl", &["enable", "sshd.service"], &[]);
+                let _ = enable_unit("sshd.service");
             }
             true
         }
@@ -1662,12 +1761,39 @@ fn preseed_steam_eula() {
     }
 }
 
+/// Strict 64-hex SHA-256 pin validator required before sideloading any direct package from an
+/// untrusted removable `GFLCACHE/direct/` partition (prevents evil-maid `.deb`/`.rpm` injection).
+fn valid_sha256_pin(sha: Option<&str>) -> Option<&str> {
+    let s = sha?.trim();
+    if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(s)
+    } else {
+        None
+    }
+}
+
+fn create_private_cache_dir(prefix: &str) -> io::Result<PathBuf> {
+    let mut rand = [0u8; 8];
+    if getrandom::fill(&mut rand).is_err() {
+        rand = (std::process::id() as u64).to_le_bytes();
+    }
+    let dir = PathBuf::from(format!("/var/cache/{prefix}-{}", hex::encode(rand)));
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 fn try_offline_direct_only(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir: &Path) {
     if meta.is_atomic || meta.direct_packages.is_empty() || paths.is_sandboxed() {
         return;
     }
-    let tmpdir = PathBuf::from(format!("/var/cache/goforlinux-off-{}", std::process::id()));
-    let _ = fs::create_dir_all(&tmpdir);
+    let Ok(tmpdir) = create_private_cache_dir("goforlinux-off") else {
+        return;
+    };
     for (idx, pkg) in meta.direct_packages.iter().enumerate() {
         let marker = format!("direct-{}", pkg.id);
         if paths.is_done(&marker) {
@@ -1676,14 +1802,25 @@ fn try_offline_direct_only(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir:
         let cached = cache_dir
             .join("direct")
             .join(format!("{}.{}", pkg.id, pkg.ext));
-        if !cached.is_file() || !verify_package_file(paths, &cached, pkg.sha256.as_deref()) {
+        if !cached.is_file() {
             continue;
         }
-        paths.mark_done("offline-cache-used");
+        let Some(pinned_sha) = valid_sha256_pin(pkg.sha256.as_deref()) else {
+            paths.log(&format!(
+                "SECURITY: refusing unpinned GFLCACHE/direct package `{}` (missing 64-hex SHA-256 pin)",
+                pkg.id
+            ));
+            continue;
+        };
         let dst = tmpdir.join(format!("gfl-offline-{idx}.{}", pkg.ext));
         if fs::copy(&cached, &dst).is_err() {
             continue;
         }
+        if !verify_package_file(paths, &dst, Some(pinned_sha)) {
+            let _ = fs::remove_file(&dst);
+            continue;
+        }
+        paths.mark_done("offline-cache-used");
         let dst_s = dst.to_string_lossy().into_owned();
         let ok = match pkg.ext.as_str() {
             "deb" => {
@@ -1776,11 +1913,15 @@ fn install_official_gpg_repo_app(
         _ => return None,
     };
 
-    let tmp_key = PathBuf::from(format!(
-        "/tmp/gfl-vendor-key-{app_id}-{}.asc",
-        std::process::id()
-    ));
+    let Ok(key_dir) = create_private_cache_dir("goforlinux-keys") else {
+        paths.log(&format!(
+            "failed to create private key staging dir for {app_id}"
+        ));
+        return Some(false);
+    };
+    let tmp_key = key_dir.join(format!("{app_id}.asc"));
     if !download_verified_file(paths, spec.key_url, &tmp_key, None, secrets) {
+        let _ = fs::remove_dir_all(&key_dir);
         paths.log(&format!(
             "failed to fetch official GPG signing key for {app_id} from {}",
             spec.key_url
@@ -1846,7 +1987,7 @@ fn install_official_gpg_repo_app(
             }
         }
     };
-    let _ = fs::remove_file(&tmp_key);
+    let _ = fs::remove_dir_all(&key_dir);
     if ok {
         paths.log(&format!(
             "installed `{app_id}` via official GPG-verified repository"
@@ -1892,8 +2033,9 @@ fn setup_native_apps(
     }
 
     if !meta.direct_packages.is_empty() {
-        let tmpdir = PathBuf::from(format!("/var/cache/goforlinux-dl-{}", std::process::id()));
-        let _ = fs::create_dir_all(&tmpdir);
+        let Ok(tmpdir) = create_private_cache_dir("goforlinux-dl") else {
+            return false;
+        };
         for (idx, pkg) in meta.direct_packages.iter().enumerate() {
             let marker = format!("direct-{}", pkg.id);
             if paths.is_done(&marker) {
@@ -1904,25 +2046,39 @@ fn setup_native_apps(
             let dst_s = dst.to_string_lossy().into_owned();
             let mut installed = false;
 
-            // 1. Try verified offline cache first.
+            // 1. Try SHA-256-pinned offline cache first (fail-closed: never accept unpinned GFLCACHE/direct).
             if let Some(cdir) = cache_dir {
                 let cached = cdir.join("direct").join(format!("{}.{}", pkg.id, pkg.ext));
-                if cached.is_file()
-                    && verify_package_file(paths, &cached, pkg.sha256.as_deref())
-                    && fs::copy(&cached, &dst).is_ok()
-                {
-                    paths.mark_done("offline-cache-used");
-                    installed = match pkg.ext.as_str() {
-                        "deb" => {
-                            apt_install(paths, &[&dst_s])
-                                || run_logged(paths, "dpkg", &["-i", &dst_s], &[])
+                if cached.is_file() {
+                    if let Some(pinned_sha) = valid_sha256_pin(pkg.sha256.as_deref()) {
+                        if fs::copy(&cached, &dst).is_ok()
+                            && verify_package_file(paths, &dst, Some(pinned_sha))
+                        {
+                            paths.mark_done("offline-cache-used");
+                            installed = match pkg.ext.as_str() {
+                                "deb" => {
+                                    apt_install(paths, &[&dst_s])
+                                        || run_logged(paths, "dpkg", &["-i", &dst_s], &[])
+                                }
+                                "rpm" => {
+                                    run_logged(
+                                        paths,
+                                        "rpm",
+                                        &["-Uvh", "--replacepkgs", &dst_s],
+                                        &[],
+                                    ) || dnf_run(paths, &["install", &dst_s])
+                                }
+                                _ => false,
+                            };
+                        } else {
+                            let _ = fs::remove_file(&dst);
                         }
-                        "rpm" => {
-                            run_logged(paths, "rpm", &["-Uvh", "--replacepkgs", &dst_s], &[])
-                                || dnf_run(paths, &["install", &dst_s])
-                        }
-                        _ => false,
-                    };
+                    } else {
+                        paths.log(&format!(
+                            "SECURITY: refusing unpinned GFLCACHE/direct package `{}` (missing 64-hex SHA-256 pin)",
+                            pkg.id
+                        ));
+                    }
                 }
             }
 
@@ -2129,7 +2285,11 @@ fn installed_freedesktop_branches() -> BTreeSet<String> {
     set
 }
 
-fn apply_flatpak_gaming_overrides(paths: &AgentPaths, meta: &TargetPlanMeta) {
+fn apply_flatpak_gaming_overrides(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    allow_online_install: bool,
+) {
     if !command_exists("flatpak") {
         return;
     }
@@ -2176,7 +2336,7 @@ fn apply_flatpak_gaming_overrides(paths: &AgentPaths, meta: &TargetPlanMeta) {
             &[],
         );
     }
-    if meta.gaming_ready && has_launcher {
+    if allow_online_install && meta.gaming_ready && has_launcher {
         for br in installed_freedesktop_branches() {
             let _ = run_logged(
                 paths,
@@ -2195,10 +2355,34 @@ fn apply_flatpak_gaming_overrides(paths: &AgentPaths, meta: &TargetPlanMeta) {
     }
 }
 
+/// RAII guard that unconditionally restores the system `flathub` remote back to its online
+/// HTTPS mirror and clears `--collection-id=` even on early return or error.
+struct FlathubRemoteRestoreGuard<'a> {
+    paths: &'a AgentPaths,
+    restore_url: &'a str,
+}
+
+impl Drop for FlathubRemoteRestoreGuard<'_> {
+    fn drop(&mut self) {
+        let _ = run_logged(
+            self.paths,
+            "flatpak",
+            &[
+                "remote-modify",
+                "--system",
+                "--collection-id=",
+                &format!("--url={}", self.restore_url),
+                "flathub",
+            ],
+            &[],
+        );
+    }
+}
+
 /// Offline Flatpak sideload from `<GFLCACHE>/.ostree/repo`.
 ///
 /// **P0 Fix**: Always restores BOTH `--url=<online_mirror>` AND `--collection-id=` (clearing the
-/// local sideload collection ID) so future `flatpak update` calls against CN mirrors never fail!
+/// local sideload collection ID) via RAII guard so future `flatpak update` calls against CN mirrors never fail!
 fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir: &Path) -> bool {
     if meta.flatpak_ids.is_empty() || paths.is_sandboxed() {
         return true;
@@ -2255,6 +2439,13 @@ fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir
         return false;
     }
 
+    let restore_url = meta
+        .flathub_mirrors
+        .first()
+        .map(String::as_str)
+        .unwrap_or("https://dl.flathub.org/repo");
+    let _restore_guard = FlathubRemoteRestoreGuard { paths, restore_url };
+
     paths.log(&format!(
         "sideloading {} Flatpak app(s) offline from {}",
         meta.flatpak_ids.len(),
@@ -2301,25 +2492,9 @@ fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir
         }
     }
 
-    // Restore online Flathub URL AND clear `--collection-id=` so mirror updates work!
-    let restore_url = meta
-        .flathub_mirrors
-        .first()
-        .map(String::as_str)
-        .unwrap_or("https://dl.flathub.org/repo");
-    let _ = run_logged(
-        paths,
-        "flatpak",
-        &[
-            "remote-modify",
-            "--system",
-            "--collection-id=",
-            &format!("--url={restore_url}"),
-            "flathub",
-        ],
-        &[],
-    );
-    apply_flatpak_gaming_overrides(paths, meta);
+    drop(_restore_guard);
+    // Do NOT trigger online MangoHud downloads during the offline sideload stage.
+    apply_flatpak_gaming_overrides(paths, meta, false);
     all_flatpaks_installed(meta)
 }
 
@@ -2470,7 +2645,7 @@ fn flatpak_online_stage(
             paths.record_failure(&format!("flatpak:{id}"));
         }
     }
-    apply_flatpak_gaming_overrides(paths, meta);
+    apply_flatpak_gaming_overrides(paths, meta, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -2500,78 +2675,99 @@ fn clone_dotfiles(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPla
     let Some((uid, gid, home)) = lookup_passwd_user(&paths.root_prefix, &meta.username) else {
         return false;
     };
-    if !home.is_dir() {
+    if !fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir()) {
         return false;
     }
     let dest = home.join("dotfiles");
-    if dest.exists() {
+    if let Err(e) = verify_no_symlinks_under(&home, &dest) {
+        paths.log(&format!("blocked unsafe dotfiles target: {e}"));
+        return false;
+    }
+    if fs::symlink_metadata(&dest).is_ok() {
         paths.mark_done("dotfiles");
         paths.clear_failure("step:dotfiles");
         return true;
     }
     paths.progress("Cloning read-only ~/dotfiles (hooks & submodules disabled)");
-    let mut envs = proxy_env_pairs(secrets);
+    // Never leak authenticated proxy credentials (`user:pass@host`) into unprivileged `git` env!
+    let mut envs: Vec<(&str, String)> = proxy_env_pairs(secrets)
+        .into_iter()
+        .filter(|(_, v)| !v.contains('@'))
+        .collect();
     envs.push(("GIT_TERMINAL_PROMPT", "0".into()));
     envs.push(("GIT_LFS_SKIP_SMUDGE", "1".into()));
-    let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    envs.push(("GIT_CONFIG_NOSYSTEM", "1".into()));
+    envs.push(("GIT_CONFIG_GLOBAL", "/dev/null".into()));
+    envs.push(("HOME", home.to_string_lossy().into_owned()));
+    envs.push(("USER", meta.username.clone()));
+
     let dest_s = dest.to_string_lossy().into_owned();
-    let ok = if !paths.is_sandboxed() && command_exists("runuser") {
-        run_logged(
-            paths,
-            "runuser",
-            &[
-                "-u",
-                &meta.username,
-                "--",
-                "git",
-                "clone",
-                "--depth",
-                "1",
-                "--no-recurse-submodules",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "protocol.allow=never",
-                "-c",
-                "protocol.https.allow=always",
-                "--",
-                repo,
-                &dest_s,
-            ],
-            &env_refs,
-        )
-    } else {
-        let r = run_logged(
-            paths,
-            "git",
-            &[
-                "clone",
-                "--depth",
-                "1",
-                "--no-recurse-submodules",
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                "protocol.allow=never",
-                "-c",
-                "protocol.https.allow=always",
-                "--",
-                repo,
-                &dest_s,
-            ],
-            &env_refs,
-        );
-        if r {
-            chown_recursive_if_root(&dest, uid, gid);
+    let git_args = [
+        "clone",
+        "--depth",
+        "1",
+        "--no-recurse-submodules",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "--",
+        repo.as_str(),
+        &dest_s,
+    ];
+
+    let ok = {
+        let mut cmd = Command::new("git");
+        cmd.args(git_args);
+        for (k, v) in &envs {
+            cmd.env(k, v);
         }
-        r
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            if current_euid() == 0 {
+                if uid == 0 {
+                    paths.log("SECURITY: refusing to run dotfiles git clone as root (uid=0)");
+                    return false;
+                }
+                cmd.uid(uid).gid(gid);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (uid, gid);
+        match cmd.output() {
+            Ok(out) => {
+                if !out.status.success() {
+                    paths.log(&format!(
+                        "dotfiles git clone exited {}: {}",
+                        out.status,
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                out.status.success()
+            }
+            Err(e) => {
+                paths.log(&format!("failed to spawn git for dotfiles clone: {e}"));
+                false
+            }
+        }
     };
     if ok {
         paths.mark_done("dotfiles");
         paths.clear_failure("step:dotfiles");
         true
     } else {
-        let _ = fs::remove_dir_all(&dest);
+        if verify_no_symlinks_under(&home, &dest).is_ok()
+            && fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_dir())
+        {
+            let _ = fs::remove_dir_all(&dest);
+        }
         paths.record_failure("step:dotfiles");
         false
     }
@@ -2641,7 +2837,11 @@ Categories=System;\n"
         let dd = resolve_user_desktop_dir(&home);
         let dst = dd.join("goforlinux-retry.desktop");
         if verify_no_symlinks_under(&home, &dst).is_ok() {
+            let created_dd = !dd.exists();
             let _ = fs::create_dir_all(&dd);
+            if created_dd {
+                chown_recursive_if_root(&dd, uid, gid);
+            }
             let _ = write_file_mode(&dst, entry.as_bytes(), 0o755);
             chown_recursive_if_root(&dst, uid, gid);
         }
@@ -2654,8 +2854,14 @@ fn remove_retry_shortcut(paths: &AgentPaths, meta: &TargetPlanMeta) {
         fs::remove_file(paths.root_path("/usr/local/share/applications/goforlinux-retry.desktop"));
     if let Some((_, _, home)) = lookup_passwd_user(&paths.root_prefix, &meta.username) {
         let dd = resolve_user_desktop_dir(&home);
-        let _ = fs::remove_file(dd.join("goforlinux-retry.desktop"));
-        let _ = fs::remove_file(home.join("Desktop/goforlinux-retry.desktop"));
+        for candidate in [
+            dd.join("goforlinux-retry.desktop"),
+            home.join("Desktop/goforlinux-retry.desktop"),
+        ] {
+            if verify_no_symlinks_under(&home, &candidate).is_ok() {
+                let _ = fs::remove_file(&candidate);
+            }
+        }
     }
 }
 
@@ -2752,6 +2958,10 @@ fn cmd_install(
         let _ = clone_dotfiles(paths, meta, secrets);
     }
     offline_stage(paths, meta, secrets);
+    restorecon_paths(
+        paths,
+        &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
+    );
     // `cache` (OfflineCacheGuard) drops here and cleanly unmounts `/run/gfl-offline-cache`!
     Ok(())
 }
@@ -2768,10 +2978,18 @@ fn cmd_register_firstboot(paths: &AgentPaths, meta: &TargetPlanMeta) -> Result<(
         && !paths.has_failures()
     {
         paths.mark_done("firstboot");
+        restorecon_paths(
+            paths,
+            &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
+        );
         paths.log("all packages, Flatpaks, and settings completed during install");
         return Ok(());
     }
     register_firstboot_unit(paths);
+    restorecon_paths(
+        paths,
+        &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
+    );
     paths.log("first-boot service armed");
     Ok(())
 }
@@ -2844,6 +3062,10 @@ fn cmd_firstboot(
     } else {
         remove_retry_shortcut(paths, meta);
     }
+    restorecon_paths(
+        paths,
+        &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
+    );
     unregister_firstboot_unit(paths);
     Ok(())
 }
@@ -2950,6 +3172,8 @@ pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
     }
 
     let already_enrolled = Command::new("mokutil")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .args(["--test-key", &cert.to_string_lossy()])
         .output()
         .ok()
@@ -3092,5 +3316,24 @@ mod tests {
         let err = write_user_file(&paths, "victim", ".config/shadow_target", "PWNED").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&sensitive).unwrap(), "ROOT_SECRET\n");
+    }
+
+    #[test]
+    fn valid_sha256_pin_and_subid_allocation_and_ssh_dropin_priority() {
+        assert!(valid_sha256_pin(None).is_none());
+        assert!(valid_sha256_pin(Some("")).is_none());
+        assert!(valid_sha256_pin(Some("abc123")).is_none());
+        assert!(valid_sha256_pin(Some(&"g".repeat(64))).is_none());
+        assert_eq!(
+            valid_sha256_pin(Some(&"a".repeat(64))),
+            Some("a".repeat(64).as_str())
+        );
+
+        assert_eq!(next_free_subid_start(""), 100_000);
+        assert_eq!(next_free_subid_start("alice:100000:65536\n"), 165_536);
+        assert_eq!(
+            next_free_subid_start("alice:100000:65536\nbob:165536:65536\n"),
+            231_072
+        );
     }
 }

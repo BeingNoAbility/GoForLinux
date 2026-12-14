@@ -46,10 +46,11 @@ fn url_has_credentials(url: &str) -> bool {
     authority.contains('@')
 }
 
-/// Self-contained `late-commands` fallback for small Ventoy config files (`set +x` suppresses xtrace).
+/// Self-contained `late-commands` fallback for small Ventoy config files (`set +x` suppresses xtrace;
+/// `umask 077` prevents any brief world-readable window before `chmod`).
 fn write_embedded_file_command(f: &InstalledFile) -> String {
     format!(
-        "sh -c 'set +x; mkdir -p \"${{GFL_TARGET_PREFIX:-}}/target{dir}\" && printf %s {data} | base64 -d > \"${{GFL_TARGET_PREFIX:-}}/target{path}\" && chmod {mode:o} \"${{GFL_TARGET_PREFIX:-}}/target{path}\"'",
+        "sh -c 'set +x; umask 077; mkdir -p \"${{GFL_TARGET_PREFIX:-}}/target{dir}\" && printf %s {data} | base64 -d > \"${{GFL_TARGET_PREFIX:-}}/target{path}\" && chmod {mode:o} \"${{GFL_TARGET_PREFIX:-}}/target{path}\"'",
         dir = f.dir(),
         data = B64_STD.encode(&f.contents),
         path = f.path,
@@ -213,8 +214,10 @@ pub fn render_user_data_with_mode(
             cmds
         }
     };
+    // Mount offline cache at `/target/var/cache/gfl-offline-cache` (NEVER `/target/run/...`, which
+    // `curtin in-target` shadows with `mount --bind /run /target/run`).
     late.push(
-        r#"sh -ec 'mp=/target/run/gfl-offline-cache; mkdir -p "$mp" 2>/dev/null || true; if [ -e /dev/disk/by-label/GFLCACHE ]; then mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/GFLCACHE "$mp" 2>/dev/null || true; elif [ -d /cdrom/gfl/cache ]; then { mount --bind /cdrom/gfl/cache "$mp" 2>/dev/null && { mount -o remount,bind,ro,nosuid,nodev,noexec "$mp" 2>/dev/null || true; }; } || true; elif [ -d /isodevice/gfl/cache ]; then { mount --bind /isodevice/gfl/cache "$mp" 2>/dev/null && { mount -o remount,bind,ro,nosuid,nodev,noexec "$mp" 2>/dev/null || true; }; } || true; fi' || true"#
+        r#"sh -ec 'mp=/target/var/cache/gfl-offline-cache; mkdir -p "$mp" 2>/dev/null || true; mounted=0; if [ -e /dev/disk/by-label/GFLCACHE ]; then mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/GFLCACHE "$mp" 2>/dev/null && mounted=1 || true; fi; if [ "$mounted" = 0 ] && command -v blkid >/dev/null 2>&1; then cdev=$(blkid -L GFLCACHE 2>/dev/null || true); if [ -n "$cdev" ] && [ -b "$cdev" ]; then mount -o ro,nosuid,nodev,noexec "$cdev" "$mp" 2>/dev/null && mounted=1 || true; fi; fi; if [ "$mounted" = 0 ]; then for d in /cdrom/gfl/cache /isodevice/gfl/cache; do if [ -d "$d" ] && mount --bind "$d" "$mp" 2>/dev/null; then mount -o remount,bind,ro,nosuid,nodev,noexec "$mp" 2>/dev/null || true; mounted=1; break; fi; done; fi' || true"#
             .to_string(),
     );
     late.push(format!(
@@ -224,7 +227,7 @@ pub fn render_user_data_with_mode(
         "curtin in-target --target=/target -- {GFL_AGENT_PATH} apply --stage register-firstboot || true"
     ));
     late.push(
-        "sh -ec 'umount /target/run/gfl-offline-cache 2>/dev/null || true; rmdir /target/run/gfl-offline-cache 2>/dev/null || true' || true"
+        "sh -ec 'umount /target/var/cache/gfl-offline-cache 2>/dev/null || true; rmdir /target/var/cache/gfl-offline-cache 2>/dev/null || true' || true"
             .to_string(),
     );
 

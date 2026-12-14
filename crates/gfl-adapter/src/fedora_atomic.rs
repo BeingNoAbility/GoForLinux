@@ -281,9 +281,10 @@ impl DistroAdapter for FedoraAtomicAdapter {
                     "GoForLinux: Full Unattended Install of {} (ERASES ENTIRE DISK)",
                     distro.name
                 ),
-                vec![format!(
-                    "inst.updates=hd:LABEL={VOLUME_LABEL}:/{UPDATES_WIPE}"
-                )],
+                vec![
+                    format!("inst.updates=hd:LABEL={VOLUME_LABEL}:/{UPDATES_WIPE}"),
+                    format!("inst.ks=hd:LABEL={VOLUME_LABEL}:/{KS_WIPE}"),
+                ],
             ));
         }
 
@@ -338,7 +339,10 @@ impl DistroAdapter for FedoraAtomicAdapter {
                 OverlayFile::text("ks.cfg", vm_ks),
                 OverlayFile::binary("updates.img", vm_updates),
             ],
-            vm_seed_kernel_args: vec!["inst.updates=hd:LABEL=OEMDRV:/updates.img".into()],
+            vm_seed_kernel_args: vec![
+                "inst.updates=hd:LABEL=OEMDRV:/updates.img".into(),
+                "inst.ks=hd:LABEL=OEMDRV:/ks.cfg".into(),
+            ],
             ventoy_json,
             ventoy_files,
         })

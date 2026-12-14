@@ -319,14 +319,21 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
         assert_eq!(rep["region"], "cn");
     }
 
-    // Verify Ventoy Ubuntu bundle emits compact injection tar.gz with `/usr/local/bin/gfl-agent`
-    // AND `scripts/init-bottom/99-gfl-ventoy-agent` so gfl-agent survives `switch_root`.
+    // Verify Ventoy Ubuntu bundle emits compact usrmerge-safe injection tar.gz with
+    // `/usr/local/bin/gfl-agent`, `scripts/init-bottom/99-gfl-ventoy-agent` (`initramfs-tools`),
+    // AND `usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh` (Ubuntu 26.04+ Dracut).
     let bridge = cn_p
         .ventoy_files
         .iter()
         .find(|f| f.path.ends_with("-agent-bridge.tar.gz"))
         .expect("Ubuntu Ventoy agent bridge tar.gz");
     let entries = parse_tar_ustar(&gunzip(&bridge.contents));
+    for name in entries.keys() {
+        assert!(
+            !name.starts_with("lib/") && name != "lib",
+            "Ubuntu Ventoy tar.gz must be usrmerge-safe (no top-level lib/): {name}"
+        );
+    }
     let (mode, tf, elf) = entries
         .get("usr/local/bin/gfl-agent")
         .expect("tar.gz must contain usr/local/bin/gfl-agent");
@@ -342,17 +349,30 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
     let hook_str = std::str::from_utf8(hook_bytes).unwrap();
     assert!(hook_str.contains("prereqs") && hook_str.contains("rootmnt"));
 
+    let (dracut_mode, dracut_tf, dracut_bytes) = entries
+        .get("usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh")
+        .expect("Ubuntu Ventoy tar.gz must include Dracut pre-pivot hook for Ubuntu 26.04+");
+    assert_eq!(*dracut_mode, 0o755);
+    assert_eq!(*dracut_tf, b'0');
+    let dracut_str = std::str::from_utf8(dracut_bytes).unwrap();
+    assert!(dracut_str.contains("NEWROOT") && dracut_str.contains("/sysroot"));
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let hook_path = tmp.path().join("99-gfl-ventoy-agent");
+        let dracut_path = tmp.path().join("99-gfl-ventoy-agent.sh");
         let fake_agent = tmp.path().join("fake-agent");
         let fake_rootmnt = tmp.path().join("rootmnt");
+        let fake_sysroot = tmp.path().join("sysroot");
         std::fs::create_dir_all(&fake_rootmnt).unwrap();
+        std::fs::create_dir_all(&fake_sysroot).unwrap();
         std::fs::write(&hook_path, hook_bytes).unwrap();
+        std::fs::write(&dracut_path, dracut_bytes).unwrap();
         std::fs::write(&fake_agent, b"\x7fELFFAKEAGENT").unwrap();
         std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&dracut_path, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         // Must support initramfs-tools `prereqs` invocation cleanly.
@@ -375,6 +395,25 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
         assert_eq!(std::fs::read(&copied).unwrap(), b"\x7fELFFAKEAGENT");
         assert_eq!(
             std::fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+
+        // Dracut pre-pivot hook must stage gfl-agent into `${NEWROOT}/usr/local/bin/gfl-agent` (0755).
+        let dracut_st = std::process::Command::new("/bin/sh")
+            .arg(&dracut_path)
+            .env("GFL_VENTOY_SRC", &fake_agent)
+            .env("NEWROOT", &fake_sysroot)
+            .status()
+            .unwrap();
+        assert!(dracut_st.success());
+        let dracut_copied = fake_sysroot.join("usr/local/bin/gfl-agent");
+        assert_eq!(std::fs::read(&dracut_copied).unwrap(), b"\x7fELFFAKEAGENT");
+        assert_eq!(
+            std::fs::metadata(&dracut_copied)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o755
         );
     }
@@ -436,6 +475,60 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
     assert!(tar_entries.contains_key("usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh"));
     let (_, _, elf) = tar_entries.get("usr/local/bin/gfl-agent").unwrap();
     assert!(elf.starts_with(b"\x7fELF"));
+
+    // Verify FullWipe passes `inst.ks=...` (unattended Kickstart) and VM seed uses `inst.ks=hd:LABEL=OEMDRV:/ks.cfg`.
+    let wipe_entry = p
+        .boot_menu
+        .entries
+        .iter()
+        .find(|e| e.kind == gfl_schema::BootEntryKind::FullWipe)
+        .expect("Fedora FullWipe boot entry");
+    assert!(
+        wipe_entry
+            .extra_args
+            .iter()
+            .any(|a| a == "inst.ks=file:///run/initramfs/live/gfl/ks-wipe.cfg"),
+        "Fedora FullWipe must pass inst.ks for unattended Kickstart: {:?}",
+        wipe_entry.extra_args
+    );
+    assert!(
+        p.vm_seed_kernel_args
+            .iter()
+            .any(|a| a == "inst.ks=hd:LABEL=OEMDRV:/ks.cfg"),
+        "Fedora VM seed must use inst.ks=hd:LABEL=OEMDRV:/ks.cfg: {:?}",
+        p.vm_seed_kernel_args
+    );
+
+    // Execute Fedora `%pre` parser against an upstream Kickstart starting with `%anaconda ... %end`:
+    // it must preserve `%anaconda`, skip `%post`, continue after `%end`, keep `services`, and strip `user`.
+    #[cfg(unix)]
+    {
+        let pre = extract_ks_section(safe_ks, "%pre ");
+        let d = tempfile::tempdir().unwrap();
+        let orig_ks = d.path().join("orig.ks");
+        let tmp_dir = d.path().join("tmp");
+        fs::write(
+            &orig_ks,
+            "%anaconda\npwpolicy root --minlen=6\n%end\n\
+             %post\necho dropped-post\n%end\n\
+             services --enabled=sddm\n\
+             user --name=conflict-fedora --password=bad\n",
+        )
+        .unwrap();
+        let st = Command::new("/bin/sh")
+            .args(["-c", pre])
+            .env("GFL_KS_TMP_DIR", &tmp_dir)
+            .env("GFL_ORIG_KS", &orig_ks)
+            .status()
+            .unwrap();
+        assert!(st.success(), "fedora %pre script exited non-zero");
+        let upstream = fs::read_to_string(tmp_dir.join("gfl-upstream-defaults.ks")).unwrap();
+        assert!(upstream.contains("%anaconda"));
+        assert!(upstream.contains("pwpolicy root"));
+        assert!(upstream.contains("services --enabled=sddm"));
+        assert!(!upstream.contains("dropped-post"));
+        assert!(!upstream.contains("conflict-fedora"));
+    }
 }
 
 #[test]
@@ -458,6 +551,20 @@ fn bazzite_atomic_pre_script_handles_percent_end_and_strips_conflicting_directiv
         intent.localization.timezone
     )));
     assert!(safe_ks.contains("/usr/local/share/goforlinux/setup-receipt.html"));
+    let bazzite_wipe = p
+        .boot_menu
+        .entries
+        .iter()
+        .find(|e| e.kind == gfl_schema::BootEntryKind::FullWipe)
+        .expect("Bazzite FullWipe boot entry");
+    assert!(
+        bazzite_wipe
+            .extra_args
+            .iter()
+            .any(|a| a == "inst.ks=hd:LABEL=GOFORLINUX:/gfl/ks-wipe.cfg"),
+        "Bazzite FullWipe must pass inst.ks: {:?}",
+        bazzite_wipe.extra_args
+    );
 
     // Execute the `%pre` script with real `/bin/sh` against a synthetic upstream Bazzite Kickstart
     // that contains an `ostreecontainer`, a `%post ... %end` block, AND a conflicting `user` line

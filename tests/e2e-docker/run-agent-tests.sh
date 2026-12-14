@@ -251,6 +251,83 @@ if [[ "$(stat -c "%u:%g:%a" /etc/gfl-symlink-canary)" != "0:0:600" ]]; then
 fi
 echo "   [OK] Symlink privilege-escalation defense verified."
 
+# Verify /var/log/goforlinux.log is strictly mode 0600 and NEVER leaks proxy credentials!
+if [[ -f /var/log/goforlinux.log ]]; then
+    if [[ "$(stat -c "%a" /var/log/goforlinux.log)" != "600" ]]; then
+        echo "FAIL: /var/log/goforlinux.log is not mode 600 ($(stat -c "%a" /var/log/goforlinux.log))!" >&2
+        exit 1
+    fi
+    if grep -q "TOPSECRET_PROXY_PASS" /var/log/goforlinux.log; then
+        echo "FAIL: /var/log/goforlinux.log leaked proxy password!" >&2
+        exit 1
+    fi
+    echo "   [OK] Agent log file mode 0600 & credential redaction verified."
+fi
+
+# Verify GFLCACHE/direct fails closed when a direct package has NO 64-hex SHA-256 pin!
+mkdir -p /var/cache/gfl-offline-cache/direct
+printf "!<arch>\nfake-unpinned-deb-payload" > /var/cache/gfl-offline-cache/direct/unpinned-evil.deb
+cat > /usr/local/lib/goforlinux/plan-meta-unpinned.json << "EOF"
+{
+  "schema_version": 1,
+  "gfl_version": "0.5.0-rc.2",
+  "distro_id": "ubuntu-26.04-lts-desktop",
+  "family": "ubuntu",
+  "is_atomic": false,
+  "is_togo": false,
+  "dualboot_safe": false,
+  "ubuntu_codename": "resolute",
+  "fedora_version": "",
+  "region": "global",
+  "username": "alex",
+  "display_name": "Alex",
+  "hostname": "alex-pc",
+  "locale": "en_US.UTF-8",
+  "timezone": "UTC",
+  "keyboard_layout": "us",
+  "ime_preset": "none",
+  "cjk_font_tuning": false,
+  "multimedia_codecs": false,
+  "auto_gpu_driver": false,
+  "gaming_ready": false,
+  "windows_like_desktop": false,
+  "dev_toolchain": false,
+  "container_runtime": "none",
+  "recipe_share_url": "https://beingnoability.github.io/GoForLinux/#r=test",
+  "auto_login": false,
+  "enable_ssh_server": false,
+  "dnf_override": false,
+  "pkg_mirrors": [],
+  "rpmfusion_mirrors": [],
+  "flathub_mirrors": [],
+  "apt_packages": [],
+  "dnf_packages": [],
+  "needs_rpmfusion": false,
+  "direct_packages": [
+    {
+      "id": "unpinned-evil",
+      "url": "https://127.0.0.1:1/unpinned-evil.deb",
+      "ext": "deb",
+      "sha256": null
+    }
+  ],
+  "flatpak_ids": []
+}
+EOF
+cp /usr/local/lib/goforlinux/plan-meta.json /usr/local/lib/goforlinux/plan-meta.orig.json
+cp /usr/local/lib/goforlinux/plan-meta-unpinned.json /usr/local/lib/goforlinux/plan-meta.json
+rm -rf /var/lib/goforlinux/direct-unpinned-evil.done /var/lib/goforlinux/firstboot.done
+/usr/local/bin/gfl-agent apply --stage firstboot || true
+if [[ -f /var/lib/goforlinux/direct-unpinned-evil.done ]]; then
+    echo "FAIL: unpinned GFLCACHE/direct/unpinned-evil.deb was accepted without SHA-256!" >&2
+    exit 1
+fi
+grep -q "SECURITY: refusing unpinned GFLCACHE/direct package" /var/log/goforlinux.log
+rm -f /var/lib/goforlinux/firstboot.done
+cp /usr/local/lib/goforlinux/plan-meta.orig.json /usr/local/lib/goforlinux/plan-meta.json
+rm -rf /var/cache/gfl-offline-cache
+echo "   [OK] Unpinned GFLCACHE/direct fail-closed rejection verified."
+
 grep -q "APT_INSTALLED_FLATPAK" /tmp/fp-order.log
 grep -q "FLATPAK_OFFLINE_SIDELOAD_RAN" /tmp/fp-order.log
 APT_LINE="$(grep -n "APT_INSTALLED_FLATPAK" /tmp/fp-order.log | head -n1 | cut -d: -f1)"
@@ -482,6 +559,23 @@ grep -q "bazzsalt\$bazzhash" /tmp/bazzite-root/etc/shadow
 test ! -e /tmp/bazzite-seed/gfl/togo/plan-secrets.json
 echo "   [OK] Bazzite nss-altfiles (/usr/lib/group -> wheel) To-Go seeding verified."
 
+# 2b. Verify non-sandbox /usr/lib/group materialization works with REAL `usermod -aG` on Fedora 41
+#     when a group (`gamemode`) exists ONLY in /usr/lib/group (not in /etc/group)!
+useradd -m -s /bin/bash altuser
+mkdir -p /usr/lib
+cp /etc/group /tmp/etc-group.bak
+grep -v "^gamemode:" /etc/group > /tmp/etc-group.clean && mv /tmp/etc-group.clean /etc/group
+printf "gamemode:x:987:\n" > /usr/lib/group
+cp /usr/local/lib/goforlinux/plan-meta.json /tmp/fedora-meta.bak
+sed -i "s/\"username\": \"alex\"/\"username\": \"altuser\"/; s/\"is_atomic\": false/\"is_atomic\": true/" /usr/local/lib/goforlinux/plan-meta.json
+rm -rf /var/lib/goforlinux/step-gaming-offline.done
+/usr/local/bin/gfl-agent apply --stage install
+grep -qE "^gamemode:x:987:.*altuser" /etc/group
+cp /tmp/etc-group.bak /etc/group
+cp /tmp/fedora-meta.bak /usr/local/lib/goforlinux/plan-meta.json
+rm -f /usr/lib/group /tmp/etc-group.bak /tmp/fedora-meta.bak
+echo "   [OK] Non-sandbox /usr/lib/group -> /etc/group materialization + real usermod verified."
+
 # 3. Verify Kickstart storage-guard on single internal NVMe vs dual internal disks.
 mkdir -p /tmp/sg/sys_block/nvme0n1/device /tmp/sg/sys_class_block /tmp/sg/by_label
 echo 0 > /tmp/sg/sys_block/nvme0n1/removable
@@ -529,14 +623,14 @@ rpm -qi gpg-pubkey | grep -qi "RPM Fusion nonfree"
 
 # Confirm our fixture reproduces the exact legacy bypass (digests OK on plain checksig)...
 rpmkeys --checksig /mnt/unsigned.rpm | grep -q "digests OK"
-# ...and MUST FAIL under strict signature enforcement!
-if rpmkeys --define "_pkgverify_level signature" --checksig /mnt/unsigned.rpm >/tmp/rpm-strict.out 2>&1; then
+# ...and MUST FAIL under strict signature enforcement, even under non-English LANG=zh_CN.UTF-8!
+if LANG=zh_CN.UTF-8 LC_ALL=C rpmkeys --define "_pkgverify_level signature" --checksig /mnt/unsigned.rpm >/tmp/rpm-strict.out 2>&1; then
     echo "FAIL: unsigned RPM unexpectedly passed strict signature verification!" >&2
     cat /tmp/rpm-strict.out >&2
     exit 1
 fi
 grep -qi "SIGNATURES NOT OK" /tmp/rpm-strict.out
-echo "   [OK] Unsigned valid-digest RPM strictly rejected by rpmkeys signature policy."
+echo "   [OK] Unsigned valid-digest RPM strictly rejected by rpmkeys signature policy (LC_ALL=C invariant)."
 echo "Fedora 41 container E2E checks PASSED!"
 '
 

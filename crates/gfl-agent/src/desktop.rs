@@ -126,6 +126,7 @@ pub fn run_desktop_check(paths: &AgentPaths) {
     sync_localized_desktop_shortcuts();
 
     let cache_dir = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));

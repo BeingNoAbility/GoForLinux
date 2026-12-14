@@ -45,9 +45,9 @@ pub fn format_fstab_plan(
     gid: u32,
 ) -> Result<FstabPlan, String> {
     let lower = fstype.to_ascii_lowercase();
-    if !matches!(lower.as_str(), "ntfs" | "ntfs3" | "ntfs-3g" | "fuseblk") {
+    if !matches!(lower.as_str(), "ntfs" | "ntfs3" | "ntfs-3g") {
         return Err(format!(
-            "target volume uses `{fstype}`, not a Windows NTFS filesystem"
+            "target volume uses `{fstype}`, not a verified Windows NTFS filesystem"
         ));
     }
     validate_ntfs_uuid(uuid)?;
@@ -64,7 +64,7 @@ pub fn format_fstab_plan(
     };
     let mount_point = format!("/mnt/windows-games-{short_id}");
     let fstab_line = format!(
-        "UUID={uuid} {mount_point} ntfs3 uid={uid},gid={gid},umask=022,iocharset=utf8,windows_names,nofail,x-gvfs-show 0 0"
+        "UUID={uuid} {mount_point} ntfs3 uid={uid},gid={gid},umask=022,iocharset=utf8,windows_names,nocase,nofail,x-gvfs-show 0 0"
     );
     Ok(FstabPlan {
         uuid: uuid.to_string(),
@@ -128,7 +128,7 @@ pub fn apply_fstab_entry(
         .map_err(|e| e.to_string())?;
         writeln!(
             f,
-            "UUID={uuid} {mount_point} ntfs3 uid={uid},gid={gid},umask=022,iocharset=utf8,windows_names,nofail,x-gvfs-show 0 0"
+            "UUID={uuid} {mount_point} ntfs3 uid={uid},gid={gid},umask=022,iocharset=utf8,windows_names,nocase,nofail,x-gvfs-show 0 0"
         )
         .map_err(|e| e.to_string())?;
         println!(
@@ -146,9 +146,13 @@ pub fn apply_fstab_entry(
     Ok(())
 }
 
-fn resolve_ntfs_volume_info(target: &Path) -> Result<(String, String, String), String> {
+fn resolve_ntfs_volume_info(
+    target: &Path,
+) -> Result<(String, String, String, Option<PathBuf>), String> {
     let target_s = target.to_string_lossy().into_owned();
     let src = Command::new("findmnt")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .args(["-no", "SOURCE", "-T", &target_s])
         .output()
         .ok()
@@ -162,7 +166,26 @@ fn resolve_ntfs_volume_info(target: &Path) -> Result<(String, String, String), S
                 .to_string()
         })
         .unwrap_or_default();
-    let fstype = Command::new("findmnt")
+    let mount_root = Command::new("findmnt")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["-no", "TARGET", "-T", &target_s])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let mut fstype = Command::new("findmnt")
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .args(["-no", "FSTYPE", "-T", &target_s])
         .output()
         .ok()
@@ -182,10 +205,34 @@ fn resolve_ntfs_volume_info(target: &Path) -> Result<(String, String, String), S
             target.display()
         ));
     }
+    // `fuseblk` is used by ntfs-3g, exFAT-FUSE, VeraCrypt, etc. Probe actual filesystem via `blkid`
+    // so non-NTFS volumes are never written as `ntfs3` in `/etc/fstab`.
+    if fstype.eq_ignore_ascii_case("fuseblk")
+        && !src.is_empty()
+        && command_exists("blkid")
+        && let Ok(out) = Command::new("blkid")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(["-s", "TYPE", "-o", "value", &src])
+            .output()
+        && out.status.success()
+    {
+        let real_type = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !real_type.is_empty() {
+            fstype = real_type;
+        }
+    }
     let mut uuid = String::new();
     if !src.is_empty()
         && command_exists("blkid")
         && let Ok(out) = Command::new("blkid")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
             .args(["-s", "UUID", "-o", "value", &src])
             .output()
         && out.status.success()
@@ -200,7 +247,11 @@ fn resolve_ntfs_volume_info(target: &Path) -> Result<(String, String, String), S
     if uuid.is_empty()
         && !src.is_empty()
         && command_exists("lsblk")
-        && let Ok(out) = Command::new("lsblk").args(["-no", "UUID", &src]).output()
+        && let Ok(out) = Command::new("lsblk")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(["-no", "UUID", &src])
+            .output()
         && out.status.success()
     {
         uuid = String::from_utf8_lossy(&out.stdout)
@@ -210,7 +261,7 @@ fn resolve_ntfs_volume_info(target: &Path) -> Result<(String, String, String), S
             .trim()
             .to_string();
     }
-    Ok((src, fstype, uuid))
+    Ok((src, fstype, uuid, mount_root))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
@@ -219,6 +270,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
         let entry = entry?;
         let ty = entry.file_type()?;
         let dst_p = dst.join(entry.file_name());
+        #[cfg(unix)]
+        if ty.is_symlink() {
+            let link_target = fs::read_link(entry.path())?;
+            let _ = fs::remove_file(&dst_p);
+            std::os::unix::fs::symlink(link_target, &dst_p)?;
+            continue;
+        }
         if ty.is_dir() {
             copy_dir_recursive(&entry.path(), &dst_p)?;
         } else if ty.is_file() {
@@ -480,7 +538,7 @@ pub fn run_ntfs_steam(args: &[String]) -> Result<(), String> {
 
     let (uid, gid) = current_uid_gid();
     if mode == "print-fstab" {
-        let (_src, fstype, uuid) = resolve_ntfs_volume_info(&steamapps)?;
+        let (_src, fstype, uuid, _mount_root) = resolve_ntfs_volume_info(&steamapps)?;
         let plan = format_fstab_plan(&fstype, &uuid, uid, gid)?;
         println!("{}", plan.fstab_line);
         return Ok(());
@@ -520,14 +578,29 @@ pub fn run_ntfs_steam(args: &[String]) -> Result<(), String> {
     // Support both native Steam AND Flatpak Steam (`com.valvesoftware.Steam`)!
     configure_flatpak_steam_sandbox(&[&lib_path, &compat_dir, &shader_dir]);
 
+    let mut display_lib_path = lib_path.clone();
+    let compute_permanent_lib_path = |plan_mp: &str, mount_root: Option<&Path>| -> PathBuf {
+        let canon_lib = fs::canonicalize(&lib_path).unwrap_or_else(|_| lib_path.clone());
+        if let Some(mr) = mount_root {
+            let canon_mr = fs::canonicalize(mr).unwrap_or_else(|_| mr.to_path_buf());
+            if let Ok(rel) = canon_lib.strip_prefix(&canon_mr)
+                && !rel.as_os_str().is_empty()
+            {
+                return Path::new(plan_mp).join(rel);
+            }
+        }
+        PathBuf::from(plan_mp)
+    };
+
     if mode == "setup-fstab" {
-        let (_src, fstype, uuid) = resolve_ntfs_volume_info(&steamapps)?;
+        let (_src, fstype, uuid, mount_root) = resolve_ntfs_volume_info(&steamapps)?;
         let plan = format_fstab_plan(&fstype, &uuid, uid, gid)?;
         println!("Configuring boot-time auto-mount ({})...", plan.fstab_line);
         elevate_apply_fstab(&plan.uuid, &plan.mount_point, uid, gid)?;
         configure_flatpak_steam_sandbox(&[Path::new(&plan.mount_point)]);
+        display_lib_path = compute_permanent_lib_path(&plan.mount_point, mount_root.as_deref());
     } else if interactive
-        && let Ok((_src, fstype, uuid)) = resolve_ntfs_volume_info(&steamapps)
+        && let Ok((_src, fstype, uuid, mount_root)) = resolve_ntfs_volume_info(&steamapps)
         && let Ok(plan) = format_fstab_plan(&fstype, &uuid, uid, gid)
     {
         println!(
@@ -538,15 +611,17 @@ pub fn run_ntfs_steam(args: &[String]) -> Result<(), String> {
         let _ = io::stdout().flush();
         let mut ans = String::new();
         let _ = io::stdin().read_line(&mut ans);
-        if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-            let _ = elevate_apply_fstab(&plan.uuid, &plan.mount_point, uid, gid);
+        if matches!(ans.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+            && elevate_apply_fstab(&plan.uuid, &plan.mount_point, uid, gid).is_ok()
+        {
             configure_flatpak_steam_sandbox(&[Path::new(&plan.mount_point)]);
+            display_lib_path = compute_permanent_lib_path(&plan.mount_point, mount_root.as_deref());
         }
     }
 
     println!(
         "You can now add '{}' in Steam -> Settings -> Storage and launch Proton games safely!",
-        lib_path.display()
+        display_lib_path.display()
     );
     Ok(())
 }
@@ -559,7 +634,8 @@ mod tests {
     fn fstab_plan_validates_ntfs_uuid_and_applies_idempotently() {
         let plan = format_fstab_plan("ntfs3", "A1B2-C3D4-9988", 1000, 1000).unwrap();
         assert_eq!(plan.mount_point, "/mnt/windows-games-a1b2c3d4");
-        assert!(plan.fstab_line.contains("nofail,x-gvfs-show"));
+        assert!(plan.fstab_line.contains("nocase,nofail,x-gvfs-show"));
+        assert!(format_fstab_plan("fuseblk", "A1B2C3D4", 1000, 1000).is_err());
 
         assert!(format_fstab_plan("ext4", "A1B2C3D4", 1000, 1000).is_err());
         assert!(format_fstab_plan("ntfs3", "BAD UUID;rm", 1000, 1000).is_err());

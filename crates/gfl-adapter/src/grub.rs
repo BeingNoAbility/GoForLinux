@@ -13,8 +13,23 @@ static LABEL_ARG_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(\b(?:CDLABEL|LABEL))=(?:'[^']*'|"[^"]*"|[^\s:'";})]+)"#).expect("valid regex")
 });
 
-static SEARCH_FS_UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?m)^(\s*)search\b[^\n]*--fs-uuid\b[^\n]*$"#).expect("valid regex")
+/// Token-level label rewriter used after `tokenize_grub_line` has stripped outer shell quotes,
+/// so quoted labels containing spaces (e.g. `root="live:CDLABEL=Fedora KDE 45"`) are rewritten
+/// completely instead of leaving trailing words behind.
+static LABEL_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(\b(?:CDLABEL|LABEL))=[^:]+"#).expect("valid regex"));
+
+/// Quoted-span label rewriter for raw submenu lines where outer quotes surround the entire arg
+/// (e.g. `'root=live:CDLABEL=Fedora KDE 45'` or `"root=live:CDLABEL=Ubuntu 26.04 LTS"`).
+static QUOTED_LABEL_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(['"][^'"]*\b(?:CDLABEL|LABEL))=[^:'"]+(['":])"#).expect("valid regex")
+});
+
+static SEARCH_FS_UUID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\bsearch\b[^;\n]*--fs-uuid\b[^;\n]*"#).expect("valid regex"));
+
+static SEARCH_SET_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:--set=|-s\s+|-\w*s\s+)([A-Za-z_][A-Za-z0-9_]*)"#).expect("valid regex")
 });
 
 /// Kernel arguments from the ISO's own menu that must not leak into our entries.
@@ -177,7 +192,7 @@ pub fn parse_original(cfg: &str, uses_triple_dash: bool) -> Option<ParsedBoot> {
             if is_dropped_arg(raw_tok) {
                 continue;
             }
-            let t = LABEL_ARG_RE
+            let t = LABEL_TOKEN_RE
                 .replace_all(raw_tok, format!("${{1}}={VOLUME_LABEL}"))
                 .to_string();
             if after { post.push(t) } else { pre.push(t) }
@@ -248,13 +263,21 @@ fn rewrite_submenu_labels(orig: &str, original_label: Option<&str>) -> String {
     let trimmed_label = original_label.map(str::trim).filter(|l| !l.is_empty());
 
     for raw_line in orig.lines() {
-        // Rewrite `search ... --fs-uuid <old-iso-uuid>` -> `search --no-floppy --set=root --label GOFORLINUX`
-        // so selecting an "Advanced options" entry works on freshly formatted FAT32/ISO9660 USBs.
+        // Rewrite `search ... --fs-uuid <old-iso-uuid>` in-place while preserving surrounding
+        // `if ...; then` clauses and any custom `--set=<var>` target variable name.
         if SEARCH_FS_UUID_RE.is_match(raw_line) {
-            let indent = &raw_line[..raw_line.len() - raw_line.trim_start().len()];
-            lines.push(format!(
-                "{indent}search --no-floppy --set=root --label {VOLUME_LABEL}"
-            ));
+            let rewritten = SEARCH_FS_UUID_RE
+                .replace_all(raw_line, |caps: &regex::Captures<'_>| {
+                    let matched = &caps[0];
+                    let target_var = SEARCH_SET_VAR_RE
+                        .captures(matched)
+                        .and_then(|c| c.get(1))
+                        .map(|m| m.as_str())
+                        .unwrap_or("root");
+                    format!("search --no-floppy --set={target_var} --label {VOLUME_LABEL}")
+                })
+                .to_string();
+            lines.push(rewritten);
             continue;
         }
 
@@ -301,6 +324,9 @@ fn rewrite_submenu_labels(orig: &str, original_label: Option<&str>) -> String {
                 line = line.replace(&pat, &rep);
             }
         }
+        line = QUOTED_LABEL_SPAN_RE
+            .replace_all(&line, format!("${{1}}={VOLUME_LABEL}${{2}}"))
+            .to_string();
         line = LABEL_ARG_RE
             .replace_all(&line, format!("${{1}}={VOLUME_LABEL}"))
             .to_string();
@@ -690,6 +716,42 @@ menuentry 'Real Entry' {
         assert!(
             cfg.contains("CDLABEL=GOFORLINUX"),
             "quoted label with spaces must be rewritten:\n{cfg}"
+        );
+    }
+
+    #[test]
+    fn preserves_conditional_search_set_var_and_quoted_spaced_labels() {
+        let orig = "if search --no-floppy --fs-uuid --set=isoloop 2026-04-15-00-00; then\n\
+                      echo found\n\
+                    fi\n\
+                    menuentry 'Boot' {\n\
+                      linux /vmlinuz \"root=live:CDLABEL=Fedora KDE 45\" quiet\n\
+                      initrd /initrd\n\
+                    }\n";
+        let m = menu(
+            false,
+            vec![BootEntry::standard(
+                BootEntryKind::SafeInstall,
+                "GoForLinux",
+                vec![],
+            )],
+        );
+        let cfg = render_grub_cfg(&m, Some(orig), None);
+        assert!(
+            cfg.contains("if search --no-floppy --set=isoloop --label GOFORLINUX; then"),
+            "conditional search & --set=isoloop must be preserved:\n{cfg}"
+        );
+        assert!(
+            cfg.contains("linux /vmlinuz root=live:CDLABEL=GOFORLINUX quiet"),
+            "parsed quoted label with spaces must leave zero dangling tokens:\n{cfg}"
+        );
+        assert!(
+            cfg.contains("\"root=live:CDLABEL=GOFORLINUX\""),
+            "submenu quoted label with spaces must rewrite cleanly:\n{cfg}"
+        );
+        assert!(
+            !cfg.contains("KDE 45"),
+            "no trailing label words may remain:\n{cfg}"
         );
     }
 

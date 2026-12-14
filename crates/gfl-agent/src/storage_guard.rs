@@ -31,9 +31,13 @@ const PROTECTED_MOUNT_PREFIXES: &[&str] = &[
     "/cdrom",
     "/isodevice",
     "/run/initramfs/live",
+    "/run/initramfs/isoscan",
+    "/run/rootfsbase",
     "/run/install/repo",
     "/run/install/source",
+    "/run/media",
     "/media",
+    "/mnt",
 ];
 
 #[derive(Debug, Clone)]
@@ -135,52 +139,47 @@ fn collect_excluded_devices(cfg: &StorageGuardConfig) -> BTreeSet<String> {
         }
     }
 
-    // 4. Loop backing files: trace loop devices backing live media back to their hosting partition.
-    for dir in [&cfg.sys_block_dir, &cfg.sys_class_block_dir] {
-        let Ok(entries) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with("loop") || !excluded.contains(&name) {
-                continue;
-            }
-            let Ok(bf) = fs::read_to_string(entry.path().join("loop/backing_file")) else {
-                continue;
-            };
-            let bf = bf.trim();
-            if bf.is_empty() {
-                continue;
-            }
-            let mut best_mp = "";
-            let mut best_dev = "";
-            for (mdev, mmp) in &mount_entries {
-                if mmp == "/" || !mdev.starts_with('/') {
-                    continue;
-                }
-                if (bf == mmp || bf.starts_with(&format!("{mmp}/"))) && mmp.len() > best_mp.len() {
-                    best_mp = mmp;
-                    best_dev = mdev;
-                }
-            }
-            if !best_dev.is_empty() {
-                add_dev_name(&mut excluded, best_dev);
-            }
-        }
-    }
-
-    // 5. Expand dm/md/partition slaves up to 4 hops.
-    for _ in 0..4 {
+    // 4. Unified fixpoint expansion (up to 6 hops): trace BOTH dm/md/partition slaves AND
+    //    `loop/backing_file` on every hop so Ventoy/squashfs chains like `dm-0 -> loop0 -> sdb1 -> sdb`
+    //    are traced completely regardless of nesting order.
+    for _ in 0..6 {
+        let before = excluded.len();
         let current: Vec<String> = excluded.iter().cloned().collect();
         for ex in current {
             for base in [&cfg.sys_class_block_dir, &cfg.sys_block_dir] {
-                let sdir = base.join(&ex).join("slaves");
-                if let Ok(slaves) = fs::read_dir(sdir) {
+                let node_dir = base.join(&ex);
+                if let Ok(slaves) = fs::read_dir(node_dir.join("slaves")) {
                     for s in slaves.flatten() {
                         add_dev_name(&mut excluded, &s.file_name().to_string_lossy());
                     }
                 }
+                if ex.starts_with("loop")
+                    && let Ok(bf) = fs::read_to_string(node_dir.join("loop/backing_file"))
+                {
+                    let bf = bf.trim();
+                    if !bf.is_empty() {
+                        let mut best_mp = "";
+                        let mut best_dev = "";
+                        for (mdev, mmp) in &mount_entries {
+                            if mmp == "/" || !mdev.starts_with('/') {
+                                continue;
+                            }
+                            if (bf == mmp || bf.starts_with(&format!("{mmp}/")))
+                                && mmp.len() > best_mp.len()
+                            {
+                                best_mp = mmp;
+                                best_dev = mdev;
+                            }
+                        }
+                        if !best_dev.is_empty() {
+                            add_dev_name(&mut excluded, best_dev);
+                        }
+                    }
+                }
             }
+        }
+        if excluded.len() == before {
+            break;
         }
     }
 
@@ -257,7 +256,7 @@ pub fn discover_qualifying_internal_disks(cfg: &StorageGuardConfig) -> Vec<Strin
             .unwrap_or_default()
             .trim()
             .to_string();
-        if rem == "1" && (d.starts_with("mmcblk") || d.starts_with("sr") || d.starts_with("fd")) {
+        if rem == "1" {
             log_line(cfg, &format!("skip {d}: removable external media"));
             continue;
         }
@@ -462,11 +461,15 @@ fn rewrite_ubuntu_autoinstall_yaml(raw: &str, selected_disk: Option<&str>) -> io
         }
     }
 
-    // Insert right after the last line belonging to the `autoinstall:` block (or at EOF).
+    // Insert right after the last line belonging to the `autoinstall:` block, and ALWAYS before
+    // any YAML document-end marker (`...`).
     let insert_at = if let Some(ai_pos) = autoinstall_idx {
         let mut pos = ai_pos + 1;
         while pos < lines.len() {
             let t = lines[pos].trim();
+            if t == "..." {
+                break;
+            }
             if t.is_empty() || t.starts_with('#') || leading_spaces(&lines[pos]) > 0 {
                 pos += 1;
             } else {
@@ -475,7 +478,10 @@ fn rewrite_ubuntu_autoinstall_yaml(raw: &str, selected_disk: Option<&str>) -> io
         }
         pos
     } else {
-        lines.len()
+        lines
+            .iter()
+            .position(|l| l.trim() == "...")
+            .unwrap_or(lines.len())
     };
     lines.splice(insert_at..insert_at, injected);
 
@@ -644,6 +650,47 @@ mod tests {
         assert!(
             !discovered.contains(&"nvme1n1".to_string()),
             "Thunderbolt untrusted PCI NVMe must never qualify: {discovered:?}"
+        );
+
+        // Case 5: Removable `sd*` disk (`removable == 1`) MUST be excluded even without `/usb` sysfs path.
+        let rem_sd = sys_block.join("sdc");
+        fs::create_dir_all(&rem_sd).unwrap();
+        fs::write(rem_sd.join("size"), "500000000\n").unwrap();
+        fs::write(rem_sd.join("ro"), "0\n").unwrap();
+        fs::write(rem_sd.join("removable"), "1\n").unwrap();
+        assert!(!discover_qualifying_internal_disks(&cfg).contains(&"sdc".to_string()));
+
+        // Case 6: `dm-0 -> loop0 -> backing_file (/run/initramfs/isoscan/iso) -> sdd1 -> sdd` MUST exclude `sdd`!
+        let sdd = sys_block.join("sdd");
+        fs::create_dir_all(sdd.join("sdd1")).unwrap();
+        fs::write(sdd.join("size"), "500000000\n").unwrap();
+        fs::write(sdd.join("ro"), "0\n").unwrap();
+        fs::write(sdd.join("removable"), "0\n").unwrap();
+        fs::create_dir_all(cfg.sys_class_block_dir.join("dm-0/slaves/loop0")).unwrap();
+        fs::create_dir_all(cfg.sys_class_block_dir.join("loop0/loop")).unwrap();
+        fs::write(
+            cfg.sys_class_block_dir.join("loop0/loop/backing_file"),
+            "/run/initramfs/isoscan/ubuntu.iso\n",
+        )
+        .unwrap();
+        fs::write(
+            &cfg.proc_mounts,
+            "/dev/dm-0 /run/initramfs/live iso9660 ro 0 0\n/dev/sdd1 /run/initramfs/isoscan exfat ro 0 0\n",
+        )
+        .unwrap();
+        assert!(!discover_qualifying_internal_disks(&cfg).contains(&"sdd".to_string()));
+
+        // Case 7: YAML document-end marker `...` must remain AFTER injected keys.
+        let with_end = rewrite_ubuntu_autoinstall_yaml(
+            "#cloud-config\nautoinstall:\n  version: 1\n...\n",
+            Some("/dev/nvme0n1"),
+        )
+        .unwrap();
+        let storage_pos = with_end.find("storage:").unwrap();
+        let end_pos = with_end.find("\n...\n").unwrap();
+        assert!(
+            storage_pos < end_pos,
+            "storage injected after `...`:\n{with_end}"
         );
     }
 }

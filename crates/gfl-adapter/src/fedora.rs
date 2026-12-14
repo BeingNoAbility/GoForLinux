@@ -121,8 +121,21 @@ pct=$(printf '\045')
 mkdir -p "$ks_tmp"
 : >"$out_upstream"
 if [ -n "$upstream_ks" ] && [ -r "$upstream_ks" ]; then
+  section_mode=0
   skip_cont=0
   while IFS= read -r line || [ -n "$line" ]; do
+    trimmed="${line#"${line%%[![:space:]]*}"}"
+    if [ "$section_mode" != 0 ]; then
+      if [ "$section_mode" = keep ]; then
+        printf "${pct}s\n" "$line" >>"$out_upstream"
+      fi
+      case "$trimmed" in
+        "${pct}end"|"${pct}end"[[:space:]]*)
+          section_mode=0
+          ;;
+      esac
+      continue
+    fi
     if [ "$skip_cont" = 1 ]; then
       case "$line" in
         *\\) skip_cont=1 ;;
@@ -130,7 +143,6 @@ if [ -n "$upstream_ks" ] && [ -r "$upstream_ks" ]; then
       esac
       continue
     fi
-    trimmed="${line#"${line%%[![:space:]]*}"}"
     if [ -z "$trimmed" ]; then
       printf '\n' >>"$out_upstream"
       continue
@@ -144,8 +156,14 @@ if [ -n "$upstream_ks" ] && [ -r "$upstream_ks" ]; then
         printf "${pct}s\n" "$line" >>"$out_upstream"
         continue
         ;;
-      "${pct}packages"*|"${pct}pre"*|"${pct}post"*|"${pct}anaconda"*|"${pct}addon"*|"${pct}onerror"*|"${pct}traceback"*|"$pct"*)
-        break
+      "${pct}anaconda"*|"${pct}addon"*)
+        section_mode=keep
+        printf "${pct}s\n" "$line" >>"$out_upstream"
+        continue
+        ;;
+      "${pct}packages"*|"${pct}pre"*|"${pct}post"*|"${pct}onerror"*|"${pct}traceback"*)
+        section_mode=skip
+        continue
         ;;
     esac
     cmd="${trimmed%%[[:space:]]*}"
@@ -455,12 +473,31 @@ fi
 exit 0
 ";
 
-/// Build a compact Ventoy `injection` `.tar.gz` delivering `/usr/local/bin/gfl-agent` plus the
-/// `scripts/init-bottom/99-gfl-ventoy-agent` hook so Ubuntu Live survives `switch_root`.
+/// Ubuntu 26.04+ Dracut `pre-pivot` hook mirroring [`UBUNTU_VENTOY_INIT_BOTTOM_HOOK`] so Ventoy's
+/// injected `/usr/local/bin/gfl-agent` survives `switch_root` on BOTH `initramfs-tools` and Dracut!
+const UBUNTU_VENTOY_DRACUT_HOOK: &str = "\
+#!/bin/sh
+src=\"${GFL_VENTOY_SRC:-/usr/local/bin/gfl-agent}\"
+target_root=\"${NEWROOT:-/sysroot}\"
+if [ -x \"$src\" ] && [ -d \"$target_root\" ]; then
+  mkdir -p \"$target_root/usr/local/bin\" 2>/dev/null || true
+  cp -f \"$src\" \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
+  chmod 0755 \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
+fi
+";
+
+/// Build a compact usrmerge-safe Ventoy `injection` `.tar.gz` delivering `/usr/local/bin/gfl-agent`
+/// plus BOTH `scripts/init-bottom/99-gfl-ventoy-agent` (`initramfs-tools`) AND
+/// `usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh` (Ubuntu 26.04+ Dracut) so Ubuntu Live
+/// survives `switch_root` regardless of initramfs generator.
 pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
-    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 6144);
+    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 8192);
     for dir in [
         "usr/",
+        "usr/lib/",
+        "usr/lib/dracut/",
+        "usr/lib/dracut/hooks/",
+        "usr/lib/dracut/hooks/pre-pivot/",
         "usr/local/",
         "usr/local/bin/",
         "scripts/",
@@ -481,6 +518,13 @@ pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
         0o755,
         b'0',
         UBUNTU_VENTOY_INIT_BOTTOM_HOOK.as_bytes(),
+    );
+    push_tar_ustar_entry(
+        &mut tar,
+        "usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh",
+        0o755,
+        b'0',
+        UBUNTU_VENTOY_DRACUT_HOOK.as_bytes(),
     );
     tar.resize(tar.len() + 1024, 0);
     gzip_compress(&tar)
@@ -526,19 +570,25 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
             overlay.push(OverlayFile::binary(UPDATES_WIPE, wu.clone()));
         }
 
-        let live_args = |updates_path: &str| {
-            vec![
-                format!("inst.updates=file:///run/initramfs/live/{updates_path}"),
-                "liveinst".to_string(),
-            ]
-        };
+        let safe_args = vec![
+            format!("inst.updates=file:///run/initramfs/live/{UPDATES_SAFE}"),
+            "liveinst".to_string(),
+        ];
+        // FullWipe passes `inst.ks=...` alongside `inst.updates=...` so Anaconda actually executes
+        // unattended Kickstart (with `%pre` single-disk storage-guard) instead of stopping at the
+        // interactive GUI hub (`interactive-defaults.ks` alone is always interactive).
+        let wipe_args = vec![
+            format!("inst.updates=file:///run/initramfs/live/{UPDATES_WIPE}"),
+            format!("inst.ks=file:///run/initramfs/live/{KS_WIPE}"),
+            "liveinst".to_string(),
+        ];
         let mut entries = vec![BootEntry::standard(
             BootEntryKind::SafeInstall,
             format!(
                 "GoForLinux: Safe Preconfigured Install of {} (Confirm Disk Only)",
                 distro.name
             ),
-            live_args(UPDATES_SAFE),
+            safe_args,
         )];
         if intent.target.include_live_entry {
             entries.push(BootEntry::standard(
@@ -554,7 +604,7 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
                     "GoForLinux: Full Unattended Install of {} (ERASES ENTIRE DISK)",
                     distro.name
                 ),
-                live_args(UPDATES_WIPE),
+                wipe_args,
             ));
         }
 
@@ -607,10 +657,7 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
                 OverlayFile::text("ks.cfg", vm_ks),
                 OverlayFile::binary("updates.img", vm_updates),
             ],
-            vm_seed_kernel_args: vec![
-                "inst.updates=hd:LABEL=OEMDRV:/updates.img".into(),
-                "liveinst".into(),
-            ],
+            vm_seed_kernel_args: vec!["inst.ks=hd:LABEL=OEMDRV:/ks.cfg".into(), "liveinst".into()],
             ventoy_json,
             ventoy_files,
         })
