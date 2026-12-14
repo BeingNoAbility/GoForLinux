@@ -533,7 +533,10 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         client,
         &sub_urls,
         &cache_sub_gz,
-        VerifyMode::RawSha256(&sub_sha),
+        VerifyMode::GzipDecompressedSha256 {
+            expected: &sub_sha,
+            max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+        },
         CacheFreshness::ContentAddressed,
         None,
         MAX_ARCH_SUMMARY_BYTES as u64,

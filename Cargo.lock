@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-adapter"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-agent"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "clap",
  "getrandom 0.3.4",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-catalog"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "getrandom 0.3.4",
  "gfl-http",
@@ -791,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-cli"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "clap",
  "gfl-adapter",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-download"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "flate2",
  "futures",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-engine"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "gfl-adapter",
  "gfl-catalog",
@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-http"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "futures",
  "gfl-testkit",
@@ -873,7 +873,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-mirror"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "futures",
  "gfl-http",
@@ -886,7 +886,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-platform"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "gfl-schema",
  "libc",
@@ -900,7 +900,7 @@ dependencies = [
 
 [[package]]
 name = "gfl-schema"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -914,14 +914,14 @@ dependencies = [
 
 [[package]]
 name = "gfl-testkit"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "gfl-usb"
-version = "0.5.0-rc.1"
+version = "0.5.0-rc.2"
 dependencies = [
  "crc32fast",
  "fatfs",

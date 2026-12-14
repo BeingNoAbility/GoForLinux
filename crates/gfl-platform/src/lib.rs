@@ -26,6 +26,7 @@ mod win_host;
 
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use gfl_schema::{RegionProfile, WifiConfig};
@@ -36,16 +37,69 @@ use thiserror::Error;
 pub const MIN_LINUX_TO_GO_DISK_BYTES: u64 = 32_000_000_000;
 
 /// Iron Law 1 (`Linux To Go`): `5.0 MB/s` minimum physical 4 KiB random write throughput redline.
-/// Blocks cheap DRAM-less TLC/QLC USB thumb drives (`0.05..0.5 MB/s` 4K writes) that freeze under
+/// Blocks cheap DRAM-less TLC/QLC USB thumb drives (`0.05..1.5 MB/s` 4K writes) that freeze under
 /// desktop package updates, browser profiles, and journaled filesystem I/O.
 pub const MIN_LINUX_TO_GO_RANDOM_4K_MBPS: f64 = 5.0;
 
-/// Default wall-clock time budget (`900 ms`) for the cache-bypassed 4 KiB random write benchmark.
-pub const DEFAULT_TOGO_BENCHMARK_BUDGET: Duration = Duration::from_millis(900);
+/// Default wall-clock time budget (`1000 ms`) for the cache-bypassed 4 KiB random write benchmark.
+pub const DEFAULT_TOGO_BENCHMARK_BUDGET: Duration = Duration::from_millis(1000);
 
-/// Size of the temporary benchmark file (`4 MiB`) created on a mounted partition for 100%
-/// non-destructive 4 KiB random write testing (zero raw sectors of existing files are touched).
-const TEMP_BENCHMARK_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Primary size of the temporary benchmark file (`16 MiB`) created on a mounted partition for
+/// 100% non-destructive 4 KiB random write testing (zero raw sectors of existing files are touched).
+const TEMP_BENCHMARK_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Fallback temporary benchmark file size (`4 MiB`) when a partition has tight free space.
+const FALLBACK_BENCHMARK_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Concurrent worker queue depth (`QD4`) used when OS-cache-bypassed Direct I/O is active,
+/// matching real UASP/NVMe OS workloads without forcing hardware `NVMe FLUSH` on every 4 KiB write.
+const DIRECT_IO_QUEUE_DEPTH: usize = 4;
+/// Number of untimed 4 KiB warmup writes issued before starting the timer to wake USB 3.x / NVMe
+/// drives out of Selective Suspend / APST low-power states.
+const WARMUP_4K_WRITES: usize = 16;
+/// Number of scattered 4 KiB writes per `fdatasync`/`FlushFileBuffers` batch when Direct I/O is
+/// unavailable on a mounted filesystem (e.g. Linux FUSE `ntfs-3g`), amortizing hardware FLUSH
+/// latency while still defeating sequential write coalescing.
+const BUFFERED_SYNC_BATCH_WRITES: u32 = 32;
+/// High sample ceiling (`65,536 × 4 KiB = 256 MiB`) so fast USB4/NVMe SSDs run for the full
+/// `duration_budget` steady-state window instead of stopping prematurely at 1 MiB.
+const MAX_BENCHMARK_4K_SAMPLES: u32 = 65_536;
+
+/// Shared heuristic recognizing common external NVMe / SATA portable SSDs and USB-to-NVMe
+/// bridge controllers whose reported model string may omit literal `"SSD"` or `"NVME"`.
+pub(crate) fn model_hints_external_ssd(model: &str) -> bool {
+    let up = model.to_ascii_uppercase();
+    [
+        "SSD",
+        "NVME",
+        "PSSD",
+        "RTL9210",
+        "ASM2362",
+        "ASM2364",
+        "ASM2464",
+        "JMS583",
+        "VL716",
+        "SN850",
+        "SN770",
+        "SN580",
+        "990 PRO",
+        "980 PRO",
+        "970 EVO",
+        "T7 SHIELD",
+        "T7 TOUCH",
+        "SAMSUNG T7",
+        "SAMSUNG T9",
+        "EXTREME PRO",
+        "SANDISK EXTREME",
+        "CRUCIAL X9",
+        "CRUCIAL X10",
+        "CRUCIAL X8",
+        "SOLIDIGM",
+        "SK HYNIX",
+        "KC3000",
+        "FURY RENEGADE",
+    ]
+    .iter()
+    .any(|kw| up.contains(kw))
+}
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -117,9 +171,14 @@ pub type UsbDisk = PhysicalDisk;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BenchmarkMethod {
-    /// Safe 4 KiB random writes inside a temporary file on a mounted partition (zero user sector risk).
+    /// Safe QD4 4 KiB direct-I/O random writes inside a temporary file on a mounted partition
+    /// (bypasses OS page cache without per-write hardware FLUSH barriers; finishes with a single
+    /// media-commit flush inside the timed window).
     #[default]
     TempFileDirectIo,
+    /// Safe batched 4 KiB random writes (flushing every 32 scattered 4 KiB writes + final flush)
+    /// when the mounted filesystem rejects `O_DIRECT` / `FILE_FLAG_NO_BUFFERING` (e.g. FUSE).
+    TempFileBuffered,
     /// Read-only hardware bus / UASP / SSD attribute probe (used when no writable partition is mounted).
     HardwareBusProbe,
     /// Raw block device 4 KiB benchmark run *only* after explicit wipe confirmation right before flashing.
@@ -198,6 +257,95 @@ fn select_scattered_4k_offsets(window_bytes: u64, max_slots: usize) -> std::io::
     Ok(offsets)
 }
 
+fn build_high_entropy_patterns() -> [AlignedBlock4K; 4] {
+    let mut patterns = [
+        AlignedBlock4K::default(),
+        AlignedBlock4K::default(),
+        AlignedBlock4K::default(),
+        AlignedBlock4K::default(),
+    ];
+    for (idx, pat) in patterns.iter_mut().enumerate() {
+        fill_high_entropy_4k(pat, (idx as u64).wrapping_add(1).wrapping_mul(0x517C_C1B7));
+    }
+    patterns
+}
+
+/// Core 4 KiB random write benchmark engine operating on an isolated target (`temp_file` or a
+/// freshly wipe-authorized raw disk). Never reads/modifies live user filesystem sectors in place!
+///
+/// Calls `sync_fn` once every `batch_sync_every` writes (when `batch_sync_every > 0`) and
+/// `final_sync_fn` once at the end of the run *before* stopping the elapsed timer, so volatile
+/// write buffers are committed to media without charging per-4K hardware `NVMe FLUSH` latency.
+#[allow(clippy::too_many_arguments)]
+fn run_4k_random_write_probe_inner<T: Write + Seek>(
+    target: &mut T,
+    window_start: u64,
+    window_bytes: u64,
+    reported_disk_bytes: u64,
+    duration_budget: Duration,
+    disk_id: &str,
+    is_usb_ssd_candidate: bool,
+    method: BenchmarkMethod,
+    batch_sync_every: u32,
+    mut batch_sync_fn: impl FnMut(&mut T) -> std::io::Result<()>,
+    mut final_sync_fn: impl FnMut(&mut T) -> std::io::Result<()>,
+) -> std::io::Result<UsbSpeedBenchmarkReport> {
+    const MAX_SLOTS: usize = 1024;
+    const MIN_WRITE_SAMPLES: u32 = 8;
+
+    let rel_offsets = select_scattered_4k_offsets(window_bytes, MAX_SLOTS)?;
+    let patterns = build_high_entropy_patterns();
+
+    // Untimed warmup to wake USB 3.x Selective Suspend / NVMe APST links.
+    let warmup_count = WARMUP_4K_WRITES.min(rel_offsets.len());
+    for (i, &rel) in rel_offsets.iter().take(warmup_count).enumerate() {
+        target.seek(SeekFrom::Start(window_start + rel))?;
+        target.write_all(&patterns[i & 3].0)?;
+    }
+
+    let min_samples = MIN_WRITE_SAMPLES.min(rel_offsets.len() as u32).max(1);
+    let mut samples_written = 0u32;
+    let start_ts = Instant::now();
+
+    while samples_written < MAX_BENCHMARK_4K_SAMPLES {
+        let slot_idx = ((samples_written as usize) + warmup_count) % rel_offsets.len();
+        let offset = window_start + rel_offsets[slot_idx];
+        let pat = &patterns[(samples_written as usize) & 3];
+
+        target.seek(SeekFrom::Start(offset))?;
+        target.write_all(&pat.0)?;
+        samples_written += 1;
+
+        if batch_sync_every > 0 && samples_written.is_multiple_of(batch_sync_every) {
+            batch_sync_fn(target)?;
+        }
+
+        if samples_written >= min_samples && start_ts.elapsed() >= duration_budget {
+            break;
+        }
+    }
+    // Force final media commit inside the timed window so drive write-back buffers cannot fake pass.
+    final_sync_fn(target)?;
+    let elapsed = start_ts.elapsed();
+
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    let total_written_bytes = u64::from(samples_written) * 4096;
+    let random_4k_write_mbps = (total_written_bytes as f64) / secs / 1_000_000.0;
+    let iops_4k = f64::from(samples_written) / secs;
+    let elapsed_ms = elapsed.as_millis() as u64;
+
+    Ok(build_togo_benchmark_report(
+        disk_id,
+        reported_disk_bytes,
+        random_4k_write_mbps,
+        iops_4k,
+        samples_written,
+        elapsed_ms,
+        is_usb_ssd_candidate,
+        method,
+    ))
+}
+
 /// Core 4 KiB random write benchmark engine operating on an isolated target (`temp_file` or a
 /// freshly wipe-authorized raw disk). Never reads/modifies live user filesystem sectors in place!
 #[allow(clippy::too_many_arguments)]
@@ -212,40 +360,94 @@ pub fn run_4k_random_write_probe<T: Write + Seek>(
     method: BenchmarkMethod,
     mut sync_fn: impl FnMut(&mut T) -> std::io::Result<()>,
 ) -> std::io::Result<UsbSpeedBenchmarkReport> {
-    const MAX_SLOTS: usize = 64;
+    let batch = match method {
+        BenchmarkMethod::TempFileBuffered => BUFFERED_SYNC_BATCH_WRITES,
+        BenchmarkMethod::TempFileDirectIo
+        | BenchmarkMethod::PostWipeRawDevice
+        | BenchmarkMethod::HardwareBusProbe => 0,
+    };
+    let mut final_sync = |t: &mut T| sync_fn(t);
+    if batch == 0 {
+        run_4k_random_write_probe_inner(
+            target,
+            window_start,
+            window_bytes,
+            reported_disk_bytes,
+            duration_budget,
+            disk_id,
+            is_usb_ssd_candidate,
+            method,
+            0,
+            |_| Ok(()),
+            &mut final_sync,
+        )
+    } else {
+        let mut batched_sync = |t: &mut T| final_sync(t);
+        // Share the single closure by wrapping through a no-op batch when `batch == 0`; for
+        // `batch > 0`, perform periodic flush inside a dedicated loop via `run_4k_random_write_probe_batched`.
+        run_4k_random_write_probe_batched(
+            target,
+            window_start,
+            window_bytes,
+            reported_disk_bytes,
+            duration_budget,
+            disk_id,
+            is_usb_ssd_candidate,
+            method,
+            batch,
+            &mut batched_sync,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_4k_random_write_probe_batched<T: Write + Seek>(
+    target: &mut T,
+    window_start: u64,
+    window_bytes: u64,
+    reported_disk_bytes: u64,
+    duration_budget: Duration,
+    disk_id: &str,
+    is_usb_ssd_candidate: bool,
+    method: BenchmarkMethod,
+    batch_sync_every: u32,
+    sync_fn: &mut dyn FnMut(&mut T) -> std::io::Result<()>,
+) -> std::io::Result<UsbSpeedBenchmarkReport> {
+    const MAX_SLOTS: usize = 1024;
     const MIN_WRITE_SAMPLES: u32 = 8;
-    const MAX_WRITE_SAMPLES: u32 = 256;
 
     let rel_offsets = select_scattered_4k_offsets(window_bytes, MAX_SLOTS)?;
+    let patterns = build_high_entropy_patterns();
 
-    let mut patterns = [
-        AlignedBlock4K::default(),
-        AlignedBlock4K::default(),
-        AlignedBlock4K::default(),
-        AlignedBlock4K::default(),
-    ];
-    for (idx, pat) in patterns.iter_mut().enumerate() {
-        fill_high_entropy_4k(pat, (idx as u64).wrapping_add(1).wrapping_mul(0x517C_C1B7));
+    let warmup_count = WARMUP_4K_WRITES.min(rel_offsets.len());
+    for (i, &rel) in rel_offsets.iter().take(warmup_count).enumerate() {
+        target.seek(SeekFrom::Start(window_start + rel))?;
+        target.write_all(&patterns[i & 3].0)?;
     }
+    sync_fn(target)?;
 
     let min_samples = MIN_WRITE_SAMPLES.min(rel_offsets.len() as u32).max(1);
     let mut samples_written = 0u32;
     let start_ts = Instant::now();
 
-    while samples_written < MAX_WRITE_SAMPLES {
-        let slot_idx = (samples_written as usize) % rel_offsets.len();
+    while samples_written < MAX_BENCHMARK_4K_SAMPLES {
+        let slot_idx = ((samples_written as usize) + warmup_count) % rel_offsets.len();
         let offset = window_start + rel_offsets[slot_idx];
         let pat = &patterns[(samples_written as usize) & 3];
 
         target.seek(SeekFrom::Start(offset))?;
         target.write_all(&pat.0)?;
-        sync_fn(target)?;
         samples_written += 1;
+
+        if batch_sync_every > 0 && samples_written.is_multiple_of(batch_sync_every) {
+            sync_fn(target)?;
+        }
 
         if samples_written >= min_samples && start_ts.elapsed() >= duration_budget {
             break;
         }
     }
+    sync_fn(target)?;
     let elapsed = start_ts.elapsed();
 
     let secs = elapsed.as_secs_f64().max(1e-6);
@@ -280,7 +482,9 @@ fn build_togo_benchmark_report(
     let passes_capacity_gate = size_bytes >= MIN_LINUX_TO_GO_DISK_BYTES;
     let passes_speed_gate = match method {
         BenchmarkMethod::HardwareBusProbe => is_usb_ssd_candidate,
-        BenchmarkMethod::TempFileDirectIo | BenchmarkMethod::PostWipeRawDevice => {
+        BenchmarkMethod::TempFileDirectIo
+        | BenchmarkMethod::TempFileBuffered
+        | BenchmarkMethod::PostWipeRawDevice => {
             random_4k_write_mbps >= MIN_LINUX_TO_GO_RANDOM_4K_MBPS
         }
     };
@@ -300,9 +504,11 @@ fn build_togo_benchmark_report(
         if !passes_speed_gate {
             match method {
                 BenchmarkMethod::HardwareBusProbe => reasons.push(
-                    "no writable partition is mounted for a safe non-destructive 4K file benchmark, and hardware bus attributes indicate a removable thumb drive rather than a UASP/Thunderbolt external SSD (mount a FAT32/exFAT partition to run a live 4K speed test, or use an external SSD)".into(),
+                    "no writable partition is mounted for a safe non-destructive 4K file benchmark, and hardware bus attributes indicate a removable thumb drive rather than a UASP/Thunderbolt external SSD (mount a FAT32/exFAT/NTFS partition to run a live 4K speed test, or use an external SSD)".into(),
                 ),
-                BenchmarkMethod::TempFileDirectIo | BenchmarkMethod::PostWipeRawDevice => {
+                BenchmarkMethod::TempFileDirectIo
+                | BenchmarkMethod::TempFileBuffered
+                | BenchmarkMethod::PostWipeRawDevice => {
                     reasons.push(format!(
                         "physical 4K random write speed ({random_4k_write_mbps:.2} MB/s, {iops_4k:.0} IOPS) is below the {MIN_LINUX_TO_GO_RANDOM_4K_MBPS:.1} MB/s Linux To Go redline (use a USB 3.2/USB4 external SSD / fast UASP drive, or choose standard Installer Mode)"
                     ));
@@ -336,11 +542,57 @@ impl Drop for TempFileCleanup {
     }
 }
 
+fn sync_file_media(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } < 0 {
+            file.sync_all()?;
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        file.sync_all()
+    }
+}
+
+fn preallocate_benchmark_file(path: &Path, target_bytes: u64) -> std::io::Result<u64> {
+    let write_zeros = |len: u64| -> std::io::Result<()> {
+        let mut init_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)?;
+        let zero = vec![0u8; 64 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(zero.len() as u64) as usize;
+            init_file.write_all(&zero[..chunk])?;
+            remaining -= chunk as u64;
+        }
+        sync_file_media(&init_file)?;
+        Ok(())
+    };
+
+    match write_zeros(target_bytes) {
+        Ok(()) => Ok(target_bytes),
+        Err(_) if target_bytes > FALLBACK_BENCHMARK_FILE_BYTES => {
+            write_zeros(FALLBACK_BENCHMARK_FILE_BYTES)?;
+            Ok(FALLBACK_BENCHMARK_FILE_BYTES)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// 100% non-destructive 4 KiB random write benchmark inside a temporary hidden file on a mounted
 /// partition (`mount_dir`) of `disk`.
 ///
-/// Even if the drive is yanked or power is lost mid-benchmark, ZERO existing user files,
-/// filesystem metadata of other files, or partition tables are ever overwritten.
+/// Uses OS-cache-bypassed QD4 Direct I/O (`FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on
+/// Linux, `F_NOCACHE` on macOS) WITHOUT per-4K hardware `FLUSH` barriers, followed by a single
+/// final media-commit `sync_all()` inside the timed window so real NVMe/SATA UASP enclosures
+/// report accurate throughput (`30..250+ MB/s`) while cheap DRAM-less USB thumb drives remain
+/// blocked (`0.1..1.5 MB/s`).
 pub fn benchmark_4k_in_mounted_dir(
     mount_dir: &Path,
     disk: &PhysicalDisk,
@@ -349,81 +601,198 @@ pub fn benchmark_4k_in_mounted_dir(
     let probe_path = mount_dir.join(format!(".gfl-4k-bench-{}.tmp", std::process::id()));
     let _cleanup = TempFileCleanup(probe_path.clone());
 
-    // Pre-allocate the 4 MiB temporary file before enabling cache-bypass flags.
-    {
-        let mut init_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&probe_path)?;
-        let zero = vec![0u8; 64 * 1024];
-        let mut remaining = TEMP_BENCHMARK_FILE_BYTES;
-        while remaining > 0 {
-            let chunk = remaining.min(zero.len() as u64) as usize;
-            init_file.write_all(&zero[..chunk])?;
-            remaining -= chunk as u64;
-        }
-        init_file.sync_all()?;
-    }
-
-    let mut file = open_direct_io_temp_file(&probe_path)?;
+    let file_bytes = preallocate_benchmark_file(&probe_path, TEMP_BENCHMARK_FILE_BYTES)?;
+    let (mut primary_file, mut direct_io_active) = open_direct_io_temp_file(&probe_path)?;
     let is_ssd = disk.is_ssd_like.unwrap_or(!disk.removable);
 
-    #[cfg(target_os = "macos")]
-    let res = run_4k_random_write_probe(
-        &mut file,
-        0,
-        TEMP_BENCHMARK_FILE_BYTES,
-        disk.size_bytes,
-        duration_budget,
-        &disk.disk_id,
-        is_ssd,
-        BenchmarkMethod::TempFileDirectIo,
-        |f| {
-            use std::os::fd::AsRawFd;
-            if unsafe { libc::fcntl(f.as_raw_fd(), libc::F_FULLFSYNC) } < 0 {
-                f.sync_all()?;
+    let max_slots = if file_bytes >= TEMP_BENCHMARK_FILE_BYTES {
+        1024
+    } else {
+        512
+    };
+    let rel_offsets = select_scattered_4k_offsets(file_bytes, max_slots)?;
+    let patterns = build_high_entropy_patterns();
+
+    // Untimed warmup also validates that 4 KiB Direct I/O writes are accepted by the underlying
+    // filesystem/bridge; if `write_all` rejects `O_DIRECT`/`FILE_FLAG_NO_BUFFERING` (e.g. EINVAL
+    // on exotic alignment or FUSE), fall back cleanly to batched buffered I/O.
+    if direct_io_active {
+        let warmup_count = WARMUP_4K_WRITES.min(rel_offsets.len());
+        let mut direct_ok = true;
+        for (i, &rel) in rel_offsets.iter().take(warmup_count).enumerate() {
+            if primary_file.seek(SeekFrom::Start(rel)).is_err()
+                || primary_file.write_all(&patterns[i & 3].0).is_err()
+            {
+                direct_ok = false;
+                break;
             }
-            Ok(())
-        },
-    );
+        }
+        if !direct_ok {
+            drop(primary_file);
+            primary_file = open_buffered_temp_file(&probe_path)?;
+            direct_io_active = false;
+        }
+    }
 
-    #[cfg(not(target_os = "macos"))]
-    let res = run_4k_random_write_probe(
-        &mut file,
-        0,
-        TEMP_BENCHMARK_FILE_BYTES,
-        disk.size_bytes,
-        duration_budget,
+    if !direct_io_active {
+        let res = run_4k_random_write_probe_batched(
+            &mut primary_file,
+            0,
+            file_bytes,
+            disk.size_bytes,
+            duration_budget,
+            &disk.disk_id,
+            is_ssd,
+            BenchmarkMethod::TempFileBuffered,
+            BUFFERED_SYNC_BATCH_WRITES,
+            &mut |f| f.sync_data(),
+        );
+        // Ensure final media commit is also reflected (already synced at end of batched loop).
+        drop(primary_file);
+        return res;
+    }
+
+    // Open up to `DIRECT_IO_QUEUE_DEPTH` independent Direct I/O handles (QD4) before starting the
+    // timer so UASP / NVMe command queuing is exercised cleanly without handle-open overhead.
+    let mut handles = Vec::with_capacity(DIRECT_IO_QUEUE_DEPTH);
+    handles.push(primary_file);
+    for _ in 1..DIRECT_IO_QUEUE_DEPTH {
+        if let Ok((extra, true)) = open_direct_io_temp_file(&probe_path) {
+            handles.push(extra);
+        } else {
+            break;
+        }
+    }
+
+    let worker_count = handles.len();
+    let total_samples = AtomicU32::new(0);
+    let any_failed = AtomicBool::new(false);
+    let min_samples = 8u32.min(rel_offsets.len() as u32).max(1);
+    let first_err: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
+    let barrier = std::sync::Barrier::new(worker_count);
+
+    let start_ts = Instant::now();
+    std::thread::scope(|s| {
+        for (w_idx, mut handle) in handles.into_iter().enumerate() {
+            let offsets_ref = &rel_offsets;
+            let patterns_ref = &patterns;
+            let total_ref = &total_samples;
+            let failed_ref = &any_failed;
+            let err_ref = &first_err;
+            let barrier_ref = &barrier;
+            s.spawn(move || {
+                // Disjoint offset partition per worker so no two threads contend on the same 4K block.
+                let mut local_step = 0usize;
+                let stride = worker_count;
+                let offset_count = offsets_ref.len();
+                barrier_ref.wait();
+                loop {
+                    if failed_ref.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let cur = total_ref.load(Ordering::Relaxed);
+                    if cur >= MAX_BENCHMARK_4K_SAMPLES {
+                        break;
+                    }
+                    if cur >= min_samples && start_ts.elapsed() >= duration_budget {
+                        break;
+                    }
+
+                    let slot = (w_idx + local_step * stride) % offset_count;
+                    let off = offsets_ref[slot];
+                    let pat = &patterns_ref[(w_idx + local_step) & 3];
+                    if let Err(e) = handle
+                        .seek(SeekFrom::Start(off))
+                        .and_then(|_| handle.write_all(&pat.0))
+                    {
+                        failed_ref.store(true, Ordering::Relaxed);
+                        if let Ok(mut guard) = err_ref.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some(e);
+                        }
+                        break;
+                    }
+                    local_step += 1;
+                    total_ref.fetch_add(1, Ordering::Relaxed);
+                }
+                // Keep the first worker's final media commit inside the worker or via handle 0
+                // right after join; drop extra handles here cleanly.
+                let _ = handle;
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+
+    // Issue ONE media-commit barrier (`FlushFileBuffers` / `fsync` / `F_FULLFSYNC`) inside the
+    // timed window so any drive write-back buffer is drained to NAND before stopping the clock.
+    let commit_handle = open_buffered_temp_file(&probe_path)?;
+    sync_file_media(&commit_handle)?;
+    drop(commit_handle);
+
+    let elapsed = start_ts.elapsed();
+    let samples_written = total_samples.load(Ordering::Relaxed);
+    let secs = elapsed.as_secs_f64().max(1e-6);
+    let total_written_bytes = u64::from(samples_written) * 4096;
+    let random_4k_write_mbps = (total_written_bytes as f64) / secs / 1_000_000.0;
+    let iops_4k = f64::from(samples_written) / secs;
+    let elapsed_ms = elapsed.as_millis() as u64;
+
+    Ok(build_togo_benchmark_report(
         &disk.disk_id,
+        disk.size_bytes,
+        random_4k_write_mbps,
+        iops_4k,
+        samples_written,
+        elapsed_ms,
         is_ssd,
         BenchmarkMethod::TempFileDirectIo,
-        |f| f.sync_data(),
-    );
-
-    drop(file);
-    res
+    ))
 }
 
-fn open_direct_io_temp_file(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_buffered_temp_file(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
-        };
-        if let Ok(f) = std::fs::OpenOptions::new()
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(path)
-        {
-            return Ok(f);
-        }
+    }
+    #[cfg(not(windows))]
+    {
         std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .open(path)
+    }
+}
+
+/// Open `path` with OS page-cache bypass (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT` / `F_NOCACHE`)
+/// WITHOUT write-through/O_SYNC so individual 4 KiB writes are not serialized by hardware
+/// `NVMe FLUSH` barriers. Returns `(file, direct_io_active)`.
+fn open_direct_io_temp_file(path: &Path) -> std::io::Result<(std::fs::File, bool)> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        if let Ok(f) = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(path)
+        {
+            return Ok((f, true));
+        }
+        Ok((open_buffered_temp_file(path)?, false))
     }
 
     #[cfg(target_os = "linux")]
@@ -432,36 +801,25 @@ fn open_direct_io_temp_file(path: &Path) -> std::io::Result<std::fs::File> {
         if let Ok(f) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_DIRECT | libc::O_SYNC)
+            .custom_flags(libc::O_DIRECT)
             .open(path)
         {
-            return Ok(f);
+            return Ok((f, true));
         }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
+        Ok((open_buffered_temp_file(path)?, false))
     }
 
     #[cfg(target_os = "macos")]
     {
         use std::os::fd::AsRawFd;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)?;
-        unsafe {
-            let _ = libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1);
-        }
-        Ok(f)
+        let f = open_buffered_temp_file(path)?;
+        let ok = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_NOCACHE, 1) } == 0;
+        Ok((f, ok))
     }
 
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
+        Ok((open_buffered_temp_file(path)?, false))
     }
 }
 
@@ -631,7 +989,7 @@ impl RawUsbDevice {
             &id,
             is_usb_ssd_candidate,
             BenchmarkMethod::PostWipeRawDevice,
-            |f| f.sync_data(),
+            |f| sync_file_media(f),
         )
     }
 
@@ -1154,8 +1512,15 @@ mod tests {
 
         let fast_ssd = disk(3, StorageBus::Usb, false, false, 64);
         let rep =
-            benchmark_4k_in_mounted_dir(tmp.path(), &fast_ssd, Duration::from_millis(20)).unwrap();
-        assert_eq!(rep.method, BenchmarkMethod::TempFileDirectIo);
+            benchmark_4k_in_mounted_dir(tmp.path(), &fast_ssd, Duration::from_millis(60)).unwrap();
+        assert!(
+            matches!(
+                rep.method,
+                BenchmarkMethod::TempFileDirectIo | BenchmarkMethod::TempFileBuffered
+            ),
+            "unexpected benchmark method: {:?}",
+            rep.method
+        );
         assert!(rep.samples_written >= 8);
         assert!(rep.passes_capacity_gate);
         assert_eq!(std::fs::read(&existing).unwrap(), b"DO_NOT_TOUCH_USER_DATA");
@@ -1166,6 +1531,67 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(remaining, vec!["precious_photos.txt"]);
+    }
+
+    #[test]
+    fn probe_engine_does_not_call_per_write_flush_on_direct_io_and_batches_buffered() {
+        let mut buf = std::io::Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let mut sync_calls = 0u32;
+        let rep = run_4k_random_write_probe(
+            &mut buf,
+            0,
+            2 * 1024 * 1024,
+            64 * 1024 * 1024 * 1024,
+            Duration::from_millis(25),
+            "/dev/sdb",
+            true,
+            BenchmarkMethod::TempFileDirectIo,
+            |_| {
+                sync_calls += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            sync_calls, 1,
+            "direct I/O must issue only ONE final media flush"
+        );
+        assert!(rep.samples_written > 100);
+        assert!(rep.qualified_for_linux_to_go);
+
+        // Buffered fallback flushes once per 32 writes + warmup + final flush (far fewer than 1:1).
+        let mut buf2 = std::io::Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let mut buffered_syncs = 0u32;
+        let rep2 = run_4k_random_write_probe(
+            &mut buf2,
+            0,
+            2 * 1024 * 1024,
+            64 * 1024 * 1024 * 1024,
+            Duration::from_millis(15),
+            "/dev/sdb",
+            true,
+            BenchmarkMethod::TempFileBuffered,
+            |_| {
+                buffered_syncs += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(buffered_syncs >= 2);
+        assert!(
+            buffered_syncs <= (rep2.samples_written / BUFFERED_SYNC_BATCH_WRITES) + 3,
+            "buffered syncs ({buffered_syncs}) should be ~1/32 of samples ({})",
+            rep2.samples_written
+        );
+    }
+
+    #[test]
+    fn model_hints_recognize_common_usb_nvme_enclosures() {
+        assert!(model_hints_external_ssd("Realtek RTL9210B-CG"));
+        assert!(model_hints_external_ssd("Samsung PSSD T7 Shield"));
+        assert!(model_hints_external_ssd("WD_BLACK SN850X 2TB"));
+        assert!(model_hints_external_ssd("ASMT ASM2464PD"));
+        assert!(!model_hints_external_ssd("SanDisk Cruzer Blade"));
     }
 
     #[test]

@@ -135,6 +135,7 @@ export const koKR: Dictionary = {
     readinessFixAction: "지금 입력하기 →",
     readinessPass: "모든 필수 설정과 대상 미디어가 준비되었습니다",
     readinessMsgs: {
+      displayNamePending: "Linux 관리자 이름과 로그인 비밀번호가 아직 설정되지 않았습니다",
       passwordPending: "Linux 관리자 로그인 비밀번호가 아직 설정되지 않았습니다",
       usbTargetMissing:
         "대상 USB 드라이브 / 외장 SSD를 선택하세요 (또는 출력 모드 변경)",
@@ -345,6 +346,8 @@ export const koKR: Dictionary = {
       isoEmpty: "로컬에 캐시된 ISO 또는 Linux To Go 이미지가 없습니다.",
       offlineSection: "GFLCACHE 오프라인 패키지 & Flatpak OSTree",
       offlineSummary: "개 직접 패키지 · Flatpak OSTree 객체",
+      offlineDirectUnit: "개 직접 패키지",
+      offlineOstreeUnit: "개 Flatpak OSTree 객체",
       offlineEmpty: "로컬에 캐시된 오프라인 패키지가 없습니다.",
       clearOfflineBtn: "GFLCACHE 비우기",
       clearingBtn: "비우는 중…",
@@ -768,6 +771,7 @@ export const koKR: Dictionary = {
     },
     preflightModal: {
       title: "현재 PC 하드웨어 및 펌웨어 점검",
+      firmwareLabel: "펌웨어",
       memoryLabel: "메모리",
       bootMenuLabel: "부팅 메뉴 키",
       unallocatedLabel: "내장 미할당 공간",
@@ -836,6 +840,18 @@ export const koKR: Dictionary = {
       benchStepPrompt:
         "1단계: Linux To Go를 만들기 전에 1초 SSD 속도 점검을 먼저 실행하세요.",
       benchWriteSpeedLabel: "4K 랜덤 쓰기",
+      benchMethodDirectIo: "Direct I/O 4K QD4",
+      benchMethodBuffered: "버퍼 배치 4K",
+      benchMethodHardwareProbe: "하드웨어 버스 감지",
+      benchMethodRawDevice: "원시 장치 4K",
+      benchHardwarePass: "외장 SSD / UASP 감지됨 (미마운트)",
+      benchHardwareFail: "마운트된 파티션 없음 · 일반 USB 스틱 감지",
+      benchOverrideBadge: "속도 제한 수동 우회됨",
+      benchOverrideToggleTitle: "고급 옵션: 속도 검사 우회 계속 (권장하지 않음)",
+      benchOverrideWarning:
+        "USB 허브·어댑터나 미마운트 파티션 영향으로 외장 SSD 속도가 낮게 측정된 경우에만 사용하세요. 저속 USB 스틱에 강행하면 시스템이 심하게 멈출 수 있습니다.",
+      benchOverrideCheckbox:
+        "외장 SSD임을 확인했습니다 — 5.0 MB/s 속도 제한을 우회하고 계속 진행",
       topologyToggleTitle: "파티션 구조 상세 보기",
       topologyLegendEsp: "부팅 파티션 (ESP)",
       topologyLegendIso: "설치 이미지",

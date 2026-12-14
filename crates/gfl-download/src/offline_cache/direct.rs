@@ -35,7 +35,54 @@ pub(super) struct DirectPackageJob {
 pub(super) enum VerifyMode<'a> {
     None,
     RawSha256(&'a str),
+    GzipDecompressedSha256 {
+        expected: &'a str,
+        max_uncompressed: usize,
+    },
     ArchiveZ2Filez(&'a str),
+}
+
+/// Stream-decompress a gzip file on disk with a hard `max_uncompressed` byte ceiling and verify
+/// its decompressed SHA-256 digest against `expected_sha256`.
+///
+/// Used for Flathub OSTree indexed sub-summaries (`summaries/<uncompressed-sha256>.gz`), where
+/// `summary.idx` pins the SHA-256 of the *uncompressed* GVariant payload while the `.gz` file
+/// itself must remain gzip-compressed on disk for Flatpak/OSTree consumption.
+pub(super) fn verify_gzip_decompressed_sha256(
+    path: &Path,
+    expected_sha256: &str,
+    max_uncompressed: usize,
+) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("open gzip file: {e}"))?;
+    let mut decoder = flate2::read::MultiGzDecoder::new(file);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = decoder
+            .read(&mut buf)
+            .map_err(|e| format!("gzip decompression failed: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n);
+        if total > max_uncompressed {
+            return Err(format!(
+                "decompressed gzip payload exceeds {max_uncompressed}-byte safety cap"
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total == 0 {
+        return Err("gzip stream decompressed to 0 bytes".into());
+    }
+    let actual = hex::encode(hasher.finalize());
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
+        return Err(format!(
+            "decompressed gzip checksum mismatch (expected {expected_sha256}, got {actual})"
+        ));
+    }
+    Ok(actual)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -215,11 +262,22 @@ async fn verify_existing_cache(
     enum OwnedVerify {
         None,
         RawSha256(String),
+        GzipDecompressedSha256 {
+            expected: String,
+            max_uncompressed: usize,
+        },
         ArchiveZ2Filez(String),
     }
     let mode = match verify {
         VerifyMode::None => OwnedVerify::None,
         VerifyMode::RawSha256(s) => OwnedVerify::RawSha256(s.to_string()),
+        VerifyMode::GzipDecompressedSha256 {
+            expected,
+            max_uncompressed,
+        } => OwnedVerify::GzipDecompressedSha256 {
+            expected: expected.to_string(),
+            max_uncompressed,
+        },
         VerifyMode::ArchiveZ2Filez(s) => OwnedVerify::ArchiveZ2Filez(s.to_string()),
     };
     tokio::task::spawn_blocking(move || {
@@ -238,6 +296,14 @@ async fn verify_existing_cache(
             OwnedVerify::RawSha256(exp) => {
                 let sha = sha256_file(&path).ok()?;
                 sha.eq_ignore_ascii_case(&exp).then_some((sha, meta.len()))
+            }
+            OwnedVerify::GzipDecompressedSha256 {
+                expected,
+                max_uncompressed,
+            } => {
+                let sha =
+                    verify_gzip_decompressed_sha256(&path, &expected, max_uncompressed).ok()?;
+                Some((sha, meta.len()))
             }
             OwnedVerify::ArchiveZ2Filez(exp) => {
                 let sha = verify_archive_z2_filez(&path, &exp, max_bytes).ok()?;
@@ -532,6 +598,27 @@ pub(super) async fn download_verified_file(
                     continue;
                 }
                 actual_sha
+            }
+            VerifyMode::GzipDecompressedSha256 {
+                expected,
+                max_uncompressed,
+            } => {
+                let p = tmp_dest.clone();
+                let exp_owned = expected.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    verify_gzip_decompressed_sha256(&p, &exp_owned, max_uncompressed)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                {
+                    Ok(sha) => sha,
+                    Err(reason) => {
+                        let _ = tokio::fs::remove_file(&tmp_dest).await;
+                        errors.push(format!("{url}: {reason}"));
+                        last_mismatch = Some((expected.to_ascii_lowercase(), reason));
+                        continue;
+                    }
+                }
             }
             VerifyMode::ArchiveZ2Filez(exp) => {
                 let p = tmp_dest.clone();

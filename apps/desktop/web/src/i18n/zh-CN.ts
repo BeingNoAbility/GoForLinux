@@ -134,6 +134,7 @@ export const zhCN: Dictionary = {
     readinessFixAction: "点击前往补充 →",
     readinessPass: "全部必填配置与目标输出介质均已就绪",
     readinessMsgs: {
+      displayNamePending: "尚未填写 Linux 管理员姓名与登录密码",
       passwordPending: "尚未设置 Linux 管理员登录密码",
       usbTargetMissing: "尚未选择目标 U 盘 / 移动固态硬盘（请插入设备或切换输出模式）",
       outputPathMissing: "尚未填写导出镜像或目录路径",
@@ -335,6 +336,8 @@ export const zhCN: Dictionary = {
       isoEmpty: "本地暂无已缓存的 ISO 或 Linux To Go 镜像文件。",
       offlineSection: "GFLCACHE 离线直装包与 Flatpak OSTree 仓库",
       offlineSummary: "个直装包 · Flatpak OSTree 对象已缓存",
+      offlineDirectUnit: "个直装包",
+      offlineOstreeUnit: "个 Flatpak OSTree 对象",
       offlineEmpty: "本地暂无已缓存的离线软件包。",
       clearOfflineBtn: "清空 GFLCACHE",
       clearingBtn: "正在清理…",
@@ -759,6 +762,7 @@ export const zhCN: Dictionary = {
     },
     preflightModal: {
       title: "本机硬件与固件预检详情",
+      firmwareLabel: "固件模式",
       memoryLabel: "物理内存",
       bootMenuLabel: "启动菜单热键",
       unallocatedLabel: "内置未分配空间",
@@ -827,6 +831,18 @@ export const zhCN: Dictionary = {
       benchStepPrompt:
         "第 1 步：开始制作 Linux To Go 前，请先点击下方运行 1 秒 SSD 速度体检。",
       benchWriteSpeedLabel: "4K 随机写入",
+      benchMethodDirectIo: "Direct I/O 4K QD4",
+      benchMethodBuffered: "缓冲分批 4K",
+      benchMethodHardwareProbe: "硬件总线探测",
+      benchMethodRawDevice: "裸设备 4K",
+      benchHardwarePass: "已识别为外置 SSD / UASP（未挂载分区）",
+      benchHardwareFail: "无已挂载分区且硬件特征疑似普通 U 盘",
+      benchOverrideBadge: "已手动跳过测速",
+      benchOverrideToggleTitle: "高级选项：跳过测速限制继续（不推荐）",
+      benchOverrideWarning:
+        "仅在你确信该盘为外置固态硬盘（例如受扩展坞/转接头或无挂载分区影响）时启用。若在低速普通 U 盘上强行运行 Linux To Go，系统会出现严重卡顿。",
+      benchOverrideCheckbox:
+        "我确认这是外置 SSD，跳过 5.0 MB/s 测速限制继续制作",
       topologyToggleTitle: "查看分区结构详情",
       topologyLegendEsp: "启动引导分区 (ESP)",
       topologyLegendIso: "系统安装镜像",

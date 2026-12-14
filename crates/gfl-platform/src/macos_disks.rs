@@ -861,7 +861,27 @@ impl DiskService for MacOsDiskService {
         verify_disk_identity(found, expected_size, expected_serial)?;
 
         if let Some(bsd) = macos_whole_disk_name(&found.disk_id) {
-            for mp in Self::find_mounted_volumes_for_whole(&bsd) {
+            let mut mounts: Vec<(PathBuf, u64)> = Self::find_mounted_volumes_for_whole(&bsd)
+                .into_iter()
+                .filter_map(|mp| {
+                    use std::ffi::CString;
+                    use std::os::unix::ffi::OsStrExt;
+                    let c_path = CString::new(mp.as_os_str().as_bytes()).ok()?;
+                    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+                    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
+                        return None;
+                    }
+                    let frsize = if st.f_frsize > 0 {
+                        st.f_frsize as u64
+                    } else {
+                        st.f_bsize as u64
+                    };
+                    let free = (st.f_bavail as u64).saturating_mul(frsize);
+                    (free >= 8 * 1024 * 1024).then_some((mp, free))
+                })
+                .collect();
+            mounts.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
+            for (mp, _) in mounts {
                 if let Ok(rep) =
                     benchmark_4k_in_mounted_dir(&mp, found, DEFAULT_TOGO_BENCHMARK_BUDGET)
                 {

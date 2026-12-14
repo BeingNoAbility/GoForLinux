@@ -11,7 +11,7 @@ export const en = {
   nav: {
     back: "Back",
     next: "Continue",
-    previewConfig: "Inspect Configs",
+    previewConfig: "Configs",
   },
   workbench: {
     sections: {
@@ -133,6 +133,7 @@ export const en = {
     readinessFixAction: "Complete now →",
     readinessPass: "All required settings and output media are ready",
     readinessMsgs: {
+      displayNamePending: "Set your Linux admin name & password",
       passwordPending: "Linux admin login password is not set yet",
       usbTargetMissing: "Select a target USB flash drive (or switch output mode)",
       outputPathMissing: "Specify a destination file or directory path",
@@ -340,6 +341,8 @@ export const en = {
       isoEmpty: "No cached ISO or Linux To Go images on disk.",
       offlineSection: "GFLCACHE Offline Packages & Flatpak OSTree",
       offlineSummary: "direct packages · Flatpak OSTree objects",
+      offlineDirectUnit: "direct packages",
+      offlineOstreeUnit: "Flatpak OSTree objects",
       offlineEmpty: "No cached offline packages on disk.",
       clearOfflineBtn: "Clear GFLCACHE",
       clearingBtn: "Clearing…",
@@ -350,7 +353,7 @@ export const en = {
       "Admin password not entered yet — preview shows a <PASSWORD_NOT_SET_YET> placeholder hash until you set your password in Account & Region.",
   },
   recipes: {
-    button: "Recipes & Share",
+    button: "Recipes",
     galleryTitle: "1-Click Starter Recipes (Customizable)",
     gallerySubtitle:
       "Pick a ready-made persona build to pre-select distro, desktop optimizations, and apps — then tweak anything below.",
@@ -765,6 +768,7 @@ export const en = {
     },
     preflightModal: {
       title: "This PC Hardware & Firmware Check",
+      firmwareLabel: "Firmware",
       memoryLabel: "Memory",
       bootMenuLabel: "Boot Menu Key",
       unallocatedLabel: "Unallocated Internal Space",
@@ -834,6 +838,18 @@ export const en = {
       benchStepPrompt:
         "Step 1: Run a 1-second SSD speed check before creating Linux To Go.",
       benchWriteSpeedLabel: "4K Random Write",
+      benchMethodDirectIo: "Direct I/O 4K QD4",
+      benchMethodBuffered: "Buffered 4K Batched",
+      benchMethodHardwareProbe: "Hardware Bus Probe",
+      benchMethodRawDevice: "Raw Device 4K",
+      benchHardwarePass: "External SSD / UASP Detected (Unmounted)",
+      benchHardwareFail: "No Mounted Partition · Non-SSD USB Bus",
+      benchOverrideBadge: "SPEED CHECK OVERRIDDEN",
+      benchOverrideToggleTitle: "Advanced: Bypass Speed Check (Not Recommended)",
+      benchOverrideWarning:
+        "Only enable this if you are certain this is an external SSD whose benchmark was throttled by a USB hub, adapter, or read-only/unmounted partition. Running Linux To Go on a slow flash stick causes severe freezing.",
+      benchOverrideCheckbox:
+        "I confirm this is an external SSD — bypass the 5.0 MB/s speed gate and continue",
       topologyToggleTitle: "Partition Layout Details",
       topologyLegendEsp: "Boot Partition (ESP)",
       topologyLegendIso: "Installer Image",

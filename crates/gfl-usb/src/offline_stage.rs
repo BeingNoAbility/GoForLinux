@@ -10,9 +10,28 @@ use crate::restore::MAX_RESTORE_FAT32_BYTES;
 use crate::target::TargetFs;
 use crate::{OFFLINE_CACHE_LABEL, UsbError, WriteProgress, check_rel_path, parent_of};
 
+/// Returns `true` strictly for Linux procfs self-FD paths of the exact form
+/// `/proc/self/fd/<ascii_digits>`. Those entries are kernel magic symlinks pinned by the caller
+/// to an already-verified open file descriptor (`open_locked_source_file` with `O_NOFOLLOW`),
+/// so passing `O_NOFOLLOW` to `open("/proc/self/fd/N")` would always fail with `ELOOP`.
+#[cfg(target_os = "linux")]
+fn is_linux_proc_self_fd(path: &Path) -> bool {
+    let Some(s) = path.to_str() else {
+        return false;
+    };
+    let Some(rest) = s.strip_prefix("/proc/self/fd/") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Open a regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify that the
 /// opened file descriptor's metadata reports `file_type().is_file()` so a TOCTOU-swapped symlink
 /// in a staging folder can never exfiltrate host files onto `GFLCACHE`.
+///
+/// On Linux, caller-pinned `/proc/self/fd/<N>` descriptors (already opened with `O_NOFOLLOW` by
+/// the elevated worker to prevent path-swap TOCTOU) are opened as an independent regular-file
+/// description while still verifying `file.metadata()?.file_type().is_file()`.
 pub(crate) fn open_regular_file_nofollow(
     path: &Path,
 ) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
@@ -21,7 +40,13 @@ pub(crate) fn open_regular_file_nofollow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        #[cfg(target_os = "linux")]
+        let skip_nofollow = is_linux_proc_self_fd(path);
+        #[cfg(not(target_os = "linux"))]
+        let skip_nofollow = false;
+        if !skip_nofollow {
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
     }
     #[cfg(not(unix))]
     {
@@ -179,4 +204,48 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
         current: String::new(),
     });
     Ok((written_files, written_bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_proc_self_fd_opens_regular_file_while_symlinks_stay_blocked() {
+        use std::io::Read as _;
+        use std::os::fd::AsRawFd;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("togo.raw.zst");
+        std::fs::write(&real_file, b"hello-togo-inode").unwrap();
+
+        let symlink_path = dir.path().join("evil-link.raw.zst");
+        std::os::unix::fs::symlink(&real_file, &symlink_path).unwrap();
+
+        // Untrusted symlinks must still be rejected with ELOOP.
+        assert!(open_regular_file_nofollow(&symlink_path).is_err());
+        assert!(!is_linux_proc_self_fd(Path::new(
+            "/proc/self/fd/1/../etc/passwd"
+        )));
+        assert!(!is_linux_proc_self_fd(Path::new("/proc/self/fd/")));
+
+        // Caller-pinned `/proc/self/fd/<N>` for a regular file opens an independent FD at offset 0.
+        let mut pinned = std::fs::File::open(&real_file).unwrap();
+        let mut discard = [0u8; 5];
+        pinned.read_exact(&mut discard).unwrap();
+
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
+        assert!(is_linux_proc_self_fd(&fd_path));
+        let (mut reopened, meta) = open_regular_file_nofollow(&fd_path).unwrap();
+        assert_eq!(meta.len(), 16);
+        let mut full = String::new();
+        reopened.read_to_string(&mut full).unwrap();
+        assert_eq!(full, "hello-togo-inode");
+
+        // `/proc/self/fd/<N>` pointing to a directory must still be rejected (not a regular file).
+        let dir_fd = std::fs::File::open(dir.path()).unwrap();
+        let dir_fd_path = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_raw_fd()));
+        assert!(open_regular_file_nofollow(&dir_fd_path).is_err());
+    }
 }

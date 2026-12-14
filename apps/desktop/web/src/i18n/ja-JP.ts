@@ -13,7 +13,7 @@ export const jaJP: Dictionary = {
   nav: {
     back: "戻る",
     next: "次へ",
-    previewConfig: "設定プレビュー",
+    previewConfig: "設定確認",
   },
   workbench: {
     sections: {
@@ -135,6 +135,7 @@ export const jaJP: Dictionary = {
     readinessFixAction: "今すぐ入力 →",
     readinessPass: "すべての必須設定と出力メディアの準備が整いました",
     readinessMsgs: {
+      displayNamePending: "Linux 管理者名とログインパスワードが未設定です",
       passwordPending: "Linux 管理者パスワードが未入力です",
       usbTargetMissing:
         "書き込み先のUSBメモリ／外付けSSDを選択してください（または出力モードを変更）",
@@ -345,6 +346,8 @@ export const jaJP: Dictionary = {
       isoEmpty: "ローカルにキャッシュされた ISO / To-Go イメージはありません。",
       offlineSection: "GFLCACHE オフラインパッケージ ＆ Flatpak OSTree",
       offlineSummary: "個のパッケージ · Flatpak OSTree オブジェクト",
+      offlineDirectUnit: "個の直装パッケージ",
+      offlineOstreeUnit: "個の Flatpak OSTree オブジェクト",
       offlineEmpty: "キャッシュ済みのオフラインパッケージはありません。",
       clearOfflineBtn: "GFLCACHE を削除",
       clearingBtn: "削除中…",
@@ -775,6 +778,7 @@ export const jaJP: Dictionary = {
     },
     preflightModal: {
       title: "このPCのハードウェア＆ファームウェア診断",
+      firmwareLabel: "ファームウェア",
       memoryLabel: "メモリ",
       bootMenuLabel: "起動メニューキー",
       unallocatedLabel: "内蔵未割り当て領域",
@@ -843,6 +847,18 @@ export const jaJP: Dictionary = {
       benchStepPrompt:
         "ステップ1: Linux To Go を作成する前に、1秒間の SSD 速度チェックを実行してください。",
       benchWriteSpeedLabel: "4K ランダム書込",
+      benchMethodDirectIo: "Direct I/O 4K QD4",
+      benchMethodBuffered: "バッファ一括 4K",
+      benchMethodHardwareProbe: "ハードウェアバス判定",
+      benchMethodRawDevice: "生デバイス 4K",
+      benchHardwarePass: "外付け SSD / UASP を検出（未マウント）",
+      benchHardwareFail: "マウント済み領域なし・通常USBメモリ判定",
+      benchOverrideBadge: "速度チェック手動スキップ",
+      benchOverrideToggleTitle: "詳細設定: 速度チェックをスキップ（非推奨）",
+      benchOverrideWarning:
+        "USBハブや変換アダプタ等の影響で外付けSSDの計測値が低下した場合のみ有効にしてください。低速USBメモリで強行するとシステムが極端に重くなります。",
+      benchOverrideCheckbox:
+        "外付け SSD であることを確認済み — 5.0 MB/s 速度制限をスキップして続行",
       topologyToggleTitle: "パーティション構成の詳細",
       topologyLegendEsp: "起動パーティション (ESP)",
       topologyLegendIso: "インストーラ本体",

@@ -55,6 +55,8 @@ pub struct BuildRequest {
     pub copy_iso_to_ventoy: bool,
     #[serde(default)]
     pub replace_ventoy_templates: bool,
+    #[serde(default)]
+    pub allow_slow_togo_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -499,7 +501,15 @@ pub async fn execute_build(
             target.size_bytes,
             target.serial.as_deref(),
         );
-        let cached_bench = state.togo_benchmarks.lock().await.get(&bench_key).cloned();
+        // Only reuse a cached benchmark if it previously PASSED; failed reports always re-probe
+        // cleanly so re-mounted partitions or driver fixes are never stuck behind stale failures.
+        let cached_bench = state
+            .togo_benchmarks
+            .lock()
+            .await
+            .get(&bench_key)
+            .filter(|rep| rep.qualified_for_linux_to_go)
+            .cloned();
         let bench_report = match cached_bench {
             Some(rep) => rep,
             None => {
@@ -519,7 +529,15 @@ pub async fn execute_build(
                 fresh
             }
         };
-        if !bench_report.qualified_for_linux_to_go {
+        if !bench_report.passes_capacity_gate {
+            return Err(bench_report.rejection_reason.unwrap_or_else(|| {
+                format!(
+                    "Target drive `{}` is below the 32 GB Linux To Go capacity minimum.",
+                    target.disk_id
+                )
+            }));
+        }
+        if !bench_report.qualified_for_linux_to_go && !request.allow_slow_togo_override {
             return Err(bench_report.rejection_reason.unwrap_or_else(|| {
                 format!(
                     "Target drive `{}` failed the Linux To Go 5.0 MB/s 4K random-write SSD qualification gate ({:.2} MB/s).",

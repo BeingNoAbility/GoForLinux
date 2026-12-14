@@ -1162,7 +1162,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             <div className="grid grid-cols-2 gap-2 text-xs">
               <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
                 <div className="text-[11px] text-fg-muted">
-                  {t.preflight.firmwareUefi.split(" ")[0]}
+                  {t.v05.preflightModal.firmwareLabel}
                 </div>
                 <div className="font-semibold text-fg-primary mt-0.5">
                   {hostPreflight.firmware === "uefi"

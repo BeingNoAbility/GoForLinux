@@ -481,11 +481,12 @@ fn device_path_is_thunderbolt_external(resolved_device_path: &Path) -> bool {
 fn detect_linux_usb_ssd_hint(
     disk_sys: &Path,
     resolved_dev: Option<&Path>,
+    bus: StorageBus,
     removable: bool,
     model: &str,
 ) -> Option<bool> {
-    if read_u64_sysfs(&disk_sys.join("queue/rotational")) == Some(1) {
-        return Some(false);
+    if bus == StorageBus::Thunderbolt {
+        return Some(true);
     }
     let mut is_uas = false;
     let mut cur = resolved_dev;
@@ -502,9 +503,16 @@ fn detect_linux_usb_ssd_hint(
         }
         cur = dir.parent();
     }
-    let up = model.to_ascii_uppercase();
-    let model_ssd = up.contains("SSD") || up.contains("NVME");
-    Some(is_uas || !removable || model_ssd)
+    let model_ssd = crate::model_hints_external_ssd(model);
+    if is_uas || model_ssd {
+        return Some(true);
+    }
+    // Linux's SCSI `sd` driver defaults `queue/rotational = 1` for USB bridges that omit VPD 0xB1;
+    // only treat rotational=1 as HDD when neither UAS nor SSD/NVMe model hints matched above.
+    if read_u64_sysfs(&disk_sys.join("queue/rotational")) == Some(1) {
+        return Some(false);
+    }
+    Some(!removable)
 }
 
 /// Returns `true` for a Linux PCI BDF address (`0000:00:14.0`), which Linux exposes as `serial`
@@ -680,7 +688,7 @@ pub fn scan_linux_usb_disks_at(
         let removable = read_u64_sysfs(&disk_sys.join("removable")).unwrap_or(0) == 1;
         let is_system_disk = protected_whole_disks.contains(kname);
         let is_ssd_like =
-            detect_linux_usb_ssd_hint(&disk_sys, resolved_dev.as_deref(), removable, &model);
+            detect_linux_usb_ssd_hint(&disk_sys, resolved_dev.as_deref(), bus, removable, &model);
         let volumes = collect_linux_volumes_for_disk(sys_root, dev_root, &parsed_mounts, kname);
 
         all_disks.push(PhysicalDisk {
@@ -1119,14 +1127,23 @@ impl DiskService for LinuxDiskService {
             .strip_prefix("/dev/")
             .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
 
-        // Safe non-destructive path: if a writable partition of this disk is currently mounted,
-        // benchmark inside a temporary file on that filesystem and delete it immediately.
-        let mounted = find_mounted_partitions_for_disk(sys, dev, &mountinfo, kname);
-        for child in mounted {
-            let mp = Path::new(&child.mount_point);
-            if mp.is_dir()
-                && let Ok(rep) =
-                    benchmark_4k_in_mounted_dir(mp, found, DEFAULT_TOGO_BENCHMARK_BUDGET)
+        // Safe non-destructive path: prefer the mounted writable partition with the largest free
+        // space (skipping tiny EFI/recovery partitions) and benchmark inside a temporary file.
+        let mut mounted: Vec<(PathBuf, u64)> =
+            find_mounted_partitions_for_disk(sys, dev, &mountinfo, kname)
+                .into_iter()
+                .filter_map(|child| {
+                    let mp = PathBuf::from(&child.mount_point);
+                    if !mp.is_dir() {
+                        return None;
+                    }
+                    let (free, _) = query_statvfs_bytes(&mp);
+                    (free >= 8 * 1024 * 1024).then_some((mp, free))
+                })
+                .collect();
+        mounted.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
+        for (mp, _) in mounted {
+            if let Ok(rep) = benchmark_4k_in_mounted_dir(&mp, found, DEFAULT_TOGO_BENCHMARK_BUDGET)
             {
                 return Ok(rep);
             }

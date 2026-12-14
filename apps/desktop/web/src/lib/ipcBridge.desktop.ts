@@ -145,8 +145,8 @@ export const gflApi = {
   async removeVentoyRecipe(
     ventoyRoot: string,
     templatePath: string,
-  ): Promise<boolean> {
-    return invoke<boolean>("remove_ventoy_recipe", {
+  ): Promise<VentoyInstalledRecipe[]> {
+    return invoke<VentoyInstalledRecipe[]>("remove_ventoy_recipe", {
       ventoyRoot,
       templatePath,
     });

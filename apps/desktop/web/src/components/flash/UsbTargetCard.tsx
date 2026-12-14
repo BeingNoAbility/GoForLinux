@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   Check,
   Gauge,
   HardDrive,
@@ -19,6 +20,7 @@ import type {
   UsbSpeedBenchmarkReport,
 } from "../../types/gfl";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import {
   LinuxToGoPartitionTopologyBlueprint,
   UsbPartitionTopologyBlueprint,
@@ -30,6 +32,8 @@ export interface UsbTargetCardProps {
   isBusy: boolean;
   usbDisks: PhysicalDisk[];
   usbBenchmarks: Record<string, UsbSpeedBenchmarkReport>;
+  togoSpeedOverrideByDisk?: Record<string, boolean>;
+  setToGoSpeedOverride?: (diskId: string, allow: boolean) => void;
   benchmarkingDiskId: string | null;
   benchmarkError: string | null;
   runUsbBenchmark: (diskId: string) => Promise<UsbSpeedBenchmarkReport | null>;
@@ -48,6 +52,8 @@ export function UsbTargetCard({
   isBusy,
   usbDisks,
   usbBenchmarks,
+  togoSpeedOverrideByDisk = {},
+  setToGoSpeedOverride,
   benchmarkingDiskId,
   benchmarkError,
   runUsbBenchmark,
@@ -114,10 +120,30 @@ export function UsbTargetCard({
             const tooSmallForToGo =
               isToGo && d.size_bytes < MIN_LINUX_TO_GO_DISK_BYTES;
             const bench = usbBenchmarks[d.disk_id];
+            const speedOverridden = Boolean(
+              isToGo &&
+                bench &&
+                bench.passes_capacity_gate &&
+                !bench.qualified_for_linux_to_go &&
+                togoSpeedOverrideByDisk[d.disk_id],
+            );
             const benchFailed =
-              isToGo && Boolean(bench) && !bench.qualified_for_linux_to_go;
+              isToGo &&
+              Boolean(bench) &&
+              !bench.qualified_for_linux_to_go &&
+              !speedOverridden;
             const benchPassed =
               isToGo && Boolean(bench) && bench.qualified_for_linux_to_go;
+            const benchMethodLabel =
+              bench?.method === "temp_file_direct_io"
+                ? t.v05.flash.benchMethodDirectIo
+                : bench?.method === "temp_file_buffered"
+                  ? t.v05.flash.benchMethodBuffered
+                  : bench?.method === "hardware_bus_probe"
+                    ? t.v05.flash.benchMethodHardwareProbe
+                    : bench?.method === "post_wipe_raw_device"
+                      ? t.v05.flash.benchMethodRawDevice
+                      : null;
             const isBenchmarkingThis = benchmarkingDiskId === d.disk_id;
             const volumesSummary = formatDiskVolumesSummary(d);
 
@@ -183,6 +209,11 @@ export function UsbTargetCard({
                         {benchFailed && (
                           <span className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/25 text-rose-200 border border-rose-500/45 shrink-0">
                             {t.flashExtras.linuxToGo.benchFailBadge}
+                          </span>
+                        )}
+                        {speedOverridden && (
+                          <span className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-500/45 shrink-0">
+                            {t.v05.flash.benchOverrideBadge}
                           </span>
                         )}
                       </div>
@@ -251,18 +282,37 @@ export function UsbTargetCard({
                         </Button>
 
                         {bench && (
-                          <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
-                            <span
-                              className={
-                                bench.qualified_for_linux_to_go
-                                  ? "text-emerald-300 font-semibold"
-                                  : "text-rose-300 font-semibold"
-                              }
-                            >
-                              {t.v05.flash.benchWriteSpeedLabel}:{" "}
-                              {bench.random_4k_write_mbps.toFixed(2)} MB/s ·{" "}
-                              {Math.round(bench.iops_4k)} IOPS
-                            </span>
+                          <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums">
+                            {bench.method === "hardware_bus_probe" ? (
+                              <span
+                                className={
+                                  bench.qualified_for_linux_to_go
+                                    ? "text-emerald-300 font-semibold"
+                                    : "text-rose-300 font-semibold"
+                                }
+                              >
+                                {bench.qualified_for_linux_to_go
+                                  ? t.v05.flash.benchHardwarePass
+                                  : t.v05.flash.benchHardwareFail}
+                              </span>
+                            ) : (
+                              <span
+                                className={
+                                  bench.qualified_for_linux_to_go
+                                    ? "text-emerald-300 font-semibold"
+                                    : "text-rose-300 font-semibold"
+                                }
+                              >
+                                {t.v05.flash.benchWriteSpeedLabel}:{" "}
+                                {bench.random_4k_write_mbps.toFixed(2)} MB/s ·{" "}
+                                {Math.round(bench.iops_4k)} IOPS
+                              </span>
+                            )}
+                            {benchMethodLabel && (
+                              <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-surface-well border border-border-subtle text-fg-muted">
+                                {benchMethodLabel}
+                              </span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -274,14 +324,21 @@ export function UsbTargetCard({
                       )}
 
                       {bench && !bench.qualified_for_linux_to_go && (
-                        <div className="rounded bg-rose-500/[0.11] border border-rose-500/45 p-2.5 space-y-2 text-xs text-rose-100">
+                        <div className="rounded bg-rose-500/[0.11] border border-rose-500/45 p-2.5 space-y-2.5 text-xs text-rose-100">
                           <div className="flex items-start gap-2">
                             <XCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                            <p className="leading-relaxed">
-                              {t.flashExtras.linuxToGo.benchFailExplain}
-                            </p>
+                            <div className="space-y-1 min-w-0">
+                              <p className="leading-relaxed">
+                                {t.flashExtras.linuxToGo.benchFailExplain}
+                              </p>
+                              {bench.rejection_reason && (
+                                <p className="text-[11px] font-mono text-rose-200/90 break-words select-text">
+                                  {bench.rejection_reason}
+                                </p>
+                              )}
+                            </div>
                           </div>
-                          <div className="pl-6">
+                          <div className="pl-6 flex flex-wrap items-center gap-2">
                             <Button
                               variant="secondary"
                               size="sm"
@@ -290,6 +347,46 @@ export function UsbTargetCard({
                               {t.flashExtras.linuxToGo.switchToInstallerBtn}
                             </Button>
                           </div>
+
+                          {bench.passes_capacity_gate && setToGoSpeedOverride && (
+                            <Disclosure
+                              title={t.v05.flash.benchOverrideToggleTitle}
+                              className="bg-surface-well/90 border-amber-500/35"
+                            >
+                              <div className="space-y-2 text-xs text-amber-100">
+                                <div className="flex items-start gap-2">
+                                  <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                                  <p className="leading-relaxed text-fg-secondary">
+                                    {t.v05.flash.benchOverrideWarning}
+                                  </p>
+                                </div>
+                                <button
+                                  type="button"
+                                  role="checkbox"
+                                  aria-checked={speedOverridden}
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    setToGoSpeedOverride(
+                                      d.disk_id,
+                                      !speedOverridden,
+                                    )
+                                  }
+                                  className="gfl-touch-target inline-flex items-center gap-2 text-xs font-medium text-amber-200 hover:text-amber-100 cursor-pointer select-none"
+                                >
+                                  <span
+                                    className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                                      speedOverridden
+                                        ? "bg-amber-400 border-amber-400 text-zinc-950"
+                                        : "bg-surface-2 border-border-control text-transparent"
+                                    }`}
+                                  >
+                                    <Check className="w-3 h-3 stroke-[3]" />
+                                  </span>
+                                  <span>{t.v05.flash.benchOverrideCheckbox}</span>
+                                </button>
+                              </div>
+                            </Disclosure>
+                          )}
                         </div>
                       )}
                     </div>

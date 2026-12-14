@@ -254,8 +254,8 @@ export const gflApi = {
   async removeVentoyRecipe(
     _ventoyRoot: string,
     _templatePath: string,
-  ): Promise<boolean> {
-    return false;
+  ): Promise<VentoyInstalledRecipe[]> {
+    return [];
   },
 
   async openDiskManagement(): Promise<void> {

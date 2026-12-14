@@ -462,6 +462,7 @@ export interface ReadinessIssue {
 }
 
 export interface ReadinessMessages extends ValidationMessages {
+  displayNamePending?: string;
   passwordPending: string;
   usbTargetMissing: string;
   outputPathMissing: string;
@@ -561,6 +562,7 @@ export function evaluateWorkbenchReadiness(
     outputPath: string;
     usbDisks: PhysicalDisk[];
     usbBenchmarks?: Record<string, UsbSpeedBenchmarkReport>;
+    togoSpeedOverrideByDisk?: Record<string, boolean>;
     isoInspection: IsoInspectResult | null;
     skipLocalChecksum: boolean;
     copyIsoToVentoy?: boolean;
@@ -590,12 +592,16 @@ export function evaluateWorkbenchReadiness(
         message: msg.passwordPending,
       });
     } else if (isBlankRequiredIdentity) {
+      const pendingMsg =
+        field === "identity.display_name" && msg.displayNamePending
+          ? msg.displayNamePending
+          : message;
       issues.push({
         field,
         section: target.section,
         domId: target.domId,
         kind: "incomplete",
-        message,
+        message: pendingMsg,
       });
     } else {
       issues.push({
@@ -705,7 +711,10 @@ export function evaluateWorkbenchReadiness(
       });
     } else {
       const bench = input.usbBenchmarks?.[selectedDisk.disk_id];
-      if (bench && !bench.qualified_for_linux_to_go) {
+      const overrideAllowed =
+        Boolean(bench?.passes_capacity_gate) &&
+        Boolean(input.togoSpeedOverrideByDisk?.[selectedDisk.disk_id]);
+      if (bench && !bench.qualified_for_linux_to_go && !overrideAllowed) {
         issues.push({
           field: "output.target_disk_id",
           section: "flash",

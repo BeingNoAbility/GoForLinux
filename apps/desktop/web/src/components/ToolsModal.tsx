@@ -445,9 +445,10 @@ export function ToolsModal({
                   <div className="rounded-md bg-surface-well border border-border-subtle px-3 py-2 space-y-1">
                     <div className="font-mono text-emerald-300 tabular-nums">
                       {formatSize(offlineCache.total_bytes)} —{" "}
-                      {offlineCache.direct_packages.length} +{" "}
+                      {offlineCache.direct_packages.length}{" "}
+                      {t.flashExtras.cacheDrawer.offlineDirectUnit} ·{" "}
                       {offlineCache.ostree_objects_count}{" "}
-                      {t.flashExtras.cacheDrawer.offlineSummary}
+                      {t.flashExtras.cacheDrawer.offlineOstreeUnit}
                     </div>
                     {offlineCache.direct_packages.length > 0 && (
                       <div className="font-mono text-[11px] text-fg-muted break-all select-text">

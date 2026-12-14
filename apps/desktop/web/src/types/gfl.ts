@@ -133,7 +133,11 @@ export interface BenchmarkUsbRequest {
   expected_disk_serial?: string | null;
 }
 
-export type BenchmarkMethod = "raw_direct_write" | "mounted_file_direct_sync";
+export type BenchmarkMethod =
+  | "temp_file_direct_io"
+  | "temp_file_buffered"
+  | "hardware_bus_probe"
+  | "post_wipe_raw_device";
 
 export interface UsbSpeedBenchmarkReport {
   disk_id: string;
@@ -142,7 +146,7 @@ export interface UsbSpeedBenchmarkReport {
   iops_4k: number;
   samples_written: number;
   elapsed_ms: number;
-  benchmark_method?: BenchmarkMethod;
+  method?: BenchmarkMethod;
   is_usb_ssd_candidate: boolean;
   passes_capacity_gate: boolean;
   passes_speed_gate: boolean;
@@ -482,6 +486,7 @@ export interface BuildRequest {
   ventoy_image_path?: string | null;
   copy_iso_to_ventoy?: boolean;
   replace_ventoy_templates?: boolean;
+  allow_slow_togo_override?: boolean;
 }
 
 export interface BuildResult {

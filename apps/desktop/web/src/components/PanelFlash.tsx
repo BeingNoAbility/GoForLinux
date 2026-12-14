@@ -98,6 +98,8 @@ export function PanelFlash() {
     usbDisks,
     refreshUsbDisks,
     usbBenchmarks,
+    togoSpeedOverrideByDisk,
+    setToGoSpeedOverride,
     benchmarkingDiskId,
     benchmarkError,
     runUsbBenchmark,
@@ -1239,6 +1241,8 @@ export function PanelFlash() {
             isBusy={isBusy}
             usbDisks={usbDisks}
             usbBenchmarks={usbBenchmarks}
+            togoSpeedOverrideByDisk={togoSpeedOverrideByDisk}
+            setToGoSpeedOverride={setToGoSpeedOverride}
             benchmarkingDiskId={benchmarkingDiskId}
             benchmarkError={benchmarkError}
             runUsbBenchmark={runUsbBenchmark}

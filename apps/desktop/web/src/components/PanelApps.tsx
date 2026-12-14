@@ -75,32 +75,37 @@ function AppIconBadge({
   name: string;
   selected: boolean;
 }) {
-  const [imgFailed, setImgFailed] = useState(false);
+  const [imgState, setImgState] = useState<"loading" | "loaded" | "failed">(
+    "loading",
+  );
 
-  if (iconUrl && !imgFailed) {
-    return (
-      <img
-        src={iconUrl}
-        alt={name}
-        loading="lazy"
-        onError={() => setImgFailed(true)}
-        className={`w-8 h-8 rounded-md bg-surface-well p-0.5 shrink-0 object-contain border ${
-          selected ? "border-emerald-400/50" : "border-border-subtle"
-        }`}
-      />
-    );
-  }
+  useEffect(() => {
+    setImgState("loading");
+  }, [iconUrl]);
+
+  const showImg = Boolean(iconUrl && imgState !== "failed");
 
   return (
     <div
-      aria-hidden="true"
-      className={`w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-mono font-semibold shrink-0 border ${
+      className={`relative w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-mono font-semibold shrink-0 border overflow-hidden ${
         selected
           ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300"
           : "bg-surface-well border-border-subtle text-fg-secondary"
       }`}
     >
-      {monogram}
+      <span aria-hidden="true">{monogram}</span>
+      {showImg && (
+        <img
+          src={iconUrl!}
+          alt={name}
+          loading="lazy"
+          onLoad={() => setImgState("loaded")}
+          onError={() => setImgState("failed")}
+          className={`absolute inset-0 w-full h-full bg-surface-well p-0.5 object-contain transition-opacity duration-150 ${
+            imgState === "loaded" ? "opacity-100" : "opacity-0"
+          }`}
+        />
+      )}
     </div>
   );
 }

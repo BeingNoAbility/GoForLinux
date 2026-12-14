@@ -35,6 +35,7 @@ export interface HardwareState {
   includeFixedUsb: boolean;
   usbDisks: PhysicalDisk[];
   usbBenchmarks: Record<string, UsbSpeedBenchmarkReport>;
+  togoSpeedOverrideByDisk: Record<string, boolean>;
   benchmarkingDiskId: string | null;
   benchmarkError: string | null;
 
@@ -71,6 +72,7 @@ export interface HardwareState {
   setIncludeFixedUsbFlag: (v: boolean) => void;
   clearMirrorsAndSpeedtest: () => void;
   clearDiskBenchmark: (diskId: string) => void;
+  setToGoSpeedOverride: (diskId: string, allow: boolean) => void;
   relocalizeSeededFlatpaks: (lang: UiLang) => void;
   registerFlatpakCards: (cards: FlathubAppCard[]) => void;
 
@@ -121,6 +123,7 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
   includeFixedUsb: false,
   usbDisks: [],
   usbBenchmarks: {},
+  togoSpeedOverrideByDisk: {},
   benchmarkingDiskId: null,
   benchmarkError: null,
 
@@ -168,11 +171,22 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
 
   clearDiskBenchmark: (diskId) =>
     set((prev) => {
-      if (!(diskId in prev.usbBenchmarks)) return prev;
-      const copy = { ...prev.usbBenchmarks };
-      delete copy[diskId];
-      return { usbBenchmarks: copy };
+      const nextBench = { ...prev.usbBenchmarks };
+      const nextOv = { ...prev.togoSpeedOverrideByDisk };
+      const changed = diskId in nextBench || diskId in nextOv;
+      if (!changed) return prev;
+      delete nextBench[diskId];
+      delete nextOv[diskId];
+      return { usbBenchmarks: nextBench, togoSpeedOverrideByDisk: nextOv };
     }),
+
+  setToGoSpeedOverride: (diskId, allow) =>
+    set((prev) => ({
+      togoSpeedOverrideByDisk: {
+        ...prev.togoSpeedOverrideByDisk,
+        [diskId]: allow,
+      },
+    })),
 
   relocalizeSeededFlatpaks: (lang) =>
     set((prev) => {
@@ -267,9 +281,14 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
         expected_disk_size: disk?.size_bytes ?? null,
         expected_disk_serial: disk?.serial ?? null,
       });
-      set((prev) => ({
-        usbBenchmarks: { ...prev.usbBenchmarks, [diskId]: report },
-      }));
+      set((prev) => {
+        const nextOv = { ...prev.togoSpeedOverrideByDisk };
+        delete nextOv[diskId];
+        return {
+          usbBenchmarks: { ...prev.usbBenchmarks, [diskId]: report },
+          togoSpeedOverrideByDisk: nextOv,
+        };
+      });
       return report;
     } catch (err: unknown) {
       set({

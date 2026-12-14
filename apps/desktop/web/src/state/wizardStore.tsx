@@ -81,6 +81,9 @@ export function useIntentConfig() {
 
   const usbDisks = useHardwareStore((s) => s.usbDisks);
   const usbBenchmarks = useHardwareStore((s) => s.usbBenchmarks);
+  const togoSpeedOverrideByDisk = useHardwareStore(
+    (s) => s.togoSpeedOverrideByDisk,
+  );
   const isoInspection = useHardwareStore((s) => s.isoInspection);
   const skipLocalChecksum = useHardwareStore((s) => s.skipLocalChecksum);
 
@@ -138,6 +141,7 @@ export function useIntentConfig() {
         outputPath,
         usbDisks,
         usbBenchmarks,
+        togoSpeedOverrideByDisk,
         isoInspection,
         skipLocalChecksum,
         copyIsoToVentoy: intent.copyIsoToVentoy,
@@ -159,6 +163,7 @@ export function useIntentConfig() {
         noProxyInvalid: v.noProxyInvalid,
         sshKeyInvalid: t.accountExtras.sshKeyInvalid,
         dotfilesInvalid: t.step1.dotfilesInvalid,
+        displayNamePending: rm.displayNamePending,
         passwordPending: rm.passwordPending,
         usbTargetMissing: rm.usbTargetMissing,
         outputPathMissing: rm.outputPathMissing,
@@ -220,6 +225,7 @@ export function useIntentConfig() {
     t.flashExtras.readinessMsgs,
     t.step1.dotfilesInvalid,
     t.step2.validation,
+    togoSpeedOverrideByDisk,
     usbBenchmarks,
     usbDisks,
   ]);
@@ -466,6 +472,8 @@ export function useDiagnostics() {
     usbDisks: hw.usbDisks,
     refreshUsbDisks,
     usbBenchmarks: hw.usbBenchmarks,
+    togoSpeedOverrideByDisk: hw.togoSpeedOverrideByDisk,
+    setToGoSpeedOverride: hw.setToGoSpeedOverride,
     benchmarkingDiskId: hw.benchmarkingDiskId,
     benchmarkError: hw.benchmarkError,
     runUsbBenchmark,
@@ -576,6 +584,10 @@ export function useBuildPipeline() {
             materialized.output.mode === "ventoy_bundle"
               ? intentState.replaceVentoyTemplates
               : false,
+          allow_slow_togo_override:
+            materialized.output.mode === "linux_to_go" &&
+            selectedDisk !== undefined &&
+            Boolean(hw.togoSpeedOverrideByDisk[selectedDisk.disk_id]),
         },
         () => {
           void useHardwareStore.getState().refreshIsoCache();

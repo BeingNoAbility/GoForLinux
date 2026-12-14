@@ -570,9 +570,13 @@ version = 1.4
             ),
         ]);
         let arch_gz = gzip_bytes(&raw_summary);
+        // Per OSTree / Flatpak `summary.idx` spec, `summaries/<digest>.gz` is addressed by the
+        // SHA-256 of the *decompressed* GVariant sub-summary, not the compressed `.gz` bytes!
+        let arch_raw_arr: [u8; 32] = Sha256::digest(&raw_summary).into();
         let arch_gz_arr: [u8; 32] = Sha256::digest(&arch_gz).into();
-        let arch_gz_sha = hex::encode(arch_gz_arr);
-        let summary_idx = build_summary_idx_for_x86_64(&arch_gz_arr);
+        assert_ne!(arch_raw_arr, arch_gz_arr);
+        let arch_raw_sha = hex::encode(arch_raw_arr);
+        let summary_idx = build_summary_idx_for_x86_64(&arch_raw_arr);
 
         let part0 = b"DELTA_PART_0_COMPRESSED_DATA_STREAM".to_vec();
         let part0_sha: [u8; 32] = Sha256::digest(&part0).into();
@@ -605,7 +609,7 @@ version = 1.4
                 Route::ok(b"FAKE_GPG_SIG".to_vec()),
             ),
             (
-                format!("/flathub/summaries/{arch_gz_sha}.gz"),
+                format!("/flathub/summaries/{arch_raw_sha}.gz"),
                 Route::ok(arch_gz),
             ),
             (
@@ -824,9 +828,9 @@ version = 1.4
 
         let raw_summary = build_synthetic_arch_summary(&[(evil_ref, [0xAA; 32], None)]);
         let gz_summary = gzip_bytes(&raw_summary);
-        let gz_digest_bytes: [u8; 32] = Sha256::digest(&gz_summary).into();
-        let gz_sha_hex = hex::encode(gz_digest_bytes);
-        let summary_idx = build_summary_idx_for_x86_64(&gz_digest_bytes);
+        let raw_digest_bytes: [u8; 32] = Sha256::digest(&raw_summary).into();
+        let raw_sha_hex = hex::encode(raw_digest_bytes);
+        let summary_idx = build_summary_idx_for_x86_64(&raw_digest_bytes);
 
         let routes: Vec<(String, Route)> = vec![
             ("/flathub/summary.idx".into(), Route::ok(summary_idx)),
@@ -835,7 +839,7 @@ version = 1.4
                 Route::ok(b"FAKE_SIG".to_vec()),
             ),
             (
-                format!("/flathub/summaries/{gz_sha_hex}.gz"),
+                format!("/flathub/summaries/{raw_sha_hex}.gz"),
                 Route::ok(gz_summary),
             ),
         ];
@@ -991,5 +995,102 @@ version = 1.4
                 "clear_offline_cache_dir must never traverse symlinks outside cache_root"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn gzip_decompressed_verify_handles_real_spec_cache_reuse_tampering_and_bombs() {
+        let raw = b"OSTREE_DECOMPRESSED_ARCH_SUMMARY_REAL_SPEC_PAYLOAD_0123456789".repeat(64);
+        let raw_sha = hex::encode(Sha256::digest(&raw));
+        let gz = gzip_bytes(&raw);
+        let gz_sha = hex::encode(Sha256::digest(&gz));
+        assert_ne!(raw_sha, gz_sha);
+
+        let mut tampered_gz = gz.clone();
+        let mid = tampered_gz.len() / 2;
+        tampered_gz[mid] ^= 0xFF;
+
+        let wrong_raw_gz = gzip_bytes(b"DIFFERENT_DECOMPRESSED_CONTENT");
+        let bomb_gz = gzip_bytes(&vec![b'A'; 4096]);
+
+        let srv = MockServer::start([
+            ("/bad/corrupt.gz", Route::ok(tampered_gz)),
+            ("/bad/wrong.gz", Route::ok(wrong_raw_gz)),
+            ("/good/sub.gz", Route::ok(gz.clone())),
+            ("/bomb/sub.gz", Route::ok(bomb_gz)),
+        ])
+        .await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join(format!("{raw_sha}.gz"));
+
+        // 1. Falls back past corrupt + wrong-content mirrors and succeeds on valid `.gz`,
+        //    preserving the compressed `.gz` bytes on disk while returning the decompressed SHA-256.
+        let (verified_sha, disk_len) = download_verified_file(
+            &reqwest::Client::new(),
+            &[
+                srv.url("/bad/corrupt.gz"),
+                srv.url("/bad/wrong.gz"),
+                srv.url("/good/sub.gz"),
+            ],
+            &dest,
+            VerifyMode::GzipDecompressedSha256 {
+                expected: &raw_sha,
+                max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+            },
+            CacheFreshness::ContentAddressed,
+            None,
+            MAX_ARCH_SUMMARY_BYTES as u64,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(verified_sha, raw_sha);
+        assert_eq!(disk_len, gz.len() as u64);
+        assert_eq!(std::fs::read(&dest).unwrap(), gz);
+        assert_eq!(srv.hits("/good/sub.gz"), 1);
+
+        // 2. Subsequent call hits content-addressed cache without another HTTP request.
+        let (cached_sha, cached_len) = download_verified_file(
+            &reqwest::Client::new(),
+            &[srv.url("/good/sub.gz")],
+            &dest,
+            VerifyMode::GzipDecompressedSha256 {
+                expected: &raw_sha,
+                max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+            },
+            CacheFreshness::ContentAddressed,
+            None,
+            MAX_ARCH_SUMMARY_BYTES as u64,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached_sha, raw_sha);
+        assert_eq!(cached_len, gz.len() as u64);
+        assert_eq!(srv.hits("/good/sub.gz"), 1);
+
+        // 3. Rejects gzip bomb exceeding `max_uncompressed`.
+        let bomb_dest = tmp.path().join("bomb.gz");
+        let bomb_sha = hex::encode(Sha256::digest(vec![b'A'; 4096]));
+        let bomb_err = download_verified_file(
+            &reqwest::Client::new(),
+            &[srv.url("/bomb/sub.gz")],
+            &bomb_dest,
+            VerifyMode::GzipDecompressedSha256 {
+                expected: &bomb_sha,
+                max_uncompressed: 1024,
+            },
+            CacheFreshness::ContentAddressed,
+            None,
+            MAX_ARCH_SUMMARY_BYTES as u64,
+            None,
+            |_, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(bomb_err.to_string().contains("safety cap"), "{bomb_err}");
+        assert!(!bomb_dest.exists());
     }
 }

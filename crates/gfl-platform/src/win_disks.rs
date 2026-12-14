@@ -280,6 +280,29 @@ fn read_u32_ne(buf: &[u8], offset: usize) -> u32 {
         .unwrap_or(0)
 }
 
+/// Query `IOCTL_STORAGE_GET_HOTPLUG_INFO` (`0x002D0C14`, `FILE_ANY_ACCESS`) to identify external
+/// hot-pluggable PCIe/Thunderbolt/USB4 NVMe enclosures on Windows.
+fn query_device_hotplug_info(handle: HANDLE) -> Option<bool> {
+    const IOCTL_STORAGE_GET_HOTPLUG_INFO: u32 = 0x002D_0C14;
+    // `STORAGE_HOTPLUG_INFO`: `Size: u32` (0..4), `MediaRemovable: u8` (4),
+    // `MediaHotplug: u8` (5), `DeviceHotplug: u8` (6), `WriteCacheEnableOverride: u8` (7).
+    let mut out = [0u8; 8];
+    let mut returned = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_GET_HOTPLUG_INFO,
+            std::ptr::null(),
+            0,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &raw mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && returned >= 7).then(|| out[6] != 0)
+}
+
 /// Query `StorageDeviceSeekPenaltyProperty` (`PropertyId = 7`) to check whether the device incurs
 /// mechanical rotational seek penalty (`Some(true)` = HDD, `Some(false)` = flash/SSD).
 fn query_incurs_seek_penalty(handle: HANDLE) -> Option<bool> {
@@ -401,10 +424,17 @@ fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Op
 
     let size_bytes = query_disk_size_bytes(handle);
 
+    let is_system_disk = sys_disks.contains(&num);
     let bus = match raw_bus {
         x if x == BusTypeUsb => StorageBus::Usb,
         x if x == BusTypeSata => StorageBus::Sata,
-        x if x == BusTypeNvme => StorageBus::Nvme,
+        x if x == BusTypeNvme => {
+            if !is_system_disk && query_device_hotplug_info(handle) == Some(true) {
+                StorageBus::Thunderbolt
+            } else {
+                StorageBus::Nvme
+            }
+        }
         x if x == BusTypeScsi => StorageBus::Scsi,
         x if x == BusTypeVirtual => StorageBus::Virtual,
         x => StorageBus::Other(x as u32),
@@ -418,13 +448,18 @@ fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Op
         (None, None) => format!("USB Drive #{num}"),
     };
     let serial = cstr_at(valid_buf, serial_off);
-    let model_up = model.to_ascii_uppercase();
-    let model_hints_ssd = model_up.contains("SSD") || model_up.contains("NVME");
-    let is_ssd_like = match query_incurs_seek_penalty(handle) {
-        Some(true) => Some(false),
-        Some(false) if !removable || model_hints_ssd => Some(true),
-        _ if model_hints_ssd || !removable => Some(true),
-        _ => Some(false),
+    let model_hints_ssd = crate::model_hints_external_ssd(&model);
+    let is_ssd_like = if bus == StorageBus::Thunderbolt {
+        Some(true)
+    } else {
+        match query_incurs_seek_penalty(handle) {
+            Some(true) if !model_hints_ssd => Some(false),
+            Some(false) if !removable || model_hints_ssd || size_bytes >= 120_000_000_000 => {
+                Some(true)
+            }
+            _ if model_hints_ssd || !removable => Some(true),
+            _ => Some(false),
+        }
     };
 
     Some(PhysicalDisk {
@@ -435,7 +470,7 @@ fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Op
         size_bytes,
         bus,
         removable,
-        is_system_disk: sys_disks.contains(&num),
+        is_system_disk,
         is_ssd_like,
         volumes: Vec::new(),
     })
@@ -1261,10 +1296,27 @@ impl DiskService for WindowsDiskService {
         check_disk_safety(&disk, allow_fixed_usb)?;
         verify_disk_identity(&disk, expected_size, expected_serial)?;
 
-        // Safe non-destructive path: if any partition of this drive is currently mounted with a
-        // drive letter (`E:\`), benchmark inside a hidden temporary file on that volume and
-        // delete it immediately without ever touching raw partition sectors.
-        for (mount_root, _) in find_mounted_volumes_for_disk(num) {
+        // Safe non-destructive path: prefer the mounted writable volume with the largest free
+        // space (skipping tiny EFI/recovery volumes) and benchmark inside a hidden temp file.
+        let mut mounts: Vec<(PathBuf, u64)> = find_mounted_volumes_for_disk(num)
+            .into_iter()
+            .filter_map(|(mount_root, _)| {
+                let root_w = wide_nul(&mount_root.to_string_lossy());
+                let mut free_avail = 0u64;
+                let mut total_bytes = 0u64;
+                let ok = unsafe {
+                    GetDiskFreeSpaceExW(
+                        root_w.as_ptr(),
+                        &raw mut free_avail,
+                        &raw mut total_bytes,
+                        std::ptr::null_mut(),
+                    )
+                };
+                (ok != 0 && free_avail >= 8 * 1024 * 1024).then_some((mount_root, free_avail))
+            })
+            .collect();
+        mounts.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
+        for (mount_root, _) in mounts {
             if let Ok(rep) =
                 benchmark_4k_in_mounted_dir(&mount_root, &disk, DEFAULT_TOGO_BENCHMARK_BUDGET)
             {
