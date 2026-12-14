@@ -1,12 +1,13 @@
 //! Ventoy multi-ISO bundle export, recipe inspection, removal, and ISO discovery helpers.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use gfl_platform::DiskService;
+use gfl_platform::{DiskService, MountedVentoyVolume};
 use gfl_schema::GeneratedPayload;
 use gfl_usb::{
     VentoyInstalledRecipe, export_offline_cache_to_ventoy, export_ventoy_bundle_with_mode,
-    inspect_ventoy_recipes, remove_ventoy_recipe,
+    inspect_ventoy_recipes, list_ventoy_templates_for_images, remove_ventoy_recipe,
+    scan_ventoy_dir_isos,
 };
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,67 @@ pub fn list_ventoy_recipes(dir: &Path) -> Result<Vec<VentoyInstalledRecipe>, Eng
 
 pub fn delete_ventoy_recipe(dir: &Path, template: &str) -> Result<bool, EngineError> {
     Ok(remove_ventoy_recipe(dir, template)?)
+}
+
+/// Candidate Ventoy target volume with matching distro ISOs and already-registered recipes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VentoyTargetCandidate {
+    pub root_path: String,
+    pub volume_label: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+    pub matching_isos: Vec<String>,
+    pub existing_templates: Vec<String>,
+}
+
+/// Discover mounted Ventoy volumes (plus an optional user-picked directory) and inspect matching
+/// ISOs & existing auto-install templates for `distro_id`.
+pub fn scan_ventoy_targets_for_distro(
+    svc: &dyn DiskService,
+    distro_id: &str,
+    expected_iso_filename: &str,
+    custom_dir: Option<&str>,
+) -> Vec<VentoyTargetCandidate> {
+    let mut volumes = svc.list_ventoy_volumes();
+    if let Some(raw_custom) = custom_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let custom_path = PathBuf::from(raw_custom);
+        if custom_path.is_dir()
+            && !volumes.iter().any(|v| {
+                v.root_path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(raw_custom)
+            })
+        {
+            volumes.push(MountedVentoyVolume {
+                root_path: custom_path,
+                volume_label: "Ventoy".into(),
+                free_bytes: 0,
+                total_bytes: 0,
+            });
+        }
+    }
+    volumes
+        .into_iter()
+        .map(|vol| {
+            let matching_isos =
+                scan_ventoy_dir_isos(&vol.root_path, distro_id, expected_iso_filename);
+            let mut probe_imgs = matching_isos.clone();
+            if !expected_iso_filename.is_empty() {
+                probe_imgs.push(format!("/{expected_iso_filename}"));
+                probe_imgs.push(format!("/ISO/{expected_iso_filename}"));
+            }
+            let existing_templates =
+                list_ventoy_templates_for_images(&vol.root_path, distro_id, &probe_imgs);
+            VentoyTargetCandidate {
+                root_path: vol.root_path.to_string_lossy().into_owned(),
+                volume_label: vol.volume_label,
+                free_bytes: vol.free_bytes,
+                total_bytes: vol.total_bytes,
+                matching_isos,
+                existing_templates,
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

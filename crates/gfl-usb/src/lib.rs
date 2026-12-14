@@ -39,6 +39,8 @@ pub mod verify;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gfl_adapter::grub::{extract_prefix_dir, parse_original, render_grub_cfg};
 use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
@@ -56,7 +58,9 @@ pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
 pub use iso9660::{ISO_SECTOR, ISO9660_MAX_EXTENT_BYTES, Iso9660Builder};
 pub use offline_stage::offline_cache_partition_bytes;
-pub use restore::{MAX_RESTORE_FAT32_BYTES, RestoreReport, restore_usb_device};
+pub use restore::{
+    MAX_RESTORE_FAT32_BYTES, RestoreReport, restore_usb_device, restore_usb_device_cancellable,
+};
 pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 pub use togo::{
     LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, TOGO_ROOT_LABEL, TOGO_SEED_BYTES, TOGO_SEED_LABEL,
@@ -64,8 +68,8 @@ pub use togo::{
     verify_linux_togo_device, write_linux_togo_device, write_linux_togo_from_reader,
 };
 pub use verify::{
-    FlashDigestManifest, UsbVerifyReport, sha256_reader_with_progress, verify_usb_image,
-    verify_usb_image_aligned,
+    FlashDigestManifest, UsbVerifyReport, sha256_reader_with_progress,
+    sha256_reader_with_progress_cancellable, verify_usb_image, verify_usb_image_aligned,
 };
 
 pub(crate) use offline_stage::{
@@ -109,6 +113,8 @@ pub struct UsbWriteOptions {
     /// Optional host directory containing pre-downloaded direct `.deb`/`.rpm` installers and
     /// `.ostree/repo` Flatpak static deltas to write into a dedicated `GFLCACHE` FAT32 partition.
     pub offline_cache_dir: Option<PathBuf>,
+    /// Optional cooperative cancellation flag polled on every sector-aligned device I/O boundary.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Error)]
@@ -121,6 +127,61 @@ pub enum UsbError {
     Layout(String),
     #[error("unsafe path in payload: {0}")]
     UnsafePath(String),
+    #[error("USB write cancelled by user")]
+    Cancelled,
+}
+
+pub(crate) struct CancellableDevice<D> {
+    pub(crate) inner: D,
+    pub(crate) cancel: Option<Arc<AtomicBool>>,
+}
+
+impl<D> CancellableDevice<D> {
+    fn check(&self) -> std::io::Result<()> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            // NEVER use `ErrorKind::Interrupted` here: Rust's `write_all` / `read_exact` /
+            // `io::copy` silently retry `Interrupted` in an infinite loop!
+            return Err(std::io::Error::other("USB write cancelled by user"));
+        }
+        Ok(())
+    }
+}
+
+impl<D: Read> Read for CancellableDevice<D> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<D: Write> Write for CancellableDevice<D> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.check()?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.check()?;
+        self.inner.flush()
+    }
+}
+
+impl<D: Seek> Seek for CancellableDevice<D> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.check()?;
+        self.inner.seek(pos)
+    }
+}
+
+fn map_cancelled_err(err: UsbError, cancel: Option<&Arc<AtomicBool>>) -> UsbError {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return UsbError::Cancelled;
+    }
+    err
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -970,6 +1031,7 @@ pub fn write_usb_device<D: Read + Write + Seek>(
             force_layout: None,
             iso9660_max_extent_bytes: None,
             offline_cache_dir: None,
+            cancel: None,
         },
         progress,
     )
@@ -986,6 +1048,38 @@ pub fn write_usb_device_with_options<D: Read + Write + Seek>(
     options: UsbWriteOptions,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<WriteReport, UsbError> {
+    let cancel = options.cancel.clone();
+    write_usb_device_with_options_inner(
+        CancellableDevice {
+            inner: dev,
+            cancel: cancel.clone(),
+        },
+        device_bytes,
+        sector_align,
+        iso_path,
+        payload,
+        options,
+        progress,
+    )
+    .map_err(|e| map_cancelled_err(e, cancel.as_ref()))
+}
+
+fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
+    dev: D,
+    device_bytes: u64,
+    sector_align: usize,
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    options: UsbWriteOptions,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<WriteReport, UsbError> {
+    if options
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Relaxed))
+    {
+        return Err(UsbError::Cancelled);
+    }
     let align = sector_align.max(512);
     if !align.is_power_of_two() {
         return Err(UsbError::Io(std::io::Error::new(
@@ -1271,6 +1365,25 @@ pub fn build_virtual_usb_with_cache(
     offline_cache_dir: Option<&Path>,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<WriteReport, UsbError> {
+    build_virtual_usb_with_cache_cancellable(
+        iso_path,
+        payload,
+        out_img,
+        offline_cache_dir,
+        None,
+        progress,
+    )
+}
+
+/// Same as [`build_virtual_usb_with_cache`] with cooperative cancellation checked at every device I/O boundary.
+pub fn build_virtual_usb_with_cache_cancellable(
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    out_img: &Path,
+    offline_cache_dir: Option<&Path>,
+    cancel: Option<Arc<AtomicBool>>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<WriteReport, UsbError> {
     let (analysis, entries) = analyze(iso_path)?;
     let layout = select_usb_layout(&analysis)?;
     let _ = preflight_analyzed(&analysis, &entries, iso_path, payload, None, Some(layout))?;
@@ -1313,6 +1426,7 @@ pub fn build_virtual_usb_with_cache(
             force_layout: None,
             iso9660_max_extent_bytes: None,
             offline_cache_dir: offline_cache_dir.map(Path::to_path_buf),
+            cancel,
         },
         progress,
     )?;
@@ -1984,6 +2098,7 @@ pub(crate) mod tests {
                 force_layout: Some(UsbLayout::DualEspIso9660),
                 iso9660_max_extent_bytes: None,
                 offline_cache_dir: Some(cache_dir),
+                cancel: None,
             },
             &mut |_| {},
         )
@@ -2012,5 +2127,114 @@ pub(crate) mod tests {
         assert_eq!(verify_rep.layout, UsbLayout::DualEspIso9660);
         assert!(verify_rep.has_offline_cache);
         assert!(verify_rep.verified_files_count >= 5);
+    }
+
+    #[test]
+    fn write_usb_device_aborts_immediately_when_cancel_flips_mid_write() {
+        use hadris_iso::read::PathSeparator;
+        use hadris_iso::write::options::{CreationFeatures, IsoFormatOptions};
+        use hadris_iso::write::{File as IsoFile, InputFiles, IsoImageWriter};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let iso_p = tmp.path().join("cancel-test.iso");
+        let files = vec![
+            IsoFile::Directory {
+                name: Arc::new("EFI".into()),
+                children: vec![IsoFile::Directory {
+                    name: Arc::new("BOOT".into()),
+                    children: vec![IsoFile::File {
+                        name: Arc::new("BOOTX64.EFI".into()),
+                        contents: b"MZ\x90\x00FAKE_UEFI".to_vec(),
+                    }],
+                }],
+            },
+            IsoFile::Directory {
+                name: Arc::new("boot".into()),
+                children: vec![IsoFile::Directory {
+                    name: Arc::new("grub".into()),
+                    children: vec![IsoFile::File {
+                        name: Arc::new("grub.cfg".into()),
+                        contents: b"menuentry \"Ubuntu\" { linux /casper/vmlinuz }\n".to_vec(),
+                    }],
+                }],
+            },
+            IsoFile::Directory {
+                name: Arc::new("casper".into()),
+                children: vec![
+                    IsoFile::File {
+                        name: Arc::new("vmlinuz".into()),
+                        contents: b"FAKE_KERNEL_BYTES".to_vec(),
+                    },
+                    IsoFile::File {
+                        name: Arc::new("initrd".into()),
+                        contents: b"FAKE_INITRD_BYTES".to_vec(),
+                    },
+                ],
+            },
+        ];
+        let mut iso_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&iso_p)
+            .unwrap();
+        IsoImageWriter::create(
+            &mut iso_f,
+            InputFiles {
+                path_separator: PathSeparator::ForwardSlash,
+                files,
+            },
+            IsoFormatOptions {
+                volume_name: "CANCEL_ISO".into(),
+                system_id: None,
+                volume_set_id: None,
+                publisher_id: None,
+                preparer_id: None,
+                application_id: None,
+                sector_size: 2048,
+                path_separator: PathSeparator::ForwardSlash,
+                features: CreationFeatures::extensions(),
+                strict_charset: false,
+            },
+        )
+        .unwrap();
+        drop(iso_f);
+
+        let img_size = 160 * 1024 * 1024u64;
+        let out_img = tmp.path().join("cancel-usb.img");
+        let out_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&out_img)
+            .unwrap();
+        out_f.set_len(img_size).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = Arc::clone(&cancel);
+        let err = write_usb_device_with_options(
+            &out_f,
+            img_size,
+            512,
+            &iso_p,
+            &dummy_payload(),
+            UsbWriteOptions {
+                max_single_fat32_bytes: None,
+                force_layout: Some(UsbLayout::SingleFat32),
+                iso9660_max_extent_bytes: None,
+                offline_cache_dir: None,
+                cancel: Some(cancel),
+            },
+            &mut |_wp| {
+                cancel_cb.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, UsbError::Cancelled),
+            "expected UsbError::Cancelled, got {err:?}"
+        );
     }
 }

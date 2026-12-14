@@ -1,5 +1,6 @@
 import type { Dictionary } from "../../i18n/en";
 import type { AdvisoryCode, PipelineEvent, UsbLayout } from "../../types/gfl";
+import { Disclosure } from "../ui/Disclosure";
 
 export const FOUR_GIB = 4 * 1024 * 1024 * 1024;
 
@@ -80,8 +81,7 @@ export function summarizeEvent(
       };
     }
     case "downloading_offline_packages": {
-      const ratio =
-        ev.item_total > 0 ? ev.item_index / ev.item_total : 0.5;
+      const ratio = ev.item_total > 0 ? ev.item_index / ev.item_total : 0.5;
       return {
         label: `${p.downloadingOfflinePackages}: ${ev.label} (${ev.item_index}/${Math.max(1, ev.item_total)})`,
         pct: Math.min(75, Math.round(ratio * 12) + 63),
@@ -160,39 +160,74 @@ export function UsbPartitionTopologyBlueprint({
     Math.max(20, Math.round((isoBytes / Math.max(diskBytes, isoBytes)) * 100)),
   );
 
-  return (
-    <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-2">
-      <div className="flex items-center justify-between gap-2 text-[11px]">
-        <span className="text-zinc-300 font-medium">
-          {t.flashExtras.topologyTitle}
-        </span>
-        <span className="font-mono text-emerald-300">
-          {layout === "dual_esp_iso9660"
-            ? bundleOffline
-              ? "GPT · ESP + ISO9660 + GFLCACHE"
-              : "GPT · Dual ESP + ISO9660"
-            : bundleOffline
-              ? "GPT · UEFI FAT32 + GFLCACHE"
-              : "GPT · Single FAT32"}
-        </span>
-      </div>
+  const legendItems =
+    layout === "dual_esp_iso9660"
+      ? [
+          {
+            label: t.v05.flash.topologyLegendEsp,
+            swatch: "bg-emerald-500/40 border-emerald-400/70",
+          },
+          {
+            label: `${t.v05.flash.topologyLegendIso} (${formatSize(isoBytes)})`,
+            swatch: "bg-zinc-600 border-zinc-400/60",
+          },
+          ...(bundleOffline
+            ? [
+                {
+                  label: t.v05.flash.topologyLegendCache,
+                  swatch: "bg-sky-500/35 border-sky-400/65",
+                },
+              ]
+            : []),
+          {
+            label: t.v05.flash.topologyLegendFree,
+            swatch: "bg-transparent border-dashed border-border-control",
+          },
+        ]
+      : [
+          {
+            label: `${t.v05.flash.topologyLegendSingle} (${formatSize(isoBytes)})`,
+            swatch: "bg-emerald-500/40 border-emerald-400/70",
+          },
+          ...(bundleOffline
+            ? [
+                {
+                  label: t.v05.flash.topologyLegendCache,
+                  swatch: "bg-sky-500/35 border-sky-400/65",
+                },
+              ]
+            : []),
+          {
+            label: t.v05.flash.topologyLegendFree,
+            swatch: "bg-transparent border-dashed border-border-control",
+          },
+        ];
 
-      <div className="h-6 w-full rounded overflow-hidden flex gap-0.5 bg-surface-1 p-0.5 border border-white/[0.07] text-[10px] font-mono">
+  return (
+    <Disclosure
+      title={t.v05.flash.topologyToggleTitle}
+      summary={
+        layout === "dual_esp_iso9660"
+          ? t.step4.layoutDualEsp
+          : t.step4.layoutSingleFat32
+      }
+      className="bg-surface-2"
+    >
+      <div
+        aria-label={t.flashExtras.topologyTitle}
+        className="h-4 w-full rounded overflow-hidden flex gap-0.5 bg-surface-well p-0.5 border border-border-subtle"
+      >
         {layout === "dual_esp_iso9660" ? (
           <>
             <div
               title={t.flashExtras.topologyEsp}
-              className="w-[16%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-500/45 flex items-center justify-center text-emerald-200 truncate px-1"
-            >
-              ESP FAT32
-            </div>
+              className="w-[16%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-400/60"
+            />
             <div
               style={{ width: `${Math.min(bundleOffline ? 46 : 56, isoPct)}%` }}
               title={`${t.flashExtras.topologyIso} (${formatSize(isoBytes)})`}
-              className="shrink-0 rounded-[2px] bg-zinc-800 border border-white/[0.15] flex items-center justify-center text-zinc-200 truncate px-1.5 tabular-nums"
-            >
-              ISO9660 · {formatSize(isoBytes)}
-            </div>
+              className="shrink-0 rounded-[2px] bg-zinc-600/80 border border-zinc-400/50"
+            />
           </>
         ) : (
           <div
@@ -200,27 +235,33 @@ export function UsbPartitionTopologyBlueprint({
               width: `${Math.min(bundleOffline ? 54 : 72, isoPct + 10)}%`,
             }}
             title={t.flashExtras.topologySingle}
-            className="shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-500/45 flex items-center justify-center text-emerald-200 truncate px-1.5 tabular-nums"
-          >
-            UEFI FAT32 · {formatSize(isoBytes)}
-          </div>
+            className="shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-400/60"
+          />
         )}
         {bundleOffline && (
           <div
             title={t.flashExtras.topologyCache}
-            className="w-[20%] shrink-0 rounded-[2px] bg-emerald-500/20 border border-emerald-400/45 flex items-center justify-center text-emerald-200 truncate px-1"
-          >
-            GFLCACHE
-          </div>
+            className="w-[20%] shrink-0 rounded-[2px] bg-sky-500/35 border border-sky-400/60"
+          />
         )}
         <div
           title={t.flashExtras.topologyFree}
-          className="flex-1 rounded-[2px] border border-dashed border-white/[0.1] flex items-center justify-center text-zinc-500 truncate px-1.5"
-        >
-          {t.flashExtras.topologyFree}
-        </div>
+          className="flex-1 rounded-[2px] border border-dashed border-border-control"
+        />
       </div>
-    </div>
+
+      <div className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-[11.5px] text-fg-secondary">
+        {legendItems.map((item) => (
+          <span key={item.label} className="inline-flex items-center gap-1.5">
+            <span
+              aria-hidden="true"
+              className={`w-2.5 h-2.5 rounded-[2px] border shrink-0 ${item.swatch}`}
+            />
+            <span>{item.label}</span>
+          </span>
+        ))}
+      </div>
+    </Disclosure>
   );
 }
 
@@ -233,47 +274,70 @@ export function LinuxToGoPartitionTopologyBlueprint({
   bundleOffline: boolean;
   t: Dictionary;
 }) {
-  return (
-    <div className="rounded-md bg-surface-3 border border-emerald-500/25 p-2.5 space-y-2">
-      <div className="flex items-center justify-between gap-2 text-[11px]">
-        <span className="text-zinc-200 font-medium">
-          {t.flashExtras.linuxToGo.topologyTitle}
-        </span>
-        <span className="font-mono text-emerald-300">
-          {bundleOffline
-            ? "GPT · BOOTX64 + Btrfs zstd:1 + GFLCACHE + GFLSEED"
-            : "GPT · BOOTX64 + Btrfs zstd:1 + GFLSEED"}
-        </span>
-      </div>
+  const legendItems = [
+    {
+      label: t.v05.flash.topologyLegendEsp,
+      swatch: "bg-emerald-500/40 border-emerald-400/70",
+    },
+    {
+      label: `${t.v05.flash.topologyLegendTogoRoot} (${formatSize(diskBytes)})`,
+      swatch: "bg-emerald-400/25 border-emerald-400/60",
+    },
+    ...(bundleOffline
+      ? [
+          {
+            label: t.v05.flash.topologyLegendCache,
+            swatch: "bg-sky-500/35 border-sky-400/65",
+          },
+        ]
+      : []),
+    {
+      label: t.v05.flash.topologyLegendTogoSeed,
+      swatch: "bg-amber-500/35 border-amber-400/65",
+    },
+  ];
 
-      <div className="h-6 w-full rounded overflow-hidden flex gap-0.5 bg-surface-1 p-0.5 border border-white/[0.07] text-[10px] font-mono">
+  return (
+    <Disclosure
+      title={t.v05.flash.topologyToggleTitle}
+      summary={t.flashExtras.linuxToGo.topologyTitle}
+      className="bg-surface-2"
+    >
+      <div
+        aria-label={t.flashExtras.linuxToGo.topologyTitle}
+        className="h-4 w-full rounded overflow-hidden flex gap-0.5 bg-surface-well p-0.5 border border-border-subtle"
+      >
         <div
           title={t.flashExtras.linuxToGo.topologyEfi}
-          className="w-[15%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-500/45 flex items-center justify-center text-emerald-200 truncate px-1"
-        >
-          {t.flashExtras.linuxToGo.topologyEfi}
-        </div>
+          className="w-[15%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-400/60"
+        />
         <div
           title={`${t.flashExtras.linuxToGo.topologyRoot} (${formatSize(diskBytes)})`}
-          className="flex-1 rounded-[2px] bg-emerald-500/15 border border-emerald-400/45 flex items-center justify-center text-emerald-100 truncate px-1.5"
-        >
-          {t.flashExtras.linuxToGo.topologyRoot} · {formatSize(diskBytes)}
-        </div>
+          className="flex-1 rounded-[2px] bg-emerald-500/25 border border-emerald-400/55"
+        />
         {bundleOffline && (
           <div
             title={t.flashExtras.topologyCache}
-            className="w-[17%] shrink-0 rounded-[2px] bg-emerald-500/25 border border-emerald-400/45 flex items-center justify-center text-emerald-200 truncate px-1"
-          >
-            GFLCACHE
-          </div>
+            className="w-[18%] shrink-0 rounded-[2px] bg-sky-500/35 border border-sky-400/60"
+          />
         )}
         <div
           title={t.flashExtras.linuxToGo.topologySeed}
-          className="w-[14%] shrink-0 rounded-[2px] bg-amber-500/15 border border-amber-400/40 flex items-center justify-center text-amber-200 truncate px-1"
-        >
-          {t.flashExtras.linuxToGo.topologySeed}
-        </div>
+          className="w-[14%] shrink-0 rounded-[2px] bg-amber-500/30 border border-amber-400/60"
+        />
       </div>
-    </div>
+
+      <div className="flex flex-wrap gap-x-3.5 gap-y-1.5 text-[11.5px] text-fg-secondary">
+        {legendItems.map((item) => (
+          <span key={item.label} className="inline-flex items-center gap-1.5">
+            <span
+              aria-hidden="true"
+              className={`w-2.5 h-2.5 rounded-[2px] border shrink-0 ${item.swatch}`}
+            />
+            <span>{item.label}</span>
+          </span>
+        ))}
+      </div>
+    </Disclosure>
   );
 }

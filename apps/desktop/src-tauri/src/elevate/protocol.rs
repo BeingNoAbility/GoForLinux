@@ -29,6 +29,21 @@ pub struct ClientHello {
     pub token: String,
 }
 
+/// Parent-to-helper out-of-band control frame sent over the duplex IPC channel so cancellation
+/// works deterministically across privilege boundaries (Windows UAC UIPI, Linux pkexec, macOS osascript).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum HelperControlCmd {
+    Cancel { token: String },
+}
+
+pub fn verify_cancel_control_line(line: &str, expected_token: &str) -> bool {
+    match serde_json::from_str::<HelperControlCmd>(line.trim_end_matches(['\r', '\n'])) {
+        Ok(HelperControlCmd::Cancel { token }) => token == expected_token,
+        Err(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlashUsbJob {
     pub disk_id: String,

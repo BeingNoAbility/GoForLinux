@@ -10,8 +10,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use serde_yaml::Value as YamlValue;
-
 use crate::sys::write_file_mode;
 
 const MIN_TARGET_SECTORS: u64 = 16_777_216; // 8 GiB in 512B sectors
@@ -236,14 +234,22 @@ pub fn discover_qualifying_internal_disks(cfg: &StorageGuardConfig) -> Vec<Strin
             log_line(cfg, &format!("skip {d}: read-only"));
             continue;
         }
-        let dev_link = fs::canonicalize(entry.join("device"))
+        let canonical_dev = fs::canonicalize(entry.join("device"))
             .or_else(|_| fs::canonicalize(&entry))
+            .ok();
+        let dev_link = canonical_dev
+            .as_deref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if dev_link.contains("/usb") || dev_link.contains("/thunderbolt") {
+        if dev_link.contains("/usb")
+            || dev_link.contains("/thunderbolt")
+            || canonical_dev
+                .as_deref()
+                .is_some_and(has_untrusted_pci_ancestor)
+        {
             log_line(
                 cfg,
-                &format!("skip {d}: external USB/Thunderbolt bus ({dev_link})"),
+                &format!("skip {d}: external USB/Thunderbolt/untrusted-PCI bus ({dev_link})"),
             );
             continue;
         }
@@ -285,6 +291,201 @@ pub fn discover_qualifying_internal_disks(cfg: &StorageGuardConfig) -> Vec<Strin
     candidates
 }
 
+fn has_untrusted_pci_ancestor(start: &Path) -> bool {
+    let mut cur = Some(start);
+    for _ in 0..6 {
+        let Some(dir) = cur else {
+            break;
+        };
+        if let Ok(val) = fs::read_to_string(dir.join("untrusted"))
+            && val.trim() == "1"
+        {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|&b| b == b' ').count()
+}
+
+fn strip_yaml_key_block(lines: &[String], target_indent: usize, key: &str) -> Vec<String> {
+    let prefix = format!("{key}:");
+    let mut out = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = &lines[i];
+        let trimmed = line.trim();
+        let indent = leading_spaces(line);
+        if !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && indent == target_indent
+            && trimmed.starts_with(&prefix)
+        {
+            i += 1;
+            while i < lines.len() {
+                let next_trimmed = lines[i].trim();
+                let next_indent = leading_spaces(&lines[i]);
+                if next_trimmed.is_empty() || next_trimmed.starts_with('#') {
+                    // Stop skipping before top-level comments, otherwise absorb blank lines in block.
+                    if next_trimmed.starts_with('#') && next_indent <= target_indent {
+                        break;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if next_indent > target_indent {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(line.clone());
+        i += 1;
+    }
+    out
+}
+
+fn extract_interactive_sections(lines: &[String], target_indent: usize) -> Vec<String> {
+    let mut sections = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let indent = leading_spaces(&lines[i]);
+        if indent == target_indent
+            && let Some(rest) = trimmed.strip_prefix("interactive-sections:")
+        {
+            let rest = rest.trim();
+            if let Some(inner) = rest.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                for item in inner.split(',') {
+                    let clean = item.trim().trim_matches(['"', '\'']);
+                    if !clean.is_empty() {
+                        sections.push(clean.to_string());
+                    }
+                }
+                break;
+            }
+            i += 1;
+            while i < lines.len() {
+                let nt = lines[i].trim();
+                let ni = leading_spaces(&lines[i]);
+                if nt.is_empty() || nt.starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                if ni <= target_indent {
+                    break;
+                }
+                if let Some(item) = nt.strip_prefix('-') {
+                    let clean = item.trim().trim_matches(['"', '\'']);
+                    if !clean.is_empty() {
+                        sections.push(clean.to_string());
+                    }
+                }
+                i += 1;
+            }
+            break;
+        }
+        i += 1;
+    }
+    sections
+}
+
+/// Pure-Rust structured YAML updater for Ubuntu Subiquity's `/autoinstall.yaml` (eliminates
+/// archived `serde_yaml` / `unsafe-libyaml` C bindings from the static musl `gfl-agent`).
+fn rewrite_ubuntu_autoinstall_yaml(raw: &str, selected_disk: Option<&str>) -> io::Result<String> {
+    let mut lines: Vec<String> = raw.lines().map(ToOwned::to_owned).collect();
+
+    // Locate `autoinstall:` mapping header if present; otherwise edit root-level keys.
+    let mut autoinstall_idx: Option<usize> = None;
+    let mut section_indent = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" {
+            continue;
+        }
+        if leading_spaces(line) == 0 && trimmed == "autoinstall:" {
+            autoinstall_idx = Some(idx);
+            // Detect child indentation of the first non-comment line under `autoinstall:`.
+            section_indent = 2;
+            for next in &lines[idx + 1..] {
+                let nt = next.trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    continue;
+                }
+                let ni = leading_spaces(next);
+                if ni > 0 {
+                    section_indent = ni;
+                }
+                break;
+            }
+            break;
+        }
+    }
+
+    // Validate that the file looks like a YAML mapping (contains at least one `key:` line).
+    let has_mapping_key = lines.iter().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#') && !t.starts_with('-') && t.contains(':')
+    });
+    if !has_mapping_key {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "autoinstall root document is not a YAML mapping",
+        ));
+    }
+
+    let mut sections = extract_interactive_sections(&lines, section_indent);
+    lines = strip_yaml_key_block(&lines, section_indent, "storage");
+    lines = strip_yaml_key_block(&lines, section_indent, "interactive-sections");
+
+    let ind = " ".repeat(section_indent);
+    let mut injected = Vec::new();
+    if let Some(disk_path) = selected_disk {
+        sections.retain(|s| s != "storage");
+        injected.push(format!("{ind}storage:"));
+        injected.push(format!("{ind}  layout:"));
+        injected.push(format!("{ind}    name: direct"));
+        injected.push(format!("{ind}    match:"));
+        injected.push(format!("{ind}      path: {disk_path}"));
+    } else if !sections.iter().any(|s| s == "storage") {
+        sections.push("storage".to_string());
+    }
+    if !sections.is_empty() {
+        injected.push(format!("{ind}interactive-sections:"));
+        for s in &sections {
+            injected.push(format!("{ind}  - {s}"));
+        }
+    }
+
+    // Insert right after the last line belonging to the `autoinstall:` block (or at EOF).
+    let insert_at = if let Some(ai_pos) = autoinstall_idx {
+        let mut pos = ai_pos + 1;
+        while pos < lines.len() {
+            let t = lines[pos].trim();
+            if t.is_empty() || t.starts_with('#') || leading_spaces(&lines[pos]) > 0 {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        pos
+    } else {
+        lines.len()
+    };
+    lines.splice(insert_at..insert_at, injected);
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// Apply the single-disk storage guard to Ubuntu Subiquity's `/autoinstall.yaml`.
 pub fn apply_ubuntu_autoinstall(
     cfg: &StorageGuardConfig,
@@ -292,84 +493,15 @@ pub fn apply_ubuntu_autoinstall(
 ) -> io::Result<Option<String>> {
     let disks = discover_qualifying_internal_disks(cfg);
     let raw = fs::read_to_string(autoinstall_path)?;
-    let mut doc: YamlValue = serde_yaml::from_str(&raw).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("invalid autoinstall YAML: {e}"),
-        )
-    })?;
-
-    let target = if doc
-        .as_mapping()
-        .and_then(|m| m.get(YamlValue::String("autoinstall".into())))
-        .is_some_and(YamlValue::is_mapping)
-    {
-        doc.as_mapping_mut()
-            .unwrap()
-            .get_mut(YamlValue::String("autoinstall".into()))
-            .unwrap()
-            .as_mapping_mut()
-            .unwrap()
-    } else if let Some(m) = doc.as_mapping_mut() {
-        m
-    } else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "autoinstall root document is not a YAML mapping",
-        ));
-    };
 
     let selected = if disks.len() == 1 {
         let disk_path = format!("/dev/{}", disks[0]);
-        let mut match_map = serde_yaml::Mapping::new();
-        match_map.insert(
-            YamlValue::String("path".into()),
-            YamlValue::String(disk_path.clone()),
-        );
-        let mut layout_map = serde_yaml::Mapping::new();
-        layout_map.insert(
-            YamlValue::String("name".into()),
-            YamlValue::String("direct".into()),
-        );
-        layout_map.insert(
-            YamlValue::String("match".into()),
-            YamlValue::Mapping(match_map),
-        );
-        let mut storage_map = serde_yaml::Mapping::new();
-        storage_map.insert(
-            YamlValue::String("layout".into()),
-            YamlValue::Mapping(layout_map),
-        );
-        target.insert(
-            YamlValue::String("storage".into()),
-            YamlValue::Mapping(storage_map),
-        );
-        // Strip "storage" from interactive-sections if present.
-        let key = YamlValue::String("interactive-sections".into());
-        if let Some(YamlValue::Sequence(seq)) = target.get_mut(&key) {
-            seq.retain(|v| v.as_str() != Some("storage"));
-            if seq.is_empty() {
-                target.remove(&key);
-            }
-        }
         log_line(
             cfg,
             &format!("selected single internal disk {disk_path} for unattended wipe"),
         );
         Some(disk_path)
     } else {
-        target.remove(YamlValue::String("storage".into()));
-        let key = YamlValue::String("interactive-sections".into());
-        let entry = target
-            .entry(key)
-            .or_insert_with(|| YamlValue::Sequence(Vec::new()));
-        if !entry.is_sequence() {
-            *entry = YamlValue::Sequence(Vec::new());
-        }
-        let seq = entry.as_sequence_mut().unwrap();
-        if !seq.iter().any(|v| v.as_str() == Some("storage")) {
-            seq.push(YamlValue::String("storage".into()));
-        }
         log_line(
             cfg,
             &format!(
@@ -380,13 +512,7 @@ pub fn apply_ubuntu_autoinstall(
         None
     };
 
-    let rendered = serde_yaml::to_string(&doc)
-        .map_err(|e| io::Error::other(format!("serialize autoinstall YAML failed: {e}")))?;
-    let out = if raw.starts_with("#cloud-config") {
-        format!("#cloud-config\n{rendered}")
-    } else {
-        rendered
-    };
+    let out = rewrite_ubuntu_autoinstall_yaml(&raw, selected.as_deref())?;
     write_file_mode(autoinstall_path, out.as_bytes(), 0o600)?;
     Ok(selected)
 }
@@ -502,5 +628,22 @@ mod tests {
         assert_eq!(res3, None);
         let ks_txt = fs::read_to_string(&ks_out).unwrap();
         assert!(!ks_txt.contains("clearpart"));
+
+        // Case 4: External Thunderbolt/USB4 NVMe with PCI ancestor `untrusted == 1` MUST be excluded!
+        let pci_untrusted = tmp.path().join("devices/pci0000:00/0000:00:07.0");
+        let tb_nvme_dev = pci_untrusted.join("0000:3a:00.0/nvme/nvme1");
+        fs::create_dir_all(&tb_nvme_dev).unwrap();
+        fs::write(pci_untrusted.join("untrusted"), "1\n").unwrap();
+        let tb_blk = sys_block.join("nvme1n1");
+        fs::create_dir_all(&tb_blk).unwrap();
+        fs::write(tb_blk.join("size"), "500000000\n").unwrap();
+        fs::write(tb_blk.join("ro"), "0\n").unwrap();
+        fs::write(tb_blk.join("removable"), "0\n").unwrap();
+        std::os::unix::fs::symlink(&tb_nvme_dev, tb_blk.join("device")).unwrap();
+        let discovered = discover_qualifying_internal_disks(&cfg);
+        assert!(
+            !discovered.contains(&"nvme1n1".to_string()),
+            "Thunderbolt untrusted PCI NVMe must never qualify: {discovered:?}"
+        );
     }
 }

@@ -14,6 +14,7 @@ import {
   type WorkbenchReadinessSummary,
   type WorkbenchSection,
 } from "../lib/validation";
+import { announceStatus } from "../components/ui/LiveRegion";
 import { useBuildStore } from "../stores/buildStore";
 import { BUNDLED_CATALOG, useEnvStore } from "../stores/envStore";
 import { useHardwareStore } from "../stores/hardwareStore";
@@ -50,6 +51,8 @@ export function useEnvironment() {
   const catalogSource = useEnvStore((s) => s.catalogSource);
   const hostInfo = useEnvStore((s) => s.hostInfo);
   const hostPreflight = useEnvStore((s) => s.hostPreflight);
+  const refreshingPreflight = useEnvStore((s) => s.refreshingPreflight);
+  const refreshHostPreflight = useEnvStore((s) => s.refreshHostPreflight);
   const webDownloadOs = useEnvStore((s) => s.webDownloadOs);
   const setWebDownloadOs = useEnvStore((s) => s.setWebDownloadOs);
 
@@ -63,6 +66,8 @@ export function useEnvironment() {
     catalogSource,
     hostInfo,
     hostPreflight,
+    refreshingPreflight,
+    refreshHostPreflight,
     webDownloadOs,
     setWebDownloadOs,
   };
@@ -177,9 +182,8 @@ export function useIntentConfig() {
       "ready" | "incomplete" | "error"
     > = {
       system: "ready",
-      account: "ready",
-      network: "ready",
       apps: "ready",
+      account: "ready",
       flash: "ready",
     };
     for (const iss of webIssues) {
@@ -226,11 +230,14 @@ export function useIntentConfig() {
       const err = readiness.fieldErrors[field];
       if (!err) return undefined;
       if (
-        field === "password" &&
-        intent.plainPassword.length === 0 &&
-        !intent.submitAttempted
+        (field === "password" && intent.plainPassword.length === 0) ||
+        (field === "identity.display_name" && !intent.displayName.trim()) ||
+        (field === "identity.username" && !intent.username.trim()) ||
+        (field === "identity.hostname" && !intent.hostname.trim())
       ) {
-        return undefined;
+        if (!intent.submitAttempted && !intent.touchedFields[field]) {
+          return undefined;
+        }
       }
       if (intent.submitAttempted || intent.touchedFields[field]) {
         return err;
@@ -301,6 +308,8 @@ export function useIntentConfig() {
     clearAllSelectedApps: intent.clearAllSelectedApps,
     output: intent.output,
     setOutput: intent.setOutput,
+    targetPcScope: intent.targetPcScope,
+    setTargetPcScope: intent.setTargetPcScope,
     outputPath,
     setOutputPath: intent.setOutputPath,
     ventoyImagePath: intent.ventoyImagePath,
@@ -311,6 +320,8 @@ export function useIntentConfig() {
     setReplaceVentoyTemplates: intent.setReplaceVentoyTemplates,
     activeRecipeBanner: intent.activeRecipeBanner,
     dismissRecipeBanner: intent.dismissRecipeBanner,
+    recipeToast: intent.recipeToast,
+    setRecipeToast: intent.setRecipeToast,
     applyRecipe: intent.applyRecipe,
     exportCurrentRecipe: intent.exportCurrentRecipe,
     importRecipeFromInput: intent.importRecipeFromInput,
@@ -500,9 +511,10 @@ export function useBuildPipeline() {
   const { readiness, outputPath } = useIntentConfig();
 
   const restoreSelectedUsb = useCallback(
-    async (label?: string) => {
+    async (label?: string, overrideDiskId?: string) => {
       if (isBusy) return;
-      const targetId = useIntentStore.getState().output.target_disk_id;
+      const targetId =
+        overrideDiskId ?? useIntentStore.getState().output.target_disk_id;
       if (!targetId) return;
       const hw = useHardwareStore.getState();
       const selectedDisk = hw.usbDisks.find((d) => d.disk_id === targetId);
@@ -528,8 +540,9 @@ export function useBuildPipeline() {
     intentState.markSubmitAttempted();
     if (!readiness.canBuild) {
       const firstIssue = readiness.issues[0];
-      if (firstIssue && firstIssue.section !== "flash") {
+      if (firstIssue) {
         intentState.jumpToField(firstIssue.section, firstIssue.domId);
+        announceStatus(firstIssue.message, "assertive");
       }
       return;
     }
@@ -604,6 +617,7 @@ export function useBuildPipeline() {
     buildResult: b.buildResult,
     restoreUsbError: b.restoreUsbError,
     restoreUsbResult: b.restoreUsbResult,
+    clearBuildFeedback: b.clearBuildFeedback,
     clearRestoreUsbStatus: b.clearRestoreUsbStatus,
     restoreSelectedUsb,
     cancelActiveBuild: b.cancelActiveBuild,

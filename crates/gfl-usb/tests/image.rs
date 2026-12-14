@@ -414,6 +414,7 @@ fn dual_esp_iso9660_layout_streams_4k_aligned_boot_esp_and_level3_multi_extent_d
             // across multiple ISO 9660 Level 3 extents!
             iso9660_max_extent_bytes: Some(32 * 1024),
             offline_cache_dir: None,
+            cancel: None,
         },
         &mut |_| {},
     )
@@ -932,6 +933,7 @@ fn verify_usb_image_passes_single_and_dual_with_gflcache_and_catches_1byte_bitfl
             force_layout: Some(UsbLayout::DualEspIso9660),
             iso9660_max_extent_bytes: None,
             offline_cache_dir: Some(cache_dir),
+            cancel: None,
         },
         &mut |_| {},
     )
@@ -993,6 +995,7 @@ fn verify_usb_image_passes_single_and_dual_with_gflcache_and_catches_1byte_bitfl
             force_layout: Some(UsbLayout::DualEspIso9660),
             iso9660_max_extent_bytes: Some(32 * 1024),
             offline_cache_dir: None,
+            cancel: None,
         },
         &mut |_| {},
     )

@@ -15,10 +15,21 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::elevate::protocol::{
-    AuthenticatedStreamRequest, HelperEnvelope, MAX_CLIENT_HELLO_BYTES, MAX_FLASH_REQUEST_BYTES,
-    MAX_STREAM_LINE_BYTES, ValidatedStreamEvent, parse_validated_stream_line,
-    verify_client_hello_line,
+    AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, MAX_CLIENT_HELLO_BYTES,
+    MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
+    parse_validated_stream_line, verify_client_hello_line,
 };
+
+fn send_unix_cancel_and_shutdown(stream: &mut UnixStream, token: &str) {
+    if let Ok(mut bytes) = serde_json::to_vec(&HelperControlCmd::Cancel {
+        token: token.to_string(),
+    }) {
+        bytes.push(b'\n');
+        let _ = stream.write_all(&bytes);
+        let _ = stream.flush();
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
 
 pub fn is_unix_root() -> bool {
     unsafe { libc::geteuid() == 0 }
@@ -372,7 +383,7 @@ where
                     continue;
                 }
 
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
                 let mut req_bytes = serde_json::to_vec(&AuthenticatedStreamRequest {
                     token: token.to_string(),
                     job: req.clone(),
@@ -390,6 +401,7 @@ where
                 let mut line_buf = Vec::with_capacity(1024);
                 loop {
                     if aborted.load(Ordering::SeqCst) {
+                        send_unix_cancel_and_shutdown(&mut stream, token);
                         return Ok(None);
                     }
                     line_buf.clear();
@@ -418,13 +430,15 @@ where
                                 std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                             ) =>
                         {
-                            if Instant::now() >= deadline {
+                            if aborted.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                                send_unix_cancel_and_shutdown(&mut stream, token);
                                 return Ok(None);
                             }
                             continue;
                         }
                         Err(e) => {
                             if aborted.load(Ordering::SeqCst) {
+                                send_unix_cancel_and_shutdown(&mut stream, token);
                                 return Ok(None);
                             }
                             return Err(format!("lost connection to elevated flash helper: {e}"));
@@ -522,9 +536,35 @@ where
     }
 
     aborted.store(true, Ordering::SeqCst);
+    // Join the socket worker FIRST so `{"cmd":"cancel"}` + `Shutdown::Write` + socket EOF are
+    // delivered immediately to the elevated helper (allowing root helper to self-terminate cleanly
+    // without relying on `kill()` against setuid `pkexec` or orphaned `osascript`).
+    let worker_out = worker
+        .join()
+        .map_err(|_| "Unix elevated flash worker thread panicked".to_string())??;
+
     if timed_out || cancelled {
-        let _ = child.kill();
-        let _ = child.wait();
+        let wait_end = Instant::now() + Duration::from_secs(5);
+        while exit_status.is_none() && Instant::now() < wait_end {
+            if let Ok(Some(st)) = child.try_wait() {
+                exit_status = Some(st);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        if exit_status.is_none() {
+            // Fallback best-effort kill without unconditional blocking `child.wait()` (which can
+            // hang forever on setuid `pkexec` if `kill()` returns `EPERM`).
+            let _ = child.kill();
+            let reap_end = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < reap_end {
+                if let Ok(Some(st)) = child.try_wait() {
+                    exit_status = Some(st);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
     } else if exit_status.is_none() {
         let wait_end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < wait_end {
@@ -537,13 +577,16 @@ where
         if exit_status.is_none() {
             timed_out = true;
             let _ = child.kill();
-            let _ = child.wait();
+            let reap_end = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < reap_end {
+                if let Ok(Some(st)) = child.try_wait() {
+                    exit_status = Some(st);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
-
-    let worker_out = worker
-        .join()
-        .map_err(|_| "Unix elevated flash worker thread panicked".to_string())??;
 
     if cancelled {
         return Err("Build cancelled.".into());

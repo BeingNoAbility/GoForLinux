@@ -32,25 +32,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Prune merged historical branches on main
-        if: ${{ github.ref == 'refs/heads/main' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          OPEN_HEADS="$(gh api "repos/${REPO}/pulls?state=open&per_page=100" --jq '.[].head.ref' || true)"
-          BRANCHES="$(gh api --paginate "repos/${REPO}/branches?per_page=100" --jq '.[].name' || true)"
-          while IFS= read -r b; do
-            [[ -z "$b" || "$b" == "main" ]] && continue
-            [[ "$b" =~ ^(feat|sync|release|fix)/ ]] || continue
-            if grep -Fxq "$b" <<<"$OPEN_HEADS"; then
-              continue
-            fi
-            echo "Pruning merged historical branch: $b"
-            gh api -X DELETE "repos/${REPO}/git/refs/heads/${b}" >/dev/null 2>&1 || true
-          done <<<"$BRANCHES"
-
       - name: Verify Cargo/Tauri versions and decide whether 3-OS release build is needed
         id: gate
         env:
@@ -671,12 +652,18 @@ jobs:
           # Strip leading 10-space indentation from heredoc block
           sed -i 's/^          //' "$NOTES_FILE"
 
+          PRERELEASE_ARGS=()
+          if [[ "$TAG_NAME" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
+
           if ! gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
             gh release create "$TAG_NAME" release-assets/* \
               --repo "$REPO" \
               --target "$COMMIT_SHA" \
               --title "GoForLinux ${TAG_NAME}" \
               --notes-file "$NOTES_FILE" \
+              "${PRERELEASE_ARGS[@]}" \
               --draft
             gh release edit "$TAG_NAME" \
               --repo "$REPO" \
@@ -689,5 +676,6 @@ jobs:
               --repo "$REPO" \
               --title "GoForLinux ${TAG_NAME}" \
               --notes-file "$NOTES_FILE" \
+              "${PRERELEASE_ARGS[@]}" \
               --draft=false
           fi

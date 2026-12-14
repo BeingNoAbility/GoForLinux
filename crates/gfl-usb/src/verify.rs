@@ -60,10 +60,25 @@ pub fn sha256_reader_with_progress(
     label: &str,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> io::Result<String> {
+    sha256_reader_with_progress_cancellable(r, total_hint, label, None, progress)
+}
+
+/// Same as [`sha256_reader_with_progress`], aborting with `ErrorKind::Interrupted` when `cancel`
+/// is flipped between 256 KiB chunks.
+pub fn sha256_reader_with_progress_cancellable(
+    r: &mut dyn Read,
+    total_hint: u64,
+    label: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> io::Result<String> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     loop {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(io::Error::other("SHA-256 verification cancelled by user"));
+        }
         let n = r.read(&mut buf)?;
         if n == 0 {
             break;

@@ -6,19 +6,39 @@
   --font-mono: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", "Consolas",
     "Microsoft YaHei UI", ui-monospace, monospace;
 
-  /* Windows 11 Graphite 4-Tier Surface System + Consistent Interactive Hover Tokens */
+  /* Monotonic Graphite Surface Ladder + Recessed Well */
   --color-surface-0: #0c0d10;
+  --color-surface-well: #0e1014;
+  --color-surface-3: #0e1014;
   --color-surface-1: #121418;
   --color-surface-2: #181b20;
-  --color-surface-3: #0e1014;
   --color-surface-elevated: #1c2026;
-  --color-surface-hover: #1e2229;
-  --color-surface-hover-soft: #161a22;
-  --color-surface-hover-strong: #22262e;
+  --color-surface-hover: #21262e;
+  --color-surface-hover-soft: #1a1e26;
+  --color-surface-hover-strong: #262b35;
 
-  /* Single Unified Primary Accent (Engineering Emerald) */
-  --color-accent: #10b981;
+  /* WCAG 2.1 AA Foreground Scale against #121418 / #181b20 */
+  --color-fg-primary: #f4f4f5;
+  --color-fg-secondary: #d4d4d8;
+  --color-fg-muted: #9399a6;
+
+  /* Semantic Accent, Warning & Destructive Tokens (All >= 4.5:1 AA) */
+  --color-accent-solid: #10b981;
+  --color-accent-hover: #059669;
   --color-accent-fg: #34d399;
+
+  --color-danger-solid: #e11d48;
+  --color-danger-hover: #be123c;
+  --color-danger-fg: #fb7185;
+
+  --color-warning-solid: #f59e0b;
+  --color-warning-hover: #d97706;
+  --color-warning-fg: #fbbf24;
+
+  /* Non-Text UI Control Contrast (>= 3.0:1 against #121418 / #181b20) */
+  --color-border-subtle: rgba(255, 255, 255, 0.09);
+  --color-border-control: #525866;
+  --color-focus-ring: #34d399;
 }
 
 @layer base {
@@ -35,19 +55,24 @@
     padding: 0;
     overflow: hidden;
     background-color: var(--color-surface-1);
-    color: #e4e4e7;
+    color: var(--color-fg-primary);
     font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
 
+  /* Solid, high-contrast WCAG 2.4.7 / 1.4.11 focus ring covering all interactive elements */
   button:focus-visible,
   a:focus-visible,
   input:focus-visible,
   select:focus-visible,
-  textarea:focus-visible {
-    outline: 2px solid rgba(16, 185, 129, 0.55);
-    outline-offset: 1px;
+  textarea:focus-visible,
+  summary:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="radio"]:focus-visible,
+  [tabindex]:not([tabindex="-1"]):focus-visible {
+    outline: 2px solid var(--color-focus-ring);
+    outline-offset: 2px;
   }
 
   ::-webkit-scrollbar {
@@ -60,13 +85,26 @@
   }
 
   ::-webkit-scrollbar-thumb {
-    background: rgba(113, 113, 122, 0.35);
+    background: rgba(147, 153, 166, 0.35);
     border-radius: 9999px;
   }
 
   ::-webkit-scrollbar-thumb:hover {
-    background: rgba(161, 161, 170, 0.55);
+    background: rgba(147, 153, 166, 0.6);
   }
+}
+
+/* Mobile / Touch 44x44px minimum target sizing (WCAG 2.5.5) */
+@media (pointer: coarse) {
+  .gfl-touch-target {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* Safe-area padding helper for mobile bottom bars */
+.gfl-safe-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
 }
 
 .gfl-armed-stripes {
@@ -87,4 +125,43 @@
     rgba(16, 185, 129, 0.12) 5px,
     rgba(16, 185, 129, 0.12) 10px
   );
+}
+
+/* Respect OS Reduced Motion preference (WCAG 2.3.3) */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Windows High Contrast Mode (Forced Colors) full legibility */
+@media (forced-colors: active) {
+  button,
+  a,
+  input,
+  select,
+  textarea,
+  [role="dialog"],
+  [role="radio"],
+  [role="tab"],
+  section {
+    border-color: CanvasText !important;
+  }
+
+  button[aria-pressed="true"],
+  [role="radio"][aria-checked="true"],
+  [role="tab"][aria-selected="true"] {
+    outline: 2px solid Highlight !important;
+    outline-offset: -2px;
+  }
+
+  :focus-visible {
+    outline: 2px solid Highlight !important;
+    outline-offset: 2px !important;
+  }
 }

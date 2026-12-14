@@ -22,14 +22,29 @@ use thiserror::Error;
 pub const DEFAULT_CATALOG_URL: &str =
     "https://beingnoability.github.io/GoForLinux/catalog/catalog.v1.json";
 
-/// Active Ed25519 Minisign public key (base64) used to sign `catalog.v1.json`.
-pub const PRIMARY_CATALOG_PUBKEY: &str = "RWQ5X0No1zCOlpaCPsbLDHn9ux/CuCCAtcZIem5XvvPcv596LJU4bgtZ";
+/// Active Ed25519 Minisign public key (base64) used to sign `catalog.v1.json` (offline cold key).
+pub const PRIMARY_CATALOG_PUBKEY: &str = "RWRFj3c6tqprekvoG0vzgaVTuBy6P8QrwxQagbNUuGdMK5O6NaT5I0SY";
 
 /// Cold-storage backup Ed25519 Minisign public key (base64) for seamless key rotation.
-pub const BACKUP_CATALOG_PUBKEY: &str = "RWS/CBL/2QfpoLL99pLppLX4eiO/+gnFclvtEH/2Kecc2G+aKDwY0/yi";
+pub const BACKUP_CATALOG_PUBKEY: &str = "RWQ126BPARdXOVZrGt4fIdUS84EQpuND8/TOBNpO/WWc1BOzFnqylgkg";
 
-/// Compile-time trusted Minisign public key rotation ring.
+/// Dedicated GitHub Actions CI Ed25519 Minisign public key (base64) for signing first-party
+/// Linux To Go `SHA256SUMS.minisig` releases (`secrets.GFL_TOGO_MINISIGN_KEY`).
+///
+/// Intentionally excluded from [`TRUSTED_CATALOG_PUBKEYS`] so a CI key compromise can never sign
+/// or tamper with `catalog.v1.json`.
+pub const TOGO_RELEASE_PUBKEY: &str = "RWQtjUE3n8gXkjEpamt477VhT8BEnxZU73/dTBfvtozJR2OJGZI/sGDa";
+
+/// Compile-time trusted Minisign public key rotation ring for `catalog.v1.json` ONLY.
 pub const TRUSTED_CATALOG_PUBKEYS: &[&str] = &[PRIMARY_CATALOG_PUBKEY, BACKUP_CATALOG_PUBKEY];
+
+/// Compile-time trusted Minisign public key ring for first-party release checksums
+/// (`SHA256SUMS.minisig`), accepting either the dedicated To-Go CI key or catalog offline keys.
+pub const TRUSTED_CHECKSUM_PUBKEYS: &[&str] = &[
+    TOGO_RELEASE_PUBKEY,
+    PRIMARY_CATALOG_PUBKEY,
+    BACKUP_CATALOG_PUBKEY,
+];
 
 /// The catalog shipped inside the binary (always available, even fully offline).
 pub const BUNDLED_CATALOG_JSON: &str = include_str!("../../../catalog/catalog.v1.json");
@@ -413,11 +428,20 @@ mod tests {
         assert!(PRIMARY_CATALOG_PUBKEY.starts_with("RW"));
         assert_eq!(BACKUP_CATALOG_PUBKEY.len(), 56);
         assert!(BACKUP_CATALOG_PUBKEY.starts_with("RW"));
+        assert_eq!(TOGO_RELEASE_PUBKEY.len(), 56);
+        assert!(TOGO_RELEASE_PUBKEY.starts_with("RW"));
         assert_ne!(PRIMARY_CATALOG_PUBKEY, BACKUP_CATALOG_PUBKEY);
+        assert_ne!(TOGO_RELEASE_PUBKEY, PRIMARY_CATALOG_PUBKEY);
+        assert_ne!(TOGO_RELEASE_PUBKEY, BACKUP_CATALOG_PUBKEY);
+        assert!(
+            !TRUSTED_CATALOG_PUBKEYS.contains(&TOGO_RELEASE_PUBKEY),
+            "CI To-Go signing key must not be trusted for catalog.v1.json"
+        );
+        assert!(TRUSTED_CHECKSUM_PUBKEYS.contains(&TOGO_RELEASE_PUBKEY));
 
         let c = bundled_catalog();
-        assert!(c.distros.len() >= 2);
-        assert_eq!(c.generated_at, "2026-12-11T08:00:00Z");
+        assert!(c.distros.len() >= 4);
+        assert_eq!(c.generated_at, "2026-12-14T09:00:00Z");
 
         let verified = verify_and_parse_any(
             BUNDLED_CATALOG_JSON.as_bytes(),
@@ -617,8 +641,13 @@ mod tests {
     #[test]
     fn newer_signed_catalog_can_revoke_builtins_without_reinjection() {
         let key = gen_keypair();
-        let bundled_ts = bundled_catalog().generated_at;
-        let newer_json = BUNDLED_CATALOG_JSON.replace(&bundled_ts, "2027-01-01T00:00:00Z");
+        let mut revoked: RemoteCatalog = serde_json::from_str(BUNDLED_CATALOG_JSON).unwrap();
+        revoked.generated_at = "2027-01-01T00:00:00Z".into();
+        revoked.distros.retain(|d| d.id != "bazzite-kde");
+        if let Some(fh) = revoked.mirror_pools.get_mut("flathub") {
+            fh.mirrors.retain(|m| m.id != "sjtu");
+        }
+        let newer_json = serde_json::to_string_pretty(&revoked).unwrap();
         let sig = sign_bytes(&key, newer_json.as_bytes());
         let parsed = verify_and_parse(newer_json.as_bytes(), &sig, &key.pk.to_base64()).unwrap();
 

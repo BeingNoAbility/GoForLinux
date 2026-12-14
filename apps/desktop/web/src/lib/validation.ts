@@ -435,12 +435,23 @@ export function validateStep2Fields(
   return errs;
 }
 
-export type WorkbenchSection =
-  | "system"
-  | "account"
-  | "network"
-  | "apps"
-  | "flash";
+export type WorkbenchSection = "system" | "apps" | "account" | "flash";
+
+export function formatDiskVolumesSummary(disk: PhysicalDisk): string | null {
+  const vols = disk.volumes;
+  if (!vols || vols.length === 0) return null;
+  const parts = vols
+    .slice(0, 3)
+    .map((v) => {
+      const mp = v.mount_point.replace(/\\+$/, "");
+      const lbl = v.label?.trim();
+      const fs = v.fs_type?.trim();
+      const head = lbl ? `${mp} ${lbl}` : mp;
+      return fs ? `${head} (${fs})` : head;
+    })
+    .filter(Boolean);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
 
 export interface ReadinessIssue {
   field: string;
@@ -507,19 +518,19 @@ export const FIELD_SECTION_MAP: Record<
     domId: "gfl-input-keyboard-variant",
   },
   "network.wifi.ssid": {
-    section: "network",
+    section: "account",
     domId: "gfl-input-wifi-ssid",
   },
   "network.wifi.psk": {
-    section: "network",
+    section: "account",
     domId: "gfl-input-wifi-psk",
   },
   "network.proxy": {
-    section: "network",
+    section: "account",
     domId: "gfl-input-proxy-http",
   },
   "network.proxy.no_proxy": {
-    section: "network",
+    section: "account",
     domId: "gfl-input-no-proxy",
   },
   "output.target_disk_id": {
@@ -566,6 +577,10 @@ export function evaluateWorkbenchReadiness(
       section: "account" as WorkbenchSection,
       domId: field,
     };
+    const isBlankRequiredIdentity =
+      (field === "identity.display_name" && !input.displayName.trim()) ||
+      (field === "identity.username" && !input.username.trim()) ||
+      (field === "identity.hostname" && !input.hostname.trim());
     if (field === "password" && input.plainPassword.length === 0) {
       issues.push({
         field,
@@ -573,6 +588,14 @@ export function evaluateWorkbenchReadiness(
         domId: target.domId,
         kind: "incomplete",
         message: msg.passwordPending,
+      });
+    } else if (isBlankRequiredIdentity) {
+      issues.push({
+        field,
+        section: target.section,
+        domId: target.domId,
+        kind: "incomplete",
+        message,
       });
     } else {
       issues.push({
@@ -710,9 +733,8 @@ export function evaluateWorkbenchReadiness(
     "ready" | "incomplete" | "error"
   > = {
     system: "ready",
-    account: "ready",
-    network: "ready",
     apps: "ready",
+    account: "ready",
     flash: "ready",
   };
 

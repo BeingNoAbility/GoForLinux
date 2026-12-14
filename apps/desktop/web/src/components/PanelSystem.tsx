@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import * as RadioGroup from "@radix-ui/react-radio-group";
 import type {
   AdvisoryCode,
   ContainerRuntime,
@@ -11,8 +12,6 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
-  ChevronDown,
-  ChevronUp,
   Cpu,
   Disc,
   Film,
@@ -34,13 +33,11 @@ import { FEATURED_RECIPE_TEMPLATES } from "../data/featuredRecipes";
 import { pickI18n } from "../i18n";
 import { validateRecipe } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
-
-const DESKTOP_PRIMARY_MODES: OutputMode[] = [
-  "usb_uefi",
-  "linux_to_go",
-  "ventoy_bundle",
-  "vm_seed",
-];
+import { Button } from "./ui/Button";
+import { Disclosure } from "./ui/Disclosure";
+import { Field, SelectInput, TextInput } from "./ui/Field";
+import { announceStatus } from "./ui/LiveRegion";
+import { RadioCards } from "./ui/RadioCards";
 
 function formatGiB(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
@@ -52,6 +49,12 @@ const SYSTEM_CRITICAL_ADVISORIES = new Set<AdvisoryCode>([
   "low_system_ram",
   "apple_silicon_target_pc_note",
 ]);
+
+const TIER2_ADVANCED_MODES: OutputMode[] = [
+  "ventoy_bundle",
+  "vm_seed",
+  "virtual_usb_image",
+];
 
 function MiniDesktopWireframe({
   family,
@@ -71,8 +74,8 @@ function MiniDesktopWireframe({
     <div className="shrink-0 flex flex-col items-end gap-1">
       <div
         aria-hidden="true"
-        className={`w-20 sm:w-24 h-[52px] sm:h-[56px] rounded-md bg-surface-3 border relative overflow-hidden transition ${
-          selected ? "border-emerald-500/45" : "border-white/[0.08]"
+        className={`w-20 sm:w-24 h-[52px] sm:h-[56px] rounded-md bg-surface-well border relative overflow-hidden transition ${
+          selected ? "border-emerald-500/55" : "border-border-subtle"
         }`}
       >
         {family === "ubuntu" && (
@@ -115,7 +118,7 @@ function MiniDesktopWireframe({
           )}
         </div>
       </div>
-      <span className="text-[10px] sm:text-[11px] font-mono text-zinc-500">
+      <span className="text-[11px] font-mono text-fg-muted">
         {isBottomTaskbar ? bottomLabel : sideLabel}
       </span>
     </div>
@@ -138,12 +141,31 @@ export function PanelSystem() {
     allowPendingRecipeDotfiles,
     setAllowPendingRecipeDotfiles,
     activeRecipeBanner,
+    recipeToast,
+    setRecipeToast,
     applyRecipe,
     markFieldTouched,
     visibleFieldError,
   } = useIntentConfig();
 
   const isToGoMode = isTauri && output.mode === "linux_to_go";
+  const isAdvancedModeSelected = TIER2_ADVANCED_MODES.includes(output.mode);
+  const [advancedModesOpen, setAdvancedModesOpen] = useState(
+    () => isAdvancedModeSelected,
+  );
+
+  useEffect(() => {
+    if (isAdvancedModeSelected) {
+      setAdvancedModesOpen(true);
+    }
+  }, [isAdvancedModeSelected]);
+
+  useEffect(() => {
+    if (!recipeToast) return;
+    const timer = window.setTimeout(() => setRecipeToast(null), 3600);
+    return () => window.clearTimeout(timer);
+  }, [recipeToast, setRecipeToast]);
+
   const distros = catalog?.distros ?? [];
   const ubuntuDistro = distros.find((d) => d.family === "ubuntu");
   const bazziteNvidiaDistro = distros.find((d) => d.id === "bazzite-nvidia");
@@ -176,6 +198,9 @@ export function PanelSystem() {
     const built = tpl.build(localization.region_profile, uiLang);
     const validated = validateRecipe(built, catalog);
     applyRecipe(validated);
+    const msg = `${t.v05.modes.recipeAppliedToast} ${tpl.title[uiLang]}`;
+    setRecipeToast(msg);
+    announceStatus(msg, "polite");
   };
 
   return (
@@ -184,126 +209,178 @@ export function PanelSystem() {
       className="space-y-5 border-0 p-0 m-0 min-w-0 disabled:opacity-75"
     >
       <div>
-        <h1 className="text-[16px] font-semibold text-zinc-100 tracking-tight">
+        <h1 className="text-[17px] font-semibold text-fg-primary tracking-tight">
           {t.step1.title}
         </h1>
-        <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+        <p className="text-xs text-fg-muted mt-1 leading-relaxed">
           {t.step1.subtitle}
         </p>
       </div>
 
-      {/* Desktop Step 0: Goal / Output Mode Selector */}
+      {/* Desktop Tier 1 Dual-Goal Switcher + Collapsible Tier 2 Advanced Modes (Beta) */}
       {isTauri && (
         <section
-          aria-label={t.studio.modeSelectorTitle}
-          className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5"
+          aria-label={t.v05.modes.primaryTitle}
+          className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3"
         >
           <div className="space-y-0.5">
-            <h2 className="text-[13px] font-semibold text-zinc-100">
-              {t.studio.modeSelectorTitle}
+            <h2 className="text-[13.5px] font-semibold text-fg-primary">
+              {t.v05.modes.primaryTitle}
             </h2>
-            <p className="text-xs text-zinc-400">
-              {t.studio.modeSelectorSubtitle}
-            </p>
+            <p className="text-xs text-fg-muted">{t.v05.modes.primarySubtitle}</p>
           </div>
-          <div
-            role="radiogroup"
-            aria-label={t.studio.modeSelectorTitle}
-            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2"
+
+          <RadioCards
+            value={isAdvancedModeSelected ? "" : output.mode}
+            onValueChange={(nextMode) => {
+              if (nextMode) setOutput({ mode: nextMode as OutputMode });
+            }}
+            ariaLabel={t.v05.modes.primaryTitle}
+            gridClassName="grid grid-cols-1 @md:grid-cols-2 gap-2.5"
+            options={[
+              {
+                value: "usb_uefi",
+                title: t.studio.modeCards.usb_uefi.title,
+                description: t.studio.modeCards.usb_uefi.desc,
+                icon: (
+                  <Usb
+                    className="w-4 h-4 text-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                ),
+              },
+              {
+                value: "linux_to_go",
+                title: t.studio.modeCards.linux_to_go.title,
+                description: t.studio.modeCards.linux_to_go.desc,
+                icon: (
+                  <HardDrive
+                    className="w-4 h-4 text-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                ),
+              },
+            ]}
+          />
+
+          <Disclosure
+            open={advancedModesOpen}
+            onOpenChange={setAdvancedModesOpen}
+            title={t.v05.modes.advancedTitle}
+            summary={t.v05.modes.advancedSummary}
+            badge={
+              <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                {t.v05.modes.betaBadge}
+              </span>
+            }
+            className="bg-surface-well"
           >
-            {DESKTOP_PRIMARY_MODES.map((m) => {
-              const selected = output.mode === m;
-              const card = t.studio.modeCards[m as keyof typeof t.studio.modeCards];
-              const ModeIcon =
-                m === "usb_uefi"
-                  ? Usb
-                  : m === "linux_to_go"
-                    ? HardDrive
-                    : m === "ventoy_bundle"
-                      ? Sparkles
-                      : Disc;
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  role="radio"
-                  aria-checked={selected}
-                  onClick={() => setOutput({ mode: m })}
-                  className={`text-left rounded-md p-2.5 border transition space-y-1 cursor-pointer ${
-                    selected
-                      ? "bg-emerald-500/[0.08] border-emerald-500/50"
-                      : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
-                  }`}
-                >
-                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-                    <ModeIcon
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        selected ? "text-emerald-400" : "text-zinc-400"
-                      }`}
+            <RadioCards
+              value={isAdvancedModeSelected ? output.mode : ""}
+              onValueChange={(nextMode) => {
+                if (nextMode) setOutput({ mode: nextMode as OutputMode });
+              }}
+              ariaLabel={t.v05.modes.advancedTitle}
+              gridClassName="grid grid-cols-1 @lg:grid-cols-3 gap-2"
+              options={[
+                {
+                  value: "ventoy_bundle",
+                  title: t.studio.modeCards.ventoy_bundle.title,
+                  description: t.studio.modeCards.ventoy_bundle.desc,
+                  icon: (
+                    <Sparkles
+                      className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                      aria-hidden="true"
                     />
-                    <span className="truncate">{card.title}</span>
-                  </div>
-                  <p className="text-[11px] text-zinc-400 leading-snug line-clamp-2">
-                    {card.desc}
-                  </p>
-                </button>
-              );
-            })}
-          </div>
+                  ),
+                },
+                {
+                  value: "vm_seed",
+                  title: t.studio.modeCards.vm_seed.title,
+                  description: t.studio.modeCards.vm_seed.desc,
+                  icon: (
+                    <Disc
+                      className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                  ),
+                },
+                {
+                  value: "virtual_usb_image",
+                  title: t.v05.modes.virtualUsbTitle,
+                  description: t.v05.modes.virtualUsbDesc,
+                  icon: (
+                    <HardDrive
+                      className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                  ),
+                },
+              ]}
+            />
+          </Disclosure>
         </section>
       )}
 
       {/* Web Recipe Studio: Inline Region & Mirror Strategy Picker */}
       {!isTauri && (
-        <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-zinc-100">
+        <section className="rounded-lg bg-surface-2 border border-border-subtle p-3.5 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 text-[13px] font-semibold text-fg-primary">
             <Globe2 className="w-4 h-4 text-emerald-400 shrink-0" />
             <label htmlFor="gfl-web-select-region">
               {t.studio.webRegionLabel}
             </label>
           </div>
-          <select
+          <SelectInput
             id="gfl-web-select-region"
             value={localization.region_profile}
             onChange={(e) => switchRegion(e.target.value as RegionProfile)}
-            className="w-full sm:w-80 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+            className="w-full @md:w-80 text-xs"
           >
             <option value="global">{t.regions.global}</option>
             <option value="cn">{t.regions.cn}</option>
             <option value="jp">{t.regions.jp}</option>
             <option value="kr">{t.regions.kr}</option>
-          </select>
+          </SelectInput>
         </section>
       )}
 
       {/* Linux To Go Active Mode Clarification Banner */}
       {isToGoMode && (
-        <div className="rounded-lg p-3 border bg-emerald-500/[0.07] border-emerald-500/35 text-xs flex items-start gap-2.5">
+        <div className="rounded-lg p-3 border bg-emerald-500/[0.08] border-emerald-500/35 text-xs flex items-start gap-2.5">
           <HardDrive className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
           <div className="space-y-0.5 min-w-0">
             <div className="font-semibold text-emerald-200">
               {t.flashExtras.linuxToGo.safetyBypassTitle}
             </div>
-            <p className="text-zinc-300 leading-relaxed">
+            <p className="text-fg-secondary leading-relaxed">
               {t.flashExtras.linuxToGo.safetyBypassDesc}
             </p>
           </div>
         </div>
       )}
 
-      {/* 1-Click Starter Recipes Gallery */}
-      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-1.5 text-[13px] font-semibold text-zinc-100">
-            <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-            <h2>{t.recipes.galleryTitle}</h2>
+      {/* 1-Click Starter Recipes Gallery with instant micro-feedback toast */}
+      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-2.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-fg-primary">
+              <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <h2>{t.recipes.galleryTitle}</h2>
+            </div>
+            <p className="text-xs text-fg-muted leading-relaxed">
+              {t.recipes.gallerySubtitle}
+            </p>
           </div>
-          <p className="text-xs text-zinc-400 leading-relaxed">
-            {t.recipes.gallerySubtitle}
-          </p>
+          {recipeToast && (
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-200">
+              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>{recipeToast}</span>
+            </span>
+          )}
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+        <div className="grid grid-cols-1 @md:grid-cols-2 gap-2.5">
           {FEATURED_RECIPE_TEMPLATES.map((tpl) => {
             const candidateName = tpl.build(
               localization.region_profile,
@@ -317,24 +394,24 @@ export function PanelSystem() {
                 key={tpl.id}
                 type="button"
                 onClick={() => handleSelectFeaturedRecipe(tpl)}
-                className={`text-left rounded-md p-2.5 border transition space-y-1 cursor-pointer ${
+                className={`gfl-touch-target text-left rounded-lg p-3 border transition space-y-1 cursor-pointer select-none ${
                   isActive
-                    ? "bg-emerald-500/[0.08] border-emerald-500/50"
-                    : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
+                    ? "bg-emerald-500/[0.09] border-emerald-400/65"
+                    : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                  <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
                     {tpl.badge[uiLang]}
                   </span>
                   {isActive && (
                     <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   )}
                 </div>
-                <div className="text-[13px] font-semibold text-zinc-100 leading-snug">
+                <div className="text-[13px] font-semibold text-fg-primary leading-snug">
                   {tpl.title[uiLang]}
                 </div>
-                <p className="text-[11.5px] text-zinc-400 leading-relaxed line-clamp-2">
+                <p className="text-xs text-fg-muted leading-relaxed line-clamp-2">
                   {tpl.subtitle[uiLang]}
                 </p>
               </button>
@@ -368,12 +445,12 @@ export function PanelSystem() {
             return (
               <div
                 key={adv.code}
-                className={`rounded-lg p-3 border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                className={`rounded-lg p-3 border text-xs flex flex-col @md:flex-row @md:items-center justify-between gap-3 ${
                   isBlocker
-                    ? "bg-rose-500/[0.08] border-rose-500/35 text-rose-100"
+                    ? "bg-rose-500/[0.09] border-rose-500/40 text-rose-100"
                     : isInfo
-                      ? "bg-emerald-500/[0.06] border-emerald-500/30 text-emerald-100"
-                      : "bg-amber-500/[0.07] border-amber-500/30 text-amber-100"
+                      ? "bg-emerald-500/[0.07] border-emerald-500/35 text-emerald-100"
+                      : "bg-amber-500/[0.08] border-amber-500/35 text-amber-100"
                 }`}
               >
                 <div className="flex items-start gap-2.5">
@@ -387,23 +464,24 @@ export function PanelSystem() {
                     />
                   )}
                   <div className="space-y-0.5">
-                    <div className="font-semibold text-zinc-100">{advTitle}</div>
-                    <p className="text-xs text-zinc-300 leading-relaxed">
+                    <div className="font-semibold text-fg-primary">
+                      {advTitle}
+                    </div>
+                    <p className="text-xs text-fg-secondary leading-relaxed">
                       {advDetail}
                     </p>
                   </div>
                 </div>
                 {showSwitch && recommendedDistro && (
-                  <button
-                    type="button"
+                  <Button
+                    variant="primary"
+                    size="sm"
                     onClick={() => setDistroId(recommendedDistro.id)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer shrink-0"
+                    rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
+                    className="shrink-0"
                   >
-                    <span>
-                      {t.preflight.switchToPrefix} {recommendedDistro.name}
-                    </span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+                    {t.preflight.switchToPrefix} {recommendedDistro.name}
+                  </Button>
                 )}
               </div>
             );
@@ -411,11 +489,12 @@ export function PanelSystem() {
         </div>
       )}
 
-      {/* Distro Selection Cards with Live Desktop Wireframes */}
-      <div
-        role="radiogroup"
+      {/* Distro Selection Cards with Radix RadioGroup roving focus & Live Desktop Wireframes */}
+      <RadioGroup.Root
+        value={distroId}
+        onValueChange={(id) => setDistroId(id)}
         aria-label={t.step1.title}
-        className="grid grid-cols-1 md:grid-cols-2 gap-3.5"
+        className="grid grid-cols-1 @lg:grid-cols-2 gap-3.5"
       >
         {distros.map((d) => {
           const selected = d.id === distroId;
@@ -427,16 +506,13 @@ export function PanelSystem() {
             hasNvidiaGpu && d.id === "bazzite-nvidia";
 
           return (
-            <button
+            <RadioGroup.Item
               key={d.id}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              onClick={() => setDistroId(d.id)}
-              className={`text-left rounded-lg p-3.5 sm:p-4 border transition flex flex-col justify-between gap-3 cursor-pointer ${
+              value={d.id}
+              className={`group text-left rounded-lg p-3.5 sm:p-4 border transition flex flex-col justify-between gap-3 cursor-pointer select-none ${
                 selected
-                  ? "bg-emerald-500/[0.07] border-emerald-500/55"
-                  : "bg-surface-2 hover:bg-surface-hover border-white/[0.08]"
+                  ? "bg-emerald-500/[0.08] border-emerald-400/70"
+                  : "bg-surface-2 hover:bg-surface-hover border-border-subtle"
               }`}
             >
               <div className="space-y-2.5">
@@ -444,19 +520,20 @@ export function PanelSystem() {
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex items-start gap-2">
                       <span
+                        aria-hidden="true"
                         className={`mt-0.5 w-4 h-4 rounded-full flex items-center justify-center border shrink-0 ${
                           selected
                             ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                            : "bg-surface-3 border-zinc-600 text-transparent"
+                            : "bg-surface-well border-border-control text-transparent"
                         }`}
                       >
                         <Check className="w-2.5 h-2.5 stroke-[3]" />
                       </span>
-                      <h2 className="text-[14.5px] sm:text-[15px] font-semibold text-zinc-100 leading-snug">
+                      <div className="text-[14.5px] sm:text-[15px] font-semibold text-fg-primary leading-snug">
                         {d.name}
-                      </h2>
+                      </div>
                     </div>
-                    <span className="inline-block text-xs px-2 py-0.5 rounded bg-white/[0.05] text-zinc-300 border border-white/[0.07]">
+                    <span className="inline-block text-xs px-2 py-0.5 rounded bg-white/[0.06] text-fg-secondary border border-border-subtle">
                       {badge}
                     </span>
                   </div>
@@ -470,28 +547,28 @@ export function PanelSystem() {
                   />
                 </div>
 
-                <p className="text-xs text-zinc-400 leading-relaxed">
+                <p className="text-xs text-fg-muted leading-relaxed">
                   {summary}
                 </p>
 
                 {showNvidiaTag && (
-                  <div className="inline-flex items-center gap-1.5 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded px-2 py-1">
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <div className="inline-flex items-center gap-1.5 text-xs text-emerald-200 bg-emerald-500/12 border border-emerald-500/30 rounded px-2 py-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     <span>{t.flashExtras.nvidiaAffinity}</span>
                   </div>
                 )}
                 {showBazziteNvidiaTag && (
-                  <div className="inline-flex items-center gap-1.5 text-xs text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded px-2 py-1">
-                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                  <div className="inline-flex items-center gap-1.5 text-xs text-emerald-200 bg-emerald-500/12 border border-emerald-500/30 rounded px-2 py-1">
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     <span>{t.flashExtras.bazziteNvidiaAffinity}</span>
                   </div>
                 )}
               </div>
 
-              <div className="pt-2.5 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-400 font-mono tabular-nums">
+              <div className="pt-2.5 border-t border-border-subtle flex flex-wrap items-center justify-between gap-2 text-xs text-fg-muted font-mono tabular-nums">
                 {isToGoMode && d.togo ? (
                   <span>
-                    To-Go .raw.zst:{" "}
+                    To-Go:{" "}
                     <strong className="text-emerald-300 font-semibold">
                       {formatGiB(d.togo.compressed_bytes)}
                     </strong>
@@ -499,77 +576,75 @@ export function PanelSystem() {
                 ) : (
                   <span>
                     {t.step1.isoSize}:{" "}
-                    <strong className="text-zinc-200 font-semibold">
+                    <strong className="text-fg-secondary font-semibold">
                       {formatGiB(d.iso.size_bytes)}
                     </strong>
                   </span>
                 )}
-                <span>{d.arch.toUpperCase()}</span>
+                <span className="font-sans">{t.v05.arch64Label}</span>
               </div>
-            </button>
+            </RadioGroup.Item>
           );
         })}
-      </div>
+      </RadioGroup.Root>
 
       {/* Explicit Fedora KDE + NVIDIA + Secure Boot MOK Advisory */}
       {hasNvidiaSecureBoot && distroId.startsWith("fedora") && (
-        <div className="rounded-lg p-3.5 border bg-amber-500/[0.07] border-amber-500/30 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="rounded-lg p-3.5 border bg-amber-500/[0.08] border-amber-500/35 text-xs flex flex-col @lg:flex-row @lg:items-center justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
             <div className="space-y-1 min-w-0">
-              <div className="font-semibold text-zinc-100">
+              <div className="font-semibold text-fg-primary">
                 {t.flashExtras.fedoraNvidiaTitle}
               </div>
-              <p className="text-xs text-zinc-300 leading-relaxed">
+              <p className="text-xs text-fg-secondary leading-relaxed">
                 {t.flashExtras.fedoraNvidiaDetail}
               </p>
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {ubuntuDistro && (
-              <button
-                type="button"
+              <Button
+                variant="primary"
+                size="sm"
                 onClick={() => setDistroId(ubuntuDistro.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 transition cursor-pointer"
+                rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
               >
-                <span>
-                  {t.preflight.switchToPrefix} {ubuntuDistro.name}
-                </span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+                {t.preflight.switchToPrefix} {ubuntuDistro.name}
+              </Button>
             )}
             {bazziteNvidiaDistro && (
-              <button
-                type="button"
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={() => setDistroId(bazziteNvidiaDistro.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium bg-surface-3 hover:bg-surface-hover border border-emerald-500/40 text-emerald-300 transition cursor-pointer"
+                rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
               >
-                <span>{bazziteNvidiaDistro.name}</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+                {bazziteNvidiaDistro.name}
+              </Button>
             )}
           </div>
         </div>
       )}
 
       {/* Out-of-the-Box Desktop Experience Tweaks */}
-      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 sm:p-4 space-y-3">
-        <h3 className="text-[13.5px] font-semibold text-zinc-100">
+      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3">
+        <h2 className="text-[13.5px] font-semibold text-fg-primary">
           {t.step1.experienceTitle}
-        </h3>
+        </h2>
 
         {pendingRecipeDotfilesRepo && (
-          <div className="rounded-md bg-amber-500/[0.08] border border-amber-500/35 p-3 space-y-2 text-xs">
+          <div className="rounded-md bg-amber-500/[0.09] border border-amber-500/40 p-3 space-y-2 text-xs">
             <div className="flex items-start gap-2">
               <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
               <div className="space-y-1 min-w-0">
-                <div className="font-semibold text-zinc-100">
+                <div className="font-semibold text-fg-primary">
                   {t.step1.pendingDotfilesTitle}
                 </div>
-                <p className="text-zinc-300 leading-relaxed">
+                <p className="text-fg-secondary leading-relaxed">
                   {t.step1.pendingDotfilesDetail}
                 </p>
-                <div className="font-mono text-[11px] text-amber-200 bg-surface-3 border border-white/[0.08] rounded px-2 py-1 break-all select-text">
+                <div className="font-mono text-[11px] text-amber-200 bg-surface-well border border-border-subtle rounded px-2 py-1 break-all">
                   {pendingRecipeDotfilesRepo}
                 </div>
               </div>
@@ -581,13 +656,13 @@ export function PanelSystem() {
               onClick={() =>
                 setAllowPendingRecipeDotfiles(!allowPendingRecipeDotfiles)
               }
-              className="inline-flex items-center gap-2 text-xs font-medium text-zinc-100 pl-6 cursor-pointer"
+              className="gfl-touch-target inline-flex items-center gap-2 text-xs font-medium text-fg-primary pl-6 cursor-pointer select-none"
             >
               <span
                 className={`w-4 h-4 rounded flex items-center justify-center border ${
                   allowPendingRecipeDotfiles
                     ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                    : "bg-surface-3 border-zinc-500 text-transparent"
+                    : "bg-surface-well border-border-control text-transparent"
                 }`}
               >
                 <Check className="w-3 h-3 stroke-[2.75]" />
@@ -597,7 +672,7 @@ export function PanelSystem() {
           </div>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-1 @lg:grid-cols-2 gap-2.5">
           <ExperienceToggleCard
             icon={<LayoutPanelTop className="w-4 h-4" />}
             title={t.step1.windowsLike}
@@ -634,125 +709,106 @@ export function PanelSystem() {
             onChange={(v) => setExperience({ cjk_font_tuning: v })}
           />
 
-          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
-              <Keyboard className="w-4 h-4 text-zinc-400 shrink-0" />
+          <div className="@lg:col-span-2 rounded-md bg-surface-well border border-border-subtle p-3 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 text-[13px] font-medium text-fg-secondary">
+              <Keyboard className="w-4 h-4 text-fg-muted shrink-0" />
               <label htmlFor="gfl-select-ime">{t.step1.imeLabel}</label>
             </div>
-            <select
+            <SelectInput
               id="gfl-select-ime"
               value={experience.ime_preset}
               onChange={(e) =>
                 setExperience({ ime_preset: e.target.value as ImePreset })
               }
-              className="w-full sm:w-80 h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
+              className="w-full @md:w-80 text-xs"
             >
               <option value="none">{t.step1.imes.none}</option>
               <option value="pinyin">{t.step1.imes.pinyin}</option>
               <option value="mozc">{t.step1.imes.mozc}</option>
               <option value="hangul">{t.step1.imes.hangul}</option>
-            </select>
+            </SelectInput>
           </div>
 
-          {/* Collapsible Developer & Advanced Provisioning Drawer */}
-          <div className="md:col-span-2 rounded-md bg-surface-3 border border-white/[0.08] overflow-hidden">
-            <button
-              type="button"
-              aria-expanded={effectiveDevDrawerOpen}
-              onClick={() => setDevDrawerOpen((v) => !v)}
-              className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-surface-hover-soft transition cursor-pointer"
-            >
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
+          <div className="@lg:col-span-2">
+            <Disclosure
+              open={effectiveDevDrawerOpen}
+              onOpenChange={setDevDrawerOpen}
+              title={
+                <span className="inline-flex items-center gap-2">
                   <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
                   <span>{t.studio.devDrawerTitle}</span>
+                </span>
+              }
+              summary={t.studio.devDrawerSubtitle}
+              className="bg-surface-well"
+            >
+              <ExperienceToggleCard
+                icon={<Terminal className="w-4 h-4" />}
+                title={t.step1.devToolchain}
+                desc={t.step1.devToolchainDesc}
+                checked={Boolean(experience.dev_toolchain)}
+                onChange={(v) => setExperience({ dev_toolchain: v })}
+              />
+
+              <div className="rounded-md bg-surface-2 border border-border-subtle p-3 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-fg-secondary">
+                  <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <label htmlFor="gfl-select-container">
+                    {t.step1.containerRuntimeLabel}
+                  </label>
                 </div>
-                <p className="text-[11.5px] text-zinc-400 mt-0.5 truncate">
-                  {t.studio.devDrawerSubtitle}
-                </p>
+                <SelectInput
+                  id="gfl-select-container"
+                  value={experience.container_runtime ?? "none"}
+                  onChange={(e) => {
+                    const next = e.target.value as ContainerRuntime;
+                    setExperience({
+                      container_runtime: next === "none" ? undefined : next,
+                    });
+                  }}
+                  className="w-full @md:w-96 text-xs"
+                >
+                  <option value="none">{t.step1.containerRuntimes.none}</option>
+                  <option value="podman_rootless">
+                    {t.step1.containerRuntimes.podman_rootless}
+                  </option>
+                  <option value="docker">
+                    {t.step1.containerRuntimes.docker}
+                  </option>
+                </SelectInput>
               </div>
-              {effectiveDevDrawerOpen ? (
-                <ChevronUp className="w-4 h-4 text-zinc-400 shrink-0" />
-              ) : (
-                <ChevronDown className="w-4 h-4 text-zinc-400 shrink-0" />
-              )}
-            </button>
 
-            {effectiveDevDrawerOpen && (
-              <div className="p-3 pt-2 border-t border-white/[0.07] space-y-2.5">
-                <ExperienceToggleCard
-                  icon={<Terminal className="w-4 h-4" />}
-                  title={t.step1.devToolchain}
-                  desc={t.step1.devToolchainDesc}
-                  checked={Boolean(experience.dev_toolchain)}
-                  onChange={(v) => setExperience({ dev_toolchain: v })}
-                />
-
-                <div className="rounded-md bg-surface-2 border border-white/[0.07] p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                  <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
-                    <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <label htmlFor="gfl-select-container">
-                      {t.step1.containerRuntimeLabel}
-                    </label>
-                  </div>
-                  <select
-                    id="gfl-select-container"
-                    value={experience.container_runtime ?? "none"}
-                    onChange={(e) => {
-                      const next = e.target.value as ContainerRuntime;
-                      setExperience({
-                        container_runtime: next === "none" ? undefined : next,
-                      });
-                    }}
-                    className="w-full sm:w-96 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
-                  >
-                    <option value="none">{t.step1.containerRuntimes.none}</option>
-                    <option value="podman_rootless">
-                      {t.step1.containerRuntimes.podman_rootless}
-                    </option>
-                    <option value="docker">
-                      {t.step1.containerRuntimes.docker}
-                    </option>
-                  </select>
-                </div>
-
-                <div className="rounded-md bg-surface-2 border border-white/[0.07] p-3 space-y-1.5">
-                  <div className="flex items-center gap-2 text-[13px] font-medium text-zinc-200">
-                    <GitBranch className="w-4 h-4 text-emerald-400 shrink-0" />
-                    <label htmlFor="gfl-input-dotfiles-repo">
-                      {t.step1.dotfilesLabel}
-                    </label>
-                  </div>
-                  <input
-                    id="gfl-input-dotfiles-repo"
-                    type="url"
-                    value={experience.dotfiles_repo ?? ""}
-                    onBlur={() => markFieldTouched("experience.dotfiles_repo")}
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      setExperience({
-                        dotfiles_repo: raw.length > 0 ? raw : undefined,
-                      });
-                    }}
-                    placeholder={t.step1.dotfilesPlaceholder}
-                    className={`w-full h-8 rounded-md bg-surface-3 border px-2.5 text-xs font-mono text-zinc-100 select-text ${
-                      dotfilesError
-                        ? "border-rose-500/60 focus:outline-rose-400"
-                        : "border-white/[0.1]"
-                    }`}
-                  />
-                  {dotfilesError ? (
-                    <p className="text-xs text-rose-300 leading-snug">
-                      {dotfilesError}
-                    </p>
-                  ) : (
-                    <p className="text-[11.5px] text-zinc-400 leading-relaxed">
-                      {t.step1.dotfilesHint}
-                    </p>
+              <div className="rounded-md bg-surface-2 border border-border-subtle p-3">
+                <Field
+                  htmlFor="gfl-input-dotfiles-repo"
+                  label={t.step1.dotfilesLabel}
+                  error={dotfilesError}
+                  hint={!dotfilesError ? t.step1.dotfilesHint : undefined}
+                >
+                  {({ inputId, describedBy, invalid }) => (
+                    <div className="relative">
+                      <GitBranch className="w-3.5 h-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <TextInput
+                        id={inputId}
+                        type="url"
+                        invalid={invalid}
+                        aria-describedby={describedBy}
+                        value={experience.dotfiles_repo ?? ""}
+                        onBlur={() => markFieldTouched("experience.dotfiles_repo")}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setExperience({
+                            dotfiles_repo: raw.length > 0 ? raw : undefined,
+                          });
+                        }}
+                        placeholder={t.step1.dotfilesPlaceholder}
+                        className="pl-8 font-mono text-xs"
+                      />
+                    </div>
                   )}
-                </div>
+                </Field>
               </div>
-            )}
+            </Disclosure>
           </div>
         </div>
       </section>
@@ -779,33 +835,29 @@ function ExperienceToggleCard({
       role="checkbox"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className={`text-left rounded-md p-3 border flex items-start gap-2.5 transition cursor-pointer ${
+      className={`gfl-touch-target text-left rounded-md p-3 border flex items-start gap-2.5 transition cursor-pointer select-none ${
         checked
-          ? "bg-emerald-500/[0.06] border-emerald-500/40"
-          : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
+          ? "bg-emerald-500/[0.08] border-emerald-500/45"
+          : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
       }`}
     >
       <span
         className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
           checked
             ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-            : "bg-surface-2 border-zinc-600 text-transparent"
+            : "bg-surface-2 border-border-control text-transparent"
         }`}
       >
         <Check className="w-3 h-3 stroke-[2.75]" />
       </span>
       <div className="space-y-1 min-w-0">
-        <div className="flex items-center gap-1.5 text-[13px] font-medium text-zinc-100 leading-snug">
-          <span
-            className={
-              checked ? "text-emerald-400 shrink-0" : "text-zinc-400 shrink-0"
-            }
-          >
+        <div className="flex items-center gap-1.5 text-[13px] font-medium text-fg-primary leading-snug">
+          <span className={checked ? "text-emerald-400" : "text-fg-muted"}>
             {icon}
           </span>
           <span>{title}</span>
         </div>
-        <p className="text-xs text-zinc-400 leading-relaxed">{desc}</p>
+        <p className="text-xs text-fg-muted leading-relaxed">{desc}</p>
       </div>
     </button>
   );

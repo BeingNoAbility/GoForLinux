@@ -12,7 +12,7 @@ import {
   detectBrowserDesktopOs,
   type DesktopDownloadOs,
 } from "../lib/hostPlatform";
-import { APP_MODE, isTauriRuntime } from "../lib/ipc";
+import { APP_MODE, gflApi, isTauriRuntime } from "../lib/ipc";
 import { loadSavedPreferences } from "../lib/preferences";
 import type {
   HostInfoResponse,
@@ -52,6 +52,7 @@ export interface EnvState {
   catalogSource: string;
   hostInfo: HostInfoResponse | null;
   hostPreflight: HostPreflightReport | null;
+  refreshingPreflight: boolean;
   webDownloadOs: DesktopDownloadOs;
 
   setUiLang: (lang: UiLang, markTouched?: boolean) => void;
@@ -59,6 +60,7 @@ export interface EnvState {
   setCatalog: (catalog: RemoteCatalog, source: string) => void;
   setHostInfo: (info: HostInfoResponse | null) => void;
   setHostPreflight: (pf: HostPreflightReport | null) => void;
+  refreshHostPreflight: () => Promise<void>;
   resetEnvForTest?: (overrides?: Partial<EnvState>) => void;
 }
 
@@ -72,6 +74,7 @@ export const useEnvStore = create<EnvState>((set) => ({
   catalogSource: "bundled",
   hostInfo: null,
   hostPreflight: null,
+  refreshingPreflight: false,
   webDownloadOs: detectBrowserDesktopOs(),
 
   setUiLang: (lang, markTouched = true) => {
@@ -95,5 +98,16 @@ export const useEnvStore = create<EnvState>((set) => ({
   setCatalog: (catalog, source) => set({ catalog, catalogSource: source }),
   setHostInfo: (hostInfo) => set({ hostInfo }),
   setHostPreflight: (hostPreflight) => set({ hostPreflight }),
+  refreshHostPreflight: async () => {
+    set({ refreshingPreflight: true });
+    try {
+      const pf = await gflApi.getHostPreflight();
+      set({ hostPreflight: pf });
+    } catch {
+      // Preserve last known report if transient error occurs
+    } finally {
+      set({ refreshingPreflight: false });
+    }
+  },
   resetEnvForTest: (overrides) => set((prev) => ({ ...prev, ...overrides })),
 }));

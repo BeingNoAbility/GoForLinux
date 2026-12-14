@@ -1,116 +1,86 @@
-import { useEffect, useRef, type ReactNode } from "react";
-
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+import * as Dialog from "@radix-ui/react-dialog";
+import type { ReactNode, RefObject } from "react";
 
 export interface ModalProps {
   open: boolean;
   onClose: () => void;
   labelledBy: string;
+  describedBy?: string;
+  /** Optional fallback screen-reader title if children render a custom heading id. */
+  srTitle?: string;
+  /** Optional element to focus on initial dialog open (never re-runs on re-render). */
+  initialFocusRef?: RefObject<HTMLElement | null>;
   lockClose?: boolean;
   maxWidthClass?: string;
   children: ReactNode;
 }
 
 /**
- * Shared accessible modal dialog with:
- * - `role="dialog"`, `aria-modal="true"`, `aria-labelledby`
- * - Escape key dismissal (respecting `lockClose` while destructive tasks run)
- * - Backdrop click dismissal (respecting `lockClose`)
- * - Keyboard Tab / Shift+Tab focus trap and focus restoration on close
+ * Accessible modal dialog built on `@radix-ui/react-dialog`:
+ * - Portals to `document.body` and applies `inert` / `aria-hidden` to background content
+ * - Stable focus trap that NEVER steals focus when `onClose` identity changes on re-render
+ * - Native nested Escape stack and focus restoration to trigger on close
+ * - Honors `lockClose` while destructive flash/restore operations are running
  */
 export function Modal({
   open,
   onClose,
   labelledBy,
+  describedBy,
+  srTitle,
+  initialFocusRef,
   lockClose = false,
   maxWidthClass = "max-w-md",
   children,
 }: ModalProps) {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    previousFocusRef.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-
-    const frame = window.requestAnimationFrame(() => {
-      const root = containerRef.current;
-      if (!root) return;
-      const focusables = root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
-      if (focusables.length > 0) {
-        focusables[0].focus();
-      } else {
-        root.focus();
-      }
-    });
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (!lockClose) {
-          e.preventDefault();
-          onClose();
-        }
-        return;
-      }
-      if (e.key !== "Tab") return;
-      const root = containerRef.current;
-      if (!root) return;
-      const focusables = Array.from(
-        root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
-      );
-      if (focusables.length === 0) {
-        e.preventDefault();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (e.shiftKey) {
-        if (document.activeElement === first || !root.contains(document.activeElement)) {
-          e.preventDefault();
-          last.focus();
-        }
-      } else if (
-        document.activeElement === last ||
-        !root.contains(document.activeElement)
-      ) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.removeEventListener("keydown", onKeyDown);
-      previousFocusRef.current?.focus();
-    };
-  }, [lockClose, onClose, open]);
-
-  if (!open) return null;
-
   return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby={labelledBy}
-      onMouseDown={(e) => {
-        if (!lockClose && e.target === e.currentTarget) {
+    <Dialog.Root
+      open={open}
+      onOpenChange={(nextOpen) => {
+        if (!nextOpen && !lockClose) {
           onClose();
         }
       }}
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
     >
-      <div
-        ref={containerRef}
-        tabIndex={-1}
-        className={`${maxWidthClass} w-full outline-none`}
-      >
-        {children}
-      </div>
-    </div>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs" />
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 pointer-events-none">
+          <Dialog.Content
+            aria-modal="true"
+            aria-labelledby={labelledBy}
+            aria-describedby={describedBy}
+            onOpenAutoFocus={(event) => {
+              if (initialFocusRef?.current) {
+                event.preventDefault();
+                initialFocusRef.current.focus();
+              }
+            }}
+            onEscapeKeyDown={(event) => {
+              if (lockClose) {
+                event.preventDefault();
+              }
+            }}
+            onPointerDownOutside={(event) => {
+              if (lockClose) {
+                event.preventDefault();
+              }
+            }}
+            onInteractOutside={(event) => {
+              if (lockClose) {
+                event.preventDefault();
+              }
+            }}
+            className={`${maxWidthClass} w-full outline-none pointer-events-auto max-h-[92vh] overflow-y-auto`}
+          >
+            {/* Visually hidden Radix Title ensures Radix's dev a11y check is always satisfied while
+                `aria-labelledby={labelledBy}` points assistive tech to the visible heading. */}
+            <Dialog.Title className="sr-only">
+              {srTitle ?? "Dialog"}
+            </Dialog.Title>
+            {children}
+          </Dialog.Content>
+        </div>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

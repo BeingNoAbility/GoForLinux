@@ -21,7 +21,14 @@ pub async fn cmd_build_virtual_usb(
     offline_cache_dir: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let intent = load_intent(&intent_path)?;
-    let _ = generate_payload(&intent, cat)?;
+    if let Err(errs) = intent.validate() {
+        return Err(CliError::Msg(
+            errs.into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
     let resolved =
         resolve_cli_offline_cache(&intent, cat, bundle_packages, offline_cache_dir).await?;
     let payload = generate_payload_with_pinned_hashes(&intent, cat, &resolved.pinned_direct_shas)?;

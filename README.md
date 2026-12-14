@@ -44,24 +44,26 @@ First-run notes:
 
 ### Option A: Create a `Linux To Go` Portable SSD
 
-1. **Connect a Fast USB SSD**: Plug in a **32 GB+** (128 GB – 1 TB recommended) USB 3.2 SSD flash drive or NVMe Portable SSD enclosure. For external SSD enclosures, enable **Show external USB SSDs / HDDs** below the drive list.
-2. **Customize & Check Drive Speed**: Choose your Linux edition, set your username and password, and pick your apps. In **Media & Flash**, select **`Linux To Go (Portable SSD Workstation)`** and run the 1-second `4K` random-write check (`>= 5.0 MB/s` ensures responsive desktop performance).
-3. **Flash & Boot Anywhere**: Click **Stream Linux To Go Portable SSD**. When finished, plug the drive into a USB 3.2 or Thunderbolt port on any x86_64 PC and select it from the UEFI Boot Menu. On first boot, the system automatically expands to fill your full SSD capacity and applies your account, Wi-Fi, and bundled apps.
+1. **Connect a Fast USB SSD**: Plug in a **32 GB+** (128 GB – 1 TB recommended) USB 3.2 SSD flash drive or NVMe Portable SSD enclosure. In Step 4, click **Show External Portable SSDs** if your NVMe enclosure reports as a fixed drive.
+2. **Choose Mode, Apps & Account**: In Step 1 (**System & Mode**), choose **`Linux To Go (Portable SSD)`** and pick Ubuntu, Fedora KDE, or Bazzite; pick apps in Step 2 (**Apps**), configure your account/Wi-Fi in Step 3 (**Account & Network**), and run the 1-second `4K` speed check (`>= 5.0 MB/s`) in Step 4 (**Review & Create**).
+3. **Flash & Boot Anywhere**: Click **Create Portable Linux SSD**. When finished, plug the drive into a USB 3.2 or Thunderbolt port on any 64-bit PC and select it from the UEFI Boot Menu. On first boot, the system automatically expands to fill your full SSD capacity and applies your account, Wi-Fi, and bundled apps.
 
 ### Option B: Dual-Boot Alongside Windows
 
-1. **Free Up Space in Windows**:
-   - Open Windows **Disk Management** (`diskmgmt.msc`), right-click a partition with spare room, and choose **Shrink Volume** (60 GB+ recommended). Leave the freed region as black **Unallocated** space without creating a new volume or formatting it.
-   - Open **Power Options** (`powercfg.cpl` -> *Choose what the power buttons do*) and uncheck **Turn on fast startup**.
-2. **Configure & Flash USB**: Launch GoForLinux (or import a `#r=` link from the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/)), set your Linux username and password, insert an 8 GB+ USB stick, and click **Create Pre-Configured Boot Media**. Partition headers and boot files are verified automatically before finishing.
-3. **Scan the Boot-Key Card & Reboot**: Select your PC brand on the completion screen (ASUS, Lenovo, ThinkPad, Dell, HP, Acer, MSI, Gigabyte) and scan the QR cheat-sheet with your phone for boot-menu hotkeys and BIOS storage tips. Reboot from USB into **`GoForLinux: Safe Preconfigured Install`** and select your free space.
+1. **Follow the Built-In Prep Checklist in Step 4**:
+   - Choose **For THIS PC** in Step 4 to see interactive host readiness checks (Windows Fast Startup, BitLocker, Intel VMD Safe Mode guide with 1-click `bcdedit` copy, and disk space). Choose **For ANOTHER PC** to hide local host warnings.
+   - Open Windows **Disk Management** (`diskmgmt.msc`) to shrink a partition (60 GB+ recommended, leaving **Unallocated** space) and disable **Fast Startup** in **Power Options** (`powercfg.cpl`).
+2. **Configure & Flash USB**: Launch GoForLinux (or copy a `#r=` link from the [Online Recipe Studio](https://beingnoability.github.io/GoForLinux/) — the Desktop app detects `#r=` links on your clipboard automatically), pick your edition and apps, set your Linux username and password, insert an 8 GB+ USB stick (identified by drive letter & volume label), and click **Create Installer USB**. Partition headers and boot files are verified automatically before finishing.
+3. **Scan the Boot-Key Card & Reboot**: On the dedicated Completion Screen, select your PC brand (ASUS, Lenovo, ThinkPad, Dell, HP, Acer, MSI, Gigabyte) and scan the `168×168` offline QR cheat-sheet with your phone for boot-menu hotkeys and target-language disk instructions. Reboot from USB into **`GoForLinux: Safe Preconfigured Install`** and select your free space.
 
 ## Key Capabilities
 
 - **Regional Mirror Speedtest & Offline App Pre-Bundling (`GFLCACHE`)**: Probes ISO, system package, RPM Fusion, and Flathub mirrors concurrently for your region (Global, Mainland China, Japan, Korea). Enabling **Offline App Pre-Bundling (`GFLCACHE`)** downloads your selected Flatpaks and native `.deb`/`.rpm` packages onto the USB drive ahead of time so installation completes offline.
 - **Desktop Comfort, Graphics & PC Gaming**: Configures NVIDIA/AMD drivers, MP4/H.264/HEVC codecs, Wayland fractional scaling, Variable Refresh Rate (VRR), 32-bit Vulkan, GameMode, and MangoHud. Includes `gfl-ntfs-steam-helper` for linking existing Windows NTFS `SteamLibrary` folders cleanly under Steam Proton.
 - **Input Methods & Developer Tooling**: Optional Pinyin, Japanese Mozc, and Korean Hangul input methods with crisp CJK font rendering; optional compiler toolchain (Git, C/C++, CMake, Python, `ripgrep`, JetBrains Mono), Rootless Podman or Docker Engine, SSH authorized keys, and `~/dotfiles` repository cloning.
-- **Shareable Setup Recipes & 1-Click USB Capacity Restore**: Export your distro and app selection as a compact `#r=` URL, `goforlinux://` app link, or `.gfl.json` file for friends, students, or teammates. Whenever you want your USB stick back for everyday storage, click **Restore Full Capacity** to reformat it as a single `FAT32` or `exFAT` drive.
+- **Web Recipe Studio & Top-500 Static Flathub Index**: Search 500 popular Flathub apps with real icons right in the browser (mobile-optimized handoff with QR & `#r=` copy link), and import instantly in the Desktop App via the clipboard banner or `goforlinux://` deep link.
+- **Disk & Cache Tools + 1-Click USB Capacity Restore**: Manage cached ISOs / `GFLCACHE` bundles and restore any multi-partition boot stick back to a full-capacity `FAT32` or `exFAT` drive inside the dedicated **Disk & Cache Tools** drawer.
+- **Supply-Chain Hardening**: Signed catalogs verified via Ed25519 Minisign key rotation ring; first-party Linux To Go releases publish immutable dated snapshots (`togo-YYYY-MM-DD`) alongside `SHA256SUMS.minisig` enforcement (when `GFL_TOGO_MINISIGN_KEY` is configured).
 
 ## Command-Line (`gfl`) Examples
 
@@ -101,7 +103,12 @@ cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run b
 # 3. Run Rust formatting check, Clippy lints, and workspace test suite
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+CI=true cargo test --workspace
+
+# 4. Run real Docker (Ubuntu 24.04 + Fedora 41) & KVM + OVMF Microsoft Secure Boot E2E verification
+./tests/e2e-docker/run-agent-tests.sh
+cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
+./scripts/verify-heavy-kvm.sh --distro ubuntu-26.04-lts-desktop
 ```
 
 For technical architecture and schema references, see [docs/architecture-and-mvp.md](docs/architecture-and-mvp.md), [docs/schemas.md](docs/schemas.md), and [docs/distro-adapters.md](docs/distro-adapters.md).

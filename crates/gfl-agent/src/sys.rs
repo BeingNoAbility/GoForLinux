@@ -188,35 +188,144 @@ fn write_lines_set(path: &Path, items: &BTreeSet<String>) -> io::Result<()> {
     write_file_mode(path, body.as_bytes(), 0o644)
 }
 
-/// Write `data` atomically (temp file + rename) with explicit POSIX permissions (no race window
-/// where a `0600` secret file briefly inherits a permissive umask).
+/// Write `data` atomically (random temp file + `create_new` + `O_NOFOLLOW` + rename) with
+/// explicit POSIX permissions so no symlink squatting or umask race window exists.
 pub fn write_file_mode(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension(format!("gfl-tmp-{}", std::process::id()));
+    let mut rand_bytes = [0u8; 8];
+    if getrandom::fill(&mut rand_bytes).is_err() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            ^ (std::process::id() as u64);
+        rand_bytes = nanos.to_le_bytes();
+    }
+    let tmp_name = format!(".gfl-tmp-{}", hex::encode(rand_bytes));
+    let tmp = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        if let Err(e) = f.write_all(data).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
     #[cfg(not(unix))]
     {
         let _ = mode;
-        fs::write(&tmp, data)?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        if let Err(e) = f.write_all(data) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
+}
+
+/// Verify that `base` itself and every existing component from `base` down to `target` (inclusive)
+/// contains NO symbolic links. Prevents root-to-user-home symlink privilege escalation when
+/// writing or chowning files under an untrusted user's `$HOME`.
+pub fn verify_no_symlinks_under(base: &Path, target: &Path) -> io::Result<()> {
+    if let Ok(bm) = fs::symlink_metadata(base)
+        && bm.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing symlinked base directory `{}`", base.display()),
+        ));
+    }
+    let rel = target.strip_prefix(base).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "target `{}` escapes base `{}`",
+                target.display(),
+                base.display()
+            ),
+        )
+    })?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "SECURITY: refusing symlink component `{}` under `{}`",
+                                cur.display(),
+                                base.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe path component in `{}`", target.display()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check whether a Unix group exists across NSS (`getent group`), `/etc/group`, AND
+/// `/usr/lib/group` (critical for Fedora Atomic / Bazzite `nss-altfiles` where `wheel`
+/// lives in `/usr/lib/group` rather than `/etc/group`).
+pub fn group_exists(root_prefix: &Path, grp: &str) -> bool {
+    if grp.is_empty() || grp.contains(':') {
+        return false;
+    }
+    if root_prefix.as_os_str().is_empty()
+        && command_exists("getent")
+        && Command::new("getent")
+            .args(["group", grp])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    let prefix = format!("{grp}:");
+    for db in ["/etc/group", "/usr/lib/group"] {
+        if let Ok(raw) = fs::read_to_string(join_root(root_prefix, db))
+            && raw.lines().any(|l| l.starts_with(&prefix))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Read effective UID from `/proc/self/status` (pure Rust, zero libc dependency).
@@ -333,15 +442,20 @@ pub fn lookup_passwd_user(root_prefix: &Path, username: &str) -> Option<(u32, u3
     None
 }
 
-/// Recursively chown a path inside the target root to `(uid, gid)` when running as root.
+/// Recursively `lchown` a path inside the target root to `(uid, gid)` when running as root.
+/// Uses `symlink_metadata` + `lchown` so symlinks planted inside a user's home directory are
+/// NEVER followed to arbitrary root-owned files (e.g. `/etc/shadow`).
 pub fn chown_recursive_if_root(path: &Path, uid: u32, gid: u32) {
     #[cfg(unix)]
     {
         if current_euid() != 0 {
             return;
         }
-        let _ = std::os::unix::fs::chown(path, Some(uid), Some(gid));
-        if path.is_dir()
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        let _ = std::os::unix::fs::lchown(path, Some(uid), Some(gid));
+        if meta.file_type().is_dir()
             && let Ok(entries) = fs::read_dir(path)
         {
             for entry in entries.flatten() {
@@ -355,7 +469,8 @@ pub fn chown_recursive_if_root(path: &Path, uid: u32, gid: u32) {
     }
 }
 
-/// Write a file into `/etc/skel/<rel>` and `<home>/<rel>` with proper ownership.
+/// Write a file into `/etc/skel/<rel>` and `<home>/<rel>` with proper ownership, refusing any
+/// symbolic link along `<home>/<rel>` to prevent root-to-user-home privilege escalation.
 pub fn write_user_file(
     paths: &AgentPaths,
     username: &str,
@@ -373,9 +488,13 @@ pub fn write_user_file(
     write_file_mode(&skel_dst, format!("{content}\n").as_bytes(), 0o644)?;
 
     if let Some((uid, gid, home)) = lookup_passwd_user(&paths.root_prefix, username)
-        && home.is_dir()
+        && fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir())
     {
         let dst = home.join(rel);
+        if let Err(e) = verify_no_symlinks_under(&home, &dst) {
+            paths.log(&format!("blocked unsafe user file write: {e}"));
+            return Err(e);
+        }
         write_file_mode(&dst, format!("{content}\n").as_bytes(), 0o644)?;
         if let Some(top) = rel.split('/').next() {
             chown_recursive_if_root(&home.join(top), uid, gid);
@@ -611,7 +730,8 @@ pub fn wait_network(
     false
 }
 
-/// Download `url` to `dest`, enforcing low-speed abort, optional SHA-256, and `.deb`/`.rpm` magic.
+/// Download `url` to `dest`, enforcing HTTPS-only transport (blocking HTTP downgrade redirects),
+/// low-speed abort, optional SHA-256, and `.deb`/`.rpm` magic.
 pub fn download_verified_file(
     paths: &AgentPaths,
     url: &str,
@@ -619,6 +739,12 @@ pub fn download_verified_file(
     expected_sha256: Option<&str>,
     secrets: &TargetPlanSecrets,
 ) -> bool {
+    if !url.starts_with("https://") {
+        paths.log(&format!(
+            "SECURITY: refusing non-HTTPS download URL `{url}`"
+        ));
+        return false;
+    }
     let envs = proxy_env_pairs(secrets);
     let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let dest_s = dest.to_string_lossy().into_owned();
@@ -629,6 +755,10 @@ pub fn download_verified_file(
             &[
                 "-g",
                 "-fL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "--retry",
                 "2",
                 "--connect-timeout",
@@ -647,7 +777,15 @@ pub fn download_verified_file(
         run_logged(
             paths,
             "wget",
-            &["-q", "--tries=2", "--timeout=20", "-O", &dest_s, url],
+            &[
+                "-q",
+                "--https-only",
+                "--tries=2",
+                "--timeout=20",
+                "-O",
+                &dest_s,
+                url,
+            ],
             &env_refs,
         )
     } else {

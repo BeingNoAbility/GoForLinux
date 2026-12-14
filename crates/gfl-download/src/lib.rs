@@ -298,7 +298,7 @@ pub async fn resolve_expected_sha256_verified(
             Ok(r) => {
                 if require_signature {
                     return Err(DownloadError::Checksum(format!(
-                        "required checksum signature `{sig_url}` returned HTTP {}",
+                        "required checksum signature `{sig_url}` returned HTTP {} (set GFL_TOGO_MINISIGN_KEY in CI to publish `.minisig`, or set GFL_ALLOW_UNSIGNED_FIRST_PARTY_CHECKSUM=1 only for local dev testing)",
                         r.status().as_u16()
                     )));
                 }
@@ -492,10 +492,13 @@ pub async fn download_iso_with_fallback_cancellable(
         return Err(DownloadError::Cancelled);
     }
 
-    // Fast path: reuse an already-verified destination ISO in cache.
+    // Fast path: reuse an already-verified destination ISO/To-Go image in cache.
+    // For rolling-checksum assets (`iso.sha256.is_none()`, e.g. Bazzite or monthly To-Go rebuilds),
+    // catalog `size_bytes` is only an estimate, so always verify any non-empty cached file by SHA-256.
     if let Ok(meta) = tokio::fs::metadata(dest).await
         && meta.is_file()
-        && (iso.size_bytes == 0 || meta.len() == iso.size_bytes)
+        && meta.len() > 0
+        && (iso.size_bytes == 0 || iso.sha256.is_none() || meta.len() == iso.size_bytes)
     {
         let dest_clone = dest.to_path_buf();
         let cancel_clone = cancel_flag.clone();
@@ -1376,5 +1379,101 @@ mod tests {
         let res = sha256_file_cancellable(&tmp, Some(&flag));
         let _ = std::fs::remove_file(&tmp);
         assert!(matches!(res, Err(DownloadError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn resolve_expected_sha256_verified_enforces_minisig_when_required() {
+        use gfl_testkit::{MockServer, Route};
+        use minisign::{KeyAlgorithm, KeyPair};
+        use std::io::Cursor;
+
+        let kp_trusted = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let kp_rogue = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let trusted_pk = kp_trusted.pk.to_base64();
+        let hash = "a".repeat(64);
+        let sums = format!("{hash}  gfl-togo-ubuntu-26.04-amd64.raw.zst\n");
+
+        let valid_sig = minisign::sign(
+            Some(&kp_trusted.pk),
+            &kp_trusted.sk,
+            Cursor::new(sums.as_bytes()),
+            Some("test valid"),
+            None,
+        )
+        .unwrap()
+        .into_string();
+        let rogue_sig = minisign::sign(
+            Some(&kp_rogue.pk),
+            &kp_rogue.sk,
+            Cursor::new(sums.as_bytes()),
+            Some("test rogue"),
+            None,
+        )
+        .unwrap()
+        .into_string();
+
+        let client = reqwest::Client::new();
+
+        // 1. Missing .minisig MUST fail closed when require_signature == true.
+        let srv_unsigned = MockServer::start([("/SHA256SUMS", Route::ok(sums.clone()))]).await;
+        let iso_unsigned = IsoSpec {
+            filename: "gfl-togo-ubuntu-26.04-amd64.raw.zst".into(),
+            size_bytes: 0,
+            sha256: None,
+            checksum_url: srv_unsigned.url("/SHA256SUMS"),
+            relative_path: "gfl-togo-ubuntu-26.04-amd64.raw.zst".into(),
+        };
+        let err =
+            resolve_expected_sha256_verified(&client, &iso_unsigned, &[trusted_pk.as_str()], true)
+                .await
+                .unwrap_err();
+        assert!(
+            err.to_string().contains("404"),
+            "expected HTTP 404 fail-closed error, got: {err}"
+        );
+        // Upstream third-party mode (require_signature == false) still tolerates 404.
+        assert_eq!(
+            resolve_expected_sha256_verified(&client, &iso_unsigned, &[trusted_pk.as_str()], false)
+                .await
+                .unwrap(),
+            hash
+        );
+
+        // 2. Rogue signature MUST fail closed regardless of require_signature flag.
+        let srv_rogue = MockServer::start([
+            ("/SHA256SUMS", Route::ok(sums.clone())),
+            ("/SHA256SUMS.minisig", Route::ok(rogue_sig)),
+        ])
+        .await;
+        let iso_rogue = IsoSpec {
+            checksum_url: srv_rogue.url("/SHA256SUMS"),
+            ..iso_unsigned.clone()
+        };
+        assert!(
+            resolve_expected_sha256_verified(&client, &iso_rogue, &[trusted_pk.as_str()], true)
+                .await
+                .is_err()
+        );
+        assert!(
+            resolve_expected_sha256_verified(&client, &iso_rogue, &[trusted_pk.as_str()], false)
+                .await
+                .is_err()
+        );
+
+        // 3. Valid trusted Minisign signature succeeds with require_signature == true.
+        let srv_signed = MockServer::start([
+            ("/SHA256SUMS", Route::ok(sums)),
+            ("/SHA256SUMS.minisig", Route::ok(valid_sig)),
+        ])
+        .await;
+        let iso_signed = IsoSpec {
+            checksum_url: srv_signed.url("/SHA256SUMS"),
+            ..iso_unsigned
+        };
+        let verified =
+            resolve_expected_sha256_verified(&client, &iso_signed, &[trusted_pk.as_str()], true)
+                .await
+                .unwrap();
+        assert_eq!(verified, hash);
     }
 }

@@ -245,20 +245,20 @@ pub fn flash_usb_raw_privileged(
     #[cfg(windows)]
     {
         if win_pipe::is_current_process_elevated() {
-            return worker::execute_raw_flash_job(&req, on_progress);
+            return worker::execute_raw_flash_job(&req, cancel, on_progress);
         }
         win_pipe::invoke_elevated_stream_helper("flash-usb-raw", req, cancel, on_progress)
     }
     #[cfg(target_os = "macos")]
     {
         if unix_sock::is_unix_root() {
-            return worker::execute_raw_flash_job(&req, on_progress);
+            return worker::execute_raw_flash_job(&req, cancel, on_progress);
         }
         unix_sock::invoke_unix_elevated_stream_helper("flash-usb-raw", req, cancel, on_progress)
     }
     #[cfg(target_os = "linux")]
     {
-        match worker::execute_raw_flash_job(&req, on_progress) {
+        match worker::execute_raw_flash_job(&req, cancel.clone(), on_progress) {
             Ok(res) => Ok(res),
             Err(err) if !unix_sock::is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
                 unix_sock::invoke_unix_elevated_stream_helper(
@@ -273,8 +273,7 @@ pub fn flash_usb_raw_privileged(
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        let _ = cancel;
-        worker::execute_raw_flash_job(&req, on_progress)
+        worker::execute_raw_flash_job(&req, cancel, on_progress)
     }
 }
 
@@ -432,7 +431,7 @@ mod tests {
             expected_iso_sha256: None,
             expected_offline_direct_sha256: Default::default(),
         };
-        let err = execute_raw_flash_job(&job, &mut |_| {}).unwrap_err();
+        let err = execute_raw_flash_job(&job, None, &mut |_| {}).unwrap_err();
         assert!(err.contains("Cannot open ISO"), "{err}");
 
         let togo_job = FlashToGoJob {
@@ -532,5 +531,121 @@ mod tests {
         drop(guard);
         assert!(!dir_path.exists());
         let _ = UsbLayout::SingleFat32;
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_stream_helper_observes_cancel_control_frame_and_eof_self_termination() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        // 1. Explicit bidirectional `{"cmd":"cancel","token":"..."}` frame from parent aborts helper in <500ms.
+        let (guard, token) = unix_sock::UnixElevSocketGuard::create_fresh().unwrap();
+        let sock_path = guard.sock_path.clone();
+        let self_uid = unsafe { libc::geteuid() };
+        let tok_client = token.clone();
+        let helper_observed_cancel = Arc::new(AtomicBool::new(false));
+        let helper_observed_clone = Arc::clone(&helper_observed_cancel);
+
+        let client_handle = std::thread::spawn(move || {
+            let stream = unix_sock::connect_unix_helper_socket(&sock_path).unwrap();
+            run_authenticated_helper_stream_unix::<String, String, _>(
+                stream,
+                &tok_client,
+                "cancel-test",
+                |_job, cancel, on_prog| {
+                    on_prog(WriteProgress {
+                        bytes_done: 10,
+                        bytes_total: 100,
+                        current: "flashing".into(),
+                    });
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if cancel.load(Ordering::SeqCst) {
+                            helper_observed_clone.store(true, Ordering::SeqCst);
+                            return Err("USB write cancelled by user".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok("unexpectedly finished".into())
+                },
+            )
+        });
+
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_cb = Arc::clone(&aborted);
+        let start = Instant::now();
+        let out = unix_sock::serve_unix_stream_handshake_once_for_uid::<String, String>(
+            &guard,
+            &token,
+            &"dummy-job".to_string(),
+            &aborted,
+            self_uid,
+            &mut |_wp| {
+                // Trigger cancel right after first progress frame arrives!
+                aborted_cb.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap();
+        assert!(out.is_none());
+        let code = client_handle.join().unwrap();
+        assert!(
+            helper_observed_cancel.load(Ordering::SeqCst),
+            "helper must receive cancel frame and flip AtomicBool"
+        );
+        assert_ne!(code, 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "cancel propagation took too long: {:?}",
+            start.elapsed()
+        );
+
+        // 2. Abrupt parent disconnect (EOF without cancel frame) also flips cancel in helper!
+        let (s_parent, s_helper) = std::os::unix::net::UnixStream::pair().unwrap();
+        let eof_observed = Arc::new(AtomicBool::new(false));
+        let eof_clone = Arc::clone(&eof_observed);
+        let tok2 = "fedcba9876543210fedcba9876543210".to_string();
+        let tok2_client = tok2.clone();
+        let helper2 = std::thread::spawn(move || {
+            run_authenticated_helper_stream_unix::<String, String, _>(
+                s_helper,
+                &tok2_client,
+                "eof-test",
+                |_job, cancel, _on_prog| {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while Instant::now() < deadline {
+                        if cancel.load(Ordering::SeqCst) {
+                            eof_clone.store(true, Ordering::SeqCst);
+                            return Err("cancelled on EOF".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Ok("never".into())
+                },
+            )
+        });
+        {
+            use std::io::{BufRead, BufReader, Write};
+            let mut r = BufReader::new(s_parent.try_clone().unwrap());
+            let mut hello = String::new();
+            r.read_line(&mut hello).unwrap();
+            assert!(verify_client_hello_line(hello.as_bytes(), &tok2));
+            let mut req = serde_json::to_vec(&AuthenticatedStreamRequest {
+                token: tok2.clone(),
+                job: "job".to_string(),
+            })
+            .unwrap();
+            req.push(b'\n');
+            (&s_parent).write_all(&req).unwrap();
+            // Immediately drop parent stream to simulate parent crash / SIGKILL -> EOF!
+            drop(r);
+            drop(s_parent);
+        }
+        let code2 = helper2.join().unwrap();
+        assert!(
+            eof_observed.load(Ordering::SeqCst),
+            "helper must self-terminate when parent disconnects (EOF)"
+        );
+        assert_ne!(code2, 0);
     }
 }

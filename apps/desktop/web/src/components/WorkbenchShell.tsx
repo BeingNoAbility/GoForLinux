@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -6,12 +6,10 @@ import {
   Boxes,
   Check,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  ClipboardPaste,
   Copy,
   Cpu,
   Disc,
-  Download,
   Eye,
   Languages,
   Loader2,
@@ -19,7 +17,7 @@ import {
   MonitorCog,
   PanelLeftClose,
   PanelLeftOpen,
-  Rocket,
+  RefreshCw,
   RotateCcw,
   Share2,
   ShieldAlert,
@@ -27,18 +25,13 @@ import {
   Sparkles,
   Terminal,
   UserCheck,
-  Wifi,
+  Wrench,
   X,
 } from "lucide-react";
 import { UI_LANG_LABELS, type UiLang } from "../i18n";
 import {
-  DESKTOP_DOWNLOAD_OS_ORDER,
-  getReleaseDownloadProfile,
-} from "../lib/hostPlatform";
-import {
-  buildCliInitSnippet,
-  encodeRecipeDeepLink,
   encodeRecipeShareHash,
+  importRecipeTextOrShare,
 } from "../lib/recipe";
 import type { WorkbenchSection } from "../lib/validation";
 import {
@@ -47,16 +40,20 @@ import {
   useEnvironment,
   useIntentConfig,
 } from "../state/wizardStore";
+import { summarizePipelineProgress } from "../stores/pipelineProgress";
+import type { GflRecipe } from "../types/gfl";
 import { PayloadPreviewModal } from "./PayloadPreviewModal";
 import { RecipeModal, copyTextToClipboard } from "./RecipeModal";
+import { ToolsModal } from "./ToolsModal";
+import { Button } from "./ui/Button";
+import { announceStatus } from "./ui/LiveRegion";
 import { Modal } from "./ui/Modal";
-import { summarizePipelineProgress } from "../stores/pipelineProgress";
+import { StatusIndicator } from "./ui/StatusIndicator";
 
 const DESKTOP_SECTION_LIST: WorkbenchSection[] = [
   "system",
-  "account",
-  "network",
   "apps",
+  "account",
   "flash",
 ];
 
@@ -69,6 +66,10 @@ function nextUiLang(cur: UiLang): UiLang {
   return UI_LANG_ORDER[(idx + 1) % UI_LANG_ORDER.length] ?? "en";
 }
 
+/**
+ * Compact sidebar status dock shown ONLY while a media build/restore is running or just finished.
+ * Eliminates the competing second emerald primary CTA in the sidebar during configuration.
+ */
 function SidebarBuildDockCard({
   compact = false,
   onNavigate,
@@ -76,9 +77,8 @@ function SidebarBuildDockCard({
   compact?: boolean;
   onNavigate?: () => void;
 }) {
-  const { isTauri, t } = useEnvironment();
-  const { section, setSection, readiness, safetyMode, output } =
-    useIntentConfig();
+  const { t } = useEnvironment();
+  const { setSection } = useIntentConfig();
   const { building, restoringUsb, pipelineEvents, maxProgressPct, buildResult } =
     useBuildPipeline();
 
@@ -101,9 +101,9 @@ function SidebarBuildDockCard({
           onClick={handleGoFlash}
           title={`${label} (${pct}%)`}
           aria-label={`${label} (${pct}%)`}
-          className="w-10 h-10 mx-auto rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/40 flex flex-col items-center justify-center gap-0.5 text-emerald-300 transition cursor-pointer"
+          className="gfl-touch-target w-10 h-10 mx-auto rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/45 flex flex-col items-center justify-center gap-0.5 text-emerald-300 transition cursor-pointer select-none"
         >
-          <Loader2 className="w-4 h-4 animate-spin" />
+          <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none" />
           <span className="text-[9px] font-mono tabular-nums leading-none">
             {pct}%
           </span>
@@ -115,23 +115,23 @@ function SidebarBuildDockCard({
       <button
         type="button"
         onClick={handleGoFlash}
-        className="w-full text-left rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/40 p-2.5 space-y-1.5 transition cursor-pointer"
+        className="w-full text-left rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/45 p-2.5 space-y-1.5 transition cursor-pointer select-none"
       >
         <div className="flex items-center justify-between gap-2 text-xs">
           <span className="inline-flex items-center gap-1.5 font-medium text-emerald-300 truncate">
-            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none shrink-0" />
             <span className="truncate">{label}</span>
           </span>
-          <span className="font-mono tabular-nums text-[11px] text-zinc-300 shrink-0">
+          <span className="font-mono tabular-nums text-[11px] text-fg-secondary shrink-0">
             {pct}%
           </span>
         </div>
         {info?.telemetry && !restoringUsb && (
-          <div className="text-[11px] font-mono tabular-nums text-zinc-400 truncate">
+          <div className="text-[11px] font-mono tabular-nums text-fg-muted truncate">
             {info.telemetry}
           </div>
         )}
-        <div className="w-full h-1.5 rounded-full bg-surface-3 overflow-hidden">
+        <div className="w-full h-1.5 rounded-full bg-surface-well overflow-hidden">
           <div
             className="h-full bg-emerald-400 transition-all duration-200"
             style={{ width: `${pct}%` }}
@@ -141,91 +141,33 @@ function SidebarBuildDockCard({
     );
   }
 
-  if (section === "flash") {
-    if (buildResult) {
-      if (compact) {
-        return (
-          <div
-            title={t.step4.doneTitle}
-            className="w-10 h-9 mx-auto rounded-md bg-emerald-500/[0.12] border border-emerald-500/30 flex items-center justify-center text-emerald-300"
-          >
-            <CheckCircle2 className="w-4 h-4" />
-          </div>
-        );
-      }
+  if (buildResult) {
+    if (compact) {
       return (
-        <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-2.5 py-2 flex items-center gap-2 text-xs text-emerald-300">
-          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-          <span className="truncate font-medium">{t.step4.doneTitle}</span>
-        </div>
+        <button
+          type="button"
+          onClick={handleGoFlash}
+          title={t.step4.doneTitle}
+          aria-label={t.step4.doneTitle}
+          className="gfl-touch-target w-10 h-9 mx-auto rounded-md bg-emerald-500/[0.12] border border-emerald-500/35 flex items-center justify-center text-emerald-300 cursor-pointer select-none"
+        >
+          <CheckCircle2 className="w-4 h-4" />
+        </button>
       );
     }
-    return null;
-  }
-
-  const issueCount = readiness.issues.length;
-  const isArmed =
-    isTauri &&
-    output.mode !== "linux_to_go" &&
-    safetyMode === "full_wipe_unattended";
-  const ctaLabel = isTauri
-    ? t.workbench.status.goToBuild
-    : t.workbench.status.webGoToExport;
-
-  if (compact) {
     return (
       <button
         type="button"
         onClick={handleGoFlash}
-        title={
-          issueCount > 0
-            ? `${ctaLabel} (${issueCount} ${t.workbench.status.pendingItems})`
-            : ctaLabel
-        }
-        aria-label={ctaLabel}
-        className={`relative w-10 h-9 mx-auto rounded-md flex items-center justify-center transition cursor-pointer ${
-          isArmed
-            ? "bg-rose-500 hover:bg-rose-400 text-white"
-            : readiness.canBuild
-              ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
-              : "bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-zinc-100"
-        }`}
+        className="w-full text-left rounded-md bg-emerald-500/[0.09] hover:bg-emerald-500/[0.14] border border-emerald-500/35 px-2.5 py-2 flex items-center gap-2 text-xs text-emerald-300 transition cursor-pointer select-none"
       >
-        <Rocket className="w-4 h-4" />
-        {issueCount > 0 && (
-          <span className="absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full bg-amber-500 text-zinc-950 text-[9px] font-mono font-bold flex items-center justify-center">
-            {issueCount}
-          </span>
-        )}
+        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+        <span className="truncate font-medium">{t.step4.doneTitle}</span>
       </button>
     );
   }
 
-  return (
-    <button
-      type="button"
-      onClick={handleGoFlash}
-      className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-md text-xs font-semibold transition cursor-pointer ${
-        isArmed
-          ? "bg-rose-500 hover:bg-rose-400 text-white"
-          : readiness.canBuild
-            ? "bg-emerald-500 hover:bg-emerald-400 text-zinc-950"
-            : "bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-zinc-100"
-      }`}
-    >
-      <span className="inline-flex items-center gap-1.5 truncate">
-        <Rocket className="w-3.5 h-3.5 shrink-0" />
-        <span className="truncate">{ctaLabel}</span>
-      </span>
-      {issueCount > 0 ? (
-        <span className="text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">
-          {issueCount} {t.workbench.status.pendingItems}
-        </span>
-      ) : (
-        <ArrowRight className="w-3.5 h-3.5 shrink-0" />
-      )}
-    </button>
-  );
+  return null;
 }
 
 export function WorkbenchShell({ children }: { children: ReactNode }) {
@@ -236,8 +178,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     t,
     catalog,
     hostPreflight,
-    webDownloadOs,
-    setWebDownloadOs,
+    refreshingPreflight,
+    refreshHostPreflight,
   } = useEnvironment();
   const {
     isBusy,
@@ -259,22 +201,67 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     output,
     activeRecipeBanner,
     dismissRecipeBanner,
+    importRecipeFromInput,
     resetSavedPreferences,
     readiness,
   } = useIntentConfig();
-  const { speedtest, speedtesting, usbDisks } = useDiagnostics();
+  const { usbDisks } = useDiagnostics();
 
   const resetTitleId = useId();
+  const preflightTitleId = useId();
   const [previewOpen, setPreviewOpen] = useState(false);
   const [recipeModalOpen, setRecipeModalOpen] = useState(false);
+  const [toolsModalOpen, setToolsModalOpen] = useState(false);
   const [resetModalOpen, setResetModalOpen] = useState(false);
-  const [preflightDrawerOpen, setPreflightDrawerOpen] = useState(false);
-  const [webCopiedKind, setWebCopiedKind] = useState<
-    "mobileLink" | "pcDownload" | "cli" | null
-  >(null);
+  const [preflightModalOpen, setPreflightModalOpen] = useState(false);
+  const [webCopiedMobileLink, setWebCopiedMobileLink] = useState(false);
 
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [desktopCollapsed, setDesktopCollapsed] = useState(false);
+
+  // Desktop-only startup & window-focus clipboard `#r=` recipe auto-sniff banner
+  const dismissedClipboardRef = useRef<string | null>(null);
+  const [clipboardRecipeBanner, setClipboardRecipeBanner] = useState<{
+    raw: string;
+    recipe: GflRecipe;
+  } | null>(null);
+
+  const probeDesktopClipboard = useCallback(() => {
+    if (!isTauri || isBusy) return;
+    if (typeof navigator === "undefined" || !navigator.clipboard?.readText) {
+      return;
+    }
+    navigator.clipboard
+      .readText()
+      .then((clip) => {
+        const trimmed = clip.trim();
+        if (
+          !trimmed ||
+          trimmed.length > 24_576 ||
+          trimmed === dismissedClipboardRef.current ||
+          (!trimmed.includes("r=") && !trimmed.includes('"distro_id"'))
+        ) {
+          return;
+        }
+        try {
+          const parsed = importRecipeTextOrShare(trimmed, catalog);
+          setClipboardRecipeBanner({ raw: trimmed, recipe: parsed });
+        } catch {
+          // Ignore non-recipe clipboard content silently.
+        }
+      })
+      .catch(() => {
+        // Ignore denied clipboard permissions silently.
+      });
+  }, [catalog, isBusy, isTauri]);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    probeDesktopClipboard();
+    const onFocus = () => probeDesktopClipboard();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [isTauri, probeDesktopClipboard]);
 
   useEffect(() => {
     if (!pendingFocusDomId) return;
@@ -288,7 +275,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         }
       }
       clearPendingFocus();
-    }, 40);
+    }, 45);
     return () => window.clearTimeout(timer);
   }, [clearPendingFocus, pendingFocusDomId, section]);
 
@@ -299,7 +286,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         mobileDrawerOpen &&
         !previewOpen &&
         !recipeModalOpen &&
-        !resetModalOpen
+        !toolsModalOpen &&
+        !resetModalOpen &&
+        !preflightModalOpen
       ) {
         setMobileDrawerOpen(false);
         return;
@@ -315,7 +304,14 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [mobileDrawerOpen, previewOpen, recipeModalOpen, resetModalOpen]);
+  }, [
+    mobileDrawerOpen,
+    preflightModalOpen,
+    previewOpen,
+    recipeModalOpen,
+    resetModalOpen,
+    toolsModalOpen,
+  ]);
 
   const currentDistro =
     catalog?.distros.find((d) => d.id === distroId) ?? catalog?.distros[0];
@@ -330,7 +326,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     experience.ime_preset !== "none",
   ].filter(Boolean).length;
 
-  const topIsoMirror = speedtest?.iso.results.find((r) => r.reachable);
   const selectedUsb = usbDisks.find((d) => d.disk_id === output.target_disk_id);
 
   const actionableAdvisories =
@@ -351,7 +346,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     icon: ReactNode;
     status: "ready" | "incomplete" | "error";
     badge?: ReactNode;
-    railDotClass?: string;
+    railStatus?: "success" | "warning" | "danger";
   }[] = [
     {
       id: "system",
@@ -360,81 +355,32 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         : t.studio.webSteps.system,
       title: `1. ${isTauri ? t.workbench.sections.system : t.studio.webSteps.system}`,
       subtitle: `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${enabledTweaksCount} ${t.workbench.subtitles.tweaksSuffix}`,
-      icon: <MonitorCog className="w-4 h-4 shrink-0" />,
+      icon: <MonitorCog className="w-4 h-4 shrink-0" aria-hidden="true" />,
       status: readiness.sectionStatus.system,
-      railDotClass:
-        readiness.sectionStatus.system === "error" ? "bg-rose-400" : undefined,
+      railStatus:
+        readiness.sectionStatus.system === "error" ? "danger" : undefined,
       badge:
         readiness.sectionStatus.system === "error" ? (
-          <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+          <StatusIndicator tone="danger" srPrefix={t.workbench.status.errorItems} />
         ) : null,
-    },
-    {
-      id: "account",
-      shortTitle: t.workbench.sections.account,
-      title: `2. ${t.workbench.sections.account}`,
-      subtitle:
-        plainPassword.length === 0
-          ? `${username || "linux"} · ${t.workbench.subtitles.passwordPending}`
-          : `${username} · ${t.regions[localization.region_profile].split(" (")[0]}`,
-      icon: <UserCheck className="w-4 h-4 shrink-0" />,
-      status: readiness.sectionStatus.account,
-      railDotClass:
-        readiness.sectionStatus.account === "error"
-          ? "bg-rose-400"
-          : readiness.sectionStatus.account === "incomplete"
-            ? "bg-amber-400"
-            : "bg-emerald-400",
-      badge:
-        readiness.sectionStatus.account === "error" ? (
-          <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
-        ) : readiness.sectionStatus.account === "incomplete" ? (
-          <span
-            title={t.workbench.subtitles.passwordPending}
-            className="w-2 h-2 rounded-full bg-amber-400 shrink-0"
-          />
-        ) : (
-          <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-        ),
-    },
-    {
-      id: "network",
-      shortTitle: t.workbench.sections.network,
-      title: `3. ${t.workbench.sections.network}`,
-      subtitle: `${
-        topIsoMirror
-          ? topIsoMirror.name.split(" (")[0]
-          : t.workbench.subtitles.mirrorDefault
-      }${isTauri && wifi?.ssid ? ` · ${wifi.ssid}` : ""}`,
-      icon: <Wifi className="w-4 h-4 shrink-0" />,
-      status: readiness.sectionStatus.network,
-      railDotClass:
-        readiness.sectionStatus.network === "error" ? "bg-rose-400" : undefined,
-      badge: speedtesting ? (
-        <Loader2 className="w-3.5 h-3.5 text-zinc-400 animate-spin shrink-0" />
-      ) : readiness.sectionStatus.network === "error" ? (
-        <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
-      ) : null,
     },
     {
       id: "apps",
       shortTitle: isTauri ? t.workbench.sections.apps : t.studio.webSteps.apps,
-      title: isTauri
-        ? `4. ${t.workbench.sections.apps}`
-        : `2. ${t.studio.webSteps.apps}`,
+      title: `2. ${isTauri ? t.workbench.sections.apps : t.studio.webSteps.apps}`,
       subtitle:
         selectedAppCount > 0
           ? `${t.workbench.subtitles.appsSelected} ${selectedAppCount} ${t.workbench.subtitles.appsUnit}`
           : t.workbench.subtitles.appsClean,
-      icon: <Boxes className="w-4 h-4 shrink-0" />,
+      icon: <Boxes className="w-4 h-4 shrink-0" aria-hidden="true" />,
       status: "ready",
-      railDotClass: selectedAppCount > 0 ? "bg-emerald-400" : undefined,
+      railStatus: selectedAppCount > 0 ? "success" : undefined,
       badge: (
         <span
           className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
             selectedAppCount > 0
-              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
-              : "bg-white/[0.05] text-zinc-400"
+              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+              : "bg-white/[0.06] text-fg-muted"
           }`}
         >
           {selectedAppCount}
@@ -442,12 +388,43 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       ),
     },
     {
+      id: "account",
+      shortTitle: t.workbench.sections.account,
+      title: `3. ${t.workbench.sections.account}`,
+      subtitle:
+        plainPassword.length < 4 || !username.trim()
+          ? `${username || t.v05.account.usernamePlaceholder} · ${t.workbench.subtitles.passwordPending}`
+          : `${username}${wifi?.ssid ? ` · ${wifi.ssid}` : ` · ${t.regions[localization.region_profile].split(" (")[0]}`}`,
+      icon: <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />,
+      status: readiness.sectionStatus.account,
+      railStatus:
+        readiness.sectionStatus.account === "error"
+          ? "danger"
+          : readiness.sectionStatus.account === "incomplete"
+            ? "warning"
+            : "success",
+      badge:
+        readiness.sectionStatus.account === "error" ? (
+          <StatusIndicator tone="danger" srPrefix={t.workbench.status.errorItems} />
+        ) : readiness.sectionStatus.account === "incomplete" ? (
+          <StatusIndicator
+            tone="warning"
+            srPrefix={t.workbench.subtitles.passwordPending}
+          />
+        ) : (
+          <StatusIndicator
+            tone="success"
+            srPrefix={t.workbench.subtitles.accountReady}
+          />
+        ),
+    },
+    {
       id: "flash",
       shortTitle: isTauri
         ? t.workbench.sections.flash
         : t.studio.webSteps.flash,
       title: isTauri
-        ? `5. ${t.workbench.sections.flash}`
+        ? `4. ${t.workbench.sections.flash}`
         : `3. ${t.studio.webSteps.flash}`,
       subtitle: !isTauri
         ? t.workbench.subtitles.webExportReady
@@ -467,28 +444,31 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 ? t.workbench.subtitles.wipeArmed
                 : t.workbench.subtitles.safeInstall
             }`,
-      icon: <Disc className="w-4 h-4 shrink-0" />,
+      icon: <Disc className="w-4 h-4 shrink-0" aria-hidden="true" />,
       status: readiness.sectionStatus.flash,
-      railDotClass:
+      railStatus:
         isWipeArmed || readiness.sectionStatus.flash === "error"
-          ? "bg-rose-400"
+          ? "danger"
           : isToGoMode
-            ? "bg-emerald-400"
+            ? "success"
             : undefined,
       badge: isWipeArmed ? (
-        <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
-          WIPE
+        <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 border border-rose-500/40 shrink-0">
+          {t.v05.wipeBadge}
         </span>
       ) : isTauri && isToGoMode ? (
-        <span className="text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
-          TO-GO
+        <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 shrink-0">
+          {t.v05.toGoBadge}
         </span>
       ) : readiness.sectionStatus.flash === "error" ? (
-        <span className="w-2 h-2 rounded-full bg-rose-400 shrink-0" />
+        <StatusIndicator tone="danger" srPrefix={t.workbench.status.errorItems} />
       ) : null,
     },
   ];
-  const navItems = allNavItems.filter((item) => sectionList.includes(item.id));
+  const navItems = sectionList
+    .map((id) => allNavItems.find((item) => item.id === id))
+    .filter((x): x is (typeof allNavItems)[number] => Boolean(x));
+
   const currentIdx = Math.max(0, sectionList.indexOf(section));
   const currentNav = navItems[currentIdx] ?? navItems[0];
   const firstPendingIssue = readiness.issues[0];
@@ -509,8 +489,6 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       }
     : null;
 
-  const downloadProfile = getReleaseDownloadProfile(webDownloadOs);
-
   const buildCurrentWebShareUrl = (): string => {
     if (!webLiveRecipe) return "https://beingnoability.github.io/GoForLinux/";
     const shareHash = encodeRecipeShareHash(webLiveRecipe);
@@ -523,26 +501,46 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     return `https://beingnoability.github.io/GoForLinux/${shareHash}`;
   };
 
+  const handleStepChange = (next: WorkbenchSection) => {
+    setSection(next);
+    setMobileDrawerOpen(false);
+    const label = navItems.find((i) => i.id === next)?.title ?? next;
+    announceStatus(label, "polite");
+  };
+
+  const handleImportClipboardBanner = async () => {
+    if (!clipboardRecipeBanner) return;
+    try {
+      await importRecipeFromInput(clipboardRecipeBanner.raw);
+      dismissedClipboardRef.current = clipboardRecipeBanner.raw;
+      setClipboardRecipeBanner(null);
+      announceStatus(t.recipes.importSuccess, "polite");
+    } catch {
+      dismissedClipboardRef.current = clipboardRecipeBanner.raw;
+      setClipboardRecipeBanner(null);
+    }
+  };
+
   return (
-    <div className="h-dvh w-full overflow-hidden flex bg-surface-1 text-zinc-100 select-none relative">
+    <div className="h-dvh w-full overflow-hidden flex bg-surface-1 text-fg-primary relative">
       {mobileDrawerOpen && (
         <div
           onClick={() => setMobileDrawerOpen(false)}
           aria-hidden="true"
-          className="fixed inset-0 z-30 bg-black/70 backdrop-blur-[2px] md:hidden"
+          className="fixed inset-0 z-30 bg-black/75 backdrop-blur-[2px] md:hidden"
         />
       )}
 
       <aside
         id="gfl-workbench-sidebar"
-        className={`fixed inset-y-0 left-0 z-40 w-[264px] shrink-0 h-full bg-surface-0 border-r border-white/[0.07] flex flex-col justify-between transition-all duration-200 ease-out md:static md:z-auto md:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 w-[264px] shrink-0 h-full bg-surface-0 border-r border-border-subtle flex flex-col justify-between transition-all duration-200 ease-out md:static md:z-auto md:translate-x-0 md:visible select-none ${
           mobileDrawerOpen
-            ? "translate-x-0 shadow-2xl"
-            : "-translate-x-full md:shadow-none"
-        } ${desktopCollapsed ? "md:w-[60px]" : "md:w-[248px]"}`}
+            ? "translate-x-0 visible shadow-2xl"
+            : "-translate-x-full invisible md:shadow-none"
+        } ${desktopCollapsed ? "md:w-[62px]" : "md:w-[248px]"}`}
       >
         <div
-          className={`border-b border-white/[0.06] ${
+          className={`border-b border-border-subtle ${
             isRail ? "p-2 space-y-2" : "px-3.5 pt-3.5 pb-2.5 space-y-2.5"
           }`}
         >
@@ -553,26 +551,24 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 onClick={() => setDesktopCollapsed(false)}
                 title={t.workbench.status.expandSidebar}
                 aria-label={t.workbench.status.expandSidebar}
-                className="w-10 h-9 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] flex items-center justify-center text-emerald-400 hover:text-emerald-300 transition cursor-pointer"
+                className="gfl-touch-target w-10 h-9 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-emerald-400 hover:text-emerald-300 transition cursor-pointer"
               >
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
               {isTauri && hostPreflight ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setDesktopCollapsed(false);
-                    setPreflightDrawerOpen(true);
-                  }}
+                  onClick={() => setPreflightModalOpen(true)}
                   title={
                     actionableAdvisories.length > 0
                       ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
                       : t.workbench.status.hardwareOk
                   }
-                  className={`w-10 h-8 rounded-md border flex items-center justify-center transition cursor-pointer ${
+                  aria-label={t.v05.preflightModal.title}
+                  className={`gfl-touch-target w-10 h-8 rounded-md border flex items-center justify-center transition cursor-pointer ${
                     actionableAdvisories.length > 0
-                      ? "bg-amber-500/[0.08] border-amber-500/30 text-amber-300 hover:bg-amber-500/[0.14]"
-                      : "bg-surface-2 border-white/[0.07] text-emerald-400 hover:bg-surface-hover"
+                      ? "bg-amber-500/[0.1] border-amber-500/35 text-amber-300 hover:bg-amber-500/[0.16]"
+                      : "bg-surface-2 border-border-subtle text-emerald-400 hover:bg-surface-hover"
                   }`}
                 >
                   {actionableAdvisories.length > 0 ? (
@@ -585,7 +581,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 !isTauri && (
                   <div
                     title={t.workbench.status.webWorkshopSidebarBadge}
-                    className="w-10 h-8 rounded-md bg-emerald-500/[0.09] border border-emerald-500/30 flex items-center justify-center text-emerald-400"
+                    className="w-10 h-8 rounded-md bg-emerald-500/[0.1] border border-emerald-500/35 flex items-center justify-center text-emerald-400"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
                   </div>
@@ -600,12 +596,14 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     <Terminal className="w-4 h-4 stroke-[2.5]" />
                   </div>
                   <div className="min-w-0 flex items-center gap-1.5">
-                    <span className="font-semibold text-[14px] tracking-tight text-zinc-100 truncate">
+                    <span className="font-semibold text-[14px] tracking-tight text-fg-primary truncate">
                       GoForLinux
                     </span>
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 shrink-0">
-                      {isTauri ? "UEFI" : "WEB"}
-                    </span>
+                    {!isTauri && (
+                      <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                        {t.v05.webBadge}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -615,7 +613,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     onClick={() => setDesktopCollapsed(true)}
                     title={t.workbench.status.collapseSidebar}
                     aria-label={t.workbench.status.collapseSidebar}
-                    className="hidden md:inline-flex h-7 w-7 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] items-center justify-center transition cursor-pointer"
+                    className="hidden md:inline-flex h-7 w-7 rounded-md text-fg-muted hover:text-fg-primary hover:bg-surface-hover items-center justify-center transition cursor-pointer"
                   >
                     <PanelLeftClose className="w-4 h-4" />
                   </button>
@@ -624,7 +622,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     onClick={() => setMobileDrawerOpen(false)}
                     title={t.workbench.status.closeNavMenu}
                     aria-label={t.workbench.status.closeNavMenu}
-                    className="md:hidden inline-flex h-7 w-7 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06] items-center justify-center transition cursor-pointer"
+                    className="gfl-touch-target md:hidden inline-flex h-8 w-8 rounded-md text-fg-muted hover:text-fg-primary hover:bg-surface-hover items-center justify-center transition cursor-pointer"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -640,131 +638,32 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 </div>
               ) : (
                 hostPreflight && (
-                  <div className="space-y-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setPreflightDrawerOpen((v) => !v)}
-                      className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
-                        actionableAdvisories.length > 0
-                          ? "bg-amber-500/[0.07] border-amber-500/25 text-amber-200 hover:bg-amber-500/[0.12]"
-                          : "bg-surface-2 border-white/[0.07] text-zinc-300 hover:bg-surface-hover"
-                      }`}
-                    >
-                      <span className="inline-flex items-center gap-1.5 truncate">
-                        {actionableAdvisories.length > 0 ? (
-                          <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        ) : (
-                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                        )}
-                        <span className="truncate">
-                          {actionableAdvisories.length > 0
-                            ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
-                            : t.workbench.status.hardwareOk}
-                        </span>
-                      </span>
-                      {preflightDrawerOpen ? (
-                        <ChevronUp className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileDrawerOpen(false);
+                      setPreflightModalOpen(true);
+                    }}
+                    className={`gfl-touch-target w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
+                      actionableAdvisories.length > 0
+                        ? "bg-amber-500/[0.08] border-amber-500/30 text-amber-200 hover:bg-amber-500/[0.14]"
+                        : "bg-surface-2 border-border-subtle text-fg-secondary hover:bg-surface-hover"
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5 truncate">
+                      {actionableAdvisories.length > 0 ? (
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                       ) : (
-                        <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                       )}
-                    </button>
-
-                    {preflightDrawerOpen && (
-                      <div className="max-h-60 overflow-y-auto rounded-md bg-surface-2 border border-white/[0.08] p-2.5 space-y-1.5 text-xs select-text">
-                        <div className="flex flex-wrap gap-1 text-[11px] font-mono text-zinc-300">
-                          <span className="px-1.5 py-0.5 rounded bg-surface-3">
-                            {hostPreflight.firmware === "uefi"
-                              ? "UEFI"
-                              : hostPreflight.firmware === "legacy_bios"
-                                ? "Legacy BIOS"
-                                : "Firmware ?"}
-                          </span>
-                          {hostPreflight.secure_boot !== null && (
-                            <span className="px-1.5 py-0.5 rounded bg-surface-3">
-                              SB: {hostPreflight.secure_boot ? "ON" : "OFF"}
-                            </span>
-                          )}
-                          {hostPreflight.host_arch && (
-                            <span className="px-1.5 py-0.5 rounded bg-surface-3">
-                              {hostPreflight.host_arch}
-                            </span>
-                          )}
-                          {typeof hostPreflight.total_ram_bytes === "number" && (
-                            <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
-                              RAM:{" "}
-                              {(
-                                hostPreflight.total_ram_bytes /
-                                (1024 * 1024 * 1024)
-                              ).toFixed(1)}{" "}
-                              GiB
-                            </span>
-                          )}
-                          {hostPreflight.boot_menu_hotkey && (
-                            <span
-                              title={`${t.flashExtras.bootHotkeyBadgePrefix} ${hostPreflight.boot_menu_hotkey}`}
-                              className="px-1.5 py-0.5 rounded bg-surface-3 text-emerald-300 truncate max-w-full"
-                            >
-                              {hostPreflight.system_manufacturer ?? "UEFI"} ·{" "}
-                              {hostPreflight.boot_menu_hotkey}
-                            </span>
-                          )}
-                          {typeof hostPreflight.max_internal_unallocated_bytes ===
-                            "number" && (
-                            <span className="px-1.5 py-0.5 rounded bg-surface-3 tabular-nums">
-                              {t.flashExtras.unallocatedBadgePrefix}{" "}
-                              {(
-                                hostPreflight.max_internal_unallocated_bytes /
-                                (1024 * 1024 * 1024)
-                              ).toFixed(1)}{" "}
-                              GiB
-                            </span>
-                          )}
-                        </div>
-                        {hostPreflight.gpus[0] && (
-                          <div className="flex items-center gap-1.5 text-zinc-400 truncate">
-                            <Cpu className="w-3 h-3 text-emerald-400 shrink-0" />
-                            <span className="truncate">
-                              {hostPreflight.gpus[0].name}
-                            </span>
-                          </div>
-                        )}
-                        {hostPreflight.advisories.map((adv) => {
-                          const copy = t.preflight.advisoryCopy[adv.code];
-                          const titleText =
-                            uiLang === "en" && adv.title
-                              ? adv.title
-                              : (copy?.title ?? adv.title);
-                          const detailText =
-                            uiLang === "en" && adv.detail
-                              ? adv.detail
-                              : (copy?.detail ?? adv.detail);
-                          return (
-                            <div
-                              key={adv.code}
-                              className="pt-1.5 border-t border-white/[0.06] space-y-0.5 text-zinc-300 leading-snug"
-                            >
-                              <div
-                                className={`font-medium ${
-                                  adv.severity === "blocker"
-                                    ? "text-rose-300"
-                                    : adv.severity === "warning"
-                                      ? "text-amber-300"
-                                      : "text-emerald-300"
-                                }`}
-                              >
-                                • {titleText}
-                              </div>
-                              {detailText && (
-                                <p className="text-[11px] text-zinc-400 leading-relaxed pl-2.5">
-                                  {detailText}
-                                </p>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
+                      <span className="truncate">
+                        {actionableAdvisories.length > 0
+                          ? `${actionableAdvisories.length} ${t.workbench.status.hardwareIssues}`
+                          : t.workbench.status.hardwareOk}
+                      </span>
+                    </span>
+                    <ArrowRight className="w-3.5 h-3.5 text-fg-muted shrink-0" />
+                  </button>
                 )
               )}
             </>
@@ -772,7 +671,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         </div>
 
         <nav
-          aria-label="Workbench navigation"
+          aria-label={t.v05.navAriaLabel}
           className={`flex-1 overflow-y-auto py-2.5 space-y-1 ${
             isRail ? "px-2" : "px-2.5"
           }`}
@@ -787,20 +686,27 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   aria-current={active ? "page" : undefined}
                   title={`${item.title} — ${item.subtitle}`}
                   aria-label={item.title}
-                  onClick={() => setSection(item.id)}
-                  className={`w-10 h-10 mx-auto rounded-md relative flex items-center justify-center transition cursor-pointer ${
+                  onClick={() => handleStepChange(item.id)}
+                  className={`gfl-touch-target w-10 h-10 mx-auto rounded-md relative flex items-center justify-center transition cursor-pointer ${
                     active
-                      ? "bg-white/[0.08] text-emerald-400"
-                      : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]"
+                      ? "bg-white/[0.1] text-emerald-400"
+                      : "text-fg-muted hover:text-fg-primary hover:bg-surface-hover-soft"
                   }`}
                 >
                   {active && (
                     <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[18px] rounded-r bg-emerald-400" />
                   )}
                   {item.icon}
-                  {item.railDotClass && (
+                  {item.railStatus && (
                     <span
-                      className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${item.railDotClass}`}
+                      aria-hidden="true"
+                      className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
+                        item.railStatus === "danger"
+                          ? "bg-rose-400"
+                          : item.railStatus === "warning"
+                            ? "bg-amber-400"
+                            : "bg-emerald-400"
+                      }`}
                     />
                   )}
                 </button>
@@ -812,23 +718,20 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 key={item.id}
                 type="button"
                 aria-current={active ? "page" : undefined}
-                onClick={() => {
-                  setSection(item.id);
-                  setMobileDrawerOpen(false);
-                }}
-                className={`w-full text-left px-3 py-2 rounded-md relative transition cursor-pointer ${
+                onClick={() => handleStepChange(item.id)}
+                className={`gfl-touch-target w-full text-left px-3 py-2.5 rounded-md relative transition cursor-pointer ${
                   active
-                    ? "bg-white/[0.07] text-zinc-100"
-                    : "text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.035]"
+                    ? "bg-white/[0.08] text-fg-primary"
+                    : "text-fg-muted hover:text-fg-primary hover:bg-surface-hover-soft"
                 }`}
               >
                 {active && (
-                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[18px] rounded-r bg-emerald-400" />
+                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[20px] rounded-r bg-emerald-400" />
                 )}
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 min-w-0">
                     <span
-                      className={active ? "text-emerald-400" : "text-zinc-400"}
+                      className={active ? "text-emerald-400" : "text-fg-muted"}
                     >
                       {item.icon}
                     </span>
@@ -838,7 +741,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   </span>
                   {item.badge}
                 </div>
-                <div className="text-xs text-zinc-500 truncate pl-6 mt-0.5">
+                <div className="text-xs text-fg-muted truncate pl-6 mt-0.5">
                   {item.subtitle}
                 </div>
               </button>
@@ -847,18 +750,18 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         </nav>
 
         <div
-          className={`border-t border-white/[0.06] bg-surface-0 ${
+          className={`border-t border-border-subtle bg-surface-0 ${
             isRail ? "p-2 space-y-1.5" : "p-2.5 space-y-2"
           }`}
         >
           {!isRail && activeRecipeBanner && (
-            <div className="rounded-md bg-emerald-500/[0.07] border border-emerald-500/25 px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs">
+            <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs">
               <div className="min-w-0">
                 <div className="flex items-center gap-1 text-emerald-300 font-medium truncate">
                   <Sparkles className="w-3 h-3 shrink-0" />
                   <span className="truncate">{activeRecipeBanner.title}</span>
                 </div>
-                <div className="text-zinc-400 truncate mt-0.5">
+                <div className="text-fg-muted truncate mt-0.5">
                   {activeRecipeBanner.distroName} ·{" "}
                   {activeRecipeBanner.itemCount} {t.recipes.bannerAppsSuffix}
                 </div>
@@ -867,7 +770,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={dismissRecipeBanner}
                 aria-label={t.recipes.bannerDismiss}
-                className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer shrink-0"
+                className="p-0.5 rounded text-fg-muted hover:text-fg-primary cursor-pointer shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -881,13 +784,24 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
           {isRail ? (
             <div className="flex flex-col items-center gap-1.5">
+              {isTauri && (
+                <button
+                  type="button"
+                  onClick={() => setToolsModalOpen(true)}
+                  title={t.v05.toolsBtn}
+                  aria-label={t.v05.toolsBtn}
+                  className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setRecipeModalOpen(true)}
                 disabled={isBusy}
                 title={t.recipes.button}
                 aria-label={t.recipes.button}
-                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
+                className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
               >
                 <Share2 className="w-3.5 h-3.5" />
               </button>
@@ -896,7 +810,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 onClick={() => setPreviewOpen(true)}
                 title={t.nav.previewConfig}
                 aria-label={t.nav.previewConfig}
-                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] flex items-center justify-center text-zinc-300 hover:text-zinc-100 transition cursor-pointer"
+                className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
               >
                 <Eye className="w-3.5 h-3.5" />
               </button>
@@ -904,13 +818,27 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={() => setUiLang(nextUiLang(uiLang))}
                 title={`${UI_LANG_LABELS[uiLang].full} → ${UI_LANG_LABELS[nextUiLang(uiLang)].full}`}
-                className="w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] flex items-center justify-center text-[11px] font-semibold text-zinc-200 transition cursor-pointer"
+                className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-[11px] font-semibold text-fg-primary transition cursor-pointer"
               >
                 {UI_LANG_LABELS[uiLang].short}
               </button>
             </div>
           ) : (
             <div className="space-y-1.5">
+              {isTauri && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setToolsModalOpen(true);
+                  }}
+                  className="gfl-touch-target w-full h-8 px-2.5 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center gap-1.5 text-xs text-fg-secondary hover:text-fg-primary transition cursor-pointer"
+                >
+                  <Wrench className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <span className="truncate">{t.v05.toolsBtn}</span>
+                </button>
+              )}
+
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
@@ -920,9 +848,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   }}
                   disabled={isBusy}
                   title={t.recipes.button}
-                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+                  className="gfl-touch-target flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-border-subtle inline-flex items-center justify-center gap-1 text-xs text-fg-secondary hover:text-fg-primary transition cursor-pointer"
                 >
-                  <Share2 className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <Share2 className="w-3.5 h-3.5 text-fg-muted shrink-0" />
                   <span className="truncate">{t.recipes.button}</span>
                 </button>
 
@@ -933,21 +861,21 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     setPreviewOpen(true);
                   }}
                   title={t.nav.previewConfig}
-                  className="flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] inline-flex items-center justify-center gap-1 text-xs text-zinc-200 transition cursor-pointer"
+                  className="gfl-touch-target flex-1 min-w-0 h-8 px-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center gap-1 text-xs text-fg-secondary hover:text-fg-primary transition cursor-pointer"
                 >
-                  <Eye className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <Eye className="w-3.5 h-3.5 text-fg-muted shrink-0" />
                   <span className="truncate">{t.nav.previewConfig}</span>
                 </button>
               </div>
 
               <div className="flex items-center gap-1.5">
                 <div className="relative flex-1 min-w-0">
-                  <Languages className="w-3.5 h-3.5 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <Languages className="w-3.5 h-3.5 text-fg-muted absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <select
                     aria-label="UI Language"
                     value={uiLang}
                     onChange={(e) => setUiLang(e.target.value as UiLang)}
-                    className="w-full h-7 pl-7 pr-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] text-xs text-zinc-200 cursor-pointer"
+                    className="gfl-touch-target w-full h-8 pl-7 pr-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle text-xs text-fg-primary cursor-pointer"
                   >
                     {UI_LANG_ORDER.map((code) => (
                       <option key={code} value={code}>
@@ -963,7 +891,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   disabled={isBusy}
                   title={t.workbench.status.resetPrefsTitle}
                   aria-label={t.workbench.status.resetPrefsTitle}
-                  className="h-7 w-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-white/[0.08] inline-flex items-center justify-center text-zinc-400 hover:text-zinc-100 transition cursor-pointer shrink-0"
+                  className="gfl-touch-target h-8 w-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-border-subtle inline-flex items-center justify-center text-fg-muted hover:text-fg-primary transition cursor-pointer shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
@@ -974,31 +902,25 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       </aside>
 
       <div className="flex-1 min-w-0 h-full flex flex-col bg-surface-1">
-        <header className="md:hidden h-11 shrink-0 px-3.5 bg-surface-0 border-b border-white/[0.07] flex items-center justify-between gap-2">
+        <header className="md:hidden min-h-12 shrink-0 px-3 bg-surface-0 border-b border-border-subtle flex items-center justify-between gap-2 select-none">
           <button
             type="button"
             onClick={() => setMobileDrawerOpen(true)}
             aria-expanded={mobileDrawerOpen}
             aria-controls="gfl-workbench-sidebar"
-            aria-label={t.workbench.status.openNavMenu}
-            className="min-w-0 h-8 px-2 -ml-1 rounded-md hover:bg-white/[0.06] inline-flex items-center gap-2 text-zinc-100 transition cursor-pointer"
+            className="gfl-touch-target min-w-0 h-9 px-2 -ml-1 rounded-md hover:bg-surface-hover inline-flex items-center gap-2 text-fg-primary transition cursor-pointer"
           >
-            <Menu className="w-4 h-4 text-zinc-300 shrink-0" />
-            <span className="w-5 h-5 rounded bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0">
+            <Menu className="w-4 h-4 text-fg-secondary shrink-0" aria-hidden="true" />
+            <span
+              className="w-5 h-5 rounded bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0"
+              aria-hidden="true"
+            >
               <Terminal className="w-3 h-3 stroke-[2.5]" />
             </span>
+            <span className="sr-only">{t.workbench.status.openNavMenu}: </span>
             <span className="text-xs font-semibold truncate">
               {currentIdx + 1}/{sectionList.length} · {currentNav.shortTitle}
             </span>
-            {firstPendingIssue && (
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                  firstPendingIssue.kind === "invalid"
-                    ? "bg-rose-400"
-                    : "bg-amber-400"
-                }`}
-              />
-            )}
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -1008,7 +930,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               disabled={isBusy}
               title={t.recipes.button}
               aria-label={t.recipes.button}
-              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
+              className="gfl-touch-target h-8 w-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-border-subtle inline-flex items-center justify-center text-fg-primary transition cursor-pointer"
             >
               <Share2 className="w-3.5 h-3.5" />
             </button>
@@ -1017,7 +939,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               onClick={() => setPreviewOpen(true)}
               title={t.nav.previewConfig}
               aria-label={t.nav.previewConfig}
-              className="h-7 w-7 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] inline-flex items-center justify-center text-zinc-200 transition cursor-pointer"
+              className="gfl-touch-target h-8 w-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center text-fg-primary transition cursor-pointer"
             >
               <Eye className="w-3.5 h-3.5" />
             </button>
@@ -1025,7 +947,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               aria-label="UI Language"
               value={uiLang}
               onChange={(e) => setUiLang(e.target.value as UiLang)}
-              className="h-7 px-1.5 rounded-md bg-surface-2 border border-white/[0.08] text-[11px] font-semibold text-zinc-200 cursor-pointer"
+              className="gfl-touch-target h-8 px-2 rounded-md bg-surface-2 border border-border-subtle text-xs font-semibold text-fg-primary cursor-pointer"
             >
               {UI_LANG_ORDER.map((code) => (
                 <option key={code} value={code}>
@@ -1036,140 +958,98 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           </div>
         </header>
 
-        {webLiveRecipe && (
-          <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="hidden sm:flex items-center gap-2 min-w-0">
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold shrink-0">
-                <Sparkles className="w-3 h-3" />
-                <span>{t.recipes.webHubBadge}</span>
-              </span>
-              <span className="hidden xl:inline text-zinc-300 truncate">
-                {t.recipes.webHubSubtitle}
+        {/* Desktop Startup Clipboard `#r=` Auto-Sniff Light Banner */}
+        {isTauri && clipboardRecipeBanner && !isBusy && (
+          <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.09] border-b border-emerald-500/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0 text-emerald-100">
+              <ClipboardPaste className="w-4 h-4 text-emerald-400 shrink-0" />
+              <span className="truncate">
+                {t.v05.clipboardBanner.detected}{" "}
+                <strong className="text-fg-primary">
+                  {clipboardRecipeBanner.recipe.name ||
+                    clipboardRecipeBanner.recipe.distro_id}
+                </strong>
               </span>
             </div>
-
-            <div className="flex md:hidden items-center justify-between gap-2 w-full">
-              <button
-                type="button"
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => void handleImportClipboardBanner()}
+              >
+                {t.v05.clipboardBanner.importBtn}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
                 onClick={() => {
-                  void copyTextToClipboard(buildCurrentWebShareUrl());
-                  setWebCopiedKind("mobileLink");
-                  window.setTimeout(() => setWebCopiedKind(null), 2200);
+                  dismissedClipboardRef.current = clipboardRecipeBanner.raw;
+                  setClipboardRecipeBanner(null);
                 }}
-                className="flex-1 h-8 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center justify-center gap-1.5 transition cursor-pointer"
               >
-                {webCopiedKind === "mobileLink" ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      {t.flashExtras.webMobileCopiedLink}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      {t.flashExtras.webMobileCopyLinkBtn}
-                    </span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            <div className="hidden md:flex flex-wrap items-center gap-1.5 shrink-0">
-              {/* Synchronized 3-OS Desktop Download Switcher */}
-              <div
-                role="tablist"
-                aria-label={t.flashExtras.webOsDownload.targetOsLabel}
-                className="inline-flex items-center rounded-md bg-surface-2 border border-white/[0.1] p-0.5"
-              >
-                {DESKTOP_DOWNLOAD_OS_ORDER.map((osKey) => {
-                  const prof = getReleaseDownloadProfile(osKey);
-                  const active = webDownloadOs === osKey;
-                  return (
-                    <button
-                      key={osKey}
-                      type="button"
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => setWebDownloadOs(osKey)}
-                      className={`h-6 px-2 rounded text-[11px] font-medium transition cursor-pointer ${
-                        active
-                          ? "bg-emerald-500/20 text-emerald-300 font-semibold"
-                          : "text-zinc-400 hover:text-zinc-200"
-                      }`}
-                    >
-                      {prof.osLabel}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <a
-                href={downloadProfile.primaryUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={() => {
-                  void copyTextToClipboard(buildCurrentWebShareUrl());
-                  setWebCopiedKind("pcDownload");
-                  window.setTimeout(() => setWebCopiedKind(null), 2600);
-                }}
-                className="h-7 px-2.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 transition"
-              >
-                {webCopiedKind === "pcDownload" ? (
-                  <>
-                    <Check className="w-3 h-3" />
-                    <span>{t.flashExtras.webCopiedAndDownloading}</span>
-                  </>
-                ) : (
-                  <>
-                    <Download className="w-3 h-3" />
-                    <span>
-                      {t.flashExtras.webOsDownload.topBarBtn[webDownloadOs]}
-                    </span>
-                  </>
-                )}
-              </a>
-              <a
-                href={encodeRecipeDeepLink(webLiveRecipe)}
-                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-zinc-200 font-medium inline-flex items-center gap-1 transition"
-              >
-                <Rocket className="w-3 h-3 text-emerald-400" />
-                <span>{t.recipes.openInDesktopBtn}</span>
-              </a>
-              <button
-                type="button"
-                onClick={() => {
-                  const cliCmd = buildCliInitSnippet(
-                    buildCurrentWebShareUrl(),
-                    username,
-                    webDownloadOs,
-                  );
-                  void copyTextToClipboard(cliCmd);
-                  setWebCopiedKind("cli");
-                  window.setTimeout(() => setWebCopiedKind(null), 1800);
-                }}
-                title={`${downloadProfile.cliBinary} init-intent`}
-                className="h-7 px-2 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.09] text-zinc-300 inline-flex items-center gap-1 transition cursor-pointer"
-              >
-                {webCopiedKind === "cli" ? (
-                  <>
-                    <Check className="w-3 h-3 text-emerald-400" />
-                    <span>{t.recipes.copiedCliCmd}</span>
-                  </>
-                ) : (
-                  <>
-                    <Terminal className="w-3 h-3 text-zinc-400" />
-                    <span>{t.recipes.copyCliCmd}</span>
-                  </>
-                )}
-              </button>
+                {t.v05.clipboardBanner.dismissBtn}
+              </Button>
             </div>
           </div>
         )}
 
+        {/* Slim Web Recipe Studio Banner (Download / OS Picker live cleanly in Step 3) */}
+        {webLiveRecipe && (
+          <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex items-center justify-between gap-2 text-xs">
+            <div className="hidden md:flex items-center gap-2 min-w-0">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold shrink-0">
+                <Sparkles className="w-3 h-3" />
+                <span>{t.recipes.webHubBadge}</span>
+              </span>
+              <span className="text-fg-secondary truncate">
+                {t.recipes.webHubSubtitle}
+              </span>
+            </div>
+
+            <div className="flex md:hidden items-center justify-between gap-2 w-full min-w-0">
+              <Button
+                variant="primary"
+                size="md"
+                className="w-full min-h-11"
+                onClick={() => {
+                  void copyTextToClipboard(buildCurrentWebShareUrl());
+                  setWebCopiedMobileLink(true);
+                  announceStatus(t.flashExtras.webMobileCopiedLink, "polite");
+                  window.setTimeout(() => setWebCopiedMobileLink(false), 2200);
+                }}
+                leftIcon={
+                  webCopiedMobileLink ? (
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 shrink-0" />
+                  )
+                }
+              >
+                <span className="truncate">
+                  {webCopiedMobileLink
+                    ? t.flashExtras.webMobileCopiedLink
+                    : t.flashExtras.webMobileCopyLinkBtn}
+                </span>
+              </Button>
+            </div>
+
+            {section !== "flash" && (
+              <div className="hidden md:flex items-center shrink-0">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => handleStepChange("flash")}
+                  rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
+                >
+                  {t.workbench.status.webGoToExport}
+                </Button>
+              </div>
+            )}
+          </div>
+        )}
+
         {isBusy && (
-          <div className="h-8 shrink-0 px-3.5 sm:px-6 bg-amber-500/[0.08] border-b border-amber-500/25 flex items-center justify-between text-xs text-amber-200">
+          <div className="min-h-8 shrink-0 px-3.5 sm:px-6 py-1 bg-amber-500/[0.09] border-b border-amber-500/30 flex items-center justify-between text-xs text-amber-200">
             <span className="inline-flex items-center gap-1.5 truncate">
               <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
               <span className="truncate">{t.workbench.status.buildingLocked}</span>
@@ -1178,10 +1058,12 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         )}
 
         <main className="flex-1 overflow-y-auto px-3.5 sm:px-6 py-4 sm:py-5">
-          <div className="max-w-[840px] mx-auto w-full">{children}</div>
+          <div className="@container max-w-[880px] mx-auto w-full">
+            {children}
+          </div>
         </main>
 
-        <footer className="h-11 shrink-0 px-3.5 sm:px-6 border-t border-white/[0.06] bg-surface-1 flex items-center justify-between gap-2 sm:gap-3">
+        <footer className="gfl-safe-bottom min-h-12 shrink-0 px-3.5 sm:px-6 py-2 border-t border-border-subtle bg-surface-1 flex items-center justify-between gap-2 sm:gap-3 select-none">
           <div className="min-w-0 flex items-center gap-2 text-xs">
             {firstPendingIssue ? (
               <button
@@ -1189,53 +1071,47 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 onClick={() =>
                   jumpToField(firstPendingIssue.section, firstPendingIssue.domId)
                 }
-                className={`inline-flex items-center gap-1.5 truncate hover:underline cursor-pointer ${
-                  firstPendingIssue.kind === "invalid"
-                    ? "text-rose-300"
-                    : "text-amber-300"
-                }`}
+                className="inline-flex items-center gap-1.5 min-w-0 truncate hover:underline cursor-pointer"
               >
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    firstPendingIssue.kind === "invalid"
-                      ? "bg-rose-400"
-                      : "bg-amber-400"
-                  }`}
+                <StatusIndicator
+                  tone={firstPendingIssue.kind === "invalid" ? "danger" : "warning"}
+                  label={firstPendingIssue.message}
+                  className="truncate"
                 />
-                <span className="truncate">{firstPendingIssue.message}</span>
               </button>
             ) : (
-              <span className="inline-flex items-center gap-1.5 text-zinc-400 truncate">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                <span className="truncate">
-                  {isTauri
+              <StatusIndicator
+                tone="success"
+                label={
+                  isTauri
                     ? t.workbench.status.readyToBuild
-                    : t.workbench.status.webWorkshopReady}
-                </span>
-              </span>
+                    : t.workbench.status.webWorkshopReady
+                }
+                className="truncate"
+              />
             )}
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             {currentIdx > 0 && (
-              <button
-                type="button"
-                onClick={() => setSection(sectionList[currentIdx - 1])}
-                className="h-7 px-2.5 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.08] inline-flex items-center gap-1 text-xs text-zinc-300 transition cursor-pointer"
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => handleStepChange(sectionList[currentIdx - 1])}
+                leftIcon={<ArrowLeft className="w-3.5 h-3.5" />}
               >
-                <ArrowLeft className="w-3.5 h-3.5" />
-                <span>{t.workbench.status.prevSection}</span>
-              </button>
+                {t.workbench.status.prevSection}
+              </Button>
             )}
             {currentIdx < sectionList.length - 1 && (
-              <button
-                type="button"
-                onClick={() => setSection(sectionList[currentIdx + 1])}
-                className="h-7 px-3 rounded-md bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold inline-flex items-center gap-1 text-xs transition cursor-pointer"
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => handleStepChange(sectionList[currentIdx + 1])}
+                rightIcon={<ArrowRight className="w-3.5 h-3.5" />}
               >
-                <span>{t.workbench.status.nextSection}</span>
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
+                {t.workbench.status.nextSection}
+              </Button>
             )}
           </div>
         </footer>
@@ -1247,38 +1123,217 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       {recipeModalOpen && (
         <RecipeModal onClose={() => setRecipeModalOpen(false)} />
       )}
+      {isTauri && (
+        <ToolsModal
+          open={toolsModalOpen}
+          onClose={() => setToolsModalOpen(false)}
+        />
+      )}
+
+      {/* Host Hardware Preflight Modal (replaces inline sidebar drawer that clipped nav at 920x640) */}
+      <Modal
+        open={Boolean(isTauri && preflightModalOpen && hostPreflight)}
+        onClose={() => setPreflightModalOpen(false)}
+        labelledBy={preflightTitleId}
+        srTitle={t.v05.preflightModal.title}
+        maxWidthClass="max-w-lg"
+      >
+        {hostPreflight && (
+          <div className="rounded-xl bg-surface-elevated border border-border-control/70 p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2 text-[15px] font-semibold text-fg-primary">
+                {actionableAdvisories.length > 0 ? (
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                ) : (
+                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                )}
+                <h2 id={preflightTitleId}>{t.v05.preflightModal.title}</h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreflightModalOpen(false)}
+                aria-label={t.v05.preflightModal.closeBtn}
+                className="p-1 rounded text-fg-muted hover:text-fg-primary cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
+                <div className="text-[11px] text-fg-muted">
+                  {t.preflight.firmwareUefi.split(" ")[0]}
+                </div>
+                <div className="font-semibold text-fg-primary mt-0.5">
+                  {hostPreflight.firmware === "uefi"
+                    ? t.preflight.firmwareUefi
+                    : hostPreflight.firmware === "legacy_bios"
+                      ? t.preflight.firmwareLegacy
+                      : t.preflight.firmwareUnknown}
+                </div>
+              </div>
+
+              {hostPreflight.secure_boot !== null && (
+                <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
+                  <div className="text-[11px] text-fg-muted">Secure Boot</div>
+                  <div className="font-semibold text-fg-primary mt-0.5">
+                    {hostPreflight.secure_boot
+                      ? t.preflight.secureBootOn
+                      : t.preflight.secureBootOff}
+                  </div>
+                </div>
+              )}
+
+              {typeof hostPreflight.total_ram_bytes === "number" && (
+                <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
+                  <div className="text-[11px] text-fg-muted">
+                    {t.v05.preflightModal.memoryLabel}
+                  </div>
+                  <div className="font-mono font-semibold text-fg-primary tabular-nums mt-0.5">
+                    {(
+                      hostPreflight.total_ram_bytes /
+                      (1024 * 1024 * 1024)
+                    ).toFixed(1)}{" "}
+                    GiB
+                  </div>
+                </div>
+              )}
+
+              {hostPreflight.boot_menu_hotkey && (
+                <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
+                  <div className="text-[11px] text-fg-muted">
+                    {t.v05.preflightModal.bootMenuLabel}
+                  </div>
+                  <div className="font-mono font-semibold text-emerald-300 mt-0.5 truncate">
+                    {hostPreflight.system_manufacturer
+                      ? `${hostPreflight.system_manufacturer} · `
+                      : ""}
+                    {hostPreflight.boot_menu_hotkey}
+                  </div>
+                </div>
+              )}
+
+              {typeof hostPreflight.max_internal_unallocated_bytes ===
+                "number" && (
+                <div className="col-span-2 rounded-md bg-surface-well border border-border-subtle p-2.5 flex items-center justify-between gap-2">
+                  <span className="text-fg-muted">
+                    {t.v05.preflightModal.unallocatedLabel}
+                  </span>
+                  <span className="font-mono font-semibold text-fg-primary tabular-nums">
+                    {(
+                      hostPreflight.max_internal_unallocated_bytes /
+                      (1024 * 1024 * 1024)
+                    ).toFixed(1)}{" "}
+                    GiB
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {hostPreflight.gpus[0] && (
+              <div className="flex items-center gap-2 rounded-md bg-surface-well border border-border-subtle px-3 py-2 text-xs text-fg-secondary">
+                <Cpu className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="truncate">{hostPreflight.gpus[0].name}</span>
+              </div>
+            )}
+
+            {hostPreflight.advisories.length === 0 ? (
+              <StatusIndicator tone="success" label={t.preflight.allClear} />
+            ) : (
+              <div className="max-h-56 overflow-y-auto space-y-2 pr-1">
+                {hostPreflight.advisories.map((adv) => {
+                  const copy = t.preflight.advisoryCopy[adv.code];
+                  const titleText =
+                    uiLang === "en" && adv.title
+                      ? adv.title
+                      : (copy?.title ?? adv.title);
+                  const detailText =
+                    uiLang === "en" && adv.detail
+                      ? adv.detail
+                      : (copy?.detail ?? adv.detail);
+                  return (
+                    <div
+                      key={adv.code}
+                      className="rounded-md bg-surface-well border border-border-subtle p-2.5 space-y-1 text-xs"
+                    >
+                      <StatusIndicator
+                        tone={
+                          adv.severity === "blocker"
+                            ? "danger"
+                            : adv.severity === "warning"
+                              ? "warning"
+                              : "info"
+                        }
+                        label={titleText}
+                      />
+                      {detailText && (
+                        <p className="text-fg-secondary leading-relaxed pl-5">
+                          {detailText}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-1 border-t border-border-subtle">
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={refreshingPreflight}
+                onClick={() => void refreshHostPreflight()}
+                leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
+              >
+                {refreshingPreflight
+                  ? t.v05.preflightModal.refreshingBtn
+                  : t.v05.preflightModal.refreshBtn}
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                onClick={() => setPreflightModalOpen(false)}
+              >
+                {t.v05.preflightModal.closeBtn}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
       <Modal
         open={resetModalOpen}
         onClose={() => setResetModalOpen(false)}
         labelledBy={resetTitleId}
+        srTitle={t.studio.resetModalTitle}
         lockClose={isBusy}
       >
-        <div className="rounded-xl bg-surface-elevated border border-white/[0.12] p-5 space-y-3.5 shadow-2xl">
-          <div className="flex items-center gap-2 text-zinc-100 font-semibold text-sm">
+        <div className="rounded-xl bg-surface-elevated border border-border-control/70 p-5 space-y-3.5 shadow-2xl">
+          <div className="flex items-center gap-2 text-fg-primary font-semibold text-sm">
             <RotateCcw className="w-4 h-4 text-amber-400 shrink-0" />
             <h3 id={resetTitleId}>{t.studio.resetModalTitle}</h3>
           </div>
-          <p className="text-xs text-zinc-300 leading-relaxed">
+          <p className="text-xs text-fg-secondary leading-relaxed">
             {t.studio.resetModalBody}
           </p>
           <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => setResetModalOpen(false)}
-              className="h-8 px-3.5 rounded-md bg-surface-2 hover:bg-surface-hover-strong border border-white/[0.09] text-xs font-medium text-zinc-200 transition cursor-pointer"
             >
               {t.step4.cancel}
-            </button>
-            <button
-              type="button"
+            </Button>
+            <Button
+              variant="warning"
+              size="sm"
               onClick={() => {
                 resetSavedPreferences();
                 setResetModalOpen(false);
               }}
-              className="h-8 px-3.5 rounded-md bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold transition cursor-pointer"
             >
               {t.studio.resetModalConfirm}
-            </button>
+            </Button>
           </div>
         </div>
       </Modal>

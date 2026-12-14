@@ -13,6 +13,8 @@ import type {
   VentoyInstalledRecipe,
   VentoyTargetCandidate,
 } from "../../types/gfl";
+import { Button } from "../ui/Button";
+import { TextInput } from "../ui/Field";
 import { formatSize } from "./PartitionBlueprints";
 
 export interface FileOutputCardProps {
@@ -64,27 +66,31 @@ export function FileOutputCard({
   t,
 }: FileOutputCardProps) {
   return (
-    <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-3.5 space-y-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
+    <section
+      id="gfl-flash-target-section"
+      tabIndex={-1}
+      className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
           <FolderOpen className="w-4 h-4 text-emerald-400" />
           <h2>{t.step4.outputPathLabel}</h2>
         </div>
         {mode === "ventoy_bundle" && (
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={() => void refreshVentoyTargets(outputPath.trim() || null)}
-            className="h-7 px-2.5 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.1] inline-flex items-center gap-1 text-xs text-zinc-200 cursor-pointer"
+            leftIcon={<RefreshCw className="w-3.5 h-3.5" />}
           >
-            <RefreshCw className="w-3 h-3" />
-            <span>{t.flashExtras.ventoyRescanBtn}</span>
-          </button>
+            {t.flashExtras.ventoyRescanBtn}
+          </Button>
         )}
       </div>
 
       {mode === "ventoy_bundle" && ventoyTargets.length > 0 && (
         <div className="space-y-1.5">
-          <div className="text-[11px] text-emerald-300 font-medium">
+          <div className="text-xs text-emerald-300 font-medium">
             {t.flashExtras.ventoyDetectedTitle}:
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -102,13 +108,13 @@ export function FileOutputCard({
                     }
                     void refreshVentoyRecipes(vt.root_path);
                   }}
-                  className={`px-2.5 py-1 rounded-md border text-xs font-mono inline-flex items-center gap-1.5 transition cursor-pointer ${
+                  className={`gfl-touch-target px-2.5 py-1.5 rounded-md border text-xs font-mono inline-flex items-center gap-1.5 transition cursor-pointer select-none ${
                     isSel
-                      ? "bg-emerald-500/15 border-emerald-500/50 text-emerald-200"
-                      : "bg-surface-3 hover:bg-surface-hover border-white/[0.08] text-zinc-300"
+                      ? "bg-emerald-500/15 border-emerald-400/60 text-emerald-200"
+                      : "bg-surface-well hover:bg-surface-hover border-border-subtle text-fg-secondary"
                   }`}
                 >
-                  <Usb className="w-3 h-3 text-emerald-400 shrink-0" />
+                  <Usb className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                   <span>
                     {vt.root_path} ({vt.volume_label} ·{" "}
                     {formatSize(vt.free_bytes)})
@@ -120,8 +126,8 @@ export function FileOutputCard({
         </div>
       )}
 
-      <div className="flex gap-2">
-        <input
+      <div className="flex flex-col @sm:flex-row gap-2">
+        <TextInput
           id="gfl-input-output-path"
           type="text"
           aria-label={t.step4.outputPathLabel}
@@ -134,19 +140,20 @@ export function FileOutputCard({
                 ? `${distroId}-seed.iso`
                 : `${distroId}-usb.img`
           }
-          className="flex-1 h-8 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
+          className="flex-1 min-w-0 font-mono text-xs"
         />
-        <button
-          type="button"
+        <Button
+          variant="secondary"
+          size="md"
           onClick={() => void handleBrowseDestination()}
-          className="h-8 px-3 rounded-md bg-surface-3 hover:bg-surface-hover border border-white/[0.1] text-xs text-zinc-200 cursor-pointer"
+          className="shrink-0"
         >
           {t.step4.browseOutput}
-        </button>
+        </Button>
       </div>
 
       {mode === "ventoy_bundle" && (
-        <div className="rounded-md bg-surface-3 border border-white/[0.07] p-2.5 space-y-2.5 text-xs">
+        <div className="rounded-md bg-surface-well border border-border-subtle p-3 space-y-2.5 text-xs">
           {!copyIsoToVentoy &&
           (ventoyImagePath ||
             (activeVentoyTarget &&
@@ -156,7 +163,7 @@ export function FileOutputCard({
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>
                   {t.flashExtras.ventoyMatchedIso}{" "}
-                  <code className="font-mono text-zinc-100">
+                  <code className="font-mono text-fg-primary">
                     {ventoyImagePath ?? activeVentoyTarget?.matching_isos[0]}
                   </code>
                 </span>
@@ -168,7 +175,7 @@ export function FileOutputCard({
                       ventoyImagePath ?? activeVentoyTarget.matching_isos[0]
                     }
                     onChange={(e) => setVentoyImagePath(e.target.value)}
-                    className="h-7 rounded bg-surface-2 border border-white/[0.1] px-2 font-mono text-[11px] text-zinc-200"
+                    className="h-8 rounded bg-surface-2 border border-border-control px-2 font-mono text-xs text-fg-primary"
                   >
                     {activeVentoyTarget.matching_isos.map((iso) => (
                       <option key={iso} value={iso}>
@@ -179,7 +186,7 @@ export function FileOutputCard({
                 )}
             </div>
           ) : !copyIsoToVentoy ? (
-            <div className="text-zinc-400">{t.flashExtras.ventoyNoIsoFound}</div>
+            <div className="text-fg-muted">{t.flashExtras.ventoyNoIsoFound}</div>
           ) : null}
 
           <button
@@ -187,34 +194,34 @@ export function FileOutputCard({
             role="checkbox"
             aria-checked={copyIsoToVentoy}
             onClick={() => setCopyIsoToVentoy(!copyIsoToVentoy)}
-            className="inline-flex items-center gap-2 text-xs text-zinc-200 cursor-pointer"
+            className="gfl-touch-target inline-flex items-center gap-2 text-xs text-fg-primary cursor-pointer select-none"
           >
             <span
-              className={`w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0 ${
+              className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                 copyIsoToVentoy
                   ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                  : "bg-surface-2 border-zinc-600 text-transparent"
+                  : "bg-surface-2 border-border-control text-transparent"
               }`}
             >
-              <Check className="w-2.5 h-2.5 stroke-[3]" />
+              <Check className="w-3 h-3 stroke-[3]" />
             </span>
             <span>{t.flashExtras.ventoyCopyIsoLabel}</span>
           </button>
 
           {copyIsoToVentoy && (
-            <div className="text-[11px] text-zinc-400 pl-5">
+            <div className="text-xs text-fg-muted pl-6">
               {t.flashExtras.ventoyArchiveIsoTip}
             </div>
           )}
 
-          <div className="pt-1.5 border-t border-white/[0.06] space-y-1.5">
-            <div className="text-[11px] text-zinc-300 leading-relaxed">
+          <div className="pt-2 border-t border-border-subtle space-y-2">
+            <div className="text-xs text-fg-secondary leading-relaxed">
               {t.flashExtras.ventoyCoexistHint}
             </div>
             {activeVentoyTarget?.existing_templates &&
               activeVentoyTarget.existing_templates.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="text-[11px] text-emerald-300 font-mono">
+                  <div className="text-xs text-emerald-300 font-mono">
                     {t.flashExtras.ventoyExistingCountPrefix}{" "}
                     {activeVentoyTarget.existing_templates.length} (
                     {activeVentoyTarget.existing_templates
@@ -229,16 +236,16 @@ export function FileOutputCard({
                     onClick={() =>
                       setReplaceVentoyTemplates(!replaceVentoyTemplates)
                     }
-                    className="inline-flex items-center gap-2 text-xs text-zinc-300 cursor-pointer"
+                    className="gfl-touch-target inline-flex items-center gap-2 text-xs text-fg-secondary cursor-pointer select-none"
                   >
                     <span
-                      className={`w-3.5 h-3.5 rounded flex items-center justify-center border shrink-0 ${
+                      className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                         replaceVentoyTemplates
-                          ? "bg-amber-500 border-amber-500 text-zinc-950"
-                          : "bg-surface-2 border-zinc-600 text-transparent"
+                          ? "bg-amber-400 border-amber-400 text-zinc-950"
+                          : "bg-surface-2 border-border-control text-transparent"
                       }`}
                     >
-                      <Check className="w-2.5 h-2.5 stroke-[3]" />
+                      <Check className="w-3 h-3 stroke-[3]" />
                     </span>
                     <span>{t.flashExtras.ventoyReplaceLabel}</span>
                   </button>
@@ -246,27 +253,29 @@ export function FileOutputCard({
               )}
           </div>
 
-          <div className="pt-2 border-t border-white/[0.07] space-y-2">
+          <div className="pt-2 border-t border-border-subtle space-y-2">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold text-zinc-200 text-xs">
+              <span className="font-semibold text-fg-primary text-xs">
                 {t.flashExtras.ventoyManager.title}
               </span>
-              <button
-                type="button"
+              <Button
+                variant="secondary"
+                size="sm"
                 onClick={() => void refreshVentoyRecipes(outputPath.trim())}
-                className="h-6 px-2 rounded bg-surface-2 hover:bg-surface-hover border border-white/[0.08] text-[11px] text-zinc-300 inline-flex items-center gap-1 cursor-pointer"
+                leftIcon={
+                  loadingVentoyRecipes ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )
+                }
               >
-                {loadingVentoyRecipes ? (
-                  <Loader2 className="w-3 h-3 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3 h-3" />
-                )}
-                <span>{t.flashExtras.ventoyManager.refreshBtn}</span>
-              </button>
+                {t.flashExtras.ventoyManager.refreshBtn}
+              </Button>
             </div>
 
             {ventoyRecipes.length === 0 ? (
-              <div className="text-[11px] text-zinc-500">
+              <div className="text-xs text-fg-muted">
                 {t.flashExtras.ventoyManager.empty}
               </div>
             ) : (
@@ -274,18 +283,18 @@ export function FileOutputCard({
                 {ventoyRecipes.map((rec) => (
                   <div
                     key={`${rec.image}::${rec.template_path}`}
-                    className="rounded bg-surface-2 border border-white/[0.07] px-2.5 py-1.5 flex items-center justify-between gap-2"
+                    className="rounded bg-surface-2 border border-border-subtle px-2.5 py-2 flex items-center justify-between gap-2"
                   >
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-zinc-100 truncate">
+                        <span className="font-semibold text-fg-primary truncate">
                           {rec.profile_label}
                         </span>
                         <span
-                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded ${
+                          className={`text-[10.5px] font-mono px-1.5 py-0.5 rounded ${
                             rec.iso_exists_on_drive
-                              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
-                              : "bg-amber-500/15 text-amber-300 border border-amber-500/25"
+                              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                              : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
                           }`}
                         >
                           {rec.iso_exists_on_drive
@@ -293,23 +302,23 @@ export function FileOutputCard({
                             : t.flashExtras.ventoyManager.isoMissingBadge}
                         </span>
                       </div>
-                      <div className="text-[10.5px] font-mono text-zinc-400 truncate">
+                      <div className="text-[11px] font-mono text-fg-muted truncate">
                         {rec.template_path} → {rec.image}
                       </div>
                     </div>
-                    <button
-                      type="button"
+                    <Button
+                      variant="secondary"
+                      size="sm"
                       onClick={() =>
                         void removeVentoyRecipeEntry(
                           outputPath.trim(),
                           rec.template_path,
                         )
                       }
-                      className="h-6 px-2 rounded bg-surface-3 hover:bg-rose-500/15 border border-white/[0.1] hover:border-rose-500/35 text-[11px] text-zinc-300 hover:text-rose-200 inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                      leftIcon={<Trash2 className="w-3 h-3" />}
                     >
-                      <Trash2 className="w-3 h-3" />
-                      <span>{t.flashExtras.ventoyManager.removeBtn}</span>
-                    </button>
+                      {t.flashExtras.ventoyManager.removeBtn}
+                    </Button>
                   </div>
                 ))}
               </div>

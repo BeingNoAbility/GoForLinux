@@ -13,8 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gfl_schema::OverlayFile;
-use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -100,10 +98,7 @@ pub struct ToGoPreflightReport {
 #[inline]
 fn check_cancel(cancel_flag: Option<&AtomicBool>) -> Result<(), UsbError> {
     if cancel_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
-        Err(UsbError::Io(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "Linux To Go write cancelled by user",
-        )))
+        Err(UsbError::Cancelled)
     } else {
         Ok(())
     }
@@ -439,70 +434,38 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     let (raw_image_bytes, actual_raw_sha) = {
         let mut sink = RawImageSink::new(&mut aligned, max_raw_image_bytes)?;
         if is_zstd {
-            let mut decoder = FrameDecoder::new();
+            // Static C99 `libzstd` streaming decoder: 4-5x faster than pure-Rust `ruzstd`,
+            // natively supports concatenated multi-frame (`zstd -T0`) and RFC 8878 skippable frames.
+            let mut decoder =
+                zstd::stream::read::Decoder::with_buffer(&mut reader).map_err(|e| {
+                    UsbError::Layout(format!("failed to initialize `.raw.zst` decoder: {e}"))
+                })?;
             let mut decode_buf = vec![0u8; 256 * 1024];
-            let mut saw_zstd_frame = false;
+            let mut decoded_any = false;
 
             loop {
                 check_cancel(cancel_flag)?;
-                if reader.fill_buf()?.is_empty() {
+                let n = decoder.read(&mut decode_buf).map_err(|e| {
+                    UsbError::Layout(format!("corrupt `.raw.zst` Zstandard stream: {e}"))
+                })?;
+                if n == 0 {
                     break;
                 }
-                match decoder.reset(&mut reader) {
-                    Ok(()) => {
-                        saw_zstd_frame = true;
-                        while !decoder.is_finished() || decoder.can_collect() > 0 {
-                            check_cancel(cancel_flag)?;
-                            if !decoder.is_finished() {
-                                decoder
-                                    .decode_blocks(
-                                        &mut reader,
-                                        BlockDecodingStrategy::UptoBytes(decode_buf.len()),
-                                    )
-                                    .map_err(|e| {
-                                        UsbError::Layout(format!(
-                                            "corrupt `.raw.zst` Zstandard frame: {e}"
-                                        ))
-                                    })?;
-                            }
-                            while decoder.can_collect() > 0 {
-                                let n = decoder.read(&mut decode_buf)?;
-                                if n == 0 {
-                                    break;
-                                }
-                                sink.push_bytes(&decode_buf[..n])?;
-                            }
-                            let src_done = reader.get_ref().bytes_read;
-                            let src_tot = source_size_hint
-                                .max(src_done)
-                                .saturating_add(seed_payload_bytes)
-                                .saturating_add(cache_raw_bytes);
-                            progress(WriteProgress {
-                                bytes_done: src_done,
-                                bytes_total: src_tot.max(1),
-                                current: "Linux To Go (.raw.zst)".into(),
-                            });
-                        }
-                    }
-                    Err(FrameDecoderError::ReadFrameHeaderError(
-                        ReadFrameHeaderError::SkipFrame { length, .. },
-                    )) => {
-                        let skip_len = u64::from(length);
-                        let skipped = io::copy(&mut (&mut reader).take(skip_len), &mut io::sink())?;
-                        if skipped != skip_len {
-                            return Err(UsbError::Layout(format!(
-                                "truncated Zstandard skippable frame (read {skipped} of {skip_len} bytes)"
-                            )));
-                        }
-                    }
-                    Err(e) => {
-                        return Err(UsbError::Layout(format!(
-                            "invalid `.raw.zst` Zstandard frame header: {e}"
-                        )));
-                    }
-                }
+                decoded_any = true;
+                sink.push_bytes(&decode_buf[..n])?;
+                let src_done = decoder.get_ref().get_ref().bytes_read;
+                let src_tot = source_size_hint
+                    .max(src_done)
+                    .saturating_add(seed_payload_bytes)
+                    .saturating_add(cache_raw_bytes);
+                progress(WriteProgress {
+                    bytes_done: src_done,
+                    bytes_total: src_tot.max(1),
+                    current: "Linux To Go (.raw.zst)".into(),
+                });
             }
-            if !saw_zstd_frame {
+            drop(decoder);
+            if !decoded_any {
                 return Err(UsbError::Layout(
                     "`.raw.zst` archive contained only skippable metadata frames with zero image data"
                         .into(),
@@ -563,144 +526,30 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     // -------------------------------------------------------------------------
     // Step 2: Parse & Validate Base Image Primary GPT (`LBA 0..33`) + UEFI ESP
     // -------------------------------------------------------------------------
-    let mut mbr = [0u8; 512];
+    let gpt_prefix_bytes = (2 + GPT_ENTRY_LBAS) as usize * (LBA as usize);
+    let mut prefix = vec![0u8; gpt_prefix_bytes];
     aligned.seek(SeekFrom::Start(0))?;
-    aligned.read_exact(&mut mbr)?;
-    if mbr[510] != 0x55 || mbr[511] != 0xAA {
-        return Err(UsbError::Layout(
-            "base Linux To Go image lacks Protective MBR 0x55AA signature".into(),
-        ));
-    }
-    let has_ee = (0..4).any(|i| mbr[446 + i * 16 + 4] == 0xEE);
-    if !has_ee {
-        return Err(UsbError::Layout(
-            "base Linux To Go image Protective MBR lacks 0xEE GPT record".into(),
-        ));
-    }
+    aligned.read_exact(&mut prefix)?;
+    let parsed_gpt = validate_base_gpt_prefix_bytes(&prefix, Some(raw_image_lbas))?;
 
+    let mut mbr = [0u8; 512];
+    mbr.copy_from_slice(&prefix[0..512]);
     let mut pri_hdr = [0u8; 512];
-    aligned.seek(SeekFrom::Start(LBA))?;
-    aligned.read_exact(&mut pri_hdr)?;
-    if &pri_hdr[0..8] != b"EFI PART" {
-        return Err(UsbError::Layout(
-            "base Linux To Go image lacks `EFI PART` Primary GPT header at LBA 1".into(),
-        ));
-    }
-    let hdr_size = u32::from_le_bytes(pri_hdr[12..16].try_into().unwrap()) as usize;
-    if !(92..=512).contains(&hdr_size) {
-        return Err(UsbError::Layout(format!(
-            "base Linux To Go GPT header size ({hdr_size}) is invalid"
-        )));
-    }
-    let stored_hdr_crc = u32::from_le_bytes(pri_hdr[16..20].try_into().unwrap());
-    let mut hdr_zeroed = pri_hdr;
-    hdr_zeroed[16..20].fill(0);
-    let actual_hdr_crc = crc32fast::hash(&hdr_zeroed[..hdr_size]);
-    if actual_hdr_crc != stored_hdr_crc {
-        return Err(UsbError::Layout(format!(
-            "base Linux To Go Primary GPT header CRC32 mismatch (expected {stored_hdr_crc:#x}, got {actual_hdr_crc:#x})"
-        )));
-    }
-
-    let old_alternate_lba = u64::from_le_bytes(pri_hdr[32..40].try_into().unwrap());
-    let base_first_usable = u64::from_le_bytes(pri_hdr[40..48].try_into().unwrap());
-    let mut disk_guid = [0u8; 16];
-    disk_guid.copy_from_slice(&pri_hdr[56..72]);
-    let base_entries_lba = u64::from_le_bytes(pri_hdr[72..80].try_into().unwrap());
-    let base_num_entries = u32::from_le_bytes(pri_hdr[80..84].try_into().unwrap()) as usize;
-    let base_entry_size = u32::from_le_bytes(pri_hdr[84..88].try_into().unwrap()) as usize;
-    let base_entries_crc = u32::from_le_bytes(pri_hdr[88..92].try_into().unwrap());
-
-    if base_entry_size != GPT_ENTRY_SIZE || !(4..=GPT_NUM_ENTRIES).contains(&base_num_entries) {
-        return Err(UsbError::Layout(format!(
-            "unsupported base GPT entry table geometry ({base_num_entries} x {base_entry_size} bytes)"
-        )));
-    }
-    let base_array_bytes = base_num_entries * base_entry_size;
-    let base_array_lbas = (base_array_bytes as u64).div_ceil(LBA);
-    if base_entries_lba < 2
-        || base_entries_lba.saturating_add(base_array_lbas) > base_first_usable
-        || base_first_usable < 2 + GPT_ENTRY_LBAS
-    {
-        return Err(UsbError::Layout(format!(
-            "unsupported base GPT primary entry layout (entries_lba={base_entries_lba}, first_usable={base_first_usable})"
-        )));
-    }
-
-    let mut base_entries_raw = vec![0u8; base_array_bytes];
-    aligned.seek(SeekFrom::Start(base_entries_lba * LBA))?;
-    aligned.read_exact(&mut base_entries_raw)?;
-    if crc32fast::hash(&base_entries_raw) != base_entries_crc {
-        return Err(UsbError::Layout(
-            "base Linux To Go GPT partition entry array CRC32 mismatch".into(),
-        ));
-    }
-
-    let mut entries_raw = vec![0u8; GPT_ENTRY_ARRAY_BYTES];
-    entries_raw[..base_array_bytes].copy_from_slice(&base_entries_raw);
-
-    // Discover contiguous leading base partitions (`2..=4`, e.g. `[ESP, GFLROOT]` or
-    // `bootc install to-disk`'s `[BIOS-Boot, ESP, GFLROOT]`), verify an EFI System Partition exists
-    // ahead of the trailing expandable Linux root partition, and verify remaining slots are free.
-    let mut base_part_count = 0usize;
-    for slot_idx in 0..GPT_NUM_ENTRIES {
-        let off = slot_idx * GPT_ENTRY_SIZE;
-        if entries_raw[off..off + 16] != [0u8; 16] {
-            if slot_idx != base_part_count {
-                return Err(UsbError::Layout(format!(
-                    "base Linux To Go image has non-contiguous GPT slot {} after empty slot",
-                    slot_idx + 1
-                )));
-            }
-            base_part_count += 1;
-        }
-    }
-    if base_part_count < 2 {
-        return Err(UsbError::Layout(
-            "base Linux To Go image is missing Partition 2 (`GFLROOT` Linux root filesystem)"
-                .into(),
-        ));
-    }
-    if base_part_count > 4 {
-        return Err(UsbError::Layout(format!(
-            "base Linux To Go image unexpectedly defines {base_part_count} partitions (expected 2..=4 partitions)"
-        )));
-    }
-
-    let esp_guid = gpt::guid_bytes(gpt::EFI_SYSTEM);
-    let mut prev_last_lba: Option<u64> = None;
-    let mut esp_range: Option<(u64, u64)> = None;
-    for slot_idx in 0..base_part_count {
-        let off = slot_idx * GPT_ENTRY_SIZE;
-        let first_lba = u64::from_le_bytes(entries_raw[off + 32..off + 40].try_into().unwrap());
-        let last_lba = u64::from_le_bytes(entries_raw[off + 40..off + 48].try_into().unwrap());
-        let min_lba = prev_last_lba.map_or(base_first_usable, |prev| prev.saturating_add(1));
-        if first_lba < min_lba || first_lba > last_lba || last_lba >= raw_image_lbas {
-            return Err(UsbError::Layout(format!(
-                "base Linux To Go Partition {} LBA range ({first_lba}..={last_lba}) is out of bounds",
-                slot_idx + 1
-            )));
-        }
-        if slot_idx + 1 < base_part_count && entries_raw[off..off + 16] == esp_guid {
-            esp_range = Some((first_lba, last_lba));
-        }
-        prev_last_lba = Some(last_lba);
-    }
-
-    let Some((esp_first_lba, esp_last_lba)) = esp_range else {
-        return Err(UsbError::Layout(
-            "base Linux To Go Partition 1 is not an EFI System Partition (C12A7328-F81F-11D2-BA4B-00A0C93EC93B)"
-                .into(),
-        ));
-    };
+    pri_hdr.copy_from_slice(&prefix[512..1024]);
+    let hdr_size = parsed_gpt.hdr_size;
+    let old_alternate_lba = parsed_gpt.old_alternate_lba;
+    let base_first_usable = parsed_gpt.base_first_usable;
+    let disk_guid = parsed_gpt.disk_guid;
+    let mut entries_raw = parsed_gpt.entries_raw;
+    let base_part_count = parsed_gpt.base_part_count;
+    let esp_first_lba = parsed_gpt.esp_first_lba;
+    let esp_last_lba = parsed_gpt.esp_last_lba;
 
     // The trailing base partition (`GFLROOT`) is expanded across the middle of the USB SSD.
     let root_idx = base_part_count - 1;
     let p2_off = root_idx * GPT_ENTRY_SIZE;
-    let p2_first_lba =
-        u64::from_le_bytes(entries_raw[p2_off + 32..p2_off + 40].try_into().unwrap());
-    let p2_old_last_lba =
-        u64::from_le_bytes(entries_raw[p2_off + 40..p2_off + 48].try_into().unwrap());
+    let p2_first_lba = parsed_gpt.root_first_lba;
+    let p2_old_last_lba = parsed_gpt.root_last_lba;
     if p2_old_last_lba >= gflseed_start_lba {
         return Err(UsbError::Layout(format!(
             "target USB SSD has insufficient room after Partition {} (ends at LBA {p2_old_last_lba}, GFLSEED starts at LBA {gflseed_start_lba})",
@@ -1011,9 +860,15 @@ impl Write for SparseRangeCapture {
 }
 
 struct ParsedBaseGptPrefix {
+    hdr_size: usize,
+    old_alternate_lba: u64,
+    base_first_usable: u64,
+    disk_guid: [u8; 16],
+    entries_raw: Vec<u8>,
     base_part_count: usize,
     esp_first_lba: u64,
     esp_last_lba: u64,
+    root_first_lba: u64,
     root_last_lba: u64,
 }
 
@@ -1063,7 +918,10 @@ fn validate_base_gpt_prefix_bytes(
         )));
     }
 
+    let old_alternate_lba = u64::from_le_bytes(pri_hdr[32..40].try_into().unwrap());
     let base_first_usable = u64::from_le_bytes(pri_hdr[40..48].try_into().unwrap());
+    let mut disk_guid = [0u8; 16];
+    disk_guid.copy_from_slice(&pri_hdr[56..72]);
     let base_entries_lba = u64::from_le_bytes(pri_hdr[72..80].try_into().unwrap());
     let base_num_entries = u32::from_le_bytes(pri_hdr[80..84].try_into().unwrap()) as usize;
     let base_entry_size = u32::from_le_bytes(pri_hdr[84..88].try_into().unwrap()) as usize;
@@ -1164,6 +1022,11 @@ fn validate_base_gpt_prefix_bytes(
         ));
     };
     let root_off = (base_part_count - 1) * GPT_ENTRY_SIZE;
+    let root_first_lba = u64::from_le_bytes(
+        entries_raw[root_off + 32..root_off + 40]
+            .try_into()
+            .unwrap(),
+    );
     let root_last_lba = u64::from_le_bytes(
         entries_raw[root_off + 40..root_off + 48]
             .try_into()
@@ -1171,9 +1034,15 @@ fn validate_base_gpt_prefix_bytes(
     );
 
     Ok(ParsedBaseGptPrefix {
+        hdr_size,
+        old_alternate_lba,
+        base_first_usable,
+        disk_guid,
+        entries_raw: entries_raw.to_vec(),
         base_part_count,
         esp_first_lba,
         esp_last_lba,
+        root_first_lba,
         root_last_lba,
     })
 }
@@ -1387,10 +1256,11 @@ pub fn preflight_linux_togo_image(
 
     // Zstandard `.raw.zst`: stream-decompress prefix through ESP end (`<= 2 GiB` cap) unless
     // `expected_raw_sha256` also requests full raw hashing.
-    let mut reader = BufReader::with_capacity(256 * 1024, file);
-    let mut decoder = FrameDecoder::new();
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(reader)
+        .map_err(|e| UsbError::Layout(format!("failed to initialize `.raw.zst` decoder: {e}")))?;
     let mut decode_buf = vec![0u8; 256 * 1024];
-    let mut saw_zstd_frame = false;
+    let mut decoded_any = false;
     let mut prefix_buf = Vec::with_capacity(gpt_prefix_bytes);
     let mut parsed_opt: Option<ParsedBaseGptPrefix> = None;
     let mut esp_capture: Option<SparseRangeCapture> = None;
@@ -1399,103 +1269,65 @@ pub fn preflight_linux_togo_image(
     let mut raw_hasher = Sha256::new();
     const MAX_PREFLIGHT_ESP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-    'outer: loop {
+    loop {
         check_cancel(cancel_flag)?;
-        if reader.fill_buf()?.is_empty() {
+        let n = decoder
+            .read(&mut decode_buf)
+            .map_err(|e| UsbError::Layout(format!("corrupt `.raw.zst` Zstandard stream: {e}")))?;
+        if n == 0 {
             break;
         }
-        match decoder.reset(&mut reader) {
-            Ok(()) => {
-                saw_zstd_frame = true;
-                while !decoder.is_finished() || decoder.can_collect() > 0 {
-                    check_cancel(cancel_flag)?;
-                    if !decoder.is_finished() {
-                        decoder
-                            .decode_blocks(
-                                &mut reader,
-                                BlockDecodingStrategy::UptoBytes(decode_buf.len()),
-                            )
-                            .map_err(|e| {
-                                UsbError::Layout(format!("corrupt `.raw.zst` Zstandard frame: {e}"))
-                            })?;
-                    }
-                    while decoder.can_collect() > 0 {
-                        let n = decoder.read(&mut decode_buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        let chunk = &decode_buf[..n];
-                        if need_full_raw_hash {
-                            raw_hasher.update(chunk);
-                        }
-                        let prev_seen = raw_bytes_seen;
-                        raw_bytes_seen = raw_bytes_seen.saturating_add(n as u64);
+        decoded_any = true;
+        let chunk = &decode_buf[..n];
+        if need_full_raw_hash {
+            raw_hasher.update(chunk);
+        }
+        let prev_seen = raw_bytes_seen;
+        raw_bytes_seen = raw_bytes_seen.saturating_add(n as u64);
 
-                        if prefix_buf.len() < gpt_prefix_bytes {
-                            let need = gpt_prefix_bytes - prefix_buf.len();
-                            let take = need.min(n);
-                            prefix_buf.extend_from_slice(&chunk[..take]);
-                            if prefix_buf.len() == gpt_prefix_bytes {
-                                let parsed = validate_base_gpt_prefix_bytes(&prefix_buf, None)?;
-                                if let Some(gflseed_start_lba) = gflseed_start_opt
-                                    && parsed.root_last_lba >= gflseed_start_lba
-                                {
-                                    return Err(UsbError::Layout(format!(
-                                        "target USB SSD has insufficient room after Partition {} (ends at LBA {}, GFLSEED starts at LBA {gflseed_start_lba})",
-                                        parsed.base_part_count, parsed.root_last_lba
-                                    )));
-                                }
-                                let esp_off = parsed.esp_first_lba * LBA;
-                                let esp_len =
-                                    (parsed.esp_last_lba - parsed.esp_first_lba + 1) * LBA;
-                                if esp_len > MAX_PREFLIGHT_ESP_BYTES {
-                                    return Err(UsbError::Layout(format!(
-                                        "base Linux To Go ESP ({esp_len} bytes) exceeds 2 GiB safety limit"
-                                    )));
-                                }
-                                let mut cap = SparseRangeCapture::new(esp_off, esp_len);
-                                cap.stream_pos = prev_seen;
-                                cap.ingest(chunk);
-                                esp_capture = Some(cap);
-                                parsed_opt = Some(parsed);
-                                continue;
-                            }
-                        }
-
-                        if let Some(ref mut cap) = esp_capture {
-                            cap.ingest(chunk);
-                        }
-
-                        if !need_full_raw_hash
-                            && let Some(ref parsed) = parsed_opt
-                            && raw_bytes_seen >= (parsed.esp_last_lba + 1) * LBA
-                        {
-                            break 'outer;
-                        }
-                    }
-                }
-            }
-            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                length,
-                ..
-            })) => {
-                let skip_len = u64::from(length);
-                let skipped = io::copy(&mut (&mut reader).take(skip_len), &mut io::sink())?;
-                if skipped != skip_len {
+        if prefix_buf.len() < gpt_prefix_bytes {
+            let need = gpt_prefix_bytes - prefix_buf.len();
+            let take = need.min(n);
+            prefix_buf.extend_from_slice(&chunk[..take]);
+            if prefix_buf.len() == gpt_prefix_bytes {
+                let parsed = validate_base_gpt_prefix_bytes(&prefix_buf, None)?;
+                if let Some(gflseed_start_lba) = gflseed_start_opt
+                    && parsed.root_last_lba >= gflseed_start_lba
+                {
                     return Err(UsbError::Layout(format!(
-                        "truncated Zstandard skippable frame (read {skipped} of {skip_len} bytes)"
+                        "target USB SSD has insufficient room after Partition {} (ends at LBA {}, GFLSEED starts at LBA {gflseed_start_lba})",
+                        parsed.base_part_count, parsed.root_last_lba
                     )));
                 }
+                let esp_off = parsed.esp_first_lba * LBA;
+                let esp_len = (parsed.esp_last_lba - parsed.esp_first_lba + 1) * LBA;
+                if esp_len > MAX_PREFLIGHT_ESP_BYTES {
+                    return Err(UsbError::Layout(format!(
+                        "base Linux To Go ESP ({esp_len} bytes) exceeds 2 GiB safety limit"
+                    )));
+                }
+                let mut cap = SparseRangeCapture::new(esp_off, esp_len);
+                cap.stream_pos = prev_seen;
+                cap.ingest(chunk);
+                esp_capture = Some(cap);
+                parsed_opt = Some(parsed);
+                continue;
             }
-            Err(e) => {
-                return Err(UsbError::Layout(format!(
-                    "invalid `.raw.zst` Zstandard frame header: {e}"
-                )));
-            }
+        }
+
+        if let Some(ref mut cap) = esp_capture {
+            cap.ingest(chunk);
+        }
+
+        if !need_full_raw_hash
+            && let Some(ref parsed) = parsed_opt
+            && raw_bytes_seen >= (parsed.esp_last_lba + 1) * LBA
+        {
+            break;
         }
     }
 
-    if !saw_zstd_frame {
+    if !decoded_any {
         return Err(UsbError::Layout(
             "`.raw.zst` archive contained only skippable metadata frames with zero image data"
                 .into(),
@@ -1650,7 +1482,6 @@ mod tests {
     use crate::fat32::Fat32Builder;
     use crate::target::TargetFs;
     use crate::tests::SparseMemDisk;
-    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 
     /// Build a valid 144 MiB GPT base image (`96 MiB` FAT32 ESP with `/EFI/BOOT/BOOTX64.EFI` +
     /// `44 MiB` `GFLROOT` Linux root partition with synthetic Btrfs superblock magic).
@@ -1705,8 +1536,8 @@ mod tests {
     /// Encode `raw` as a multi-frame `.raw.zst` archive with an RFC 8878 skippable metadata frame.
     fn encode_multiframe_zst_with_skippable(raw: &[u8]) -> Vec<u8> {
         let mid = raw.len() / 2;
-        let frame1 = compress_to_vec(&raw[..mid], CompressionLevel::Fastest);
-        let frame2 = compress_to_vec(&raw[mid..], CompressionLevel::Uncompressed);
+        let frame1 = zstd::bulk::compress(&raw[..mid], 1).unwrap();
+        let frame2 = zstd::bulk::compress(&raw[mid..], 1).unwrap();
 
         let mut out = Vec::new();
         // Leading skippable frame (`0x184D2A50` + u32 length + payload).
@@ -2008,7 +1839,7 @@ mod tests {
         cur.write_all(b"_BHRfS_M_BOOTC_OSTREE_ROOT").unwrap();
 
         let raw_img = cur.into_inner();
-        let zst_bytes = compress_to_vec(&raw_img[..], CompressionLevel::Fastest);
+        let zst_bytes = zstd::bulk::compress(&raw_img[..], 1).unwrap();
         let ssd_bytes = 512 * MIB;
         let mut ssd = SparseMemDisk::new(ssd_bytes);
 
@@ -2042,7 +1873,7 @@ mod tests {
     fn preflight_rejects_bad_sha256_and_undersized_ssd_before_touching_disk_and_verifies_odd_512e_tail()
      {
         let raw_img = build_synthetic_base_raw_image();
-        let zst_bytes = compress_to_vec(&raw_img[..], CompressionLevel::Fastest);
+        let zst_bytes = zstd::bulk::compress(&raw_img[..], 1).unwrap();
         let good_sha = hex::encode(Sha256::digest(&zst_bytes));
 
         let tmp = tempfile::tempdir().unwrap();

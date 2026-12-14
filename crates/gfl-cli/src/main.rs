@@ -105,6 +105,7 @@ enum Command {
         force: bool,
     },
     /// Materialize `catalog/builtins.v04.json` into a standalone `catalog.v1.json` ready for cold-key signing.
+    #[command(visible_alias = "merge-catalog-builtins")]
     ExportEnrichedCatalog {
         /// Base catalog JSON (defaults to the bundled `catalog/catalog.v1.json` when omitted).
         #[arg(long)]

@@ -7,10 +7,11 @@ use std::sync::atomic::Ordering;
 use gfl_adapter::grub::render_grub_cfg;
 use gfl_adapter::{generate_payload, generate_togo_seed_files};
 use gfl_catalog::flathub::{FlathubAppCard, FlathubClient};
-use gfl_mirror::{ProbeConfig, rank_pool};
+use gfl_engine::speedtest::{DistroSpeedtestBundle, run_distro_speedtest_bundle};
+use gfl_mirror::ProbeConfig;
 use gfl_schema::{
-    DistroSpec, GflRecipe, MirrorSpeedReport, OutputMode, ProxyConfig, RegionProfile,
-    RemoteCatalog, UserIntent, ValidationError, hash_password_sha512, region_tags,
+    DistroSpec, GflRecipe, OutputMode, ProxyConfig, RegionProfile, RemoteCatalog, UserIntent,
+    ValidationError, hash_password_sha512,
 };
 use gfl_usb::{TOGO_ROOT_LABEL, TOGO_SEED_LABEL};
 use serde::Serialize;
@@ -29,14 +30,7 @@ pub struct CatalogResponse {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SpeedtestBundle {
-    pub distro_id: String,
-    pub iso: MirrorSpeedReport,
-    pub pkg: MirrorSpeedReport,
-    pub flathub: MirrorSpeedReport,
-    pub rpmfusion: Option<MirrorSpeedReport>,
-}
+pub type SpeedtestBundle = DistroSpeedtestBundle;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct FieldValidationError {
@@ -192,45 +186,16 @@ pub async fn run_speedtest(
         None => state.client.clone(),
     };
     let cat = state.catalog.read().await.catalog.clone();
-    let spec = cat.distro(&distro_id).map_err(|e| e.to_string())?;
-    let tags = region_tags(region, &timezone);
-    let cfg = ProbeConfig::default();
-
-    let iso_pool = cat.pool(spec, &spec.pools.iso).map_err(|e| e.to_string())?;
-    let pkg_pool = cat.pool(spec, &spec.pools.pkg).map_err(|e| e.to_string())?;
-    let fh_pool = cat
-        .pool(spec, &spec.pools.flathub)
-        .map_err(|e| e.to_string())?;
-    let rf_pool = match spec.pools.rpmfusion.as_deref() {
-        Some(rf_id) => Some((rf_id, cat.pool(spec, rf_id).map_err(|e| e.to_string())?)),
-        None => None,
-    };
-
-    let iso_fut = rank_pool(
+    run_distro_speedtest_bundle(
         &client,
-        &spec.pools.iso,
-        iso_pool,
-        Some(spec.iso.relative_path.as_str()),
-        &tags,
-        &cfg,
-    );
-    let pkg_fut = rank_pool(&client, &spec.pools.pkg, pkg_pool, None, &tags, &cfg);
-    let fh_fut = rank_pool(&client, &spec.pools.flathub, fh_pool, None, &tags, &cfg);
-    let rf_fut = async {
-        match rf_pool {
-            Some((rf_id, pool)) => Some(rank_pool(&client, rf_id, pool, None, &tags, &cfg).await),
-            None => None,
-        }
-    };
-
-    let (iso, pkg, flathub, rpmfusion) = tokio::join!(iso_fut, pkg_fut, fh_fut, rf_fut);
-    Ok(SpeedtestBundle {
-        distro_id,
-        iso,
-        pkg,
-        flathub,
-        rpmfusion,
-    })
+        &cat,
+        &distro_id,
+        region,
+        &timezone,
+        &ProbeConfig::default(),
+    )
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

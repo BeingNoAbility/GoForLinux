@@ -34,8 +34,10 @@ import {
 } from "../src/lib/softwareModel";
 import {
   evaluateWorkbenchReadiness,
+  formatDiskVolumesSummary,
   getHostFlashUiCapabilities,
 } from "../src/lib/validation";
+import { translateBackendError } from "../src/lib/errorTranslator";
 import { BUNDLED_CATALOG } from "../src/stores/envStore";
 import {
   computeRawEventProgress,
@@ -184,6 +186,65 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(
       getInstallerDiskStepGuidance("fedora-kde-45", "interactive_storage", "en"),
     ).toContain("Automatic");
+
+    // Target-locale matching: Chinese Ubuntu install renders Chinese Subiquity wording
+    expect(
+      getInstallerDiskStepGuidance(
+        "ubuntu-26.04-lts-desktop",
+        "interactive_storage",
+        "en",
+        false,
+        "zh_CN.UTF-8",
+      ),
+    ).toContain("在 Windows Boot Manager 旁安装 Ubuntu");
+
+    // Linux To Go cheat-sheet omits GRUB menu line
+    const toGoText = buildOfflineCheatSheetText({
+      distroId: "ubuntu-26.04-lts-desktop",
+      distroName: "Ubuntu 26.04 LTS",
+      username: "sam",
+      hostname: "sam-pc",
+      safetyMode: "interactive_storage",
+      isLinuxToGo: true,
+      oemBrand: "Dell",
+      bootHotkey: "F12",
+      biosSetupKey: "F2",
+      uiLang: "en",
+    });
+    expect(toGoText).not.toContain("GRUB:");
+    expect(new TextEncoder().encode(toGoText).length).toBeLessThanOrEqual(
+      QR_MAX_UTF8_BYTES,
+    );
+  });
+
+  it("formats disk volumes, translates backend errors, and searches Top-500 Web Flathub index with icons", async () => {
+    expect(
+      formatDiskVolumesSummary({
+        disk_number: 2,
+        disk_id: "\\\\.\\PhysicalDrive2",
+        model: "USB",
+        serial: null,
+        size_bytes: 32_000_000_000,
+        bus: "usb",
+        removable: true,
+        is_system_disk: false,
+        volumes: [{ mount_point: "E:\\", label: "MY_USB", fs_type: "FAT32" }],
+      }),
+    ).toBe("E: MY_USB (FAT32)");
+
+    const friendly = translateBackendError(
+      "UAC authorization was cancelled by user",
+      "zh-CN",
+    );
+    expect(friendly.headline).toContain("管理员权限");
+
+    const topResults = await webBridge.flathubSearch("firefox", 10);
+    expect(topResults.length).toBeGreaterThan(0);
+    expect(topResults[0].app_id).toBe("org.mozilla.firefox");
+    expect(topResults[0].icon_url).toMatch(/^https:\/\/dl\.flathub\.org\//);
+
+    const broad = await webBridge.flathubSearch("", 50);
+    expect(broad.length).toBeGreaterThanOrEqual(50);
   });
 
   it("enforces Linux To Go 32 GB capacity, 5.0 MB/s 4K speed gate, and local .raw.zst extensions", () => {

@@ -76,6 +76,18 @@ pub enum StorageBus {
     Other(u32),
 }
 
+/// Summary of a mounted partition/volume currently living on a physical drive so users can
+/// recognize their USB drive by familiar drive letters (`E:`), mount paths, and volume labels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskVolumeInfo {
+    /// OS mount root (`E:\` on Windows, `/media/user/MY_USB` on Linux, `/Volumes/MY_USB` on macOS).
+    pub mount_point: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_type: Option<String>,
+}
+
 /// Metadata for one physical whole drive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhysicalDisk {
@@ -93,6 +105,9 @@ pub struct PhysicalDisk {
     /// vs. a conventional removable USB thumb drive (`false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_ssd_like: Option<bool>,
+    /// Currently mounted volumes/drive letters on this drive (empty if unmounted or unformatted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<DiskVolumeInfo>,
 }
 
 /// Convenience alias for [`PhysicalDisk`].
@@ -510,6 +525,7 @@ pub struct RawUsbDevice {
     pub file: std::fs::File,
     locked_volumes: Vec<std::fs::File>,
     is_physical_disk: bool,
+    is_writable: bool,
 }
 
 impl RawUsbDevice {
@@ -530,6 +546,27 @@ impl RawUsbDevice {
             file,
             locked_volumes,
             is_physical_disk: true,
+            is_writable: true,
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn new_readonly(
+        disk_id: String,
+        disk_number: u32,
+        size_bytes: u64,
+        sector_align: usize,
+        file: std::fs::File,
+    ) -> Self {
+        Self {
+            disk_id,
+            disk_number,
+            size_bytes,
+            sector_align,
+            file,
+            locked_volumes: Vec::new(),
+            is_physical_disk: true,
+            is_writable: false,
         }
     }
 
@@ -541,6 +578,7 @@ impl RawUsbDevice {
         sector_align: usize,
         file: std::fs::File,
         is_physical_disk: bool,
+        is_writable: bool,
     ) -> Self {
         Self {
             disk_id,
@@ -550,6 +588,7 @@ impl RawUsbDevice {
             file,
             locked_volumes: Vec::new(),
             is_physical_disk,
+            is_writable,
         }
     }
 
@@ -562,6 +601,12 @@ impl RawUsbDevice {
         duration_budget: Duration,
         is_usb_ssd_candidate: bool,
     ) -> std::io::Result<UsbSpeedBenchmarkReport> {
+        if !self.is_writable {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot run post-wipe write benchmark on a read-only USB handle",
+            ));
+        }
         const ONE_MIB: u64 = 1024 * 1024;
         const FOUR_GIB: u64 = 4 * 1024 * ONE_MIB;
         let window_start = if self.size_bytes >= 4 * ONE_MIB {
@@ -592,7 +637,12 @@ impl RawUsbDevice {
 
     /// Flush pending writes, ask the OS partition manager to re-read the newly written GPT table
     /// (`IOCTL_DISK_UPDATE_PROPERTIES` on Windows, `BLKRRPART` on Linux), and drop locked guards.
+    /// For read-only handles opened via [`DiskService::open_raw_usb_readonly`], this is a safe no-op.
     pub fn finish(mut self) -> Result<(), PlatformError> {
+        if !self.is_writable {
+            drop(self.locked_volumes);
+            return Ok(());
+        }
         self.file.flush()?;
         let _ = self.file.sync_all();
         let is_phys = self.is_physical_disk;
@@ -922,6 +972,16 @@ pub trait DiskService: Send + Sync {
         expected_serial: Option<&str>,
     ) -> Result<RawUsbDevice, PlatformError>;
 
+    /// Open `disk_id` strictly **read-only** for verification (`verify-usb`) without unmounting
+    /// volumes, locking write handles, or issuing `IOCTL_DISK_CREATE_DISK` / destructive IOCTLs.
+    fn open_raw_usb_readonly(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<RawUsbDevice, PlatformError>;
+
     /// Platform hook executed after pure-Rust `gfl_usb::restore_usb_device` + `RawUsbDevice::finish`
     /// to mount / wait for the newly written single partition and return its mount path or device node.
     fn post_restore_mount(&self, disk_id: &str, expected_label: &str) -> PathBuf {
@@ -1031,6 +1091,7 @@ mod tests {
             removable,
             is_system_disk: system,
             is_ssd_like: Some(!removable),
+            volumes: Vec::new(),
         }
     }
 

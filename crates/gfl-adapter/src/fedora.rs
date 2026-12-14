@@ -276,6 +276,7 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
 
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
+    ks.push_str("umask 077\n");
     for f in ctx.installed_config_files() {
         ks.push_str(&format!("mkdir -p {}\n", f.dir()));
         ks.push_str(&format!("base64 -d > {} <<'GFL_B64_EOF'\n", f.path));
@@ -283,6 +284,7 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
         ks.push_str("\nGFL_B64_EOF\n");
         ks.push_str(&format!("chmod {:o} {}\n", f.mode, f.path));
     }
+    ks.push_str("umask 022\n");
     ks.push_str(&format!("{GFL_AGENT_PATH} apply --stage install || true\n"));
     ks.push_str(&format!(
         "{GFL_AGENT_PATH} apply --stage register-firstboot || true\n"
@@ -347,7 +349,7 @@ pub fn build_anaconda_updates_img(kickstart: &str) -> Vec<u8> {
     push_cpio_newc(
         &mut cpio,
         10,
-        0o100_644,
+        0o100_600,
         1,
         ANACONDA_LIVE_DEFAULTS_KS,
         kickstart.as_bytes(),
@@ -433,11 +435,37 @@ pub fn build_ventoy_live_bridge_targz() -> Vec<u8> {
     gzip_compress(&tar)
 }
 
-/// Build a compact Ventoy `injection` `.tar.gz` delivering only `/usr/local/bin/gfl-agent`
-/// (used by Ubuntu Ventoy templates so YAML stays tiny).
+/// Ubuntu `initramfs-tools` `init-bottom` hook executed right before `switch_root` / `run-init`
+/// so Ventoy's injected `/usr/local/bin/gfl-agent` is copied into `${rootmnt}/usr/local/bin/gfl-agent`
+/// and survives the pivot into the live Subiquity rootfs.
+const UBUNTU_VENTOY_INIT_BOTTOM_HOOK: &str = "\
+#!/bin/sh
+PREREQ=\"\"
+prereqs() { echo \"$PREREQ\"; }
+case \"${1:-}\" in
+  prereqs) prereqs; exit 0 ;;
+esac
+src=\"${GFL_VENTOY_SRC:-/usr/local/bin/gfl-agent}\"
+target_root=\"${rootmnt:-/root}\"
+if [ -x \"$src\" ] && [ -d \"$target_root\" ]; then
+  mkdir -p \"$target_root/usr/local/bin\" 2>/dev/null || true
+  cp -f \"$src\" \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
+  chmod 0755 \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
+fi
+exit 0
+";
+
+/// Build a compact Ventoy `injection` `.tar.gz` delivering `/usr/local/bin/gfl-agent` plus the
+/// `scripts/init-bottom/99-gfl-ventoy-agent` hook so Ubuntu Live survives `switch_root`.
 pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
-    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 4096);
-    for dir in ["usr/", "usr/local/", "usr/local/bin/"] {
+    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 6144);
+    for dir in [
+        "usr/",
+        "usr/local/",
+        "usr/local/bin/",
+        "scripts/",
+        "scripts/init-bottom/",
+    ] {
         push_tar_ustar_entry(&mut tar, dir, 0o755, b'5', &[]);
     }
     push_tar_ustar_entry(
@@ -446,6 +474,13 @@ pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
         0o755,
         b'0',
         GFL_AGENT_BIN,
+    );
+    push_tar_ustar_entry(
+        &mut tar,
+        "scripts/init-bottom/99-gfl-ventoy-agent",
+        0o755,
+        b'0',
+        UBUNTU_VENTOY_INIT_BOTTOM_HOOK.as_bytes(),
     );
     tar.resize(tar.len() + 1024, 0);
     gzip_compress(&tar)

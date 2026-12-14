@@ -198,6 +198,7 @@ pub fn render_atomic_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
 
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
+    ks.push_str("umask 077\n");
     for f in ctx.installed_config_files() {
         ks.push_str(&format!("mkdir -p {}\n", f.dir()));
         ks.push_str(&format!("base64 -d > {} <<'GFL_B64_EOF'\n", f.path));
@@ -205,6 +206,7 @@ pub fn render_atomic_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
         ks.push_str("\nGFL_B64_EOF\n");
         ks.push_str(&format!("chmod {:o} {}\n", f.mode, f.path));
     }
+    ks.push_str("umask 022\n");
     ks.push_str(&format!("{GFL_AGENT_PATH} apply --stage install || true\n"));
     ks.push_str(&format!(
         "{GFL_AGENT_PATH} apply --stage register-firstboot || true\n"

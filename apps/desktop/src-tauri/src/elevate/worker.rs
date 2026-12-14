@@ -3,7 +3,8 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gfl_platform::{
@@ -101,6 +102,7 @@ fn verify_stream_sha256(
     file: &mut std::fs::File,
     expected_sha256: &str,
     label: &str,
+    cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<(), String> {
     use std::io::{Seek, SeekFrom};
@@ -108,8 +110,14 @@ fn verify_stream_sha256(
     let total = file.metadata().map(|m| m.len()).unwrap_or(0);
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let progress_label = format!("Verifying {label} SHA-256");
-    let actual = gfl_usb::sha256_reader_with_progress(file, total, &progress_label, on_progress)
-        .map_err(|e| e.to_string())?;
+    let actual = gfl_usb::sha256_reader_with_progress_cancellable(
+        file,
+        total,
+        &progress_label,
+        cancel,
+        on_progress,
+    )
+    .map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     if !actual.eq_ignore_ascii_case(expected_sha256) {
         return Err(format!(
@@ -163,16 +171,29 @@ fn verify_offline_cache_directory(
 
 pub fn execute_raw_flash_job(
     req: &FlashUsbJob,
+    cancel: Option<Arc<AtomicBool>>,
     on_progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<FlashUsbOutcome, String> {
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(gfl_usb::UsbError::Cancelled.to_string());
+    }
     let mut locked_iso = open_locked_source_file(&req.iso_path, "ISO")?;
     if let Some(ref exp_sha) = req.expected_iso_sha256 {
-        verify_stream_sha256(&mut locked_iso, exp_sha, "ISO", on_progress)?;
+        verify_stream_sha256(
+            &mut locked_iso,
+            exp_sha,
+            "ISO",
+            cancel.as_deref(),
+            on_progress,
+        )?;
     }
     verify_offline_cache_directory(
         req.offline_cache_dir.as_deref(),
         &req.expected_offline_direct_sha256,
     )?;
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(gfl_usb::UsbError::Cancelled.to_string());
+    }
 
     let iso_read_path = verified_read_path(&req.iso_path, &locked_iso);
     let write_opts = gfl_usb::UsbWriteOptions {
@@ -180,6 +201,7 @@ pub fn execute_raw_flash_job(
         force_layout: None,
         iso9660_max_extent_bytes: None,
         offline_cache_dir: req.offline_cache_dir.clone(),
+        cancel: cancel.clone(),
     };
     gfl_usb::preflight_iso_with_options(
         &iso_read_path,
@@ -188,6 +210,10 @@ pub fn execute_raw_flash_job(
         &write_opts,
     )
     .map_err(|e| e.to_string())?;
+
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(gfl_usb::UsbError::Cancelled.to_string());
+    }
 
     let mut raw = native_disk_service()
         .open_raw_usb_verified(
@@ -209,6 +235,10 @@ pub fn execute_raw_flash_job(
     )
     .map_err(|e| e.to_string())?;
     drop(locked_iso);
+
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(gfl_usb::UsbError::Cancelled.to_string());
+    }
 
     on_progress(WriteProgress {
         bytes_done: report.bytes_written,
@@ -300,92 +330,165 @@ pub fn execute_raw_togo_job(
     })
 }
 
-pub fn run_authenticated_helper_stream<R, W, J, O, F>(
-    reader_src: R,
-    mut writer: W,
+fn send_stream_done<W: Write, O: Serialize>(w: &mut W, token: &str, res: Result<O, String>) -> i32 {
+    let (exit_code, env) = match res {
+        Ok(data) => (
+            0,
+            HelperEnvelope::Ok {
+                token: token.to_string(),
+                data,
+            },
+        ),
+        Err(message) => (
+            1,
+            HelperEnvelope::Err {
+                token: token.to_string(),
+                message,
+            },
+        ),
+    };
+    let msg = HelperStreamMsg::Done(env);
+    let Ok(mut bytes) = serde_json::to_vec(&msg) else {
+        return 2;
+    };
+    bytes.push(b'\n');
+    if w.write_all(&bytes).is_ok() && w.flush().is_ok() {
+        exit_code
+    } else {
+        2
+    }
+}
+
+fn read_authenticated_stream_job<R: Read, W: Write, J: DeserializeOwned, O: Serialize>(
+    reader: &mut BufReader<R>,
+    writer: &mut W,
     token: &str,
     job_label: &str,
-    runner: F,
-) -> i32
-where
-    R: Read,
-    W: Write,
-    J: DeserializeOwned,
-    O: Serialize,
-    F: FnOnce(&J, &mut dyn FnMut(WriteProgress)) -> Result<O, String>,
-{
+) -> Result<J, i32> {
     let Ok(mut hello_bytes) = serde_json::to_vec(&ClientHello {
         token: token.to_string(),
     }) else {
-        return 2;
+        return Err(2);
     };
     hello_bytes.push(b'\n');
     if writer.write_all(&hello_bytes).is_err() || writer.flush().is_err() {
-        return 2;
+        return Err(2);
     }
 
     let mut req_line = String::new();
+    if reader
+        .take(MAX_FLASH_REQUEST_BYTES + 1)
+        .read_line(&mut req_line)
+        .is_err()
     {
-        let mut reader = BufReader::new(reader_src.take(MAX_FLASH_REQUEST_BYTES + 1));
-        if reader.read_line(&mut req_line).is_err() {
-            return 2;
-        }
+        return Err(2);
     }
 
-    let send_done = |w: &mut W, res: Result<O, String>| -> i32 {
-        let (exit_code, env) = match res {
-            Ok(data) => (
-                0,
-                HelperEnvelope::Ok {
-                    token: token.to_string(),
-                    data,
-                },
-            ),
-            Err(message) => (
-                1,
-                HelperEnvelope::Err {
-                    token: token.to_string(),
-                    message,
-                },
-            ),
-        };
-        let msg = HelperStreamMsg::Done(env);
-        let Ok(mut bytes) = serde_json::to_vec(&msg) else {
-            return 2;
-        };
-        bytes.push(b'\n');
-        if w.write_all(&bytes).is_ok() && w.flush().is_ok() {
-            exit_code
-        } else {
-            2
-        }
-    };
-
     if req_line.len() as u64 > MAX_FLASH_REQUEST_BYTES || !req_line.ends_with('\n') {
-        return send_done(
-            &mut writer,
+        return Err(send_stream_done::<W, O>(
+            writer,
+            token,
             Err(format!(
                 "{job_label} request exceeded 8 MiB safety cap or was truncated"
             )),
-        );
+        ));
     }
 
     let auth_req: AuthenticatedStreamRequest<J> =
         match serde_json::from_str(req_line.trim_end_matches(['\r', '\n'])) {
             Ok(req) => req,
             Err(e) => {
-                return send_done(
-                    &mut writer,
+                return Err(send_stream_done::<W, O>(
+                    writer,
+                    token,
                     Err(format!("invalid {job_label} request JSON: {e}")),
-                );
+                ));
             }
         };
     if auth_req.token != token {
-        return 2;
+        return Err(2);
     }
+    Ok(auth_req.job)
+}
+
+#[cfg(unix)]
+pub fn run_authenticated_helper_stream_unix<J, O, F>(
+    stream: std::os::unix::net::UnixStream,
+    token: &str,
+    job_label: &str,
+    runner: F,
+) -> i32
+where
+    J: DeserializeOwned,
+    O: Serialize,
+    F: FnOnce(&J, Arc<AtomicBool>, &mut dyn FnMut(WriteProgress)) -> Result<O, String>,
+{
+    let Ok(mut writer) = stream.try_clone() else {
+        return 2;
+    };
+    let mut reader = BufReader::new(stream);
+    let job = match read_authenticated_stream_job::<_, _, J, O>(
+        &mut reader,
+        &mut writer,
+        token,
+        job_label,
+    ) {
+        Ok(job) => job,
+        Err(code) => return code,
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(80)));
+
+    let cancel_watch = Arc::clone(&cancel);
+    let done_watch = Arc::clone(&done);
+    let tok_watch = token.to_string();
+    let ctrl_thread = std::thread::spawn(move || {
+        let mut line_buf = Vec::with_capacity(256);
+        while !done_watch.load(Ordering::SeqCst) {
+            line_buf.clear();
+            match (&mut reader).take(4096).read_until(b'\n', &mut line_buf) {
+                Ok(0) => {
+                    // Parent closed write-half or exited (EOF) -> self-terminate immediately.
+                    if !done_watch.load(Ordering::SeqCst) {
+                        cancel_watch.store(true, Ordering::SeqCst);
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if let Ok(line) = std::str::from_utf8(&line_buf)
+                        && crate::elevate::protocol::verify_cancel_control_line(line, &tok_watch)
+                    {
+                        cancel_watch.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => {
+                    if !done_watch.load(Ordering::SeqCst) {
+                        cancel_watch.store(true, Ordering::SeqCst);
+                    }
+                    break;
+                }
+            }
+        }
+    });
 
     let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let res = runner(&auth_req.job, &mut |wp| {
+    let cancel_for_prog = Arc::clone(&cancel);
+    let res = runner(&job, Arc::clone(&cancel), &mut |wp| {
         let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
         if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
             let pmsg = HelperStreamMsg::<O>::Progress {
@@ -396,14 +499,117 @@ where
             };
             if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
                 bytes.push(b'\n');
-                let _ = writer.write_all(&bytes);
-                let _ = writer.flush();
+                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                    // Broken pipe while emitting progress -> parent disappeared; stop writing immediately.
+                    cancel_for_prog.store(true, Ordering::SeqCst);
+                }
             }
             last_emit = Instant::now();
         }
     });
 
-    send_done(&mut writer, res)
+    done.store(true, Ordering::SeqCst);
+    let exit_code = send_stream_done(&mut writer, token, res);
+    let _ = ctrl_thread.join();
+    exit_code
+}
+
+#[cfg(windows)]
+struct SharedPipeFile(Arc<std::fs::File>);
+
+#[cfg(windows)]
+impl Read for SharedPipeFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+#[cfg(windows)]
+impl Write for SharedPipeFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+#[cfg(windows)]
+pub fn run_authenticated_helper_stream_win<J, O, F>(
+    pipe_file: std::fs::File,
+    token: &str,
+    job_label: &str,
+    runner: F,
+) -> i32
+where
+    J: DeserializeOwned,
+    O: Serialize,
+    F: FnOnce(&J, Arc<AtomicBool>, &mut dyn FnMut(WriteProgress)) -> Result<O, String>,
+{
+    let pipe_arc = Arc::new(pipe_file);
+    let mut writer = SharedPipeFile(Arc::clone(&pipe_arc));
+    let job = {
+        let mut reader = BufReader::new(SharedPipeFile(Arc::clone(&pipe_arc)));
+        match read_authenticated_stream_job::<_, _, J, O>(
+            &mut reader,
+            &mut writer,
+            token,
+            job_label,
+        ) {
+            Ok(job) => job,
+            Err(code) => return code,
+        }
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    // Use non-blocking `PeekNamedPipe` in a lightweight poller thread so we never deadlock
+    // synchronous `WriteFile` calls while still detecting parent cancel/disconnect in <100ms.
+    let pipe_watch = Arc::clone(&pipe_arc);
+    let cancel_watch = Arc::clone(&cancel);
+    let done_watch = Arc::clone(&done);
+    let tok_watch = token.to_string();
+    let ctrl_thread = std::thread::spawn(move || {
+        while !done_watch.load(Ordering::SeqCst) && !cancel_watch.load(Ordering::SeqCst) {
+            if crate::elevate::win_pipe::poll_pipe_cancelled_or_broken(&pipe_watch, &tok_watch) {
+                cancel_watch.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    });
+
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let cancel_for_prog = Arc::clone(&cancel);
+    let pipe_for_prog = Arc::clone(&pipe_arc);
+    let res = runner(&job, Arc::clone(&cancel), &mut |wp| {
+        if crate::elevate::win_pipe::poll_pipe_cancelled_or_broken(&pipe_for_prog, token) {
+            cancel_for_prog.store(true, Ordering::SeqCst);
+            return;
+        }
+        let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
+        if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
+            let pmsg = HelperStreamMsg::<O>::Progress {
+                token: token.to_string(),
+                current: wp.current,
+                bytes_done: wp.bytes_done,
+                bytes_total: wp.bytes_total,
+            };
+            if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
+                bytes.push(b'\n');
+                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                    cancel_for_prog.store(true, Ordering::SeqCst);
+                }
+            }
+            last_emit = Instant::now();
+        }
+    });
+
+    done.store(true, Ordering::SeqCst);
+    let _ = ctrl_thread.join();
+    send_stream_done(&mut writer, token, res)
 }
 
 fn write_helper_output<T: Serialize>(pipe_path: &Path, token: &str, res: Result<T, String>) -> i32 {
@@ -457,12 +663,11 @@ pub fn run_flash_usb_raw_helper(pipe_path: &Path, token: &str) -> i32 {
         else {
             return 2;
         };
-        run_authenticated_helper_stream(
-            &pipe_file,
-            &pipe_file,
+        run_authenticated_helper_stream_win(
+            pipe_file,
             token,
             "flash-usb-raw",
-            execute_raw_flash_job,
+            |job, cancel, on_prog| execute_raw_flash_job(job, Some(cancel), on_prog),
         )
     }
     #[cfg(unix)]
@@ -470,15 +675,11 @@ pub fn run_flash_usb_raw_helper(pipe_path: &Path, token: &str) -> i32 {
         let Ok(stream) = crate::elevate::unix_sock::connect_unix_helper_socket(pipe_path) else {
             return 2;
         };
-        let Ok(writer) = stream.try_clone() else {
-            return 2;
-        };
-        run_authenticated_helper_stream(
+        run_authenticated_helper_stream_unix(
             stream,
-            writer,
             token,
             "flash-usb-raw",
-            execute_raw_flash_job,
+            |job, cancel, on_prog| execute_raw_flash_job(job, Some(cancel), on_prog),
         )
     }
 }
@@ -490,12 +691,11 @@ pub fn run_flash_togo_raw_helper(pipe_path: &Path, token: &str) -> i32 {
         else {
             return 2;
         };
-        run_authenticated_helper_stream(
-            &pipe_file,
-            &pipe_file,
+        run_authenticated_helper_stream_win(
+            pipe_file,
             token,
             "flash-togo-raw",
-            |job, on_prog| execute_raw_togo_job(job, None, on_prog),
+            |job, cancel, on_prog| execute_raw_togo_job(job, Some(cancel.as_ref()), on_prog),
         )
     }
     #[cfg(unix)]
@@ -503,12 +703,12 @@ pub fn run_flash_togo_raw_helper(pipe_path: &Path, token: &str) -> i32 {
         let Ok(stream) = crate::elevate::unix_sock::connect_unix_helper_socket(pipe_path) else {
             return 2;
         };
-        let Ok(writer) = stream.try_clone() else {
-            return 2;
-        };
-        run_authenticated_helper_stream(stream, writer, token, "flash-togo-raw", |job, on_prog| {
-            execute_raw_togo_job(job, None, on_prog)
-        })
+        run_authenticated_helper_stream_unix(
+            stream,
+            token,
+            "flash-togo-raw",
+            |job, cancel, on_prog| execute_raw_togo_job(job, Some(cancel.as_ref()), on_prog),
+        )
     }
 }
 

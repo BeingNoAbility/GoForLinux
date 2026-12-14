@@ -80,8 +80,8 @@ jobs:
       - name: Check Tauri backend Rust formatting
         run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
 
-      - name: Lint To-Go builder, QEMU & Docker E2E shell scripts
-        run: shellcheck scripts/build-togo-image.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+      - name: Lint To-Go builder, KVM, QEMU & Docker E2E shell scripts
+        run: shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
 
       - name: Clippy workspace (Linux all-targets & maintainer-tools)
         run: |

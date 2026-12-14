@@ -65,11 +65,12 @@ jobs:
           npm test
           npm run build:web
 
-      - name: Stage signed OTA catalog alongside Web Recipe Hub
+      - name: Stage signed OTA catalog & static Flathub index alongside Web Recipe Hub
         run: |
           mkdir -p apps/desktop/web/dist/catalog
           cp catalog/catalog.v1.json apps/desktop/web/dist/catalog/catalog.v1.json
           cp catalog/catalog.v1.json.minisig apps/desktop/web/dist/catalog/catalog.v1.json.minisig
+          cp catalog/flathub-top.json apps/desktop/web/dist/catalog/flathub-top.json
           touch apps/desktop/web/dist/.nojekyll
 
       - uses: actions/configure-pages@v5

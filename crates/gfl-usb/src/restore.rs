@@ -1,11 +1,13 @@
 //! Pure-Rust full-capacity USB drive restoration (`FAT32` <= 32,000 MiB, Microsoft `exFAT` > 32,000 MiB).
 
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::exfat::{format_exfat, sanitize_exfat_label};
 use crate::fat32::Fat32Builder;
 use crate::target::AlignedSectorDevice;
-use crate::{DUAL_ESP_BYTES, UsbError, gpt};
+use crate::{CancellableDevice, DUAL_ESP_BYTES, UsbError, gpt};
 
 /// Threshold (`32,000 MiB`) up to which [`restore_usb_device`] formats a single `FAT32` partition;
 /// drives larger than `32,000 MiB` are formatted as a single full-capacity `exFAT` partition.
@@ -43,6 +45,45 @@ fn sanitize_fat32_restore_label(raw: &str) -> String {
 /// filesystem signatures so `blkid` / `udevd` / Finder / Windows Mount Manager never see ghost
 /// dual-partition superblocks.
 pub fn restore_usb_device<D: Read + Write + Seek>(
+    dev: D,
+    device_bytes: u64,
+    sector_align: usize,
+    label: &str,
+) -> Result<RestoreReport, UsbError> {
+    restore_usb_device_cancellable(dev, device_bytes, sector_align, label, None)
+}
+
+/// Same as [`restore_usb_device`] with cooperative cancellation checked at every device I/O boundary.
+pub fn restore_usb_device_cancellable<D: Read + Write + Seek>(
+    dev: D,
+    device_bytes: u64,
+    sector_align: usize,
+    label: &str,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<RestoreReport, UsbError> {
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(UsbError::Cancelled);
+    }
+    let cancel_check = cancel.clone();
+    restore_usb_device_inner(
+        CancellableDevice { inner: dev, cancel },
+        device_bytes,
+        sector_align,
+        label,
+    )
+    .map_err(|e| {
+        if cancel_check
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            UsbError::Cancelled
+        } else {
+            e
+        }
+    })
+}
+
+fn restore_usb_device_inner<D: Read + Write + Seek>(
     dev: D,
     device_bytes: u64,
     sector_align: usize,

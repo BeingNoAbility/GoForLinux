@@ -22,7 +22,7 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
-use crate::{PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
+use crate::{DiskVolumeInfo, PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
 
 #[cfg(target_os = "linux")]
 use crate::{
@@ -507,16 +507,100 @@ fn detect_linux_usb_ssd_hint(
     Some(is_uas || !removable || model_ssd)
 }
 
+/// Returns `true` for a Linux PCI BDF address (`0000:00:14.0`), which Linux exposes as `serial`
+/// on USB xHCI/EHCI Root Hubs. Climbing up to the root hub would otherwise poison cheap
+/// serial-less USB drives with the motherboard controller's PCI address.
+fn is_pci_bdf_serial(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 12
+        && b[4] == b':'
+        && b[7] == b':'
+        && b[10] == b'.'
+        && b[..4].iter().all(u8::is_ascii_hexdigit)
+        && b[5..7].iter().all(u8::is_ascii_hexdigit)
+        && b[8..10].iter().all(u8::is_ascii_hexdigit)
+        && b[11].is_ascii_hexdigit()
+}
+
+fn is_usb_root_hub_dir(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if let Some(rest) = name.strip_prefix("usb")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    read_u64_sysfs(&dir.join("devnum")) == Some(1)
+}
+
 fn read_usb_ancestor_attr(resolved_device_path: &Path, attr: &str) -> Option<String> {
     let mut cur = Some(resolved_device_path);
     for _ in 0..8 {
         let dir = cur?;
+        if attr == "serial" && is_usb_root_hub_dir(dir) {
+            return None;
+        }
         if let Some(val) = read_trimmed_sysfs(&dir.join(attr)) {
+            if attr == "serial" && is_pci_bdf_serial(&val) {
+                return None;
+            }
             return Some(val);
+        }
+        if is_usb_root_hub_dir(dir) {
+            return None;
         }
         cur = dir.parent();
     }
     None
+}
+
+fn collect_linux_volumes_for_disk(
+    sys_root: &Path,
+    dev_root: &Path,
+    mounts: &[MountInfoEntry],
+    kname: &str,
+) -> Vec<DiskVolumeInfo> {
+    let mut labels_by_part: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    let by_label_dir = dev_root.join("disk/by-label");
+    if let Ok(entries) = std::fs::read_dir(&by_label_dir) {
+        for entry in entries.flatten().take(64) {
+            let label = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(target) = std::fs::canonicalize(entry.path())
+                && let Some(part_name) = target.file_name().and_then(|s| s.to_str())
+            {
+                let decoded = unescape_mountinfo_field(&label);
+                labels_by_part.insert(part_name.to_string(), decoded);
+            }
+        }
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for m in mounts {
+        let part_kname = resolve_major_minor_to_kname(sys_root, &m.major_minor)
+            .or_else(|| resolve_dev_source_to_kname(sys_root, dev_root, &m.mount_source));
+        let Some(part_kname) = part_kname else {
+            continue;
+        };
+        let owners = trace_block_node_to_whole_disks(sys_root, &part_kname);
+        if owners.contains(kname) && seen.insert(m.mount_point.clone()) {
+            let label = labels_by_part.get(&part_kname).cloned().or_else(|| {
+                Path::new(&m.mount_point)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            });
+            out.push(DiskVolumeInfo {
+                mount_point: m.mount_point.clone(),
+                label,
+                fs_type: (!m.fstype.is_empty()).then(|| m.fstype.clone()),
+            });
+        }
+    }
+    out
 }
 
 /// Enumerate safe USB whole disks from a given `sys_root` (`/sys`), `dev_root` (`/dev`),
@@ -530,6 +614,7 @@ pub fn scan_linux_usb_disks_at(
 ) -> Result<Vec<PhysicalDisk>, PlatformError> {
     let protected_whole_disks =
         resolve_protected_whole_disks_at(sys_root, dev_root, mountinfo_text, swaps_text)?;
+    let parsed_mounts = parse_mountinfo(mountinfo_text);
 
     let block_dir = sys_root.join("block");
     let entries = std::fs::read_dir(&block_dir)?;
@@ -596,6 +681,7 @@ pub fn scan_linux_usb_disks_at(
         let is_system_disk = protected_whole_disks.contains(kname);
         let is_ssd_like =
             detect_linux_usb_ssd_hint(&disk_sys, resolved_dev.as_deref(), removable, &model);
+        let volumes = collect_linux_volumes_for_disk(sys_root, dev_root, &parsed_mounts, kname);
 
         all_disks.push(PhysicalDisk {
             disk_number: idx as u32,
@@ -607,6 +693,7 @@ pub fn scan_linux_usb_disks_at(
             removable,
             is_system_disk,
             is_ssd_like,
+            volumes,
         });
     }
 
@@ -941,6 +1028,69 @@ impl DiskService for LinuxDiskService {
             sector_align,
             file,
             true,
+            true,
+        ))
+    }
+
+    fn open_raw_usb_readonly(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<RawUsbDevice, PlatformError> {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+
+        let sys = Path::new("/sys");
+        let dev = Path::new("/dev");
+        let (mountinfo, swaps) = Self::read_live_mount_state()?;
+        let safe_disks =
+            scan_linux_usb_disks_at(sys, dev, &mountinfo, swaps.as_deref(), allow_fixed_usb)?;
+        let found = safe_disks
+            .iter()
+            .find(|d| disk_ids_match(&d.disk_id, disk_id))
+            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+
+        check_disk_safety(found, allow_fixed_usb)?;
+        verify_disk_identity(found, expected_size, expected_serial)?;
+
+        let kname = found
+            .disk_id
+            .strip_prefix("/dev/")
+            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+        crate::mapping::ensure_512b_logical_sector(
+            &found.disk_id,
+            detect_disk_logical_sector_size(sys, kname),
+        )?;
+        let dev_pair_str = read_trimmed_sysfs(&sys.join("block").join(kname).join("dev"))
+            .ok_or_else(|| PlatformError::DiskNotFound(found.disk_id.clone()))?;
+        let expected_maj_min = parse_major_minor_pair(&dev_pair_str)
+            .ok_or_else(|| PlatformError::DiskNotFound(found.disk_id.clone()))?;
+
+        let c_dev = CString::new(found.disk_id.as_bytes())
+            .map_err(|_| PlatformError::DiskNotFound(found.disk_id.clone()))?;
+        let fd = unsafe {
+            libc::open(
+                c_dev.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(PlatformError::Io(std::io::Error::last_os_error()));
+        }
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        Self::verify_opened_block_fd(&file, &found.disk_id, expected_maj_min)?;
+
+        let sector_align = detect_disk_sector_align(sys, kname);
+        Ok(RawUsbDevice::new_unix(
+            found.disk_id.clone(),
+            found.disk_number,
+            found.size_bytes,
+            sector_align,
+            file,
+            true,
+            false,
         ))
     }
 
@@ -1111,10 +1261,21 @@ mod tests {
         symlink(&sdb_dir, sys.join("block/sdb")).unwrap();
         symlink(&sdb_dir, sys.join("class/block/sdb")).unwrap();
 
-        // 4. External fixed 512 GiB USB SSD `sdc` (`removable = 0`) — hidden unless `include_fixed_usb`.
+        // 4. External fixed 512 GiB USB SSD `sdc` (`removable = 0`, no iSerial) under an xHCI
+        //    root hub whose `usb2/serial` is a PCI BDF (`0000:00:14.0`) — MUST NOT be poisoned!
         let usb_ssd_hw =
             sys.join("devices/pci0000:00/0000:00:14.0/usb2/2-4/2-4:1.0/host2/target2:0:0/2:0:0:0");
         std::fs::create_dir_all(usb_ssd_hw.join("block/sdc")).unwrap();
+        std::fs::write(
+            sys.join("devices/pci0000:00/0000:00:14.0/usb2/serial"),
+            "0000:00:14.0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sys.join("devices/pci0000:00/0000:00:14.0/usb2/devnum"),
+            "1\n",
+        )
+        .unwrap();
         std::fs::write(usb_ssd_hw.join("vendor"), "Samsung").unwrap();
         std::fs::write(usb_ssd_hw.join("model"), "Portable SSD T7").unwrap();
         let sdc_dir = usb_ssd_hw.join("block/sdc");
@@ -1139,6 +1300,10 @@ mod tests {
         let with_fixed = scan_linux_usb_disks_at(&sys, &dev, mountinfo, None, true).unwrap();
         let ids: Vec<&str> = with_fixed.iter().map(|d| d.disk_id.as_str()).collect();
         assert_eq!(ids, ["/dev/sdb", "/dev/sdc"]);
+        assert_eq!(
+            with_fixed[1].serial, None,
+            "serial-less USB drive must never inherit xHCI root hub PCI BDF"
+        );
 
         // Fail-Closed verification: if `/` is an opaque container overlay with zero provable
         // physical root backing disk, enumeration MUST fail closed with `PlatformError::UnsafeDisk`!

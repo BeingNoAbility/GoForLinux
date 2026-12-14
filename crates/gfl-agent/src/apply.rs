@@ -17,9 +17,10 @@ use gfl_schema::{
 
 use crate::sys::{
     AgentPaths, OfflineCacheGuard, SecureBootState, chown_recursive_if_root, command_exists,
-    current_euid, detect_secure_boot, download_verified_file, has_pci_vendor, is_in_chroot,
-    lookup_passwd_user, probe_url, proxy_env_pairs, resolve_user_desktop_dir, run_logged,
-    run_logged_capture, verify_package_file, wait_network, write_file_mode, write_user_file,
+    current_euid, detect_secure_boot, download_verified_file, group_exists, has_pci_vendor,
+    is_in_chroot, lookup_passwd_user, probe_url, proxy_env_pairs, resolve_user_desktop_dir,
+    run_logged, run_logged_capture, verify_no_symlinks_under, verify_package_file, wait_network,
+    write_file_mode, write_user_file,
 };
 
 /// Official RPM Fusion (Fedora 2020 -> F42..F46) RSA-4096 signing keys bundled in binary so
@@ -189,11 +190,7 @@ pub fn sync_gamemode_group(paths: &AgentPaths, meta: &TargetPlanMeta) {
     if !meta.gaming_ready || paths.is_sandboxed() || !command_exists("usermod") {
         return;
     }
-    let has_group = fs::read_to_string("/etc/group")
-        .unwrap_or_default()
-        .lines()
-        .any(|l| l.starts_with("gamemode:"));
-    if has_group {
+    if group_exists(&paths.root_prefix, "gamemode") {
         let _ = run_logged(paths, "usermod", &["-aG", "gamemode", &meta.username], &[]);
     }
 }
@@ -369,14 +366,11 @@ pub fn sync_container_access(
         }
         ContainerRuntime::Docker => {
             configure_docker_proxy(paths, meta, secrets);
-            if !paths.is_sandboxed() && command_exists("usermod") {
-                let has_docker = fs::read_to_string("/etc/group")
-                    .unwrap_or_default()
-                    .lines()
-                    .any(|l| l.starts_with("docker:"));
-                if has_docker {
-                    let _ = run_logged(paths, "usermod", &["-aG", "docker", &meta.username], &[]);
-                }
+            if !paths.is_sandboxed()
+                && command_exists("usermod")
+                && group_exists(&paths.root_prefix, "docker")
+            {
+                let _ = run_logged(paths, "usermod", &["-aG", "docker", &meta.username], &[]);
             }
         }
     }
@@ -395,6 +389,11 @@ pub fn setup_ssh_keys(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
         };
         if let Some((ug, home)) = target_home {
             let ssh_dir = home.join(".ssh");
+            let auth_keys = ssh_dir.join("authorized_keys");
+            if let Err(e) = verify_no_symlinks_under(&home, &auth_keys) {
+                paths.log(&format!("blocked unsafe SSH authorized_keys write: {e}"));
+                return false;
+            }
             let _ = fs::create_dir_all(&ssh_dir);
             #[cfg(unix)]
             {
@@ -409,7 +408,7 @@ pub fn setup_ssh_keys(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 .collect::<Vec<_>>()
                 .join("\n")
                 + "\n";
-            let _ = write_file_mode(&ssh_dir.join("authorized_keys"), body.as_bytes(), 0o600);
+            let _ = write_file_mode(&auth_keys, body.as_bytes(), 0o600);
             if let Some((uid, gid)) = ug {
                 chown_recursive_if_root(&ssh_dir, uid, gid);
             }
@@ -918,11 +917,51 @@ baseurl={}\n",
     }
 }
 
+/// Validate `rpmkeys --define '_pkgverify_level signature' --checksig` stdout strictly:
+/// every checked RPM must report valid GPG signatures (`signatures OK` or `pgp` + `OK`) and
+/// NEVER merely `digests OK` (which passes on unsigned RPMs when `_pkgverify_level` is not enforced!).
+fn rpmkeys_output_has_valid_signatures(stdout: &str, expected_count: usize) -> bool {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < expected_count {
+        return false;
+    }
+    lines.iter().all(|line| {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("NOT OK") || upper.contains("NOKEY") || upper.contains("MISSING KEYS") {
+            return false;
+        }
+        line.contains("signatures OK") || (line.contains("pgp") && line.ends_with("OK"))
+    })
+}
+
+fn verify_rpm_gpg_signatures(paths: &AgentPaths, rpm_paths: &[&Path]) -> bool {
+    let mut args = vec!["--define", "_pkgverify_level signature", "--checksig"];
+    let path_strings: Vec<String> = rpm_paths
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    for s in &path_strings {
+        args.push(s.as_str());
+    }
+    let Some(out) = run_logged_capture(paths, "rpmkeys", &args, &[]) else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    rpmkeys_output_has_valid_signatures(&stdout, rpm_paths.len())
+}
+
 /// Enable RPM Fusion Free + Nonfree with **mandatory** cryptographic GPG verification!
 ///
 /// **P0 Fix**: Never silently skips `rpmkeys --checksig` when `distribution-gpg-keys` is absent.
 /// Falls back to our bundled official RSA-4096 RPM Fusion keys, imports them via `rpmkeys --import`,
-/// and strictly rejects any mirror whose RPM fails `rpmkeys --checksig`!
+/// and strictly rejects any mirror whose RPM fails `rpmkeys --define '_pkgverify_level signature' --checksig`!
 pub fn ensure_rpmfusion(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
@@ -1001,17 +1040,9 @@ pub fn ensure_rpmfusion(
         {
             continue;
         }
-        // Mandatory cryptographic GPG signature verification before DNF install!
-        if !run_logged(
-            paths,
-            "rpmkeys",
-            &[
-                "--checksig",
-                &free_rpm.to_string_lossy(),
-                &nonfree_rpm.to_string_lossy(),
-            ],
-            &[],
-        ) {
+        // Mandatory cryptographic GPG signature verification (`_pkgverify_level signature` +
+        // strict stdout `signatures OK` check) before DNF install — blocks unsigned RPMs!
+        if !verify_rpm_gpg_signatures(paths, &[free_rpm.as_path(), nonfree_rpm.as_path()]) {
             paths.log(&format!(
                 "RPM Fusion GPG signature verification FAILED for mirror {b}"
             ));
@@ -1376,13 +1407,15 @@ Categories=System;Settings;\n";
                 );
                 if let Some((uid, gid, home)) =
                     lookup_passwd_user(&paths.root_prefix, &meta.username)
-                    && home.is_dir()
+                    && fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir())
                 {
                     let dd = resolve_user_desktop_dir(&home);
-                    let _ = fs::create_dir_all(&dd);
                     let dst = dd.join("goforlinux-nvidia-sb.desktop");
-                    let _ = write_file_mode(&dst, desktop_entry.as_bytes(), 0o755);
-                    chown_recursive_if_root(&dst, uid, gid);
+                    if verify_no_symlinks_under(&home, &dst).is_ok() {
+                        let _ = fs::create_dir_all(&dd);
+                        let _ = write_file_mode(&dst, desktop_entry.as_bytes(), 0o755);
+                        chown_recursive_if_root(&dst, uid, gid);
+                    }
                 }
                 paths.log("NVIDIA + Secure Boot ON: wrote MOK wizard launcher & guide");
                 true
@@ -1687,6 +1720,141 @@ fn try_offline_direct_only(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir:
     let _ = fs::remove_dir_all(&tmpdir);
 }
 
+/// Configure official GPG-signed APT / DNF vendor repositories for Google Chrome & VS Code so
+/// online installs verify every package via APT `Signed-By` / DNF `gpgcheck=1` instead of
+/// executing unpinned floating download URLs.
+fn install_official_gpg_repo_app(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    app_id: &str,
+    secrets: &TargetPlanSecrets,
+) -> Option<bool> {
+    struct VendorRepoSpec {
+        key_url: &'static str,
+        apt_keyring: &'static str,
+        apt_sources_file: &'static str,
+        apt_uri: &'static str,
+        apt_suite: &'static str,
+        apt_component: &'static str,
+        apt_pkg: &'static str,
+        dnf_repo_file: &'static str,
+        dnf_repo_id: &'static str,
+        dnf_repo_name: &'static str,
+        dnf_baseurl: &'static str,
+        dnf_pkg: &'static str,
+    }
+
+    let spec = match app_id {
+        "chrome" => VendorRepoSpec {
+            key_url: "https://dl.google.com/linux/linux_signing_key.pub",
+            apt_keyring: "/etc/apt/keyrings/google-chrome.gpg",
+            apt_sources_file: "/etc/apt/sources.list.d/google-chrome.sources",
+            apt_uri: "https://dl.google.com/linux/chrome/deb/",
+            apt_suite: "stable",
+            apt_component: "main",
+            apt_pkg: "google-chrome-stable",
+            dnf_repo_file: "/etc/yum.repos.d/google-chrome.repo",
+            dnf_repo_id: "google-chrome",
+            dnf_repo_name: "Google Chrome",
+            dnf_baseurl: "https://dl.google.com/linux/chrome/rpm/stable/x86_64",
+            dnf_pkg: "google-chrome-stable",
+        },
+        "vscode" => VendorRepoSpec {
+            key_url: "https://packages.microsoft.com/keys/microsoft.asc",
+            apt_keyring: "/etc/apt/keyrings/packages.microsoft.gpg",
+            apt_sources_file: "/etc/apt/sources.list.d/vscode.sources",
+            apt_uri: "https://packages.microsoft.com/repos/code",
+            apt_suite: "stable",
+            apt_component: "main",
+            apt_pkg: "code",
+            dnf_repo_file: "/etc/yum.repos.d/vscode.repo",
+            dnf_repo_id: "vscode",
+            dnf_repo_name: "Visual Studio Code",
+            dnf_baseurl: "https://packages.microsoft.com/yumrepos/vscode",
+            dnf_pkg: "code",
+        },
+        _ => return None,
+    };
+
+    let tmp_key = PathBuf::from(format!(
+        "/tmp/gfl-vendor-key-{app_id}-{}.asc",
+        std::process::id()
+    ));
+    if !download_verified_file(paths, spec.key_url, &tmp_key, None, secrets) {
+        paths.log(&format!(
+            "failed to fetch official GPG signing key for {app_id} from {}",
+            spec.key_url
+        ));
+        return Some(false);
+    }
+
+    let ok = match meta.family {
+        DistroFamily::Ubuntu => {
+            if !command_exists("gpg") {
+                let _ = apt_install(paths, &["gpg"]);
+            }
+            let keyring_path = paths.root_path(spec.apt_keyring);
+            if let Some(parent) = keyring_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let dearmor_ok = command_exists("gpg")
+                && run_logged(
+                    paths,
+                    "gpg",
+                    &[
+                        "--dearmor",
+                        "--yes",
+                        "-o",
+                        &keyring_path.to_string_lossy(),
+                        &tmp_key.to_string_lossy(),
+                    ],
+                    &[],
+                );
+            if dearmor_ok {
+                let sources = format!(
+                    "Types: deb\nURIs: {}\nSuites: {}\nComponents: {}\nArchitectures: amd64\nSigned-By: {}\n",
+                    spec.apt_uri, spec.apt_suite, spec.apt_component, spec.apt_keyring
+                );
+                let _ = write_file_mode(
+                    &paths.root_path(spec.apt_sources_file),
+                    sources.as_bytes(),
+                    0o644,
+                );
+                apt_update_ok(paths) && apt_install(paths, &[spec.apt_pkg])
+            } else {
+                false
+            }
+        }
+        DistroFamily::Fedora => {
+            let import_ok = command_exists("rpmkeys")
+                && run_logged(
+                    paths,
+                    "rpmkeys",
+                    &["--import", &tmp_key.to_string_lossy()],
+                    &[],
+                );
+            if import_ok {
+                let repo = format!(
+                    "[{}]\nname={}\nbaseurl={}\nenabled=1\ngpgcheck=1\ngpgkey={}\n",
+                    spec.dnf_repo_id, spec.dnf_repo_name, spec.dnf_baseurl, spec.key_url
+                );
+                let _ =
+                    write_file_mode(&paths.root_path(spec.dnf_repo_file), repo.as_bytes(), 0o644);
+                dnf_run(paths, &["install", spec.dnf_pkg])
+            } else {
+                false
+            }
+        }
+    };
+    let _ = fs::remove_file(&tmp_key);
+    if ok {
+        paths.log(&format!(
+            "installed `{app_id}` via official GPG-verified repository"
+        ));
+    }
+    Some(ok)
+}
+
 fn setup_native_apps(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
@@ -1758,15 +1926,29 @@ fn setup_native_apps(
                 }
             }
 
-            // 2. Fall back to online download.
+            // 2. For Chrome & VS Code, prefer official GPG-signed APT / DNF vendor repos over
+            //    unpinned floating `.deb`/`.rpm` URLs.
             if !installed
-                && download_verified_file(paths, &pkg.url, &dst, pkg.sha256.as_deref(), secrets)
+                && let Some(repo_ok) = install_official_gpg_repo_app(paths, meta, &pkg.id, secrets)
             {
-                installed = match pkg.ext.as_str() {
-                    "deb" => apt_install(paths, &[&dst_s]),
-                    "rpm" => dnf_run(paths, &["install", &dst_s]),
-                    _ => false,
-                };
+                installed = repo_ok;
+            }
+
+            // 3. Fall back to HTTPS-only verified download (enforcing pinned SHA-256 when present).
+            if !installed {
+                if pkg.sha256.as_deref().is_none_or(str::is_empty) {
+                    paths.log(&format!(
+                        "SECURITY NOTICE: downloading unpinned vendor package `{}` over strict HTTPS-only ({})",
+                        pkg.id, pkg.url
+                    ));
+                }
+                if download_verified_file(paths, &pkg.url, &dst, pkg.sha256.as_deref(), secrets) {
+                    installed = match pkg.ext.as_str() {
+                        "deb" => apt_install(paths, &[&dst_s]),
+                        "rpm" => dnf_run(paths, &["install", &dst_s]),
+                        _ => false,
+                    };
+                }
             }
 
             if installed {
@@ -2454,13 +2636,15 @@ Categories=System;\n"
         0o644,
     );
     if let Some((uid, gid, home)) = lookup_passwd_user(&paths.root_prefix, &meta.username)
-        && home.is_dir()
+        && fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir())
     {
         let dd = resolve_user_desktop_dir(&home);
-        let _ = fs::create_dir_all(&dd);
         let dst = dd.join("goforlinux-retry.desktop");
-        let _ = write_file_mode(&dst, entry.as_bytes(), 0o755);
-        chown_recursive_if_root(&dst, uid, gid);
+        if verify_no_symlinks_under(&home, &dst).is_ok() {
+            let _ = fs::create_dir_all(&dd);
+            let _ = write_file_mode(&dst, entry.as_bytes(), 0o755);
+            chown_recursive_if_root(&dst, uid, gid);
+        }
     }
 }
 
@@ -2639,6 +2823,11 @@ fn cmd_firstboot(
     if native_stage(paths, meta, secrets, cache_dir) {
         paths.clear_failure("step:native-incomplete");
     }
+    // P0 Fix (Ubuntu): `flatpak` is installed during `native_stage`, so re-run offline Flatpak
+    // sideloading from `GFLCACHE` AFTER `native_stage` and BEFORE `flatpak_online_stage`!
+    if let Some(cdir) = cache_dir {
+        let _ = flatpak_offline_sideload(paths, meta, cdir);
+    }
     offline_stage(paths, meta, secrets);
     flatpak_online_stage(paths, meta, secrets, deadline);
     if meta.dotfiles_repo.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -2682,6 +2871,11 @@ fn cmd_retry(
     let cache_dir = cache.as_ref().map(|c| c.dir.as_path());
     if native_stage(paths, meta, secrets, cache_dir) {
         paths.clear_failure("step:native-incomplete");
+    }
+    // P0 Fix (Ubuntu): `flatpak` is installed during `native_stage`, so re-run offline Flatpak
+    // sideloading from `GFLCACHE` AFTER `native_stage` and BEFORE `flatpak_online_stage`!
+    if let Some(cdir) = cache_dir {
+        let _ = flatpak_offline_sideload(paths, meta, cdir);
     }
     offline_stage(paths, meta, secrets);
     flatpak_online_stage(paths, meta, secrets, deadline);
@@ -2841,5 +3035,62 @@ mod tests {
         assert!(grub.contains("GRUB_DISABLE_OS_PROBER=false"));
         assert!(grub.contains("GRUB_TIMEOUT_STYLE=menu"));
         assert!(grub.contains("GRUB_TIMEOUT=10"));
+    }
+
+    #[test]
+    fn rpmkeys_signature_parser_rejects_unsigned_digests_only_output() {
+        assert!(rpmkeys_output_has_valid_signatures(
+            "/tmp/a.rpm: digests signatures OK\n/tmp/b.rpm: digests signatures OK\n",
+            2
+        ));
+        assert!(rpmkeys_output_has_valid_signatures(
+            "/tmp/a.rpm: rsa sha1 (md5) pgp md5 OK\n",
+            1
+        ));
+        // Unsigned RPMs print `digests OK` without `signatures OK` — MUST be rejected!
+        assert!(!rpmkeys_output_has_valid_signatures(
+            "/tmp/evil.rpm: digests OK\n",
+            1
+        ));
+        assert!(!rpmkeys_output_has_valid_signatures(
+            "/tmp/evil.rpm: digests SIGNATURES NOT OK\n",
+            1
+        ));
+        assert!(!rpmkeys_output_has_valid_signatures(
+            "/tmp/evil.rpm: digests (SHA256) (NOKEY) OK\n",
+            1
+        ));
+        assert!(!rpmkeys_output_has_valid_signatures("", 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_user_file_and_group_exists_defend_against_symlinks_and_support_bazzite_altfiles() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(d.path().to_path_buf()), None, None);
+
+        // 1. Bazzite `nss-altfiles`: `wheel` ONLY exists in `/usr/lib/group`, NOT `/etc/group`!
+        fs::create_dir_all(paths.root_path("/etc")).unwrap();
+        fs::create_dir_all(paths.root_path("/usr/lib")).unwrap();
+        fs::write(paths.root_path("/etc/group"), "users:x:100:\n").unwrap();
+        fs::write(paths.root_path("/usr/lib/group"), "wheel:x:10:\n").unwrap();
+        assert!(group_exists(&paths.root_prefix, "wheel"));
+        assert!(!group_exists(&paths.root_prefix, "nonexistent_grp"));
+
+        // 2. Root-to-user-home symlink escalation attack MUST be blocked!
+        let home = paths.root_path("/home/victim");
+        fs::create_dir_all(&home).unwrap();
+        let sensitive = paths.root_path("/etc/shadow_target");
+        fs::write(&sensitive, "ROOT_SECRET\n").unwrap();
+        fs::write(
+            paths.root_path("/etc/passwd"),
+            "victim:x:1000:1000:Victim:/home/victim:/bin/bash\n",
+        )
+        .unwrap();
+        // Attacker replaces `~/.config` with a symlink to `/etc`!
+        std::os::unix::fs::symlink(paths.root_path("/etc"), home.join(".config")).unwrap();
+        let err = write_user_file(&paths, "victim", ".config/shadow_target", "PWNED").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&sensitive).unwrap(), "ROOT_SECRET\n");
     }
 }

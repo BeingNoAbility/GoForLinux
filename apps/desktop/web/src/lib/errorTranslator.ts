@@ -1,0 +1,185 @@
+import type { UiLang } from "../i18n";
+
+export interface FriendlyErrorMessage {
+  headline: string;
+  suggestion: string;
+  rawDetail: string;
+}
+
+/**
+ * Translate raw Rust/OS/HTTP backend error strings into clear, actionable messages in the
+ * active UI language while preserving the exact technical message for expandable inspection.
+ */
+export function translateBackendError(
+  raw: string,
+  uiLang: UiLang,
+): FriendlyErrorMessage {
+  const lower = raw.toLowerCase();
+  const isZh = uiLang === "zh-CN";
+  const isJa = uiLang === "ja-JP";
+  const isKo = uiLang === "ko-KR";
+
+  if (
+    lower.includes("uac") ||
+    lower.includes("authorization was cancelled") ||
+    lower.includes("notauthorized") ||
+    lower.includes("dismissed") ||
+    lower.includes("permission denied")
+  ) {
+    return {
+      headline: isZh
+        ? "未获得管理员权限，写入已取消"
+        : isJa
+          ? "管理者権限が許可されなかったため中止しました"
+          : isKo
+            ? "관리자 권한이 거부되어 작업이 취소되었습니다"
+            : "Administrator permission was declined",
+      suggestion: isZh
+        ? "直接写入物理 U 盘或移动硬盘需要一次性管理员授权。请重试并在系统弹窗中点击「是 / 允许」。"
+        : isJa
+          ? "USB ドライブへの書き込みには管理者権限が必要です。もう一度お試しいただき、確認ダイアログで許可してください。"
+          : isKo
+            ? "USB 드라이브에 직접 기록하려면 관리자 권한이 필요합니다. 다시 시도하고 시스템 창에서 허용해 주세요."
+            : "Writing sectors to a physical USB drive requires one-time administrator approval. Try again and approve the system prompt.",
+      rawDetail: raw,
+    };
+  }
+
+  if (lower.includes("cancelled") || lower.includes("canceled")) {
+    return {
+      headline: isZh
+        ? "制作已安全取消"
+        : isJa
+          ? "作成をキャンセルしました"
+          : isKo
+            ? "작성이 취소되었습니다"
+            : "Media creation was cancelled",
+      suggestion: isZh
+        ? "已停止写入任务；若 U 盘写了一半，可在「磁盘与缓存工具」中一键恢复 U 盘完整容量后再重做。"
+        : isJa
+          ? "書き込みを停止しました。途中で止まった USB は「ツール」から全容量へ復元できます。"
+          : isKo
+            ? "쓰기가 중단되었습니다. 중단된 USB는 '도구' 메뉴에서 전체 용량으로 복원할 수 있습니다."
+            : "The write job has stopped cleanly. If your USB was partially written, you can restore its full capacity in Disk & Cache Tools.",
+      rawDetail: raw,
+    };
+  }
+
+  if (lower.includes("sha-256") || lower.includes("checksum") || lower.includes("signature")) {
+    return {
+      headline: isZh
+        ? "镜像完整性校验未通过"
+        : isJa
+          ? "イメージの整合性検証に失敗しました"
+          : isKo
+            ? "이미지 무결성 검증에 실패했습니다"
+            : "Image integrity verification failed",
+      suggestion: isZh
+        ? "下载的文件可能损坏或与官方校验和不一致。请前往「磁盘与缓存工具」清理损坏缓存后重试。"
+        : isJa
+          ? "ダウンロード済みファイルが破損している可能性があります。「ツール」からキャッシュを削除して再試行してください。"
+          : isKo
+            ? "다운로드된 파일이 손상되었을 수 있습니다. '도구'에서 캐시를 비운 뒤 다시 시도하세요."
+            : "The downloaded file may be corrupted or tampered with. Clear the cached image in Disk & Cache Tools and try again.",
+      rawDetail: raw,
+    };
+  }
+
+  if (lower.includes("captive portal") || lower.includes("html")) {
+    return {
+      headline: isZh
+        ? "当前网络被认证页面拦截"
+        : isJa
+          ? "ネットワークがログイン画面に遮断されています"
+          : isKo
+            ? "네트워크 로그인 페이지에 의해 차단되었습니다"
+            : "Network intercepted by a Wi-Fi login portal",
+      suggestion: isZh
+        ? "校园网或酒店 Wi-Fi 返回了网页登录框而非镜像文件。请先在浏览器完成上网认证，或切换至手机热点后重试。"
+        : isJa
+          ? "ホテルや学内 Wi-Fi のログイン認証をブラウザで完了してから、再度お試しください。"
+          : isKo
+            ? "브라우저에서 와이파이 인증을 완료하거나 모바일 핫스팟으로 전환한 뒤 다시 시도하세요."
+            : "Sign in to your hotel or campus Wi-Fi portal in a browser first, or switch to another network and retry.",
+      rawDetail: raw,
+    };
+  }
+
+  if (lower.includes("too small") || lower.includes("space") || lower.includes("32 gb")) {
+    return {
+      headline: isZh
+        ? "目标磁盘容量不足"
+        : isJa
+          ? "ターゲットドライブの容量が不足しています"
+          : isKo
+            ? "대상 드라이브의 용량이 부족합니다"
+            : "Target drive does not have enough capacity",
+      suggestion: isZh
+        ? "标准安装 U 盘建议 >= 8 GB（含离线软件建议 >= 16 GB）；Linux To Go 随身固态系统要求 >= 32 GB 移动固态硬盘。"
+        : isJa
+          ? "標準インストーラー USB は 8 GB 以上、Linux To Go は 32 GB 以上の外付け SSD が必要です。"
+          : isKo
+            ? "표준 설치 USB는 8 GB 이상, Linux To Go는 32 GB 이상의 외장 SSD가 필요합니다."
+            : "Use at least an 8 GB USB stick for standard installers (16 GB+ with offline apps) or a 32 GB+ portable SSD for Linux To Go.",
+      rawDetail: raw,
+    };
+  }
+
+  if (lower.includes("safety guard") || lower.includes("system disk") || lower.includes("changed")) {
+    return {
+      headline: isZh
+        ? "安全防护拦截了本次写盘操作"
+        : isJa
+          ? "安全ガードがディスク書き込みをブロックしました"
+          : isKo
+            ? "안전 가드가 디스크 쓰기를 차단했습니다"
+            : "Safety guard blocked writing to this drive",
+      suggestion: isZh
+        ? "目标磁盘可能刚被拔插、身份发生变化，或属于本机系统盘。请重新插拔 U 盘并点击「刷新设备」后重试。"
+        : isJa
+          ? "ドライブが抜かれたか、システムドライブとして保護されています。USB を挿し直して一覧を更新してください。"
+          : isKo
+            ? "드라이브가 분리되었거나 시스템 디스크로 보호되고 있습니다. USB를 다시 연결하고 새로 고침하세요."
+            : "The drive may have been unplugged, changed identity, or is protected as a host system disk. Reconnect your USB drive and refresh.",
+      rawDetail: raw,
+    };
+  }
+
+  if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("network") || lower.includes("connect")) {
+    return {
+      headline: isZh
+        ? "网络连接超时或镜像暂时不可用"
+        : isJa
+          ? "ネットワーク接続がタイムアウトしました"
+          : isKo
+            ? "네트워크 연결 시간이 초과되었습니다"
+            : "Network request timed out",
+      suggestion: isZh
+        ? "请检查网络连接，或在「账号与联网」中切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
+        : isJa
+          ? "ネットワークを確認し、必要であればプロキシや地域ミラーを切り替えて再試行してください（途中から再開されます）。"
+          : isKo
+            ? "네트워크 연결을 확인하거나 지역 미러/프록시를 변경한 뒤 다시 시도하세요(이어받기 지원)."
+            : "Check your internet connection or switch mirrors / proxy in Account & Network and retry (downloads resume automatically).",
+      rawDetail: raw,
+    };
+  }
+
+  return {
+    headline: isZh
+      ? "制作过程中遇到错误"
+      : isJa
+        ? "メディア作成中にエラーが発生しました"
+        : isKo
+          ? "미디어 생성 중 오류가 발생했습니다"
+          : "An error occurred while creating boot media",
+    suggestion: isZh
+      ? "请确认目标 U 盘未被其他软件（如杀毒软件或文件管理器）占用，然后重试；可展开下方技术详情排查原因。"
+      : isJa
+        ? "他のアプリが USB ドライブを使用していないか確認し、再試行してください。詳細は以下で確認できます。"
+        : isKo
+          ? "다른 프로그램이 USB 드라이브를 사용 중이지 않은지 확인하고 다시 시도하세요."
+          : "Make sure no other program is locking the USB drive, then try again. Expand technical details below if needed.",
+    rawDetail: raw,
+  };
+}

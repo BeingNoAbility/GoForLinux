@@ -51,7 +51,7 @@ pub fn safe_redirect_policy(max_hops: usize) -> reqwest::redirect::Policy {
     })
 }
 
-/// Shared HTTP client (rustls, safe redirects followed, explicit UA, 5s connect timeout).
+/// Shared HTTP client (rustls, safe redirects followed, explicit UA, 5s connect & 30s read timeout).
 pub fn build_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent(concat!(
@@ -60,6 +60,7 @@ pub fn build_client() -> reqwest::Client {
             " (+https://github.com/BeingNoAbility/GoForLinux)"
         ))
         .connect_timeout(Duration::from_secs(5))
+        .read_timeout(Duration::from_secs(30))
         .redirect(safe_redirect_policy(5))
         .build()
         .expect("reqwest client")
@@ -175,7 +176,41 @@ pub async fn read_bounded_bytes(
 
     let mut out = Vec::new();
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        if is_cancelled() {
+            return Err(HttpReadError::Cancelled);
+        }
+        let next_chunk = match (cancel_token, cancel_flag) {
+            (Some(tok), Some(_)) => {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return Err(HttpReadError::Cancelled),
+                    c = stream.next() => c,
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                        continue;
+                    }
+                }
+            }
+            (Some(tok), None) => {
+                tokio::select! {
+                    biased;
+                    _ = tok.cancelled() => return Err(HttpReadError::Cancelled),
+                    c = stream.next() => c,
+                }
+            }
+            (None, Some(_)) => {
+                tokio::select! {
+                    c = stream.next() => c,
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                        continue;
+                    }
+                }
+            }
+            (None, None) => stream.next().await,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         if is_cancelled() {
             return Err(HttpReadError::Cancelled);
         }
@@ -303,5 +338,71 @@ mod tests {
         assert!(err.is_redirect(), "{err:?}");
         assert_eq!(http_target.hits("/insecure"), 0);
         srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn read_bounded_bytes_cancels_promptly_on_stalled_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    // Send HTTP headers claiming 1024 bytes, then stall indefinitely!
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1024\r\n\r\nPART",
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
+            }
+        });
+
+        let client = build_client();
+
+        // 1. CancellationToken aborts a stalled stream immediately.
+        let resp1 = client
+            .get(format!("http://{addr}/stall"))
+            .send()
+            .await
+            .unwrap();
+        let tok = CancellationToken::new();
+        let tok_fire = tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            tok_fire.cancel();
+        });
+        let start = std::time::Instant::now();
+        let err1 = read_bounded_bytes(resp1, 4096, false, None, Some(&tok))
+            .await
+            .unwrap_err();
+        assert!(matches!(err1, HttpReadError::Cancelled), "{err1:?}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        // 2. AtomicBool aborts a stalled stream within <= 1s via 200ms select polling.
+        let resp2 = client
+            .get(format!("http://{addr}/stall"))
+            .send()
+            .await
+            .unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag_fire = Arc::clone(&flag);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            flag_fire.store(true, Ordering::SeqCst);
+        });
+        let start2 = std::time::Instant::now();
+        let err2 = read_bounded_bytes(resp2, 4096, false, Some(&flag), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, HttpReadError::Cancelled), "{err2:?}");
+        assert!(start2.elapsed() < Duration::from_secs(2));
+
+        srv.abort();
     }
 }

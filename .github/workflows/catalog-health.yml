@@ -51,3 +51,18 @@ jobs:
           --catalog catalog/catalog.v1.json
           --sig catalog/catalog.v1.json.minisig
           --live
+
+      - name: Validate static Web Flathub top-500 index integrity
+        run: |
+          node -e '
+            const fs = require("fs");
+            const idx = JSON.parse(fs.readFileSync("catalog/flathub-top.json", "utf8"));
+            if (!Array.isArray(idx.apps) || idx.apps.length < 200) {
+              throw new Error("flathub-top.json must contain at least 200 apps");
+            }
+            const withIcons = idx.apps.filter((a) => typeof a.icon_url === "string" && a.icon_url.startsWith("https://")).length;
+            if (withIcons < 150) {
+              throw new Error("flathub-top.json has too few HTTPS icons: " + withIcons);
+            }
+            console.log(`flathub-top.json OK: ${idx.apps.length} apps (${withIcons} with HTTPS icons)`);
+          '

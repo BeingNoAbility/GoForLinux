@@ -91,6 +91,18 @@ impl DiskService for StubDiskService {
         ))
     }
 
+    fn open_raw_usb_readonly(
+        &self,
+        _disk_id: &str,
+        _allow_fixed_usb: bool,
+        _expected_size: Option<u64>,
+        _expected_serial: Option<&str>,
+    ) -> Result<RawUsbDevice, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "raw physical USB verification is supported on Windows, Linux, and macOS",
+        ))
+    }
+
     fn benchmark_usb_for_togo(
         &self,
         _disk_id: &str,

@@ -39,8 +39,8 @@ use crate::mapping::{
     sanitize_volume_label_or,
 };
 use crate::{
-    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, MountedVentoyVolume, PhysicalDisk, PlatformError,
-    RawUsbDevice, StorageBus, UsbSpeedBenchmarkReport, benchmark_4k_in_mounted_dir,
+    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, DiskVolumeInfo, MountedVentoyVolume, PhysicalDisk,
+    PlatformError, RawUsbDevice, StorageBus, UsbSpeedBenchmarkReport, benchmark_4k_in_mounted_dir,
     check_disk_safety, filter_safe_usb_disks, hardware_bus_togo_report, parse_disk_number,
     verify_disk_identity,
 };
@@ -282,7 +282,7 @@ fn read_u32_ne(buf: &[u8], offset: usize) -> u32 {
 
 /// Query `StorageDeviceSeekPenaltyProperty` (`PropertyId = 7`) to check whether the device incurs
 /// mechanical rotational seek penalty (`Some(true)` = HDD, `Some(false)` = flash/SSD).
-fn query_incurs_seek_penalty(handle: &OwnedHandle) -> Option<bool> {
+fn query_incurs_seek_penalty(handle: HANDLE) -> Option<bool> {
     const STORAGE_DEVICE_SEEK_PENALTY_PROPERTY: i32 = 7;
     let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
     query.PropertyId = STORAGE_DEVICE_SEEK_PENALTY_PROPERTY;
@@ -291,7 +291,7 @@ fn query_incurs_seek_penalty(handle: &OwnedHandle) -> Option<bool> {
     let mut returned = 0u32;
     let ok = unsafe {
         DeviceIoControl(
-            handle.0,
+            handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
             (&raw const query).cast(),
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
@@ -308,17 +308,19 @@ fn query_incurs_seek_penalty(handle: &OwnedHandle) -> Option<bool> {
 /// Query physical disk size in bytes using `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` (`FILE_ANY_ACCESS`,
 /// works without elevation on `dwDesiredAccess = 0` handles), falling back to
 /// `IOCTL_DISK_GET_LENGTH_INFO` if needed.
-fn query_disk_size_bytes(handle: &OwnedHandle) -> u64 {
-    let mut geo_buf = [0u8; 256];
+fn query_disk_size_bytes(handle: HANDLE) -> u64 {
+    #[repr(C, align(8))]
+    struct AlignedGeoBuf([u8; 256]);
+    let mut geo_buf = AlignedGeoBuf([0u8; 256]);
     let mut returned = 0u32;
     let geo_ok = unsafe {
         DeviceIoControl(
-            handle.0,
+            handle,
             IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
             std::ptr::null(),
             0,
-            geo_buf.as_mut_ptr().cast(),
-            geo_buf.len() as u32,
+            geo_buf.0.as_mut_ptr().cast(),
+            geo_buf.0.len() as u32,
             &raw mut returned,
             std::ptr::null_mut(),
         )
@@ -326,7 +328,7 @@ fn query_disk_size_bytes(handle: &OwnedHandle) -> u64 {
     let disk_size_end = offset_of!(DISK_GEOMETRY_EX, DiskSize) + size_of::<i64>();
     if geo_ok != 0 && (returned as usize) >= disk_size_end {
         let off = offset_of!(DISK_GEOMETRY_EX, DiskSize);
-        let sz = i64::from_ne_bytes(geo_buf[off..off + 8].try_into().unwrap());
+        let sz = i64::from_ne_bytes(geo_buf.0[off..off + 8].try_into().unwrap());
         if sz > 0 {
             return sz as u64;
         }
@@ -335,7 +337,7 @@ fn query_disk_size_bytes(handle: &OwnedHandle) -> u64 {
     let mut len_info: GET_LENGTH_INFORMATION = unsafe { std::mem::zeroed() };
     let len_ok = unsafe {
         DeviceIoControl(
-            handle.0,
+            handle,
             IOCTL_DISK_GET_LENGTH_INFO,
             std::ptr::null(),
             0,
@@ -352,10 +354,7 @@ fn query_disk_size_bytes(handle: &OwnedHandle) -> u64 {
     }
 }
 
-fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
-    let path = format!(r"\\.\PhysicalDrive{num}");
-    let handle = open_metadata_handle(&path)?;
-
+fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Option<PhysicalDisk> {
     let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
     query.PropertyId = StorageDeviceProperty;
     query.QueryType = PropertyStandardQuery;
@@ -363,7 +362,7 @@ fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
     let mut returned = 0u32;
     let ok = unsafe {
         DeviceIoControl(
-            handle.0,
+            handle,
             IOCTL_STORAGE_QUERY_PROPERTY,
             (&raw const query).cast(),
             size_of::<STORAGE_PROPERTY_QUERY>() as u32,
@@ -400,7 +399,7 @@ fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
     let raw_bus =
         read_u32_ne(valid_buf, offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType)) as STORAGE_BUS_TYPE;
 
-    let size_bytes = query_disk_size_bytes(&handle);
+    let size_bytes = query_disk_size_bytes(handle);
 
     let bus = match raw_bus {
         x if x == BusTypeUsb => StorageBus::Usb,
@@ -421,7 +420,7 @@ fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
     let serial = cstr_at(valid_buf, serial_off);
     let model_up = model.to_ascii_uppercase();
     let model_hints_ssd = model_up.contains("SSD") || model_up.contains("NVME");
-    let is_ssd_like = match query_incurs_seek_penalty(&handle) {
+    let is_ssd_like = match query_incurs_seek_penalty(handle) {
         Some(true) => Some(false),
         Some(false) if !removable || model_hints_ssd => Some(true),
         _ if model_hints_ssd || !removable => Some(true),
@@ -438,11 +437,18 @@ fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
         removable,
         is_system_disk: sys_disks.contains(&num),
         is_ssd_like,
+        volumes: Vec::new(),
     })
 }
 
-/// Find all drive roots (`E:\`, `F:\`) currently mounted on `disk_number`.
-fn find_mounted_volumes_for_disk(disk_number: u32) -> Vec<(PathBuf, String)> {
+fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
+    let path = format!(r"\\.\PhysicalDrive{num}");
+    let handle = open_metadata_handle(&path)?;
+    probe_physical_disk_handle(num, handle.0, sys_disks)
+}
+
+/// Find all drive roots (`E:\`, `F:\`) with volume labels & filesystems currently mounted on `disk_number`.
+fn find_mounted_volume_infos_for_disk(disk_number: u32) -> Vec<DiskVolumeInfo> {
     let mut out = Vec::new();
     let mask = unsafe { GetLogicalDrives() };
     for bit in 0..26u32 {
@@ -460,6 +466,7 @@ fn find_mounted_volumes_for_disk(disk_number: u32) -> Vec<(PathBuf, String)> {
         let root = format!(r"{letter}:\");
         let root_w = wide_nul(&root);
         let mut label_buf = [0u16; 64];
+        let mut fs_buf = [0u16; 32];
         let vol_ok = unsafe {
             GetVolumeInformationW(
                 root_w.as_ptr(),
@@ -468,22 +475,44 @@ fn find_mounted_volumes_for_disk(disk_number: u32) -> Vec<(PathBuf, String)> {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
+                fs_buf.as_mut_ptr(),
+                fs_buf.len() as u32,
             )
         };
-        let lbl = if vol_ok != 0 {
-            let end = label_buf
+        let (label, fs_type) = if vol_ok != 0 {
+            let end_l = label_buf
                 .iter()
                 .position(|&c| c == 0)
                 .unwrap_or(label_buf.len());
-            String::from_utf16_lossy(&label_buf[..end])
+            let lbl = String::from_utf16_lossy(&label_buf[..end_l])
+                .trim()
+                .to_string();
+            let end_f = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
+            let fs = String::from_utf16_lossy(&fs_buf[..end_f])
+                .trim()
+                .to_string();
+            (
+                (!lbl.is_empty()).then_some(lbl),
+                (!fs.is_empty()).then_some(fs),
+            )
         } else {
-            String::new()
+            (None, None)
         };
-        out.push((PathBuf::from(root), lbl));
+        out.push(DiskVolumeInfo {
+            mount_point: root,
+            label,
+            fs_type,
+        });
     }
     out
+}
+
+/// Find all drive roots (`E:\`, `F:\`) currently mounted on `disk_number`.
+fn find_mounted_volumes_for_disk(disk_number: u32) -> Vec<(PathBuf, String)> {
+    find_mounted_volume_infos_for_disk(disk_number)
+        .into_iter()
+        .map(|v| (PathBuf::from(v.mount_point), v.label.unwrap_or_default()))
+        .collect()
 }
 
 /// Find the drive root (`E:\`) currently mounted on `disk_number` with volume label `expected_label`.
@@ -729,7 +758,9 @@ fn query_sector_geometry(handle: HANDLE) -> (usize, usize) {
         raw_align = desc.BytesPerPhysicalSector.max(desc.BytesPerLogicalSector) as usize;
     }
     if logical == 0 {
-        let mut geo_buf = [0u8; 256];
+        #[repr(C, align(8))]
+        struct AlignedGeoBuf([u8; 256]);
+        let mut geo_buf = AlignedGeoBuf([0u8; 256]);
         let mut geo_ret = 0u32;
         let geo_ok = unsafe {
             DeviceIoControl(
@@ -737,14 +768,15 @@ fn query_sector_geometry(handle: HANDLE) -> (usize, usize) {
                 IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
                 std::ptr::null(),
                 0,
-                geo_buf.as_mut_ptr().cast(),
-                geo_buf.len() as u32,
+                geo_buf.0.as_mut_ptr().cast(),
+                geo_buf.0.len() as u32,
                 &raw mut geo_ret,
                 std::ptr::null_mut(),
             )
         };
         if geo_ok != 0 && (geo_ret as usize) >= size_of::<DISK_GEOMETRY_EX>() {
-            let geo = unsafe { &*(geo_buf.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
+            let geo =
+                unsafe { std::ptr::read_unaligned(geo_buf.0.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
             logical = geo.Geometry.BytesPerSector as usize;
         }
     }
@@ -937,7 +969,11 @@ impl DiskService for WindowsDiskService {
                 all.push(d);
             }
         }
-        Ok(filter_safe_usb_disks(all, include_fixed_usb))
+        let mut safe = filter_safe_usb_disks(all, include_fixed_usb);
+        for d in &mut safe {
+            d.volumes = find_mounted_volume_infos_for_disk(d.disk_number);
+        }
+        Ok(safe)
     }
 
     fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
@@ -1080,10 +1116,27 @@ impl DiskService for WindowsDiskService {
         let phys_file = unsafe { std::fs::File::from_raw_handle(raw_h as RawHandle) };
         let phys_handle = phys_file.as_raw_handle() as HANDLE;
 
+        // Re-verify bus, system-disk membership, removability, exact size, and serial DIRECTLY on
+        // the opened `phys_handle` AFTER locking/dismounting volumes and BEFORE calling
+        // `IOCTL_DISK_CREATE_DISK(RAW)` to eliminate hot-plug TOCTOU races.
+        let post_sys_disks = system_disk_numbers()?;
+        let pinned_size = expected_size.unwrap_or(disk.size_bytes);
+        let pinned_serial = expected_serial.or(disk.serial.as_deref());
+        let post_disk =
+            probe_physical_disk_handle(num, phys_handle, &post_sys_disks).ok_or_else(|| {
+                PlatformError::UnsafeDisk {
+                    disk_id: disk.disk_id.clone(),
+                    reason: "USB drive disappeared or failed descriptor re-check after volume lock"
+                        .into(),
+                }
+            })?;
+        check_disk_safety(&post_disk, allow_fixed_usb)?;
+        verify_disk_identity(&post_disk, Some(pinned_size), pinned_serial)?;
+
         // Verify 512-byte logical sector size on the opened handle BEFORE calling
         // `IOCTL_DISK_CREATE_DISK(RAW)` so a 4Kn enclosure never has its partition table wiped!
         let (logical_bytes, sector_align) = query_sector_geometry(phys_handle);
-        ensure_512b_logical_sector(&disk.disk_id, logical_bytes)?;
+        ensure_512b_logical_sector(&post_disk.disk_id, logical_bytes)?;
 
         let mut returned = 0u32;
         let _ = unsafe {
@@ -1125,12 +1178,72 @@ impl DiskService for WindowsDiskService {
         update_disk_properties(&phys_file)?;
 
         Ok(RawUsbDevice::new(
-            disk.disk_id,
+            post_disk.disk_id,
             num,
-            disk.size_bytes,
+            post_disk.size_bytes,
             sector_align,
             phys_file,
             locked_volumes,
+        ))
+    }
+
+    fn open_raw_usb_readonly(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<RawUsbDevice, PlatformError> {
+        let num = parse_disk_number(disk_id)?;
+        let sys_disks = system_disk_numbers()?;
+        let disk = probe_physical_disk(num, &sys_disks)
+            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+        check_disk_safety(&disk, allow_fixed_usb)?;
+        verify_disk_identity(&disk, expected_size, expected_serial)?;
+
+        let dev_path = format!(r"\\.\PhysicalDrive{num}");
+        let dev_w = wide_nul(&dev_path);
+        // Strictly read-only handle: NO volume dismount, NO write access, NO `IOCTL_DISK_CREATE_DISK`.
+        let raw_h = unsafe {
+            CreateFileW(
+                dev_w.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if raw_h == INVALID_HANDLE_VALUE {
+            let code = unsafe { GetLastError() };
+            return Err(PlatformError::Win32 {
+                api: "CreateFileW(PhysicalDrive, ReadOnly)",
+                code,
+            });
+        }
+        let phys_file = unsafe { std::fs::File::from_raw_handle(raw_h as RawHandle) };
+        let phys_handle = phys_file.as_raw_handle() as HANDLE;
+
+        let post_disk =
+            probe_physical_disk_handle(num, phys_handle, &sys_disks).ok_or_else(|| {
+                PlatformError::UnsafeDisk {
+                    disk_id: disk.disk_id.clone(),
+                    reason: "USB drive disappeared during read-only open".into(),
+                }
+            })?;
+        check_disk_safety(&post_disk, allow_fixed_usb)?;
+        verify_disk_identity(&post_disk, expected_size, expected_serial)?;
+
+        let (logical_bytes, sector_align) = query_sector_geometry(phys_handle);
+        ensure_512b_logical_sector(&post_disk.disk_id, logical_bytes)?;
+
+        Ok(RawUsbDevice::new_readonly(
+            post_disk.disk_id,
+            num,
+            post_disk.size_bytes,
+            sector_align,
+            phys_file,
         ))
     }
 

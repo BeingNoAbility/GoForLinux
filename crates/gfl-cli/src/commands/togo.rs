@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use gfl_adapter::generate_togo_seed_files;
@@ -24,8 +23,15 @@ pub async fn cmd_build_virtual_togo(
     offline_cache_dir: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let intent = load_intent(&intent_path)?;
+    if let Err(errs) = intent.validate() {
+        return Err(CliError::Msg(
+            errs.into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
     let spec = cat.distro(&intent.target.distro_id)?;
-    let _ = generate_togo_seed_files(&intent, spec, cat, &BTreeMap::new())?;
     let resolved =
         resolve_cli_offline_cache(&intent, cat, bundle_packages, offline_cache_dir).await?;
     let seed_files = generate_togo_seed_files(&intent, spec, cat, &resolved.pinned_direct_shas)?;
@@ -69,8 +75,15 @@ pub async fn cmd_flash_togo(
         ));
     }
     let intent = load_intent(&intent_path)?;
+    if let Err(errs) = intent.validate() {
+        return Err(CliError::Msg(
+            errs.into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+        ));
+    }
     let spec = cat.distro(&intent.target.distro_id)?.clone();
-    let _ = generate_togo_seed_files(&intent, &spec, cat, &BTreeMap::new())?;
 
     let (image_path, expected_zst_sha) = match image {
         Some(local_p) => {

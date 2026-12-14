@@ -17,7 +17,7 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-ruzstd = "0.8"
+zstd = "0.13"
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -26,7 +26,7 @@ on:
           - bazzite-nvidia
           - all
       publish_release:
-        description: "Publish `.raw.zst` / `.partNN` + `SHA256SUMS` to the `togo-images-v1` GitHub Release"
+        description: "Publish immutable dated tag + updated `togo-images-v1` pointer release"
         required: false
         type: boolean
         default: false
@@ -133,116 +133,251 @@ jobs:
         with:
           subject-checksums: ./dist-togo/SHA256SUMS
 
-      - name: Upload `.raw.zst` (or `<=1900 MiB` `.partNN` chunks) & checksum sidecar to `togo-images-v1`
+      - name: Stage built distro image & checksum sidecars as workflow artifact (fan-in atomic publish)
         if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          TAG="togo-images-v1"
-          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off + static Rust gfl-agent). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
-          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release create "$TAG" \
-              --repo "$REPO" \
-              --title "GoForLinux — Reproducible Linux To Go Golden Images (v1)" \
-              --notes "$NOTES" || true
-          fi
+        uses: actions/upload-artifact@v7
+        with:
+          name: togo-dist-${{ matrix.distro }}
+          path: |
+            ./dist-togo/*.raw.zst
+            ./dist-togo/*.raw.zst.part*
+            ./dist-togo/*.raw.zst.sha256
+          retention-days: 7
+          if-no-files-found: error
 
-          shopt -s nullglob
-          SIDECARS=(./dist-togo/*.raw.zst.sha256)
-          if (( ${#SIDECARS[@]} != 1 )); then
-            echo "::error title=Missing sidecar::Expected exactly 1 .raw.zst.sha256 in ./dist-togo"
-            exit 1
-          fi
-          ZST_BASE="$(basename "${SIDECARS[0]}" .sha256)"
-
-          # Remove any stale single-file or split-part assets for this distro before uploading fresh parts.
-          EXISTING_ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-          while IFS= read -r asset; do
-            [ -n "$asset" ] || continue
-            if [[ "$asset" == "$ZST_BASE" || "$asset" == "${ZST_BASE}".part* ]]; then
-              gh release delete-asset "$TAG" "$asset" --repo "$REPO" --yes || true
-            fi
-          done <<< "$EXISTING_ASSETS"
-
-          UPLOAD_FILES=()
-          if [ -f "./dist-togo/$ZST_BASE" ]; then
-            UPLOAD_FILES+=("./dist-togo/$ZST_BASE")
-          fi
-          for part_file in ./dist-togo/"${ZST_BASE}".part*; do
-            [ -f "$part_file" ] && UPLOAD_FILES+=("$part_file")
-          done
-          UPLOAD_FILES+=("${SIDECARS[0]}")
-
-          echo "Uploading ${#UPLOAD_FILES[@]} release asset(s) for ${ZST_BASE}: ${UPLOAD_FILES[*]}"
-          for attempt in 1 2 3; do
-            if gh release upload "$TAG" "${UPLOAD_FILES[@]}" --repo "$REPO" --clobber 2>&1 | tee "$RUNNER_TEMP/gh-upload.log"; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              SUMMARY=$(tail -n 25 "$RUNNER_TEMP/gh-upload.log" | tr '\r\n' '  ')
-              echo "::error title=gh release upload failed (${ZST_BASE})::${SUMMARY}"
-              exit 1
-            fi
-            sleep 5
-          done
-
-  finalize-togo-checksums:
-    name: Merge & Publish Unified `SHA256SUMS`
+  publish-togo-release:
+    name: Atomic Immutable Release, Minisign Signing & Optional R2 Publish
     needs: [build-togo-golden]
     if: ${{ github.event_name == 'push' || github.event_name == 'schedule' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Merge per-distro `.sha256` sidecars into `SHA256SUMS`
+      - uses: actions/checkout@v7
+
+      - name: Free runner disk headroom for fan-in merge
+        run: |
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost
+          df -h /
+
+      - name: Download all staged distro artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: togo-dist-*
+          merge-multiple: true
+          path: ./staged-togo
+
+      - name: Compute unified `SHA256SUMS` & optionally sign `SHA256SUMS.minisig`
+        id: prepare
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          GFL_TOGO_MINISIGN_KEY: ${{ secrets.GFL_TOGO_MINISIGN_KEY }}
+          GFL_TOGO_MINISIGN_PASSWORD: ${{ secrets.GFL_TOGO_MINISIGN_PASSWORD }}
+          RUN_NUM: ${{ github.run_number }}
         run: |
           set -euo pipefail
-          TAG="togo-images-v1"
-          NOTES="Reproducible UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) .raw.zst portable SSD workstation base images (btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + internal disk auto-mount off + static Rust gfl-agent). Images exceeding GitHub Releases' 2 GiB single-asset limit are published as <=1900 MiB .raw.zst.partNN chunks and reassembled + verified automatically by GoForLinux."
-          gh release edit "$TAG" --repo "$REPO" --notes "$NOTES" >/dev/null 2>&1 || true
+          DATE_TAG="togo-$(date -u +%Y-%m-%d)"
+          if gh release view "$DATE_TAG" --repo "$REPO" >/dev/null 2>&1; then
+            IMMUTABLE_TAG="${DATE_TAG}-r${RUN_NUM}"
+          else
+            IMMUTABLE_TAG="${DATE_TAG}"
+          fi
+          echo "immutable_tag=${IMMUTABLE_TAG}" >> "$GITHUB_OUTPUT"
 
-          WORK="$(mktemp -d)"
-          gh release download "$TAG" --repo "$REPO" --pattern "SHA256SUMS" --dir "$WORK" 2>/dev/null || true
-          gh release download "$TAG" --repo "$REPO" --pattern "*.raw.zst.sha256" --dir "$WORK"
+          mkdir -p ./publish-meta
+          # Fetch existing `togo-images-v1` SHA256SUMS only so partial single-distro dispatches
+          # preserve checksums of distros not rebuilt in this run on the moving pointer tag.
+          gh release download "togo-images-v1" --repo "$REPO" --pattern "SHA256SUMS" --dir ./publish-meta 2>/dev/null || true
 
-          python3 - "$WORK" << 'PY'
+          python3 - ./staged-togo ./publish-meta << 'PY'
           import pathlib, re, sys
 
-          work = pathlib.Path(sys.argv[1])
-          entries: dict[str, str] = {}
+          staged = pathlib.Path(sys.argv[1])
+          meta = pathlib.Path(sys.argv[2])
 
           def is_togo_entry(fname: str) -> bool:
               return fname.endswith(".raw.zst") or bool(re.search(r"\.raw\.zst\.part\d+$", fname))
 
-          def ingest(text: str) -> None:
+          def ingest(text: str, target: dict[str, str]) -> None:
               for line in text.splitlines():
                   m = re.match(r"^\s*([0-9a-fA-F]{64})\s+\*?([^\s]+)\s*$", line)
                   if m:
                       digest, fname = m.group(1).lower(), pathlib.Path(m.group(2)).name
                       if is_togo_entry(fname):
-                          entries[fname] = digest
+                          target[fname] = digest
 
-          existing = work / "SHA256SUMS"
-          if existing.is_file():
-              ingest(existing.read_text(encoding="utf-8"))
-
-          for sidecar in sorted(work.glob("*.raw.zst.sha256")):
+          # 1. Immutable release SHA256SUMS covers strictly the artifacts built in this run.
+          immutable_entries: dict[str, str] = {}
+          rebuilt_bases: list[str] = []
+          for sidecar in sorted(staged.glob("*.raw.zst.sha256")):
               base = sidecar.name[: -len(".sha256")]
-              # Drop stale part entries for `base` before ingesting the fresh sidecar.
-              for k in list(entries.keys()):
+              rebuilt_bases.append(base)
+              ingest(sidecar.read_text(encoding="utf-8"), immutable_entries)
+
+          if not immutable_entries:
+              sys.exit("No .raw.zst checksum entries found in ./staged-togo")
+
+          (staged / "SHA256SUMS").write_text(
+              "".join(f"{d}  {f}\n" for f, d in sorted(immutable_entries.items())),
+              encoding="utf-8",
+          )
+
+          # 2. Moving pointer `togo-images-v1` SHA256SUMS merges existing untouched distros + rebuilt distros.
+          pointer_entries: dict[str, str] = {}
+          existing = meta / "SHA256SUMS"
+          if existing.is_file():
+              ingest(existing.read_text(encoding="utf-8"), pointer_entries)
+          for base in rebuilt_bases:
+              for k in list(pointer_entries.keys()):
                   if k == base or k.startswith(f"{base}.part"):
-                      del entries[k]
-              ingest(sidecar.read_text(encoding="utf-8"))
+                      del pointer_entries[k]
+          pointer_entries.update(immutable_entries)
 
-          if not entries:
-              sys.exit("No .raw.zst checksum entries found to publish")
-
-          merged = "".join(f"{digest}  {fname}\n" for fname, digest in sorted(entries.items()))
-          existing.write_text(merged, encoding="utf-8")
-          print(merged, end="")
+          (meta / "SHA256SUMS.pointer").write_text(
+              "".join(f"{d}  {f}\n" for f, d in sorted(pointer_entries.items())),
+              encoding="utf-8",
+          )
+          print("=== Immutable SHA256SUMS ===")
+          print((staged / "SHA256SUMS").read_text(encoding="utf-8"), end="")
           PY
 
-          gh release upload "$TAG" "$WORK/SHA256SUMS" --repo "$REPO" --clobber
+          if [ -n "${GFL_TOGO_MINISIGN_KEY:-}" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends minisign
+            KEY_FILE="$(mktemp)"
+            chmod 600 "$KEY_FILE"
+            printf '%s\n' "$GFL_TOGO_MINISIGN_KEY" > "$KEY_FILE"
+            trap 'rm -f "$KEY_FILE"' EXIT
+
+            sign_file() {
+              local target="$1"
+              local comment="$2"
+              if [ -n "${GFL_TOGO_MINISIGN_PASSWORD:-}" ]; then
+                printf '%s\n' "$GFL_TOGO_MINISIGN_PASSWORD" | minisign -S -s "$KEY_FILE" -m "$target" -t "$comment" -c "goforlinux-togo-ed25519"
+              else
+                minisign -S -s "$KEY_FILE" -m "$target" -t "$comment" -c "goforlinux-togo-ed25519" < /dev/null
+              fi
+            }
+
+            sign_file "./staged-togo/SHA256SUMS" "GoForLinux To-Go SHA256SUMS (${IMMUTABLE_TAG})"
+            cp "./publish-meta/SHA256SUMS.pointer" "./publish-meta/SHA256SUMS"
+            sign_file "./publish-meta/SHA256SUMS" "GoForLinux To-Go SHA256SUMS (togo-images-v1 -> ${IMMUTABLE_TAG})"
+
+            # Self-verify against the compile-time TOGO_RELEASE_PUBKEY so misconfigured secrets fail fast.
+            TOGO_PUB="RWQtjUE3n8gXkjEpamt477VhT8BEnxZU73/dTBfvtozJR2OJGZI/sGDa"
+            minisign -V -m "./staged-togo/SHA256SUMS" -P "$TOGO_PUB"
+            minisign -V -m "./publish-meta/SHA256SUMS" -P "$TOGO_PUB"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            cp "./publish-meta/SHA256SUMS.pointer" "./publish-meta/SHA256SUMS"
+            echo "::warning title=Unsigned To-Go SHA256SUMS::secrets.GFL_TOGO_MINISIGN_KEY is not configured. Configure it so GoForLinux Desktop/CLI enforce SHA256SUMS.minisig verification without opt-out."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Atomically publish immutable dated GitHub Release (`${{ steps.prepare.outputs.immutable_tag }}`)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          IMMUTABLE_TAG: ${{ steps.prepare.outputs.immutable_tag }}
+          SIGNED: ${{ steps.prepare.outputs.signed }}
+        run: |
+          set -euo pipefail
+          NOTES="Immutable GoForLinux Linux To Go Golden Portable SSD snapshot (${IMMUTABLE_TAG}, commit ${GITHUB_SHA}, Minisign signed=${SIGNED}). UEFI Secure Boot (/EFI/BOOT/BOOTX64.EFI) + btrfs compress=zstd:1,noatime,ssd + zram + universal initramfs + static musl gfl-agent."
+          # Create as DRAFT first so consumers never observe partially uploaded chunks or mismatched SHA256SUMS.
+          gh release create "$IMMUTABLE_TAG" \
+            --repo "$REPO" \
+            --draft \
+            --title "GoForLinux — Linux To Go Golden Images (${IMMUTABLE_TAG})" \
+            --notes "$NOTES"
+
+          shopt -s nullglob
+          ASSETS=(./staged-togo/*.raw.zst ./staged-togo/*.raw.zst.part* ./staged-togo/*.raw.zst.sha256 ./staged-togo/SHA256SUMS)
+          if [ -f ./staged-togo/SHA256SUMS.minisig ]; then
+            ASSETS+=(./staged-togo/SHA256SUMS.minisig)
+          fi
+          for attempt in 1 2 3; do
+            if gh release upload "$IMMUTABLE_TAG" "${ASSETS[@]}" --repo "$REPO" --clobber; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 5
+          done
+
+          # Flip draft -> published atomically after every chunk + SHA256SUMS (+ .minisig) is present.
+          gh release edit "$IMMUTABLE_TAG" --repo "$REPO" --draft=false
+
+      - name: Update moving `togo-images-v1` pointer release in a single serialized job
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          IMMUTABLE_TAG: ${{ steps.prepare.outputs.immutable_tag }}
+          SIGNED: ${{ steps.prepare.outputs.signed }}
+        run: |
+          set -euo pipefail
+          TAG="togo-images-v1"
+          NOTES="Latest moving pointer to GoForLinux Reproducible Linux To Go Golden Images (latest immutable snapshot: ${IMMUTABLE_TAG}, Minisign signed=${SIGNED}). Pin ${IMMUTABLE_TAG} for strictly immutable pulls."
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --title "GoForLinux — Reproducible Linux To Go Golden Images (v1)" \
+              --notes "$NOTES"
+          else
+            gh release edit "$TAG" --repo "$REPO" --notes "$NOTES"
+          fi
+
+          shopt -s nullglob
+          EXISTING_ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
+          for sidecar in ./staged-togo/*.raw.zst.sha256; do
+            ZST_BASE="$(basename "$sidecar" .sha256)"
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              if [[ "$asset" == "$ZST_BASE" || "$asset" == "${ZST_BASE}".part* ]]; then
+                gh release delete-asset "$TAG" "$asset" --repo "$REPO" --yes || true
+              fi
+            done <<< "$EXISTING_ASSETS"
+          done
+
+          DATA_ASSETS=(./staged-togo/*.raw.zst ./staged-togo/*.raw.zst.part* ./staged-togo/*.raw.zst.sha256)
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${DATA_ASSETS[@]}" --repo "$REPO" --clobber; then
+              break
+            fi
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep 5
+          done
+
+          # Upload unified SHA256SUMS (+ optional .minisig) LAST so it always matches uploaded chunks.
+          META_ASSETS=(./publish-meta/SHA256SUMS)
+          if [ -f ./publish-meta/SHA256SUMS.minisig ]; then
+            META_ASSETS+=(./publish-meta/SHA256SUMS.minisig)
+          fi
+          gh release upload "$TAG" "${META_ASSETS[@]}" --repo "$REPO" --clobber
+
+      - name: Optional Cloudflare R2 zero-egress mirror upload (when R2 vars/secrets configured)
+        if: ${{ vars.R2_BUCKET != '' && vars.R2_ENDPOINT != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_BUCKET: ${{ vars.R2_BUCKET }}
+          R2_ENDPOINT: ${{ vars.R2_ENDPOINT }}
+          IMMUTABLE_TAG: ${{ steps.prepare.outputs.immutable_tag }}
+        run: |
+          set -euo pipefail
+          aws s3 cp ./staged-togo/ "s3://${R2_BUCKET}/togo/${IMMUTABLE_TAG}/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --recursive
+          aws s3 cp ./staged-togo/ "s3://${R2_BUCKET}/togo/latest/" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --recursive \
+            --exclude "SHA256SUMS*"
+          aws s3 cp ./publish-meta/SHA256SUMS "s3://${R2_BUCKET}/togo/latest/SHA256SUMS" \
+            --endpoint-url "${R2_ENDPOINT}"
+          if [ -f ./publish-meta/SHA256SUMS.minisig ]; then
+            aws s3 cp ./publish-meta/SHA256SUMS.minisig "s3://${R2_BUCKET}/togo/latest/SHA256SUMS.minisig" \
+              --endpoint-url "${R2_ENDPOINT}"
+          fi

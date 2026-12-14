@@ -6,6 +6,7 @@
  */
 
 import rawCatalog from "../../../../../catalog/catalog.v1.json" with { type: "json" };
+import rawFlathubTop from "../../../../../catalog/flathub-top.json" with { type: "json" };
 import { PRESET_FLATPAK_SEEDS } from "../data/presetFlatpakSeeds.ts";
 import type {
   BenchmarkUsbRequest,
@@ -54,19 +55,48 @@ const BUNDLED_CATALOG = enrichBundledCatalog(
   rawCatalog as unknown as RemoteCatalog,
 );
 
-const WEB_FLATHUB_CATALOG: FlathubAppCard[] = Object.values(
-  PRESET_FLATPAK_SEEDS,
-).map((seed) => ({
-  app_id: seed.app_id,
-  name: seed.name,
-  summary: seed.summary.en,
-  icon_url: null,
-  category: seed.flathubCategory,
-  developer: seed.developer,
-  verified: seed.verified,
-  installs_last_month: null,
-  is_free_license: null,
-}));
+const WEB_FLATHUB_CATALOG: FlathubAppCard[] = (() => {
+  const byId = new Map<string, FlathubAppCard>();
+  const topApps = Array.isArray(
+    (rawFlathubTop as unknown as { apps?: FlathubAppCard[] })?.apps,
+  )
+    ? ((rawFlathubTop as unknown as { apps: FlathubAppCard[] }).apps)
+    : [];
+
+  for (const app of topApps) {
+    if (app && typeof app.app_id === "string" && !byId.has(app.app_id)) {
+      byId.set(app.app_id, {
+        app_id: app.app_id,
+        name: app.name,
+        summary: app.summary ?? "",
+        icon_url: app.icon_url ?? null,
+        category: app.category ?? null,
+        developer: app.developer ?? null,
+        verified: Boolean(app.verified),
+        installs_last_month: app.installs_last_month ?? null,
+        is_free_license: app.is_free_license ?? null,
+      });
+    }
+  }
+
+  for (const seed of Object.values(PRESET_FLATPAK_SEEDS)) {
+    if (!byId.has(seed.app_id)) {
+      byId.set(seed.app_id, {
+        app_id: seed.app_id,
+        name: seed.name,
+        summary: seed.summary.en,
+        icon_url: null,
+        category: seed.flathubCategory,
+        developer: seed.developer,
+        verified: seed.verified,
+        installs_last_month: null,
+        is_free_license: null,
+      });
+    }
+  }
+
+  return Array.from(byId.values());
+})();
 
 function rankRegionMirrors(
   poolId: string,
@@ -282,17 +312,33 @@ export const gflApi = {
 
   async flathubSearch(
     query: string,
-    limit = 18,
+    limit = 24,
     _proxy?: ProxyConfig,
   ): Promise<FlathubAppCard[]> {
     const q = query.trim().toLowerCase();
     if (!q) return WEB_FLATHUB_CATALOG.slice(0, limit);
-    return WEB_FLATHUB_CATALOG.filter(
-      (a) =>
-        a.name.toLowerCase().includes(q) ||
-        a.summary.toLowerCase().includes(q) ||
-        a.app_id.toLowerCase().includes(q),
-    ).slice(0, limit);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    const scored: { card: FlathubAppCard; score: number }[] = [];
+    for (const card of WEB_FLATHUB_CATALOG) {
+      const nameL = card.name.toLowerCase();
+      const idL = card.app_id.toLowerCase();
+      const sumL = card.summary.toLowerCase();
+      const catL = (card.category ?? "").toLowerCase();
+      const devL = (card.developer ?? "").toLowerCase();
+      const hay = `${nameL} ${idL} ${sumL} ${catL} ${devL}`;
+      if (!tokens.every((tok) => hay.includes(tok))) continue;
+      let score = 0;
+      if (nameL === q || idL === q) score += 100;
+      else if (nameL.startsWith(q)) score += 60;
+      else if (nameL.includes(q)) score += 35;
+      else if (idL.includes(q)) score += 25;
+      else score += 10;
+      if (card.verified) score += 5;
+      score += Math.min(20, Math.log10(Math.max(10, card.installs_last_month ?? 10)) * 3);
+      scored.push({ card, score });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, limit).map((x) => x.card);
   },
 
   async hashPassword(_plain: string): Promise<string> {

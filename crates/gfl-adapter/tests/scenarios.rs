@@ -319,7 +319,8 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
         assert_eq!(rep["region"], "cn");
     }
 
-    // Verify Ventoy Ubuntu bundle emits compact injection tar.gz with `/usr/local/bin/gfl-agent`.
+    // Verify Ventoy Ubuntu bundle emits compact injection tar.gz with `/usr/local/bin/gfl-agent`
+    // AND `scripts/init-bottom/99-gfl-ventoy-agent` so gfl-agent survives `switch_root`.
     let bridge = cn_p
         .ventoy_files
         .iter()
@@ -332,6 +333,51 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
     assert_eq!(*mode, 0o755);
     assert_eq!(*tf, b'0');
     assert!(elf.starts_with(b"\x7fELF"));
+
+    let (hook_mode, hook_tf, hook_bytes) = entries
+        .get("scripts/init-bottom/99-gfl-ventoy-agent")
+        .expect("Ubuntu Ventoy tar.gz must include init-bottom hook");
+    assert_eq!(*hook_mode, 0o755);
+    assert_eq!(*hook_tf, b'0');
+    let hook_str = std::str::from_utf8(hook_bytes).unwrap();
+    assert!(hook_str.contains("prereqs") && hook_str.contains("rootmnt"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let hook_path = tmp.path().join("99-gfl-ventoy-agent");
+        let fake_agent = tmp.path().join("fake-agent");
+        let fake_rootmnt = tmp.path().join("rootmnt");
+        std::fs::create_dir_all(&fake_rootmnt).unwrap();
+        std::fs::write(&hook_path, hook_bytes).unwrap();
+        std::fs::write(&fake_agent, b"\x7fELFFAKEAGENT").unwrap();
+        std::fs::set_permissions(&hook_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Must support initramfs-tools `prereqs` invocation cleanly.
+        let prereq_st = std::process::Command::new("/bin/sh")
+            .arg(&hook_path)
+            .arg("prereqs")
+            .status()
+            .unwrap();
+        assert!(prereq_st.success());
+
+        // Real execution must stage gfl-agent into `${rootmnt}/usr/local/bin/gfl-agent` (0755).
+        let run_st = std::process::Command::new("/bin/sh")
+            .arg(&hook_path)
+            .env("GFL_VENTOY_SRC", &fake_agent)
+            .env("rootmnt", &fake_rootmnt)
+            .status()
+            .unwrap();
+        assert!(run_st.success());
+        let copied = fake_rootmnt.join("usr/local/bin/gfl-agent");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"\x7fELFFAKEAGENT");
+        assert_eq!(
+            std::fs::metadata(&copied).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
 }
 
 #[test]
@@ -363,8 +409,9 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
         let (ks_mode, ks_bytes) = entries
             .get(ANACONDA_LIVE_DEFAULTS_KS)
             .expect("updates.img missing interactive-defaults.ks");
-        assert_eq!(*ks_mode & 0o777, 0o644);
+        assert_eq!(*ks_mode & 0o777, 0o600);
         assert_eq!(std::str::from_utf8(ks_bytes).unwrap(), expected_ks);
+        assert!(expected_ks.contains("umask 077\n"));
 
         let (ag_mode, ag_bytes) = entries
             .get("usr/local/bin/gfl-agent")

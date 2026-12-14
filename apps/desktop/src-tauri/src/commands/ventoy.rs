@@ -1,26 +1,17 @@
-//! Mounted Ventoy drive discovery, installed recipe listing, and granular removal.
+//! Thin Tauri IPC wrappers for Ventoy drive discovery, recipe listing, and removal via `gfl-engine`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use gfl_platform::{MountedVentoyVolume, native_disk_service};
-use gfl_usb::{
-    VentoyInstalledRecipe, inspect_ventoy_recipes, list_ventoy_templates_for_images,
-    remove_ventoy_recipe as remove_ventoy_recipe_entry, scan_ventoy_dir_isos,
+pub use gfl_engine::ventoy::VentoyTargetCandidate;
+use gfl_engine::ventoy::{
+    delete_ventoy_recipe, list_ventoy_recipes as engine_list_ventoy_recipes,
+    scan_ventoy_targets_for_distro,
 };
-use serde::Serialize;
+use gfl_platform::native_disk_service;
+use gfl_usb::VentoyInstalledRecipe;
 use tauri::State;
 
 use crate::state::AppState;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct VentoyTargetCandidate {
-    pub root_path: String,
-    pub volume_label: String,
-    pub free_bytes: u64,
-    pub total_bytes: u64,
-    pub matching_isos: Vec<String>,
-    pub existing_templates: Vec<String>,
-}
 
 #[tauri::command]
 pub async fn scan_ventoy_targets(
@@ -34,49 +25,13 @@ pub async fn scan_ventoy_targets(
         .map(|d| d.iso.filename.clone())
         .unwrap_or_default();
     tokio::task::spawn_blocking(move || {
-        let mut volumes = native_disk_service().list_ventoy_volumes();
-        if let Some(raw_custom) = custom_dir
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        {
-            let custom_path = PathBuf::from(&raw_custom);
-            if custom_path.is_dir()
-                && !volumes.iter().any(|v| {
-                    v.root_path
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&raw_custom)
-                })
-            {
-                volumes.push(MountedVentoyVolume {
-                    root_path: custom_path,
-                    volume_label: "Ventoy".into(),
-                    free_bytes: 0,
-                    total_bytes: 0,
-                });
-            }
-        }
-        volumes
-            .into_iter()
-            .map(|vol| {
-                let matching_isos =
-                    scan_ventoy_dir_isos(&vol.root_path, &distro_id, &expected_filename);
-                let mut probe_imgs = matching_isos.clone();
-                if !expected_filename.is_empty() {
-                    probe_imgs.push(format!("/{expected_filename}"));
-                    probe_imgs.push(format!("/ISO/{expected_filename}"));
-                }
-                let existing_templates =
-                    list_ventoy_templates_for_images(&vol.root_path, &distro_id, &probe_imgs);
-                VentoyTargetCandidate {
-                    root_path: vol.root_path.to_string_lossy().into_owned(),
-                    volume_label: vol.volume_label,
-                    free_bytes: vol.free_bytes,
-                    total_bytes: vol.total_bytes,
-                    matching_isos,
-                    existing_templates,
-                }
-            })
-            .collect()
+        let svc = native_disk_service();
+        scan_ventoy_targets_for_distro(
+            svc.as_ref(),
+            &distro_id,
+            &expected_filename,
+            custom_dir.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())
@@ -91,7 +46,7 @@ pub async fn list_ventoy_recipes(
         return Ok(Vec::new());
     }
     tokio::task::spawn_blocking(move || {
-        inspect_ventoy_recipes(Path::new(&trimmed)).map_err(|e| e.to_string())
+        engine_list_ventoy_recipes(Path::new(&trimmed)).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -109,11 +64,11 @@ pub async fn remove_ventoy_recipe(
     }
     tokio::task::spawn_blocking(move || {
         let dir = Path::new(&root);
-        let removed = remove_ventoy_recipe_entry(dir, &tpl).map_err(|e| e.to_string())?;
+        let removed = delete_ventoy_recipe(dir, &tpl).map_err(|e| e.to_string())?;
         if !removed {
             return Err(format!("Ventoy recipe `{tpl}` was not found."));
         }
-        inspect_ventoy_recipes(dir).map_err(|e| e.to_string())
+        engine_list_ventoy_recipes(dir).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

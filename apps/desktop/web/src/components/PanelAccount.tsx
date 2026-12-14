@@ -1,22 +1,31 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
-  ChevronDown,
-  ChevronUp,
   Eye,
   EyeOff,
+  Gauge,
   Globe2,
   Info,
-  KeyRound,
+  RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   TerminalSquare,
   UserCheck,
+  Wifi,
   X,
 } from "lucide-react";
 import type { Dictionary } from "../i18n/en";
 import { parseSshAuthorizedKeysInput } from "../lib/validation";
-import { useEnvironment, useIntentConfig } from "../state/wizardStore";
-import type { RegionProfile } from "../types/gfl";
+import {
+  useDiagnostics,
+  useEnvironment,
+  useIntentConfig,
+} from "../state/wizardStore";
+import type { RegionProfile, WifiSecurity } from "../types/gfl";
+import { Button } from "./ui/Button";
+import { Disclosure } from "./ui/Disclosure";
+import { Field, SelectInput, TextArea, TextInput } from "./ui/Field";
 
 const COMMON_LOCALES = [
   { value: "en_US.UTF-8", label: "English (United States) — en_US.UTF-8" },
@@ -31,12 +40,111 @@ const COMMON_LOCALES = [
   { value: "ko_KR.UTF-8", label: "한국어 — ko_KR.UTF-8" },
 ];
 
+interface CityTimezonePreset {
+  iana: string;
+  label: string;
+  searchTokens: string;
+}
+
+const CITY_TIMEZONE_PRESETS: CityTimezonePreset[] = [
+  {
+    iana: "Asia/Shanghai",
+    label: "北京 / 上海 / 深圳 (Asia/Shanghai · UTC+8)",
+    searchTokens: "beijing shanghai shenzhen china cn utc+8 北京 上海 深圳 中国",
+  },
+  {
+    iana: "Asia/Hong_Kong",
+    label: "香港 (Asia/Hong_Kong · UTC+8)",
+    searchTokens: "hong kong hk utc+8 香港",
+  },
+  {
+    iana: "Asia/Taipei",
+    label: "台北 (Asia/Taipei · UTC+8)",
+    searchTokens: "taipei taiwan tw utc+8 台北 台湾",
+  },
+  {
+    iana: "Asia/Tokyo",
+    label: "東京 / Tokyo (Asia/Tokyo · UTC+9)",
+    searchTokens: "tokyo osaka japan jp utc+9 東京 大阪 日本",
+  },
+  {
+    iana: "Asia/Seoul",
+    label: "서울 / Seoul (Asia/Seoul · UTC+9)",
+    searchTokens: "seoul korea kr utc+9 서울 한국 首尔",
+  },
+  {
+    iana: "Asia/Singapore",
+    label: "Singapore (Asia/Singapore · UTC+8)",
+    searchTokens: "singapore sg utc+8 新加坡",
+  },
+  {
+    iana: "Australia/Sydney",
+    label: "Sydney (Australia/Sydney · UTC+10)",
+    searchTokens: "sydney melbourne australia au 悉尼",
+  },
+  {
+    iana: "America/Los_Angeles",
+    label: "Los Angeles / San Francisco (America/Los_Angeles · PT)",
+    searchTokens: "los angeles san francisco seattle pacific us pst pdt 洛杉矶 旧金山",
+  },
+  {
+    iana: "America/Denver",
+    label: "Denver (America/Denver · MT)",
+    searchTokens: "denver mountain us mst mdt",
+  },
+  {
+    iana: "America/Chicago",
+    label: "Chicago (America/Chicago · CT)",
+    searchTokens: "chicago central us cst cdt 芝加哥",
+  },
+  {
+    iana: "America/New_York",
+    label: "New York / Toronto (America/New_York · ET)",
+    searchTokens: "new york boston toronto eastern us est edt 纽约 多伦多",
+  },
+  {
+    iana: "America/Sao_Paulo",
+    label: "São Paulo (America/Sao_Paulo · UTC-3)",
+    searchTokens: "sao paulo brazil br",
+  },
+  {
+    iana: "Europe/London",
+    label: "London (Europe/London · GMT/BST)",
+    searchTokens: "london uk britain gmt bst 伦敦",
+  },
+  {
+    iana: "Europe/Berlin",
+    label: "Berlin / Frankfurt / Paris (Europe/Berlin · CET)",
+    searchTokens: "berlin frankfurt munich paris germany cet 柏林 巴黎 德国",
+  },
+  {
+    iana: "Europe/Paris",
+    label: "Paris (Europe/Paris · CET)",
+    searchTokens: "paris france cet 巴黎",
+  },
+  {
+    iana: "Europe/Amsterdam",
+    label: "Amsterdam (Europe/Amsterdam · CET)",
+    searchTokens: "amsterdam netherlands cet",
+  },
+  {
+    iana: "Asia/Kolkata",
+    label: "Bengaluru / Mumbai (Asia/Kolkata · UTC+5:30)",
+    searchTokens: "india kolkata mumbai delhi bengaluru ist",
+  },
+  {
+    iana: "UTC",
+    label: "UTC (Coordinated Universal Time)",
+    searchTokens: "utc gmt universal zero",
+  },
+];
+
 const COMMON_LAYOUT_CODES: Array<
   keyof Dictionary["accountExtras"]["keyboardLayouts"]
 > = ["us", "gb", "de", "fr", "es", "br", "jp", "kr"];
 
 export function PanelAccount() {
-  const { isTauri, t } = useEnvironment();
+  const { isTauri, uiLang, t, hostInfo, hostPreflight } = useEnvironment();
   const {
     isBusy,
     safetyMode,
@@ -62,15 +170,33 @@ export function PanelAccount() {
     switchRegion,
     regionPrunedNotice,
     dismissRegionPrunedNotice,
+    wifi,
+    setWifi,
+    proxy,
+    setProxy,
     markFieldTouched,
     visibleFieldError,
   } = useIntentConfig();
+  const {
+    speedtest,
+    speedtesting,
+    speedtestError,
+    triggerSpeedtest,
+    wifiImporting,
+    wifiNote,
+    setWifiNote,
+    importWindowsWifi,
+  } = useDiagnostics();
 
   const hasAdvancedError = Boolean(
     visibleFieldError("identity.username") ||
       visibleFieldError("identity.hostname") ||
       visibleFieldError("identity.ssh_authorized_keys") ||
       visibleFieldError("localization.keyboard_variant"),
+  );
+  const hasProxyError = Boolean(
+    visibleFieldError("network.proxy") ||
+      visibleFieldError("network.proxy.no_proxy"),
   );
 
   const [showAdvanced, setShowAdvanced] = useState(
@@ -81,14 +207,58 @@ export function PanelAccount() {
       Boolean(sshKeysInput.trim()) ||
       enableSshServer,
   );
+  const [mirrorDrawerOpen, setMirrorDrawerOpen] = useState(
+    () => proxy.mode === "manual",
+  );
   const [showPassword, setShowPassword] = useState(false);
+  const [showWifiPass, setShowWifiPass] = useState(false);
+  const [draftWifiSecurity, setDraftWifiSecurity] =
+    useState<WifiSecurity>("wpa_psk");
+
+  const isPresetTz = CITY_TIMEZONE_PRESETS.some(
+    (p) => p.iana === localization.timezone,
+  );
+  const [customTzMode, setCustomTzMode] = useState(() => !isPresetTz);
+  const [tzSearch, setTzSearch] = useState("");
+
+  const filteredTimezones = useMemo(() => {
+    const q = tzSearch.trim().toLowerCase();
+    if (!q) return CITY_TIMEZONE_PRESETS;
+    return CITY_TIMEZONE_PRESETS.filter(
+      (p) =>
+        p.iana.toLowerCase().includes(q) ||
+        p.label.toLowerCase().includes(q) ||
+        p.searchTokens.toLowerCase().includes(q),
+    );
+  }, [tzSearch]);
 
   const effectiveAdvancedOpen = showAdvanced || hasAdvancedError;
+  const effectiveMirrorOpen =
+    mirrorDrawerOpen || hasProxyError || Boolean(speedtestError);
   const passwordError = visibleFieldError("password");
   const isPasswordReady = [...plainPassword].length >= 4;
   const sshKeyCount = parseSshAuthorizedKeysInput(sshKeysInput).length;
   const autoLoginLocked =
     safetyMode === "full_wipe_unattended" && output.mode !== "linux_to_go";
+
+  const effectiveWifiSecurity: WifiSecurity =
+    wifi?.security ?? draftWifiSecurity;
+  const wifiHardwareAdvisory = hostPreflight?.advisories.find(
+    (a) => a.code === "unsupported_wifi_chipset",
+  );
+  const topIsoMirror = speedtest?.iso.results.find((r) => r.reachable);
+
+  const handleImportWifi = async () => {
+    const detected = await importWindowsWifi();
+    if (detected?.security) {
+      setDraftWifiSecurity(detected.security);
+    }
+  };
+
+  const handleClearWifi = () => {
+    setWifi(null);
+    setWifiNote(null);
+  };
 
   return (
     <fieldset
@@ -96,145 +266,53 @@ export function PanelAccount() {
       className="space-y-4 border-0 p-0 m-0 min-w-0 disabled:opacity-75"
     >
       <div>
-        <h1 className="text-[16px] font-semibold text-zinc-100 tracking-tight">
+        <h1 className="text-[17px] font-semibold text-fg-primary tracking-tight">
           {t.accountExtras.sectionTitle}
         </h1>
-        <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+        <p className="text-xs text-fg-muted mt-1 leading-relaxed">
           {t.accountExtras.sectionSubtitle}
         </p>
       </div>
 
       {!isTauri && (
-        <div className="rounded-lg bg-emerald-500/[0.07] border border-emerald-500/30 p-3 flex items-start gap-2.5 text-xs text-emerald-100 leading-relaxed">
+        <div className="rounded-lg bg-emerald-500/[0.08] border border-emerald-500/35 p-3 flex items-start gap-2.5 text-xs text-emerald-100 leading-relaxed">
           <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
           <span>{t.accountExtras.webPrivacyNotice}</span>
         </div>
       )}
 
-      {/* Network Region, System Language & Timezone Card */}
-      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3.5">
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
-            <Globe2 className="w-4 h-4 text-emerald-400 shrink-0" />
-            <h2>{t.accountExtras.regionCardTitle}</h2>
-          </div>
-          <p className="text-xs text-zinc-400">
-            {t.accountExtras.regionSwitchDesc}
-          </p>
+      {/* Primary Administrator Account Card (Local-Only Secrets, No Fake Prefills) */}
+      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
+          <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+          <h2>{t.step2.accountCard}</h2>
         </div>
 
-        {regionPrunedNotice.length > 0 && (
-          <div className="rounded-md bg-amber-500/[0.08] border border-amber-500/25 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200">
-            <span className="inline-flex items-start gap-1.5">
-              <Info className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
-              <span>
-                {t.accountExtras.regionPrunedNotice}
-                <strong className="text-zinc-100">
-                  {regionPrunedNotice.join(", ")}
-                </strong>
-              </span>
-            </span>
-            <button
-              type="button"
-              onClick={dismissRegionPrunedNotice}
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <FormField htmlFor="gfl-select-region" label={t.regionLabel}>
-            <select
-              id="gfl-select-region"
-              value={localization.region_profile}
-              onChange={(e) => switchRegion(e.target.value as RegionProfile)}
-              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-[13px] text-zinc-100 cursor-pointer"
-            >
-              <option value="global">{t.regions.global}</option>
-              <option value="cn">{t.regions.cn}</option>
-              <option value="jp">{t.regions.jp}</option>
-              <option value="kr">{t.regions.kr}</option>
-            </select>
-          </FormField>
-
-          <FormField htmlFor="gfl-select-locale" label={t.step2.locale}>
-            <select
-              id="gfl-select-locale"
-              value={
-                COMMON_LOCALES.some((l) => l.value === localization.locale)
-                  ? localization.locale
-                  : "__custom__"
-              }
-              onChange={(e) => {
-                if (e.target.value !== "__custom__") {
-                  setLocalization({ locale: e.target.value });
-                }
-              }}
-              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-2.5 text-[13px] text-zinc-100 cursor-pointer"
-            >
-              {COMMON_LOCALES.map((l) => (
-                <option key={l.value} value={l.value}>
-                  {l.label}
-                </option>
-              ))}
-              {!COMMON_LOCALES.some((l) => l.value === localization.locale) && (
-                <option value="__custom__">{localization.locale}</option>
-              )}
-            </select>
-          </FormField>
-
-          <FormField
-            htmlFor="gfl-input-timezone"
-            label={t.step2.timezone}
-            error={visibleFieldError("localization.timezone")}
-          >
-            <input
-              id="gfl-input-timezone"
-              type="text"
-              value={localization.timezone}
-              placeholder="Asia/Shanghai"
-              onChange={(e) => setLocalization({ timezone: e.target.value })}
-              onBlur={() => markFieldTouched("localization.timezone")}
-              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-3 text-[13px] font-mono text-zinc-100 select-text"
-            />
-          </FormField>
-        </div>
-      </section>
-
-      {/* Primary Administrator Account Card (Local-Only Secrets) */}
-      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
-            <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
-            <h2>{t.step2.accountCard}</h2>
-          </div>
-          <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded bg-surface-3 border border-white/[0.07] text-zinc-400">
-            <KeyRound className="w-3 h-3 text-emerald-400" />
-            SHA-512 $6$
-          </span>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          <FormField
+        <div className="grid grid-cols-1 @md:grid-cols-2 gap-3.5">
+          <Field
             htmlFor="gfl-input-display-name"
             label={t.step2.displayName}
+            required={isTauri}
             error={visibleFieldError("identity.display_name")}
           >
-            <input
-              id="gfl-input-display-name"
-              type="text"
-              value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
-              onBlur={() => markFieldTouched("identity.display_name")}
-              className="w-full h-9 rounded-md bg-surface-3 border border-white/[0.1] px-3 text-[13px] text-zinc-100 select-text"
-            />
-          </FormField>
+            {({ inputId, describedBy, invalid }) => (
+              <TextInput
+                id={inputId}
+                type="text"
+                invalid={invalid}
+                aria-describedby={describedBy}
+                value={displayName}
+                placeholder={t.v05.account.displayNamePlaceholder}
+                onChange={(e) => setDisplayName(e.target.value)}
+                onBlur={() => markFieldTouched("identity.display_name")}
+              />
+            )}
+          </Field>
 
-          <FormField
+          <Field
             htmlFor="gfl-input-password"
             label={t.step2.password}
+            required={isTauri}
             error={passwordError}
             hint={
               !passwordError && !isPasswordReady && isTauri
@@ -242,233 +320,233 @@ export function PanelAccount() {
                 : undefined
             }
           >
-            <div className="relative">
-              <input
-                id="gfl-input-password"
-                type={showPassword ? "text" : "password"}
-                value={plainPassword}
-                placeholder={
-                  isTauri ? "••••••••" : t.workbench.subtitles.webLocalOnly
-                }
-                onChange={(e) => setPlainPassword(e.target.value)}
-                onBlur={() => markFieldTouched("password")}
-                className={`w-full h-9 rounded-md bg-surface-3 border pl-3 pr-16 text-[13px] text-zinc-100 select-text ${
-                  passwordError
-                    ? "border-rose-500/60"
-                    : isPasswordReady
-                      ? "border-emerald-500/50"
-                      : isTauri
-                        ? "border-amber-500/35"
-                        : "border-white/[0.1]"
-                }`}
-              />
-              <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
-                {isPasswordReady && (
-                  <Check className="w-3.5 h-3.5 text-emerald-400" />
-                )}
-                <button
-                  type="button"
-                  onClick={() => setShowPassword((v) => !v)}
-                  aria-label={showPassword ? "Hide password" : "Show password"}
-                  className="p-1 rounded text-zinc-400 hover:text-zinc-200 cursor-pointer"
-                >
-                  {showPassword ? (
-                    <EyeOff className="w-3.5 h-3.5" />
-                  ) : (
-                    <Eye className="w-3.5 h-3.5" />
+            {({ inputId, describedBy, invalid }) => (
+              <div className="relative">
+                <TextInput
+                  id={inputId}
+                  type={showPassword ? "text" : "password"}
+                  invalid={invalid}
+                  aria-describedby={describedBy}
+                  value={plainPassword}
+                  placeholder={
+                    isTauri ? "••••••••" : t.workbench.subtitles.webLocalOnly
+                  }
+                  onChange={(e) => setPlainPassword(e.target.value)}
+                  onBlur={() => markFieldTouched("password")}
+                  className={`pr-16 ${
+                    isPasswordReady ? "border-emerald-500/60" : ""
+                  }`}
+                />
+                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                  {isPasswordReady && (
+                    <Check
+                      className="w-3.5 h-3.5 text-emerald-400"
+                      aria-hidden="true"
+                    />
                   )}
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={
+                      showPassword
+                        ? t.v05.account.hidePassword
+                        : t.v05.account.showPassword
+                    }
+                    className="p-1 rounded text-fg-muted hover:text-fg-primary cursor-pointer"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
               </div>
-            </div>
-          </FormField>
+            )}
+          </Field>
         </div>
 
-        <div className="rounded-md bg-surface-3 border border-white/[0.07] px-3 py-2 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span className="text-zinc-400">
-                {t.accountExtras.derivedSummaryLabel}:
+        <Disclosure
+          open={effectiveAdvancedOpen}
+          onOpenChange={setShowAdvanced}
+          title={t.accountExtras.derivedSummaryLabel}
+          summary={
+            <span className="font-mono">
+              {username || t.v05.account.usernamePlaceholder}@
+              {hostname || t.v05.account.hostnamePlaceholder} ·{" "}
+              {localization.keyboard_layout.toUpperCase()}
+              {localization.keyboard_variant
+                ? ` (${localization.keyboard_variant})`
+                : ""}
+            </span>
+          }
+          badge={
+            (sshKeyCount > 0 || enableSshServer) && (
+              <span className="inline-flex items-center gap-1 font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <TerminalSquare className="w-3 h-3" />
+                SSH{sshKeyCount > 0 ? ` (${sshKeyCount})` : ""}
               </span>
-              <code className="font-mono text-zinc-200 bg-surface-2 px-2 py-0.5 rounded border border-white/[0.06]">
-                {username || "linux"}@{hostname || "linux-pc"}
-              </code>
-              <span className="font-mono text-zinc-400">
-                · {localization.keyboard_layout.toUpperCase()}
-                {localization.keyboard_variant
-                  ? ` (${localization.keyboard_variant})`
-                  : ""}
-              </span>
-              {(sshKeyCount > 0 || enableSshServer) && (
-                <span className="inline-flex items-center gap-1 font-mono text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-                  <TerminalSquare className="w-3 h-3" />
-                  SSH{sshKeyCount > 0 ? ` (${sshKeyCount})` : ""}
+            )
+          }
+          className="bg-surface-well"
+        >
+          <div className="grid grid-cols-1 @md:grid-cols-2 gap-3">
+            <Field
+              htmlFor="gfl-input-username"
+              label={t.step2.username}
+              error={visibleFieldError("identity.username")}
+            >
+              {({ inputId, describedBy, invalid }) => (
+                <TextInput
+                  id={inputId}
+                  type="text"
+                  invalid={invalid}
+                  aria-describedby={describedBy}
+                  value={username}
+                  placeholder={t.v05.account.usernamePlaceholder}
+                  onChange={(e) => setUsername(e.target.value.toLowerCase())}
+                  onBlur={() => markFieldTouched("identity.username")}
+                  className="font-mono text-xs"
+                />
+              )}
+            </Field>
+
+            <Field
+              htmlFor="gfl-input-hostname"
+              label={t.step2.hostname}
+              error={visibleFieldError("identity.hostname")}
+            >
+              {({ inputId, describedBy, invalid }) => (
+                <TextInput
+                  id={inputId}
+                  type="text"
+                  invalid={invalid}
+                  aria-describedby={describedBy}
+                  value={hostname}
+                  placeholder={t.v05.account.hostnamePlaceholder}
+                  onChange={(e) => setHostname(e.target.value)}
+                  onBlur={() => markFieldTouched("identity.hostname")}
+                  className="font-mono text-xs"
+                />
+              )}
+            </Field>
+
+            <Field htmlFor="gfl-select-keyboard" label={t.step2.keyboard}>
+              {({ inputId }) => (
+                <SelectInput
+                  id={inputId}
+                  value={
+                    COMMON_LAYOUT_CODES.includes(
+                      localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
+                    )
+                      ? localization.keyboard_layout
+                      : "__custom__"
+                  }
+                  onChange={(e) => {
+                    if (e.target.value !== "__custom__") {
+                      setLocalization({ keyboard_layout: e.target.value });
+                    }
+                  }}
+                  className="text-xs"
+                >
+                  {COMMON_LAYOUT_CODES.map((code) => (
+                    <option key={code} value={code}>
+                      {t.accountExtras.keyboardLayouts[code]}
+                    </option>
+                  ))}
+                  {!COMMON_LAYOUT_CODES.includes(
+                    localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
+                  ) && (
+                    <option value="__custom__">
+                      {localization.keyboard_layout}
+                    </option>
+                  )}
+                </SelectInput>
+              )}
+            </Field>
+
+            <Field
+              htmlFor="gfl-input-keyboard-variant"
+              label={t.step2.keyboardVariant}
+              error={visibleFieldError("localization.keyboard_variant")}
+            >
+              {({ inputId, describedBy, invalid }) => (
+                <TextInput
+                  id={inputId}
+                  type="text"
+                  invalid={invalid}
+                  aria-describedby={describedBy}
+                  value={localization.keyboard_variant ?? ""}
+                  placeholder="intl / nodeadkeys"
+                  onChange={(e) =>
+                    setLocalization({
+                      keyboard_variant: e.target.value || null,
+                    })
+                  }
+                  onBlur={() =>
+                    markFieldTouched("localization.keyboard_variant")
+                  }
+                  className="font-mono text-xs"
+                />
+              )}
+            </Field>
+          </div>
+
+          <div className="pt-2.5 border-t border-border-subtle space-y-2.5">
+            <Field
+              htmlFor="gfl-input-ssh-keys"
+              label={t.accountExtras.sshKeysLabel}
+              error={visibleFieldError("identity.ssh_authorized_keys")}
+              hint={t.accountExtras.sshKeysHint}
+            >
+              {({ inputId, describedBy, invalid }) => (
+                <TextArea
+                  id={inputId}
+                  rows={2}
+                  invalid={invalid}
+                  aria-describedby={describedBy}
+                  value={sshKeysInput}
+                  placeholder={t.accountExtras.sshKeysPlaceholder}
+                  onChange={(e) => setSshKeysInput(e.target.value)}
+                  onBlur={() =>
+                    markFieldTouched("identity.ssh_authorized_keys")
+                  }
+                  className="font-mono text-xs"
+                />
+              )}
+            </Field>
+
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={enableSshServer}
+                onClick={() => setEnableSshServer(!enableSshServer)}
+                className="gfl-touch-target text-left inline-flex items-start gap-2 text-xs text-fg-secondary cursor-pointer select-none"
+              >
+                <span
+                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
+                    enableSshServer
+                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                      : "bg-surface-2 border-border-control text-transparent"
+                  }`}
+                >
+                  <Check className="w-3 h-3 stroke-[2.75]" />
+                </span>
+                <span className="leading-snug">
+                  {t.accountExtras.sshServerToggle}
+                </span>
+              </button>
+
+              {enableSshServer && sshKeyCount > 0 && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 shrink-0">
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>{t.accountExtras.sshKeyOnlyBadge}</span>
                 </span>
               )}
             </div>
-            <button
-              type="button"
-              onClick={() => setShowAdvanced((v) => !v)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
-            >
-              <span>
-                {effectiveAdvancedOpen
-                  ? t.accountExtras.collapseAdvanced
-                  : t.accountExtras.editAdvanced}
-              </span>
-              {effectiveAdvancedOpen ? (
-                <ChevronUp className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-            </button>
           </div>
-
-          {effectiveAdvancedOpen && (
-            <div className="pt-2.5 border-t border-white/[0.06] space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <FormField
-                  htmlFor="gfl-input-username"
-                  label={t.step2.username}
-                  error={visibleFieldError("identity.username")}
-                >
-                  <input
-                    id="gfl-input-username"
-                    type="text"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value.toLowerCase())}
-                    onBlur={() => markFieldTouched("identity.username")}
-                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                  />
-                </FormField>
-
-                <FormField
-                  htmlFor="gfl-input-hostname"
-                  label={t.step2.hostname}
-                  error={visibleFieldError("identity.hostname")}
-                >
-                  <input
-                    id="gfl-input-hostname"
-                    type="text"
-                    value={hostname}
-                    onChange={(e) => setHostname(e.target.value)}
-                    onBlur={() => markFieldTouched("identity.hostname")}
-                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                  />
-                </FormField>
-
-                <FormField
-                  htmlFor="gfl-select-keyboard"
-                  label={t.step2.keyboard}
-                >
-                  <select
-                    id="gfl-select-keyboard"
-                    value={
-                      COMMON_LAYOUT_CODES.includes(
-                        localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
-                      )
-                        ? localization.keyboard_layout
-                        : "__custom__"
-                    }
-                    onChange={(e) => {
-                      if (e.target.value !== "__custom__") {
-                        setLocalization({ keyboard_layout: e.target.value });
-                      }
-                    }}
-                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs text-zinc-100 cursor-pointer"
-                  >
-                    {COMMON_LAYOUT_CODES.map((code) => (
-                      <option key={code} value={code}>
-                        {t.accountExtras.keyboardLayouts[code]}
-                      </option>
-                    ))}
-                    {!COMMON_LAYOUT_CODES.includes(
-                      localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
-                    ) && (
-                      <option value="__custom__">
-                        {localization.keyboard_layout}
-                      </option>
-                    )}
-                  </select>
-                </FormField>
-
-                <FormField
-                  htmlFor="gfl-input-keyboard-variant"
-                  label={t.step2.keyboardVariant}
-                  error={visibleFieldError("localization.keyboard_variant")}
-                >
-                  <input
-                    id="gfl-input-keyboard-variant"
-                    type="text"
-                    value={localization.keyboard_variant ?? ""}
-                    placeholder="intl / nodeadkeys"
-                    onChange={(e) =>
-                      setLocalization({
-                        keyboard_variant: e.target.value || null,
-                      })
-                    }
-                    onBlur={() =>
-                      markFieldTouched("localization.keyboard_variant")
-                    }
-                    className="w-full h-8 rounded-md bg-surface-2 border border-white/[0.1] px-2.5 text-xs font-mono text-zinc-100 select-text"
-                  />
-                </FormField>
-              </div>
-
-              <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
-                <FormField
-                  htmlFor="gfl-input-ssh-keys"
-                  label={t.accountExtras.sshKeysLabel}
-                  error={visibleFieldError("identity.ssh_authorized_keys")}
-                >
-                  <textarea
-                    id="gfl-input-ssh-keys"
-                    rows={2}
-                    value={sshKeysInput}
-                    placeholder={t.accountExtras.sshKeysPlaceholder}
-                    onChange={(e) => setSshKeysInput(e.target.value)}
-                    onBlur={() =>
-                      markFieldTouched("identity.ssh_authorized_keys")
-                    }
-                    className="w-full rounded-md bg-surface-2 border border-white/[0.1] p-2.5 text-xs font-mono text-zinc-100 select-text"
-                  />
-                </FormField>
-                <p className="text-[11px] text-zinc-400">
-                  {t.accountExtras.sshKeysHint}
-                </p>
-
-                <div className="flex flex-wrap items-start justify-between gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    role="checkbox"
-                    aria-checked={enableSshServer}
-                    onClick={() => setEnableSshServer(!enableSshServer)}
-                    className="text-left inline-flex items-start gap-2 text-xs text-zinc-200 cursor-pointer"
-                  >
-                    <span
-                      className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
-                        enableSshServer
-                          ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                          : "bg-surface-2 border-zinc-600 text-transparent"
-                      }`}
-                    >
-                      <Check className="w-3 h-3 stroke-[2.75]" />
-                    </span>
-                    <span className="leading-snug">
-                      {t.accountExtras.sshServerToggle}
-                    </span>
-                  </button>
-
-                  {enableSshServer && sshKeyCount > 0 && (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
-                      <ShieldCheck className="w-3 h-3" />
-                      <span>{t.accountExtras.sshKeyOnlyBadge}</span>
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
+        </Disclosure>
 
         <button
           type="button"
@@ -476,13 +554,13 @@ export function PanelAccount() {
           aria-checked={autoLogin}
           disabled={autoLoginLocked}
           onClick={() => setAutoLogin(!autoLogin)}
-          className="text-left inline-flex items-start gap-2 text-xs text-zinc-300 disabled:opacity-40 cursor-pointer"
+          className="gfl-touch-target text-left inline-flex items-start gap-2 text-xs text-fg-secondary disabled:opacity-40 cursor-pointer select-none"
         >
           <span
             className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
               autoLogin
                 ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                : "bg-surface-3 border-zinc-600 text-transparent"
+                : "bg-surface-well border-border-control text-transparent"
             }`}
           >
             <Check className="w-3 h-3 stroke-[2.75]" />
@@ -490,37 +568,569 @@ export function PanelAccount() {
           <span className="leading-snug">{t.step2.autoLogin}</span>
         </button>
       </section>
-    </fieldset>
-  );
-}
 
-function FormField({
-  htmlFor,
-  label,
-  hint,
-  error,
-  children,
-}: {
-  htmlFor: string;
-  label: string;
-  hint?: string;
-  error?: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label
-        htmlFor={htmlFor}
-        className="block text-xs font-medium text-zinc-300"
-      >
-        {label}
-      </label>
-      {children}
-      {error ? (
-        <p className="text-xs text-rose-400">{error}</p>
-      ) : (
-        hint && <p className="text-[11px] text-zinc-400">{hint}</p>
+      {/* Pre-Seeded Wi-Fi Card (Desktop Only, 1-Click Import Prominent) */}
+      {isTauri && (
+        <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
+              <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
+              <h2>{t.step2.wifiCard}</h2>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {Boolean(hostInfo?.supports_wifi_import) && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  loading={wifiImporting}
+                  onClick={() => void handleImportWifi()}
+                >
+                  {wifiImporting ? t.step2.importingWifi : t.step2.importWifi}
+                </Button>
+              )}
+              {wifi && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleClearWifi}
+                >
+                  {t.step2.clearWifi}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <p className="text-xs text-fg-muted leading-relaxed">
+            {t.step2.wifiDesc}
+          </p>
+
+          {wifiHardwareAdvisory && (
+            <div className="rounded-md bg-amber-500/[0.09] border border-amber-500/35 p-3 flex items-start gap-2.5 text-xs text-amber-100">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">
+                  {uiLang === "en" && wifiHardwareAdvisory.title
+                    ? wifiHardwareAdvisory.title
+                    : t.preflight.advisoryCopy.unsupported_wifi_chipset.title}
+                </div>
+                <p className="text-fg-secondary leading-relaxed">
+                  {uiLang === "en" && wifiHardwareAdvisory.detail
+                    ? wifiHardwareAdvisory.detail
+                    : t.preflight.advisoryCopy.unsupported_wifi_chipset.detail}
+                </p>
+              </div>
+            </div>
+          )}
+
+          {wifiNote && (
+            <p className="text-xs text-amber-200 bg-amber-500/[0.08] border border-amber-500/30 rounded-md px-3 py-2">
+              {wifiNote}
+            </p>
+          )}
+
+          <div className="grid grid-cols-1 @lg:grid-cols-3 gap-3">
+            <Field
+              htmlFor="gfl-input-wifi-ssid"
+              label={t.step2.ssid}
+              error={visibleFieldError("network.wifi.ssid")}
+            >
+              {({ inputId, describedBy, invalid }) => (
+                <TextInput
+                  id={inputId}
+                  type="text"
+                  invalid={invalid}
+                  aria-describedby={describedBy}
+                  value={wifi?.ssid ?? ""}
+                  placeholder="Home-5G"
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!val && !wifi?.psk) {
+                      setWifi(null);
+                    } else {
+                      setWifi({
+                        ssid: val,
+                        psk:
+                          effectiveWifiSecurity === "open"
+                            ? null
+                            : (wifi?.psk ?? null),
+                        security: effectiveWifiSecurity,
+                        hidden: wifi?.hidden ?? false,
+                        inherited_from_windows: false,
+                      });
+                    }
+                  }}
+                  onBlur={() => markFieldTouched("network.wifi.ssid")}
+                />
+              )}
+            </Field>
+
+            <Field htmlFor="gfl-select-wifi-sec" label={t.step2.wifiSecurity}>
+              {({ inputId }) => (
+                <SelectInput
+                  id={inputId}
+                  value={effectiveWifiSecurity}
+                  onChange={(e) => {
+                    const nextSec = e.target.value as WifiSecurity;
+                    setDraftWifiSecurity(nextSec);
+                    if (wifi) {
+                      setWifi({
+                        ...wifi,
+                        security: nextSec,
+                        psk: nextSec === "open" ? null : wifi.psk,
+                        inherited_from_windows: false,
+                      });
+                    }
+                  }}
+                >
+                  <option value="wpa_psk">
+                    {t.step2.wifiSecOptions.wpa_psk}
+                  </option>
+                  <option value="wpa3_sae">
+                    {t.step2.wifiSecOptions.wpa3_sae}
+                  </option>
+                  <option value="open">{t.step2.wifiSecOptions.open}</option>
+                </SelectInput>
+              )}
+            </Field>
+
+            {effectiveWifiSecurity !== "open" && (
+              <Field
+                htmlFor="gfl-input-wifi-psk"
+                label={t.step2.wifiPsk}
+                error={visibleFieldError("network.wifi.psk")}
+              >
+                {({ inputId, describedBy, invalid }) => (
+                  <div className="relative">
+                    <TextInput
+                      id={inputId}
+                      type={showWifiPass ? "text" : "password"}
+                      invalid={invalid}
+                      aria-describedby={describedBy}
+                      value={wifi?.psk ?? ""}
+                      placeholder="••••••••"
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setWifi({
+                          ssid: wifi?.ssid ?? "",
+                          psk: val || null,
+                          security: effectiveWifiSecurity,
+                          hidden: wifi?.hidden ?? false,
+                          inherited_from_windows: false,
+                        });
+                      }}
+                      onBlur={() => markFieldTouched("network.wifi.psk")}
+                      className="pr-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowWifiPass((v) => !v)}
+                      aria-label={
+                        showWifiPass
+                          ? t.v05.account.hidePassword
+                          : t.v05.account.showPassword
+                      }
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-fg-muted hover:text-fg-primary cursor-pointer"
+                    >
+                      {showWifiPass ? (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      ) : (
+                        <Eye className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                )}
+              </Field>
+            )}
+          </div>
+
+          {wifi && (
+            <div className="space-y-2.5 pt-1">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={wifi.hidden}
+                onClick={() => setWifi({ ...wifi, hidden: !wifi.hidden })}
+                className="gfl-touch-target inline-flex items-center gap-2 text-xs text-fg-secondary cursor-pointer select-none"
+              >
+                <span
+                  className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                    wifi.hidden
+                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                      : "bg-surface-well border-border-control text-transparent"
+                  }`}
+                >
+                  <Check className="w-3 h-3 stroke-[2.75]" />
+                </span>
+                <span>{t.step2.wifiHidden}</span>
+              </button>
+
+              <div className="flex items-start gap-2 rounded-md bg-amber-500/[0.08] border border-amber-500/30 p-2.5 text-xs text-amber-200">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>{t.step2.wifiUsbNote}</span>
+              </div>
+            </div>
+          )}
+        </section>
       )}
-    </div>
+
+      {/* Region, Language, Searchable City/Timezone & Compact Inline Mirror Summary */}
+      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
+            <Globe2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <h2>{t.accountExtras.regionCardTitle}</h2>
+          </div>
+          <p className="text-xs text-fg-muted">
+            {t.accountExtras.regionSwitchDesc}
+          </p>
+        </div>
+
+        {regionPrunedNotice.length > 0 && (
+          <div className="rounded-md bg-amber-500/[0.09] border border-amber-500/30 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200">
+            <span className="inline-flex items-start gap-1.5">
+              <Info className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                {t.accountExtras.regionPrunedNotice}
+                <strong className="text-fg-primary">
+                  {regionPrunedNotice.join(", ")}
+                </strong>
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={dismissRegionPrunedNotice}
+              aria-label={t.recipes.bannerDismiss}
+              className="p-0.5 rounded text-fg-muted hover:text-fg-primary cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 @md:grid-cols-2 gap-3">
+          <Field htmlFor="gfl-select-region" label={t.regionLabel}>
+            {({ inputId }) => (
+              <SelectInput
+                id={inputId}
+                value={localization.region_profile}
+                onChange={(e) => switchRegion(e.target.value as RegionProfile)}
+              >
+                <option value="global">{t.regions.global}</option>
+                <option value="cn">{t.regions.cn}</option>
+                <option value="jp">{t.regions.jp}</option>
+                <option value="kr">{t.regions.kr}</option>
+              </SelectInput>
+            )}
+          </Field>
+
+          <Field htmlFor="gfl-select-locale" label={t.step2.locale}>
+            {({ inputId }) => (
+              <SelectInput
+                id={inputId}
+                value={
+                  COMMON_LOCALES.some((l) => l.value === localization.locale)
+                    ? localization.locale
+                    : "__custom__"
+                }
+                onChange={(e) => {
+                  if (e.target.value !== "__custom__") {
+                    setLocalization({ locale: e.target.value });
+                  }
+                }}
+              >
+                {COMMON_LOCALES.map((l) => (
+                  <option key={l.value} value={l.value}>
+                    {l.label}
+                  </option>
+                ))}
+                {!COMMON_LOCALES.some(
+                  (l) => l.value === localization.locale,
+                ) && <option value="__custom__">{localization.locale}</option>}
+              </SelectInput>
+            )}
+          </Field>
+        </div>
+
+        {/* Searchable City / Timezone Selector with Custom IANA Fallback */}
+        <Field
+          htmlFor="gfl-input-timezone"
+          label={t.v05.account.timezoneLabel}
+          error={visibleFieldError("localization.timezone")}
+        >
+          {({ inputId, describedBy, invalid }) => (
+            <div className="space-y-2">
+              {!customTzMode ? (
+                <div className="grid grid-cols-1 @md:grid-cols-2 gap-2">
+                  <TextInput
+                    type="search"
+                    aria-label={t.v05.account.timezoneSearchPlaceholder}
+                    value={tzSearch}
+                    onChange={(e) => setTzSearch(e.target.value)}
+                    placeholder={t.v05.account.timezoneSearchPlaceholder}
+                    className="text-xs"
+                  />
+                  <SelectInput
+                    id={inputId}
+                    invalid={invalid}
+                    aria-describedby={describedBy}
+                    value={
+                      CITY_TIMEZONE_PRESETS.some(
+                        (p) => p.iana === localization.timezone,
+                      )
+                        ? localization.timezone
+                        : "__custom__"
+                    }
+                    onChange={(e) => {
+                      if (e.target.value === "__custom__") {
+                        setCustomTzMode(true);
+                      } else {
+                        setLocalization({ timezone: e.target.value });
+                      }
+                    }}
+                    className="text-xs"
+                  >
+                    {filteredTimezones.map((tz) => (
+                      <option key={tz.iana} value={tz.iana}>
+                        {tz.label}
+                      </option>
+                    ))}
+                    {!filteredTimezones.some(
+                      (tz) => tz.iana === localization.timezone,
+                    ) &&
+                      CITY_TIMEZONE_PRESETS.some(
+                        (tz) => tz.iana === localization.timezone,
+                      ) && (
+                        <option value={localization.timezone}>
+                          {localization.timezone}
+                        </option>
+                      )}
+                    <option value="__custom__">
+                      {t.v05.account.timezoneCustomOption}
+                    </option>
+                  </SelectInput>
+                </div>
+              ) : (
+                <div className="flex flex-col @sm:flex-row gap-2">
+                  <TextInput
+                    id={inputId}
+                    type="text"
+                    invalid={invalid}
+                    aria-describedby={describedBy}
+                    value={localization.timezone}
+                    placeholder="Asia/Shanghai"
+                    onChange={(e) =>
+                      setLocalization({ timezone: e.target.value })
+                    }
+                    onBlur={() => markFieldTouched("localization.timezone")}
+                    className="flex-1 min-w-0 font-mono text-xs"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setCustomTzMode(false)}
+                  >
+                    {t.v05.account.timezoneLabel}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+        </Field>
+
+        {/* Compact 1-Line Mirror Auto-Rank Summary + Collapsible Mirror Pool & Proxy */}
+        <Disclosure
+          open={effectiveMirrorOpen}
+          onOpenChange={setMirrorDrawerOpen}
+          title={
+            <span className="inline-flex items-center gap-2">
+              <Gauge className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>{t.v05.account.mirrorProxyTitle}</span>
+            </span>
+          }
+          summary={
+            topIsoMirror
+              ? `${t.v05.account.mirrorSummaryPrefix} ${topIsoMirror.name}${typeof topIsoMirror.ttfb_ms === "number" ? ` (${topIsoMirror.ttfb_ms} ms)` : ""}`
+              : t.workbench.subtitles.mirrorDefault
+          }
+          className="bg-surface-well"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-xs text-fg-muted">{t.step2.mirrorDesc}</p>
+            {isTauri && (
+              <Button
+                variant="secondary"
+                size="sm"
+                loading={speedtesting}
+                onClick={() => void triggerSpeedtest()}
+                leftIcon={
+                  !speedtesting ? (
+                    <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
+                  ) : undefined
+                }
+              >
+                {speedtesting ? t.step2.testingMirrors : t.step2.runSpeedtest}
+              </Button>
+            )}
+          </div>
+
+          {speedtestError && (
+            <p className="text-xs text-rose-300 bg-rose-500/[0.09] border border-rose-500/35 rounded-md px-3 py-2">
+              {speedtestError}
+            </p>
+          )}
+
+          {speedtest && (
+            <div className="rounded-md bg-surface-2 border border-border-subtle divide-y divide-border-subtle text-xs">
+              {(
+                [
+                  [t.step2.poolIso, speedtest.iso],
+                  [t.step2.poolPkg, speedtest.pkg],
+                  [t.step2.poolFlathub, speedtest.flathub],
+                  ...(speedtest.rpmfusion
+                    ? [[t.step2.poolRpmfusion, speedtest.rpmfusion] as const]
+                    : []),
+                ] as const
+              ).map(([label, report]) => {
+                const top = report.results.find((r) => r.reachable);
+                const hasRealTelemetry =
+                  typeof top?.ttfb_ms === "number" ||
+                  typeof top?.throughput_kbps === "number";
+                const mbps = top?.throughput_kbps
+                  ? `${(top.throughput_kbps / 1024).toFixed(1)} MB/s`
+                  : null;
+                return (
+                  <div
+                    key={report.pool_id}
+                    className="px-3 py-2 flex flex-col @md:flex-row @md:items-center justify-between gap-1.5"
+                  >
+                    <span className="text-fg-muted font-medium shrink-0">
+                      {label}
+                    </span>
+                    {top ? (
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span className="text-emerald-300 font-medium shrink-0">
+                          {hasRealTelemetry
+                            ? t.step2.fastestMirror
+                            : t.networkExtras.mirrorPoolPreviewBadge}
+                        </span>
+                        <span className="text-fg-primary font-medium break-words">
+                          {top.name}
+                        </span>
+                        {hasRealTelemetry && (
+                          <span className="font-mono tabular-nums text-[11px] text-fg-muted bg-surface-well px-1.5 py-0.5 rounded border border-border-subtle shrink-0">
+                            {top.ttfb_ms ?? "-"} ms{mbps ? ` · ${mbps}` : ""}
+                          </span>
+                        )}
+                      </div>
+                    ) : (
+                      <span className="text-amber-300 font-mono text-[11px]">
+                        {t.step2.officialFallback}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {isTauri && (
+            <div className="pt-2 border-t border-border-subtle space-y-3">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={proxy.mode === "manual"}
+                onClick={() =>
+                  setProxy({
+                    mode: proxy.mode === "manual" ? "none" : "manual",
+                  })
+                }
+                className="gfl-touch-target text-left inline-flex items-start gap-2 text-xs font-medium text-fg-primary cursor-pointer select-none"
+              >
+                <span
+                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                    proxy.mode === "manual"
+                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                      : "bg-surface-2 border-border-control text-transparent"
+                  }`}
+                >
+                  <Check className="w-3 h-3 stroke-[2.75]" />
+                </span>
+                <span className="leading-snug">{t.step2.proxyToggle}</span>
+              </button>
+
+              {proxy.mode === "manual" && (
+                <div className="grid grid-cols-1 @lg:grid-cols-3 gap-3">
+                  <Field
+                    htmlFor="gfl-input-proxy-http"
+                    label={t.step2.proxyHttp}
+                    error={visibleFieldError("network.proxy")}
+                  >
+                    {({ inputId, describedBy, invalid }) => (
+                      <TextInput
+                        id={inputId}
+                        type="text"
+                        invalid={invalid}
+                        aria-describedby={describedBy}
+                        value={proxy.http_url ?? ""}
+                        placeholder="http://192.168.1.2:7890"
+                        onChange={(e) =>
+                          setProxy({ http_url: e.target.value || null })
+                        }
+                        onBlur={() => markFieldTouched("network.proxy")}
+                        className="font-mono text-xs"
+                      />
+                    )}
+                  </Field>
+
+                  <Field
+                    htmlFor="gfl-input-proxy-https"
+                    label={t.step2.proxyHttps}
+                  >
+                    {({ inputId }) => (
+                      <TextInput
+                        id={inputId}
+                        type="text"
+                        value={proxy.https_url ?? ""}
+                        placeholder="http://192.168.1.2:7890"
+                        onChange={(e) =>
+                          setProxy({ https_url: e.target.value || null })
+                        }
+                        onBlur={() => markFieldTouched("network.proxy")}
+                        className="font-mono text-xs"
+                      />
+                    )}
+                  </Field>
+
+                  <Field
+                    htmlFor="gfl-input-no-proxy"
+                    label={t.step2.noProxy}
+                    error={visibleFieldError("network.proxy.no_proxy")}
+                  >
+                    {({ inputId, describedBy, invalid }) => (
+                      <TextInput
+                        id={inputId}
+                        type="text"
+                        invalid={invalid}
+                        aria-describedby={describedBy}
+                        value={proxy.no_proxy}
+                        placeholder="localhost,127.0.0.1,::1"
+                        onChange={(e) =>
+                          setProxy({ no_proxy: e.target.value })
+                        }
+                        onBlur={() =>
+                          markFieldTouched("network.proxy.no_proxy")
+                        }
+                        className="font-mono text-xs"
+                      />
+                    )}
+                  </Field>
+                </div>
+              )}
+            </div>
+          )}
+        </Disclosure>
+      </section>
+    </fieldset>
   );
 }

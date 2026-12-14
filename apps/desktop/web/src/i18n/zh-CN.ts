@@ -10,24 +10,17 @@ export const zhCN: Dictionary = {
     jp: "日本 (JP)",
     kr: "韩国 (KR)",
   },
-  steps: {
-    system: "1. 选择系统",
-    setup: "2. 账号与网络",
-    apps: "3. 常用软件装机",
-    flash: "4. 制作启动介质",
-  },
   nav: {
     back: "上一步",
     next: "下一步",
-    previewConfig: "预览源码",
+    previewConfig: "查看配置",
   },
   workbench: {
     sections: {
-      system: "系统与桌面",
-      account: "账号与区域",
-      network: "网络与镜像",
-      apps: "软件与套装",
-      flash: "介质与刷写",
+      system: "系统与场景",
+      apps: "挑常用软件",
+      account: "账号与联网",
+      flash: "核对与制作",
     },
     subtitles: {
       tweaksSuffix: "项优化",
@@ -43,7 +36,7 @@ export const zhCN: Dictionary = {
       safeInstall: "安全选盘模式",
       toGoPortable: "随身固态工作站",
       webExportReady: "配方可一键带走",
-      wipeArmed: "高危清盘已上膛",
+      wipeArmed: "全盘清空已开启",
     },
     status: {
       readyToBuild: "核心配置已就绪",
@@ -68,9 +61,9 @@ export const zhCN: Dictionary = {
     },
   },
   accountExtras: {
-    sectionTitle: "管理员账号、软件区域与语言时区",
+    sectionTitle: "本机账号、语言与联网",
     sectionSubtitle:
-      "设置新系统的管理员账户、系统语言、时区与键盘布局。",
+      "设置新系统的管理员账号、城市时区，并可一键导入 Wi-Fi 方便开机自动装好驱动与软件。",
     webPrivacyNotice:
       "网页端用于挑选系统、区域与软件方案；个人用户名、登录密码与 SSH 公钥可在桌面客户端制作启动盘时填写。",
     derivedSummaryLabel: "系统标识与键盘",
@@ -160,7 +153,7 @@ export const zhCN: Dictionary = {
     armingSafeSummary:
       "安全预配置模式：自动配好语言、账号、网络、驱动与所选软件，安装时停在磁盘选择页由你确认目标分区。",
     armingUnlockBtn: "切换全自动清盘…",
-    armingArmedBadge: "高危清盘已上膛",
+    armingArmedBadge: "全盘清空已开启",
     armingArmedSummary:
       "启动菜单已启用 ERASES ENTIRE DISK 全自动清盘项（单内置硬盘直接清空重装，多硬盘自动退回手动选盘保护副盘），已强制关闭免密登录。",
     armingDisarmBtn: "拨回安全选盘模式",
@@ -183,10 +176,10 @@ export const zhCN: Dictionary = {
       partition: "GPT 分区",
       write: "写入同步",
     },
-    eventLogToggle: "底层遥测日志",
+    eventLogToggle: "详细进度日志",
     nvidiaAffinity: "本机 NVIDIA 独显免关 Secure Boot 开箱直驱",
     bazziteNvidiaAffinity:
-      "镜像已预烘焙 NVIDIA RTX 独显驱动与 Steam，进桌面零编译等待",
+      "镜像已内置 NVIDIA RTX 独显驱动与 Steam，进桌面零编译等待",
     wireframeBottomDock: "底部任务栏",
     wireframeSideDock: "原生侧边栏",
     fedoraNvidiaTitle:
@@ -217,7 +210,7 @@ export const zhCN: Dictionary = {
     unallocatedBadgePrefix: "内置未分配空间:",
     bootHotkeyBadgePrefix: "启动菜单热键:",
     antiFormatTitle:
-      "重要防坑提醒：若 Windows 弹出“使用驱动器中的光盘之前需要将其格式化”，请务必点击【取消】！",
+      "重要提醒：若 Windows 弹出“使用驱动器中的光盘之前需要将其格式化”，请务必点击【取消】！",
     antiFormatBody:
       "Windows 资源管理器无法直接识别 Linux 的 ISO 9660 / Btrfs 系统分区，因此可能误报“需要格式化”。一旦点击格式化将直接毁掉刚做好的系统盘，直接点取消或忽略即可！",
     shiftRestartTip:
@@ -436,7 +429,7 @@ export const zhCN: Dictionary = {
       nvidia_secure_boot: {
         title: "检测到 NVIDIA 独显且已开启 UEFI Secure Boot",
         detail:
-          "Ubuntu 26.04 LTS 内置微软/Canonical 签名 NVIDIA 驱动模块，无需关闭 Secure Boot 即可开箱驱动独显；Bazzite NVIDIA RTX 已预烘焙 NVIDIA Open 驱动；Fedora KDE 在开启 Secure Boot 时需注册一次 MOK 密钥。",
+          "Ubuntu 26.04 LTS 内置微软/Canonical 签名 NVIDIA 驱动模块，无需关闭 Secure Boot 即可开箱驱动独显；Bazzite NVIDIA RTX 已内置 NVIDIA Open 驱动；Fedora KDE 在开启 Secure Boot 时需注册一次 MOK 密钥。",
       },
       fast_startup_enabled: {
         title: "Windows“快速启动”（混合休眠）当前处于开启状态",
@@ -456,7 +449,7 @@ export const zhCN: Dictionary = {
       low_unallocated_disk_space: {
         title: "本机内置硬盘当前未分配空闲空间不足 25 GiB",
         detail:
-          "若打算在本机与 Windows 组成双系统，请打开 Windows“磁盘管理 (diskmgmt.msc)”右键 C 盘或 D 盘选择【压缩卷】腾出 50–80 GiB 空间。重要防呆：压缩出黑色【未分配 (Unallocated)】空间后到此为止，切勿右键新建简单卷或格式化！（切勿在外部工具强行缩放 BitLocker 加密分区；若为其他电脑制盘可忽略。）",
+          "若打算在本机与 Windows 组成双系统，请打开 Windows“磁盘管理 (diskmgmt.msc)”右键 C 盘或 D 盘选择【压缩卷】腾出 50–80 GiB 空间。重要提示：压缩出黑色【未分配 (Unallocated)】空间后到此为止，切勿右键新建简单卷或格式化！（切勿在外部工具强行缩放 BitLocker 加密分区；若为其他电脑制盘可忽略。）",
       },
       low_system_ram: {
         title: "检测到当前电脑物理内存低于 4 GiB",
@@ -661,12 +654,12 @@ export const zhCN: Dictionary = {
     idleHint: "卷标：GOFORLINUX · 原样保留微软签名 Secure Boot shim/GRUB",
     startFlash: "开始制作预配置启动介质",
     building: "正在制作启动介质...",
-    wipeModalTitle: "确认上膛“全自动清盘”启动菜单项？",
+    wipeModalTitle: "确认开启“全自动清盘”启动菜单项？",
     wipeModalBody:
-      "开启后，U 盘启动菜单将出现标有 ERASES ENTIRE DISK 的全自动安装项；在单内置硬盘电脑上选中该项将直接清空整块内置硬盘（若检测到多块内置硬盘，系统将自动退回手动选盘界面以防误删副盘）。请在下方输入大写 WIPE 确认上膛。",
+      "开启后，U 盘启动菜单将出现标有 ERASES ENTIRE DISK 的全自动安装项；在单内置硬盘电脑上选中该项将直接清空整块内置硬盘（若检测到多块内置硬盘，系统将自动退回手动选盘界面以防误删副盘）。请在下方输入大写 WIPE 确认开启。",
     wipeConfirmPlaceholder: "请输入大写 WIPE 确认",
     cancel: "取消",
-    confirmWipe: "确认上膛全自动清盘",
+    confirmWipe: "确认开启全自动清盘",
     doneTitle: "GoForLinux 预配置启动介质制作完成！",
     nextBootGuide:
       "将 U 盘插入目标电脑，开机连按 UEFI 启动菜单热键（戴尔/联想 F12、微星/华擎 F11、华硕 F8/Esc、惠普 F9），选择“GoForLinux: Safe Preconfigured Install”即可。",
@@ -742,7 +735,7 @@ export const zhCN: Dictionary = {
       deb: "DEB",
       rpm: "RPM",
       flatpak: "Flatpak",
-      pre_baked: "镜像预装",
+      pre_baked: "系统内置",
       native: "系统原生",
     },
     resetModalTitle: "重置已保存的偏好设置？",
@@ -751,5 +744,138 @@ export const zhCN: Dictionary = {
     resetModalConfirm: "确认重置",
     errorBoundaryTitle: "工作台界面发生意外错误",
     errorBoundaryReload: "重置视图并恢复",
+  },
+  v05: {
+    navAriaLabel: "配置步骤导航",
+    wipeBadge: "全盘清空",
+    toGoBadge: "随身固态",
+    webBadge: "在线工坊",
+    arch64Label: "64 位 PC",
+    toolsBtn: "磁盘与缓存工具",
+    clipboardBanner: {
+      detected: "检测到剪贴板中有 GoForLinux 装机配方：",
+      importBtn: "一键导入配方",
+      dismissBtn: "忽略",
+    },
+    preflightModal: {
+      title: "本机硬件与固件预检详情",
+      memoryLabel: "物理内存",
+      bootMenuLabel: "启动菜单热键",
+      unallocatedLabel: "内置未分配空间",
+      refreshBtn: "重新检测本机",
+      refreshingBtn: "正在检测…",
+      closeBtn: "关闭",
+    },
+    modes: {
+      primaryTitle: "选择你想怎么使用 Linux",
+      primarySubtitle:
+        "先选好目标场景，GoForLinux 会自动匹配安全保护、系统镜像格式与磁盘指引。",
+      advancedTitle: "高级介质模式 (Beta)",
+      advancedSummary: "Ventoy 多系统盘、虚拟机种子镜像、虚拟磁盘镜像",
+      betaBadge: "Beta",
+      virtualUsbTitle: "虚拟 UEFI 磁盘镜像 (.img)",
+      virtualUsbDesc: "生成原始 UEFI GPT 磁盘镜像，适合 QEMU/KVM 演练或 dd 写入。",
+      recipeAppliedToast: "已套用精选装机方案：",
+    },
+    apps: {
+      showPkgFormats: "显示软件包格式标签",
+      clearSearchLabel: "清空搜索",
+      searchResultCountPrefix: "当前显示",
+      searchResultCountSuffix: "款应用",
+    },
+    account: {
+      displayNamePlaceholder: "例如：小明",
+      usernamePlaceholder: "例如：xiaoming",
+      hostnamePlaceholder: "例如：xiaoming-pc",
+      timezoneLabel: "城市与时区",
+      timezoneSearchPlaceholder: "搜索城市或时区（如 上海、东京、纽约、UTC）…",
+      timezoneCustomOption: "自定义 IANA 时区…",
+      showPassword: "显示密码",
+      hidePassword: "隐藏密码",
+      mirrorSummaryPrefix: "已自动优选：",
+      mirrorAdjustBtn: "调整镜像与代理",
+      mirrorProxyTitle: "镜像源测速详情与手动代理（可选）",
+    },
+    flash: {
+      targetScopeTitle: "这张盘打算给哪台电脑用？",
+      targetScopeThisPc: "给当前这台电脑装",
+      targetScopeOtherPc: "给另一台电脑做盘",
+      targetScopeOtherPcNote:
+        "已隐藏当前电脑的本机检测提示，制作好的启动盘可直接插到目标电脑使用。",
+      prepChecklistTitle: "在本机重启装机前的准备清单",
+      prepRecheckBtn: "重新检测本机",
+      prepRecheckingBtn: "正在检测…",
+      vmdGuideTitle: "在 BIOS 关闭 Intel VMD / RST 改 AHCI 的安全模式步骤（防止 Windows 蓝屏）",
+      vmdCopyCmdBtn: "复制命令",
+      vmdCopiedCmd: "已复制！",
+      vmdSteps: [
+        "1. 在 Windows 中以管理员身份打开命令提示符，执行：bcdedit /set {current} safeboot minimal",
+        "2. 重启进入主板 BIOS，将存储 / SATA / NVMe 模式从 Intel VMD / RST 改为 AHCI，保存并退出。",
+        "3. 让 Windows 自动进入一次安全模式（系统会自动加载标准 AHCI 驱动）。",
+        "4. 在安全模式中以管理员打开命令提示符，执行：bcdedit /deletevalue {current} safeboot 后正常重启即可。",
+      ],
+      summaryTitle: "本次制作配置总览",
+      summaryDistro: "目标系统",
+      summaryMode: "制作模式",
+      summaryAccount: "管理员账号",
+      summaryApps: "预装软件",
+      summaryOffline: "离线预打包",
+      summaryOfflineOn: "已开启 (GFLCACHE)",
+      summaryOfflineOff: "安装时联网下载",
+      ctaMissingPrefix: "请先完成：",
+      showExternalSsdBtn: "显示外置移动固态硬盘",
+      benchStepPrompt:
+        "第 1 步：开始制作 Linux To Go 前，请先点击下方运行 1 秒 SSD 速度体检。",
+      benchWriteSpeedLabel: "4K 随机写入",
+      topologyToggleTitle: "查看分区结构详情",
+      topologyLegendEsp: "启动引导分区 (ESP)",
+      topologyLegendIso: "系统安装镜像",
+      topologyLegendSingle: "引导 + 系统镜像 (FAT32)",
+      topologyLegendCache: "离线软件包 (GFLCACHE)",
+      topologyLegendFree: "剩余可用空间",
+      topologyLegendTogoRoot: "Linux 系统分区（首次开机自动扩满）",
+      topologyLegendTogoSeed: "首启配置种子",
+      volumesPrefix: "现有盘符/卷：",
+      usbEraseWarningFixed:
+        "注意：所选设备是外置固定磁盘（移动固态/机械硬盘），清空前请务必再次核对上方盘符与型号！",
+      usbEraseArmedExtraTitle: "同时已开启“目标电脑全盘清空”启动项",
+      usbEraseArmedExtraBody:
+        "除清空上方选中的 U 盘外，用该盘在单硬盘电脑上选择全盘清空菜单项时，还将自动清空目标电脑的内置硬盘。",
+      progressTitle: "正在制作启动介质",
+      progressTechnicalDetails: "展开技术错误详情",
+      progressBackBtn: "返回修改配置",
+      completionStepsTitle: "接下来只需 3 步即可开机体验 Linux",
+      completionMakeAnotherBtn: "再制作一块盘",
+      completionToGoBootActionLabel: "开机启动操作",
+      completionToGoBootActionValue: "在 UEFI 启动菜单中选中该外置固态硬盘",
+      completionEntrySafe: "安全预配置安装 (Safe Preconfigured Install)",
+      completionEntryWipe: "全自动清空整盘安装 (ERASES ENTIRE DISK)",
+    },
+    tools: {
+      title: "磁盘与缓存工具",
+      subtitle:
+        "将做过启动盘的 U 盘一键恢复为正常完整容量，或清理本机已缓存的系统镜像与离线软件包。",
+      restoreTab: "恢复 U 盘容量",
+      cacheTab: "本地镜像与缓存",
+      selectDriveLabel: "选择要恢复完整容量的 U 盘",
+      noDrivesFound: "未检测到可移动 U 盘。请插入 U 盘后点击刷新。",
+      restoreWarningHint:
+        "所选 U 盘上的全部现有分区与文件将被清空，并重新格式化为单个完整容量的日常分区。",
+    },
+    webHandoff: {
+      summaryTitle: "当前装机配方成果总览",
+      summaryDistroLabel: "已选系统",
+      summaryRegionLabel: "网络区域",
+      summaryTweaksLabel: "桌面优化",
+      summaryAppsLabel: "已选软件",
+      mobileTitle: "把这份装机配方发到电脑上",
+      mobileSubtitle:
+        "制作启动盘需要在 Windows、macOS 或 Linux 电脑上运行。复制下方链接发给电脑，或在电脑端扫码即可原样导入你的全部选择。",
+      moreOptionsTitle: "更多安装包格式、命令行 CLI 与分享链接",
+      webPreviewTitle: "装机配方配置预览",
+      webPreviewSubtitle:
+        "纯配方 JSON 预览（不含任何登录密码、Wi-Fi 密钥或个人凭据）。",
+      webPreviewTabRecipe: "配方 JSON",
+    },
   },
 };

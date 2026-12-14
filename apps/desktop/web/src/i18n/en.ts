@@ -8,12 +8,6 @@ export const en = {
     jp: "Japan (JP)",
     kr: "Korea (KR)",
   },
-  steps: {
-    system: "1. Choose System",
-    setup: "2. Account & Network",
-    apps: "3. Ready-Made Apps",
-    flash: "4. Create Boot Media",
-  },
   nav: {
     back: "Back",
     next: "Continue",
@@ -21,11 +15,10 @@ export const en = {
   },
   workbench: {
     sections: {
-      system: "System & Desktop",
-      account: "Account & Region",
-      network: "Network & Mirrors",
+      system: "System & Mode",
       apps: "Apps & Bundles",
-      flash: "Media & Flash",
+      account: "Account & Network",
+      flash: "Review & Create",
     },
     subtitles: {
       tweaksSuffix: "tweaks",
@@ -66,9 +59,9 @@ export const en = {
     },
   },
   accountExtras: {
-    sectionTitle: "Admin Account, Network Region & Localization",
+    sectionTitle: "Admin Account, Region & Network",
     sectionSubtitle:
-      "Configure your administrator account, system language, timezone, and keyboard layout.",
+      "Create your Linux login, pick your city timezone, and optionally pre-configure Wi-Fi or mirror preferences.",
     webPrivacyNotice:
       "Customize your Linux edition, region, and software list here in the Web Workshop; enter your username, password, and SSH keys in the Desktop App when creating your drive.",
     derivedSummaryLabel: "System Identity & Keyboard",
@@ -183,11 +176,11 @@ export const en = {
       partition: "GPT Layout",
       write: "Write & Sync",
     },
-    eventLogToggle: "Telemetry Log",
+    eventLogToggle: "Build Log",
     nvidiaAffinity:
       "Signed NVIDIA kernel driver loads under Secure Boot on this PC",
     bazziteNvidiaAffinity:
-      "Pre-baked NVIDIA Open RTX drivers & Steam ready on first login",
+      "Includes NVIDIA Open RTX drivers & Steam ready on first login",
     wireframeBottomDock: "Bottom Taskbar",
     wireframeSideDock: "Side Dock",
     fedoraNvidiaTitle:
@@ -294,7 +287,7 @@ export const en = {
       topologyEfi: "ESP · BOOTX64.EFI",
       topologyRoot: "Btrfs zstd:1 Rootfs (Auto-Expands)",
       topologySeed: "GFLSEED (First-Boot Seed)",
-      startToGoBtn: "Stream Linux To Go Portable SSD",
+      startToGoBtn: "Create Linux To Go Portable SSD",
       eraseModalTitle: "Erase & Create Linux To Go Portable SSD?",
       eraseModalBody:
         "All existing partitions and files on the selected portable USB SSD will be erased and replaced with your Linux To Go workstation. Back up any needed files on this drive first.",
@@ -593,7 +586,7 @@ export const en = {
       usernameReserved: "Reserved system account name: ",
       passwordShort: "Password must be at least 4 characters",
       hostname:
-        "RFC 1123 hostname labels (letters, digits, `-`; cannot start or end with `-`)",
+        "Use letters, digits, and `-` only (cannot start or end with `-`)",
       timezone:
         "Enter a valid IANA timezone (e.g. Europe/Berlin, Asia/Shanghai, UTC)",
       keyboardVariant: "Letters, digits, `_` or `-` only (max 32)",
@@ -748,7 +741,7 @@ export const en = {
       deb: "DEB",
       rpm: "RPM",
       flatpak: "Flatpak",
-      pre_baked: "Pre-baked",
+      pre_baked: "Included",
       native: "Native",
     },
     resetModalTitle: "Reset Saved Preferences?",
@@ -757,6 +750,141 @@ export const en = {
     resetModalConfirm: "Reset Preferences",
     errorBoundaryTitle: "Something went wrong in the workbench",
     errorBoundaryReload: "Reset View & Recover",
+  },
+  v05: {
+    navAriaLabel: "Setup steps",
+    wipeBadge: "Full Wipe",
+    toGoBadge: "Portable SSD",
+    webBadge: "Web Studio",
+    arch64Label: "64-bit PC",
+    toolsBtn: "Disk & Cache Tools",
+    clipboardBanner: {
+      detected: "Found a GoForLinux recipe in your clipboard:",
+      importBtn: "Import Recipe",
+      dismissBtn: "Dismiss",
+    },
+    preflightModal: {
+      title: "This PC Hardware & Firmware Check",
+      memoryLabel: "Memory",
+      bootMenuLabel: "Boot Menu Key",
+      unallocatedLabel: "Unallocated Internal Space",
+      refreshBtn: "Re-check This PC",
+      refreshingBtn: "Checking…",
+      closeBtn: "Close",
+    },
+    modes: {
+      primaryTitle: "Choose how you want to use Linux",
+      primarySubtitle:
+        "Pick your main goal first — GoForLinux adapts safety checks, image format, and disk guidance automatically.",
+      advancedTitle: "Advanced Media Modes (Beta)",
+      advancedSummary: "Ventoy multi-ISO, VM seed ISO, virtual disk image",
+      betaBadge: "Beta",
+      virtualUsbTitle: "Virtual UEFI Disk (.img)",
+      virtualUsbDesc:
+        "Raw UEFI GPT disk image for QEMU/KVM testing or direct dd writing.",
+      recipeAppliedToast: "Applied starter recipe:",
+    },
+    apps: {
+      showPkgFormats: "Show package formats",
+      clearSearchLabel: "Clear search",
+      searchResultCountPrefix: "Showing",
+      searchResultCountSuffix: "apps",
+    },
+    account: {
+      displayNamePlaceholder: "e.g. Sam Chen",
+      usernamePlaceholder: "e.g. sam",
+      hostnamePlaceholder: "e.g. sam-pc",
+      timezoneLabel: "City / Timezone",
+      timezoneSearchPlaceholder: "Search city or timezone (e.g. Shanghai, Tokyo, New York)…",
+      timezoneCustomOption: "Custom IANA timezone…",
+      showPassword: "Show password",
+      hidePassword: "Hide password",
+      mirrorSummaryPrefix: "Fastest mirror:",
+      mirrorAdjustBtn: "Mirrors & Proxy",
+      mirrorProxyTitle: "Mirror Speedtest & Manual Proxy (Optional)",
+    },
+    flash: {
+      targetScopeTitle: "Which computer is this drive for?",
+      targetScopeThisPc: "For THIS PC",
+      targetScopeOtherPc: "For ANOTHER PC",
+      targetScopeOtherPcNote:
+        "Host-specific Windows advisories are hidden because this media is for another computer.",
+      prepChecklistTitle: "Before You Reboot This PC",
+      prepRecheckBtn: "Re-check This PC",
+      prepRecheckingBtn: "Checking…",
+      vmdGuideTitle: "Safe Mode steps before switching BIOS from Intel VMD/RST to AHCI",
+      vmdCopyCmdBtn: "Copy Command",
+      vmdCopiedCmd: "Copied!",
+      vmdSteps: [
+        "1. Open Command Prompt (Admin) in Windows and run: bcdedit /set {current} safeboot minimal",
+        "2. Restart and enter BIOS Setup, switch Storage / SATA / NVMe mode from Intel VMD / RST to AHCI, then save & exit.",
+        "3. Let Windows boot once into Safe Mode (this automatically loads the standard AHCI driver).",
+        "4. In Safe Mode Command Prompt (Admin), run: bcdedit /deletevalue {current} safeboot and reboot normally.",
+      ],
+      summaryTitle: "Configuration Summary",
+      summaryDistro: "System",
+      summaryMode: "Media Mode",
+      summaryAccount: "Admin Account",
+      summaryApps: "Selected Apps",
+      summaryOffline: "Offline Pre-Bundling",
+      summaryOfflineOn: "Enabled (GFLCACHE)",
+      summaryOfflineOff: "Online during setup",
+      ctaMissingPrefix: "Complete first:",
+      showExternalSsdBtn: "Show External Portable SSDs",
+      benchStepPrompt:
+        "Step 1: Run a 1-second SSD speed check before creating Linux To Go.",
+      benchWriteSpeedLabel: "4K Random Write",
+      topologyToggleTitle: "Partition Layout Details",
+      topologyLegendEsp: "Boot Partition (ESP)",
+      topologyLegendIso: "Installer Image",
+      topologyLegendSingle: "Boot + Installer (FAT32)",
+      topologyLegendCache: "Offline Apps (GFLCACHE)",
+      topologyLegendFree: "Free Space",
+      topologyLegendTogoRoot: "Linux System (Auto-Expands)",
+      topologyLegendTogoSeed: "First-Boot Seed",
+      volumesPrefix: "Volumes:",
+      usbEraseWarningFixed:
+        "Caution: This is an external fixed drive (portable SSD/HDD). Verify the drive letters and model above before erasing.",
+      usbEraseArmedExtraTitle: "Full-Disk Wipe Boot Entry Is Also Enabled",
+      usbEraseArmedExtraBody:
+        "Besides erasing the USB drive above, selecting the Full-Wipe entry on a single-disk PC will erase that PC's internal drive.",
+      progressTitle: "Creating Your Boot Media",
+      progressTechnicalDetails: "Technical Error Details",
+      progressBackBtn: "Back to Review",
+      completionStepsTitle: "3 Steps to Start Linux",
+      completionMakeAnotherBtn: "Make Another Drive",
+      completionToGoBootActionLabel: "UEFI Boot Action",
+      completionToGoBootActionValue: "Select your Portable USB SSD in the Boot Menu",
+      completionEntrySafe: "Safe Pre-Configured Install",
+      completionEntryWipe: "Full Unattended Wipe (ERASES DISK)",
+    },
+    tools: {
+      title: "Disk & Cache Tools",
+      subtitle:
+        "Restore a used Linux USB drive back to full everyday capacity, or clear locally cached system images and offline packages.",
+      restoreTab: "Restore USB Drive",
+      cacheTab: "Local Cache",
+      selectDriveLabel: "Select USB drive to restore",
+      noDrivesFound:
+        "No removable USB drives detected. Plug in your drive and click Refresh.",
+      restoreWarningHint:
+        "All partitions and files on the chosen drive will be erased and reformatted into a single full-capacity partition.",
+    },
+    webHandoff: {
+      summaryTitle: "Your Recipe Summary",
+      summaryDistroLabel: "System",
+      summaryRegionLabel: "Region",
+      summaryTweaksLabel: "Desktop Tweaks",
+      summaryAppsLabel: "Selected Apps",
+      mobileTitle: "Send This Recipe to Your PC",
+      mobileSubtitle:
+        "USB creation runs on Windows, macOS, or Linux computers. Copy the link below or scan the QR code on your PC to import your exact choices.",
+      moreOptionsTitle: "More Packages, CLI Command & Share Link",
+      webPreviewTitle: "Recipe Configuration Summary",
+      webPreviewSubtitle:
+        "Zero-secret recipe JSON (excludes passwords, Wi-Fi keys, and personal account details).",
+      webPreviewTabRecipe: "Recipe JSON",
+    },
   },
 };
 

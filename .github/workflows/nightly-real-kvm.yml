@@ -1,0 +1,81 @@
+name: Nightly Real KVM & Secure Boot Verification
+
+on:
+  schedule:
+    # Weekly Sunday 03:00 UTC (or trigger manually via workflow_dispatch).
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      togo_distro:
+        description: "Published Linux To Go distro image to boot-test under KVM + OVMF Secure Boot"
+        required: false
+        type: choice
+        default: "ubuntu-26.04-lts-desktop"
+        options:
+          - ubuntu-26.04-lts-desktop
+          - fedora-kde-45
+          - bazzite-kde
+          - bazzite-nvidia
+      use_self_hosted_kvm:
+        description: "Dispatch heavy real-To-Go boot test onto self-hosted KVM runner (requires runner labels: [self-hosted, linux, x64, kvm])"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-real-kvm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ovmf-secure-boot-uefi:
+    name: Real QEMU + OVMF Microsoft Secure Boot UEFI Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU, OVMF Secure Boot firmware, and filesystem linters
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dosfstools exfatprogs mtools ovmf qemu-system-x86 shellcheck xorriso
+
+      - name: Build static musl `gfl-agent`
+        run: |
+          cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+
+      - name: Run QEMU + OVMF Microsoft Secure Boot integration tests (`SingleFat32` & `DualEspIso9660`)
+        run: |
+          cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
+
+      - name: Run Docker real Ubuntu 24.04 + Fedora 41 `gfl-agent` E2E regression suite
+        run: |
+          shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+          ./tests/e2e-docker/run-agent-tests.sh
+
+  heavy-real-togo-kvm:
+    name: Heavy Real Linux To Go `.raw.zst` KVM + Secure Boot E2E (Self-Hosted KVM)
+    if: ${{ inputs.use_self_hosted_kvm == true || github.event.inputs.use_self_hosted_kvm == 'true' }}
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Run real published Linux To Go `.raw.zst` KVM + OVMF Secure Boot boot-to-login E2E
+        env:
+          GFL_TOGO_DISTRO: ${{ inputs.togo_distro || 'ubuntu-26.04-lts-desktop' }}
+        run: |
+          chmod +x scripts/verify-heavy-kvm.sh
+          ./scripts/verify-heavy-kvm.sh --distro "$GFL_TOGO_DISTRO"

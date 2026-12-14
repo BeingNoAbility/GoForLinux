@@ -13,7 +13,7 @@
 //!    `sfdisk --delete` so Windows never pops "You need to format the disk".
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -28,7 +28,7 @@ use crate::apply::{
 };
 use crate::sys::{
     AgentPaths, PLAN_META_FILENAME, PLAN_SECRETS_FILENAME, command_exists, find_block_by_label,
-    run_logged, write_file_mode,
+    group_exists, run_logged, write_file_mode,
 };
 
 const MAX_GFLSEED_BYTES: u64 = 128 * 1024 * 1024;
@@ -272,8 +272,90 @@ fn parent_whole_disk_name(dev: &Path) -> Option<String> {
     None
 }
 
+/// Fail-closed FAT12/FAT16/FAT32 boot-sector magic verifier used whenever `blkid` is absent.
+fn verify_fat_boot_sector(dev: &Path) -> Result<(), String> {
+    let mut f = fs::File::open(dev).map_err(|e| {
+        format!(
+            "blkid unavailable and cannot inspect FAT boot sector of `{}`: {e}",
+            dev.display()
+        )
+    })?;
+    let mut sec = [0u8; 512];
+    f.read_exact(&mut sec).map_err(|e| {
+        format!(
+            "cannot read 512-byte boot sector of `{}`: {e}",
+            dev.display()
+        )
+    })?;
+    let has_sig = sec[510] == 0x55 && sec[511] == 0xAA;
+    let is_fat16 = &sec[54..57] == b"FAT";
+    let is_fat32 = &sec[82..87] == b"FAT32";
+    if !has_sig || (!is_fat16 && !is_fat32) {
+        return Err(format!(
+            "refusing GFLSEED `{}`: boot sector is not a valid FAT16/FAT32 volume",
+            dev.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Sample-read the beginning and midpoint of a block device after `blkdiscard` to ensure the USB
+/// storage bridge actually zeroed sectors rather than silently ignoring `UNMAP`/`TRIM`.
+fn verify_device_sectors_zeroed(dev: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(dev) else {
+        return false;
+    };
+    let mut buf = [0u8; 4096];
+    if f.read_exact(&mut buf).is_err() || buf.iter().any(|&b| b != 0) {
+        return false;
+    }
+    // Check a second sample at 1 MiB offset (inside FAT data region).
+    if f.seek(SeekFrom::Start(1024 * 1024)).is_ok()
+        && f.read_exact(&mut buf).is_ok()
+        && buf.iter().any(|&b| b != 0)
+    {
+        return false;
+    }
+    true
+}
+
+/// RAII guard guaranteeing `/run/gfl-togo-seed` is unmounted and cleaned up on any early error.
+struct SeedMountGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl SeedMountGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn unmount_explicit(&mut self) -> bool {
+        if !self.active {
+            return true;
+        }
+        self.active = false;
+        let ok = Command::new("umount")
+            .arg(&self.path)
+            .status()
+            .is_ok_and(|s| s.success());
+        let _ = fs::remove_dir(&self.path);
+        ok
+    }
+}
+
+impl Drop for SeedMountGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = Command::new("umount").arg(&self.path).status();
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}
+
 /// Verify that a candidate `GFLSEED` block device is:
-/// 1. `vfat` filesystem,
+/// 1. `vfat` filesystem (verified via `blkid`, or fail-closed FAT boot-sector magic),
 /// 2. `<= 128 MiB` in size, AND
 /// 3. On the **EXACT SAME parent whole disk** as the booted `/` (or `/sysroot`) volume!
 fn verify_safe_gflseed_device(
@@ -287,7 +369,7 @@ fn verify_safe_gflseed_device(
         .to_string_lossy()
         .into_owned();
 
-    // Check filesystem type == vfat.
+    // Check filesystem type == vfat (fail-closed even when `blkid` is missing).
     if command_exists("blkid") {
         let out = Command::new("blkid")
             .args(["-s", "TYPE", "-o", "value", &canonical.to_string_lossy()])
@@ -302,6 +384,8 @@ fn verify_safe_gflseed_device(
                 canonical.display()
             ));
         }
+    } else {
+        verify_fat_boot_sector(&canonical)?;
     }
 
     // Check partition size <= 128 MiB via sysfs.
@@ -368,7 +452,12 @@ fn verify_safe_gflseed_device(
     Ok((seed_parent, partnum))
 }
 
-fn seed_user_account(paths: &AgentPaths, username: &str, display_name: &str, pw_hash: &str) {
+fn seed_user_account(
+    paths: &AgentPaths,
+    username: &str,
+    display_name: &str,
+    pw_hash: &str,
+) -> Result<(), String> {
     let clean_hash = pw_hash
         .split_once(':')
         .map(|(_, h)| h)
@@ -382,37 +471,67 @@ fn seed_user_account(paths: &AgentPaths, username: &str, display_name: &str, pw_
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
-        if !user_exists {
-            let _ = run_logged(
+        if !user_exists
+            && !run_logged(
                 paths,
                 "useradd",
                 &["-m", "-s", "/bin/bash", "-c", display_name, username],
                 &[],
-            );
+            )
+        {
+            return Err(format!(
+                "failed to create To-Go user `{username}` via useradd (aborting before wiping GFLSEED)"
+            ));
         }
-        let group_raw = fs::read_to_string("/etc/group").unwrap_or_default();
+        // Check NSS / `/etc/group` / `/usr/lib/group` (essential for Bazzite `nss-altfiles`!).
+        let mut granted_admin = false;
         for grp in [
             "wheel", "sudo", "audio", "video", "render", "plugdev", "netdev",
         ] {
-            if group_raw.lines().any(|l| l.starts_with(&format!("{grp}:"))) {
-                let _ = run_logged(paths, "usermod", &["-aG", grp, username], &[]);
+            if group_exists(&paths.root_prefix, grp) {
+                let ok = run_logged(paths, "usermod", &["-aG", grp, username], &[]);
+                if matches!(grp, "wheel" | "sudo") {
+                    if ok {
+                        granted_admin = true;
+                    } else {
+                        return Err(format!(
+                            "failed to add `{username}` to admin group `{grp}` (aborting before wiping GFLSEED)"
+                        ));
+                    }
+                }
             }
         }
-        if !clean_hash.is_empty()
-            && let Ok(mut child) = Command::new("chpasswd")
+        if !granted_admin {
+            return Err(format!(
+                "neither `wheel` nor `sudo` group was found/applied for `{username}` (aborting before wiping GFLSEED)"
+            ));
+        }
+        if !clean_hash.is_empty() {
+            let mut child = Command::new("chpasswd")
                 .arg("-e")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
-        {
+                .map_err(|e| format!("failed to spawn `chpasswd -e`: {e}"))?;
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = writeln!(stdin, "{username}:{clean_hash}");
+                writeln!(stdin, "{username}:{clean_hash}")
+                    .map_err(|e| format!("failed writing password hash to chpasswd: {e}"))?;
             }
-            let _ = child.wait();
+            let out = child
+                .wait_with_output()
+                .map_err(|e| format!("failed waiting on chpasswd: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "chpasswd -e failed for `{username}` (status {}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
         }
     } else {
-        let _ = fs::create_dir_all(paths.root_path(&format!("/home/{username}")));
+        fs::create_dir_all(paths.root_path(&format!("/home/{username}")))
+            .map_err(|e| format!("create sandbox home dir: {e}"))?;
         let passwd_p = paths.root_path("/etc/passwd");
         let mut passwd = fs::read_to_string(&passwd_p).unwrap_or_default();
         if !passwd
@@ -422,7 +541,32 @@ fn seed_user_account(paths: &AgentPaths, username: &str, display_name: &str, pw_
             passwd.push_str(&format!(
                 "{username}:x:1000:1000:{display_name}:/home/{username}:/bin/bash\n"
             ));
-            let _ = write_file_mode(&passwd_p, passwd.as_bytes(), 0o644);
+            write_file_mode(&passwd_p, passwd.as_bytes(), 0o644)
+                .map_err(|e| format!("write sandbox /etc/passwd: {e}"))?;
+        }
+        // Mirror real-system admin-group lookup in sandbox mode so tests verify `/usr/lib/group`.
+        for grp in ["wheel", "sudo"] {
+            if group_exists(&paths.root_prefix, grp) {
+                let etc_group = paths.root_path("/etc/group");
+                let mut lines: Vec<String> = fs::read_to_string(&etc_group)
+                    .unwrap_or_default()
+                    .lines()
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let prefix = format!("{grp}:");
+                if let Some(existing) = lines.iter_mut().find(|l| l.starts_with(&prefix)) {
+                    let members = existing.rsplit(':').next().unwrap_or("");
+                    if !members.split(',').any(|m| m == username) {
+                        if !members.is_empty() {
+                            existing.push(',');
+                        }
+                        existing.push_str(username);
+                    }
+                } else {
+                    lines.push(format!("{grp}:x:10:{username}"));
+                }
+                let _ = write_file_mode(&etc_group, (lines.join("\n") + "\n").as_bytes(), 0o644);
+            }
         }
         if !clean_hash.is_empty() {
             let shadow_p = paths.root_path("/etc/shadow");
@@ -433,14 +577,17 @@ fn seed_user_account(paths: &AgentPaths, username: &str, display_name: &str, pw_
                 .map(ToOwned::to_owned)
                 .collect();
             lines.push(format!("{username}:{clean_hash}:19700:0:99999:7:::"));
-            let _ = write_file_mode(&shadow_p, (lines.join("\n") + "\n").as_bytes(), 0o600);
+            write_file_mode(&shadow_p, (lines.join("\n") + "\n").as_bytes(), 0o600)
+                .map_err(|e| format!("write sandbox /etc/shadow: {e}"))?;
         }
-        let _ = write_file_mode(
+        write_file_mode(
             &paths.root_path("/etc/sudoers.d/90-goforlinux-togo"),
             format!("{username} ALL=(ALL) ALL\n").as_bytes(),
             0o440,
-        );
+        )
+        .map_err(|e| format!("write sandbox sudoers drop-in: {e}"))?;
     }
+    Ok(())
 }
 
 fn seed_system_identity(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
@@ -543,7 +690,7 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     // so slow USB bridges never falsely report missing `GFLSEED`.
     let mut seed_dev: Option<PathBuf> = None;
     let mut verified_disk: Option<(String, u32)> = None;
-    let mut mounted_seed = false;
+    let mut seed_mount_guard: Option<SeedMountGuard> = None;
 
     let seed_mp: PathBuf = if let Some(ov) = seed_dir_override {
         ov.to_path_buf()
@@ -592,21 +739,18 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
             &[],
         );
         if !ok {
+            let _ = fs::remove_dir(&mp);
             return Err(format!(
                 "failed to mount verified GFLSEED `{}`",
                 dev.display()
             ));
         }
-        mounted_seed = true;
+        seed_mount_guard = Some(SeedMountGuard::new(mp.clone()));
         mp
     };
 
     let togo_dir = seed_mp.join("gfl/togo");
     if !togo_dir.is_dir() {
-        if mounted_seed {
-            let _ = Command::new("umount").arg(&seed_mp).status();
-            let _ = fs::remove_dir(&seed_mp);
-        }
         return Err(format!(
             "mounted GFLSEED lacks `gfl/togo` directory at {}",
             togo_dir.display()
@@ -688,8 +832,8 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         let _ = write_file_mode(&app_dir.join("goforlinux-receipt.desktop"), &desk, 0o644);
     }
 
-    // Seed user account + password hash + system identity + Wi-Fi + SSH + gaming/dev offline tweaks.
-    seed_user_account(paths, &meta.username, &meta.display_name, &pw_hash);
+    // Seed user account + password hash (MUST succeed before wiping GFLSEED or marking done!).
+    seed_user_account(paths, &meta.username, &meta.display_name, &pw_hash)?;
     seed_system_identity(paths, &meta);
 
     if let Ok(wifi_bytes) = fs::read(togo_dir.join("goforlinux-wifi.nmconnection")) {
@@ -761,13 +905,9 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         b"GoForLinux To-Go seeded\n",
     );
 
-    if mounted_seed {
+    if let Some(mut guard) = seed_mount_guard {
         // P0 Fix: Check `umount` return status BEFORE wiping the block device!
-        let umount_ok = Command::new("umount")
-            .arg(&seed_mp)
-            .status()
-            .is_ok_and(|s| s.success());
-        let _ = fs::remove_dir(&seed_mp);
+        let umount_ok = guard.unmount_explicit();
         if umount_ok {
             if let Some(ref dev) = seed_dev {
                 paths.log(&format!(
@@ -775,15 +915,19 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
                     dev.display()
                 ));
                 let discarded = command_exists("blkdiscard")
-                    && run_logged(paths, "blkdiscard", &["-f", &dev.to_string_lossy()], &[]);
-                if !discarded && let Ok(mut f) = OpenOptions::new().write(true).open(dev) {
-                    let zeros = vec![0u8; 1024 * 1024];
-                    for _ in 0..128 {
-                        if f.write_all(&zeros).is_err() {
-                            break;
+                    && run_logged(paths, "blkdiscard", &["-f", &dev.to_string_lossy()], &[])
+                    && verify_device_sectors_zeroed(dev);
+                if !discarded {
+                    paths.log("blkdiscard unavailable or USB bridge did not zero sectors; falling back to 128 MiB explicit zero-overwrite");
+                    if let Ok(mut f) = OpenOptions::new().write(true).open(dev) {
+                        let zeros = vec![0u8; 1024 * 1024];
+                        for _ in 0..128 {
+                            if f.write_all(&zeros).is_err() {
+                                break;
+                            }
                         }
+                        let _ = f.sync_all();
                     }
-                    let _ = f.sync_all();
                 }
                 // P0 Fix: Delete the wiped P3 GPT entry via `sfdisk --delete` so Windows never
                 // pops "You need to format the disk in drive X:" when the SSD is plugged in later!

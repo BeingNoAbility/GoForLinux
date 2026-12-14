@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use plist::{Dictionary, Value as PlistValue};
 
-use crate::{PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
+use crate::{DiskVolumeInfo, PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
 
 #[cfg(target_os = "macos")]
 use crate::{
@@ -295,6 +295,56 @@ pub fn evaluate_macos_disks_from_plists(
         })
         .unwrap_or_else(|| parsed_disk_dicts.keys().cloned().collect());
 
+    let mut volumes_by_whole: BTreeMap<String, Vec<DiskVolumeInfo>> = BTreeMap::new();
+    if let Some(entries) = dict_array(list_dict, "AllDisksAndPartitions") {
+        for entry in entries {
+            let Some(ed) = entry.as_dictionary() else {
+                continue;
+            };
+            let Some(dev_id) = dict_str(ed, "DeviceIdentifier") else {
+                continue;
+            };
+            let Some(whole) = macos_whole_disk_name(dev_id) else {
+                continue;
+            };
+            let mut push_part = |pd: &Dictionary| {
+                if let Some(mp) = dict_str(pd, "MountPoint").filter(|s| !s.is_empty()) {
+                    let label = dict_str(pd, "VolumeName")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let fs_type = dict_str(pd, "Content")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    volumes_by_whole
+                        .entry(whole.clone())
+                        .or_default()
+                        .push(DiskVolumeInfo {
+                            mount_point: mp.to_string(),
+                            label,
+                            fs_type,
+                        });
+                }
+            };
+            push_part(ed);
+            if let Some(parts) = dict_array(ed, "Partitions") {
+                for p in parts {
+                    if let Some(pd) = p.as_dictionary() {
+                        push_part(pd);
+                    }
+                }
+            }
+            if let Some(vols) = dict_array(ed, "APFSVolumes") {
+                for v in vols {
+                    if let Some(vd) = v.as_dictionary() {
+                        push_part(vd);
+                    }
+                }
+            }
+        }
+    }
+
     let mut candidates = Vec::new();
     for bsd in whole_names {
         let Some(disk_num) = parse_macos_whole_disk_number(&bsd) else {
@@ -379,6 +429,7 @@ pub fn evaluate_macos_disks_from_plists(
             removable,
             is_system_disk,
             is_ssd_like,
+            volumes: volumes_by_whole.remove(&bsd).unwrap_or_default(),
         });
     }
 
@@ -652,8 +703,36 @@ impl DiskService for MacOsDiskService {
             Err(e) => return Err(PlatformError::Io(e)),
         };
 
-        // Post-O_EXCL TOCTOU re-verification: confirm the device held under `O_EXCL` still matches
-        // our safety, size, serial, and logical sector invariants!
+        // Post-O_EXCL TOCTOU re-verification: query real block size & total size directly from
+        // the opened fd via Darwin `DKIOCGETBLOCKSIZE` / `DKIOCGETBLOCKCOUNT`, and confirm live
+        // plist invariants still match.
+        {
+            use std::os::fd::AsRawFd;
+            const DKIOCGETBLOCKSIZE: libc::c_ulong = 0x4004_6418;
+            const DKIOCGETBLOCKCOUNT: libc::c_ulong = 0x4008_6419;
+            let mut fd_blk_size: u32 = 0;
+            let mut fd_blk_count: u64 = 0;
+            if unsafe { libc::ioctl(file.as_raw_fd(), DKIOCGETBLOCKSIZE, &raw mut fd_blk_size) }
+                == 0
+                && unsafe {
+                    libc::ioctl(file.as_raw_fd(), DKIOCGETBLOCKCOUNT, &raw mut fd_blk_count)
+                } == 0
+                && fd_blk_size > 0
+                && fd_blk_count > 0
+            {
+                crate::mapping::ensure_512b_logical_sector(&block_dev_path, fd_blk_size as usize)?;
+                let fd_total = u64::from(fd_blk_size).saturating_mul(fd_blk_count);
+                if pinned_size > 0 && fd_total != pinned_size {
+                    return Err(PlatformError::UnsafeDisk {
+                        disk_id: block_dev_path.clone(),
+                        reason: format!(
+                            "opened macOS raw fd size changed ({pinned_size} -> {fd_total} bytes)"
+                        ),
+                    });
+                }
+            }
+        }
+
         let (post_disks, post_infos) = Self::probe_live_usb_disks(allow_fixed_usb)?;
         let post_found = post_disks
             .iter()
@@ -683,6 +762,85 @@ impl DiskService for MacOsDiskService {
             sector_align,
             file,
             true,
+            true,
+        ))
+    }
+
+    fn open_raw_usb_readonly(
+        &self,
+        disk_id: &str,
+        allow_fixed_usb: bool,
+        expected_size: Option<u64>,
+        expected_serial: Option<&str>,
+    ) -> Result<RawUsbDevice, PlatformError> {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+
+        let (safe_disks, infos) = Self::probe_live_usb_disks(allow_fixed_usb)?;
+        let found = safe_disks
+            .iter()
+            .find(|d| disk_ids_match(&d.disk_id, disk_id))
+            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+
+        check_disk_safety(found, allow_fixed_usb)?;
+        verify_disk_identity(found, expected_size, expected_serial)?;
+
+        let bsd = macos_whole_disk_name(&found.disk_id)
+            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+        let dev_block_size = infos
+            .get(&bsd)
+            .and_then(|xml| parse_plist_xml(xml).ok())
+            .and_then(|v| {
+                v.as_dictionary()
+                    .and_then(|d| dict_u64(d, "DeviceBlockSize"))
+            })
+            .unwrap_or(0) as usize;
+        crate::mapping::ensure_512b_logical_sector(&found.disk_id, dev_block_size)?;
+
+        let block_dev_path = format!("/dev/{bsd}");
+        let raw_char_path = format!("/dev/r{bsd}");
+        let open_ro = |p: &str| -> std::io::Result<std::fs::File> {
+            let c_p = CString::new(p.as_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid device path")
+            })?;
+            let fd = unsafe {
+                libc::open(
+                    c_p.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let fmt = st.st_mode & libc::S_IFMT;
+            if fmt != libc::S_IFCHR && fmt != libc::S_IFBLK {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "opened macOS raw disk descriptor is neither a character nor block device",
+                ));
+            }
+            Ok(file)
+        };
+        let file = match open_ro(&raw_char_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => open_ro(&block_dev_path)?,
+            Err(e) => return Err(PlatformError::Io(e)),
+        };
+
+        let sector_align = crate::mapping::clamp_sector_alignment(dev_block_size);
+        Ok(RawUsbDevice::new_unix(
+            found.disk_id.clone(),
+            found.disk_number,
+            found.size_bytes,
+            sector_align,
+            file,
+            true,
+            false,
         ))
     }
 

@@ -27,6 +27,8 @@ pub const MAX_WIN_FAT32_PART_BYTES: u64 = 32_000 * 1024 * 1024;
 pub enum EngineError {
     #[error("{0}")]
     Msg(String),
+    #[error("operation cancelled by user")]
+    Cancelled,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -45,6 +47,19 @@ pub enum EngineError {
     Platform(#[from] gfl_platform::PlatformError),
     #[error(transparent)]
     Validation(#[from] gfl_schema::ValidationError),
+}
+
+impl EngineError {
+    /// Returns `true` if this error originated from a cooperative user cancellation across any
+    /// underlying crate (`gfl-engine`, `gfl-download`, or `gfl-usb`).
+    pub fn is_cancelled(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled
+                | Self::Download(gfl_download::DownloadError::Cancelled)
+                | Self::Usb(gfl_usb::UsbError::Cancelled)
+        )
+    }
 }
 
 /// Default per-user cache root directory (`%LOCALAPPDATA%/GoForLinux` on Windows,

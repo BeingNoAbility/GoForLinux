@@ -17,7 +17,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -33,7 +34,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
@@ -44,8 +45,9 @@ use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, 
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::elevate::protocol::{
-    AuthenticatedStreamRequest, HelperEnvelope, MAX_CLIENT_HELLO_BYTES, MAX_FLASH_REQUEST_BYTES,
-    MAX_STREAM_LINE_BYTES, ValidatedStreamEvent, parse_validated_stream_line, quote_windows_arg,
+    AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, MAX_CLIENT_HELLO_BYTES,
+    MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
+    parse_validated_stream_line, quote_windows_arg, verify_cancel_control_line,
     verify_client_hello_line,
 };
 
@@ -192,6 +194,66 @@ pub fn open_pipe_client_duplex_anonymous(pipe_path: &Path) -> std::io::Result<st
     opts.read(true).write(true);
     opts.security_qos_flags(0);
     opts.open(pipe_path)
+}
+
+/// Non-blocking check used inside the elevated High-IL helper to detect either an explicit
+/// `{"cmd":"cancel","token":"..."}` control frame or a broken/disconnected parent pipe.
+pub fn poll_pipe_cancelled_or_broken(file: &std::fs::File, expected_token: &str) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    let h = file.as_raw_handle() as HANDLE;
+    let mut peek_buf = [0u8; 256];
+    let mut bytes_read = 0u32;
+    let mut total_avail = 0u32;
+    let mut bytes_left = 0u32;
+    let ok = unsafe {
+        PeekNamedPipe(
+            h,
+            peek_buf.as_mut_ptr().cast(),
+            peek_buf.len() as u32,
+            &raw mut bytes_read,
+            &raw mut total_avail,
+            &raw mut bytes_left,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED;
+    }
+    if bytes_read > 0
+        && let Ok(text) = std::str::from_utf8(&peek_buf[..bytes_read as usize])
+    {
+        for line in text.lines() {
+            if verify_cancel_control_line(line, expected_token) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn send_win_cancel_and_disconnect(h: HANDLE, token: &str) {
+    if let Ok(mut bytes) = serde_json::to_vec(&HelperControlCmd::Cancel {
+        token: token.to_string(),
+    }) {
+        bytes.push(b'\n');
+        let mut wrote = 0u32;
+        let _ = unsafe {
+            WriteFile(
+                h,
+                bytes.as_ptr().cast(),
+                bytes.len() as u32,
+                &raw mut wrote,
+                std::ptr::null_mut(),
+            )
+        };
+        let _ = unsafe { FlushFileBuffers(h) };
+        // Give the helper's 80ms `PeekNamedPipe` poller a brief window to observe the explicit
+        // cancel control frame before tearing down the pipe (which also triggers `ERROR_BROKEN_PIPE`).
+        std::thread::sleep(Duration::from_millis(120));
+    }
+    unsafe {
+        DisconnectNamedPipe(h);
+    }
 }
 
 struct SendPipeHandle(isize);
@@ -708,6 +770,11 @@ where
             line_buf.extend_from_slice(slice);
         }
 
+        if aborted_thread.load(Ordering::SeqCst) {
+            send_win_cancel_and_disconnect(h, &auth_token_thread);
+            return Ok(None);
+        }
+
         if done_outcome.is_none() && !line_buf.is_empty() {
             let line_str = std::str::from_utf8(&line_buf)
                 .map_err(|_| "Elevated helper emitted non-UTF-8 stream line".to_string())?;
@@ -791,28 +858,67 @@ where
     }
 
     let mut exit_code = 0u32;
-    if !sei.hProcess.is_null() {
-        if timed_out || cancelled {
-            aborted.store(true, Ordering::SeqCst);
-            unsafe {
-                TerminateProcess(sei.hProcess, 1);
-                CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
-            }
-            let _ = unsafe { WaitForSingleObject(sei.hProcess, 5_000) };
-        } else {
-            let rem_ms = deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis()
-                .min(10_000) as u32;
-            let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, rem_ms) };
+    if timed_out || cancelled {
+        // Signal `io_worker` to stop `ReadFile`, transmit `{"cmd":"cancel"}`, disconnect the pipe,
+        // and close the server handle FIRST so the High-IL helper detects cancel/EOF and exits
+        // cleanly without depending on cross-IL `TerminateProcess` (which UIPI blocks!).
+        aborted.store(true, Ordering::SeqCst);
+        unsafe {
+            CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+        }
+        let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+        let _ = io_worker.join();
+        drop(send_pipe);
+
+        if !sei.hProcess.is_null() {
+            let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, 5_000) };
             if wait_rc != WAIT_OBJECT_0 {
-                timed_out = true;
-                aborted.store(true, Ordering::SeqCst);
                 unsafe {
                     TerminateProcess(sei.hProcess, 1);
-                    CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+                }
+                let _ = unsafe { WaitForSingleObject(sei.hProcess, 1_000) };
+            }
+            unsafe {
+                GetExitCodeProcess(sei.hProcess, &raw mut exit_code);
+                CloseHandle(sei.hProcess);
+            }
+        }
+        while let Ok(wp) = prog_rx.try_recv() {
+            on_progress(wp);
+        }
+        drop(tok_guard);
+        if cancelled {
+            return Err("Build cancelled.".into());
+        }
+        return Err("Elevated USB flash helper timed out after 30 minutes.".into());
+    }
+
+    if !sei.hProcess.is_null() {
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(10_000) as u32;
+        let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, rem_ms) };
+        if wait_rc != WAIT_OBJECT_0 {
+            aborted.store(true, Ordering::SeqCst);
+            unsafe {
+                CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+            }
+            let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+            let _ = io_worker.join();
+            drop(send_pipe);
+            let wait_grace = unsafe { WaitForSingleObject(sei.hProcess, 5_000) };
+            if wait_grace != WAIT_OBJECT_0 {
+                unsafe {
+                    TerminateProcess(sei.hProcess, 1);
                 }
             }
+            unsafe {
+                GetExitCodeProcess(sei.hProcess, &raw mut exit_code);
+                CloseHandle(sei.hProcess);
+            }
+            drop(tok_guard);
+            return Err("Elevated USB flash helper timed out after 30 minutes.".into());
         }
         unsafe {
             GetExitCodeProcess(sei.hProcess, &raw mut exit_code);
@@ -835,13 +941,6 @@ where
         .map_err(|_| "Elevated helper duplex pipe worker panicked".to_string())??;
     drop(send_pipe);
     drop(tok_guard);
-
-    if cancelled {
-        return Err("Build cancelled.".into());
-    }
-    if timed_out {
-        return Err("Elevated USB flash helper timed out after 30 minutes.".into());
-    }
 
     match done_outcome {
         Some(Ok(outcome)) => {

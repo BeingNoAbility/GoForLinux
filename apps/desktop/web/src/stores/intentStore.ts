@@ -106,6 +106,9 @@ export function defaultOutputPathsForDistro(
 }
 
 function deriveUsername(displayName: string): string {
+  if (!displayName.trim()) {
+    return "";
+  }
   const ascii = displayName
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "")
@@ -225,6 +228,7 @@ export interface IntentState {
   preservedAppsNotice: string[];
 
   output: OutputConfig;
+  targetPcScope: "this_pc" | "other_pc";
   outputPaths: Record<FileOutputMode, string>;
   outputPathsTouched: Record<FileOutputMode, boolean>;
   ventoyImagePath: string | null;
@@ -232,6 +236,7 @@ export interface IntentState {
   replaceVentoyTemplates: boolean;
 
   activeRecipeBanner: ActiveRecipeBanner | null;
+  recipeToast: string | null;
   touchedFields: Record<string, boolean>;
   submitAttempted: boolean;
   backendErrors: Record<string, string>;
@@ -266,11 +271,13 @@ export interface IntentState {
   ) => void;
   clearAllSelectedApps: () => void;
   setOutput: (patch: Partial<OutputConfig>) => void;
+  setTargetPcScope: (scope: "this_pc" | "other_pc") => void;
   setOutputPath: (p: string) => void;
   setVentoyImagePath: (p: string | null) => void;
   setCopyIsoToVentoy: (v: boolean) => void;
   setReplaceVentoyTemplates: (v: boolean) => void;
   dismissRecipeBanner: () => void;
+  setRecipeToast: (msg: string | null) => void;
   markFieldTouched: (field: string) => void;
   markSubmitAttempted: () => void;
   setBackendErrors: (errors: Record<string, string>) => void;
@@ -288,7 +295,7 @@ export interface IntentState {
   ) => Promise<RecipeExportResponse>;
   importRecipeFromInput: (rawInput: string) => Promise<GflRecipe>;
   resetSavedPreferences: () => void;
-  syncUsbTargetSelection: (disks: { disk_id: string }[]) => void;
+  syncUsbTargetSelection: (disks: { disk_id: string; removable?: boolean }[]) => void;
   syncVentoyTargetDefaults: (
     firstTarget: { root_path: string; matching_isos: string[] } | undefined,
   ) => void;
@@ -306,11 +313,11 @@ export const useIntentStore = create<IntentState>((set, get) => ({
   safetyMode: "interactive_storage",
   includeLiveEntry: INITIAL_SAVED?.includeLiveEntry ?? true,
 
-  displayName: INITIAL_SAVED?.displayName ?? "Alex Morgan",
-  username: INITIAL_SAVED?.username ?? "alex",
+  displayName: INITIAL_SAVED?.displayName ?? "",
+  username: INITIAL_SAVED?.username ?? "",
   usernameTouched: INITIAL_SAVED?.usernameTouched ?? false,
   plainPassword: "",
-  hostname: INITIAL_SAVED?.hostname ?? "alex-pc",
+  hostname: INITIAL_SAVED?.hostname ?? "",
   hostnameTouched: INITIAL_SAVED?.hostnameTouched ?? false,
   preferredAutoLogin: INITIAL_SAVED?.preferredAutoLogin ?? true,
   sshKeysInput: "",
@@ -356,6 +363,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     target_disk_id: null,
     bundle_offline_packages: INITIAL_SAVED?.bundleOfflinePackages ?? true,
   },
+  targetPcScope: "this_pc",
   outputPaths: defaultOutputPathsForDistro(INITIAL_DISTRO),
   outputPathsTouched: {
     virtual_usb_image: false,
@@ -367,6 +375,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
   replaceVentoyTemplates: false,
 
   activeRecipeBanner: null,
+  recipeToast: null,
   touchedFields: {},
   submitAttempted: false,
   backendErrors: {},
@@ -411,6 +420,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     set({
       distroTouched: true,
       distroId: id,
+      ...(distroChanged ? { activeRecipeBanner: null } : {}),
       ventoyImagePath: null,
       outputPaths: {
         virtual_usb_image: prev.outputPathsTouched.virtual_usb_image
@@ -461,7 +471,9 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       displayName,
       backendErrors: nextErrors,
       ...(prev.usernameTouched ? {} : { username: derived }),
-      ...(prev.hostnameTouched ? {} : { hostname: `${derived}-pc` }),
+      ...(prev.hostnameTouched
+        ? {}
+        : { hostname: derived ? `${derived}-pc` : "" }),
     });
   },
 
@@ -774,18 +786,24 @@ export const useIntentStore = create<IntentState>((set, get) => ({
         .refreshVentoyTargets(prev.distroId, null)
         .then((targets) => get().syncVentoyTargetDefaults(targets[0]));
     }
+    // Safety invariant: NEVER silently enable `includeFixedUsb` when switching to `linux_to_go`!
+    // Conversely, switching back from `linux_to_go` to standard installer USB auto-relocks fixed drives.
     if (
-      patch.mode === "linux_to_go" &&
-      !useHardwareStore.getState().includeFixedUsb &&
+      modeChanged &&
+      prev.output.mode === "linux_to_go" &&
+      patch.mode !== "linux_to_go" &&
+      useHardwareStore.getState().includeFixedUsb &&
       isTauri
     ) {
-      useHardwareStore.getState().setIncludeFixedUsbFlag(true);
+      useHardwareStore.getState().setIncludeFixedUsbFlag(false);
       void useHardwareStore
         .getState()
-        .refreshUsbDisks(true)
+        .refreshUsbDisks(false)
         .then((disks) => get().syncUsbTargetSelection(disks));
     }
   },
+
+  setTargetPcScope: (targetPcScope) => set({ targetPcScope }),
 
   setOutputPath: (p) => {
     if (isAnyBusy()) return;
@@ -816,6 +834,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
   },
 
   dismissRecipeBanner: () => set({ activeRecipeBanner: null }),
+  setRecipeToast: (recipeToast) => set({ recipeToast }),
 
   markFieldTouched: (field) =>
     set((prev) =>
@@ -832,8 +851,13 @@ export const useIntentStore = create<IntentState>((set, get) => ({
         (d) => d.disk_id === prev.output.target_disk_id,
       );
       if (stillExists) return prev;
+      // Safety invariant: NEVER auto-select a fixed (non-removable) external disk as default!
+      const firstRemovable = disks.find((d) => d.removable !== false);
       return {
-        output: { ...prev.output, target_disk_id: disks[0]?.disk_id ?? null },
+        output: {
+          ...prev.output,
+          target_disk_id: firstRemovable?.disk_id ?? null,
+        },
       };
     }),
 
@@ -1079,12 +1103,14 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       safetyMode: "interactive_storage",
       includeLiveEntry: true,
       output: { ...prev.output, bundle_offline_packages: true },
-      displayName: "Alex Morgan",
-      username: "alex",
+      displayName: "",
+      username: "",
       usernameTouched: false,
       plainPassword: "",
-      hostname: "alex-pc",
+      hostname: "",
       hostnameTouched: false,
+      targetPcScope: "this_pc",
+      recipeToast: null,
       preferredAutoLogin: true,
       sshKeysInput: "",
       enableSshServer: false,

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   BadgeCheck,
   Boxes,
@@ -35,6 +35,10 @@ import {
   useIntentConfig,
 } from "../state/wizardStore";
 import type { FlathubAppCard } from "../types/gfl";
+import { Button } from "./ui/Button";
+import { TextInput } from "./ui/Field";
+import { announceStatus } from "./ui/LiveRegion";
+import { Tabs } from "./ui/Tabs";
 
 interface UnifiedCatalogEntry {
   key: string;
@@ -80,8 +84,8 @@ function AppIconBadge({
         alt={name}
         loading="lazy"
         onError={() => setImgFailed(true)}
-        className={`w-8 h-8 rounded-md bg-surface-3 p-0.5 shrink-0 object-contain border ${
-          selected ? "border-emerald-500/40" : "border-white/[0.08]"
+        className={`w-8 h-8 rounded-md bg-surface-well p-0.5 shrink-0 object-contain border ${
+          selected ? "border-emerald-400/50" : "border-border-subtle"
         }`}
       />
     );
@@ -92,8 +96,8 @@ function AppIconBadge({
       aria-hidden="true"
       className={`w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-mono font-semibold shrink-0 border ${
         selected
-          ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
-          : "bg-surface-3 border-white/[0.08] text-zinc-300"
+          ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300"
+          : "bg-surface-well border-border-subtle text-fg-secondary"
       }`}
     >
       {monogram}
@@ -130,6 +134,8 @@ export function PanelApps() {
   } = useDiagnostics();
 
   const [queueOpen, setQueueOpen] = useState(false);
+  // Hide DEB/RPM/Flatpak format noise by default for novices; power users can toggle it on.
+  const [showPkgFormats, setShowPkgFormats] = useState(false);
 
   const region = localization.region_profile;
   const currentDistro = useMemo(
@@ -226,10 +232,8 @@ export function PanelApps() {
       }
     }
 
-    // Merge live Flathub search results first (they carry live `icon_url`s when online)
     const candidateFlatpaks: FlathubAppCard[] = [...flathubResults];
 
-    // Ensure all seeded preset Flatpaks (relevant to current region or already selected) appear in category browsing
     for (const seed of Object.values(PRESET_FLATPAK_SEEDS)) {
       if (
         seed.cnScoped &&
@@ -310,6 +314,19 @@ export function PanelApps() {
     uiLang,
   ]);
 
+  useEffect(() => {
+    if (!flathubQuery.trim()) return;
+    announceStatus(
+      `${t.v05.apps.searchResultCountPrefix} ${unifiedEntries.length} ${t.v05.apps.searchResultCountSuffix}`,
+      "polite",
+    );
+  }, [
+    flathubQuery,
+    t.v05.apps.searchResultCountPrefix,
+    t.v05.apps.searchResultCountSuffix,
+    unifiedEntries.length,
+  ]);
+
   return (
     <fieldset
       disabled={isBusy}
@@ -318,36 +335,39 @@ export function PanelApps() {
       {/* Header + Compact Selected App Queue Drawer */}
       <div className="space-y-3">
         <div>
-          <h1 className="text-[16px] font-semibold text-zinc-100 tracking-tight">
+          <h1 className="text-[17px] font-semibold text-fg-primary tracking-tight">
             {t.step3.title}
           </h1>
-          <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+          <p className="text-xs text-fg-muted mt-1 leading-relaxed">
             {t.step3.subtitle}
           </p>
         </div>
 
-        <div className="rounded-lg bg-surface-2 border border-white/[0.08] px-3.5 py-2.5 space-y-2.5">
+        <div className="rounded-lg bg-surface-2 border border-border-subtle px-3.5 py-2.5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs">
-              <span className="font-semibold text-zinc-200">
+              <span className="font-semibold text-fg-primary">
                 {t.step3.selectedTitle}
               </span>
               <span
                 className={`font-mono tabular-nums px-1.5 py-0.5 rounded text-[11px] ${
                   selectedAppCount > 0
-                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
-                    : "bg-surface-3 text-zinc-400"
+                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                    : "bg-surface-well text-fg-muted"
                 }`}
               >
                 {selectedAppCount}
               </span>
               {selectedAppCount > 0 ? (
-                <span className="text-zinc-400 hidden sm:inline">
-                  ({t.bundleExtras.sourceNative} {software.curated_ids.length} ·{" "}
-                  {t.bundleExtras.sourceFlatpak} {software.flatpak_ids.length})
-                </span>
+                showPkgFormats && (
+                  <span className="text-fg-muted hidden @md:inline">
+                    ({t.bundleExtras.sourceNative} {software.curated_ids.length}{" "}
+                    · {t.bundleExtras.sourceFlatpak}{" "}
+                    {software.flatpak_ids.length})
+                  </span>
+                )
               ) : (
-                <span className="text-zinc-500">{t.step3.noAppsSelected}</span>
+                <span className="text-fg-muted">{t.step3.noAppsSelected}</span>
               )}
             </div>
 
@@ -356,7 +376,8 @@ export function PanelApps() {
                 <button
                   type="button"
                   onClick={() => setQueueOpen((v) => !v)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                  aria-expanded={queueOpen}
+                  className="gfl-touch-target inline-flex items-center gap-1 text-xs font-medium text-emerald-300 hover:text-emerald-200 cursor-pointer select-none"
                 >
                   <span>
                     {queueOpen
@@ -369,29 +390,29 @@ export function PanelApps() {
                     <ChevronDown className="w-3.5 h-3.5" />
                   )}
                 </button>
-                <button
-                  type="button"
+                <Button
+                  variant="secondary"
+                  size="sm"
                   onClick={clearAllSelectedApps}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-surface-3 hover:bg-surface-hover border border-white/[0.07] text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+                  leftIcon={<Trash2 className="w-3 h-3" />}
                 >
-                  <Trash2 className="w-3 h-3" />
-                  <span>{t.bundleExtras.clearAll}</span>
-                </button>
+                  {t.bundleExtras.clearAll}
+                </Button>
               </div>
             )}
           </div>
 
           {queueOpen && selectedAppCount > 0 && (
-            <div className="pt-2 border-t border-white/[0.06] flex flex-wrap gap-1.5">
+            <div className="pt-2 border-t border-border-subtle flex flex-wrap gap-1.5">
               {software.curated_ids.map((id) => (
                 <button
                   key={`sel-cur-${id}`}
                   type="button"
                   onClick={() => toggleCuratedApp(id)}
-                  className="min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.09] hover:bg-emerald-500/15 border border-emerald-500/35 text-xs text-zinc-100 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  className="gfl-touch-target min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.1] hover:bg-emerald-500/20 border border-emerald-500/35 text-xs text-fg-primary inline-flex items-center gap-1.5 transition cursor-pointer select-none"
                 >
                   <span>{getMemberLabel("curated", id)}</span>
-                  <X className="w-3 h-3 text-zinc-400 hover:text-zinc-100" />
+                  <X className="w-3 h-3 text-fg-muted hover:text-fg-primary" />
                 </button>
               ))}
               {software.flatpak_ids.map((id) => (
@@ -399,10 +420,10 @@ export function PanelApps() {
                   key={`sel-fp-${id}`}
                   type="button"
                   onClick={() => toggleFlatpakApp(id)}
-                  className="min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.09] hover:bg-emerald-500/15 border border-emerald-500/35 text-xs text-zinc-100 inline-flex items-center gap-1.5 transition cursor-pointer"
+                  className="gfl-touch-target min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.1] hover:bg-emerald-500/20 border border-emerald-500/35 text-xs text-fg-primary inline-flex items-center gap-1.5 transition cursor-pointer select-none"
                 >
                   <span>{getMemberLabel("flatpak", id)}</span>
-                  <X className="w-3 h-3 text-zinc-400 hover:text-zinc-100" />
+                  <X className="w-3 h-3 text-fg-muted hover:text-fg-primary" />
                 </button>
               ))}
             </div>
@@ -412,12 +433,12 @@ export function PanelApps() {
 
       {/* Transparent, Customizable Tri-State Scenario Bundles */}
       <section className="space-y-2.5">
-        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-zinc-100">
+        <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
           <Boxes className="w-4 h-4 text-emerald-400" />
           <h2>{t.step3.presetsTitle}</h2>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <div className="grid grid-cols-1 @lg:grid-cols-2 gap-3">
           {visiblePresets.map((preset) => {
             const status = presetStatuses[preset.id] ?? {
               presetId: preset.id,
@@ -435,21 +456,18 @@ export function PanelApps() {
                 key={preset.id}
                 className={`rounded-lg p-3.5 border transition flex flex-col justify-between gap-2.5 ${
                   isAll
-                    ? "bg-emerald-500/[0.07] border-emerald-500/50"
+                    ? "bg-emerald-500/[0.08] border-emerald-500/55"
                     : isPartial
-                      ? "bg-surface-2 border-emerald-500/30"
-                      : "bg-surface-2 hover:bg-surface-hover border-white/[0.08]"
+                      ? "bg-surface-2 border-emerald-500/35"
+                      : "bg-surface-2 hover:bg-surface-hover border-border-subtle"
                 }`}
               >
-                {/* Upper Master Bundle Toggle */}
                 <button
                   type="button"
                   role="checkbox"
-                  aria-checked={
-                    isAll ? true : isPartial ? "mixed" : false
-                  }
+                  aria-checked={isAll ? true : isPartial ? "mixed" : false}
                   onClick={() => togglePreset(preset.id)}
-                  className="w-full text-left space-y-1 cursor-pointer"
+                  className="w-full text-left space-y-1 cursor-pointer select-none"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -459,7 +477,7 @@ export function PanelApps() {
                             ? "bg-emerald-500 border-emerald-500 text-zinc-950"
                             : isPartial
                               ? "bg-emerald-500/20 border-emerald-400 text-emerald-300"
-                              : "bg-surface-3 border-zinc-600 text-transparent"
+                              : "bg-surface-well border-border-control text-transparent"
                         }`}
                       >
                         {isAll ? (
@@ -470,7 +488,7 @@ export function PanelApps() {
                           <Check className="w-3 h-3" />
                         )}
                       </span>
-                      <span className="text-[13.5px] font-semibold text-zinc-100 truncate">
+                      <span className="text-[13.5px] font-semibold text-fg-primary truncate">
                         {pickI18n(preset.name_i18n, uiLang, preset.id)}
                       </span>
                     </div>
@@ -478,10 +496,10 @@ export function PanelApps() {
                     <span
                       className={`text-[11px] font-mono tabular-nums px-2 py-0.5 rounded shrink-0 ${
                         isAll
-                          ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
+                          ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                           : isPartial
-                            ? "bg-surface-3 text-emerald-300 border border-emerald-500/25"
-                            : "text-zinc-500"
+                            ? "bg-surface-well text-emerald-300 border border-emerald-500/30"
+                            : "text-fg-muted"
                       }`}
                     >
                       {isAll
@@ -492,13 +510,12 @@ export function PanelApps() {
                     </span>
                   </div>
 
-                  <p className="text-xs text-zinc-400 line-clamp-2 leading-relaxed pl-6">
+                  <p className="text-xs text-fg-muted line-clamp-2 leading-relaxed pl-6">
                     {pickI18n(preset.description_i18n, uiLang, "")}
                   </p>
                 </button>
 
-                {/* Lower Inline Checkable App Chips (Zero Nested Card Box) */}
-                <div className="pt-2.5 border-t border-white/[0.06] space-y-2">
+                <div className="pt-2.5 border-t border-border-subtle space-y-2">
                   <div className="flex flex-wrap gap-1.5">
                     {status.members.map((member) => {
                       const label = getMemberLabel(member.kind, member.id);
@@ -517,19 +534,19 @@ export function PanelApps() {
                           role="checkbox"
                           aria-checked={member.selected}
                           onClick={handleMemberClick}
-                          className={`min-h-7 py-1 px-2.5 rounded text-xs inline-flex items-center gap-1.5 transition cursor-pointer ${
+                          className={`gfl-touch-target min-h-7 py-1 px-2.5 rounded text-xs inline-flex items-center gap-1.5 transition cursor-pointer select-none ${
                             member.selected
-                              ? "bg-surface-3 hover:bg-surface-hover-soft border border-emerald-500/35 text-zinc-100"
+                              ? "bg-surface-well hover:bg-surface-hover-soft border border-emerald-500/40 text-fg-primary"
                               : isPartial
-                                ? "bg-transparent hover:bg-white/[0.04] border border-dashed border-white/[0.14] text-zinc-500 line-through"
-                                : "bg-surface-3/60 hover:bg-surface-3 border border-white/[0.07] text-zinc-400 hover:text-zinc-200"
+                                ? "bg-transparent hover:bg-white/[0.04] border border-dashed border-border-control text-fg-muted line-through"
+                                : "bg-surface-well/70 hover:bg-surface-well border border-border-subtle text-fg-secondary hover:text-fg-primary"
                           }`}
                         >
                           <span
-                            className={`w-3 h-3 rounded-[3px] flex items-center justify-center shrink-0 ${
+                            className={`w-3.5 h-3.5 rounded-[3px] flex items-center justify-center shrink-0 ${
                               member.selected
                                 ? "bg-emerald-500 text-zinc-950"
-                                : "border border-zinc-600 text-transparent"
+                                : "border border-border-control text-transparent"
                             }`}
                           >
                             <Check className="w-2.5 h-2.5 stroke-[3]" />
@@ -540,17 +557,16 @@ export function PanelApps() {
                     })}
                   </div>
 
-                  {/* Explicit Linked System Capability Toggle for Gaming Preset */}
                   {preset.enables_gaming_ready && (
                     <button
                       type="button"
                       role="checkbox"
                       aria-checked={experience.gaming_ready}
                       onClick={() => toggleGamingReadyExplicit()}
-                      className={`w-full px-2.5 py-1.5 rounded border text-xs flex items-center justify-between gap-2 transition cursor-pointer ${
+                      className={`gfl-touch-target w-full px-2.5 py-1.5 rounded border text-xs flex items-center justify-between gap-2 transition cursor-pointer select-none ${
                         experience.gaming_ready
-                          ? "bg-emerald-500/[0.08] border-emerald-500/30 text-emerald-200"
-                          : "bg-surface-3/60 border-dashed border-white/[0.1] text-zinc-400 hover:text-zinc-200"
+                          ? "bg-emerald-500/[0.09] border-emerald-500/35 text-emerald-200"
+                          : "bg-surface-well/70 border-dashed border-border-control text-fg-muted hover:text-fg-primary"
                       }`}
                     >
                       <span className="inline-flex items-center gap-1.5 truncate">
@@ -558,7 +574,7 @@ export function PanelApps() {
                           className={`w-3.5 h-3.5 shrink-0 ${
                             experience.gaming_ready
                               ? "text-emerald-400"
-                              : "text-zinc-500"
+                              : "text-fg-muted"
                           }`}
                         />
                         <span className="truncate">
@@ -569,7 +585,7 @@ export function PanelApps() {
                         className={`w-3.5 h-3.5 rounded-[3px] flex items-center justify-center shrink-0 ${
                           experience.gaming_ready
                             ? "bg-emerald-500 text-zinc-950"
-                            : "border border-zinc-600 text-transparent"
+                            : "border border-border-control text-transparent"
                         }`}
                       >
                         <Check className="w-2.5 h-2.5 stroke-[3]" />
@@ -583,12 +599,12 @@ export function PanelApps() {
         </div>
 
         {preservedAppsNotice.length > 0 && (
-          <div className="rounded-md bg-surface-2 border border-white/[0.1] px-3 py-2 flex items-center justify-between gap-2 text-xs text-zinc-300">
+          <div className="rounded-md bg-surface-2 border border-border-subtle px-3 py-2 flex items-center justify-between gap-2 text-xs text-fg-secondary">
             <span className="inline-flex items-center gap-1.5">
               <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               <span>
                 {t.bundleExtras.preservedNotice}
-                <strong className="text-zinc-100">
+                <strong className="text-fg-primary">
                   {preservedAppsNotice.join(", ")}
                 </strong>
               </span>
@@ -596,7 +612,8 @@ export function PanelApps() {
             <button
               type="button"
               onClick={dismissPreservedAppsNotice}
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-100 cursor-pointer"
+              aria-label={t.recipes.bannerDismiss}
+              className="p-1 rounded text-fg-muted hover:text-fg-primary cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -605,68 +622,75 @@ export function PanelApps() {
       </section>
 
       {/* Unified Categorized Software Library (Native + Flathub) */}
-      <section className="rounded-lg bg-surface-2 border border-white/[0.08] p-4 space-y-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
-            <h2 className="text-[13.5px] font-semibold text-zinc-100">
+            <h2 className="text-[13.5px] font-semibold text-fg-primary">
               {t.bundleExtras.libraryTitle}
             </h2>
-            <p className="text-xs text-zinc-400 mt-0.5">
+            <p className="text-xs text-fg-muted mt-0.5">
               {t.bundleExtras.librarySubtitle}
             </p>
           </div>
-          {flathubSearching && (
-            <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
-              <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" />
-              <span>{t.step3.searching}</span>
-            </span>
-          )}
+          <div className="flex items-center gap-3">
+            {flathubSearching && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
+                <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-emerald-400" />
+                <span>{t.step3.searching}</span>
+              </span>
+            )}
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={showPkgFormats}
+              onClick={() => setShowPkgFormats((v) => !v)}
+              className="gfl-touch-target inline-flex items-center gap-1.5 text-xs text-fg-muted hover:text-fg-primary cursor-pointer select-none"
+            >
+              <span
+                className={`w-3.5 h-3.5 rounded-[3px] flex items-center justify-center border shrink-0 ${
+                  showPkgFormats
+                    ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                    : "bg-surface-well border-border-control text-transparent"
+                }`}
+              >
+                <Check className="w-2.5 h-2.5 stroke-[3]" />
+              </span>
+              <span>{t.v05.apps.showPkgFormats}</span>
+            </button>
+          </div>
         </div>
 
-        {/* Category Filter Tabs + Search Input */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-          <div
-            role="tablist"
-            aria-label={t.bundleExtras.libraryTitle}
-            className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap pb-1 sm:pb-0 sm:flex-wrap sm:overflow-visible"
-          >
-            {CATEGORY_ORDER.map((cat) => {
-              const active = flathubCategory === cat;
-              return (
-                <button
-                  key={cat}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setFlathubCategory(cat)}
-                  className={`h-8 sm:h-7 px-3 sm:px-2.5 rounded-md text-xs font-medium transition cursor-pointer shrink-0 ${
-                    active
-                      ? "bg-emerald-500 text-zinc-950 font-semibold"
-                      : "bg-surface-3 hover:bg-surface-hover-soft text-zinc-400 hover:text-zinc-200 border border-white/[0.06]"
-                  }`}
-                >
-                  {t.bundleExtras.categories[cat]}
-                </button>
-              );
-            })}
+        {/* Accessible Radix Category Tabs + Search Input */}
+        <div className="flex flex-col @lg:flex-row @lg:items-center justify-between gap-2.5">
+          <div className="overflow-x-auto pb-1 @lg:pb-0">
+            <Tabs
+              value={flathubCategory}
+              onValueChange={(v) => setFlathubCategory(v as UnifiedAppCategory)}
+              ariaLabel={t.bundleExtras.libraryTitle}
+              listClassName="flex-nowrap whitespace-nowrap"
+              items={CATEGORY_ORDER.map((cat) => ({
+                value: cat,
+                label: t.bundleExtras.categories[cat],
+              }))}
+            />
           </div>
 
-          <div className="relative sm:w-64 shrink-0">
-            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <input
+          <div className="relative @lg:w-64 shrink-0">
+            <Search className="w-3.5 h-3.5 text-fg-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <TextInput
               type="text"
               aria-label={t.step3.searchPlaceholder}
               value={flathubQuery}
               onChange={(e) => setFlathubQuery(e.target.value)}
               placeholder={t.step3.searchPlaceholder}
-              className="w-full h-8 rounded-md bg-surface-3 border border-white/[0.1] pl-8 pr-7 text-xs text-zinc-100 select-text"
+              className="pl-8 pr-8 text-xs"
             />
             {flathubQuery && (
               <button
                 type="button"
                 onClick={() => setFlathubQuery("")}
-                aria-label="Clear search"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                aria-label={t.v05.apps.clearSearchLabel}
+                className="gfl-touch-target absolute right-1.5 top-1/2 -translate-y-1/2 p-1 text-fg-muted hover:text-fg-primary cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -675,7 +699,7 @@ export function PanelApps() {
         </div>
 
         {unifiedEntries.some((e) => e.id === "com.valvesoftware.Steam") && (
-          <div className="rounded-md bg-emerald-500/[0.07] border border-emerald-500/30 px-3 py-2 flex items-start gap-2 text-xs text-emerald-100 leading-relaxed">
+          <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-3 py-2 flex items-start gap-2 text-xs text-emerald-100 leading-relaxed">
             <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
             <span>{t.bundleExtras.nativeSteamTip}</span>
           </div>
@@ -683,21 +707,21 @@ export function PanelApps() {
 
         {/* Unified App Cards Grid or Clear Empty State */}
         {unifiedEntries.length === 0 ? (
-          <div className="rounded-md bg-surface-3 border border-white/[0.07] px-4 py-8 text-center space-y-2.5">
-            <p className="text-xs text-zinc-400">{t.studio.emptySearchTitle}</p>
-            <button
-              type="button"
+          <div className="rounded-md bg-surface-well border border-border-subtle px-4 py-8 text-center space-y-2.5">
+            <p className="text-xs text-fg-muted">{t.studio.emptySearchTitle}</p>
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => {
                 setFlathubQuery("");
                 setFlathubCategory("all");
               }}
-              className="h-8 px-3 rounded-md bg-surface-2 hover:bg-surface-hover border border-white/[0.1] text-xs font-medium text-emerald-300 transition cursor-pointer"
             >
               {t.studio.emptySearchReset}
-            </button>
+            </Button>
           </div>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+          <div className="grid grid-cols-1 @md:grid-cols-2 @2xl:grid-cols-3 gap-2.5">
             {unifiedEntries.map((entry) => {
               const handleToggle = () => {
                 if (entry.kind === "curated") {
@@ -707,17 +731,27 @@ export function PanelApps() {
                 }
               };
 
+              const showBadgeRow =
+                showPkgFormats ||
+                entry.badgeKind === "pre_baked" ||
+                (entry.kind === "curated" && entry.id === "steam");
+
               return (
                 <button
                   key={entry.key}
                   type="button"
                   role="checkbox"
                   aria-checked={entry.selected}
+                  title={
+                    !showPkgFormats
+                      ? `${entry.name} (${t.studio.badges[entry.badgeKind]})`
+                      : undefined
+                  }
                   onClick={handleToggle}
-                  className={`text-left rounded-md p-3 border flex items-start justify-between gap-2.5 transition cursor-pointer ${
+                  className={`gfl-touch-target text-left rounded-md p-3 border flex items-start justify-between gap-2.5 transition cursor-pointer select-none ${
                     entry.selected
-                      ? "bg-emerald-500/[0.07] border-emerald-500/50"
-                      : "bg-surface-3 hover:bg-surface-hover-soft border-white/[0.07]"
+                      ? "bg-emerald-500/[0.08] border-emerald-400/60"
+                      : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
                   }`}
                 >
                   <div className="flex items-start gap-2.5 min-w-0">
@@ -729,7 +763,7 @@ export function PanelApps() {
                     />
                     <div className="min-w-0 space-y-0.5">
                       <div className="flex items-center gap-1.5">
-                        <span className="text-[13px] font-medium text-zinc-100 truncate">
+                        <span className="text-[13px] font-medium text-fg-primary truncate">
                           {entry.name}
                         </span>
                         {entry.verified && (
@@ -741,25 +775,30 @@ export function PanelApps() {
                           </span>
                         )}
                       </div>
-                      <p className="text-xs text-zinc-400 line-clamp-2 leading-snug">
+                      <p className="text-xs text-fg-muted line-clamp-2 leading-snug">
                         {entry.summary}
                       </p>
-                      <div className="pt-1 flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
-                            entry.badgeKind === "pre_baked"
-                              ? "bg-emerald-500/15 border-emerald-500/30 text-emerald-300"
-                              : "bg-surface-2 border-white/[0.06] text-zinc-400"
-                          }`}
-                        >
-                          {t.studio.badges[entry.badgeKind]}
-                        </span>
-                        {entry.kind === "curated" && entry.id === "steam" && (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-medium">
-                            {t.flashExtras.nativeSteamRecommendedBadge}
-                          </span>
-                        )}
-                      </div>
+                      {showBadgeRow && (
+                        <div className="pt-1 flex flex-wrap items-center gap-1.5">
+                          {(showPkgFormats ||
+                            entry.badgeKind === "pre_baked") && (
+                            <span
+                              className={`text-[10.5px] font-mono px-1.5 py-0.5 rounded border ${
+                                entry.badgeKind === "pre_baked"
+                                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                                  : "bg-surface-2 border-border-subtle text-fg-muted"
+                              }`}
+                            >
+                              {t.studio.badges[entry.badgeKind]}
+                            </span>
+                          )}
+                          {entry.kind === "curated" && entry.id === "steam" && (
+                            <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-medium">
+                              {t.flashExtras.nativeSteamRecommendedBadge}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -767,7 +806,7 @@ export function PanelApps() {
                     className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
                       entry.selected
                         ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                        : "bg-surface-2 border-zinc-600 text-transparent"
+                        : "bg-surface-2 border-border-control text-transparent"
                     }`}
                   >
                     <Check className="w-3 h-3 stroke-[2.75]" />

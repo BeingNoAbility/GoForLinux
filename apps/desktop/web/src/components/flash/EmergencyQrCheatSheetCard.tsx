@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import * as RadioGroup from "@radix-ui/react-radio-group";
 import { QrCode } from "lucide-react";
 import type { UiLang } from "../../i18n";
 import type { Dictionary } from "../../i18n/en";
@@ -20,6 +21,7 @@ export function EmergencyQrCheatSheetCard({
   distroName,
   username,
   hostname,
+  targetLocale,
   safetyMode,
   isLinuxToGo,
   hostPreflight,
@@ -30,6 +32,7 @@ export function EmergencyQrCheatSheetCard({
   distroName: string;
   username: string;
   hostname: string;
+  targetLocale?: string;
   safetyMode: SafetyMode;
   isLinuxToGo: boolean;
   hostPreflight: HostPreflightReport | null;
@@ -49,6 +52,7 @@ export function EmergencyQrCheatSheetCard({
       distroName,
       username: username.trim() || "linux",
       hostname: hostname.trim() || "linux-pc",
+      targetLocale,
       safetyMode,
       isLinuxToGo,
       oemBrand: resolvedOem.brandName,
@@ -57,7 +61,8 @@ export function EmergencyQrCheatSheetCard({
       vmdTip: isLinuxToGo ? null : resolvedOem.qrVmdHint,
       uiLang,
     });
-    return renderQrSvgPath(text);
+    // ECC Level M with <=220 byte compact payload for ultra-crisp 168px monitor scanning
+    return renderQrSvgPath(text, "M");
   }, [
     distroId,
     distroName,
@@ -68,6 +73,7 @@ export function EmergencyQrCheatSheetCard({
     resolvedOem.brandName,
     resolvedOem.qrVmdHint,
     safetyMode,
+    targetLocale,
     uiLang,
     username,
   ]);
@@ -79,45 +85,38 @@ export function EmergencyQrCheatSheetCard({
   const isArmed = !isLinuxToGo && safetyMode === "full_wipe_unattended";
 
   return (
-    <div className="rounded-md bg-surface-2 border border-white/[0.1] p-3.5 space-y-3">
+    <div className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
       <div className="space-y-1.5">
-        <div className="text-[11px] font-medium text-zinc-300">
+        <div className="text-xs font-medium text-fg-secondary">
           {t.flashExtras.oemQr.brandPickerLabel}
         </div>
-        <div
-          role="radiogroup"
+        <RadioGroup.Root
+          value={selectedBrand}
+          onValueChange={(v) => setSelectedBrand(v as OemBrandId)}
           aria-label={t.flashExtras.oemQr.brandPickerLabel}
           className="flex flex-wrap gap-1.5"
         >
           {OEM_BRAND_ORDER.map((brandId) => {
             const prof = OEM_BIOS_PROFILES[brandId];
-            const active = selectedBrand === brandId;
             return (
-              <button
+              <RadioGroup.Item
                 key={brandId}
-                type="button"
-                role="radio"
-                aria-checked={active}
-                onClick={() => setSelectedBrand(brandId)}
-                className={`h-6 px-2.5 rounded text-[11px] font-medium border transition cursor-pointer ${
-                  active
-                    ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-200 font-semibold"
-                    : "bg-surface-3 hover:bg-surface-hover border-white/[0.08] text-zinc-400 hover:text-zinc-200"
-                }`}
+                value={brandId}
+                className="gfl-touch-target h-7 px-2.5 rounded text-xs font-medium border transition cursor-pointer select-none bg-surface-well hover:bg-surface-hover border-border-subtle text-fg-muted hover:text-fg-primary data-[state=checked]:bg-emerald-500/20 data-[state=checked]:border-emerald-400/65 data-[state=checked]:text-emerald-200 data-[state=checked]:font-semibold"
               >
                 {prof.pillLabel[uiLang]}
-              </button>
+              </RadioGroup.Item>
             );
           })}
-        </div>
+        </RadioGroup.Root>
       </div>
 
-      <div className="flex flex-col sm:flex-row items-start sm:items-center gap-3.5">
-        <div className="p-1.5 rounded-md bg-white shrink-0">
+      <div className="flex flex-col @md:flex-row items-center @md:items-start gap-4">
+        <div className="p-2 rounded-lg bg-white shrink-0 shadow-xs">
           <svg
             viewBox={`0 0 ${cheatSheetQr.viewBoxSize} ${cheatSheetQr.viewBoxSize}`}
-            width={96}
-            height={96}
+            width={168}
+            height={168}
             shapeRendering="crispEdges"
             role="img"
             aria-label={t.flashExtras.cheatSheetTitle}
@@ -131,76 +130,90 @@ export function EmergencyQrCheatSheetCard({
           </svg>
         </div>
 
-        <div className="min-w-0 flex-1 space-y-2 w-full">
+        <div className="min-w-0 flex-1 space-y-2.5 w-full">
           <div>
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
-              <QrCode className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
+              <QrCode className="w-4 h-4 text-emerald-400 shrink-0" />
               <span>{t.flashExtras.cheatSheetTitle}</span>
             </div>
-            <p className="text-[11px] text-zinc-400 mt-0.5">
+            <p className="text-xs text-fg-muted mt-0.5 leading-relaxed">
               {t.flashExtras.cheatSheetSubtitle}
             </p>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-xs">
-            <div className="rounded bg-surface-3 px-2.5 py-1.5 border border-white/[0.06]">
-              <div className="text-[10px] text-zinc-400">
+          <div className="grid grid-cols-1 @sm:grid-cols-2 gap-2 text-xs">
+            <div className="rounded-md bg-surface-well px-3 py-2 border border-border-subtle">
+              <div className="text-[11px] text-fg-muted">
                 {t.flashExtras.cheatSheetBootKeyLabel} ·{" "}
                 {t.flashExtras.oemQr.biosSetupKeyLabel}
               </div>
-              <div className="font-mono font-semibold text-emerald-300 truncate">
+              <div className="font-mono font-semibold text-emerald-300 truncate mt-0.5">
                 {bootKeySummary}{" "}
-                <span className="text-zinc-400 font-normal">
+                <span className="text-fg-muted font-normal">
                   (BIOS: {resolvedOem.biosSetupKey})
                 </span>
               </div>
             </div>
 
-            <div className="rounded bg-surface-3 px-2.5 py-1.5 border border-white/[0.06]">
-              <div className="text-[10px] text-zinc-400">
+            <div className="rounded-md bg-surface-well px-3 py-2 border border-border-subtle">
+              <div className="text-[11px] text-fg-muted">
                 {t.flashExtras.cheatSheetAccountLabel}
               </div>
-              <div className="font-mono font-semibold text-zinc-100 truncate">
+              <div className="font-mono font-semibold text-fg-primary truncate mt-0.5">
                 {username.trim() || "linux"}@{hostname.trim() || "linux-pc"}
               </div>
             </div>
 
-            <div className="rounded bg-surface-3 px-2.5 py-1.5 border border-white/[0.06]">
-              <div className="text-[10px] text-zinc-400">
-                {t.flashExtras.cheatSheetEntryLabel}
+            {isLinuxToGo ? (
+              <div className="@sm:col-span-2 rounded-md bg-surface-well px-3 py-2 border border-border-subtle">
+                <div className="text-[11px] text-fg-muted">
+                  {t.v05.flash.completionToGoBootActionLabel}
+                </div>
+                <div className="text-fg-primary font-medium mt-0.5">
+                  {t.v05.flash.completionToGoBootActionValue}
+                </div>
               </div>
-              <div className="font-mono text-zinc-200 truncate">
-                {isLinuxToGo
-                  ? "Linux To Go Portable SSD"
-                  : isArmed
-                    ? "Full Unattended Wipe"
-                    : "Safe Preconfigured Install"}
-              </div>
-            </div>
+            ) : (
+              <>
+                <div className="rounded-md bg-surface-well px-3 py-2 border border-border-subtle">
+                  <div className="text-[11px] text-fg-muted">
+                    {t.flashExtras.cheatSheetEntryLabel}
+                  </div>
+                  <div className="text-fg-primary font-medium mt-0.5 break-words">
+                    {isArmed
+                      ? t.v05.flash.completionEntryWipe
+                      : t.v05.flash.completionEntrySafe}
+                  </div>
+                </div>
 
-            <div className="rounded bg-surface-3 px-2.5 py-1.5 border border-white/[0.06]">
-              <div className="text-[10px] text-zinc-400">
-                {t.flashExtras.cheatSheetDiskTipLabel}
-              </div>
-              <div className="text-zinc-200 leading-snug break-words">
-                {getInstallerDiskStepGuidance(
-                  distroId,
-                  safetyMode,
-                  uiLang,
-                  isLinuxToGo,
-                )}
-              </div>
-            </div>
+                <div className="rounded-md bg-surface-well px-3 py-2 border border-border-subtle">
+                  <div className="text-[11px] text-fg-muted">
+                    {t.flashExtras.cheatSheetDiskTipLabel}
+                  </div>
+                  <div className="text-fg-primary leading-snug break-words mt-0.5">
+                    {getInstallerDiskStepGuidance(
+                      distroId,
+                      safetyMode,
+                      uiLang,
+                      false,
+                      targetLocale,
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         </div>
       </div>
 
-      <div className="rounded bg-surface-3 border border-white/[0.07] px-3 py-2 text-[11.5px] text-zinc-300 leading-relaxed">
-        <span className="font-semibold text-emerald-300">
-          {t.flashExtras.oemQr.vmdTipLabel}:{" "}
-        </span>
-        <span>{resolvedOem.vmdTip}</span>
-      </div>
+      {!isLinuxToGo && (
+        <div className="rounded-md bg-surface-well border border-border-subtle px-3 py-2 text-xs text-fg-secondary leading-relaxed">
+          <span className="font-semibold text-emerald-300">
+            {t.flashExtras.oemQr.vmdTipLabel}:{" "}
+          </span>
+          <span>{resolvedOem.vmdTip}</span>
+        </div>
+      )}
     </div>
   );
 }

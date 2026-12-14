@@ -375,6 +375,12 @@ export interface HostInfoResponse {
   supports_wifi_import: boolean;
 }
 
+export interface DiskVolumeInfo {
+  mount_point: string;
+  label?: string | null;
+  fs_type?: string | null;
+}
+
 export interface PhysicalDisk {
   disk_number: number;
   disk_id: string;
@@ -392,6 +398,7 @@ export interface PhysicalDisk {
   removable: boolean;
   is_system_disk: boolean;
   is_ssd_like?: boolean | null;
+  volumes?: DiskVolumeInfo[];
 }
 
 export interface MirrorProbeResult {

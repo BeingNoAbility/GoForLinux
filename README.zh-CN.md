@@ -44,24 +44,25 @@ GoForLinux 是一款跨平台 Linux 启动盘与随身系统制作工具，提�
 
 ### 方式一：制作 `Linux To Go` 随身固态工作站
 
-1. **连接高速外置盘**：插入容量 **32 GB 以上**（推荐 128 GB – 1 TB）的 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘盒；若使用移动固态硬盘盒，在设备列表下方勾选 **“显示外置移动硬盘 / USB SSD”**。
-2. **定制系统与测速**：选择目标发行版、设置管理员账号密码、勾选所需开发工具或桌面软件；在“介质与刷写”页选择 **`Linux To Go 随身固态工作站`**，点击运行 1 秒 `4K` 随机写入测速（达标线 `>= 5.0 MB/s`，避免慢速普通 U 盘运行完整桌面时卡顿）。
-3. **刷写并开机启动**：点击开始制作，流式写入完成后将移动固态硬盘插在电脑 USB 3.2 / 雷电接口上，开机按主板启动菜单热键选中该外置 SSD。首次启动会自动将系统分区扩展至整块固态盘容量，并导入账号、Wi-Fi 与离线软件。
+1. **连接高速外置盘**：插入容量 **32 GB 以上**（推荐 128 GB – 1 TB）的 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘盒；若硬盘盒被识别为外置固定盘，在步骤 4 设备列表下方点击 **“显示外置移动固态硬盘”**。
+2. **四步定制与 1 秒测速**：在步骤 1（**系统与场景**）选择 **`Linux To Go 随身固态系统`** 及发行版，步骤 2 挑选常用软件，步骤 3 设置账号与联网，在步骤 4（**核对与制作**）点击运行 1 秒 `4K` 随机写入测速（达标线 `>= 5.0 MB/s`，避免慢速普通 U 盘卡顿）。
+3. **刷写并开机启动**：点击开始制作，多线程 `zstd` 流式写入完成后将移动固态硬盘插在电脑 USB 3.2 / 雷电接口上，开机按主板启动菜单热键选中该外置 SSD。首次启动会自动将系统分区扩展至整块固态盘容量，并导入账号、Wi-Fi 与离线软件。
 
 ### 方式二：制作 Windows + Linux 双系统安装 U 盘
 
-1. **在 Windows 中腾出空闲空间**：
-   - 打开 Windows **磁盘管理**（`diskmgmt.msc`），右键空间充裕的分区选择 **“压缩卷”**（建议预留 60 GB 以上）。压缩完成后保持黑色的 **“未分配（Unallocated）”** 状态即可，无需新建简单卷或格式化。
-   - 打开 **电源选项**（`powercfg.cpl` -> 选择电源按钮的功能），取消勾选 **“启用快速启动”**。
-2. **定制并写入 U 盘**：打开 GoForLinux 客户端（或从[在线配方工坊](https://beingnoability.github.io/GoForLinux/)导入配方），填写用户名与开机密码，插入 8 GB 以上 U 盘，点击 **开始制作预配置启动介质**。程序会在写入完成后自动回读校验分区表与引导文件完整性。
-3. **扫码备忘并重启安装**：在完成页选择目标电脑品牌（支持华硕、联想、ThinkPad、戴尔、惠普、宏碁、微星、技嘉等），用手机扫描离线小抄二维码保存启动热键与 BIOS 设置提示；重启进入 **`GoForLinux: Safe Preconfigured Install`** 并确认安装到刚留出的空闲空间即可。
+1. **在步骤 4 按装机清单检查本机**：
+   - 在步骤 4 顶部选择 **“给当前这台电脑装”** 即可使用交互式 3 步装机准备清单（含 Windows 快速启动、BitLocker、Intel VMD 安全模式切换指引与 `bcdedit` 一键复制、以及重新检测本机按钮）；若给另一台电脑做盘，切至 **“给另一台电脑做盘”** 即可隐藏本机告警。
+   - 打开 Windows **磁盘管理**（`diskmgmt.msc`）压缩出 60 GB+ 的黑色 **“未分配（Unallocated）”** 空间，并在 **电源选项**（`powercfg.cpl`）关闭 **“快速启动”**。
+2. **定制并写入 U 盘**：打开 GoForLinux 客户端（若已从[在线配方工坊](https://beingnoability.github.io/GoForLinux/)复制 `#r=` 链接，客户端顶栏会自动提示一键导入），填写用户名与开机密码，按盘符与卷标选中 8 GB+ U 盘，点击 **开始制作**。写入完成后会自动回读校验分区表与引导文件完整性。
+3. **扫码备忘并重启安装**：在独立完工引导页选择目标电脑品牌（支持华硕、联想、ThinkPad、戴尔、惠普、宏碁、微星、技嘉等），用手机扫描 `168×168` 离线小抄二维码保存启动热键与目标语言选盘指引；重启进入 **`GoForLinux: Safe Preconfigured Install`** 并选择留出的空闲空间即可。
 
 ## 核心功能
 
 - **区域镜像并发测速与 `GFLCACHE` 离线软件随盘打包**：根据所选区域（全球、中国大陆、日本、韩国）并发探测最快的系统镜像、APT/DNF 软件源与 Flathub 源；开启 **预下载离线包（`GFLCACHE`）** 后，所选 Flatpak 与官方直装包会在制盘阶段提前打包进 U 盘，装机现场无需联网等待下载即可装齐软件。
 - **开箱即用的桌面、显卡与游戏环境**：自动配置 NVIDIA / AMD 显卡驱动、MP4/H.264/HEVC 音视频解码器、高分屏缩放与可变刷新率（VRR）、32 位 Vulkan / GameMode / MangoHud 游戏环境；内置 `gfl-ntfs-steam-helper` 助手，方便双系统玩家直接复用 Windows NTFS 硬盘上的 `SteamLibrary` 游戏库。
 - **多语言输入法与开发者工具链**：一键配齐拼音、日语 Mozc、韩语 Hangul 输入法与高清中日韩字体渲染；可选预装 Git / C/C++ / CMake / Python / `ripgrep` / JetBrains Mono 编译套件、Rootless Podman 或 Docker Engine、SSH 登录公钥以及 `~/dotfiles` 公开配置仓库克隆。
-- **配方分享与 U 盘容量一键恢复**：支持将系统与软件方案导出为 `.gfl.json` 文件或 `#r=` 网页分享链接；装完系统后，随时可通过客户端的 **“恢复完整容量”** 将多分区启动盘一键还原为普通 `FAT32` / `exFAT` U 盘。
+- **在线配方工坊（Top-500 静态 Flathub 索引）与剪贴板接力**：网页版内置每日同步的 500 款热门 Flathub 静态索引与真实图标（移动端自动隐藏桌面包并突出大热区复制/二维码），桌面端启动自动嗅探剪贴板中的 `#r=` 配方一键落位。
+- **独立「磁盘与缓存工具」与供应链加固**：在独立工具抽屉中管理本地镜像 / `GFLCACHE` 缓存并一键将启动盘恢复为完整容量 `FAT32` / `exFAT` U 盘；目录更新采用 Ed25519 Minisign 公钥环验签，自有 Linux To Go 产线支持不可变日期快照（`togo-YYYY-MM-DD`）与 `SHA256SUMS.minisig` 强制验签。
 
 ## 命令行 (`gfl`) 常用示例
 
@@ -101,7 +102,12 @@ cd apps/desktop/web && npm install && npm test && npm run typecheck && npm run b
 # 3. 运行 Rust 核心工作区格式检查、Clippy 静态检查与测试套件
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+CI=true cargo test --workspace
+
+# 4. 运行真实 Docker（Ubuntu 24.04 + Fedora 41）与本机 KVM + OVMF Microsoft Secure Boot 真启动验收
+./tests/e2e-docker/run-agent-tests.sh
+cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
+./scripts/verify-heavy-kvm.sh --distro ubuntu-26.04-lts-desktop
 ```
 
 深入技术细节可参阅：[系统架构说明](docs/architecture-and-mvp.md)、[数据契约 (`docs/schemas.md`)](docs/schemas.md) 与 [发行版适配器规范 (`docs/distro-adapters.md`)](docs/distro-adapters.md)。
