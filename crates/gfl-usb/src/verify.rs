@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gfl_schema::{GeneratedPayload, VOLUME_LABEL};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,10 @@ pub struct FlashDigestManifest {
     pub layout: UsbLayout,
     pub has_offline_cache: bool,
     pub verified_files: BTreeMap<String, String>,
+    /// Exact SHA-256 of the rendered `EFI/BOOT/grub.cfg` mirrored onto Partition 1 (`GFLBOOT`)
+    /// in `DualEspIso9660` mode when `grub_cfg_paths` does not include `EFI/BOOT/grub.cfg`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esp_efi_boot_grub_sha256: Option<String>,
 }
 
 /// Result returned by [`verify_usb_image`] after validating Primary & Backup GPT CRC-32s and
@@ -125,15 +130,36 @@ pub(crate) fn compute_flash_digest_manifest(
     best_grub_source: Option<&str>,
     grub_plan: &[GrubTargetPlan],
     cache_entries: Option<&[(String, PathBuf, u64)]>,
+    cancel_flag: Option<&AtomicBool>,
 ) -> Result<FlashDigestManifest, UsbError> {
+    let check_cancel = || -> Result<(), UsbError> {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            Err(UsbError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
+
     let grub_outputs = render_grub_outputs(analysis, payload, best_grub_source, grub_plan);
-    let grub_targets_lower: BTreeSet<String> = payload
+    let dual_mirrors_efi_boot_grub = layout == UsbLayout::DualEspIso9660
+        && !grub_outputs.is_empty()
+        && !grub_outputs
+            .iter()
+            .any(|(p, _)| p.eq_ignore_ascii_case("EFI/BOOT/grub.cfg"));
+    let mut grub_targets_lower: BTreeSet<String> = payload
         .boot_menu
         .grub_cfg_paths
         .iter()
         .map(|p| p.to_ascii_lowercase())
         .chain(grub_outputs.iter().map(|(p, _)| p.to_ascii_lowercase()))
         .collect();
+    if dual_mirrors_efi_boot_grub {
+        // `populate_dual_esp` overwrites `EFI/BOOT/grub.cfg` on Partition 1 with `grub_outputs[0]`;
+        // exclude any original ISO `EFI/BOOT/grub.cfg` so post-flash verification checks the
+        // rendered config rather than the original ISO stub.
+        grub_targets_lower.insert("efi/boot/grub.cfg".to_string());
+    }
     let overlay_lower: BTreeSet<String> = payload
         .overlay_files
         .iter()
@@ -171,13 +197,20 @@ pub(crate) fn compute_flash_digest_manifest(
     //    initrds (`initrd*`), and rootfs squashfs images (`LiveOS/squashfs.img`, `casper/*.squashfs`),
     //    stream-hashed via `IsoFileReader` without loading large payloads into RAM.
     for e in entries.iter().filter(|e| !e.is_dir) {
+        check_cancel()?;
         let lower = e.path.to_ascii_lowercase();
         if is_critical_iso_payload_file(&lower, &boot_paths_lower)
             && !grub_targets_lower.contains(&lower)
             && !overlay_lower.contains(&lower)
         {
             let mut r = IsoFileReader::open(iso_path, e)?;
-            let digest = sha256_hex_reader(&mut r)?;
+            let digest = sha256_reader_with_progress_cancellable(
+                &mut r,
+                e.size,
+                &e.path,
+                cancel_flag,
+                &mut |_| {},
+            )?;
             verified_files.insert(e.path.clone(), digest);
         }
     }
@@ -196,14 +229,28 @@ pub(crate) fn compute_flash_digest_manifest(
         let digest = hex::encode(Sha256::digest(rendered.as_bytes()));
         verified_files.insert(path.clone(), digest);
     }
+    let esp_efi_boot_grub_sha256 = if dual_mirrors_efi_boot_grub {
+        grub_outputs
+            .first()
+            .map(|(_, first_rendered)| hex::encode(Sha256::digest(first_rendered.as_bytes())))
+    } else {
+        None
+    };
 
     // 4. `GFLCACHE` `direct/*` installers + `gfl-cache-manifest.json`.
     if let Some(c_entries) = cache_entries {
-        for (rel, full_path, _) in c_entries {
+        for (rel, full_path, sz) in c_entries {
+            check_cancel()?;
             let lower = rel.to_ascii_lowercase();
             if lower == "gfl-cache-manifest.json" || lower.starts_with("direct/") {
                 let (mut f, _) = open_regular_file_nofollow(full_path)?;
-                let digest = sha256_hex_reader(&mut f)?;
+                let digest = sha256_reader_with_progress_cancellable(
+                    &mut f,
+                    *sz,
+                    rel,
+                    cancel_flag,
+                    &mut |_| {},
+                )?;
                 verified_files.insert(format!("GFLCACHE/{rel}"), digest);
             }
         }
@@ -216,6 +263,7 @@ pub(crate) fn compute_flash_digest_manifest(
         layout,
         has_offline_cache: cache_entries.is_some(),
         verified_files,
+        esp_efi_boot_grub_sha256,
     })
 }
 
@@ -541,6 +589,7 @@ pub fn verify_usb_image_aligned<T: Read + Seek>(
             || parts[0].type_guid == gpt::guid_bytes(gpt::EFI_SYSTEM)
             || parts[1].type_guid == gpt::guid_bytes(gpt::LINUX_FILESYSTEM_DATA));
 
+    const MAX_FLASH_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
     let manifest: FlashDigestManifest = if is_dual {
         let iso = hadris_iso::read::IsoImage::open(PartitionSlice::new(
             &mut reader,
@@ -556,6 +605,12 @@ pub fn verify_usb_image_aligned<T: Read + Seek>(
                     "missing `/{FLASH_MANIFEST_PATH}` on Partition 2 (`GOFORLINUX`)"
                 ))
             })?;
+        if entry.total_size() > MAX_FLASH_MANIFEST_BYTES {
+            return Err(UsbError::Layout(format!(
+                "`/{FLASH_MANIFEST_PATH}` exceeds 4 MiB safety cap ({} bytes)",
+                entry.total_size()
+            )));
+        }
         let raw = iso
             .read_file(&entry)
             .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?;
@@ -575,7 +630,13 @@ pub fn verify_usb_image_aligned<T: Read + Seek>(
                     "missing `/{FLASH_MANIFEST_PATH}` on Partition 1 (`GOFORLINUX`): {e}"
                 ))
             })?
+            .take(MAX_FLASH_MANIFEST_BYTES + 1)
             .read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_FLASH_MANIFEST_BYTES {
+            return Err(UsbError::Layout(format!(
+                "`/{FLASH_MANIFEST_PATH}` exceeds 4 MiB safety cap"
+            )));
+        }
         serde_json::from_slice(&raw)
             .map_err(|e| UsbError::Layout(format!("invalid `{FLASH_MANIFEST_PATH}` JSON: {e}")))?
     };
@@ -696,7 +757,12 @@ pub fn verify_usb_image_aligned<T: Read + Seek>(
                         verify_fat_file_digest(&esp_fs, rel, exp_sha, DUAL_ESP_LABEL)?;
                     }
                 }
-                if !saw_efi_boot_grub && let Some(exp_grub_sha) = first_grub_digest {
+                if !saw_efi_boot_grub
+                    && let Some(exp_grub_sha) = manifest
+                        .esp_efi_boot_grub_sha256
+                        .as_deref()
+                        .or(first_grub_digest)
+                {
                     verify_fat_file_digest(
                         &esp_fs,
                         "EFI/BOOT/grub.cfg",

@@ -1113,7 +1113,7 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
         } else {
             let part_bytes = offline_cache_partition_bytes(&c_entries)?;
             let raw_bytes: u64 = c_entries.iter().map(|(_, _, sz)| *sz).sum();
-            Some((c_entries, part_bytes, raw_bytes))
+            Some((cache_dir.clone(), c_entries, part_bytes, raw_bytes))
         }
     } else {
         None
@@ -1127,7 +1127,8 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
         layout,
         best_grub_source.as_deref(),
         &grub_plan,
-        cache_plan.as_ref().map(|(ce, _, _)| ce.as_slice()),
+        cache_plan.as_ref().map(|(_, ce, _, _)| ce.as_slice()),
+        options.cancel.as_deref(),
     )?;
     let flash_manifest_bytes = serde_json::to_vec_pretty(&flash_manifest)
         .map_err(|e| UsbError::Layout(format!("failed to serialize flash manifest: {e}")))?;
@@ -1147,6 +1148,12 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
         .saturating_sub(1);
     let mib = 1024 * 1024u64;
 
+    // Scrub pre-partition gap (`LBA 34..2048`, including LBA 64 / 32 KiB) so any stale whole-disk
+    // hybrid ISO 9660 `\x01CD001\x01` PVD from prior `dd`/Etcher/Rufus flashes is completely wiped
+    // before writing the new GPT (matching `restore.rs`).
+    let scrub_gap_len = ((2048u64 - 34) * gpt::LBA) as usize;
+    let scrub_zero = vec![0u8; scrub_gap_len];
+
     let report = match layout {
         UsbLayout::SingleFat32 => {
             let mut part = gpt::single_partition(total_lbas, gpt::BASIC_DATA, VOLUME_LABEL);
@@ -1162,14 +1169,17 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
 
             let mut parts_vec = vec![part.clone()];
             let mut cache_part_range = None;
-            if let Some((_, cache_part_bytes, _)) = &cache_plan {
+            if let Some((_, _, cache_part_bytes, _)) = &cache_plan {
                 let p1_needed = (image_size_for_layout(&analysis, overlay_bytes, layout)
-                    + 32 * mib)
+                    + 64 * mib)
                     .div_ceil(mib)
                     * mib;
+                let effective_p1_bytes = options
+                    .max_single_fat32_bytes
+                    .map_or(p1_needed, |cap| cap.min(p1_needed));
                 let p1_last = parts_vec[0]
                     .first_lba
-                    .saturating_add(p1_needed / gpt::LBA)
+                    .saturating_add(effective_p1_bytes / gpt::LBA)
                     .saturating_sub(1);
                 let cache_lbas = cache_part_bytes / gpt::LBA;
                 let p2_first = p1_last + 1;
@@ -1189,10 +1199,18 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
                 cache_part_range = Some((p2_first, *cache_part_bytes));
             }
 
-            gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
-
             let start = parts_vec[0].first_lba * gpt::LBA;
             let len = (parts_vec[0].last_lba - parts_vec[0].first_lba + 1) * gpt::LBA;
+            if len > 2 * 1024 * 1024 * 1024 * 1024 {
+                return Err(UsbError::Layout(format!(
+                    "FAT32 partition length ({len} bytes) exceeds 2 TiB FAT32 limit"
+                )));
+            }
+
+            aligned.seek(std::io::SeekFrom::Start(34 * gpt::LBA))?;
+            aligned.write_all(&scrub_zero)?;
+            gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
+
             let mut builder =
                 Fat32Builder::new(&mut aligned, start, len, VOLUME_LABEL, &payload.distro_id)?;
             let mut r = populate(
@@ -1214,7 +1232,7 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             r.layout = UsbLayout::SingleFat32;
             builder.finish()?;
 
-            if let (Some((c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
+            if let (Some((cache_root, c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
                 (&cache_plan, cache_part_range)
             {
                 let base_done = r.bytes_written;
@@ -1224,7 +1242,9 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
                     c_first_lba * gpt::LBA,
                     c_len,
                     &payload.distro_id,
+                    cache_root,
                     c_entries,
+                    options.cancel.as_deref(),
                     progress,
                     base_done,
                     grand_total,
@@ -1259,7 +1279,7 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             }
 
             let mut cache_part_range = None;
-            if let Some((_, cache_part_bytes, _)) = &cache_plan {
+            if let Some((_, _, cache_part_bytes, _)) = &cache_plan {
                 let cache_lbas = cache_part_bytes / gpt::LBA;
                 let p3_first = parts_vec[1].last_lba + 1;
                 let p3_last = p3_first.saturating_add(cache_lbas).saturating_sub(1);
@@ -1277,6 +1297,16 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
                 cache_part_range = Some((p3_first, *cache_part_bytes));
             }
 
+            if let Some(max_ext) = options.iso9660_max_extent_bytes
+                && (max_ext == 0 || !max_ext.is_multiple_of(iso9660::ISO_SECTOR))
+            {
+                return Err(UsbError::Layout(format!(
+                    "iso9660_max_extent_bytes ({max_ext}) must be a non-zero multiple of 2048"
+                )));
+            }
+
+            aligned.seek(std::io::SeekFrom::Start(34 * gpt::LBA))?;
+            aligned.write_all(&scrub_zero)?;
             gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
 
             let p1_start = parts_vec[0].first_lba * gpt::LBA;
@@ -1319,7 +1349,7 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             r.layout = UsbLayout::DualEspIso9660;
             iso_builder.finish()?;
 
-            if let (Some((c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
+            if let (Some((cache_root, c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
                 (&cache_plan, cache_part_range)
             {
                 let base_done = r.bytes_written;
@@ -1329,7 +1359,9 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
                     c_first_lba * gpt::LBA,
                     c_len,
                     &payload.distro_id,
+                    cache_root,
                     c_entries,
+                    options.cancel.as_deref(),
                     progress,
                     base_done,
                     grand_total,
@@ -1630,7 +1662,9 @@ pub(crate) mod tests {
             0,
             96 * 1024 * 1024,
             "ubuntu",
+            &stage,
             &collected,
+            None,
             &mut |_| {},
             0,
             100,

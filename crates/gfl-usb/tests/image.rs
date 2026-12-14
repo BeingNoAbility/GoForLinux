@@ -644,6 +644,14 @@ fn vm_seed_iso_reads_back_with_label_and_names() {
         names.contains(&"user-data") && names.contains(&"meta-data"),
         "{names:?}"
     );
+    // Regression guard: nested `gfl-payload/*` files MUST be stored in a proper ISO 9660
+    // `gfl-payload` directory (never flattened into root filenames containing literal `/`).
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("gfl-payload/") && n.ends_with("gfl-agent")),
+        "expected nested gfl-payload/*gfl-agent in CIDATA seed ISO, got {names:?}"
+    );
     let ud = gfl_usb::iso::read_iso_file(&out, &entries, "user-data")
         .unwrap()
         .unwrap();

@@ -400,12 +400,14 @@ pub fn verify_gpt<R: Read + Seek>(
             format!("primary GPT header my_lba is {} (expected 1)", pri.my_lba),
         ));
     }
-    if pri.alternate_lba >= total_lbas || pri.alternate_lba <= pri.last_usable_lba {
+    if pri.alternate_lba != total_lbas - 1 || pri.alternate_lba <= pri.last_usable_lba {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "primary GPT alternate_lba ({}) out of bounds for {total_lbas} LBAs",
-                pri.alternate_lba
+                "primary GPT alternate_lba ({}) must equal last disk LBA ({}) and exceed last_usable_lba ({})",
+                pri.alternate_lba,
+                total_lbas - 1,
+                pri.last_usable_lba
             ),
         ));
     }
@@ -431,15 +433,27 @@ pub fn verify_gpt<R: Read + Seek>(
 
     let array_bytes = (pri.num_entries as usize) * (pri.entry_size as usize);
     let array_lbas = (array_bytes as u64).div_ceil(LBA);
-    if pri.entries_lba < 2 || pri.entries_lba + array_lbas > pri.first_usable_lba {
+    let pri_entries_end = pri.entries_lba.checked_add(array_lbas).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "primary GPT entries_lba overflow",
+        )
+    })?;
+    if pri.entries_lba < 2 || pri_entries_end > pri.first_usable_lba {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "primary GPT partition entry array overlaps header or usable LBA range",
         ));
     }
 
+    let pri_entries_off = pri.entries_lba.checked_mul(LBA).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "primary GPT entries byte offset overflow",
+        )
+    })?;
     let mut pri_entries = vec![0u8; array_bytes];
-    dev.seek(SeekFrom::Start(pri.entries_lba * LBA))?;
+    dev.seek(SeekFrom::Start(pri_entries_off))?;
     dev.read_exact(&mut pri_entries)?;
     let pri_entries_crc = crc32fast::hash(&pri_entries);
     if pri_entries_crc != pri.entries_crc {
@@ -453,8 +467,14 @@ pub fn verify_gpt<R: Read + Seek>(
     }
 
     // 3. Backup GPT Header & Partition Array at `pri.alternate_lba`.
+    let bak_hdr_off = pri.alternate_lba.checked_mul(LBA).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup GPT header byte offset overflow",
+        )
+    })?;
     let mut bak_raw = [0u8; 512];
-    dev.seek(SeekFrom::Start(pri.alternate_lba * LBA))?;
+    dev.seek(SeekFrom::Start(bak_hdr_off))?;
     dev.read_exact(&mut bak_raw)?;
     let bak = parse_and_verify_gpt_header(&bak_raw, "backup")?;
     if bak.my_lba != pri.alternate_lba
@@ -471,14 +491,26 @@ pub fn verify_gpt<R: Read + Seek>(
             "backup GPT header fields do not match primary GPT header",
         ));
     }
-    if bak.entries_lba <= pri.last_usable_lba || bak.entries_lba + array_lbas > bak.my_lba {
+    let bak_entries_end = bak.entries_lba.checked_add(array_lbas).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup GPT entries_lba overflow",
+        )
+    })?;
+    if bak.entries_lba <= pri.last_usable_lba || bak_entries_end > bak.my_lba {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "backup GPT partition entry array out of bounds",
         ));
     }
+    let bak_entries_off = bak.entries_lba.checked_mul(LBA).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup GPT entries byte offset overflow",
+        )
+    })?;
     let mut bak_entries = vec![0u8; array_bytes];
-    dev.seek(SeekFrom::Start(bak.entries_lba * LBA))?;
+    dev.seek(SeekFrom::Start(bak_entries_off))?;
     dev.read_exact(&mut bak_entries)?;
     let bak_entries_crc = crc32fast::hash(&bak_entries);
     if bak_entries_crc != bak.entries_crc || bak_entries != pri_entries {

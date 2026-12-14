@@ -4,11 +4,16 @@ use std::collections::BTreeSet;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fat32::Fat32Builder;
 use crate::restore::MAX_RESTORE_FAT32_BYTES;
 use crate::target::TargetFs;
-use crate::{OFFLINE_CACHE_LABEL, UsbError, WriteProgress, check_rel_path, parent_of};
+use crate::{
+    OFFLINE_CACHE_LABEL, UsbError, WriteProgress, check_rel_path, is_vfat_safe_rel_path, parent_of,
+};
+
+const MAX_OFFLINE_CACHE_DEPTH: usize = 32;
 
 /// Returns `true` strictly for Linux procfs self-FD paths of the exact form
 /// `/proc/self/fd/<ascii_digits>`. Those entries are kernel magic symlinks pinned by the caller
@@ -48,7 +53,19 @@ pub(crate) fn open_regular_file_nofollow(
             opts.custom_flags(libc::O_NOFOLLOW);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000) prevents opening symlink/junction targets.
+        opts.custom_flags(0x0020_0000);
+        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to open symlink `{}`", path.display()),
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
             return Err(std::io::Error::new(
@@ -68,15 +85,54 @@ pub(crate) fn open_regular_file_nofollow(
     Ok((file, meta))
 }
 
+/// Open a regular file under `expected_root` while defending against intermediate directory
+/// symlink swaps (verifies canonicalized parent path stays inside canonical `expected_root`
+/// and opens the leaf with `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT`).
+pub(crate) fn open_staged_file_under_root(
+    expected_root: &Path,
+    path: &Path,
+) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
+    let canon_root = std::fs::canonicalize(expected_root)?;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "staged file lacks parent")
+    })?;
+    let canon_parent = std::fs::canonicalize(parent)?;
+    if !canon_parent.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "staged cache path `{}` escaped canonical root `{}` via symlink",
+                path.display(),
+                canon_root.display()
+            ),
+        ));
+    }
+    open_regular_file_nofollow(path)
+}
+
 /// Walk `root` deterministically and return `(forward_slash_rel_path, full_path, size_bytes)`.
 pub(crate) fn collect_offline_cache_entries(
     root: &Path,
 ) -> Result<Vec<(String, PathBuf, u64)>, UsbError> {
     fn walk(
         base: &Path,
+        canon_base: &Path,
         dir: &Path,
+        depth: usize,
         out: &mut Vec<(String, PathBuf, u64)>,
     ) -> Result<(), UsbError> {
+        if depth > MAX_OFFLINE_CACHE_DEPTH {
+            return Err(UsbError::UnsafePath(format!(
+                "offline cache directory nesting exceeds {MAX_OFFLINE_CACHE_DEPTH} levels"
+            )));
+        }
+        let canon_dir = std::fs::canonicalize(dir)?;
+        if !canon_dir.starts_with(canon_base) {
+            return Err(UsbError::UnsafePath(format!(
+                "offline cache directory `{}` escaped root via symlink",
+                dir.display()
+            )));
+        }
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
@@ -86,7 +142,7 @@ pub(crate) fn collect_offline_cache_entries(
                 continue;
             }
             if ft.is_dir() {
-                walk(base, &p, out)?;
+                walk(base, canon_base, &p, depth + 1, out)?;
             } else if ft.is_file() {
                 let rel_os = p.strip_prefix(base).map_err(|_| {
                     UsbError::UnsafePath(format!("cache file `{}` escaped root", p.display()))
@@ -97,7 +153,12 @@ pub(crate) fn collect_offline_cache_entries(
                     .collect::<Vec<_>>()
                     .join("/");
                 check_rel_path(&rel)?;
-                let (_f, meta) = open_regular_file_nofollow(&p)?;
+                if !is_vfat_safe_rel_path(&rel) {
+                    return Err(UsbError::UnsafePath(format!(
+                        "offline cache filename `{rel}` is not valid for FAT32"
+                    )));
+                }
+                let (_f, meta) = open_staged_file_under_root(base, &p)?;
                 let sz = meta.len();
                 if sz > u64::from(u32::MAX) {
                     return Err(UsbError::Layout(format!(
@@ -110,17 +171,24 @@ pub(crate) fn collect_offline_cache_entries(
         Ok(())
     }
 
-    if !root.is_dir() {
-        return Err(UsbError::Io(std::io::Error::new(
+    let root_meta = std::fs::symlink_metadata(root).map_err(|_| {
+        UsbError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!(
                 "offline cache directory `{}` does not exist",
                 root.display()
             ),
+        ))
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(UsbError::UnsafePath(format!(
+            "offline cache root `{}` is not a real directory",
+            root.display()
         )));
     }
+    let canon_root = std::fs::canonicalize(root)?;
     let mut out = Vec::new();
-    walk(root, root, &mut out)?;
+    walk(root, &canon_root, root, 0, &mut out)?;
     Ok(out)
 }
 
@@ -156,7 +224,9 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
     part_offset: u64,
     part_len: u64,
     distro_id: &str,
+    cache_root: &Path,
     entries: &[(String, PathBuf, u64)],
+    cancel_flag: Option<&AtomicBool>,
     progress: &mut dyn FnMut(WriteProgress),
     base_done: u64,
     grand_total: u64,
@@ -172,6 +242,9 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
     let mut written_files = 0usize;
     let mut written_bytes = 0u64;
     for (rel, full_path, sz) in entries {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(UsbError::Cancelled);
+        }
         if let Some(parent) = parent_of(rel)
             && created_dirs.insert(parent.to_string())
         {
@@ -182,7 +255,7 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
             bytes_total: grand_total.max(base_done.saturating_add(written_bytes)),
             current: format!("GFLCACHE/{rel}"),
         });
-        let (mut f, meta) = open_regular_file_nofollow(full_path)?;
+        let (mut f, meta) = open_staged_file_under_root(cache_root, full_path)?;
         if meta.len() != *sz {
             return Err(UsbError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,

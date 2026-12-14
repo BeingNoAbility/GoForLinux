@@ -1,6 +1,5 @@
 //! Write targets: a mounted directory, a partition slice, or a sector-aligned raw block device.
 
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -61,9 +60,31 @@ impl TargetFs for DirTarget {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut f = io::BufWriter::with_capacity(1 << 20, File::create(&p)?);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0020_0000);
+        }
+        let raw_file = opts.open(&p)?;
+        if !raw_file.metadata()?.file_type().is_file() {
+            return Err(UsbError::UnsafePath(format!(
+                "refusing non-regular target `{}`",
+                p.display()
+            )));
+        }
+        let mut f = io::BufWriter::with_capacity(1 << 20, raw_file);
         copy_exact(data, &mut f, len, path)?;
         f.flush()?;
+        f.into_inner()
+            .map_err(|e| UsbError::Io(e.into_error()))?
+            .sync_all()?;
         Ok(())
     }
 }
@@ -234,6 +255,7 @@ fn read_aligned_into<T: Read + Seek>(
     offset: u64,
     dst: &mut [u8],
     sector_align: usize,
+    allow_growing_eof: bool,
 ) -> io::Result<()> {
     debug_assert_eq!(offset % sector_align as u64, 0);
     debug_assert_eq!(dst.len() % sector_align, 0);
@@ -242,13 +264,22 @@ fn read_aligned_into<T: Read + Seek>(
     while filled < dst.len() {
         match inner.read(&mut dst[filled..]) {
             Ok(0) => {
-                dst[filled..].fill(0);
-                break;
+                if allow_growing_eof {
+                    dst[filled..].fill(0);
+                    break;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "unexpected EOF reading aligned block at offset {offset} (got {filled}/{} bytes)",
+                        dst.len()
+                    ),
+                ));
             }
             Ok(n) => {
                 filled += n;
-                if !filled.is_multiple_of(sector_align) {
-                    // Growing file hit EOF mid-sector; zero-pad remainder without
+                if allow_growing_eof && !filled.is_multiple_of(sector_align) {
+                    // Growing virtual image file hit EOF mid-sector; zero-pad remainder without
                     // ever issuing a sub-sector read to `inner`.
                     dst[filled..].fill(0);
                     break;
@@ -315,6 +346,7 @@ impl<T: Read + Write + Seek> Read for AlignedSectorDevice<T> {
                     self.pos,
                     &mut rem[..direct],
                     self.sector_align,
+                    false,
                 )?;
                 self.pos += direct as u64;
                 rem = &mut rem[direct..];
@@ -331,6 +363,7 @@ impl<T: Read + Write + Seek> Read for AlignedSectorDevice<T> {
                 block_off,
                 &mut self.buf[..blk_len],
                 crate::gpt::LBA as usize,
+                false,
             )?;
             self.win_len = blk_len;
             let n = rem.len().min(blk_len - in_block);
@@ -418,6 +451,7 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
                         self.pos,
                         &mut self.buf[self.win_len..self.win_len + blk_len],
                         crate::gpt::LBA as usize,
+                        true,
                     )?;
                     let n = rem.len().min(blk_len);
                     self.buf[self.win_len..self.win_len + n].copy_from_slice(&rem[..n]);
@@ -471,6 +505,7 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
                 block_off,
                 &mut self.buf[..blk_len],
                 crate::gpt::LBA as usize,
+                true,
             )?;
             self.win_len = blk_len;
             let n = rem.len().min(blk_len - in_block);

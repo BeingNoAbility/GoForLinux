@@ -8,7 +8,7 @@
 //! the entire middle of the SSD, zeroes the embedded base-image backup GPT, and relocates the
 //! Backup GPT header + partition array to the physical end of the SSD.
 
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -368,13 +368,13 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
         } else {
             let part_bytes = offline_cache_partition_bytes(&entries)?;
             let raw_bytes: u64 = entries.iter().map(|(_, _, sz)| *sz).sum();
-            Some((entries, part_bytes, raw_bytes))
+            Some((cache_dir.clone(), entries, part_bytes, raw_bytes))
         }
     } else {
         None
     };
-    let cache_part_bytes = cache_plan.as_ref().map_or(0, |(_, pb, _)| *pb);
-    let cache_raw_bytes = cache_plan.as_ref().map_or(0, |(_, _, rb)| *rb);
+    let cache_part_bytes = cache_plan.as_ref().map_or(0, |(_, _, pb, _)| *pb);
+    let cache_raw_bytes = cache_plan.as_ref().map_or(0, |(_, _, _, rb)| *rb);
 
     let usable_bytes = (target_disk_bytes / LBA) * LBA;
     let total_lbas = usable_bytes / LBA;
@@ -416,20 +416,22 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     // -------------------------------------------------------------------------
     // Step 1: Stream-decompress `.raw.zst` (or stream `.raw`) to `LBA 0..`
     // -------------------------------------------------------------------------
-    let mut reader = BufReader::with_capacity(256 * 1024, HashingSource::new(source));
-    let first_chunk = reader.fill_buf()?;
-    if first_chunk.len() < 4 {
-        return Err(UsbError::Layout(
-            "Linux To Go source image is truncated (< 4 bytes)".into(),
-        ));
+    let mut hashing_source = HashingSource::new(source);
+    let mut magic_bytes = [0u8; 4];
+    let mut magic_filled = 0usize;
+    while magic_filled < 4 {
+        let n = hashing_source.read(&mut magic_bytes[magic_filled..])?;
+        if n == 0 {
+            return Err(UsbError::Layout(
+                "Linux To Go source image is truncated (< 4 bytes)".into(),
+            ));
+        }
+        magic_filled += n;
     }
-    let magic_le = u32::from_le_bytes([
-        first_chunk[0],
-        first_chunk[1],
-        first_chunk[2],
-        first_chunk[3],
-    ]);
+    let magic_le = u32::from_le_bytes(magic_bytes);
     let is_zstd = is_zstd_or_skippable_magic(magic_le);
+    let chained = io::Cursor::new(magic_bytes).chain(hashing_source);
+    let mut reader = BufReader::with_capacity(256 * 1024, chained);
 
     let (raw_image_bytes, actual_raw_sha) = {
         let mut sink = RawImageSink::new(&mut aligned, max_raw_image_bytes)?;
@@ -453,7 +455,7 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
                 }
                 decoded_any = true;
                 sink.push_bytes(&decode_buf[..n])?;
-                let src_done = decoder.get_ref().get_ref().bytes_read;
+                let src_done = decoder.get_ref().get_ref().get_ref().1.bytes_read;
                 let src_tot = source_size_hint
                     .max(src_done)
                     .saturating_add(seed_payload_bytes)
@@ -480,7 +482,7 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
                     break;
                 }
                 sink.push_bytes(&copy_buf[..n])?;
-                let src_done = reader.get_ref().bytes_read;
+                let src_done = reader.get_ref().get_ref().1.bytes_read;
                 let src_tot = source_size_hint
                     .max(src_done)
                     .saturating_add(seed_payload_bytes)
@@ -495,7 +497,7 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
         sink.finish()?
     };
 
-    let hashing_src = reader.into_inner();
+    let (_, hashing_src) = reader.into_inner().into_inner();
     let compressed_bytes_read = hashing_src.bytes_read;
     let actual_compressed_sha = hex::encode(hashing_src.hasher.finalize());
 
@@ -615,25 +617,28 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
         seed_files,
     )?;
 
-    let has_offline_cache =
-        if let (Some((c_entries, _, _)), Some((c_start, _))) = (&cache_plan, gflcache_range) {
-            check_cancel(cancel_flag)?;
-            let base_done = compressed_bytes_read.saturating_add(seed_payload_bytes);
-            let grand_total = base_done.saturating_add(cache_raw_bytes).max(1);
-            let _ = populate_offline_cache_partition(
-                &mut aligned,
-                c_start * LBA,
-                cache_part_bytes,
-                "linux-togo",
-                c_entries,
-                progress,
-                base_done,
-                grand_total,
-            )?;
-            true
-        } else {
-            false
-        };
+    let has_offline_cache = if let (Some((cache_root, c_entries, _, _)), Some((c_start, _))) =
+        (&cache_plan, gflcache_range)
+    {
+        check_cancel(cancel_flag)?;
+        let base_done = compressed_bytes_read.saturating_add(seed_payload_bytes);
+        let grand_total = base_done.saturating_add(cache_raw_bytes).max(1);
+        let _ = populate_offline_cache_partition(
+            &mut aligned,
+            c_start * LBA,
+            cache_part_bytes,
+            "linux-togo",
+            cache_root,
+            c_entries,
+            cancel_flag,
+            progress,
+            base_done,
+            grand_total,
+        )?;
+        true
+    } else {
+        false
+    };
 
     // -------------------------------------------------------------------------
     // Step 4: Expand Partition 2 (`GFLROOT`) & Relocate Backup GPT to SSD End
@@ -759,6 +764,9 @@ struct SparseRangeCapture {
 
 impl SparseRangeCapture {
     const PAGE_BYTES: u64 = 65536;
+    /// Hard RAM cap (`128 MiB` = 2048 non-zero 64 KiB pages) so crafted `.raw.zst` images with
+    /// non-zero ESPs cannot exhaust host RAM during preflight.
+    const MAX_ALLOCATED_PAGES: usize = 2048;
 
     fn new(window_start: u64, window_len: u64) -> Self {
         Self {
@@ -770,7 +778,7 @@ impl SparseRangeCapture {
         }
     }
 
-    fn ingest(&mut self, chunk: &[u8]) {
+    fn ingest(&mut self, chunk: &[u8]) -> Result<(), UsbError> {
         let chunk_start = self.stream_pos;
         let chunk_end = chunk_start.saturating_add(chunk.len() as u64);
         self.stream_pos = chunk_end;
@@ -779,7 +787,7 @@ impl SparseRangeCapture {
         let ov_start = chunk_start.max(self.window_start);
         let ov_end = chunk_end.min(win_end);
         if ov_start >= ov_end {
-            return;
+            return Ok(());
         }
 
         let mut cur = ov_start;
@@ -792,6 +800,14 @@ impl SparseRangeCapture {
             let slice = &chunk[src_off..src_off + take];
 
             if self.pages.contains_key(&page_idx) || slice.iter().any(|&b| b != 0) {
+                if !self.pages.contains_key(&page_idx)
+                    && self.pages.len() >= Self::MAX_ALLOCATED_PAGES
+                {
+                    return Err(UsbError::Layout(
+                        "base Linux To Go ESP non-zero payload exceeds 128 MiB preflight memory cap"
+                            .into(),
+                    ));
+                }
                 let page = self
                     .pages
                     .entry(page_idx)
@@ -800,6 +816,7 @@ impl SparseRangeCapture {
             }
             cur += take as u64;
         }
+        Ok(())
     }
 }
 
@@ -1032,6 +1049,13 @@ fn validate_base_gpt_prefix_bytes(
             .try_into()
             .unwrap(),
     );
+    if old_alternate_lba <= root_last_lba
+        || known_raw_lbas.is_some_and(|tot| old_alternate_lba >= tot)
+    {
+        return Err(UsbError::Layout(format!(
+            "base Linux To Go GPT alternate_lba ({old_alternate_lba}) is out of bounds (root ends at LBA {root_last_lba})"
+        )));
+    }
 
     Ok(ParsedBaseGptPrefix {
         hdr_size,
@@ -1284,6 +1308,16 @@ pub fn preflight_linux_togo_image(
         }
         let prev_seen = raw_bytes_seen;
         raw_bytes_seen = raw_bytes_seen.saturating_add(n as u64);
+        // Enforce decompressed stream upper bound per chunk so a crafted `.raw.zst` bomb cannot
+        // spin through terabytes during preflight.
+        let max_preflight_raw_bytes = gflseed_start_opt
+            .and_then(|s| s.checked_mul(LBA))
+            .unwrap_or(64 * 1024 * 1024 * 1024);
+        if raw_bytes_seen > max_preflight_raw_bytes {
+            return Err(UsbError::Layout(format!(
+                "decompressed Linux To Go base image ({raw_bytes_seen} bytes) exceeds preflight bound ({max_preflight_raw_bytes} bytes)"
+            )));
+        }
 
         if prefix_buf.len() < gpt_prefix_bytes {
             let need = gpt_prefix_bytes - prefix_buf.len();
@@ -1299,8 +1333,19 @@ pub fn preflight_linux_togo_image(
                         parsed.base_part_count, parsed.root_last_lba
                     )));
                 }
-                let esp_off = parsed.esp_first_lba * LBA;
-                let esp_len = (parsed.esp_last_lba - parsed.esp_first_lba + 1) * LBA;
+                let esp_off = parsed.esp_first_lba.checked_mul(LBA).ok_or_else(|| {
+                    UsbError::Layout("base Linux To Go ESP offset overflow".into())
+                })?;
+                let esp_lbas = parsed
+                    .esp_last_lba
+                    .checked_sub(parsed.esp_first_lba)
+                    .and_then(|d| d.checked_add(1))
+                    .ok_or_else(|| {
+                        UsbError::Layout("base Linux To Go ESP LBA span overflow".into())
+                    })?;
+                let esp_len = esp_lbas.checked_mul(LBA).ok_or_else(|| {
+                    UsbError::Layout("base Linux To Go ESP length overflow".into())
+                })?;
                 if esp_len > MAX_PREFLIGHT_ESP_BYTES {
                     return Err(UsbError::Layout(format!(
                         "base Linux To Go ESP ({esp_len} bytes) exceeds 2 GiB safety limit"
@@ -1308,7 +1353,7 @@ pub fn preflight_linux_togo_image(
                 }
                 let mut cap = SparseRangeCapture::new(esp_off, esp_len);
                 cap.stream_pos = prev_seen;
-                cap.ingest(chunk);
+                cap.ingest(chunk)?;
                 esp_capture = Some(cap);
                 parsed_opt = Some(parsed);
                 continue;
@@ -1316,12 +1361,16 @@ pub fn preflight_linux_togo_image(
         }
 
         if let Some(ref mut cap) = esp_capture {
-            cap.ingest(chunk);
+            cap.ingest(chunk)?;
         }
 
         if !need_full_raw_hash
             && let Some(ref parsed) = parsed_opt
-            && raw_bytes_seen >= (parsed.esp_last_lba + 1) * LBA
+            && let Some(esp_end_b) = parsed
+                .esp_last_lba
+                .checked_add(1)
+                .and_then(|l| l.checked_mul(LBA))
+            && raw_bytes_seen >= esp_end_b
         {
             break;
         }
@@ -1338,7 +1387,11 @@ pub fn preflight_linux_togo_image(
             "base Linux To Go image ({raw_bytes_seen} bytes) is too small to contain a valid GPT"
         )));
     };
-    let esp_end_bytes = (parsed.esp_last_lba + 1) * LBA;
+    let esp_end_bytes = parsed
+        .esp_last_lba
+        .checked_add(1)
+        .and_then(|l| l.checked_mul(LBA))
+        .ok_or_else(|| UsbError::Layout("base Linux To Go ESP end offset overflow".into()))?;
     if raw_bytes_seen < esp_end_bytes {
         return Err(UsbError::Layout(format!(
             "truncated Linux To Go image: decompressed {raw_bytes_seen} bytes, but ESP ends at {esp_end_bytes} bytes"

@@ -100,12 +100,21 @@ impl ExfatGeometry {
                     est_clusters = actual_clusters;
                     continue;
                 }
+                // Lowering `est_clusters` can shrink `fat_secs` across an `spc` boundary and
+                // drop `heap_aligned` by `spc`, yielding `actual_clusters == est_clusters + 1`.
+                // Clamp to the exact FAT table capacity so `(ClusterCount + 2) * 4 <= FatLength * 512`
+                // strictly holds (Microsoft exFAT Rev 1.00 §3.1.6).
+                let max_clusters_in_fat = (fat_secs * SECTOR_BYTES / 4).saturating_sub(2);
+                let final_clusters = actual_clusters.min(max_clusters_in_fat);
                 let fat_secs_u32 = u32::try_from(fat_secs)
                     .map_err(|_| UsbError::Layout("exFAT FAT length exceeds u32".into()))?;
                 let heap_u32 = u32::try_from(heap_aligned)
                     .map_err(|_| UsbError::Layout("exFAT ClusterHeapOffset exceeds u32".into()))?;
-                let clusters_u32 = u32::try_from(actual_clusters)
+                let clusters_u32 = u32::try_from(final_clusters)
                     .map_err(|_| UsbError::Layout("exFAT ClusterCount exceeds u32".into()))?;
+                debug_assert!(
+                    u64::from(clusters_u32 + 2) * 4 <= u64::from(fat_secs_u32) * SECTOR_BYTES
+                );
                 break (fat_secs_u32, heap_u32, clusters_u32);
             };
 
@@ -483,5 +492,29 @@ mod tests {
             ExfatGeometry::for_size(2048, 2 * 1024 * 1024 * 1024 * 1024, upcase.len()).unwrap();
         assert_eq!(g2t.sectors_per_cluster, 1024); // 512 KiB clusters
         assert!(u64::from(g2t.cluster_count + 2) * 4 <= u64::from(g2t.fat_length) * SECTOR_BYTES);
+
+        // Regression test for exact MiB-aligned & arbitrary boundary sizes where lowering
+        // `est_clusters` crosses an `spc` alignment boundary (`(ClusterCount + 2) * 4 <= FatLength * 512`).
+        let mib = 1024 * 1024u64;
+        for &sz in &[
+            32_516 * mib,
+            34_817 * mib,
+            67_586 * mib,
+            100_355 * mib,
+            66_573_959_168u64,
+        ] {
+            let g = ExfatGeometry::for_size(2048, sz, upcase.len()).unwrap();
+            assert!(
+                u64::from(g.cluster_count + 2) * 4 <= u64::from(g.fat_length) * SECTOR_BYTES,
+                "FAT undersized for volume_bytes={sz}: clusters={}, fat_length={}",
+                g.cluster_count,
+                g.fat_length
+            );
+            assert!(
+                u64::from(g.cluster_heap_offset)
+                    + u64::from(g.cluster_count) * u64::from(g.sectors_per_cluster)
+                    <= g.total_sectors
+            );
+        }
     }
 }

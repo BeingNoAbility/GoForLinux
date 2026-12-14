@@ -139,13 +139,19 @@ pub fn walk_iso(iso: &Path) -> Result<(Vec<IsoEntry>, usize), UsbError> {
             hadris_iso::file::EntryType::Joliet { .. }
         );
 
+    const MAX_ISO_DEPTH: usize = 64;
     let mut out = Vec::new();
     let mut symlinks = 0usize;
     let mut visited: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<(String, hadris_iso::directory::DirectoryRef)> =
-        vec![(String::new(), root.dir_ref())];
+    let mut stack: Vec<(String, usize, hadris_iso::directory::DirectoryRef)> =
+        vec![(String::new(), 0, root.dir_ref())];
 
-    while let Some((prefix, dref)) = stack.pop() {
+    while let Some((prefix, depth, dref)) = stack.pop() {
+        if depth > MAX_ISO_DEPTH {
+            return Err(UsbError::UnsafePath(format!(
+                "ISO directory nesting exceeds {MAX_ISO_DEPTH} levels"
+            )));
+        }
         if !visited.insert(dref.extent.0) {
             continue;
         }
@@ -192,7 +198,7 @@ pub fn walk_iso(iso: &Path) -> Result<(Vec<IsoEntry>, usize), UsbError> {
                     size: 0,
                     extents: vec![],
                 });
-                stack.push((path, child));
+                stack.push((path, depth + 1, child));
             } else {
                 let extents: Vec<(u64, u64)> = entry
                     .extents()
@@ -231,7 +237,9 @@ pub fn analyze(iso: &Path) -> Result<(IsoAnalysis, Vec<IsoEntry>), UsbError> {
             continue;
         }
         a.file_count += 1;
-        a.total_file_bytes += e.size;
+        a.total_file_bytes = a.total_file_bytes.checked_add(e.size).ok_or_else(|| {
+            UsbError::Layout("ISO total file byte size overflow (crafted multi-extent ISO)".into())
+        })?;
         if a.largest_file.as_ref().is_none_or(|(_, s)| e.size > *s) {
             a.largest_file = Some((e.path.clone(), e.size));
         }

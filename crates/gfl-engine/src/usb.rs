@@ -218,6 +218,36 @@ pub fn flash_usb_direct<F>(
 where
     F: FnMut(WriteProgress),
 {
+    flash_usb_direct_cancellable(
+        svc,
+        disk_id,
+        iso,
+        payload,
+        allow_fixed_usb,
+        expected_size,
+        expected_serial,
+        offline_cache_dir,
+        None,
+        on_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn flash_usb_direct_cancellable<F>(
+    svc: &dyn DiskService,
+    disk_id: &str,
+    iso: &Path,
+    payload: &GeneratedPayload,
+    allow_fixed_usb: bool,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+    offline_cache_dir: Option<PathBuf>,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: &mut F,
+) -> Result<FlashUsbReport, EngineError>
+where
+    F: FnMut(WriteProgress),
+{
     let target = resolve_and_verify_target_disk(
         svc,
         disk_id,
@@ -232,7 +262,7 @@ where
         force_layout: None,
         iso9660_max_extent_bytes: None,
         offline_cache_dir,
-        cancel: None,
+        cancel,
     };
     preflight_iso_with_options(iso, payload, Some(target.size_bytes), &opts)?;
 

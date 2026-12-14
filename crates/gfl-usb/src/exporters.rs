@@ -40,46 +40,161 @@ pub struct VentoyInstalledRecipe {
     pub iso_exists_on_drive: bool,
 }
 
-/// Write bytes to `path` and flush to underlying storage (`sync_all`) so removable USB sticks on
-/// Windows never lose buffered metadata or config contents if unplugged promptly.
+const MAX_VENTOY_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_to_string_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000)
+        opts.custom_flags(0x0020_0000);
+    }
+    let f = opts.open(path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular file `{}`", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file `{}` exceeds {max_bytes}-byte limit", path.display()),
+        ));
+    }
+    let mut out = String::new();
+    f.take(max_bytes + 1).read_to_string(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file `{}` exceeds {max_bytes}-byte limit", path.display()),
+        ));
+    }
+    Ok(out)
+}
+
+fn open_write_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular target `{}`", path.display()),
+        ));
+    }
+    Ok(f)
+}
+
+/// Atomically write bytes to `path` via a sibling temp file + `sync_all()` + `rename()` so a
+/// mid-write crash, unplug, or `ENOSPC` never truncates an existing `ventoy/ventoy.json`.
 fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    f.write_all(bytes)?;
-    f.flush()?;
-    f.sync_all()
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink `{}`", path.display()),
+        ));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("gfl-out");
+    let tmp_path = parent.join(format!(".{file_name}.gfl-tmp-{}", std::process::id()));
+    let mut f = open_write_nofollow(&tmp_path)?;
+    let res = (|| -> std::io::Result<()> {
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Stream a `Read` source into `path` and `sync_all()` without buffering large packages in RAM.
 fn stream_write_and_sync(path: &Path, src: &mut dyn Read) -> std::io::Result<u64> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
+    let mut f = open_write_nofollow(path)?;
     let n = std::io::copy(src, &mut f)?;
     f.flush()?;
     f.sync_all()?;
     Ok(n)
 }
 
+#[derive(Default)]
+struct SeedDirNode {
+    subdirs: std::collections::BTreeMap<String, SeedDirNode>,
+    files: Vec<(String, Vec<u8>)>,
+}
+
+impl SeedDirNode {
+    fn insert(&mut self, rel_path: &str, contents: Vec<u8>) {
+        let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((leaf, dirs)) = parts.split_last() else {
+            return;
+        };
+        let mut cur = self;
+        for &d in dirs {
+            cur = cur.subdirs.entry(d.to_string()).or_default();
+        }
+        cur.files.push(((*leaf).to_string(), contents));
+    }
+
+    fn into_iso_files(self) -> Vec<IsoFile> {
+        let mut out = Vec::with_capacity(self.subdirs.len() + self.files.len());
+        for (dir_name, child) in self.subdirs {
+            out.push(IsoFile::Directory {
+                name: Arc::new(dir_name),
+                children: child.into_iso_files(),
+            });
+        }
+        for (file_name, contents) in self.files {
+            out.push(IsoFile::File {
+                name: Arc::new(file_name),
+                contents,
+            });
+        }
+        out
+    }
+}
+
 /// Build a tiny ISO (labelled `CIDATA` for cloud-init/Subiquity or `OEMDRV` for Anaconda)
 /// holding the unattended config, plus a `<out>.README.txt` with boot instructions.
 pub fn export_vm_seed_iso(payload: &GeneratedPayload, out_iso: &Path) -> Result<(), UsbError> {
+    let mut tree = SeedDirNode::default();
     for f in &payload.vm_seed_files {
         crate::check_rel_path(&f.path)?;
+        tree.insert(&f.path, f.contents.clone());
     }
-    let files: Vec<IsoFile> = payload
-        .vm_seed_files
-        .iter()
-        .map(|f| IsoFile::File {
-            name: Arc::new(f.path.clone()),
-            contents: f.contents.clone(),
-        })
-        .collect();
+    let files: Vec<IsoFile> = tree.into_iso_files();
     let input = InputFiles {
         path_separator: PathSeparator::ForwardSlash,
         files,
@@ -826,7 +941,7 @@ pub fn export_ventoy_bundle_with_mode(
     std::fs::create_dir_all(&ventoy_dir)?;
     let ventoy_json_path = ventoy_dir.join("ventoy.json");
     let (final_json, obsolete_templates, obsolete_archives) =
-        match std::fs::read_to_string(&ventoy_json_path) {
+        match read_to_string_bounded(&ventoy_json_path, MAX_VENTOY_JSON_BYTES) {
             Ok(existing) => {
                 merge_ventoy_json(&existing, &resolved_incoming_json, replace_templates)?
             }
@@ -1166,7 +1281,7 @@ pub fn remove_ventoy_recipe(ventoy_root: &Path, template_path: &str) -> Result<b
     let mut orphaned_archives: Vec<String> = Vec::new();
     let json_path = ventoy_root.join("ventoy").join("ventoy.json");
 
-    match std::fs::read_to_string(&json_path) {
+    match read_to_string_bounded(&json_path, MAX_VENTOY_JSON_BYTES) {
         Ok(raw) => {
             let trimmed = raw.trim_start_matches('\u{feff}').trim();
             if !trimmed.is_empty() {
