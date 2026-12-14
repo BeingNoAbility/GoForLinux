@@ -358,7 +358,7 @@ jobs:
           gh release upload "$TAG" "${META_ASSETS[@]}" --repo "$REPO" --clobber
 
       - name: Optional Cloudflare R2 zero-egress mirror upload (when R2 vars/secrets configured)
-        if: ${{ vars.R2_BUCKET != '' && vars.R2_ENDPOINT != '' && secrets.R2_ACCESS_KEY_ID != '' && secrets.R2_SECRET_ACCESS_KEY != '' }}
+        if: ${{ vars.R2_BUCKET != '' && vars.R2_ENDPOINT != '' }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -368,6 +368,10 @@ jobs:
           IMMUTABLE_TAG: ${{ steps.prepare.outputs.immutable_tag }}
         run: |
           set -euo pipefail
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+            echo "R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY not configured; skipping optional R2 mirror upload."
+            exit 0
+          fi
           aws s3 cp ./staged-togo/ "s3://${R2_BUCKET}/togo/${IMMUTABLE_TAG}/" \
             --endpoint-url "${R2_ENDPOINT}" \
             --recursive
