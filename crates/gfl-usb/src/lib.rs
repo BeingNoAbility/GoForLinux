@@ -388,6 +388,15 @@ fn resolve_grub_source(
         }
     }
 
+    let has_overlay_file = |boot_path: &str| -> bool {
+        let rel = strip_grub_device_prefix(boot_path);
+        !rel.is_empty()
+            && payload
+                .overlay_files
+                .iter()
+                .any(|f| f.path.eq_ignore_ascii_case(rel))
+    };
+
     for entry in &payload.boot_menu.entries {
         if let Some(ref k_ov) = entry.kernel_override
             && !has_iso_file(k_ov)
@@ -404,6 +413,14 @@ fn resolve_grub_source(
                 "ISO does not contain overridden initrd `{i_ov}` for boot entry `{}` (`{}`)",
                 entry.title, payload.distro_id
             )));
+        }
+        for extra in &entry.extra_initrds {
+            if !has_overlay_file(extra) && !has_iso_file(extra) {
+                return Err(UsbError::Layout(format!(
+                    "neither overlay nor ISO contains extra initrd `{extra}` for boot entry `{}` (`{}`)",
+                    entry.title, payload.distro_id
+                )));
+            }
         }
     }
 
@@ -1641,6 +1658,7 @@ pub(crate) mod tests {
                 extra_args: vec![],
                 kernel_override: Some("/d-i/gtk/vmlinuz".into()),
                 initrd_override: Some("/d-i/gtk/initrd.gz".into()),
+                extra_initrds: vec![],
                 base_args_override: None,
             },
             gfl_schema::BootEntry::standard(gfl_schema::BootEntryKind::TryLive, "Try Live", vec![]),

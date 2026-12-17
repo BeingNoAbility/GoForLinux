@@ -203,12 +203,10 @@ EOF
 enable gfl-togo-early.service
 disable systemd-firstboot.service
 EOF
-    install -d -m 0755 "$etc_root/etc/dracut.conf.d" "$etc_root/etc/initramfs-tools/conf.d" \
+    install -d -m 0755 "$etc_root/etc/dracut.conf.d" \
                        "$etc_root/etc/udev/rules.d" "$etc_root/etc/systemd/sleep.conf.d"
     printf 'hostonly="no"\nadd_drivers+=" btrfs uas usb_storage nvme vmd thunderbolt xhci_pci ehci_pci "\n' \
         > "$etc_root/etc/dracut.conf.d/90-gfl-togo-universal.conf"
-    printf 'MODULES=most\n' \
-        > "$etc_root/etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf"
     cat > "$etc_root/etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules" << 'EOF'
 # Leave internal non-USB host PC drives unmounted by default when roaming across machines.
 SUBSYSTEM=="block", ENV{ID_BUS}!="usb", KERNEL=="nvme*|sd*|vd*|mmcblk*", ENV{UDISKS_AUTO}="0"
@@ -284,7 +282,7 @@ EOF
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
             ubuntu-desktop-minimal linux-generic linux-firmware locales \
-            curl ca-certificates sudo openssh-client gnupg systemd-resolved \
+            curl ca-certificates sudo openssh-client openssh-server gnupg systemd-resolved \
             dracut zstd binutils console-setup kbd cpio \
             btrfs-progs systemd-zram-generator flatpak network-manager \
             shim-signed grub-efi-amd64 grub-efi-amd64-signed grub-efi-amd64-bin \
@@ -297,17 +295,11 @@ EOF
             locale-gen "$loc" || true
         done
         systemctl set-default graphical.target >/dev/null 2>&1 || true
+        systemctl disable ssh.service ssh.socket >/dev/null 2>&1 || true
 
-        if command -v dracut >/dev/null 2>&1; then
-            for kver in $(find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | sort -V); do
-                dracut --force --no-hostonly "/boot/initrd.img-${kver}" "$kver"
-            done
-        elif command -v update-initramfs >/dev/null 2>&1; then
-            update-initramfs -u -k all
-        else
-            echo "error: neither dracut nor update-initramfs found in Ubuntu chroot" >&2
-            exit 1
-        fi
+        for kver in $(find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | sort -V); do
+            dracut --force --no-hostonly "/boot/initrd.img-${kver}" "$kver"
+        done
 
         mkdir -p /etc/default
         if [ -f /etc/default/grub ]; then
@@ -417,6 +409,7 @@ elif [ "$FAMILY" = "fedora" ]; then
     chroot "$WORK_MNT" bash -euo pipefail -c '
         systemd-hwdb update >/dev/null 2>&1 || true
         systemctl set-default graphical.target >/dev/null 2>&1 || true
+        systemctl disable ssh.service ssh.socket >/dev/null 2>&1 || true
         if [ -f /usr/lib/systemd/system/plasmalogin.service ]; then
             systemctl enable -f plasmalogin.service >/dev/null 2>&1 || true
         elif [ -f /usr/lib/systemd/system/sddm.service ]; then
@@ -619,6 +612,11 @@ done
 umount -R "$WORK_MNT"
 losetup -d "$LOOP_DEV"
 LOOP_DEV=""
+
+if [ -f "$REPO_ROOT/scripts/verify-upstream-contracts.py" ] && command -v python3 >/dev/null 2>&1; then
+    echo "[gfl-togo] Running mandatory L0 offline contract gate on $RAW_PATH before compression..."
+    python3 "$REPO_ROOT/scripts/verify-upstream-contracts.py" togo --image "$RAW_PATH" --distro "$DISTRO_ID"
+fi
 
 echo "[gfl-togo] Compressing $RAW_PATH -> $ZST_PATH (Zstandard level 9, multi-threaded)..."
 zstd -T0 -9 --rm -f "$RAW_PATH" -o "$ZST_PATH"

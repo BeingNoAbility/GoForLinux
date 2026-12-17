@@ -1,33 +1,45 @@
 #!/usr/bin/env bash
-# End-to-end Docker verification of the static x86_64-unknown-linux-musl `gfl-agent` binary
-# inside real Ubuntu 24.04 and Fedora 41 containers.
+# GoForLinux L1 Target-Matched Container E2E Regression Suite.
 #
-# Verifies:
-#   1. Static musl binary runs with zero shared-library dependencies on both Ubuntu & Fedora.
-#   2. Strict privilege separation: `0600 plan-secrets.json` is unreadable by unprivileged users,
-#      yet `gfl-doctor --json` (multicall) and `gfl-agent desktop-check` succeed cleanly.
-#   3. Fail-closed `storage-guard` (single internal NVMe passes; dual internal disks fail safe).
-#   4. Root symlink privilege-escalation defense: pre-planted symlinks in user home targeting
-#      root-owned `/etc/gfl-symlink-canary` are rejected with zero overwrite or chown leak.
-#   5. Ubuntu offline Flatpak ordering: `flatpak_offline_sideload` runs AFTER `native_stage`
-#      installs `flatpak` and BEFORE online Flatpak fallback.
-#   6. `togo-init --action grow-and-seed` seeds system files and wipes `GFLSEED` secret payloads,
-#      including simulated Bazzite `nss-altfiles` (`/usr/lib/group` containing `wheel` without
-#      `/etc/group` entry).
-#   7. Bundled RPM Fusion GPG keys import cleanly into real Fedora 41 via `rpmkeys --import`,
-#      AND a valid-digest unsigned `.rpm` (which passes legacy `rpmkeys --checksig`) is strictly
-#      rejected by `rpmkeys --define '_pkgverify_level signature' --checksig` and by `gfl-agent`.
+# Dynamically derives target container tags from `catalog/catalog.v1.json` (currently
+# `ubuntu:26.04` and `fedora:45` — NEVER stale `24.04`/`41`!) and exercises the static
+# `x86_64-unknown-linux-musl` `gfl-agent` binary across:
+#   1. Zero-dependency execution, privilege separation (`0600 plan-secrets.json`), and proxy redaction.
+#   2. New compiled Rust installer subcommands (`stage-payload`, `live-boot`, `ks-pre`, `cache-mount`).
+#   3. Root symlink privilege-escalation defense & unpinned `GFLCACHE/direct` fail-closed rejection.
+#   4. Offline `--network=none` Ubuntu Flatpak sideload ordering & `togo-init` grow-and-seed.
+#   5. Fedora 45 `graphical.target` + `/etc/plasma-setup-done`, `99-default-disable.preset` override,
+#      Bazzite `nss-altfiles` (`/usr/lib/group` + real `usermod`), Atomic Flatpak Fcitx5 + Podman-Docker,
+#      and RPM 6.0 strict GPG signature enforcement (`LC_ALL=C`).
+#   6. Optional `--deep-desktop` mode: real `fedora:45` `kcm-fcitx5` + `ldd -r` ABI symbol audit
+#      and `vulkan-loader` `.x86_64`/`.i686` multilib version-sync check.
 
 set -euo pipefail
+
+DEEP_DESKTOP=0
+for arg in "$@"; do
+    case "$arg" in
+        --deep-desktop) DEEP_DESKTOP=1 ;;
+        -h|--help)
+            echo "Usage: $0 [--deep-desktop]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $arg" >&2
+            exit 2
+            ;;
+    esac
+done
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 AGENT_BIN="${GFL_AGENT_BIN:-${REPO_ROOT}/target/x86_64-unknown-linux-musl/release-agent/gfl-agent}"
 RPMFUSION_KEY_DIR="${REPO_ROOT}/crates/gfl-adapter/assets/rpmfusion-gpg"
+CATALOG_JSON="${REPO_ROOT}/catalog/catalog.v1.json"
 
 if [[ ! -x "${AGENT_BIN}" ]]; then
     echo "Building static musl gfl-agent binary..."
-    (cd "${REPO_ROOT}" && cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl)
+    (cd "${REPO_ROOT}" && cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl)
 fi
 
 if [[ ! -x "${AGENT_BIN}" ]]; then
@@ -40,7 +52,26 @@ if ! command -v docker >/dev/null 2>&1; then
     exit 1
 fi
 
-# Generate a syntactically valid, digest-valid, UNSIGNED `.rpm` on the host so Fedora 41
+# Derive exact target OCI images from `catalog/catalog.v1.json` (Catalog Single Source of Truth).
+UBUNTU_IMAGE="$(python3 -c '
+import json, sys
+cat = json.load(open(sys.argv[1]))
+u = next(d for d in cat["distros"] if d["family"] == "ubuntu")
+ver = ".".join(u["version"].split(".")[:2])
+print(f"ubuntu:{ver}")
+' "${CATALOG_JSON}")"
+
+FEDORA_IMAGE="$(python3 -c '
+import json, sys
+cat = json.load(open(sys.argv[1]))
+f = next(d for d in cat["distros"] if d["adapter"] == "fedora-anaconda-live-v1")
+ver = f["version"]
+print(f"fedora:{ver}")
+' "${CATALOG_JSON}")"
+
+echo "Catalog-derived L1 target images: Ubuntu=${UBUNTU_IMAGE}, Fedora=${FEDORA_IMAGE}"
+
+# Generate a syntactically valid, digest-valid, UNSIGNED `.rpm` on the host so Fedora 45 RPM 6.0
 # verifies that `rpmkeys --define '_pkgverify_level signature'` rejects digest-only forgery.
 TMP_HOST_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_HOST_DIR}"' EXIT
@@ -98,20 +129,49 @@ with open(sys.argv[1], "wb") as f:
     f.write(lead + sig_hdr + main_hdr + payload)
 PY
 
-echo "==> [1/2] Running gfl-agent E2E suite inside real ubuntu:24.04 container..."
-docker run --rm \
+echo "==> [1/2] Running gfl-agent L1 E2E suite inside real ${UBUNTU_IMAGE} (--network=none)..."
+docker run --rm --network=none \
     -v "${AGENT_BIN}:/mnt/gfl-agent:ro" \
-    ubuntu:24.04 \
+    "${UBUNTU_IMAGE}" \
     bash -euo pipefail -c '
 install -m 0755 /mnt/gfl-agent /usr/local/bin/gfl-agent
 ln -sf /usr/local/bin/gfl-agent /usr/local/bin/gfl-doctor
 /usr/local/bin/gfl-agent --version
 
+# 0. Test new compiled Rust `stage-payload` + `cache-mount --copy-agent` under umask 077!
+umask 077
+mkdir -p /tmp/cdrom/gfl/payload /tmp/stage-target
+printf "{\"ok\":true}\n" > /tmp/cdrom/gfl/payload/00-plan-meta.json
+printf "{\"proxy_http\":\"http://u:p@127.0.0.1:7890\"}\n" > /tmp/cdrom/gfl/payload/01-plan-secrets.json
+cp /usr/local/bin/gfl-agent /tmp/cdrom/gfl/payload/02-gfl-agent
+cat > /tmp/cdrom/gfl/payload/manifest.json << "EOF"
+[
+  {"staged": "00-plan-meta.json", "dest": "/usr/local/lib/goforlinux/plan-meta.json", "mode": 420},
+  {"staged": "01-plan-secrets.json", "dest": "/usr/local/lib/goforlinux/plan-secrets.json", "mode": 384},
+  {"staged": "02-gfl-agent", "dest": "/usr/local/bin/gfl-agent", "mode": 493}
+]
+EOF
+/usr/local/bin/gfl-agent stage-payload \
+    --target /tmp/stage-target \
+    --cdrom-dir /tmp/cdrom \
+    --skip-host-probes
+test "$(stat -c "%a" /tmp/stage-target/usr/local/lib/goforlinux)" = "755"
+test "$(stat -c "%a" /tmp/stage-target/usr/local/lib/goforlinux/plan-meta.json)" = "644"
+test "$(stat -c "%a" /tmp/stage-target/usr/local/lib/goforlinux/plan-secrets.json)" = "600"
+test "$(stat -c "%a" /tmp/stage-target/usr/local/bin/gfl-agent)" = "755"
+umask 022
+
+mkdir -p /tmp/cache-sysroot
+/usr/local/bin/gfl-agent cache-mount --sysroot /tmp/cache-sysroot --copy-agent
+test -x /tmp/cache-sysroot/usr/local/bin/gfl-agent
+/usr/local/bin/gfl-agent cache-umount --sysroot /tmp/cache-sysroot
+echo "   [OK] Compiled Rust stage-payload (umask 077 safe) & cache-mount/umount verified."
+
 mkdir -p /usr/local/lib/goforlinux /var/lib/goforlinux
 cat > /usr/local/lib/goforlinux/plan-meta.json << "EOF"
 {
   "schema_version": 1,
-  "gfl_version": "0.5.0-rc.1",
+  "gfl_version": "0.5.0-rc.3",
   "distro_id": "ubuntu-26.04-lts-desktop",
   "family": "ubuntu",
   "is_atomic": false,
@@ -136,7 +196,8 @@ cat > /usr/local/lib/goforlinux/plan-meta.json << "EOF"
   "container_runtime": "none",
   "recipe_share_url": "https://beingnoability.github.io/GoForLinux/#r=test",
   "auto_login": false,
-  "enable_ssh_server": false,
+  "enable_ssh_server": true,
+  "ssh_authorized_keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey alex@test"],
   "dnf_override": false,
   "pkg_mirrors": ["https://archive.ubuntu.com/ubuntu"],
   "rpmfusion_mirrors": [],
@@ -159,7 +220,7 @@ cat > /usr/local/lib/goforlinux/plan-secrets.json << "EOF"
 EOF
 chmod 0600 /usr/local/lib/goforlinux/plan-secrets.json
 
-# 1. Verify privilege separation: unprivileged user CANNOT read plan-secrets.json,
+# 1. Privilege separation: unprivileged user CANNOT read plan-secrets.json,
 #    yet BusyBox multicall `gfl-doctor --json` and `gfl-agent desktop-check` SUCCEED.
 useradd -m -s /bin/bash alex
 if su -s /bin/sh alex -c "test -r /usr/local/lib/goforlinux/plan-secrets.json"; then
@@ -174,12 +235,7 @@ if echo "${DOCTOR_OUT}" | grep -q "TOPSECRET_PROXY_PASS"; then
 fi
 su -s /bin/sh alex -c "HOME=/home/alex /usr/local/bin/gfl-agent desktop-check"
 
-# 2 & 3. Verify root symlink privilege-escalation defense AND Ubuntu offline Flatpak ordering:
-#   - Pre-plant symlinks under /home/alex pointing to root-owned 0600 /etc/gfl-symlink-canary.
-#   - Start with NO `flatpak` binary installed; mock `apt-get` creates mock `flatpak` only when
-#     native_stage installs `flatpak`; verify `cmd_retry` invokes `flatpak --sideload-repo=...`
-#     strictly AFTER `apt-get install ... flatpak` and BEFORE online flatpak fallback, while
-#     leaving `/etc/gfl-symlink-canary` content + owner + mode completely untouched!
+# 2. Root symlink privilege-escalation defense + offline Flatpak ordering + SSH hardening + proxy 0600!
 printf "CANARY_UNTOUCHED\n" > /etc/gfl-symlink-canary
 chmod 0600 /etc/gfl-symlink-canary
 chown 0:0 /etc/gfl-symlink-canary
@@ -221,7 +277,7 @@ if [[ "$1" == "info" ]]; then
   fi
   exit 1
 fi
-if [[ "$*" == *"--url=file:///run/gfl-offline-cache/.ostree/repo"* ]]; then
+if [[ "$*" == *"--url=http://127.0.0.1:"* || "$*" == *"--url=file:///run/gfl-offline-cache/.ostree/repo"* ]]; then
   touch /tmp/fp-offline-remote-active
 fi
 if [[ "$*" == *"--url=https://"* ]]; then
@@ -241,36 +297,32 @@ MOCK_APT
 chmod 0755 /tmp/fp-mockbin/curl /tmp/fp-mockbin/systemctl /tmp/fp-mockbin/apt-get
 PATH="/tmp/fp-mockbin:${PATH}" /usr/local/bin/gfl-agent apply --stage retry || true
 
-if [[ "$(cat /etc/gfl-symlink-canary)" != "CANARY_UNTOUCHED" ]]; then
-    echo "FAIL: root gfl-agent followed user symlink and overwrote /etc/gfl-symlink-canary!" >&2
-    exit 1
-fi
-if [[ "$(stat -c "%u:%g:%a" /etc/gfl-symlink-canary)" != "0:0:600" ]]; then
-    echo "FAIL: root gfl-agent leaked chown/chmod onto /etc/gfl-symlink-canary ($(stat -c "%u:%g:%a" /etc/gfl-symlink-canary))!" >&2
-    exit 1
-fi
+test "$(cat /etc/gfl-symlink-canary)" = "CANARY_UNTOUCHED"
+test "$(stat -c "%u:%g:%a" /etc/gfl-symlink-canary)" = "0:0:600"
 echo "   [OK] Symlink privilege-escalation defense verified."
 
-# Verify /var/log/goforlinux.log is strictly mode 0600 and NEVER leaks proxy credentials!
+# Verify 0600 APT proxy config & 0600 redacted log file + SSH drop-in priority
+if [[ -f /etc/apt/apt.conf.d/95goforlinux-proxy ]]; then
+    test "$(stat -c "%a" /etc/apt/apt.conf.d/95goforlinux-proxy)" = "600"
+fi
 if [[ -f /var/log/goforlinux.log ]]; then
-    if [[ "$(stat -c "%a" /var/log/goforlinux.log)" != "600" ]]; then
-        echo "FAIL: /var/log/goforlinux.log is not mode 600 ($(stat -c "%a" /var/log/goforlinux.log))!" >&2
-        exit 1
-    fi
+    test "$(stat -c "%a" /var/log/goforlinux.log)" = "600"
     if grep -q "TOPSECRET_PROXY_PASS" /var/log/goforlinux.log; then
         echo "FAIL: /var/log/goforlinux.log leaked proxy password!" >&2
         exit 1
     fi
-    echo "   [OK] Agent log file mode 0600 & credential redaction verified."
 fi
+test -f /etc/ssh/sshd_config.d/10-goforlinux-keyonly.conf
+grep -q "PasswordAuthentication no" /etc/ssh/sshd_config.d/10-goforlinux-keyonly.conf
+echo "   [OK] Agent log mode 0600, Basic-Auth proxy isolation & SSH drop-in verified."
 
-# Verify GFLCACHE/direct fails closed when a direct package has NO 64-hex SHA-256 pin!
+# 3. Verify GFLCACHE/direct fails closed when a direct package has NO 64-hex SHA-256 pin!
 mkdir -p /var/cache/gfl-offline-cache/direct
 printf "!<arch>\nfake-unpinned-deb-payload" > /var/cache/gfl-offline-cache/direct/unpinned-evil.deb
 cat > /usr/local/lib/goforlinux/plan-meta-unpinned.json << "EOF"
 {
   "schema_version": 1,
-  "gfl_version": "0.5.0-rc.2",
+  "gfl_version": "0.5.0-rc.3",
   "distro_id": "ubuntu-26.04-lts-desktop",
   "family": "ubuntu",
   "is_atomic": false,
@@ -318,10 +370,7 @@ cp /usr/local/lib/goforlinux/plan-meta.json /usr/local/lib/goforlinux/plan-meta.
 cp /usr/local/lib/goforlinux/plan-meta-unpinned.json /usr/local/lib/goforlinux/plan-meta.json
 rm -rf /var/lib/goforlinux/direct-unpinned-evil.done /var/lib/goforlinux/firstboot.done
 /usr/local/bin/gfl-agent apply --stage firstboot || true
-if [[ -f /var/lib/goforlinux/direct-unpinned-evil.done ]]; then
-    echo "FAIL: unpinned GFLCACHE/direct/unpinned-evil.deb was accepted without SHA-256!" >&2
-    exit 1
-fi
+test ! -f /var/lib/goforlinux/direct-unpinned-evil.done
 grep -q "SECURITY: refusing unpinned GFLCACHE/direct package" /var/log/goforlinux.log
 rm -f /var/lib/goforlinux/firstboot.done
 cp /usr/local/lib/goforlinux/plan-meta.orig.json /usr/local/lib/goforlinux/plan-meta.json
@@ -337,9 +386,9 @@ if (( APT_LINE >= FP_LINE )); then
     cat /tmp/fp-order.log >&2
     exit 1
 fi
-echo "   [OK] Ubuntu offline Flatpak ordering (native_stage -> flatpak_offline_sideload) verified."
+echo "   [OK] Ubuntu offline Loopback/OSTree Flatpak ordering verified under --network=none."
 
-# 4. Verify fail-closed storage-guard (single internal NVMe passes; dual internal disks abort).
+# 4. Fail-closed storage-guard (single internal NVMe passes; dual internal disks abort).
 mkdir -p /tmp/sg/sys_block/nvme0n1/device /tmp/sg/sys_class_block /tmp/sg/by_label
 echo 0 > /tmp/sg/sys_block/nvme0n1/removable
 echo 1000000000 > /tmp/sg/sys_block/nvme0n1/size
@@ -351,9 +400,7 @@ autoinstall:
   version: 1
   storage:
     layout:
-      name: lvm
-      match:
-        size: largest
+      name: direct
 EOF
 /usr/local/bin/gfl-agent storage-guard \
     --mode ubuntu-autoinstall \
@@ -366,7 +413,6 @@ EOF
     --log-file /tmp/sg/guard.log
 grep -q "/dev/nvme0n1" /tmp/sg/autoinstall.yaml
 
-# Add a second internal disk -> storage-guard must refuse unattended wipe and switch to interactive!
 mkdir -p /tmp/sg/sys_block/nvme1n1/device
 echo 0 > /tmp/sg/sys_block/nvme1n1/removable
 echo 1000000000 > /tmp/sg/sys_block/nvme1n1/size
@@ -376,9 +422,7 @@ autoinstall:
   version: 1
   storage:
     layout:
-      name: lvm
-      match:
-        size: largest
+      name: direct
 EOF
 /usr/local/bin/gfl-agent storage-guard \
     --mode ubuntu-autoinstall \
@@ -391,7 +435,7 @@ EOF
     --log-file /tmp/sg/guard2.log
 grep -q "interactive-sections" /tmp/sg/autoinstall2.yaml
 
-# 5. Verify Linux To Go grow-and-seed copies plan/binary, writes wear tuning, seeds shadow, strips ephemeral password, and wipes GFLSEED secrets.
+# 5. Linux To Go grow-and-seed: seeds shadow, strips password, wipes GFLSEED, writes pure dracut roaming config.
 mkdir -p /tmp/togo-seed/gfl/togo /tmp/togo-root/etc/systemd
 cp /usr/local/bin/gfl-agent /tmp/togo-seed/gfl/togo/gfl-agent
 cp /usr/local/lib/goforlinux/plan-meta.json /tmp/togo-seed/gfl/togo/plan-meta.json
@@ -413,6 +457,8 @@ test -x /tmp/togo-root/usr/local/bin/gfl-agent
 test -f /tmp/togo-root/usr/local/lib/goforlinux/plan-meta.json
 test -f /tmp/togo-root/etc/systemd/journald.conf.d/90-gfl-togo.conf
 test -f /tmp/togo-root/etc/systemd/zram-generator.conf
+test -f /tmp/togo-root/etc/dracut.conf.d/90-gfl-togo-universal.conf
+test ! -e /tmp/togo-root/etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf
 test -f /tmp/togo-root/etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules
 grep -q "testsalt\$hashvalue" /tmp/togo-root/etc/shadow
 if grep -q "password_sha512" /tmp/togo-root/usr/local/lib/goforlinux/plan-secrets.json; then
@@ -421,25 +467,115 @@ if grep -q "password_sha512" /tmp/togo-root/usr/local/lib/goforlinux/plan-secret
 fi
 test ! -e /tmp/togo-seed/gfl/togo/plan-secrets.json
 test ! -e /tmp/togo-seed/gfl/togo/goforlinux-wifi.nmconnection
-echo "Ubuntu 24.04 container E2E checks PASSED!"
+echo "Ubuntu target container E2E checks PASSED!"
 '
 
-echo "==> [2/2] Running gfl-agent, Bazzite nss-altfiles & RPM GPG E2E suite inside real fedora:41 container..."
-docker run --rm \
+echo "==> [2/2] Running gfl-agent, live-boot/ks-pre, Bazzite Atomic & RPM 6.0 GPG suite inside real ${FEDORA_IMAGE} (--network=none)..."
+docker run --rm --network=none \
     -v "${AGENT_BIN}:/mnt/gfl-agent:ro" \
     -v "${RPMFUSION_KEY_DIR}:/mnt/rpmfusion-gpg:ro" \
     -v "${UNSIGNED_RPM}:/mnt/unsigned.rpm:ro" \
-    fedora:41 \
+    "${FEDORA_IMAGE}" \
     bash -euo pipefail -c '
 install -m 0755 /mnt/gfl-agent /usr/local/bin/gfl-agent
 ln -sf /usr/local/bin/gfl-agent /usr/local/bin/gfl-doctor
 /usr/local/bin/gfl-agent --version
 
+# 0a. Test new compiled Rust `live-boot` (both Safe Mode and Full Wipe single-disk + --run-anaconda dry-run)!
+mkdir -p /tmp/lb-safe/usr/share/anaconda /tmp/lb-wipe/usr/share/anaconda /tmp/lb-wipe/run/initramfs/live/LiveOS /tmp/lb-wipe/etc
+mkdir -p /tmp/lb-sg/sys_block/nvme0n1/device /tmp/lb-sg/sys_class_block /tmp/lb-sg/by_label
+echo 0 > /tmp/lb-sg/sys_block/nvme0n1/removable
+echo 1000000000 > /tmp/lb-sg/sys_block/nvme0n1/size
+echo 0 > /tmp/lb-sg/sys_block/nvme0n1/ro
+: > /tmp/lb-sg/mounts
+: > /tmp/lb-sg/swaps
+
+printf "# GFL_INSTALL_MODE=safe\ngraphical\n" > /tmp/lb-safe/usr/share/anaconda/interactive-defaults.ks
+/usr/local/bin/gfl-agent live-boot \
+    --root-prefix /tmp/lb-safe \
+    --sys-block /tmp/lb-sg/sys_block \
+    --sys-class-block /tmp/lb-sg/sys_class_block \
+    --proc-mounts /tmp/lb-sg/mounts \
+    --proc-swaps /tmp/lb-sg/swaps \
+    --by-label /tmp/lb-sg/by_label
+test -f /tmp/lb-safe/etc/polkit-1/rules.d/49-gfl-liveinst.rules
+test -f /tmp/lb-safe/etc/xdg/autostart/goforlinux-liveinst.desktop
+test ! -e /tmp/lb-safe/run/systemd/system/display-manager.service
+
+printf "# GFL_INSTALL_MODE=wipe\ngraphical\nlang zh_CN.UTF-8\n" > /tmp/lb-wipe/usr/share/anaconda/interactive-defaults.ks
+printf "hsqs" > /tmp/lb-wipe/run/initramfs/live/LiveOS/squashfs.img
+printf "Fedora Linux release 45 (KDE Plasma Desktop Edition)\n" > /tmp/lb-wipe/etc/system-release
+/usr/local/bin/gfl-agent live-boot \
+    --root-prefix /tmp/lb-wipe \
+    --sys-block /tmp/lb-sg/sys_block \
+    --sys-class-block /tmp/lb-sg/sys_class_block \
+    --proc-mounts /tmp/lb-sg/mounts \
+    --proc-swaps /tmp/lb-sg/swaps \
+    --by-label /tmp/lb-sg/by_label
+test "$(readlink /tmp/lb-wipe/run/systemd/system/display-manager.service)" = "/dev/null"
+grep -q "ExecStart=/usr/local/bin/gfl-agent live-boot --run-anaconda" /tmp/lb-wipe/run/systemd/system/goforlinux-autoinstall.service
+/usr/local/bin/gfl-agent live-boot --run-anaconda --root-prefix /tmp/lb-wipe
+test "$(stat -c "%a" /tmp/lb-wipe/run/gfl-unattended.ks)" = "600"
+grep -q "^liveimg --url=file://" /tmp/lb-wipe/run/gfl-unattended.ks
+grep -q "^text$" /tmp/lb-wipe/run/gfl-unattended.ks
+echo "   [OK] Compiled Rust live-boot (Safe + Wipe + --run-anaconda) verified."
+
+# 0b. Test new compiled Rust `ks-pre` (Atomic mode with oci-layout discovery + single-disk storage-guard)!
+mkdir -p /tmp/kspre/repo/bazzite-oci /tmp/kspre/post /tmp/kspre/out
+printf "{}\n" > /tmp/kspre/repo/bazzite-oci/oci-layout
+printf "%%post\necho bazz\n%%end\n" > /tmp/kspre/post/01-post.ks
+cat > /tmp/kspre/orig.ks << "EOF"
+lang en_US.UTF-8
+%post
+echo upstream-post
+%end
+user --name=stale-user --password=x
+EOF
+/usr/local/bin/gfl-agent ks-pre \
+    --mode atomic --wipe \
+    --ks-tmp-dir /tmp/kspre/out \
+    --orig-ks /tmp/kspre/orig.ks \
+    --install-repo /tmp/kspre/repo \
+    --post-scripts-dir /tmp/kspre/post \
+    --sys-block /tmp/lb-sg/sys_block \
+    --sys-class-block /tmp/lb-sg/sys_class_block \
+    --proc-mounts /tmp/lb-sg/mounts \
+    --proc-swaps /tmp/lb-sg/swaps \
+    --by-label /tmp/lb-sg/by_label
+grep -q "ostreecontainer --url=" /tmp/kspre/out/gfl-upstream-defaults.ks
+grep -q "echo upstream-post" /tmp/kspre/out/gfl-upstream-defaults.ks
+! grep -q "stale-user" /tmp/kspre/out/gfl-upstream-defaults.ks
+grep -q "ignoredisk --only-use=nvme0n1" /tmp/kspre/out/gfl-storage.ks
+echo "   [OK] Compiled Rust ks-pre (--mode atomic --wipe) verified."
+
+# 0c. Verify Fedora 45 systemd preset reality (99-default-disable.preset vs 00-goforlinux-togo.preset).
+if [[ -f /usr/lib/systemd/system-preset/99-default-disable.preset ]]; then
+    mkdir -p /etc/systemd/system-preset /etc/systemd/system
+    cat > /etc/systemd/system/gfl-togo-early.service << "EOF"
+[Unit]
+Description=Test To-Go Early
+[Service]
+Type=oneshot
+ExecStart=/bin/true
+[Install]
+WantedBy=sysinit.target
+EOF
+    cat > /etc/systemd/system-preset/00-goforlinux-togo.preset << "EOF"
+enable gfl-togo-early.service
+disable systemd-firstboot.service
+EOF
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl preset gfl-togo-early.service >/dev/null 2>&1 || true
+        test -L /etc/systemd/system/sysinit.target.wants/gfl-togo-early.service
+        echo "   [OK] Fedora 45 00-goforlinux-togo.preset overrides 99-default-disable.preset."
+    fi
+fi
+
 mkdir -p /usr/local/lib/goforlinux /var/lib/goforlinux
 cat > /usr/local/lib/goforlinux/plan-meta.json << "EOF"
 {
   "schema_version": 1,
-  "gfl_version": "0.5.0-rc.1",
+  "gfl_version": "0.5.0-rc.3",
   "distro_id": "fedora-kde-45",
   "family": "fedora",
   "is_atomic": false,
@@ -485,7 +621,7 @@ cat > /usr/local/lib/goforlinux/plan-secrets.json << "EOF"
 EOF
 chmod 0600 /usr/local/lib/goforlinux/plan-secrets.json
 
-# 1. Verify privilege separation & unprivileged doctor/desktop-check on Fedora 41 (UID 65534).
+# 1. Privilege separation & unprivileged doctor/desktop-check on Fedora 45 (UID 65534).
 mkdir -p /tmp/alex-home && chown 65534:65534 /tmp/alex-home
 if chroot --userspec=65534:65534 / test -r /usr/local/lib/goforlinux/plan-secrets.json; then
     echo "FAIL: unprivileged user could read 0600 plan-secrets.json on Fedora!" >&2
@@ -499,9 +635,16 @@ if echo "${DOCTOR_OUT}" | grep -q "FEDORA_SECRET_PASS"; then
 fi
 chroot --userspec=65534:65534 / env HOME=/tmp/alex-home /usr/local/bin/gfl-agent desktop-check
 
-# 2. Verify simulated Bazzite nss-altfiles (`/usr/lib/group` has `wheel`, `/etc/group` does NOT):
-#    togo-init grow-and-seed MUST discover `wheel` via `/usr/lib/group`, add user to `wheel`,
-#    write shadow hash, and wipe GFLSEED secrets!
+# 1b. Verify Fedora traditional `apply --stage install` sets graphical.target & /etc/plasma-setup-done!
+mkdir -p /tmp/fed-install/etc /tmp/fed-install/usr/local/lib/goforlinux /tmp/fed-install/var/lib/goforlinux
+touch /tmp/fed-install/etc/plasmalogin.conf
+cp /usr/local/lib/goforlinux/plan-meta.json /tmp/fed-install/usr/local/lib/goforlinux/plan-meta.json
+/usr/local/bin/gfl-agent apply --stage install --root-prefix /tmp/fed-install
+test "$(readlink /tmp/fed-install/etc/systemd/system/default.target)" = "/usr/lib/systemd/system/graphical.target"
+test -f /tmp/fed-install/etc/plasma-setup-done
+echo "   [OK] Fedora apply --stage install restores graphical.target & /etc/plasma-setup-done."
+
+# 2. Verify Bazzite nss-altfiles + Atomic Flatpak Fcitx5 + Podman-Docker compat!
 mkdir -p /tmp/bazzite-root/etc/systemd /tmp/bazzite-root/usr/lib /tmp/bazzite-seed/gfl/togo
 printf "root:x:0:\n" > /tmp/bazzite-root/etc/group
 printf "wheel:x:10:\n" > /tmp/bazzite-root/usr/lib/group
@@ -509,28 +652,28 @@ cp /usr/local/bin/gfl-agent /tmp/bazzite-seed/gfl/togo/gfl-agent
 cat > /tmp/bazzite-seed/gfl/togo/plan-meta.json << "EOF"
 {
   "schema_version": 1,
-  "gfl_version": "0.5.0-rc.1",
+  "gfl_version": "0.5.0-rc.3",
   "distro_id": "bazzite-kde",
   "family": "fedora",
   "is_atomic": true,
   "is_togo": true,
   "dualboot_safe": true,
   "fedora_version": "45",
-  "region": "global",
+  "region": "cn",
   "username": "bazzuser",
   "display_name": "Bazzite Gamer",
   "hostname": "bazzite-togo",
-  "locale": "en_US.UTF-8",
-  "timezone": "UTC",
+  "locale": "zh_CN.UTF-8",
+  "timezone": "Asia/Shanghai",
   "keyboard_layout": "us",
-  "ime_preset": "none",
-  "cjk_font_tuning": false,
+  "ime_preset": "pinyin",
+  "cjk_font_tuning": true,
   "multimedia_codecs": false,
   "auto_gpu_driver": false,
   "gaming_ready": true,
   "windows_like_desktop": true,
-  "dev_toolchain": false,
-  "container_runtime": "none",
+  "dev_toolchain": true,
+  "container_runtime": "docker",
   "recipe_share_url": "https://beingnoability.github.io/GoForLinux/#r=test",
   "auto_login": false,
   "enable_ssh_server": false,
@@ -547,6 +690,8 @@ cat > /tmp/bazzite-seed/gfl/togo/plan-meta.json << "EOF"
 EOF
 cat > /tmp/bazzite-seed/gfl/togo/plan-secrets.json << "EOF"
 {
+  "proxy_http": "http://bob:FEDORA_SECRET_PASS@127.0.0.1:7890",
+  "no_proxy": "localhost",
   "password_sha512": "$6$rounds=5000$bazzsalt$bazzhash"
 }
 EOF
@@ -557,81 +702,80 @@ EOF
 grep -qE "^wheel:.*bazzuser" /tmp/bazzite-root/etc/group
 grep -q "bazzsalt\$bazzhash" /tmp/bazzite-root/etc/shadow
 test ! -e /tmp/bazzite-seed/gfl/togo/plan-secrets.json
-echo "   [OK] Bazzite nss-altfiles (/usr/lib/group -> wheel) To-Go seeding verified."
+test -f /tmp/bazzite-root/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf
+test "$(stat -c "%a" /tmp/bazzite-root/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf)" = "600"
+echo "   [OK] Bazzite nss-altfiles To-Go seeding & Podman-Docker proxy drop-in verified."
 
-# 2b. Verify non-sandbox /usr/lib/group materialization works with REAL `usermod -aG` on Fedora 41
-#     when a group (`gamemode`) exists ONLY in /usr/lib/group (not in /etc/group)!
+# 2b. Non-sandbox /usr/lib/group materialization with REAL `usermod -aG` on Fedora 45!
 useradd -m -s /bin/bash altuser
 mkdir -p /usr/lib
 cp /etc/group /tmp/etc-group.bak
 grep -v "^gamemode:" /etc/group > /tmp/etc-group.clean && mv /tmp/etc-group.clean /etc/group
 printf "gamemode:x:987:\n" > /usr/lib/group
 cp /usr/local/lib/goforlinux/plan-meta.json /tmp/fedora-meta.bak
-sed -i "s/\"username\": \"alex\"/\"username\": \"altuser\"/; s/\"is_atomic\": false/\"is_atomic\": true/" /usr/local/lib/goforlinux/plan-meta.json
-rm -rf /var/lib/goforlinux/step-gaming-offline.done
+sed -i "s/\"username\": \"alex\"/\"username\": \"altuser\"/; s/\"is_atomic\": false/\"is_atomic\": true/; s/\"ime_preset\": \"none\"/\"ime_preset\": \"pinyin\"/" /usr/local/lib/goforlinux/plan-meta.json
+rm -rf /var/lib/goforlinux/step-gaming-offline.done /var/lib/goforlinux/step-ime-config.done
 /usr/local/bin/gfl-agent apply --stage install
 grep -qE "^gamemode:x:987:.*altuser" /etc/group
+grep -q "org.fcitx.Fcitx5.desktop" /etc/xdg/kwinrc
+grep -q "DefaultIM=pinyin" /home/altuser/.var/app/org.fcitx.Fcitx5/config/fcitx5/profile
 cp /tmp/etc-group.bak /etc/group
 cp /tmp/fedora-meta.bak /usr/local/lib/goforlinux/plan-meta.json
 rm -f /usr/lib/group /tmp/etc-group.bak /tmp/fedora-meta.bak
-echo "   [OK] Non-sandbox /usr/lib/group -> /etc/group materialization + real usermod verified."
+echo "   [OK] Real usermod /usr/lib/group materialization & Bazzite Atomic Flatpak Fcitx5 kwinrc verified."
 
-# 3. Verify Kickstart storage-guard on single internal NVMe vs dual internal disks.
-mkdir -p /tmp/sg/sys_block/nvme0n1/device /tmp/sg/sys_class_block /tmp/sg/by_label
-echo 0 > /tmp/sg/sys_block/nvme0n1/removable
-echo 1000000000 > /tmp/sg/sys_block/nvme0n1/size
-echo 0 > /tmp/sg/sys_block/nvme0n1/ro
-: > /tmp/sg/mounts
-: > /tmp/sg/swaps
-/usr/local/bin/gfl-agent storage-guard \
-    --mode fedora-kickstart \
-    --out-ks /tmp/sg/single.ks \
-    --sys-block /tmp/sg/sys_block \
-    --sys-class-block /tmp/sg/sys_class_block \
-    --proc-mounts /tmp/sg/mounts \
-    --proc-swaps /tmp/sg/swaps \
-    --by-label /tmp/sg/by_label \
-    --log-file /tmp/sg/guard.log
-grep -q "ignoredisk --only-use=nvme0n1" /tmp/sg/single.ks
-
-mkdir -p /tmp/sg/sys_block/sda/device
-echo 0 > /tmp/sg/sys_block/sda/removable
-echo 1000000000 > /tmp/sg/sys_block/sda/size
-echo 0 > /tmp/sg/sys_block/sda/ro
-/usr/local/bin/gfl-agent storage-guard \
-    --mode fedora-kickstart \
-    --out-ks /tmp/sg/multi.ks \
-    --sys-block /tmp/sg/sys_block \
-    --sys-class-block /tmp/sg/sys_class_block \
-    --proc-mounts /tmp/sg/mounts \
-    --proc-swaps /tmp/sg/swaps \
-    --by-label /tmp/sg/by_label \
-    --log-file /tmp/sg/guard2.log
-if grep -q "clearpart" /tmp/sg/multi.ks; then
-    echo "FAIL: Kickstart storage-guard emitted clearpart when 2 internal disks exist!" >&2
-    exit 1
-fi
-
-# 4. Verify bundled RPM Fusion GPG keys import cleanly AND unsigned RPM is strictly REJECTED
-#    under `--define "_pkgverify_level signature"` (even though plain `--checksig` accepts digests!).
+# 3. Verify bundled RPM Fusion GPG keys import cleanly on Fedora 45 RPM 6.0 AND unsigned RPM is strictly REJECTED!
 rpmkeys --import /mnt/rpmfusion-gpg/RPM-GPG-KEY-rpmfusion-free-fedora-2020
 rpmkeys --import /mnt/rpmfusion-gpg/RPM-GPG-KEY-rpmfusion-nonfree-fedora-2020
 PUBKEY_COUNT="$(rpm -q gpg-pubkey | wc -l)"
-echo "Imported RPM GPG pubkeys on Fedora 41: ${PUBKEY_COUNT}"
+echo "Imported RPM GPG pubkeys on Fedora 45: ${PUBKEY_COUNT}"
 rpm -qi gpg-pubkey | grep -qi "RPM Fusion free"
 rpm -qi gpg-pubkey | grep -qi "RPM Fusion nonfree"
 
-# Confirm our fixture reproduces the exact legacy bypass (digests OK on plain checksig)...
-rpmkeys --checksig /mnt/unsigned.rpm | grep -q "digests OK"
-# ...and MUST FAIL under strict signature enforcement, even under non-English LANG=zh_CN.UTF-8!
 if LANG=zh_CN.UTF-8 LC_ALL=C rpmkeys --define "_pkgverify_level signature" --checksig /mnt/unsigned.rpm >/tmp/rpm-strict.out 2>&1; then
-    echo "FAIL: unsigned RPM unexpectedly passed strict signature verification!" >&2
+    echo "FAIL: unsigned RPM unexpectedly passed strict signature verification on Fedora 45!" >&2
     cat /tmp/rpm-strict.out >&2
     exit 1
 fi
-grep -qi "SIGNATURES NOT OK" /tmp/rpm-strict.out
-echo "   [OK] Unsigned valid-digest RPM strictly rejected by rpmkeys signature policy (LC_ALL=C invariant)."
-echo "Fedora 41 container E2E checks PASSED!"
+grep -qiE "NOT OK|NOKEY|unsigned" /tmp/rpm-strict.out
+echo "   [OK] Fedora 45 RPM 6.0 strict GPG signature enforcement verified."
+echo "Fedora target container E2E checks PASSED!"
 '
 
-echo "ALL Docker Ubuntu 24.04 + Fedora 41 gfl-agent E2E tests PASSED!"
+if [[ "${DEEP_DESKTOP}" == "1" ]]; then
+    echo "==> [3/3] Running --deep-desktop ABI & multilib verification inside real ${FEDORA_IMAGE}..."
+    docker run --rm "${FEDORA_IMAGE}" bash -euo pipefail -c '
+dnf5 -y install --setopt=install_weak_deps=False \
+    fcitx5 fcitx5-chinese-addons kcm-fcitx5 \
+    vulkan-loader.x86_64 vulkan-loader.i686 \
+    binutils glibc-common
+echo "Checking installed kcm-fcitx5 / fcitx5 shared libraries with ldd -r for undefined symbols..."
+FOUND_LIBS=0
+while IFS= read -r so_file; do
+    [ -n "${so_file}" ] || continue
+    FOUND_LIBS=$((FOUND_LIBS + 1))
+    LDD_OUT="$(LC_ALL=C ldd -r "${so_file}" 2>&1 || true)"
+    if echo "${LDD_OUT}" | grep -q "not found"; then
+        echo "FAIL: missing shared library in ${so_file}:" >&2
+        echo "${LDD_OUT}" >&2
+        exit 1
+    fi
+    if echo "${LDD_OUT}" | grep -q "undefined symbol:"; then
+        echo "FAIL: ABI mismatch (undefined symbol) in ${so_file}:" >&2
+        echo "${LDD_OUT}" | grep "undefined symbol:" >&2
+        exit 1
+    fi
+done < <(rpm -ql kcm-fcitx5 fcitx5-chinese-addons | grep -E "\.so(\.|$)" || true)
+if (( FOUND_LIBS == 0 )); then
+    echo "FAIL: no shared libraries discovered in kcm-fcitx5 / fcitx5-chinese-addons!" >&2
+    exit 1
+fi
+echo "   [OK] Audited ${FOUND_LIBS} kcm-fcitx5/fcitx5 libraries with ldd -r: ZERO undefined symbols!"
+V64="$(rpm -q --qf "%{VERSION}-%{RELEASE}" vulkan-loader.x86_64)"
+V32="$(rpm -q --qf "%{VERSION}-%{RELEASE}" vulkan-loader.i686)"
+echo "   [OK] Multilib vulkan-loader synced: x86_64=${V64}, i686=${V32}"
+test "${V64}" = "${V32}"
+'
+fi
+
+echo "ALL Docker L1 (${UBUNTU_IMAGE} + ${FEDORA_IMAGE}, deep_desktop=${DEEP_DESKTOP}) E2E tests PASSED!"

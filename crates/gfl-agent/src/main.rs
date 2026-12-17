@@ -5,6 +5,7 @@
 
 mod apply;
 mod desktop;
+mod installer;
 mod ntfs_steam;
 mod storage_guard;
 mod sys;
@@ -16,6 +17,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::apply::ApplyStage;
+use crate::installer::{KsPreMode, KsPreOptions, LiveBootOptions, StagePayloadOptions};
 use crate::storage_guard::StorageGuardConfig;
 use crate::sys::AgentPaths;
 use crate::togo::ToGoAction;
@@ -51,6 +53,12 @@ enum ToGoActionArg {
     GrowAndSeed,
     WearProtect,
     RoamingHarden,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum KsPreModeArg {
+    Live,
+    Atomic,
 }
 
 #[derive(Debug, Subcommand)]
@@ -137,6 +145,87 @@ enum Commands {
         plan_dir: Option<PathBuf>,
         #[arg(long)]
         state_dir: Option<PathBuf>,
+    },
+    /// Fedora Live boot orchestrator (`gfl-live-boot.service`) & unattended Anaconda runner.
+    LiveBoot {
+        #[arg(long)]
+        run_anaconda: bool,
+        #[arg(long)]
+        root_prefix: Option<PathBuf>,
+        #[arg(long, default_value = "/sys/block")]
+        sys_block: PathBuf,
+        #[arg(long, default_value = "/sys/class/block")]
+        sys_class_block: PathBuf,
+        #[arg(long, default_value = "/proc/mounts")]
+        proc_mounts: PathBuf,
+        #[arg(long, default_value = "/proc/swaps")]
+        proc_swaps: PathBuf,
+        #[arg(long, default_value = "/dev/disk/by-label")]
+        by_label: PathBuf,
+        #[arg(long, default_value = "/var/log/goforlinux-storage-guard.log")]
+        log_file: PathBuf,
+    },
+    /// Unified Kickstart `%pre` parser & storage-guard runner for Fedora Live and Bazzite Atomic.
+    KsPre {
+        #[arg(long, value_enum)]
+        mode: KsPreModeArg,
+        #[arg(long)]
+        wipe: bool,
+        #[arg(long)]
+        ks_tmp_dir: Option<PathBuf>,
+        #[arg(long)]
+        rootfsbase: Option<PathBuf>,
+        #[arg(long)]
+        orig_ks: Option<PathBuf>,
+        #[arg(long)]
+        install_repo: Option<PathBuf>,
+        #[arg(long)]
+        post_scripts_dir: Option<PathBuf>,
+        #[arg(long, default_value = "/sys/block")]
+        sys_block: PathBuf,
+        #[arg(long, default_value = "/sys/class/block")]
+        sys_class_block: PathBuf,
+        #[arg(long, default_value = "/proc/mounts")]
+        proc_mounts: PathBuf,
+        #[arg(long, default_value = "/proc/swaps")]
+        proc_swaps: PathBuf,
+        #[arg(long, default_value = "/dev/disk/by-label")]
+        by_label: PathBuf,
+        #[arg(long, default_value = "/var/log/goforlinux-storage-guard.log")]
+        log_file: PathBuf,
+    },
+    /// Mount `GFLCACHE` (or medium `gfl/cache`) read-only into target install sysroot.
+    CacheMount {
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<PathBuf>,
+        #[arg(long)]
+        copy_agent: bool,
+        #[arg(long, default_value = "/dev/disk/by-label")]
+        by_label: PathBuf,
+    },
+    /// Unmount offline cache mountpoint created by `cache-mount`.
+    CacheUmount {
+        #[arg(long)]
+        sysroot: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<PathBuf>,
+    },
+    /// Install staged Ubuntu payload files (`manifest.json`) into `/target` with explicit POSIX modes.
+    StagePayload {
+        #[arg(long)]
+        from_dir: Option<PathBuf>,
+        #[arg(long, default_value = "/target")]
+        target: PathBuf,
+        #[arg(long, default_value = "/cdrom")]
+        cdrom_dir: PathBuf,
+        #[arg(long, default_value = "/dev/disk/by-label")]
+        by_label: PathBuf,
+        #[arg(long, default_value = "/run/gfl-cidata")]
+        mount_dir: PathBuf,
+        #[arg(long)]
+        skip_host_probes: bool,
     },
 }
 
@@ -261,6 +350,98 @@ fn main() -> ExitCode {
         } => {
             let paths = AgentPaths::resolve(root_prefix, plan_dir, state_dir);
             apply::run_setup_nvidia_mok(&paths)
+        }
+        Commands::LiveBoot {
+            run_anaconda,
+            root_prefix,
+            sys_block,
+            sys_class_block,
+            proc_mounts,
+            proc_swaps,
+            by_label,
+            log_file,
+        } => {
+            let opts = LiveBootOptions {
+                root_prefix: root_prefix.unwrap_or_default(),
+                run_anaconda,
+                guard_cfg: StorageGuardConfig {
+                    sys_block_dir: sys_block,
+                    sys_class_block_dir: sys_class_block,
+                    proc_mounts,
+                    proc_swaps,
+                    by_label_dir: by_label,
+                    log_file,
+                },
+            };
+            installer::run_live_boot(&opts)
+        }
+        Commands::KsPre {
+            mode,
+            wipe,
+            ks_tmp_dir,
+            rootfsbase,
+            orig_ks,
+            install_repo,
+            post_scripts_dir,
+            sys_block,
+            sys_class_block,
+            proc_mounts,
+            proc_swaps,
+            by_label,
+            log_file,
+        } => {
+            let guard_cfg = StorageGuardConfig {
+                sys_block_dir: sys_block,
+                sys_class_block_dir: sys_class_block,
+                proc_mounts,
+                proc_swaps,
+                by_label_dir: by_label,
+                log_file,
+            };
+            let m = match mode {
+                KsPreModeArg::Live => KsPreMode::Live,
+                KsPreModeArg::Atomic => KsPreMode::Atomic,
+            };
+            let opts = KsPreOptions::from_args(
+                m,
+                wipe,
+                ks_tmp_dir,
+                rootfsbase,
+                orig_ks,
+                install_repo,
+                post_scripts_dir,
+                guard_cfg,
+            );
+            installer::run_ks_pre(&opts)
+        }
+        Commands::CacheMount {
+            sysroot,
+            target,
+            copy_agent,
+            by_label,
+        } => {
+            installer::run_cache_mount(sysroot.as_deref(), target.as_deref(), copy_agent, &by_label)
+        }
+        Commands::CacheUmount { sysroot, target } => {
+            installer::run_cache_umount(sysroot.as_deref(), target.as_deref())
+        }
+        Commands::StagePayload {
+            from_dir,
+            target,
+            cdrom_dir,
+            by_label,
+            mount_dir,
+            skip_host_probes,
+        } => {
+            let opts = StagePayloadOptions {
+                from_dir,
+                target_root: target,
+                cdrom_dir,
+                by_label_dir: by_label,
+                mount_dir,
+                skip_host_probes,
+            };
+            installer::run_stage_payload(&opts)
         }
     };
 

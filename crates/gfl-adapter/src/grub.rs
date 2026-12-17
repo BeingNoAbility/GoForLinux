@@ -257,12 +257,41 @@ fn grub_title(t: &str) -> String {
 }
 
 /// Rewrite volume-label and `--fs-uuid` search references inside the preserved original `grub.cfg`
-/// without mutating kernel/initrd paths or GRUB keywords.
+/// without mutating kernel/initrd paths or GRUB keywords, and strip `function ... { ... }`
+/// definitions nested inside `if` blocks (e.g. Fedora 45 Kiwi `/boot/grub2/grub.cfg`), which
+/// GRUB 2.12's parser rejects with `grub_script_yyerror` when wrapped inside `submenu`.
 fn rewrite_submenu_labels(orig: &str, original_label: Option<&str>) -> String {
     let mut lines = Vec::new();
     let trimmed_label = original_label.map(str::trim).filter(|l| !l.is_empty());
+    let mut if_depth: usize = 0;
+    let mut skip_fn_depth: usize = 0;
+    let mut stripped_fns: Vec<String> = Vec::new();
 
     for raw_line in orig.lines() {
+        let trimmed = raw_line.trim();
+        if skip_fn_depth > 0 {
+            let opens = trimmed.matches('{').count();
+            let closes = trimmed.matches('}').count();
+            skip_fn_depth = skip_fn_depth.saturating_add(opens).saturating_sub(closes);
+            continue;
+        }
+        if trimmed.starts_with("if ") || trimmed.starts_with("if\t") {
+            if_depth += 1;
+        } else if trimmed == "fi" || trimmed.starts_with("fi ") || trimmed.starts_with("fi;") {
+            if_depth = if_depth.saturating_sub(1);
+        }
+        if if_depth > 0 && trimmed.starts_with("function ") && trimmed.contains('{') {
+            if let Some(fn_name) = trimmed.split_whitespace().nth(1) {
+                stripped_fns.push(fn_name.trim_end_matches('{').to_string());
+            }
+            let opens = trimmed.matches('{').count();
+            let closes = trimmed.matches('}').count();
+            skip_fn_depth = opens.saturating_sub(closes);
+            continue;
+        }
+        if stripped_fns.iter().any(|f| trimmed == f) {
+            continue;
+        }
         // Rewrite `search ... --fs-uuid <old-iso-uuid>` in-place while preserving surrounding
         // `if ...; then` clauses and any custom `--set=<var>` target variable name.
         if SEARCH_FS_UUID_RE.is_match(raw_line) {
@@ -408,10 +437,11 @@ pub fn render_grub_cfg(
         }
         let mut linux_line = vec![linux_cmd.clone(), grub_quote(entry_kernel)];
         linux_line.extend(args);
-        let quoted_initrds: Vec<String> = match &e.initrd_override {
+        let mut quoted_initrds: Vec<String> = match &e.initrd_override {
             Some(ov) => vec![grub_quote(ov)],
             None => initrds.iter().map(|p| grub_quote(p)).collect(),
         };
+        quoted_initrds.extend(e.extra_initrds.iter().map(|p| grub_quote(p)));
         s.push_str(&format!(
             "menuentry \"{}\" --id {id}-{i} {{\n",
             grub_title(&e.title)
@@ -533,6 +563,7 @@ menuentry 'Real Entry' {
                 extra_args: vec!["autoinstall".into(), "ds=nocloud;s=/cdrom/gfl/seed/".into()],
                 kernel_override: None,
                 initrd_override: None,
+                extra_initrds: vec![],
                 base_args_override: None,
             }],
         );
@@ -554,23 +585,28 @@ menuentry 'Real Entry' {
     fn renders_fedora_and_preserves_quotes_around_rewritten_labels() {
         let m = menu(
             false,
-            vec![BootEntry {
-                kind: BootEntryKind::SafeInstall,
-                title: "GoForLinux".into(),
-                extra_args: vec![
-                    "inst.updates=file:///run/initramfs/live/gfl/updates-safe.img".into(),
-                ],
-                kernel_override: None,
-                initrd_override: None,
-                base_args_override: None,
-            }],
+            vec![
+                BootEntry::with_extra_initrds(
+                    BootEntryKind::SafeInstall,
+                    "GoForLinux",
+                    vec![],
+                    vec!["/gfl/live-overlay-safe.img".into()],
+                ),
+                BootEntry::standard(BootEntryKind::TryLive, "Try Live", vec![]),
+            ],
         );
         let cfg = render_grub_cfg(&m, Some(FEDORA_CFG), Some("Fedora-KDE-Live-45"));
         assert!(
             cfg.contains(
-                "linux /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb inst.updates=file:///run/initramfs/live/gfl/updates-safe.img"
+                "linux /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb\n    initrd /images/pxeboot/initrd.img /gfl/live-overlay-safe.img"
             ),
             "{cfg}"
+        );
+        assert!(
+            cfg.contains(
+                "menuentry \"Try Live\" --id gfl-try-live-1 {\n    set gfxpayload=keep\n    linux /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb\n    initrd /images/pxeboot/initrd.img\n}"
+            ),
+            "TryLive must NOT append extra_initrds:\n{cfg}"
         );
         assert!(
             !cfg.contains("CDLABEL=Fedora-KDE-Live-45") && !cfg.contains("-l 'Fedora-KDE-Live-45'"),
@@ -605,6 +641,7 @@ menuentry 'Real Entry' {
                     extra_args: vec!["auto=true".into(), "gfl.profile=safe".into()],
                     kernel_override: Some("/installer/vmlinuz".into()),
                     initrd_override: Some("/installer/initrd.gz".into()),
+                    extra_initrds: vec![],
                     base_args_override: Some(vec!["vga=788".into(), "quiet".into()]),
                 },
                 BootEntry::standard(
@@ -618,6 +655,7 @@ menuentry 'Real Entry' {
                     extra_args: vec!["auto=true".into(), "gfl.profile=wipe".into()],
                     kernel_override: Some("/installer/vmlinuz".into()),
                     initrd_override: Some("/installer/initrd.gz".into()),
+                    extra_initrds: vec![],
                     base_args_override: Some(vec!["vga=788".into(), "quiet".into()]),
                 },
             ],
@@ -687,6 +725,7 @@ menuentry 'Real Entry' {
                 extra_args: vec![],
                 kernel_override: None,
                 initrd_override: None,
+                extra_initrds: vec![],
                 base_args_override: None,
             }],
         );
@@ -753,6 +792,46 @@ menuentry 'Real Entry' {
             !cfg.contains("KDE 45"),
             "no trailing label words may remain:\n{cfg}"
         );
+    }
+
+    #[test]
+    fn strips_nested_function_inside_if_from_fedora_kiwi_submenu() {
+        let kiwi_orig = "\
+if [ \"$grub_platform\" == \"efi\" ]; then
+\tfunction load_video {
+\t\tinsmod efi_gop
+\t\tinsmod all_video
+\t}
+\tset basicgfx=\"nomodeset\"
+else
+\tfunction load_video {
+\t\tinsmod all_video
+\t}
+\tset basicgfx=\"nomodeset vga=791\"
+fi
+load_video
+menuentry \"Start Fedora-KDE-Desktop-Live\" {
+\tlinux ($root)/boot/x86_64/loader/linux quiet rhgb root=live:CDLABEL=Fedora-KDE-Live-45 rd.live.image
+\tinitrd ($root)/boot/x86_64/loader/initrd
+}
+";
+        let m = menu(
+            false,
+            vec![BootEntry::with_extra_initrds(
+                BootEntryKind::SafeInstall,
+                "GoForLinux Safe",
+                vec![],
+                vec!["/gfl/live-overlay-safe.img".into()],
+            )],
+        );
+        let cfg = render_grub_cfg(&m, Some(kiwi_orig), Some("Fedora-KDE-Live-45"));
+        assert!(!cfg.contains("function load_video"), "{cfg}");
+        assert!(cfg.contains("set basicgfx=\"nomodeset\""), "{cfg}");
+        assert!(
+            cfg.contains("submenu \"Advanced options (original boot menu)\""),
+            "{cfg}"
+        );
+        assert_eq!(cfg.matches('{').count(), cfg.matches('}').count(), "{cfg}");
     }
 
     #[test]

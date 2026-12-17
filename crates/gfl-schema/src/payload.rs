@@ -66,6 +66,9 @@ pub struct BootEntry {
     /// Optional per-entry initrd path override when an installer entry uses a distinct initramfs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initrd_override: Option<String>,
+    /// Additional initrd archive paths appended after the distro's initrd (GRUB multi-initrd).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_initrds: Vec<String>,
     /// Optional per-entry base kernel arguments override replacing the ISO's entry-0 base args.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_args_override: Option<Vec<String>>,
@@ -83,6 +86,24 @@ impl BootEntry {
             extra_args,
             kernel_override: None,
             initrd_override: None,
+            extra_initrds: Vec::new(),
+            base_args_override: None,
+        }
+    }
+
+    pub fn with_extra_initrds(
+        kind: BootEntryKind,
+        title: impl Into<String>,
+        extra_args: Vec<String>,
+        extra_initrds: Vec<String>,
+    ) -> Self {
+        Self {
+            kind,
+            title: title.into(),
+            extra_args,
+            kernel_override: None,
+            initrd_override: None,
+            extra_initrds,
             base_args_override: None,
         }
     }

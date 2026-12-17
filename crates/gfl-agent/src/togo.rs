@@ -299,11 +299,6 @@ pub fn apply_roaming_and_host_isolation(paths: &AgentPaths) {
         0o644,
     );
     let _ = write_file_mode(
-        &paths.root_path("/etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf"),
-        b"# Managed by GoForLinux (Linux To Go Iron Law 4: Cross-Machine Universal Initramfs)\nMODULES=most\n",
-        0o644,
-    );
-    let _ = write_file_mode(
         &paths.root_path("/etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules"),
         b"# Managed by GoForLinux (Linux To Go Iron Law 4: Host Internal Disk Isolation)\nSUBSYSTEM==\"block\", ENV{ID_BUS}!=\"usb\", KERNEL==\"nvme*|sd*|vd*|mmcblk*\", ENV{UDISKS_AUTO}=\"0\"\n",
         0o644,
@@ -1208,12 +1203,8 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     install_welcome_autostart(paths);
     register_firstboot_unit(paths);
 
-    // P0 Fix: If this Fedora To-Go golden image was built on a non-SELinux host (so `/usr/lib/systemd/systemd`
-    // lacks `init_exec_t`), stamp full SELinux contexts via `setfiles` before subsequent `SELINUX=enforcing` boots.
-    repair_missing_selinux_labels(paths, &meta);
-
-    // P0 Fix: Restore SELinux contexts on Fedora/Bazzite (resolving OSTree `/usr/local -> /var/usrlocal`)
-    // before display-manager / sshd start!
+    // Restore SELinux contexts on Fedora/Bazzite (resolving OSTree `/usr/local -> /var/usrlocal`)
+    // before display-manager / sshd start.
     restorecon_paths(
         paths,
         &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
@@ -1285,218 +1276,28 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     Ok(())
 }
 
-/// Self-healing SELinux relabel for traditional Fedora To-Go golden images built on non-SELinux
-/// hosts (where `dnf --installroot` skipped `security.selinux` xattrs, leaving `/usr/lib/systemd/systemd`
-/// unlabeled instead of `init_exec_t`). Runs `setfiles` once while Boot #1 is permissive (`enforcing=0`)
-/// so Boot #2+ starts cleanly under strict `SELINUX=enforcing`.
-fn repair_missing_selinux_labels(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
-    if paths.is_sandboxed() || meta.is_atomic {
+/// Sync keyboard layout & variant with live `systemd-localed` on Linux To Go first boot
+/// (`gfl-togo-early.service` runs before `dbus`/`systemd-localed` are started).
+pub fn sync_live_keymap(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
+    if paths.is_sandboxed() || meta.keyboard_layout.is_empty() || !command_exists("localectl") {
         return;
     }
-    let file_contexts = Path::new("/etc/selinux/targeted/contexts/files/file_contexts");
-    let systemd_bin = Path::new("/usr/lib/systemd/systemd");
-    if !file_contexts.is_file() || !systemd_bin.is_file() {
-        return;
-    }
-    let setfiles_bin = if Path::new("/usr/sbin/setfiles").is_file() {
-        "/usr/sbin/setfiles"
-    } else if command_exists("setfiles") {
-        "setfiles"
-    } else {
-        return;
-    };
-    let already_labeled = Command::new("ls")
-        .args(["-Z", "/usr/lib/systemd/systemd"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("init_exec_t"));
-    if already_labeled {
-        return;
-    }
-    paths.log(
-        "detected unlabeled SELinux rootfs on Fedora To-Go; running setfiles to restore full targeted contexts",
-    );
-    let _ = run_logged(
-        paths,
-        setfiles_bin,
-        &[
-            "-e",
-            "/proc",
-            "-e",
-            "/sys",
-            "-e",
-            "/dev",
-            "-e",
-            "/run",
-            "-e",
-            "/tmp",
-            "-e",
-            "/boot/efi",
-            "/etc/selinux/targeted/contexts/files/file_contexts",
-            "/",
-        ],
-        &[],
-    );
-    let post_ok = Command::new("ls")
-        .args(["-Z", "/usr/lib/systemd/systemd"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("init_exec_t"));
-    paths.log(&format!(
-        "post-setfiles verification on /usr/lib/systemd/systemd init_exec_t={post_ok}"
-    ));
-}
-
-/// Idempotent post-seed To-Go reconciliation executed by the **newly installed** `gfl-agent`
-/// during `gfl-firstboot.service`.
-///
-/// Why this exists: monthly published `.raw.zst` golden images ship with the `gfl-agent` binary
-/// baked at image build time, so `gfl-togo-early.service` on Boot #1 executes that older binary
-/// before copying the newer `gfl-agent` from `GFLSEED` into `/usr/local/bin/gfl-agent`.
-/// Running this reconciliation pass inside `gfl-firstboot.service` guarantees that even older
-/// published golden images receive every To-Go fix:
-/// 1. Repairs missing SELinux xattrs (Fedora) and expands writable `/var` / `/` Btrfs roots.
-/// 2. Removes any zeroed/wiped `GFLSEED` GPT partition entry (`<= 128 MiB`, partition >= 3 on
-///    the booted root disk, all-zero header) in pure Rust (+ `BLKPG_DEL_PARTITION`).
-/// 3. Re-applies zram-safe wear protection, persistent `gfl-togo-wear.service` (Bazzite), and
-///    roaming / host-disk isolation udev rules + SELinux contexts.
-pub fn reconcile_post_seed(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
-    if paths.is_sandboxed() || paths.is_done("togo-reconciled") {
-        return;
-    }
-    paths.log("running Linux To Go post-seed reconciliation (new gfl-agent)");
-    repair_missing_selinux_labels(paths, meta);
-    // Re-run online rootfs expansion using the new agent (fixes older Bazzite golden images whose
-    // baked `gfl-agent` attempted `btrfs filesystem resize max /sysroot` on read-only `/sysroot`).
-    expand_rootfs(paths);
-    // Ensure interactive `systemd-firstboot.service` can never block TTY1 on future boots.
-    #[cfg(unix)]
-    {
-        let fb_mask = paths.root_path("/etc/systemd/system/systemd-firstboot.service");
-        if !fb_mask.exists() {
-            let _ = std::os::unix::fs::symlink("/dev/null", &fb_mask);
-        }
-    }
-    apply_wear_protection(paths);
-    apply_roaming_and_host_isolation(paths);
-
-    // 0. Sync keyboard layout & variant with live `systemd-localed` (Ubuntu 26.04 / Fedora 45 /
-    //    Bazzite) since `gfl-togo-early.service` ran before `dbus`/`systemd-localed` were up.
-    if !meta.keyboard_layout.is_empty() && command_exists("localectl") {
-        let kb_var = meta.keyboard_variant.as_deref().unwrap_or("");
-        if !kb_var.is_empty() {
-            let _ = run_logged(
-                paths,
-                "localectl",
-                &["set-x11-keymap", &meta.keyboard_layout, "pc105", kb_var],
-                &[],
-            );
-        } else {
-            let _ = run_logged(
-                paths,
-                "localectl",
-                &["set-x11-keymap", &meta.keyboard_layout, "pc105"],
-                &[],
-            );
-        }
-    }
-
-    // 1. Ensure zram0 swap is active if `systemd-zram-generator` is present and `/proc/swaps`
-    //    currently has no `/dev/zram*` (e.g. disabled by an older golden image's `swapoff -a`).
-    let has_zram_swap = fs::read_to_string("/proc/swaps")
-        .ok()
-        .is_some_and(|s| s.lines().skip(1).any(|l| l.starts_with("/dev/zram")));
-    if !has_zram_swap && command_exists("systemctl") {
-        let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
-        if !run_logged(
+    let kb_var = meta.keyboard_variant.as_deref().unwrap_or("");
+    if !kb_var.is_empty() {
+        let _ = run_logged(
             paths,
-            "systemctl",
-            &["restart", "systemd-zram-setup@zram0.service"],
+            "localectl",
+            &["set-x11-keymap", &meta.keyboard_layout, "pc105", kb_var],
             &[],
-        ) && Path::new("/dev/zram0").exists()
-            && command_exists("swapon")
-        {
-            let _ = run_logged(paths, "swapon", &["-p", "100", "/dev/zram0"], &[]);
-        }
+        );
+    } else {
+        let _ = run_logged(
+            paths,
+            "localectl",
+            &["set-x11-keymap", &meta.keyboard_layout, "pc105"],
+            &[],
+        );
     }
-
-    // 2. Delete any leftover wiped/zeroed `GFLSEED` partition (>= 3, <= 128 MiB) on the booted
-    //    To-Go whole disk in pure Rust (zero external `sfdisk`/`partx` dependency!).
-    if command_exists("findmnt") {
-        let mut root_parent: Option<String> = None;
-        for mp in ["/sysroot", "/"] {
-            if let Ok(out) = Command::new("findmnt")
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .args(["-n", "-o", "SOURCE", mp])
-                .output()
-                && out.status.success()
-            {
-                let raw_src = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                let dev_only = raw_src.split('[').next().unwrap_or(&raw_src);
-                if dev_only.starts_with("/dev/")
-                    && let Some(pk) = parent_whole_disk_name(Path::new(dev_only))
-                {
-                    root_parent = Some(pk);
-                    break;
-                }
-            }
-        }
-        if let Some(parent_disk) = root_parent {
-            let sys_disk = Path::new("/sys/block").join(&parent_disk);
-            if let Ok(entries) = fs::read_dir(&sys_disk) {
-                let mut candidates: Vec<(u32, PathBuf)> = Vec::new();
-                for ent in entries.flatten() {
-                    let name = ent.file_name().to_string_lossy().into_owned();
-                    let part_file = ent.path().join("partition");
-                    let size_file = ent.path().join("size");
-                    let Ok(part_s) = fs::read_to_string(&part_file) else {
-                        continue;
-                    };
-                    let Ok(partnum) = part_s.trim().parse::<u32>() else {
-                        continue;
-                    };
-                    if partnum < 3 {
-                        continue;
-                    }
-                    let sectors: u64 = fs::read_to_string(&size_file)
-                        .ok()
-                        .and_then(|s| s.trim().parse().ok())
-                        .unwrap_or(u64::MAX);
-                    let bytes = sectors.saturating_mul(512);
-                    if bytes == 0 || bytes > MAX_GFLSEED_BYTES {
-                        continue;
-                    }
-                    let dev_path = PathBuf::from("/dev").join(&name);
-                    // Only delete if its first 4 KiB are already zeroed (i.e. wiped GFLSEED,
-                    // NEVER an active FAT32 `GFLCACHE` or user partition!).
-                    let mut hdr = [0u8; 4096];
-                    if let Ok(mut f) = OpenOptions::new().read(true).open(&dev_path)
-                        && f.read_exact(&mut hdr).is_ok()
-                        && hdr.iter().all(|&b| b == 0)
-                    {
-                        candidates.push((partnum, dev_path));
-                    }
-                }
-                for (partnum, _dev_path) in candidates {
-                    remove_wiped_gflseed_partition(paths, &parent_disk, partnum);
-                }
-            }
-        }
-    }
-
-    restorecon_paths(
-        paths,
-        &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
-    );
-    paths.mark_done("togo-reconciled");
 }
 
 #[cfg(test)]

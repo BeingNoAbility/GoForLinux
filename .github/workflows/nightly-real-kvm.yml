@@ -46,8 +46,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dosfstools exfatprogs grub-efi-amd64-signed mtools ovmf \
-            qemu-system-x86 shellcheck shim-signed xorriso
+            dosfstools exfatprogs grub-common grub-efi-amd64-signed mtools ovmf \
+            qemu-system-x86 sbsigntool shellcheck shim-signed xorriso
 
       - name: Build static musl `gfl-agent`
         run: |
@@ -57,9 +57,12 @@ jobs:
         run: |
           cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 
-      - name: Run Docker real Ubuntu 24.04 + Fedora 41 `gfl-agent` E2E regression suite
+      - name: Run L0 generated contracts & L1 catalog-derived target container E2E suite (Ubuntu 26.04 + Fedora 45)
         run: |
           shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+          python3 -m py_compile scripts/verify-upstream-contracts.py scripts/verify-fast-kvm.py scripts/verify-full-matrix-kvm.py
+          cargo build --locked -p gfl-cli
+          python3 scripts/verify-upstream-contracts.py generated --gfl target/debug/gfl
           ./tests/e2e-docker/run-agent-tests.sh
 
   heavy-real-togo-kvm:

@@ -12,8 +12,8 @@ use gfl_adapter::context::GFL_AGENT_BIN;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use gfl_adapter::context::{GFL_AGENT_PATH, PLAN_META_PATH, PLAN_SECRETS_PATH};
 use gfl_adapter::fedora::{
-    ANACONDA_LIVE_DEFAULTS_KS, FEDORA_LIVE_AUTOINSTALL_PATH, FEDORA_LIVESYS_LATE_EXTRA_PATH,
-    KS_SAFE, KS_WIPE, UPDATES_SAFE, UPDATES_WIPE,
+    ANACONDA_LIVE_DEFAULTS_KS, FEDORA_LIVESYS_LATE_EXTRA_PATH, GFL_LIVE_BOOT_SERVICE_PATH,
+    GFL_LIVE_BOOT_WANTS_LINK, KS_SAFE, KS_WIPE, LIVE_OVERLAY_SAFE, LIVE_OVERLAY_WIPE,
 };
 use gfl_adapter::togo::{TOGO_SEED_DIR, generate_togo_seed_files};
 use gfl_adapter::ubuntu::{PAYLOAD_DIR, SEED_DIR, SEED_WIPE_DIR};
@@ -320,9 +320,9 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
         assert_eq!(rep["region"], "cn");
     }
 
-    // Verify Ventoy Ubuntu bundle emits compact usrmerge-safe injection tar.gz with
-    // `/usr/local/bin/gfl-agent`, `scripts/init-bottom/99-gfl-ventoy-agent` (`initramfs-tools`),
-    // AND `usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh` (Ubuntu 26.04+ Dracut).
+    // Verify Ventoy Ubuntu bundle emits compact usrmerge-safe & Dracut-symlink-safe injection tar.gz
+    // with `/usr/local/bin/gfl-agent`, `scripts/init-bottom/99-gfl-ventoy-agent`,
+    // AND `var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh` (NEVER `usr/lib/dracut/hooks/`!).
     let bridge = cn_p
         .ventoy_files
         .iter()
@@ -333,6 +333,10 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
         assert!(
             !name.starts_with("lib/") && name != "lib",
             "Ubuntu Ventoy tar.gz must be usrmerge-safe (no top-level lib/): {name}"
+        );
+        assert!(
+            !name.starts_with("usr/lib/dracut/hooks"),
+            "Ubuntu Ventoy tar.gz must NEVER clobber usr/lib/dracut/hooks symlink: {name}"
         );
     }
     let (mode, tf, elf) = entries
@@ -364,8 +368,8 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
     );
 
     let (dracut_mode, dracut_tf, dracut_bytes) = entries
-        .get("usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh")
-        .expect("Ubuntu Ventoy tar.gz must include Dracut pre-pivot hook for Ubuntu 26.04+");
+        .get("var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh")
+        .expect("Ubuntu Ventoy tar.gz must include canonical var/lib/dracut pre-pivot hook");
     assert_eq!(*dracut_mode, 0o755);
     assert_eq!(*dracut_tf, b'0');
     let dracut_str = std::str::from_utf8(dracut_bytes).unwrap();
@@ -434,7 +438,7 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
 }
 
 #[test]
-fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
+fn fedora_multi_initrd_overlay_and_usrmerge_safe_ventoy_bridge_use_native_systemd_and_rust_agent() {
     let cat = load_catalog();
     let intent = load_fixture("fedora-cn-wipe.json");
     let p = generate_payload(&intent, &cat).unwrap();
@@ -443,7 +447,7 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
     let safe_ks = p.overlay(KS_SAFE).unwrap().as_str().unwrap();
     let wipe_ks = p.overlay(KS_WIPE).unwrap().as_str().unwrap();
 
-    // Safe mode keeps local RTC (no --utc) and no storage wipe guard; wipe mode enables both.
+    // Safe mode keeps local RTC (no --utc) and no --wipe flag; wipe mode enables both.
     assert!(safe_ks.contains("# GFL_INSTALL_MODE=safe\n"));
     assert!(wipe_ks.contains("# GFL_INSTALL_MODE=wipe\n"));
     assert!(safe_ks.contains(&format!("timezone {}\n", intent.localization.timezone)));
@@ -451,51 +455,53 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
         "timezone {} --utc\n",
         intent.localization.timezone
     )));
-    assert!(!safe_ks.contains("storage-guard --mode fedora-kickstart"));
-    assert!(wipe_ks.contains("storage-guard --mode fedora-kickstart"));
+    assert!(safe_ks.contains("/usr/local/bin/gfl-agent ks-pre --mode live\n"));
+    assert!(wipe_ks.contains("/usr/local/bin/gfl-agent ks-pre --mode live --wipe\n"));
+    assert!(safe_ks.contains("/usr/local/bin/gfl-agent cache-mount --copy-agent\n"));
+    assert!(safe_ks.contains("/usr/local/bin/gfl-agent cache-umount\n"));
     assert!(safe_ks.contains("/usr/local/bin/gfl-agent apply --stage install"));
     assert!(safe_ks.contains("/usr/local/bin/gfl-agent apply --stage register-firstboot"));
-    assert!(wipe_ks.contains("systemctl set-default graphical.target"));
     assert!(!safe_ks.contains("provision.sh"));
 
-    // Verify updates-safe.img and updates-wipe.img cpio archives hold Kickstart, ELF gfl-agent,
-    // unattended liveimg runner, and livesys-session-late-extra launcher!
-    for (img_path, expected_ks) in [(UPDATES_SAFE, safe_ks), (UPDATES_WIPE, wipe_ks)] {
+    // Verify multi-initrd `live-overlay-{safe,wipe}.img` cpio archives place Kickstart, static
+    // ELF `gfl-agent`, and native `gfl-live-boot.service` (+ multi-user.target.wants symlink)
+    // under `updates/` for Dracut's `20-apply-live-updates.sh` — ZERO `livesys-late` coupling!
+    for (img_path, expected_ks) in [(LIVE_OVERLAY_SAFE, safe_ks), (LIVE_OVERLAY_WIPE, wipe_ks)] {
         let raw_gz = &p.overlay(img_path).unwrap().contents;
         let entries = parse_cpio_newc(&gunzip(raw_gz));
         let (ks_mode, ks_bytes) = entries
-            .get(ANACONDA_LIVE_DEFAULTS_KS)
-            .expect("updates.img missing interactive-defaults.ks");
+            .get(&format!("updates/{ANACONDA_LIVE_DEFAULTS_KS}"))
+            .expect("live-overlay missing updates/usr/share/anaconda/interactive-defaults.ks");
         assert_eq!(*ks_mode & 0o777, 0o600);
         assert_eq!(std::str::from_utf8(ks_bytes).unwrap(), expected_ks);
         assert!(expected_ks.contains("umask 077\n"));
 
         let (ag_mode, ag_bytes) = entries
-            .get("usr/local/bin/gfl-agent")
-            .expect("updates.img missing usr/local/bin/gfl-agent");
+            .get("updates/usr/local/bin/gfl-agent")
+            .expect("live-overlay missing updates/usr/local/bin/gfl-agent");
         assert_eq!(*ag_mode & 0o777, 0o755);
         assert!(ag_bytes.starts_with(b"\x7fELF"));
 
-        let (auto_mode, auto_bytes) = entries
-            .get(FEDORA_LIVE_AUTOINSTALL_PATH)
-            .expect("updates.img missing gfl-live-autoinstall.sh");
-        assert_eq!(*auto_mode & 0o777, 0o755);
-        let auto_str = std::str::from_utf8(auto_bytes).unwrap();
-        assert!(auto_str.contains("liveimg --url=file://"));
-        assert!(auto_str.contains("--text --noninteractive --kickstart="));
+        let (svc_mode, svc_bytes) = entries
+            .get(&format!("updates/{GFL_LIVE_BOOT_SERVICE_PATH}"))
+            .expect("live-overlay missing updates/etc/systemd/system/gfl-live-boot.service");
+        assert_eq!(*svc_mode & 0o777, 0o644);
+        let svc_str = std::str::from_utf8(svc_bytes).unwrap();
+        assert!(svc_str.contains("ExecStart=/usr/local/bin/gfl-agent live-boot"));
+        assert!(svc_str.contains("Before=display-manager.service"));
 
-        let (late_mode, late_bytes) = entries
-            .get(FEDORA_LIVESYS_LATE_EXTRA_PATH)
-            .expect("updates.img missing livesys-session-late-extra");
-        assert_eq!(*late_mode & 0o777, 0o755);
-        let late_str = std::str::from_utf8(late_bytes).unwrap();
-        assert!(late_str.contains("# GFL_INSTALL_MODE=wipe"));
-        assert!(late_str.contains("goforlinux-autoinstall.service"));
+        let (link_mode, link_target) = entries
+            .get(&format!("updates/{GFL_LIVE_BOOT_WANTS_LINK}"))
+            .expect("live-overlay missing multi-user.target.wants symlink");
+        assert_eq!(*link_mode & 0o170_000, 0o120_000);
+        assert_eq!(
+            std::str::from_utf8(link_target).unwrap(),
+            format!("/{GFL_LIVE_BOOT_SERVICE_PATH}")
+        );
     }
 
-    // Verify Ventoy live-bridge.tar.gz is strictly usrmerge-safe (ZERO `lib/` entries and ZERO
-    // `usr/lib/dracut/hooks/` directory that would clobber Bazzite's symlink!) and lands in
-    // Dracut 111+'s canonical `var/lib/dracut/hooks/pre-pivot/` directory.
+    // Verify Ventoy live-bridge.tar.gz is strictly usrmerge-safe, lands in Dracut 111+'s canonical
+    // `var/lib/dracut/hooks/pre-pivot/` directory, and installs `gfl-live-boot.service`.
     let bridge = p
         .ventoy_files
         .iter()
@@ -513,35 +519,59 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
         );
     }
     assert!(tar_entries.contains_key("var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh"));
-    assert!(tar_entries.contains_key(FEDORA_LIVE_AUTOINSTALL_PATH));
-    assert!(tar_entries.contains_key(FEDORA_LIVESYS_LATE_EXTRA_PATH));
+    assert!(tar_entries.contains_key(GFL_LIVE_BOOT_SERVICE_PATH));
     let (_, _, elf) = tar_entries.get("usr/local/bin/gfl-agent").unwrap();
     assert!(elf.starts_with(b"\x7fELF"));
 
-    // Verify Fedora Live FullWipe passes `inst.updates=...` + `liveinst` WITHOUT `inst.ks=`
-    // (avoiding upstream liveinst warning popup & broken livesys-late ks= quoting), and VM seed
-    // mounts `OEMDRV` via `systemd.mount-extra` so `/usr/sbin/liveinst` unpacks `updates.img`.
+    // Verify Fedora Live Safe & FullWipe use GRUB multi-initrd (`extra_initrds`) with ZERO
+    // `inst.updates=`, ZERO `liveinst`, and ZERO `inst.ks=`, while TryLive has zero extra initrds!
+    let safe_entry = p
+        .boot_menu
+        .entries
+        .iter()
+        .find(|e| e.kind == gfl_schema::BootEntryKind::SafeInstall)
+        .expect("Fedora SafeInstall boot entry");
+    assert_eq!(
+        safe_entry.extra_initrds,
+        vec![format!("/{LIVE_OVERLAY_SAFE}")]
+    );
+    assert!(safe_entry.extra_args.is_empty());
+
+    let live_entry = p
+        .boot_menu
+        .entries
+        .iter()
+        .find(|e| e.kind == gfl_schema::BootEntryKind::TryLive)
+        .expect("Fedora TryLive boot entry");
+    assert!(live_entry.extra_initrds.is_empty());
+    assert!(live_entry.extra_args.is_empty());
+
     let wipe_entry = p
         .boot_menu
         .entries
         .iter()
         .find(|e| e.kind == gfl_schema::BootEntryKind::FullWipe)
         .expect("Fedora FullWipe boot entry");
-    assert!(
-        wipe_entry
-            .extra_args
-            .iter()
-            .any(|a| a == "inst.updates=file:///run/initramfs/live/gfl/updates-wipe.img"),
-        "Fedora FullWipe must pass inst.updates=updates-wipe.img: {:?}",
-        wipe_entry.extra_args
+    assert_eq!(
+        wipe_entry.extra_initrds,
+        vec![format!("/{LIVE_OVERLAY_WIPE}")]
     );
+    assert!(wipe_entry.extra_args.is_empty());
+
+    // Mode 4 (unmodified official ISO VM seed) retains 1-line `livesys-session-late-extra` forwarder.
+    let vm_updates = p
+        .vm_seed_files
+        .iter()
+        .find(|f| f.path == "updates.img")
+        .expect("Fedora VM seed updates.img");
+    let vm_entries = parse_cpio_newc(&gunzip(&vm_updates.contents));
+    let (_, vm_late) = vm_entries
+        .get(FEDORA_LIVESYS_LATE_EXTRA_PATH)
+        .expect("VM seed updates.img missing 1-line livesys forwarder");
     assert!(
-        !wipe_entry
-            .extra_args
-            .iter()
-            .any(|a| a.starts_with("inst.ks=")),
-        "Fedora Live FullWipe must NOT pass inst.ks= on /proc/cmdline: {:?}",
-        wipe_entry.extra_args
+        std::str::from_utf8(vm_late)
+            .unwrap()
+            .contains("/usr/local/bin/gfl-agent live-boot")
     );
     assert!(
         p.vm_seed_kernel_args
@@ -555,12 +585,16 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
         p.vm_seed_kernel_args
     );
 
-    // Execute Fedora `%pre` parser against an upstream Kickstart starting with `%anaconda ... %end`:
-    // it must preserve `%anaconda`, skip `%post`, continue after `%end`, keep `services`, and strip `user`.
-    #[cfg(unix)]
+    // Execute the REAL compiled static `gfl-agent ks-pre --mode live` from the generated `%pre`!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        use std::os::unix::fs::PermissionsExt;
         let pre = extract_ks_section(safe_ks, "%pre ");
+        assert!(pre.trim() == "/usr/local/bin/gfl-agent ks-pre --mode live");
         let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("gfl-agent");
+        fs::write(&agent, GFL_AGENT_BIN).unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
         let orig_ks = d.path().join("orig.ks");
         let tmp_dir = d.path().join("tmp");
         fs::write(
@@ -571,13 +605,13 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
              user --name=conflict-fedora --password=bad\n",
         )
         .unwrap();
-        let st = Command::new("/bin/sh")
-            .args(["-c", pre])
+        let st = Command::new(&agent)
+            .args(["ks-pre", "--mode", "live"])
             .env("GFL_KS_TMP_DIR", &tmp_dir)
             .env("GFL_ORIG_KS", &orig_ks)
             .status()
             .unwrap();
-        assert!(st.success(), "fedora %pre script exited non-zero");
+        assert!(st.success(), "gfl-agent ks-pre --mode live exited non-zero");
         let upstream = fs::read_to_string(tmp_dir.join("gfl-upstream-defaults.ks")).unwrap();
         assert!(upstream.contains("%anaconda"));
         assert!(upstream.contains("pwpolicy root"));
@@ -593,14 +627,13 @@ fn bazzite_atomic_pre_script_handles_percent_end_and_strips_conflicting_directiv
     let mut intent = load_fixture("fedora-global.json");
     intent.target.distro_id = "bazzite-kde".into();
     intent.target.safety_mode = SafetyMode::FullWipeUnattended;
-    // Skip test only if catalog lacks bazzite-kde (catalog.v1.json includes bazzite-kde).
     let p = generate_payload(&intent, &cat).unwrap();
     assert_eq!(p.adapter_id, "fedora-atomic-v1");
 
     let safe_ks = p.overlay(KS_SAFE).unwrap().as_str().unwrap();
     let wipe_ks = p.overlay(KS_WIPE).unwrap().as_str().unwrap();
 
-    // P0 regression test: safe entry MUST NOT have `--utc` even when wipe_enabled == true!
+    // Safe entry MUST NOT have `--utc` even when wipe_enabled == true!
     assert!(safe_ks.contains(&format!("timezone {}\n", intent.localization.timezone)));
     assert!(wipe_ks.contains(&format!(
         "timezone {} --utc\n",
@@ -622,13 +655,17 @@ fn bazzite_atomic_pre_script_handles_percent_end_and_strips_conflicting_directiv
         bazzite_wipe.extra_args
     );
 
-    // Execute the `%pre` script with real `/bin/sh` against a synthetic upstream Bazzite Kickstart
-    // that contains an `ostreecontainer`, a `%post ... %end` block, AND a conflicting `user` line
-    // AFTER `%end` (the old `'${pct}end'*` single-quote bug failed to reset `in_section=0`!).
-    #[cfg(unix)]
+    // Execute the REAL compiled static `gfl-agent ks-pre --mode atomic` against a synthetic
+    // upstream Bazzite Kickstart containing `ostreecontainer`, `%post ... %end`, and post-`%end` conflicts!
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
+        use std::os::unix::fs::PermissionsExt;
         let pre = extract_ks_section(safe_ks, "%pre ");
+        assert!(pre.trim() == "/usr/local/bin/gfl-agent ks-pre --mode atomic");
         let d = tempfile::tempdir().unwrap();
+        let agent = d.path().join("gfl-agent");
+        fs::write(&agent, GFL_AGENT_BIN).unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
         let orig_ks = d.path().join("orig.ks");
         let tmp_dir = d.path().join("tmp");
         fs::write(
@@ -643,13 +680,16 @@ fn bazzite_atomic_pre_script_handles_percent_end_and_strips_conflicting_directiv
         )
         .unwrap();
 
-        let st = Command::new("/bin/sh")
-            .args(["-c", pre])
+        let st = Command::new(&agent)
+            .args(["ks-pre", "--mode", "atomic"])
             .env("GFL_KS_TMP_DIR", &tmp_dir)
             .env("GFL_ORIG_KS", &orig_ks)
             .status()
             .unwrap();
-        assert!(st.success(), "bazzite %pre script exited non-zero");
+        assert!(
+            st.success(),
+            "gfl-agent ks-pre --mode atomic exited non-zero"
+        );
 
         let upstream = fs::read_to_string(tmp_dir.join("gfl-upstream-defaults.ks")).unwrap();
         assert!(upstream.contains("ostreecontainer --url=/run/install/repo/bazzite"));
@@ -658,11 +698,11 @@ fn bazzite_atomic_pre_script_handles_percent_end_and_strips_conflicting_directiv
         assert!(upstream.contains("services --enabled=NetworkManager"));
         assert!(
             !upstream.contains("conflict-user"),
-            "%pre must reset in_section at %end and strip post-%end conflicting `user`:\n{upstream}"
+            "ks-pre must reset section at %end and strip post-%end conflicting `user`:\n{upstream}"
         );
         assert!(
             !upstream.contains("timezone UTC"),
-            "%pre must strip post-%end conflicting `timezone`:\n{upstream}"
+            "ks-pre must strip post-%end conflicting `timezone`:\n{upstream}"
         );
     }
 }

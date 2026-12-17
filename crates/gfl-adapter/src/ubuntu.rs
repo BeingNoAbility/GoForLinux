@@ -58,79 +58,21 @@ fn write_embedded_file_command(f: &InstalledFile) -> String {
     )
 }
 
-/// Secret-free `late-commands` script copying staged files (including static `gfl-agent`) from
-/// `/cdrom/gfl/payload` or a read-only temporary mount of `CIDATA` / `GOFORLINUX` / `GFLBOOT`.
-fn staged_payload_late_command(files: &[InstalledFile]) -> String {
-    let mut script = String::from(
-        r#"set -eu
-src=""
-mnt="${GFL_CIDATA_MNT:-/run/gfl-cidata}"
-cleanup_mnt=""
-cdrom_dir="${GFL_CDROM_DIR:-/cdrom}"
-for d in "$cdrom_dir/gfl/payload" "$cdrom_dir/gfl-payload"; do
-  if [ -d "$d" ]; then
-    src="$d"
-    break
-  fi
-done
-if [ -z "$src" ]; then
-  by_label="${GFL_BY_LABEL_DIR:-/dev/disk/by-label}"
-  cands="$by_label/CIDATA $by_label/cidata $by_label/GOFORLINUX $by_label/GFLBOOT"
-  if [ "${GFL_SKIP_HOST_PROBES:-0}" != 1 ] && command -v blkid >/dev/null 2>&1; then
-    for lbl in CIDATA cidata GOFORLINUX GFLBOOT; do
-      dev=$(blkid -L "$lbl" 2>/dev/null || true)
-      [ -n "$dev" ] && cands="$cands $dev"
-    done
-  fi
-  for cand in $cands; do
-    [ -b "$cand" ] || continue
-    mkdir -p "$mnt"
-    if mount -o ro,nosuid,nodev,noexec "$cand" "$mnt" 2>/dev/null; then
-      if [ -d "$mnt/gfl-payload" ]; then
-        src="$mnt/gfl-payload"
-        cleanup_mnt="$mnt"
-        break
-      elif [ -d "$mnt/gfl/payload" ]; then
-        src="$mnt/gfl/payload"
-        cleanup_mnt="$mnt"
-        break
-      fi
-      umount "$mnt" 2>/dev/null || true
-    fi
-  done
-fi
-if [ -z "$src" ]; then
-  echo "GoForLinux: staged payload directory not found on /cdrom or CIDATA" >&2
-  exit 1
-fi
-cleanup() {
-  if [ -n "$cleanup_mnt" ]; then
-    umount "$cleanup_mnt" 2>/dev/null || true
-  fi
-}
-trap cleanup EXIT
-"#,
-    );
-    for (idx, f) in files.iter().enumerate() {
-        let staged = staged_payload_filename(idx, f);
-        script.push_str(&format!(
-            "install -D -m {mode:o} \"$src/{staged}\" \"${{GFL_TARGET_PREFIX:-}}/target{path}\"\n",
-            mode = f.mode,
-            path = f.path
-        ));
-    }
-    script
-}
-
-/// Thin POSIX `early-commands` bootstrapper that locates our static `gfl-agent` binary and runs
-/// `gfl-agent storage-guard --mode ubuntu-autoinstall`. Fails closed if `gfl-agent` is missing!
-fn storage_guard_early_command(agent_staged_name: &str) -> String {
+/// Shared minimal POSIX bootstrapper that locates static `gfl-agent` on `/usr/local/bin`,
+/// `/tmp`, `/cdrom`, or `CIDATA`/`GOFORLINUX`/`GFLBOOT` (copying to `/tmp/gfl-agent` if the
+/// medium is mounted `noexec` or FAT32) and `exec`s the requested Rust subcommand.
+fn exec_staged_agent_command(
+    agent_staged_name: &str,
+    exec_line: &str,
+    missing_msg: &str,
+) -> String {
     format!(
         r#"set -eu
 agent=""
-mnt="/run/gfl-guard-src"
-cleanup_mnt=""
-for cand in "{GFL_AGENT_PATH}" "/cdrom/{PAYLOAD_DIR}/{agent_staged_name}" "/cdrom/{VM_PAYLOAD_DIR}/{agent_staged_name}"; do
+cdrom_dir="${{GFL_CDROM_DIR:-/cdrom}}"
+by_label="${{GFL_BY_LABEL_DIR:-/dev/disk/by-label}}"
+mnt="${{GFL_AGENT_MNT:-/run/gfl-agent-src}}"
+for cand in "$cdrom_dir/{PAYLOAD_DIR}/{agent_staged_name}" "$cdrom_dir/{VM_PAYLOAD_DIR}/{agent_staged_name}" "{GFL_AGENT_PATH}"; do
   if [ -f "$cand" ]; then
     agent="$cand"
     break
@@ -138,7 +80,7 @@ for cand in "{GFL_AGENT_PATH}" "/cdrom/{PAYLOAD_DIR}/{agent_staged_name}" "/cdro
 done
 if [ -z "$agent" ]; then
   for lbl in CIDATA cidata GOFORLINUX GFLBOOT; do
-    dev="/dev/disk/by-label/$lbl"
+    dev="$by_label/$lbl"
     [ -b "$dev" ] || continue
     mkdir -p "$mnt"
     if mount -o ro,nosuid,nodev,noexec "$dev" "$mnt" 2>/dev/null; then
@@ -156,17 +98,51 @@ if [ -z "$agent" ]; then
   done
 fi
 if [ -n "$agent" ]; then
-  if [ "$agent" != "/tmp/gfl-agent" ] && [ ! -x "$agent" ]; then
+  if [ "$agent" != "/tmp/gfl-agent" ] && [ "$agent" != "{GFL_AGENT_PATH}" ]; then
     cp -f "$agent" /tmp/gfl-agent
     chmod 0755 /tmp/gfl-agent
     agent="/tmp/gfl-agent"
   fi
-  exec "$agent" storage-guard --mode ubuntu-autoinstall --autoinstall-path "${{GFL_AUTOINSTALL_PATH:-/autoinstall.yaml}}"
+  {exec_line}
 fi
-echo "GoForLinux: gfl-agent missing; refusing blind unattended wipe" >&2
+echo "{missing_msg}" >&2
 exit 1
 "#
     )
+}
+
+/// Thin `late-commands` bootstrapper delegating staged file installation to Rust `gfl-agent stage-payload`.
+fn staged_payload_late_command(agent_staged_name: &str) -> String {
+    exec_staged_agent_command(
+        agent_staged_name,
+        r#"skip=""; [ "${GFL_SKIP_HOST_PROBES:-0}" = 1 ] && skip="--skip-host-probes"; exec "$agent" stage-payload --target "${GFL_TARGET_PREFIX:-}/target" --cdrom-dir "$cdrom_dir" --by-label "$by_label" --mount-dir "${GFL_CIDATA_MNT:-/run/gfl-cidata}" $skip"#,
+        "GoForLinux: gfl-agent missing; cannot install staged payload",
+    )
+}
+
+/// Thin `early-commands` bootstrapper delegating fail-closed single-disk guard to Rust `gfl-agent storage-guard`.
+fn storage_guard_early_command(agent_staged_name: &str) -> String {
+    exec_staged_agent_command(
+        agent_staged_name,
+        r#"exec "$agent" storage-guard --mode ubuntu-autoinstall --autoinstall-path "${GFL_AUTOINSTALL_PATH:-/autoinstall.yaml}""#,
+        "GoForLinux: gfl-agent missing; refusing blind unattended wipe",
+    )
+}
+
+/// Render `manifest.json` describing every staged payload file, target path, and POSIX mode.
+fn render_staged_manifest_json(files: &[InstalledFile]) -> Result<String, AdapterError> {
+    let entries: Vec<Value> = files
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            json!({
+                "staged": staged_payload_filename(idx, f),
+                "dest": f.path,
+                "mode": f.mode,
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&entries).map_err(|e| AdapterError::Render(e.to_string()))
 }
 
 /// Build the autoinstall `user-data` document (staged secret-free delivery by default).
@@ -201,7 +177,7 @@ pub fn render_user_data_with_mode(
         .unwrap_or_else(|| "09-gfl-agent".to_string());
 
     let mut late: Vec<String> = match mode {
-        DeliveryMode::StagedPayload => vec![staged_payload_late_command(&full_installed)],
+        DeliveryMode::StagedPayload => vec![staged_payload_late_command(&agent_staged)],
         DeliveryMode::EmbeddedForVentoy => {
             let mut cmds: Vec<String> = ctx
                 .installed_config_files()
@@ -216,20 +192,18 @@ pub fn render_user_data_with_mode(
     };
     // Mount offline cache at `/target/var/cache/gfl-offline-cache` (NEVER `/target/run/...`, which
     // `curtin in-target` shadows with `mount --bind /run /target/run`).
-    late.push(
-        r#"sh -ec 'mp=/target/var/cache/gfl-offline-cache; mkdir -p "$mp" 2>/dev/null || true; mounted=0; if [ -e /dev/disk/by-label/GFLCACHE ]; then mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/GFLCACHE "$mp" 2>/dev/null && mounted=1 || true; fi; if [ "$mounted" = 0 ] && command -v blkid >/dev/null 2>&1; then cdev=$(blkid -L GFLCACHE 2>/dev/null || true); if [ -n "$cdev" ] && [ -b "$cdev" ]; then mount -o ro,nosuid,nodev,noexec "$cdev" "$mp" 2>/dev/null && mounted=1 || true; fi; fi; if [ "$mounted" = 0 ]; then for d in /cdrom/gfl/cache /isodevice/gfl/cache; do if [ -d "$d" ] && mount --bind "$d" "$mp" 2>/dev/null; then mount -o remount,bind,ro,nosuid,nodev,noexec "$mp" 2>/dev/null || true; mounted=1; break; fi; done; fi' || true"#
-            .to_string(),
-    );
+    late.push(format!(
+        "/target{GFL_AGENT_PATH} cache-mount --target /target/var/cache/gfl-offline-cache || true"
+    ));
     late.push(format!(
         "curtin in-target --target=/target -- {GFL_AGENT_PATH} apply --stage install || true"
     ));
     late.push(format!(
         "curtin in-target --target=/target -- {GFL_AGENT_PATH} apply --stage register-firstboot || true"
     ));
-    late.push(
-        "sh -ec 'umount /target/var/cache/gfl-offline-cache 2>/dev/null || true; rmdir /target/var/cache/gfl-offline-cache 2>/dev/null || true' || true"
-            .to_string(),
-    );
+    late.push(format!(
+        "/target{GFL_AGENT_PATH} cache-umount --target /target/var/cache/gfl-offline-cache || true"
+    ));
 
     let mut ai = json!({
         "version": 1,
@@ -338,6 +312,11 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
         } else {
             None
         };
+        let manifest_json = render_staged_manifest_json(&installed)?;
+        overlay.push(OverlayFile::text(
+            format!("{PAYLOAD_DIR}/manifest.json"),
+            manifest_json.clone(),
+        ));
         for (idx, f) in installed.iter().enumerate() {
             let staged = staged_payload_filename(idx, f);
             overlay.push(OverlayFile::binary(
@@ -393,6 +372,7 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
         let mut vm_seed_files = vec![
             OverlayFile::text("user-data", vm_ud),
             OverlayFile::text("meta-data", meta_data(&ctx, "-vm")),
+            OverlayFile::text(format!("{VM_PAYLOAD_DIR}/manifest.json"), manifest_json),
         ];
         for (idx, f) in installed.iter().enumerate() {
             let staged = staged_payload_filename(idx, f);

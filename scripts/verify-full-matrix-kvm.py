@@ -934,6 +934,26 @@ check("gfl_doctor_ok", doc_ok, doc_err[:120] if not doc_ok else "ok=true failed_
 receipt = Path("/usr/local/share/goforlinux/setup-receipt.html" if is_atomic else "/usr/share/goforlinux/setup-receipt.html")
 check("setup_receipt", receipt.is_file() and receipt.stat().st_size > 200, str(receipt))
 
+# 21. Structured system health telemetry (systemd failed units, coredumps, SELinux AVC denials)
+_, failed_raw, _ = sh("systemctl --failed --no-legend --plain 2>/dev/null || true")
+failed_units = [l.strip() for l in failed_raw.splitlines() if l.strip()]
+ignored_virt_units = {"mcelog.service"}
+if is_atomic:
+    ignored_virt_units.add("systemd-remount-fs.service")
+unexpected_failed_units = [u for u in failed_units if u.split()[0] not in ignored_virt_units]
+out["info"]["systemd_failed_units"] = failed_units
+out["info"]["unexpected_failed_units"] = unexpected_failed_units
+check("systemd_zero_failed_units", len(unexpected_failed_units) == 0, str(unexpected_failed_units or failed_units))
+
+_, dump_raw, _ = sh("coredumpctl list --no-legend 2>/dev/null || true")
+coredumps = [l.strip() for l in dump_raw.splitlines() if l.strip()]
+out["info"]["coredumps"] = coredumps
+check("zero_coredumps", len(coredumps) == 0, str(coredumps[:5]))
+
+_, avc_raw, _ = sh("journalctl -k --no-pager 2>/dev/null | grep -i 'avc:.*denied' | head -n 10 || true")
+avc_lines = [l.strip() for l in avc_raw.splitlines() if l.strip()]
+out["info"]["selinux_avc_denials"] = avc_lines
+
 all_ok = all(v["ok"] for v in out["checks"].values())
 out["all_ok"] = all_ok
 print(json.dumps(out, indent=2, ensure_ascii=False))

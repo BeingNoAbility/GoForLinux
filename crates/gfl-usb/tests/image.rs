@@ -325,7 +325,7 @@ fn fedora_label_is_rewritten_in_efi_grub_cfg() {
     let cfg = String::from_utf8(read_fat(&img, "EFI/BOOT/grub.cfg")).unwrap();
     assert!(
         cfg.contains(
-            "root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb inst.updates=file:///run/initramfs/live/gfl/updates-safe.img liveinst"
+            "linux /images/pxeboot/vmlinuz root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb\n    initrd /images/pxeboot/initrd.img /gfl/live-overlay-safe.img"
         ),
         "{cfg}"
     );
@@ -335,8 +335,8 @@ fn fedora_label_is_rewritten_in_efi_grub_cfg() {
         p.overlay("gfl/ks-safe.cfg").unwrap().contents
     );
     assert_eq!(
-        read_fat(&img, "gfl/updates-safe.img"),
-        p.overlay("gfl/updates-safe.img").unwrap().contents
+        read_fat(&img, "gfl/live-overlay-safe.img"),
+        p.overlay("gfl/live-overlay-safe.img").unwrap().contents
     );
     assert_eq!(read_fat(&img, "LiveOS/squashfs.img").len(), 100_000);
 }
@@ -365,7 +365,7 @@ fn fedora_kiwi_configfile_stub_resolves_real_grub2_kernel_and_preflight_guards_c
     assert!(
         efi_cfg.contains("set prefix=($root)/boot/grub2\ninsmod all_video")
             && efi_cfg.contains(
-                "linux /boot/x86_64/loader/linux root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb inst.updates=file:///run/initramfs/live/gfl/updates-safe.img liveinst"
+                "linux /boot/x86_64/loader/linux root=live:CDLABEL=GOFORLINUX rd.live.image quiet rhgb\n    initrd /boot/x86_64/loader/initrd /gfl/live-overlay-safe.img"
             ),
         "EFI configfile stub must be replaced with real Kiwi loader entry:\n{efi_cfg}"
     );

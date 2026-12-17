@@ -22,6 +22,11 @@ on:
         required: false
         type: boolean
         default: false
+      require_kvm_boot_gate:
+        description: "Require L2 OVMF Secure Boot Boot #1->#2 KVM gate before publishing (requires /dev/kvm)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -96,7 +101,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             btrfs-progs ca-certificates debootstrap dosfstools e2fsprogs \
-            gdisk parted podman shellcheck util-linux zstd
+            gdisk grub-common openssl ovmf parted podman python3 qemu-system-x86 \
+            sbsigntool shellcheck util-linux zstd
 
       - name: Lint reproducible builder script
         run: shellcheck scripts/build-togo-image.sh
@@ -117,6 +123,36 @@ jobs:
             exit 1
           fi
           ls -lh ./dist-togo
+
+      - name: Run L2 OVMF Secure Boot Boot #1->#2 KVM gate (when /dev/kvm available or required)
+        env:
+          TARGET_DISTRO: ${{ matrix.distro }}
+          REQUIRE_KVM: ${{ inputs.require_kvm_boot_gate || false }}
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            if [ "$REQUIRE_KVM" = "true" ]; then
+              echo "::error::require_kvm_boot_gate=true but /dev/kvm is unavailable on this runner!"
+              exit 1
+            fi
+            echo "No /dev/kvm on hosted runner; L0 static contract gate already enforced inside build-togo-image.sh."
+            exit 0
+          fi
+          export GFL_AGENT_BIN="${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
+          cargo build --locked --release -p gfl-cli
+          IMG_SRC="$(find ./dist-togo -maxdepth 1 -name '*.raw.zst' | head -n 1 || true)"
+          TMP_JOIN=""
+          if [ -z "$IMG_SRC" ]; then
+            TMP_JOIN="$(mktemp /tmp/togo-gate-XXXXXX.raw.zst)"
+            cat ./dist-togo/*.raw.zst.part* > "$TMP_JOIN"
+            IMG_SRC="$TMP_JOIN"
+          fi
+          trap 'rm -f "$TMP_JOIN"' EXIT
+          python3 scripts/verify-fast-kvm.py togo-gate \
+            --image "$IMG_SRC" \
+            --distro "$TARGET_DISTRO" \
+            --gfl target/release/gfl \
+            --skip-l0
 
       - name: Attest SLSA build provenance for `.raw.zst` image & parts
         if: ${{ github.event_name == 'schedule' || inputs.publish_release == true || github.event.inputs.publish_release == 'true' }}

@@ -3420,6 +3420,38 @@ fn cmd_install(
         let _ = clone_dotfiles(paths, meta, secrets);
     }
     offline_stage(paths, meta, secrets);
+    // Unattended Fedora Live TUI installs (`anaconda --text`) leave target OS at `multi-user.target`;
+    // restore `graphical.target` and mark KDE's onboarding `plasma-setup` wizard done since
+    // GoForLinux has already provisioned user, locale, keyboard, timezone, and desktop settings.
+    if meta.family == DistroFamily::Fedora && !meta.is_atomic {
+        let set_ok = !paths.is_sandboxed()
+            && command_exists("systemctl")
+            && run_logged(
+                paths,
+                "systemctl",
+                &["set-default", "graphical.target"],
+                &[],
+            );
+        if !set_ok {
+            let default_target = paths.root_path("/etc/systemd/system/default.target");
+            if let Some(p) = default_target.parent() {
+                let _ = fs::create_dir_all(p);
+            }
+            let _ = fs::remove_file(&default_target);
+            #[cfg(unix)]
+            {
+                let _ = std::os::unix::fs::symlink(
+                    "/usr/lib/systemd/system/graphical.target",
+                    &default_target,
+                );
+            }
+        }
+        if paths.root_path("/usr/bin/plasma-setup").is_file()
+            || paths.root_path("/etc/plasmalogin.conf").is_file()
+        {
+            let _ = write_file_mode(&paths.root_path("/etc/plasma-setup-done"), b"", 0o644);
+        }
+    }
     restorecon_paths(
         paths,
         &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
@@ -3464,7 +3496,7 @@ fn cmd_firstboot(
     let deadline = Instant::now() + Duration::from_secs(FIRSTBOOT_BUDGET_SECS);
     paths.log("=== GoForLinux first boot (background non-blocking) ===");
     if meta.is_togo {
-        crate::togo::reconcile_post_seed(paths, meta);
+        crate::togo::sync_live_keymap(paths, meta);
     }
     apply_wifi_regdom(paths, meta);
     offline_stage(paths, meta, secrets);
