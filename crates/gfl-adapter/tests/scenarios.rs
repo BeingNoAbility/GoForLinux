@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use std::process::Command;
 
 use flate2::read::GzDecoder;
@@ -110,7 +110,7 @@ fn parse_tar_ustar(buf: &[u8]) -> BTreeMap<String, (u32, u8, Vec<u8>)> {
     out
 }
 
-#[cfg(unix)]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn extract_ks_section<'a>(ks: &'a str, header_prefix: &str) -> &'a str {
     let start = ks
         .find(header_prefix)

@@ -858,11 +858,10 @@ fn validate_staged_name(name: &str) -> Result<(), String> {
 }
 
 fn validate_dest_abs(dest: &str) -> Result<(), String> {
-    let p = Path::new(dest);
-    if !p.is_absolute() {
+    if !dest.starts_with('/') || dest.contains('\\') {
         return Err(format!("staged destination `{dest}` must be absolute"));
     }
-    for comp in p.components() {
+    for comp in Path::new(dest).components() {
         if matches!(comp, Component::ParentDir) {
             return Err(format!("staged destination `{dest}` must not contain `..`"));
         }
@@ -1080,9 +1079,13 @@ mod tests {
             guard_cfg: cfg_wipe.clone(),
         })
         .unwrap();
-        let dm_link =
-            fs::read_link(root_wipe.join("run/systemd/system/display-manager.service")).unwrap();
-        assert_eq!(dm_link, Path::new("/dev/null"));
+        #[cfg(unix)]
+        {
+            let dm_link =
+                fs::read_link(root_wipe.join("run/systemd/system/display-manager.service"))
+                    .unwrap();
+            assert_eq!(dm_link, Path::new("/dev/null"));
+        }
         let unit =
             fs::read_to_string(root_wipe.join("run/systemd/system/goforlinux-autoinstall.service"))
                 .unwrap();
