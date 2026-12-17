@@ -198,9 +198,14 @@ pub fn render_atomic_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
 
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
-    ks.push_str("umask 077\n");
     for f in ctx.installed_config_files() {
         ks.push_str(&format!("mkdir -p {}\n", f.dir()));
+        if f.mode & 0o004 != 0 {
+            ks.push_str(&format!("chmod 0755 {}\n", f.dir()));
+        }
+    }
+    ks.push_str("umask 077\n");
+    for f in ctx.installed_config_files() {
         ks.push_str(&format!("base64 -d > {} <<'GFL_B64_EOF'\n", f.path));
         ks.push_str(&encode_b64_wrapped(&f.contents));
         ks.push_str("\nGFL_B64_EOF\n");

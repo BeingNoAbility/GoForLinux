@@ -58,21 +58,25 @@ pub fn run_togo_init(
     }
 }
 
-/// 1. Online rootfs expansion (supports Bazzite composefs `/sysroot` AND traditional `/`).
+/// 1. Online rootfs expansion (supports Bazzite composefs writable `/var` AND traditional `/`).
 fn expand_rootfs(paths: &AgentPaths) {
     if paths.is_sandboxed() {
         return;
     }
-    // On OSTree/composefs (Bazzite), `/` is read-only composefs overlay while the real writable
-    // Btrfs volume is mounted at `/sysroot`. Check `/sysroot` first!
+    // On OSTree/composefs (Bazzite), `/` is read-only composefs and `/sysroot` is mounted `ro`,
+    // whereas `/var` is a writable (`rw`) mount of the exact same underlying Btrfs filesystem.
+    // Always prefer a writable (`!ro`) mountpoint so `btrfs filesystem resize max` succeeds online!
     let mut target_mp = PathBuf::from("/");
     let mut root_src = String::new();
     let mut root_fstype = String::new();
+    let mut found_rw = false;
 
     if command_exists("findmnt") {
-        for cand in ["/sysroot", "/"] {
+        for cand in ["/var", "/", "/sysroot"] {
             if let Ok(out) = Command::new("findmnt")
-                .args(["-n", "-o", "SOURCE,FSTYPE", cand])
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(["-n", "-o", "SOURCE,FSTYPE,OPTIONS", cand])
                 .output()
                 && out.status.success()
             {
@@ -83,17 +87,26 @@ fn expand_rootfs(paths: &AgentPaths) {
                     .trim()
                     .to_string();
                 let mut cols = line.split_whitespace();
-                if let (Some(src), Some(fst)) = (cols.next(), cols.next())
+                if let (Some(src), Some(fst), Some(opts)) = (cols.next(), cols.next(), cols.next())
                     && matches!(fst, "btrfs" | "ext4" | "ext3" | "ext2" | "xfs")
                 {
-                    target_mp = PathBuf::from(cand);
-                    root_src = src.to_string();
-                    root_fstype = fst.to_string();
-                    break;
+                    let is_ro = opts.split(',').any(|o| o == "ro");
+                    if !is_ro {
+                        target_mp = PathBuf::from(cand);
+                        root_src = src.split('[').next().unwrap_or(src).to_string();
+                        root_fstype = fst.to_string();
+                        found_rw = true;
+                        break;
+                    } else if root_fstype.is_empty() {
+                        target_mp = PathBuf::from(cand);
+                        root_src = src.split('[').next().unwrap_or(src).to_string();
+                        root_fstype = fst.to_string();
+                    }
                 }
             }
         }
     }
+    let _ = found_rw;
 
     let mp_s = target_mp.to_string_lossy().into_owned();
     match root_fstype.as_str() {
@@ -146,6 +159,7 @@ SystemMaxFileSize=16M\n";
     }
 
     let fstab = paths.root_path("/etc/fstab");
+    let mut fstab_has_btrfs = false;
     if fstab.is_file()
         && let Ok(raw) = fs::read_to_string(&fstab)
     {
@@ -165,6 +179,7 @@ SystemMaxFileSize=16M\n";
                 continue; // Drop disk swap to protect flash wear!
             }
             if cols[2] == "btrfs" {
+                fstab_has_btrfs = true;
                 let mut opts: Vec<String> = cols[3]
                     .split(',')
                     .filter(|o| !o.is_empty() && *o != "defaults" && *o != "relatime")
@@ -186,8 +201,9 @@ SystemMaxFileSize=16M\n";
         let _ = write_file_mode(&fstab, (out_lines.join("\n") + "\n").as_bytes(), 0o644);
     }
 
+    let mut remounted_btrfs = false;
     if !paths.is_sandboxed() && command_exists("findmnt") {
-        for mp in ["/", "/var", "/sysroot"] {
+        for mp in ["/var", "/", "/sysroot"] {
             if let Ok(out) = Command::new("findmnt")
                 .env("LC_ALL", "C")
                 .env("LANG", "C")
@@ -208,8 +224,47 @@ SystemMaxFileSize=16M\n";
                         &[],
                     )
                 {
+                    remounted_btrfs = true;
                     break;
                 }
+            }
+        }
+    }
+
+    // On bootc/OSTree systems (Bazzite) where `/etc/fstab` has no Btrfs entry, install a tiny
+    // persistent oneshot unit so `compress=zstd:1,noatime,ssd` is re-applied on EVERY reboot
+    // after `ostree-remount.service`.
+    if !fstab_has_btrfs && (remounted_btrfs || paths.is_sandboxed()) {
+        let exec_bin = if paths.root_path("/usr/local/bin/gfl-agent").is_file() {
+            "/usr/local/bin/gfl-agent"
+        } else {
+            "/usr/bin/gfl-agent"
+        };
+        let wear_unit = format!(
+            "[Unit]\n\
+Description=GoForLinux To-Go Persistent Btrfs Flash-Wear Tuning\n\
+DefaultDependencies=no\n\
+After=local-fs.target ostree-remount.service\n\
+Wants=local-fs.target\n\
+\n\
+[Service]\n\
+Type=oneshot\n\
+RemainAfterExit=yes\n\
+ExecStart={exec_bin} togo-init --action wear-protect\n\
+\n\
+[Install]\n\
+WantedBy=local-fs.target multi-user.target\n"
+        );
+        let unit_path = paths.root_path("/etc/systemd/system/gfl-togo-wear.service");
+        if write_file_mode(&unit_path, wear_unit.as_bytes(), 0o644).is_ok() {
+            #[cfg(unix)]
+            for target_wants in ["local-fs.target.wants", "multi-user.target.wants"] {
+                let wants_dir = paths.root_path(&format!("/etc/systemd/system/{target_wants}"));
+                let _ = fs::create_dir_all(&wants_dir);
+                let link = wants_dir.join("gfl-togo-wear.service");
+                let _ = fs::remove_file(&link);
+                let _ =
+                    std::os::unix::fs::symlink("/etc/systemd/system/gfl-togo-wear.service", &link);
             }
         }
     }
@@ -731,6 +786,219 @@ fn overwrite_and_unlink(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
+/// Standard IEEE 802.3 CRC-32 (used by UEFI GPT headers and partition arrays).
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+fn verify_gpt_header_crc(hdr: &[u8]) -> Option<usize> {
+    if hdr.len() < 92 || &hdr[0..8] != b"EFI PART" {
+        return None;
+    }
+    let hdr_size = u32::from_le_bytes(hdr[12..16].try_into().ok()?) as usize;
+    if !(92..=512).contains(&hdr_size) || hdr_size > hdr.len() {
+        return None;
+    }
+    let stored = u32::from_le_bytes(hdr[16..20].try_into().ok()?);
+    let mut tmp = hdr[..hdr_size].to_vec();
+    tmp[16..20].fill(0);
+    if crc32_ieee(&tmp) == stored {
+        Some(hdr_size)
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust UEFI GPT partition deleter + Linux `BLKPG_DEL_PARTITION` ioctl.
+///
+/// Works on minimal/immutable images (including Ubuntu 26.04 To-Go where `sfdisk`/`partx` are
+/// absent) with strict safety bounds: refuses `partnum < 3`, verifies Primary GPT header &
+/// partition-array CRC-32 before touching a single byte, verifies partition size `<= 128 MiB`,
+/// updates BOTH Primary and Backup GPT tables + CRC-32s, `fsync`s, and notifies the live kernel
+/// via `BLKPG_DEL_PARTITION` without disturbing mounted partitions 1 & 2.
+pub(crate) fn delete_gpt_partition_pure_rust(whole_dev: &Path, partnum: u32) -> Result<(), String> {
+    if partnum < 3 {
+        return Err(format!("refusing to delete protected partition #{partnum}"));
+    }
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(whole_dev)
+        .map_err(|e| format!("open {} rw: {e}", whole_dev.display()))?;
+
+    let mut pri_hdr = [0u8; 512];
+    f.seek(SeekFrom::Start(512))
+        .map_err(|e| format!("seek primary GPT header: {e}"))?;
+    f.read_exact(&mut pri_hdr)
+        .map_err(|e| format!("read primary GPT header: {e}"))?;
+    let pri_hdr_size = verify_gpt_header_crc(&pri_hdr)
+        .ok_or_else(|| "invalid primary GPT header CRC".to_string())?;
+
+    let backup_lba = u64::from_le_bytes(pri_hdr[32..40].try_into().unwrap());
+    let entries_lba = u64::from_le_bytes(pri_hdr[72..80].try_into().unwrap());
+    let num_entries = u32::from_le_bytes(pri_hdr[80..84].try_into().unwrap()) as usize;
+    let entry_size = u32::from_le_bytes(pri_hdr[84..88].try_into().unwrap()) as usize;
+    let stored_entries_crc = u32::from_le_bytes(pri_hdr[88..92].try_into().unwrap());
+
+    if !(128..=512).contains(&entry_size) || num_entries == 0 || num_entries > 1024 {
+        return Err(format!(
+            "unsupported GPT entry geometry (num={num_entries}, size={entry_size})"
+        ));
+    }
+    let idx = (partnum - 1) as usize;
+    if idx >= num_entries {
+        return Err(format!(
+            "partition #{partnum} exceeds GPT num_entries={num_entries}"
+        ));
+    }
+
+    let array_len = num_entries * entry_size;
+    let mut entries = vec![0u8; array_len];
+    f.seek(SeekFrom::Start(entries_lba * 512))
+        .map_err(|e| format!("seek primary GPT entries: {e}"))?;
+    f.read_exact(&mut entries)
+        .map_err(|e| format!("read primary GPT entries: {e}"))?;
+    if crc32_ieee(&entries) != stored_entries_crc {
+        return Err("primary GPT partition entries CRC mismatch".into());
+    }
+
+    let slot = &mut entries[idx * entry_size..(idx + 1) * entry_size];
+    if slot[0..16].iter().all(|&b| b == 0) {
+        return Ok(()); // Already deleted!
+    }
+    let first_lba = u64::from_le_bytes(slot[32..40].try_into().unwrap());
+    let last_lba = u64::from_le_bytes(slot[40..48].try_into().unwrap());
+    let part_bytes = last_lba
+        .saturating_sub(first_lba)
+        .saturating_add(1)
+        .saturating_mul(512);
+    if part_bytes == 0 || part_bytes > MAX_GFLSEED_BYTES {
+        return Err(format!(
+            "refusing to delete GPT partition #{partnum}: size {part_bytes} bytes exceeds 128 MiB safety bound"
+        ));
+    }
+
+    // Zero the partition entry and recompute CRC-32s.
+    slot.fill(0);
+    let new_entries_crc = crc32_ieee(&entries);
+    pri_hdr[88..92].copy_from_slice(&new_entries_crc.to_le_bytes());
+    pri_hdr[16..20].fill(0);
+    let new_pri_crc = crc32_ieee(&pri_hdr[..pri_hdr_size]);
+    pri_hdr[16..20].copy_from_slice(&new_pri_crc.to_le_bytes());
+
+    f.seek(SeekFrom::Start(entries_lba * 512))
+        .map_err(|e| format!("seek write primary GPT entries: {e}"))?;
+    f.write_all(&entries)
+        .map_err(|e| format!("write primary GPT entries: {e}"))?;
+    f.seek(SeekFrom::Start(512))
+        .map_err(|e| format!("seek write primary GPT header: {e}"))?;
+    f.write_all(&pri_hdr)
+        .map_err(|e| format!("write primary GPT header: {e}"))?;
+
+    // Update Backup GPT header + partition array if valid.
+    if backup_lba > 1 {
+        let mut bak_hdr = [0u8; 512];
+        if f.seek(SeekFrom::Start(backup_lba * 512)).is_ok()
+            && f.read_exact(&mut bak_hdr).is_ok()
+            && let Some(bak_hdr_size) = verify_gpt_header_crc(&bak_hdr)
+        {
+            let bak_entries_lba = u64::from_le_bytes(bak_hdr[72..80].try_into().unwrap());
+            bak_hdr[88..92].copy_from_slice(&new_entries_crc.to_le_bytes());
+            bak_hdr[16..20].fill(0);
+            let new_bak_crc = crc32_ieee(&bak_hdr[..bak_hdr_size]);
+            bak_hdr[16..20].copy_from_slice(&new_bak_crc.to_le_bytes());
+            if f.seek(SeekFrom::Start(bak_entries_lba * 512)).is_ok() {
+                let _ = f.write_all(&entries);
+            }
+            if f.seek(SeekFrom::Start(backup_lba * 512)).is_ok() {
+                let _ = f.write_all(&bak_hdr);
+            }
+        }
+    }
+    let _ = f.sync_all();
+
+    // Inform live Linux kernel to drop ONLY this partition node (`BLKPG_DEL_PARTITION`).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        #[repr(C)]
+        struct BlkpgPartition {
+            start: i64,
+            length: i64,
+            pno: i32,
+            devname: [u8; 64],
+            volname: [u8; 64],
+        }
+        #[repr(C)]
+        struct BlkpgIoctlArg {
+            op: i32,
+            flags: i32,
+            datalen: i32,
+            data: *mut BlkpgPartition,
+        }
+        const BLKPG: libc::c_ulong = 0x1269;
+        const BLKPG_DEL_PARTITION: i32 = 2;
+        let mut part = BlkpgPartition {
+            start: 0,
+            length: 0,
+            pno: partnum as i32,
+            devname: [0; 64],
+            volname: [0; 64],
+        };
+        let arg = BlkpgIoctlArg {
+            op: BLKPG_DEL_PARTITION,
+            flags: 0,
+            datalen: std::mem::size_of::<BlkpgPartition>() as i32,
+            data: &mut part,
+        };
+        // Safety: `arg` and `part` are valid C-layout structs living for the duration of `ioctl`.
+        unsafe {
+            let _ = libc::ioctl(f.as_raw_fd(), BLKPG as _, &arg);
+        }
+    }
+
+    Ok(())
+}
+
+/// Remove a wiped/verified `GFLSEED` partition from the GPT table (pure Rust first, `sfdisk` fallback).
+fn remove_wiped_gflseed_partition(paths: &AgentPaths, parent_disk: &str, partnum: u32) {
+    let whole_dev = PathBuf::from(format!("/dev/{parent_disk}"));
+    match delete_gpt_partition_pure_rust(&whole_dev, partnum) {
+        Ok(()) => {
+            paths.log(&format!(
+                "removed wiped GFLSEED partition #{partnum} from `{}` (pure-Rust GPT + BLKPG)",
+                whole_dev.display()
+            ));
+        }
+        Err(e) => {
+            paths.log(&format!(
+                "pure-Rust GPT deletion fallback ({e}); trying sfdisk"
+            ));
+            if command_exists("sfdisk") {
+                let whole_s = whole_dev.to_string_lossy().into_owned();
+                let part_s = partnum.to_string();
+                let _ = run_logged(
+                    paths,
+                    "sfdisk",
+                    &["--no-reread", "--delete", &whole_s, &part_s],
+                    &[],
+                );
+                if command_exists("partx") {
+                    let _ = run_logged(paths, "partx", &["-d", "--nr", &part_s, &whole_s], &[]);
+                }
+            }
+        }
+    }
+}
+
 fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result<(), String> {
     if paths.is_done("togo-seeded") {
         paths.log("Linux To Go first-boot seed already completed; skipping");
@@ -940,6 +1208,10 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     install_welcome_autostart(paths);
     register_firstboot_unit(paths);
 
+    // P0 Fix: If this Fedora To-Go golden image was built on a non-SELinux host (so `/usr/lib/systemd/systemd`
+    // lacks `init_exec_t`), stamp full SELinux contexts via `setfiles` before subsequent `SELINUX=enforcing` boots.
+    repair_missing_selinux_labels(paths, &meta);
+
     // P0 Fix: Restore SELinux contexts on Fedora/Bazzite (resolving OSTree `/usr/local -> /var/usrlocal`)
     // before display-manager / sshd start!
     restorecon_paths(
@@ -983,19 +1255,12 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
                 if command_exists("blkdiscard") {
                     let _ = run_logged(paths, "blkdiscard", &["-f", &dev.to_string_lossy()], &[]);
                 }
-                // P0 Fix: Delete the wiped P3 GPT entry via `sfdisk --delete` and drop the live
-                // kernel partition entry via `partx -d` so Windows never pops "Format disk X:".
+                // P0 Fix: Delete the wiped P3 GPT entry in pure Rust (+ BLKPG_DEL_PARTITION) so
+                // Windows never pops "Format disk X:", even on Ubuntu 26.04 lacking `sfdisk`/`partx`.
                 if let Some((ref parent_disk, partnum)) = verified_disk
                     && partnum >= 3
-                    && command_exists("sfdisk")
                 {
-                    let whole_dev = format!("/dev/{parent_disk}");
-                    let part_s = partnum.to_string();
-                    let _ = run_logged(paths, "sfdisk", &["--delete", &whole_dev, &part_s], &[]);
-                    if command_exists("partx") {
-                        let _ =
-                            run_logged(paths, "partx", &["-d", "--nr", &part_s, &whole_dev], &[]);
-                    }
+                    remove_wiped_gflseed_partition(paths, parent_disk, partnum);
                 }
             }
         } else {
@@ -1018,6 +1283,220 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
 
     paths.log("Linux To Go grow-and-seed completed cleanly");
     Ok(())
+}
+
+/// Self-healing SELinux relabel for traditional Fedora To-Go golden images built on non-SELinux
+/// hosts (where `dnf --installroot` skipped `security.selinux` xattrs, leaving `/usr/lib/systemd/systemd`
+/// unlabeled instead of `init_exec_t`). Runs `setfiles` once while Boot #1 is permissive (`enforcing=0`)
+/// so Boot #2+ starts cleanly under strict `SELINUX=enforcing`.
+fn repair_missing_selinux_labels(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
+    if paths.is_sandboxed() || meta.is_atomic {
+        return;
+    }
+    let file_contexts = Path::new("/etc/selinux/targeted/contexts/files/file_contexts");
+    let systemd_bin = Path::new("/usr/lib/systemd/systemd");
+    if !file_contexts.is_file() || !systemd_bin.is_file() {
+        return;
+    }
+    let setfiles_bin = if Path::new("/usr/sbin/setfiles").is_file() {
+        "/usr/sbin/setfiles"
+    } else if command_exists("setfiles") {
+        "setfiles"
+    } else {
+        return;
+    };
+    let already_labeled = Command::new("ls")
+        .args(["-Z", "/usr/lib/systemd/systemd"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("init_exec_t"));
+    if already_labeled {
+        return;
+    }
+    paths.log(
+        "detected unlabeled SELinux rootfs on Fedora To-Go; running setfiles to restore full targeted contexts",
+    );
+    let _ = run_logged(
+        paths,
+        setfiles_bin,
+        &[
+            "-e",
+            "/proc",
+            "-e",
+            "/sys",
+            "-e",
+            "/dev",
+            "-e",
+            "/run",
+            "-e",
+            "/tmp",
+            "-e",
+            "/boot/efi",
+            "/etc/selinux/targeted/contexts/files/file_contexts",
+            "/",
+        ],
+        &[],
+    );
+    let post_ok = Command::new("ls")
+        .args(["-Z", "/usr/lib/systemd/systemd"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("init_exec_t"));
+    paths.log(&format!(
+        "post-setfiles verification on /usr/lib/systemd/systemd init_exec_t={post_ok}"
+    ));
+}
+
+/// Idempotent post-seed To-Go reconciliation executed by the **newly installed** `gfl-agent`
+/// during `gfl-firstboot.service`.
+///
+/// Why this exists: monthly published `.raw.zst` golden images ship with the `gfl-agent` binary
+/// baked at image build time, so `gfl-togo-early.service` on Boot #1 executes that older binary
+/// before copying the newer `gfl-agent` from `GFLSEED` into `/usr/local/bin/gfl-agent`.
+/// Running this reconciliation pass inside `gfl-firstboot.service` guarantees that even older
+/// published golden images receive every To-Go fix:
+/// 1. Repairs missing SELinux xattrs (Fedora) and expands writable `/var` / `/` Btrfs roots.
+/// 2. Removes any zeroed/wiped `GFLSEED` GPT partition entry (`<= 128 MiB`, partition >= 3 on
+///    the booted root disk, all-zero header) in pure Rust (+ `BLKPG_DEL_PARTITION`).
+/// 3. Re-applies zram-safe wear protection, persistent `gfl-togo-wear.service` (Bazzite), and
+///    roaming / host-disk isolation udev rules + SELinux contexts.
+pub fn reconcile_post_seed(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
+    if paths.is_sandboxed() || paths.is_done("togo-reconciled") {
+        return;
+    }
+    paths.log("running Linux To Go post-seed reconciliation (new gfl-agent)");
+    repair_missing_selinux_labels(paths, meta);
+    // Re-run online rootfs expansion using the new agent (fixes older Bazzite golden images whose
+    // baked `gfl-agent` attempted `btrfs filesystem resize max /sysroot` on read-only `/sysroot`).
+    expand_rootfs(paths);
+    // Ensure interactive `systemd-firstboot.service` can never block TTY1 on future boots.
+    #[cfg(unix)]
+    {
+        let fb_mask = paths.root_path("/etc/systemd/system/systemd-firstboot.service");
+        if !fb_mask.exists() {
+            let _ = std::os::unix::fs::symlink("/dev/null", &fb_mask);
+        }
+    }
+    apply_wear_protection(paths);
+    apply_roaming_and_host_isolation(paths);
+
+    // 0. Sync keyboard layout & variant with live `systemd-localed` (Ubuntu 26.04 / Fedora 45 /
+    //    Bazzite) since `gfl-togo-early.service` ran before `dbus`/`systemd-localed` were up.
+    if !meta.keyboard_layout.is_empty() && command_exists("localectl") {
+        let kb_var = meta.keyboard_variant.as_deref().unwrap_or("");
+        if !kb_var.is_empty() {
+            let _ = run_logged(
+                paths,
+                "localectl",
+                &["set-x11-keymap", &meta.keyboard_layout, "pc105", kb_var],
+                &[],
+            );
+        } else {
+            let _ = run_logged(
+                paths,
+                "localectl",
+                &["set-x11-keymap", &meta.keyboard_layout, "pc105"],
+                &[],
+            );
+        }
+    }
+
+    // 1. Ensure zram0 swap is active if `systemd-zram-generator` is present and `/proc/swaps`
+    //    currently has no `/dev/zram*` (e.g. disabled by an older golden image's `swapoff -a`).
+    let has_zram_swap = fs::read_to_string("/proc/swaps")
+        .ok()
+        .is_some_and(|s| s.lines().skip(1).any(|l| l.starts_with("/dev/zram")));
+    if !has_zram_swap && command_exists("systemctl") {
+        let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
+        if !run_logged(
+            paths,
+            "systemctl",
+            &["restart", "systemd-zram-setup@zram0.service"],
+            &[],
+        ) && Path::new("/dev/zram0").exists()
+            && command_exists("swapon")
+        {
+            let _ = run_logged(paths, "swapon", &["-p", "100", "/dev/zram0"], &[]);
+        }
+    }
+
+    // 2. Delete any leftover wiped/zeroed `GFLSEED` partition (>= 3, <= 128 MiB) on the booted
+    //    To-Go whole disk in pure Rust (zero external `sfdisk`/`partx` dependency!).
+    if command_exists("findmnt") {
+        let mut root_parent: Option<String> = None;
+        for mp in ["/sysroot", "/"] {
+            if let Ok(out) = Command::new("findmnt")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(["-n", "-o", "SOURCE", mp])
+                .output()
+                && out.status.success()
+            {
+                let raw_src = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let dev_only = raw_src.split('[').next().unwrap_or(&raw_src);
+                if dev_only.starts_with("/dev/")
+                    && let Some(pk) = parent_whole_disk_name(Path::new(dev_only))
+                {
+                    root_parent = Some(pk);
+                    break;
+                }
+            }
+        }
+        if let Some(parent_disk) = root_parent {
+            let sys_disk = Path::new("/sys/block").join(&parent_disk);
+            if let Ok(entries) = fs::read_dir(&sys_disk) {
+                let mut candidates: Vec<(u32, PathBuf)> = Vec::new();
+                for ent in entries.flatten() {
+                    let name = ent.file_name().to_string_lossy().into_owned();
+                    let part_file = ent.path().join("partition");
+                    let size_file = ent.path().join("size");
+                    let Ok(part_s) = fs::read_to_string(&part_file) else {
+                        continue;
+                    };
+                    let Ok(partnum) = part_s.trim().parse::<u32>() else {
+                        continue;
+                    };
+                    if partnum < 3 {
+                        continue;
+                    }
+                    let sectors: u64 = fs::read_to_string(&size_file)
+                        .ok()
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(u64::MAX);
+                    let bytes = sectors.saturating_mul(512);
+                    if bytes == 0 || bytes > MAX_GFLSEED_BYTES {
+                        continue;
+                    }
+                    let dev_path = PathBuf::from("/dev").join(&name);
+                    // Only delete if its first 4 KiB are already zeroed (i.e. wiped GFLSEED,
+                    // NEVER an active FAT32 `GFLCACHE` or user partition!).
+                    let mut hdr = [0u8; 4096];
+                    if let Ok(mut f) = OpenOptions::new().read(true).open(&dev_path)
+                        && f.read_exact(&mut hdr).is_ok()
+                        && hdr.iter().all(|&b| b == 0)
+                    {
+                        candidates.push((partnum, dev_path));
+                    }
+                }
+                for (partnum, _dev_path) in candidates {
+                    remove_wiped_gflseed_partition(paths, &parent_disk, partnum);
+                }
+            }
+        }
+    }
+
+    restorecon_paths(
+        paths,
+        &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
+    );
+    paths.mark_done("togo-reconciled");
 }
 
 #[cfg(test)]
@@ -1139,5 +1618,79 @@ mod tests {
         assert!(!installed_secrets.contains("$6$"));
         assert!(installed_secrets.contains("127.0.0.1:7890"));
         assert!(paths.is_done("togo-seeded"));
+    }
+
+    #[test]
+    fn delete_gpt_partition_pure_rust_updates_primary_and_backup_crc_and_blocks_protected_parts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("disk.img");
+        let total_lbas: u64 = 100_000; // ~50 MiB
+        let backup_lba = total_lbas - 1;
+        let bak_entries_lba = total_lbas - 33;
+        let mut disk = vec![0u8; (total_lbas * 512) as usize];
+
+        // Build 3 GPT entries: P1 (EFI), P2 (Root), P3 (32 MiB GFLSEED).
+        let mut entries = vec![0u8; 128 * 128];
+        let set_entry = |arr: &mut [u8], idx: usize, first: u64, last: u64| {
+            let s = &mut arr[idx * 128..(idx + 1) * 128];
+            s[0..16].fill(0x11 + idx as u8);
+            s[16..32].fill(0x22 + idx as u8);
+            s[32..40].copy_from_slice(&first.to_le_bytes());
+            s[40..48].copy_from_slice(&last.to_le_bytes());
+        };
+        set_entry(&mut entries, 0, 2048, 4095);
+        set_entry(&mut entries, 1, 4096, 30000);
+        set_entry(&mut entries, 2, 30001, 95536); // ~32 MiB <= 128 MiB
+
+        let ecrc = crc32_ieee(&entries);
+        let write_hdr = |buf: &mut [u8], cur: u64, alt: u64, ent_lba: u64| {
+            buf[0..8].copy_from_slice(b"EFI PART");
+            buf[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&92u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&cur.to_le_bytes());
+            buf[32..40].copy_from_slice(&alt.to_le_bytes());
+            buf[72..80].copy_from_slice(&ent_lba.to_le_bytes());
+            buf[80..84].copy_from_slice(&128u32.to_le_bytes());
+            buf[84..88].copy_from_slice(&128u32.to_le_bytes());
+            buf[88..92].copy_from_slice(&ecrc.to_le_bytes());
+            let hcrc = crc32_ieee(&buf[..92]);
+            buf[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        };
+
+        write_hdr(&mut disk[512..1024], 1, backup_lba, 2);
+        disk[2 * 512..2 * 512 + entries.len()].copy_from_slice(&entries);
+        disk[(bak_entries_lba * 512) as usize..(bak_entries_lba * 512) as usize + entries.len()]
+            .copy_from_slice(&entries);
+        write_hdr(
+            &mut disk[(backup_lba * 512) as usize..(backup_lba * 512) as usize + 512],
+            backup_lba,
+            1,
+            bak_entries_lba,
+        );
+        fs::write(&img, &disk).unwrap();
+
+        // Protected partitions 1 & 2 MUST be refused.
+        assert!(delete_gpt_partition_pure_rust(&img, 1).is_err());
+        assert!(delete_gpt_partition_pure_rust(&img, 2).is_err());
+
+        // Partition 3 MUST succeed, zero entry 2, and preserve valid Primary & Backup CRCs.
+        delete_gpt_partition_pure_rust(&img, 3).unwrap();
+        let after = fs::read(&img).unwrap();
+        assert!(verify_gpt_header_crc(&after[512..1024]).is_some());
+        assert!(
+            verify_gpt_header_crc(
+                &after[(backup_lba * 512) as usize..(backup_lba * 512) as usize + 512]
+            )
+            .is_some()
+        );
+        let pri_ent = &after[2 * 512..2 * 512 + 128 * 128];
+        let bak_ent =
+            &after[(bak_entries_lba * 512) as usize..(bak_entries_lba * 512) as usize + 128 * 128];
+        assert_eq!(pri_ent, bak_ent);
+        assert!(pri_ent[0..16].iter().any(|&b| b != 0)); // P1 intact
+        assert!(pri_ent[128..144].iter().any(|&b| b != 0)); // P2 intact
+        assert!(pri_ent[256..384].iter().all(|&b| b == 0)); // P3 deleted!
+        let new_ecrc = u32::from_le_bytes(after[512 + 88..512 + 92].try_into().unwrap());
+        assert_eq!(new_ecrc, crc32_ieee(pri_ent));
     }
 }

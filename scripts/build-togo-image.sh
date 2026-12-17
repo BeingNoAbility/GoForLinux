@@ -197,6 +197,12 @@ EOF
     rm -f "$etc_root/etc/X11/xorg.conf" "$etc_root/etc/machine-id" "$etc_root/etc/ssh/ssh_host_"*
     printf 'uninitialized\n' > "$etc_root/etc/machine-id"
     chmod 0444 "$etc_root/etc/machine-id"
+    ln -sfn /dev/null "$etc_root/etc/systemd/system/systemd-firstboot.service"
+    install -d -m 0755 "$etc_root/etc/systemd/system-preset"
+    cat > "$etc_root/etc/systemd/system-preset/00-goforlinux-togo.preset" << 'EOF'
+enable gfl-togo-early.service
+disable systemd-firstboot.service
+EOF
     install -d -m 0755 "$etc_root/etc/dracut.conf.d" "$etc_root/etc/initramfs-tools/conf.d" \
                        "$etc_root/etc/udev/rules.d" "$etc_root/etc/systemd/sleep.conf.d"
     printf 'hostonly="no"\nadd_drivers+=" btrfs uas usb_storage nvme vmd thunderbolt xhci_pci ehci_pci "\n' \
@@ -360,6 +366,7 @@ EOCFG
         rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_* /etc/machine-id
         printf "uninitialized\n" > /etc/machine-id
         chmod 0444 /etc/machine-id
+        ln -sfn /dev/null /etc/systemd/system/systemd-firstboot.service
     '
     rm -f "$WORK_MNT/usr/sbin/policy-rc.d"
 
@@ -385,7 +392,7 @@ elif [ "$FAMILY" = "fedora" ]; then
                 @multimedia @hardware-support @networkmanager-submodules @standard \
                 kernel linux-firmware dracut btrfs-progs zram-generator-defaults \
                 flatpak NetworkManager sudo shadow-utils util-linux findutils procps-ng \
-                systemd systemd-udev shim-x64 grub2-efi-x64 grub2-efi-x64-modules \
+                systemd systemd-pam systemd-udev shim-x64 grub2-efi-x64 grub2-efi-x64-modules \
                 grub2-tools grub2-tools-minimal grub2-common efibootmgr dosfstools \
                 glibc-langpack-en glibc-langpack-zh glibc-langpack-ja glibc-langpack-ko
             dnf --installroot=/target --use-host-config clean all
@@ -415,8 +422,9 @@ elif [ "$FAMILY" = "fedora" ]; then
         elif [ -f /usr/lib/systemd/system/sddm.service ]; then
             systemctl enable -f sddm.service >/dev/null 2>&1 || true
         fi
-        # gfl-togo-early.service provisions user/locale/keyboard before login; suppress duplicate wizard.
+        # gfl-togo-early.service provisions user/locale/keyboard before login; suppress duplicate wizards.
         ln -sfn /dev/null /etc/systemd/system/plasma-setup.service
+        ln -sfn /dev/null /etc/systemd/system/systemd-firstboot.service
 
         KVER=$( { find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" 2>/dev/null || true; } | sort -V | tail -n 1 )
         if [ -z "$KVER" ]; then
@@ -476,6 +484,27 @@ EOFWD
         rm -f /etc/ssh/ssh_host_* /etc/machine-id
         printf "uninitialized\n" > /etc/machine-id
         chmod 0444 /etc/machine-id
+        ln -sfn /dev/null /etc/systemd/system/systemd-firstboot.service
+
+        # Stamp full SELinux file contexts offline (critical on non-SELinux CI runners like Ubuntu
+        # where rpm/dnf skips security.selinux xattrs; without init_exec_t on systemd, PID 1 freezes
+        # immediately under SELINUX=enforcing).
+        if [ -x /usr/sbin/setfiles ] && [ -f /etc/selinux/targeted/contexts/files/file_contexts ]; then
+            /usr/sbin/setfiles -e /proc -e /sys -e /dev -e /run -e /tmp -e /boot/efi \
+                /etc/selinux/targeted/contexts/files/file_contexts /
+        fi
+        python3 - << "EOPY"
+import os, sys
+try:
+    ctx = os.getxattr("/usr/lib/systemd/systemd", "security.selinux").decode("utf-8", "ignore")
+except OSError as e:
+    sys.exit(f"FATAL: /usr/lib/systemd/systemd missing security.selinux xattr: {e}")
+print(f"[gfl-togo] Verified SELinux context on /usr/lib/systemd/systemd: {ctx!r}")
+if "init_exec_t" not in ctx:
+    sys.exit(f"FATAL: unexpected SELinux context on systemd: {ctx!r}")
+if not os.path.isfile("/usr/lib64/security/pam_systemd.so"):
+    sys.exit("FATAL: /usr/lib64/security/pam_systemd.so missing (install systemd-pam)!")
+EOPY
     '
 
 elif [ "$FAMILY" = "fedora-atomic" ]; then
@@ -493,6 +522,7 @@ COPY stage/usr/share/goforlinux/ /usr/share/goforlinux/
 RUN rm -f /etc/ssh/ssh_host_* && \
     printf 'uninitialized\n' > /etc/machine-id && \
     chmod 0444 /etc/machine-id && \
+    ln -sfn /dev/null /etc/systemd/system/systemd-firstboot.service && \
     bootc container lint --fatal-warnings
 EOCF
     podman build -t "$DERIVED_TAG" "$DERIVED_CTX"
@@ -509,6 +539,7 @@ EOCF
         "$DERIVED_TAG" \
         bootc install to-disk \
             --filesystem btrfs \
+            --karg=rootflags=compress=zstd:1,noatime,ssd \
             --generic-image \
             --via-loopback \
             "/output/$OUT_NAME"
@@ -545,6 +576,7 @@ EOCF
     FALLBACK_GRUB="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grubx64*.efi' 2>/dev/null || true; } | head -n 1 )"
     FALLBACK_MOK="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'mmx64*.efi' 2>/dev/null || true; } | head -n 1 )"
     FALLBACK_CFG="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'grub.cfg' ! -path "$ESP_MNT/EFI/BOOT/*" 2>/dev/null || true; } | head -n 1 )"
+    FALLBACK_BOOTUUID="$( { find "$ESP_MNT/EFI" -maxdepth 2 -iname 'bootuuid.cfg' ! -path "$ESP_MNT/EFI/BOOT/*" 2>/dev/null || true; } | head -n 1 )"
     if [ ! -s "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ] && [ -n "$FALLBACK_SHIM" ]; then
         cp -f "$FALLBACK_SHIM" "$ESP_MNT/EFI/BOOT/BOOTX64.EFI"
     fi
@@ -556,6 +588,13 @@ EOCF
     fi
     if [ ! -s "$ESP_MNT/EFI/BOOT/grub.cfg" ] && [ -n "$FALLBACK_CFG" ]; then
         cp -f "$FALLBACK_CFG" "$ESP_MNT/EFI/BOOT/grub.cfg"
+    fi
+    if [ ! -s "$ESP_MNT/EFI/BOOT/bootuuid.cfg" ] && [ -n "$FALLBACK_BOOTUUID" ]; then
+        cp -f "$FALLBACK_BOOTUUID" "$ESP_MNT/EFI/BOOT/bootuuid.cfg"
+    fi
+    UBLUE_DER="$( { find "$WORK_MNT/ostree/deploy" -maxdepth 6 -path '*/etc/pki/akmods/certs/akmods-ublue.der' -type f 2>/dev/null || true; } | head -n 1 )"
+    if [ -n "$UBLUE_DER" ] && [ -s "$UBLUE_DER" ]; then
+        cp -f "$UBLUE_DER" "$ESP_MNT/EFI/BOOT/ublue-secureboot.der"
     fi
     if [ ! -s "$ESP_MNT/EFI/BOOT/BOOTX64.EFI" ] || [ ! -s "$ESP_MNT/EFI/BOOT/grub.cfg" ]; then
         echo "error: built bootc image is missing /EFI/BOOT/BOOTX64.EFI or /EFI/BOOT/grub.cfg on ESP" >&2

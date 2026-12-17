@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 
 use crate::gpt::LBA;
 use crate::{
-    AlignedReadDevice, AlignedSectorDevice, OFFLINE_CACHE_LABEL, ReadOnlyFatSlice, UsbError,
-    WriteProgress, check_rel_path, collect_offline_cache_entries, fat32, gpt,
+    AlignedReadDevice, AlignedSectorDevice, OFFLINE_CACHE_LABEL, PartitionSlice, ReadOnlyFatSlice,
+    UsbError, WriteProgress, check_rel_path, collect_offline_cache_entries, fat32, gpt,
     offline_cache_partition_bytes, open_regular_file_nofollow, populate_offline_cache_partition,
     sanity_walk_fat_root,
 };
@@ -731,6 +731,20 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     aligned.write_all(&new_backup_hdr)?;
     aligned.flush()?;
 
+    // Self-healing Boot #1 GRUB shim for Fedora & Bazzite (`bootc`) To-Go golden images:
+    // - Traditional Fedora: while `GFLSEED` exists (Boot #1 only), boot with
+    //   `enforcing=0 systemd.firstboot=off systemd.mask=systemd-firstboot.service` so `gfl-agent`
+    //   can stamp missing SELinux xattrs and delete `GFLSEED`; Boot #2+ falls through to stock
+    //   `/boot/grub2/grub.cfg` under strict `SELINUX=enforcing`.
+    // - Bazzite (`bootc`/OSTree): while `GFLSEED` exists (Boot #1 only), boot the OSTree entry
+    //   with `systemd.firstboot=off systemd.mask=systemd-firstboot.service` (keeping strict
+    //   `SELINUX=enforcing`) so `systemd-firstboot.service` never blocks headless/auto-seed boot,
+    //   and propagate `bootuuid.cfg` into `EFI/BOOT/`; Boot #2+ falls through to stock BLS GRUB.
+    let esp_off = esp_first_lba * LBA;
+    let esp_len = (esp_last_lba - esp_first_lba + 1) * LBA;
+    patch_togo_esp_firstboot_grub(&mut aligned, esp_off, esp_len);
+    aligned.flush()?;
+
     let done_final = compressed_bytes_read
         .saturating_add(seed_payload_bytes)
         .saturating_add(cache_raw_bytes)
@@ -1069,6 +1083,178 @@ fn validate_base_gpt_prefix_bytes(
         root_first_lba,
         root_last_lba,
     })
+}
+
+/// First-boot-only self-healing GRUB2 wrapper written to `EFI/fedora/grub.cfg` and
+/// `EFI/BOOT/grub.cfg` on traditional Fedora To-Go ESPs.
+///
+/// Only activates when `GFLSEED` still exists (Boot #1); once `gfl-agent` runs `setfiles` and
+/// wipes/deletes `GFLSEED`, every subsequent boot takes the `else` branch and runs
+/// Fedora's stock `/boot/grub2/grub.cfg` under strict `SELINUX=enforcing`.
+const FEDORA_TOGO_SELF_HEALING_ESP_GRUB: &str = "\
+search --no-floppy --label --set=dev GFLROOT
+set prefix=($dev)/boot/grub2
+export prefix
+search --no-floppy --label --set=gflseed GFLSEED
+if [ -n \"$gflseed\" -a -f ($dev)/etc/selinux/config ]; then
+  set root=$dev
+  set gfl_kver=\"\"
+  for k in ($dev)/boot/vmlinuz-*; do
+    if regexp --set=1:cand '/boot/vmlinuz-(.+)$' \"$k\"; then
+      if ! regexp '^0-rescue' \"$cand\"; then
+        set gfl_kver=\"$cand\"
+      fi
+    fi
+  done
+  if [ -n \"$gfl_kver\" -a -f ($dev)/boot/initramfs-$gfl_kver.img ]; then
+    export gfl_kver
+    set timeout=1
+    menuentry \"GoForLinux Fedora To-Go (First-Boot Initialization)\" --unrestricted {
+      set gfxpayload=keep
+      linux /boot/vmlinuz-$gfl_kver root=LABEL=GFLROOT ro rhgb quiet rootflags=compress=zstd:1,noatime,ssd enforcing=0 systemd.firstboot=off systemd.mask=systemd-firstboot.service systemd.wants=gfl-togo-early.service
+      initrd /boot/initramfs-$gfl_kver.img
+    }
+  else
+    configfile $prefix/grub.cfg
+  fi
+else
+  configfile $prefix/grub.cfg
+fi
+";
+
+/// First-boot-only self-healing GRUB2 wrapper written to `EFI/fedora/grub.cfg` and
+/// `EFI/BOOT/grub.cfg` on Bazzite / Fedora Atomic (`bootc`) To-Go ESPs.
+///
+/// Only activates when `GFLSEED` still exists (Boot #1): boots the deployed OSTree kernel directly
+/// with `systemd.firstboot=off systemd.mask=systemd-firstboot.service` (keeping strict
+/// `SELINUX=enforcing`) so interactive `systemd-firstboot.service` never blocks headless seeding
+/// on older golden images where `systemd-firstboot.service` was not pre-masked. Once `gfl-agent`
+/// wipes and deletes `GFLSEED`, Boot #2+ falls straight through to Bazzite's stock BLS/greenboot
+/// `/boot/grub2/grub.cfg`.
+const BAZZITE_TOGO_FIRSTBOOT_ESP_GRUB: &str = "\
+if [ -e (md/md-boot) ]; then
+  set gfl_bootdev=md/md-boot
+else
+  if [ -f ${config_directory}/bootuuid.cfg ]; then
+    source ${config_directory}/bootuuid.cfg
+  elif [ -f ($root)/EFI/fedora/bootuuid.cfg ]; then
+    source ($root)/EFI/fedora/bootuuid.cfg
+  fi
+  if [ -n \"${BOOT_UUID}\" ]; then
+    search --fs-uuid \"${BOOT_UUID}\" --set gfl_bootdev --no-floppy
+  else
+    search --label GFLROOT --set gfl_bootdev --no-floppy
+  fi
+fi
+set gfl_seeded_boot=0
+search --no-floppy --label --set=gflseed GFLSEED
+if [ -n \"$gflseed\" -a -n \"${BOOT_UUID}\" -a -n \"$gfl_bootdev\" ]; then
+  set gfl_kpath=\"\"
+  set gfl_ipath=\"\"
+  set gfl_ostree=\"\"
+  for k in ($gfl_bootdev)/boot/ostree/*/vmlinuz-*; do
+    if [ -f \"$k\" ]; then
+      if regexp --set=1:gfl_os --set=2:gfl_hash --set=3:gfl_kver '/boot/ostree/(.+)-([0-9a-f]+)/vmlinuz-(.+)$' \"$k\"; then
+        set gfl_kpath=\"/boot/ostree/${gfl_os}-${gfl_hash}/vmlinuz-${gfl_kver}\"
+        set gfl_ipath=\"/boot/ostree/${gfl_os}-${gfl_hash}/initramfs-${gfl_kver}.img\"
+        for bver in 1 0; do
+          if [ -d \"($gfl_bootdev)/ostree/boot.${bver}/${gfl_os}/${gfl_hash}\" ]; then
+            set gfl_ostree=\"/ostree/boot.${bver}/${gfl_os}/${gfl_hash}/0\"
+          fi
+        done
+      fi
+    fi
+  done
+  if [ -n \"$gfl_kpath\" -a -f \"($gfl_bootdev)$gfl_ipath\" -a -n \"$gfl_ostree\" ]; then
+    set root=$gfl_bootdev
+    export gfl_kpath
+    export gfl_ipath
+    export gfl_ostree
+    export BOOT_UUID
+    set gfl_seeded_boot=1
+    set timeout=1
+    menuentry \"GoForLinux Bazzite To-Go (First-Boot Initialization)\" --unrestricted {
+      set gfxpayload=keep
+      linux $gfl_kpath root=UUID=${BOOT_UUID} rw quiet rhgb ostree=${gfl_ostree} systemd.firstboot=off systemd.mask=systemd-firstboot.service systemd.wants=gfl-togo-early.service
+      initrd $gfl_ipath
+    }
+  fi
+fi
+if [ \"$gfl_seeded_boot\" != \"1\" ]; then
+  if [ -d ($gfl_bootdev)/grub2 ]; then
+    set prefix=($gfl_bootdev)/grub2
+    configfile $prefix/grub.cfg
+  else
+    set prefix=($gfl_bootdev)/boot/grub2
+    configfile $prefix/grub.cfg
+  fi
+  boot
+fi
+";
+
+fn patch_togo_esp_firstboot_grub<D: Read + Write + Seek>(dev: &mut D, esp_off: u64, esp_len: u64) {
+    let slice = PartitionSlice::new(dev, esp_off, esp_len);
+    let Ok(esp_fs) = fatfs::FileSystem::new(slice, fatfs::FsOptions::new()) else {
+        return;
+    };
+    {
+        let root = esp_fs.root_dir();
+        let Ok(efi_dir) = root.open_dir("EFI") else {
+            return;
+        };
+        let Ok(fedora_dir) = efi_dir.open_dir("fedora") else {
+            return;
+        };
+        let mut existing = String::new();
+        {
+            let Ok(mut cfg) = fedora_dir.open_file("grub.cfg") else {
+                return;
+            };
+            if cfg.read_to_string(&mut existing).is_err() {
+                return;
+            }
+        }
+        if existing.contains("GFLSEED") {
+            return;
+        }
+        let replacement = if existing.contains("GFLROOT") && existing.contains("/boot/grub2") {
+            FEDORA_TOGO_SELF_HEALING_ESP_GRUB
+        } else if existing.contains("bootuuid.cfg")
+            && existing.contains("configfile $prefix/grub.cfg")
+        {
+            BAZZITE_TOGO_FIRSTBOOT_ESP_GRUB
+        } else {
+            return;
+        };
+
+        let mut bootuuid_bytes: Option<Vec<u8>> = None;
+        if let Ok(mut bu) = fedora_dir.open_file("bootuuid.cfg") {
+            let mut buf = Vec::new();
+            if bu.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                bootuuid_bytes = Some(buf);
+            }
+        }
+
+        let write_cfg = |dir: &fatfs::Dir<'_, PartitionSlice<&mut D>>| {
+            let _ = dir.remove("grub.cfg");
+            if let Ok(mut f) = dir.create_file("grub.cfg") {
+                let _ = f.write_all(replacement.as_bytes());
+                let _ = f.flush();
+            }
+        };
+        write_cfg(&fedora_dir);
+        if let Ok(boot_dir) = efi_dir.open_dir("BOOT") {
+            write_cfg(&boot_dir);
+            if let Some(ref bu) = bootuuid_bytes
+                && boot_dir.open_file("bootuuid.cfg").is_err()
+                && let Ok(mut f) = boot_dir.create_file("bootuuid.cfg")
+            {
+                let _ = f.write_all(bu);
+                let _ = f.flush();
+            }
+        }
+    }
+    let _ = esp_fs.unmount();
 }
 
 fn verify_esp_has_removable_bootx64<T: fatfs::ReadWriteSeek>(esp_slice: T) -> Result<(), UsbError> {
@@ -2077,5 +2263,101 @@ mod tests {
             err.to_string().contains("alternate_lba"),
             "expected out-of-bounds alternate_lba error, got: {err}"
         );
+    }
+
+    #[test]
+    fn patches_fedora_and_bazzite_togo_esp_firstboot_grub_cleanly() {
+        // 1. Bazzite bootc ESP forwarder (`bootuuid.cfg` + `configfile $prefix/grub.cfg`)
+        let esp_len = 32 * MIB;
+        let mut esp_buf = std::io::Cursor::new(vec![0u8; esp_len as usize]);
+        let bootuuid = b"set BOOT_UUID=\"cd9e5b11-021e-46a5-851c-02e044173aae\"\n";
+        let stock_bootc_cfg = b"if [ -f ${config_directory}/bootuuid.cfg ]; then\n  source ${config_directory}/bootuuid.cfg\nfi\nset prefix=($prefix)/boot/grub2\nconfigfile $prefix/grub.cfg\n";
+        let files = vec![
+            OverlayFile::binary("EFI/BOOT/BOOTX64.EFI", b"MZ\x90\x00".to_vec()),
+            OverlayFile::binary("EFI/BOOT/grub.cfg", stock_bootc_cfg.to_vec()),
+            OverlayFile::binary("EFI/fedora/grub.cfg", stock_bootc_cfg.to_vec()),
+            OverlayFile::binary("EFI/fedora/bootuuid.cfg", bootuuid.to_vec()),
+        ];
+        esp_buf = fat32::format_and_populate(
+            esp_buf,
+            0,
+            esp_len,
+            "GFLTOGOEFI",
+            "test-bazzite-esp",
+            &files,
+        )
+        .unwrap();
+
+        patch_togo_esp_firstboot_grub(&mut esp_buf, 0, esp_len);
+
+        let fs = fatfs::FileSystem::new(
+            PartitionSlice::new(&mut esp_buf, 0, esp_len),
+            fatfs::FsOptions::new(),
+        )
+        .unwrap();
+        let mut fed_cfg = String::new();
+        fs.root_dir()
+            .open_file("EFI/fedora/grub.cfg")
+            .unwrap()
+            .read_to_string(&mut fed_cfg)
+            .unwrap();
+        assert!(fed_cfg.contains("GFLSEED"));
+        assert!(fed_cfg.contains("systemd.mask=systemd-firstboot.service"));
+        assert!(fed_cfg.contains("systemd.wants=gfl-togo-early.service"));
+        assert!(fed_cfg.contains("ostree=${gfl_ostree}"));
+        assert!(!fed_cfg.contains("enforcing=0"));
+
+        let mut boot_cfg = String::new();
+        fs.root_dir()
+            .open_file("EFI/BOOT/grub.cfg")
+            .unwrap()
+            .read_to_string(&mut boot_cfg)
+            .unwrap();
+        assert_eq!(boot_cfg, fed_cfg);
+
+        let mut boot_bu = Vec::new();
+        fs.root_dir()
+            .open_file("EFI/BOOT/bootuuid.cfg")
+            .unwrap()
+            .read_to_end(&mut boot_bu)
+            .unwrap();
+        assert_eq!(boot_bu, bootuuid);
+        let _ = fs.unmount();
+
+        // 2. Traditional Fedora ESP forwarder (`GFLROOT` + `/boot/grub2`)
+        let mut fed_buf = std::io::Cursor::new(vec![0u8; esp_len as usize]);
+        let stock_fed_cfg =
+            b"search --no-floppy --label --set=dev GFLROOT\nset prefix=($dev)/boot/grub2\nconfigfile $prefix/grub.cfg\n";
+        let fed_files = vec![
+            OverlayFile::binary("EFI/BOOT/BOOTX64.EFI", b"MZ\x90\x00".to_vec()),
+            OverlayFile::binary("EFI/BOOT/grub.cfg", stock_fed_cfg.to_vec()),
+            OverlayFile::binary("EFI/fedora/grub.cfg", stock_fed_cfg.to_vec()),
+        ];
+        fed_buf = fat32::format_and_populate(
+            fed_buf,
+            0,
+            esp_len,
+            "GFLTOGOEFI",
+            "test-fedora-esp",
+            &fed_files,
+        )
+        .unwrap();
+
+        patch_togo_esp_firstboot_grub(&mut fed_buf, 0, esp_len);
+
+        let fs2 = fatfs::FileSystem::new(
+            PartitionSlice::new(&mut fed_buf, 0, esp_len),
+            fatfs::FsOptions::new(),
+        )
+        .unwrap();
+        let mut fed_out = String::new();
+        fs2.root_dir()
+            .open_file("EFI/fedora/grub.cfg")
+            .unwrap()
+            .read_to_string(&mut fed_out)
+            .unwrap();
+        assert!(fed_out.contains("enforcing=0"));
+        assert!(fed_out.contains("systemd.mask=systemd-firstboot.service"));
+        assert!(fed_out.contains("systemd.wants=gfl-togo-early.service"));
     }
 }

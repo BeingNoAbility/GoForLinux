@@ -12,7 +12,8 @@ use gfl_adapter::context::GFL_AGENT_BIN;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use gfl_adapter::context::{GFL_AGENT_PATH, PLAN_META_PATH, PLAN_SECRETS_PATH};
 use gfl_adapter::fedora::{
-    ANACONDA_LIVE_DEFAULTS_KS, KS_SAFE, KS_WIPE, UPDATES_SAFE, UPDATES_WIPE,
+    ANACONDA_LIVE_DEFAULTS_KS, FEDORA_LIVE_AUTOINSTALL_PATH, FEDORA_LIVESYS_LATE_EXTRA_PATH,
+    KS_SAFE, KS_WIPE, UPDATES_SAFE, UPDATES_WIPE,
 };
 use gfl_adapter::togo::{TOGO_SEED_DIR, generate_togo_seed_files};
 use gfl_adapter::ubuntu::{PAYLOAD_DIR, SEED_DIR, SEED_WIPE_DIR};
@@ -349,6 +350,19 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
     let hook_str = std::str::from_utf8(hook_bytes).unwrap();
     assert!(hook_str.contains("prereqs") && hook_str.contains("rootmnt"));
 
+    let (live_inj_mode, live_inj_tf, live_inj_bytes) = entries
+        .get("live_injection_7ed136ec_7a61_4b54_adc3_ae494d5106ea/hook.sh")
+        .expect("Ubuntu Ventoy tar.gz must include Ventoy LiveInjection hook registering ORDER");
+    assert_eq!(*live_inj_mode, 0o755);
+    assert_eq!(*live_inj_tf, b'0');
+    let live_inj_str = std::str::from_utf8(live_inj_bytes).unwrap();
+    assert!(
+        live_inj_str.contains("/scripts/init-bottom/ORDER")
+            && live_inj_str.contains("/scripts/casper-bottom/ORDER")
+            && live_inj_str.contains("99-gfl-ventoy-agent"),
+        "Ventoy LiveInjection hook must register 99-gfl-ventoy-agent into initramfs-tools ORDER files"
+    );
+
     let (dracut_mode, dracut_tf, dracut_bytes) = entries
         .get("usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh")
         .expect("Ubuntu Ventoy tar.gz must include Dracut pre-pivot hook for Ubuntu 26.04+");
@@ -430,6 +444,8 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
     let wipe_ks = p.overlay(KS_WIPE).unwrap().as_str().unwrap();
 
     // Safe mode keeps local RTC (no --utc) and no storage wipe guard; wipe mode enables both.
+    assert!(safe_ks.contains("# GFL_INSTALL_MODE=safe\n"));
+    assert!(wipe_ks.contains("# GFL_INSTALL_MODE=wipe\n"));
     assert!(safe_ks.contains(&format!("timezone {}\n", intent.localization.timezone)));
     assert!(wipe_ks.contains(&format!(
         "timezone {} --utc\n",
@@ -439,9 +455,11 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
     assert!(wipe_ks.contains("storage-guard --mode fedora-kickstart"));
     assert!(safe_ks.contains("/usr/local/bin/gfl-agent apply --stage install"));
     assert!(safe_ks.contains("/usr/local/bin/gfl-agent apply --stage register-firstboot"));
+    assert!(wipe_ks.contains("systemctl set-default graphical.target"));
     assert!(!safe_ks.contains("provision.sh"));
 
-    // Verify updates-safe.img and updates-wipe.img cpio archives hold BOTH kickstart AND ELF gfl-agent!
+    // Verify updates-safe.img and updates-wipe.img cpio archives hold Kickstart, ELF gfl-agent,
+    // unattended liveimg runner, and livesys-session-late-extra launcher!
     for (img_path, expected_ks) in [(UPDATES_SAFE, safe_ks), (UPDATES_WIPE, wipe_ks)] {
         let raw_gz = &p.overlay(img_path).unwrap().contents;
         let entries = parse_cpio_newc(&gunzip(raw_gz));
@@ -457,9 +475,27 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
             .expect("updates.img missing usr/local/bin/gfl-agent");
         assert_eq!(*ag_mode & 0o777, 0o755);
         assert!(ag_bytes.starts_with(b"\x7fELF"));
+
+        let (auto_mode, auto_bytes) = entries
+            .get(FEDORA_LIVE_AUTOINSTALL_PATH)
+            .expect("updates.img missing gfl-live-autoinstall.sh");
+        assert_eq!(*auto_mode & 0o777, 0o755);
+        let auto_str = std::str::from_utf8(auto_bytes).unwrap();
+        assert!(auto_str.contains("liveimg --url=file://"));
+        assert!(auto_str.contains("--text --noninteractive --kickstart="));
+
+        let (late_mode, late_bytes) = entries
+            .get(FEDORA_LIVESYS_LATE_EXTRA_PATH)
+            .expect("updates.img missing livesys-session-late-extra");
+        assert_eq!(*late_mode & 0o777, 0o755);
+        let late_str = std::str::from_utf8(late_bytes).unwrap();
+        assert!(late_str.contains("# GFL_INSTALL_MODE=wipe"));
+        assert!(late_str.contains("goforlinux-autoinstall.service"));
     }
 
-    // Verify Ventoy live-bridge.tar.gz is strictly usrmerge-safe (ZERO `lib/` entries!)
+    // Verify Ventoy live-bridge.tar.gz is strictly usrmerge-safe (ZERO `lib/` entries and ZERO
+    // `usr/lib/dracut/hooks/` directory that would clobber Bazzite's symlink!) and lands in
+    // Dracut 111+'s canonical `var/lib/dracut/hooks/pre-pivot/` directory.
     let bridge = p
         .ventoy_files
         .iter()
@@ -471,12 +507,20 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
             !name.starts_with("lib/") && name != "lib",
             "usrmerge violation: tar.gz must NEVER contain top-level `lib/` entry: {name}"
         );
+        assert!(
+            !name.starts_with("usr/lib/dracut/hooks"),
+            "tar.gz must use var/lib/dracut/hooks/ instead of clobbering usr/lib/dracut/hooks symlink: {name}"
+        );
     }
-    assert!(tar_entries.contains_key("usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh"));
+    assert!(tar_entries.contains_key("var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh"));
+    assert!(tar_entries.contains_key(FEDORA_LIVE_AUTOINSTALL_PATH));
+    assert!(tar_entries.contains_key(FEDORA_LIVESYS_LATE_EXTRA_PATH));
     let (_, _, elf) = tar_entries.get("usr/local/bin/gfl-agent").unwrap();
     assert!(elf.starts_with(b"\x7fELF"));
 
-    // Verify FullWipe passes `inst.ks=...` (unattended Kickstart) and VM seed uses `inst.ks=hd:LABEL=OEMDRV:/ks.cfg`.
+    // Verify Fedora Live FullWipe passes `inst.updates=...` + `liveinst` WITHOUT `inst.ks=`
+    // (avoiding upstream liveinst warning popup & broken livesys-late ks= quoting), and VM seed
+    // mounts `OEMDRV` via `systemd.mount-extra` so `/usr/sbin/liveinst` unpacks `updates.img`.
     let wipe_entry = p
         .boot_menu
         .entries
@@ -487,15 +531,27 @@ fn fedora_updates_img_cpio_and_usrmerge_safe_ventoy_bridge_contain_gfl_agent() {
         wipe_entry
             .extra_args
             .iter()
-            .any(|a| a == "inst.ks=file:///run/initramfs/live/gfl/ks-wipe.cfg"),
-        "Fedora FullWipe must pass inst.ks for unattended Kickstart: {:?}",
+            .any(|a| a == "inst.updates=file:///run/initramfs/live/gfl/updates-wipe.img"),
+        "Fedora FullWipe must pass inst.updates=updates-wipe.img: {:?}",
+        wipe_entry.extra_args
+    );
+    assert!(
+        !wipe_entry
+            .extra_args
+            .iter()
+            .any(|a| a.starts_with("inst.ks=")),
+        "Fedora Live FullWipe must NOT pass inst.ks= on /proc/cmdline: {:?}",
         wipe_entry.extra_args
     );
     assert!(
         p.vm_seed_kernel_args
             .iter()
-            .any(|a| a == "inst.ks=hd:LABEL=OEMDRV:/ks.cfg"),
-        "Fedora VM seed must use inst.ks=hd:LABEL=OEMDRV:/ks.cfg: {:?}",
+            .any(|a| a == "systemd.mount-extra=LABEL=OEMDRV:/run/gfl-seed:iso9660:ro")
+            && p.vm_seed_kernel_args
+                .iter()
+                .any(|a| a == "inst.updates=file:///run/gfl-seed/updates.img")
+            && p.vm_seed_kernel_args.iter().any(|a| a == "liveinst"),
+        "Fedora VM seed must mount OEMDRV and pass inst.updates + liveinst: {:?}",
         p.vm_seed_kernel_args
     );
 

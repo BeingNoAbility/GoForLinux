@@ -26,25 +26,150 @@ pub const UPDATES_WIPE: &str = "gfl/updates-wipe.img";
 /// Kickstart target path loaded unconditionally by `anaconda --liveinst`.
 pub const ANACONDA_LIVE_DEFAULTS_KS: &str = "usr/share/anaconda/interactive-defaults.ks";
 
-/// Dracut `pre-pivot` hook unpacked by Ventoy's `injection` plugin to bridge `/ventoy/autoinstall`
-/// into Fedora Live's `/sysroot/usr/share/anaconda/interactive-defaults.ks` AND install `gfl-agent`.
-const VENTOY_DRACUT_LIVE_HOOK: &str = r#"#!/bin/sh
-# GoForLinux Ventoy Kickstart Bridge for Fedora Live & Bazzite Anaconda (dracut pre-pivot)
-if [ -x /usr/local/bin/gfl-agent ] && [ -d /sysroot ]; then
-  mkdir -p /sysroot/usr/local/bin 2>/dev/null || true
-  cp -f /usr/local/bin/gfl-agent /sysroot/usr/local/bin/gfl-agent 2>/dev/null || true
-  chmod 0755 /sysroot/usr/local/bin/gfl-agent 2>/dev/null || true
+/// Path of our Fedora Live unattended Anaconda runner script (invoked by
+/// `goforlinux-autoinstall.service` when Full Wipe single-disk storage-guard approves).
+pub const FEDORA_LIVE_AUTOINSTALL_PATH: &str = "usr/local/bin/gfl-live-autoinstall.sh";
+
+/// Path of the upstream `livesys-late` extension hook sourced at the end of
+/// `/usr/libexec/livesys/livesys-late` on Fedora Live spins.
+pub const FEDORA_LIVESYS_LATE_EXTRA_PATH: &str = "var/lib/livesys/livesys-session-late-extra";
+
+/// Unattended Fedora Live Anaconda runner launched via `goforlinux-autoinstall.service`.
+///
+/// Why we run `anaconda --text --noninteractive --kickstart=...` with `liveimg --url=file://...`
+/// instead of `liveinst --kickstart=...`:
+/// 1. Upstream Fedora 45 `/usr/sbin/liveinst` rejects `inst.ks=`/`ks=` on Live ISOs.
+/// 2. Upstream `pyanaconda/startup_utils.py:find_kickstart()` explicitly refuses to set
+///    `flags.automatedInstall = True` whenever `--liveinst` is passed, leaving `StorageSpoke`
+///    with `partitioning = NONE` and failing `--noninteractive`.
+/// 3. Passing `liveimg --url=file://<squashfs.img>` without `--liveinst` uses Anaconda's
+///    official `LiveImagePayload` (`DownloadImageTask` skips copy for `file://`, mounts the
+///    squashfs read-only, runs the exact same `InstallFromImageTask` rsync + bootloader/BLS
+///    generation + `%post` + `reboot`) with `flags.automatedInstall = True`.
+const FEDORA_LIVE_AUTOINSTALL_SCRIPT: &str = r#"#!/usr/bin/bash
+set -uo pipefail
+exec > >(tee -a /var/log/goforlinux-live-autoinstall.log) 2>&1
+echo "[GoForLinux] Starting unattended Fedora Live installation..."
+
+# Ensure display manager does not consume RAM or fight for TTY/polkit during unattended install.
+systemctl stop display-manager.service 2>/dev/null || true
+
+# Match /usr/sbin/liveinst environment preparation.
+for m in raid0 raid1 raid5 raid6 raid456 raid10 dm-mod dm-zero dm-mirror dm-snapshot dm-multipath dm-round-robin vfat dm-crypt cbc sha256 lrw xts; do
+  modprobe "$m" 2>/dev/null || true
+done
+if [ -x /usr/sbin/setenforce ]; then
+  /usr/sbin/setenforce 0 2>/dev/null || true
 fi
-if [ -s /ventoy/autoinstall ] && [ -d /sysroot/usr/share/anaconda ]; then
-  if [ ! -s /sysroot/usr/share/anaconda/gfl-orig-interactive-defaults.ks ] && [ -s /sysroot/usr/share/anaconda/interactive-defaults.ks ]; then
-    cp /sysroot/usr/share/anaconda/interactive-defaults.ks /sysroot/usr/share/anaconda/gfl-orig-interactive-defaults.ks 2>/dev/null || true
-    chmod 0644 /sysroot/usr/share/anaconda/gfl-orig-interactive-defaults.ks 2>/dev/null || true
+
+if [ -f /etc/system-release ]; then
+  export ANACONDA_PRODUCTNAME
+  ANACONDA_PRODUCTNAME=$(sed -r -e 's/ *release.*//' /etc/system-release)
+  export ANACONDA_PRODUCTVERSION
+  ANACONDA_PRODUCTVERSION=$(sed -r -e 's/^.* ([0-9\.]+).*$/\1/' /etc/system-release)
+fi
+export ANACONDA_ISFINAL="true"
+export PATH="/usr/local/sbin:/usr/local/bin:/sbin:/usr/sbin:/bin:/usr/bin"
+
+# Locate the live squashfs rootfs image on the booted medium (USB, Virtual USB, VM ISO, or Ventoy).
+LIVE_IMG=""
+for cand in \
+  /run/initramfs/live/LiveOS/squashfs.img \
+  /run/initramfs/live/LiveOS/rootfs.img \
+  /run/initramfs/squashed.img \
+  /run/initramfs/rootfs.img; do
+  if [ -f "$cand" ]; then
+    LIVE_IMG="$cand"
+    break
   fi
-  if [ -x /sysroot/usr/bin/liveinst ]; then
-    cp /ventoy/autoinstall /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
-    chmod 0644 /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
-    mkdir -p /sysroot/etc/xdg/autostart 2>/dev/null || true
-    cat >/sysroot/etc/xdg/autostart/goforlinux-ventoy-liveinst.desktop <<'EOF'
+done
+if [ -z "$LIVE_IMG" ]; then
+  echo "[GoForLinux] ERROR: Could not locate live squashfs image under /run/initramfs!"
+  exit 1
+fi
+echo "[GoForLinux] Using live image payload: $LIVE_IMG"
+
+SRC_KS="/usr/share/anaconda/interactive-defaults.ks"
+AUTO_KS="/run/gfl-unattended.ks"
+umask 077
+{
+  echo "liveimg --url=file://${LIVE_IMG}"
+  sed -e 's/^graphical$/text/' "$SRC_KS"
+} > "$AUTO_KS"
+chmod 0600 "$AUTO_KS"
+umask 022
+
+anaconda-cleanup 2>/dev/null || true
+udevadm settle --timeout=15 2>/dev/null || true
+
+echo "[GoForLinux] Launching Anaconda TUI unattended installer..."
+dbus-run-session -- /usr/sbin/anaconda --text --noninteractive --kickstart="$AUTO_KS"
+rc=$?
+echo "[GoForLinux] Anaconda exited with status $rc"
+if [ "$rc" -eq 0 ]; then
+  sync
+  systemctl reboot
+fi
+exit "$rc"
+"#;
+
+/// Sourced by Fedora Live's `/usr/libexec/livesys/livesys-late` at boot across all 4 live
+/// delivery paths (UEFI USB, Virtual USB, VM Seed `OEMDRV`, and Ventoy `injection`).
+///
+/// - When the injected Kickstart carries `# GFL_INSTALL_MODE=wipe` AND `gfl-agent storage-guard`
+///   approves a single internal target disk, masks `display-manager.service` in `/run` and starts
+///   `goforlinux-autoinstall.service` asynchronously so `livesys-late.service` finishes cleanly
+///   without blocking `multi-user.target` or hitting service timeouts.
+/// - Otherwise (Safe Mode OR Dual-Disk Guard fallback with 0 or >= 2 internal disks), leaves the
+///   live desktop intact, installs a live-RAM-only polkit rule for `liveuser` -> `liveinst`, and
+///   registers `/etc/xdg/autostart/goforlinux-liveinst.desktop` so Anaconda WebUI opens cleanly
+///   in the desktop session and pauses for manual disk confirmation.
+const FEDORA_LIVESYS_LATE_EXTRA: &str = r#"# GoForLinux Fedora Live session-late launcher (Modes 1, 3, 4, 5)
+if [ ! -e /run/gfl-live-launcher.done ]; then
+  : > /run/gfl-live-launcher.done
+  _gfl_ks="/usr/share/anaconda/interactive-defaults.ks"
+  _gfl_unattended=0
+  if [ -r "$_gfl_ks" ] && grep -q '^# GFL_INSTALL_MODE=wipe' "$_gfl_ks" 2>/dev/null; then
+    if [ -x /usr/local/bin/gfl-agent ]; then
+      /usr/local/bin/gfl-agent storage-guard --mode fedora-kickstart --out-ks /tmp/gfl-storage-probe.ks >/dev/null 2>&1 || true
+      if grep -q '^autopart' /tmp/gfl-storage-probe.ks 2>/dev/null; then
+        _gfl_unattended=1
+      fi
+    fi
+  fi
+
+  if [ "$_gfl_unattended" = "1" ]; then
+    echo "[GoForLinux] Full Wipe single-disk approved; starting unattended Fedora Live installation." > /dev/console 2>/dev/null || true
+    mkdir -p /run/systemd/system
+    ln -snf /dev/null /run/systemd/system/display-manager.service
+    cat >/run/systemd/system/goforlinux-autoinstall.service <<'GFL_UNIT_EOF'
+[Unit]
+Description=GoForLinux Unattended Fedora Live Installation
+After=multi-user.target dbus-broker.service udisks2.service NetworkManager.service
+Wants=dbus-broker.service udisks2.service
+Conflicts=display-manager.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=0
+StandardOutput=journal+console
+StandardError=journal+console
+ExecStart=/usr/local/bin/gfl-live-autoinstall.sh
+GFL_UNIT_EOF
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl start --no-block goforlinux-autoinstall.service 2>/dev/null || true
+  else
+    echo "[GoForLinux] Safe Mode / Dual-Disk Guard active; launching interactive Anaconda WebUI on desktop." > /dev/console 2>/dev/null || true
+    mkdir -p /etc/polkit-1/rules.d /etc/xdg/autostart
+    cat >/etc/polkit-1/rules.d/49-gfl-liveinst.rules <<'GFL_PK_EOF'
+polkit.addRule(function(action, subject) {
+  if (action.id == "org.fedoraproject.pkexec.liveinst" && subject.user == "liveuser") {
+    return polkit.Result.YES;
+  }
+});
+GFL_PK_EOF
+    chmod 0644 /etc/polkit-1/rules.d/49-gfl-liveinst.rules
+    cat >/etc/xdg/autostart/goforlinux-liveinst.desktop <<'GFL_DESK_EOF'
 [Desktop Entry]
 Type=Application
 Name=GoForLinux Preconfigured Installer
@@ -52,8 +177,46 @@ Exec=/usr/bin/liveinst
 Terminal=false
 X-GNOME-Autostart-enabled=true
 X-KDE-autostart-after=panel
-EOF
-    chmod 0644 /sysroot/etc/xdg/autostart/goforlinux-ventoy-liveinst.desktop 2>/dev/null || true
+GFL_DESK_EOF
+    chmod 0644 /etc/xdg/autostart/goforlinux-liveinst.desktop
+  fi
+fi
+"#;
+
+/// Dracut `pre-pivot` hook unpacked by Ventoy's `injection` plugin under
+/// `var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh` (the canonical Dracut hook directory on
+/// both Fedora 45 Dracut 111+ and Bazzite, without ever creating `usr/lib/dracut/hooks/` which is
+/// a symlink to `../../../var/lib/dracut/hooks` on Bazzite).
+const VENTOY_DRACUT_LIVE_HOOK: &str = r#"#!/bin/sh
+# GoForLinux Ventoy Kickstart Bridge for Fedora Live & Bazzite Anaconda (dracut pre-pivot)
+if [ -x /usr/local/bin/gfl-agent ] && [ -d /sysroot ]; then
+  mkdir -p /sysroot/usr/local/bin 2>/dev/null || true
+  cp -f /usr/local/bin/gfl-agent /sysroot/usr/local/bin/gfl-agent 2>/dev/null || true
+  chmod 0755 /sysroot/usr/local/bin/gfl-agent 2>/dev/null || true
+fi
+if [ -s /ventoy/autoinstall ] && [ -d /sysroot ]; then
+  mkdir -p /sysroot/ventoy 2>/dev/null || true
+  cp -f /ventoy/autoinstall /sysroot/ventoy/autoinstall 2>/dev/null || true
+  chmod 0600 /sysroot/ventoy/autoinstall 2>/dev/null || true
+fi
+if [ -s /ventoy/autoinstall ] && [ -d /sysroot/usr/share/anaconda ]; then
+  if [ ! -s /sysroot/usr/share/anaconda/gfl-orig-interactive-defaults.ks ] && [ -s /sysroot/usr/share/anaconda/interactive-defaults.ks ]; then
+    cp /sysroot/usr/share/anaconda/interactive-defaults.ks /sysroot/usr/share/anaconda/gfl-orig-interactive-defaults.ks 2>/dev/null || true
+    chmod 0644 /sysroot/usr/share/anaconda/gfl-orig-interactive-defaults.ks 2>/dev/null || true
+  fi
+  if [ -x /sysroot/usr/bin/liveinst ] || [ -x /sysroot/usr/sbin/liveinst ]; then
+    cp /ventoy/autoinstall /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
+    chmod 0600 /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
+    if [ -x /usr/local/bin/gfl-live-autoinstall.sh ]; then
+      mkdir -p /sysroot/usr/local/bin 2>/dev/null || true
+      cp -f /usr/local/bin/gfl-live-autoinstall.sh /sysroot/usr/local/bin/gfl-live-autoinstall.sh 2>/dev/null || true
+      chmod 0755 /sysroot/usr/local/bin/gfl-live-autoinstall.sh 2>/dev/null || true
+    fi
+    if [ -f /var/lib/livesys/livesys-session-late-extra ]; then
+      mkdir -p /sysroot/var/lib/livesys 2>/dev/null || true
+      cp -f /var/lib/livesys/livesys-session-late-extra /sysroot/var/lib/livesys/livesys-session-late-extra 2>/dev/null || true
+      chmod 0755 /sysroot/var/lib/livesys/livesys-session-late-extra 2>/dev/null || true
+    fi
   elif [ -f /sysroot/usr/share/anaconda/interactive-defaults.ks ]; then
     : >/sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
     chmod 0644 /sysroot/usr/share/anaconda/interactive-defaults.ks 2>/dev/null || true
@@ -246,6 +409,11 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
         env!("CARGO_PKG_VERSION"),
         ctx.distro.id
     ));
+    ks.push_str(if wipe {
+        "# GFL_INSTALL_MODE=wipe\n"
+    } else {
+        "# GFL_INSTALL_MODE=safe\n"
+    });
     ks.push_str("%include /tmp/gfl-upstream-defaults.ks\n");
     ks.push_str("graphical\n");
     ks.push_str(&format!("lang {}\n", i.localization.locale));
@@ -294,9 +462,14 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
 
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
-    ks.push_str("umask 077\n");
     for f in ctx.installed_config_files() {
         ks.push_str(&format!("mkdir -p {}\n", f.dir()));
+        if f.mode & 0o004 != 0 {
+            ks.push_str(&format!("chmod 0755 {}\n", f.dir()));
+        }
+    }
+    ks.push_str("umask 077\n");
+    for f in ctx.installed_config_files() {
         ks.push_str(&format!("base64 -d > {} <<'GFL_B64_EOF'\n", f.path));
         ks.push_str(&encode_b64_wrapped(&f.contents));
         ks.push_str("\nGFL_B64_EOF\n");
@@ -307,6 +480,18 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
     ks.push_str(&format!(
         "{GFL_AGENT_PATH} apply --stage register-firstboot || true\n"
     ));
+    // Unattended TUI installs (`anaconda --text`) default the target OS to `multi-user.target`;
+    // explicitly restore `graphical.target` and skip KDE's onboarding `plasma-setup` wizard since
+    // GoForLinux has already provisioned user, locale, keyboard, timezone, and desktop settings.
+    ks.push_str(
+        "systemctl set-default graphical.target 2>/dev/null || ln -snf /usr/lib/systemd/system/graphical.target /etc/systemd/system/default.target\n",
+    );
+    ks.push_str(
+        "if [ -x /usr/bin/plasma-setup ] || [ -f /etc/plasmalogin.conf ]; then touch /etc/plasma-setup-done 2>/dev/null || true; fi\n",
+    );
+    ks.push_str(
+        "if [ -x /usr/sbin/restorecon ]; then /usr/sbin/restorecon -RF /usr/local/bin/gfl-agent /usr/local/lib/goforlinux /var/lib/goforlinux /etc/systemd/system /etc/NetworkManager/system-connections /etc/plasmalogin.conf.d 2>/dev/null || true; fi\n",
+    );
     ks.push_str("%end\n\n");
     ks.push_str("%post --nochroot --log=/tmp/goforlinux-ks-cache-umount.log\n");
     ks.push_str(render_offline_cache_nochroot_umount());
@@ -349,9 +534,74 @@ fn gzip_compress(raw: &[u8]) -> Vec<u8> {
     enc.finish().expect("gzip finish cannot fail")
 }
 
+/// Build a gzipped SVR4 `newc` cpio `updates.img` for Fedora Live spins placing:
+/// - `/usr/share/anaconda/interactive-defaults.ks` (`0600`)
+/// - `/usr/local/bin/gfl-agent` (`0755`)
+/// - `/usr/local/bin/gfl-live-autoinstall.sh` (`0755`)
+/// - `/var/lib/livesys/livesys-session-late-extra` (`0755`)
+pub fn build_fedora_live_updates_img(kickstart: &str) -> Vec<u8> {
+    let mut cpio = Vec::with_capacity(
+        kickstart.len()
+            + GFL_AGENT_BIN.len()
+            + FEDORA_LIVE_AUTOINSTALL_SCRIPT.len()
+            + FEDORA_LIVESYS_LATE_EXTRA.len()
+            + 4096,
+    );
+    let dirs = [
+        "usr",
+        "usr/share",
+        "usr/share/anaconda",
+        "usr/local",
+        "usr/local/bin",
+        "var",
+        "var/lib",
+        "var/lib/livesys",
+    ];
+    for (idx, dir) in dirs.iter().enumerate() {
+        push_cpio_newc(&mut cpio, (idx + 1) as u32, 0o040_755, 2, dir, &[]);
+    }
+    push_cpio_newc(
+        &mut cpio,
+        10,
+        0o100_600,
+        1,
+        ANACONDA_LIVE_DEFAULTS_KS,
+        kickstart.as_bytes(),
+    );
+    push_cpio_newc(
+        &mut cpio,
+        11,
+        0o100_755,
+        1,
+        GFL_AGENT_PATH.trim_start_matches('/'),
+        GFL_AGENT_BIN,
+    );
+    push_cpio_newc(
+        &mut cpio,
+        12,
+        0o100_755,
+        1,
+        FEDORA_LIVE_AUTOINSTALL_PATH,
+        FEDORA_LIVE_AUTOINSTALL_SCRIPT.as_bytes(),
+    );
+    push_cpio_newc(
+        &mut cpio,
+        13,
+        0o100_755,
+        1,
+        FEDORA_LIVESYS_LATE_EXTRA_PATH,
+        FEDORA_LIVESYS_LATE_EXTRA.as_bytes(),
+    );
+    push_cpio_newc(&mut cpio, 0, 0, 1, "TRAILER!!!", &[]);
+    while !cpio.len().is_multiple_of(512) {
+        cpio.push(0);
+    }
+    gzip_compress(&cpio)
+}
+
 /// Build a gzipped SVR4 `newc` cpio `updates.img` placing `kickstart` at
 /// `/usr/share/anaconda/interactive-defaults.ks` AND our static `gfl-agent` binary at
-/// `/usr/local/bin/gfl-agent`.
+/// `/usr/local/bin/gfl-agent` (used by `boot.iso` / Bazzite `80anaconda` installers).
 pub fn build_anaconda_updates_img(kickstart: &str) -> Vec<u8> {
     let mut cpio = Vec::with_capacity(kickstart.len() + GFL_AGENT_BIN.len() + 2048);
     let dirs = [
@@ -420,16 +670,20 @@ fn push_tar_ustar_entry(out: &mut Vec<u8>, path: &str, mode: u32, typeflag: u8, 
 }
 
 /// Build a usrmerge-safe `.tar.gz` archive for Ventoy's `injection` plugin so Fedora Live /
-/// Bazzite ISOs unpack `usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh` AND
-/// `usr/local/bin/gfl-agent` without EVER clobbering Fedora's `/lib -> usr/lib` usrmerge symlink!
+/// Bazzite ISOs unpack `var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh`,
+/// `usr/local/bin/gfl-agent`, `usr/local/bin/gfl-live-autoinstall.sh`, and
+/// `var/lib/livesys/livesys-session-late-extra` without EVER clobbering Fedora's `/lib -> usr/lib`
+/// or Bazzite's `usr/lib/dracut/hooks -> ../../../var/lib/dracut/hooks` symlinks!
 pub fn build_ventoy_live_bridge_targz() -> Vec<u8> {
-    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 8192);
+    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 16384);
     for dir in [
+        "var/",
+        "var/lib/",
+        "var/lib/dracut/",
+        "var/lib/dracut/hooks/",
+        "var/lib/dracut/hooks/pre-pivot/",
+        "var/lib/livesys/",
         "usr/",
-        "usr/lib/",
-        "usr/lib/dracut/",
-        "usr/lib/dracut/hooks/",
-        "usr/lib/dracut/hooks/pre-pivot/",
         "usr/local/",
         "usr/local/bin/",
     ] {
@@ -437,7 +691,7 @@ pub fn build_ventoy_live_bridge_targz() -> Vec<u8> {
     }
     push_tar_ustar_entry(
         &mut tar,
-        "usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh",
+        "var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh",
         0o755,
         b'0',
         VENTOY_DRACUT_LIVE_HOOK.as_bytes(),
@@ -448,6 +702,20 @@ pub fn build_ventoy_live_bridge_targz() -> Vec<u8> {
         0o755,
         b'0',
         GFL_AGENT_BIN,
+    );
+    push_tar_ustar_entry(
+        &mut tar,
+        FEDORA_LIVE_AUTOINSTALL_PATH,
+        0o755,
+        b'0',
+        FEDORA_LIVE_AUTOINSTALL_SCRIPT.as_bytes(),
+    );
+    push_tar_ustar_entry(
+        &mut tar,
+        FEDORA_LIVESYS_LATE_EXTRA_PATH,
+        0o755,
+        b'0',
+        FEDORA_LIVESYS_LATE_EXTRA.as_bytes(),
     );
     tar.resize(tar.len() + 1024, 0);
     gzip_compress(&tar)
@@ -486,10 +754,29 @@ if [ -x \"$src\" ] && [ -d \"$target_root\" ]; then
 fi
 ";
 
-/// Build a compact usrmerge-safe Ventoy `injection` `.tar.gz` delivering `/usr/local/bin/gfl-agent`
-/// plus BOTH `scripts/init-bottom/99-gfl-ventoy-agent` (`initramfs-tools`) AND
-/// `usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh` (Ubuntu 26.04+ Dracut) so Ubuntu Live
-/// survives `switch_root` regardless of initramfs generator.
+/// Ventoy `LiveInjection` hook executed by `ventoy_chain.sh` Step 3 right after unpacking both the
+/// distro initramfs and our injection archive, and right before `exec /init`.
+///
+/// Ubuntu `initramfs-tools` (`run_scripts` in `/scripts/functions`) sources `/scripts/init-bottom/ORDER`
+/// and `/scripts/casper-bottom/ORDER` directly rather than globbing those directories, so dropping a
+/// file under `scripts/init-bottom/` alone is never invoked unless registered in `ORDER`.
+const UBUNTU_VENTOY_LIVE_INJECTION_HOOK: &str = "\
+#!/bin/sh
+[ -d /ventoy/busybox ] && PATH=\"/ventoy/busybox:$PATH\"
+for order in /scripts/casper-bottom/ORDER /scripts/init-bottom/ORDER; do
+  if [ -f \"$order\" ] && [ -x /scripts/init-bottom/99-gfl-ventoy-agent ]; then
+    if ! grep -q '99-gfl-ventoy-agent' \"$order\" 2>/dev/null; then
+      printf '\\n/scripts/init-bottom/99-gfl-ventoy-agent \"$@\"\\n' >> \"$order\"
+    fi
+  fi
+done
+";
+
+/// Build a compact usrmerge-safe Ventoy `injection` `.tar.gz` delivering `/usr/local/bin/gfl-agent`,
+/// `scripts/init-bottom/99-gfl-ventoy-agent` (`initramfs-tools`), Ventoy's `LiveInjection` hook
+/// registering it into Ubuntu's `casper-bottom/ORDER` and `init-bottom/ORDER`, AND
+/// `usr/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-agent.sh` (Dracut) so Ubuntu Live survives
+/// `switch_root` regardless of initramfs generator.
 pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
     let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 8192);
     for dir in [
@@ -502,6 +789,7 @@ pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
         "usr/local/bin/",
         "scripts/",
         "scripts/init-bottom/",
+        "live_injection_7ed136ec_7a61_4b54_adc3_ae494d5106ea/",
     ] {
         push_tar_ustar_entry(&mut tar, dir, 0o755, b'5', &[]);
     }
@@ -518,6 +806,13 @@ pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
         0o755,
         b'0',
         UBUNTU_VENTOY_INIT_BOTTOM_HOOK.as_bytes(),
+    );
+    push_tar_ustar_entry(
+        &mut tar,
+        "live_injection_7ed136ec_7a61_4b54_adc3_ae494d5106ea/hook.sh",
+        0o755,
+        b'0',
+        UBUNTU_VENTOY_LIVE_INJECTION_HOOK.as_bytes(),
     );
     push_tar_ustar_entry(
         &mut tar,
@@ -553,7 +848,7 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
         }
 
         let safe_ks = render_kickstart(&ctx, false);
-        let safe_updates = build_anaconda_updates_img(&safe_ks);
+        let safe_updates = build_fedora_live_updates_img(&safe_ks);
         let mut overlay = vec![
             OverlayFile::text(KS_SAFE, safe_ks.clone()),
             OverlayFile::binary(UPDATES_SAFE, safe_updates.clone()),
@@ -564,22 +859,27 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
             ),
         ];
         let wipe_ks = wipe_enabled.then(|| render_kickstart(&ctx, true));
-        let wipe_updates = wipe_ks.as_deref().map(build_anaconda_updates_img);
+        let wipe_updates = wipe_ks.as_deref().map(build_fedora_live_updates_img);
         if let (Some(w), Some(wu)) = (&wipe_ks, &wipe_updates) {
             overlay.push(OverlayFile::text(KS_WIPE, w.clone()));
             overlay.push(OverlayFile::binary(UPDATES_WIPE, wu.clone()));
         }
 
+        // Both Safe and Full Wipe entries pass `inst.updates=file:///... liveinst` WITHOUT
+        // `inst.ks=` on `/proc/cmdline`:
+        // 1. `/usr/libexec/livesys/livesys-late` invokes `/usr/sbin/liveinst`, which fetches and
+        //    unpacks `updates-*.img` directly into `/` (installing `interactive-defaults.ks`,
+        //    `gfl-agent`, `gfl-live-autoinstall.sh`, and `/var/lib/livesys/livesys-session-late-extra`).
+        // 2. `livesys-late` then sources `/var/lib/livesys/livesys-session-late-extra`, which
+        //    inspects `# GFL_INSTALL_MODE=wipe` + `gfl-agent storage-guard` to either launch
+        //    unattended `anaconda --text --noninteractive` with `liveimg` OR open Anaconda WebUI
+        //    cleanly on the live desktop without any "Kickstart is not supported" warning popup.
         let safe_args = vec![
             format!("inst.updates=file:///run/initramfs/live/{UPDATES_SAFE}"),
             "liveinst".to_string(),
         ];
-        // FullWipe passes `inst.ks=...` alongside `inst.updates=...` so Anaconda actually executes
-        // unattended Kickstart (with `%pre` single-disk storage-guard) instead of stopping at the
-        // interactive GUI hub (`interactive-defaults.ks` alone is always interactive).
         let wipe_args = vec![
             format!("inst.updates=file:///run/initramfs/live/{UPDATES_WIPE}"),
-            format!("inst.ks=file:///run/initramfs/live/{KS_WIPE}"),
             "liveinst".to_string(),
         ];
         let mut entries = vec![BootEntry::standard(
@@ -657,7 +957,11 @@ impl DistroAdapter for FedoraAnacondaLiveAdapter {
                 OverlayFile::text("ks.cfg", vm_ks),
                 OverlayFile::binary("updates.img", vm_updates),
             ],
-            vm_seed_kernel_args: vec!["inst.ks=hd:LABEL=OEMDRV:/ks.cfg".into(), "liveinst".into()],
+            vm_seed_kernel_args: vec![
+                "systemd.mount-extra=LABEL=OEMDRV:/run/gfl-seed:iso9660:ro".into(),
+                "inst.updates=file:///run/gfl-seed/updates.img".into(),
+                "liveinst".into(),
+            ],
             ventoy_json,
             ventoy_files,
         })

@@ -339,6 +339,11 @@ pub fn configure_docker_proxy(
     }
     let dropin = paths.root_path("/etc/systemd/system/docker.service.d/95-goforlinux-proxy.conf");
     let _ = write_file_mode(&dropin, body.as_bytes(), 0o600);
+    if meta.is_atomic {
+        let podman_dropin =
+            paths.root_path("/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf");
+        let _ = write_file_mode(&podman_dropin, body.as_bytes(), 0o600);
+    }
     if !paths.is_sandboxed() && !is_in_chroot() && command_exists("systemctl") {
         let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
     }
@@ -685,6 +690,11 @@ fn offline_stage(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlan
             setup_ssh_keys(paths, meta)
         });
     }
+    if meta.enable_ssh_server && !paths.is_sandboxed() && sshd_is_installed(paths) {
+        run_step(paths, "ssh-server", "Enabling OpenSSH server", || {
+            setup_ssh_server(paths, meta)
+        });
+    }
     if meta.windows_like_desktop {
         run_step(
             paths,
@@ -896,9 +906,20 @@ fn setup_mirrors(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlan
                 );
             }
             let sources = paths.root_path("/etc/apt/sources.list.d/ubuntu.sources");
-            let orig = paths.root_path("/etc/apt/sources.list.d/ubuntu.sources.gfl-orig");
+            // Store backup outside `/etc/apt/sources.list.d/` so APT never emits
+            // "Ignoring file 'ubuntu.sources.gfl-orig' ... invalid filename extension" warnings.
+            let legacy_orig = paths.root_path("/etc/apt/sources.list.d/ubuntu.sources.gfl-orig");
+            let orig = paths.state_dir.join("ubuntu.sources.gfl-orig");
             if sources.is_file() && !orig.exists() {
+                let _ = fs::create_dir_all(&paths.state_dir);
                 let _ = fs::copy(&sources, &orig);
+            }
+            if legacy_orig.is_file() {
+                if !orig.exists() {
+                    let _ = fs::create_dir_all(&paths.state_dir);
+                    let _ = fs::copy(&legacy_orig, &orig);
+                }
+                let _ = fs::remove_file(&legacy_orig);
             }
             let suite = meta.ubuntu_codename.as_deref().unwrap_or("resolute");
             if paths.is_sandboxed() {
@@ -1205,6 +1226,50 @@ fn setup_language_support(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     }
 }
 
+/// Returns `true` when an Atomic KDE system (such as Bazzite KDE 45+, which removed native
+/// `fcitx5` RPMs in favor of the official Flathub `org.fcitx.Fcitx5` Flatpak + addons) needs
+/// Flatpak-backed Fcitx5 configured for `meta.ime_preset`.
+fn atomic_needs_flatpak_fcitx5(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    if !meta.is_atomic || meta.ime_preset == ImePreset::None {
+        return false;
+    }
+    let has_native_fcitx5 = (!paths.is_sandboxed() && command_exists("fcitx5"))
+        || paths
+            .root_path("/usr/share/applications/org.fcitx.Fcitx5.desktop")
+            .is_file();
+    if has_native_fcitx5 {
+        return false;
+    }
+    meta.distro_id.contains("kde")
+        || meta.distro_id.contains("bazzite")
+        || paths
+            .root_path("/usr/share/wayland-sessions/plasma.desktop")
+            .is_file()
+}
+
+fn atomic_ime_flatpak_ids(paths: &AgentPaths, meta: &TargetPlanMeta) -> Vec<String> {
+    if !atomic_needs_flatpak_fcitx5(paths, meta) {
+        return Vec::new();
+    }
+    let addon = match meta.ime_preset {
+        ImePreset::Pinyin => "org.fcitx.Fcitx5.Addon.ChineseAddons",
+        ImePreset::Mozc => "org.fcitx.Fcitx5.Addon.Mozc",
+        ImePreset::Hangul => "org.fcitx.Fcitx5.Addon.Hangul",
+        ImePreset::None => return Vec::new(),
+    };
+    vec!["org.fcitx.Fcitx5".to_string(), addon.to_string()]
+}
+
+fn effective_flatpak_ids(paths: &AgentPaths, meta: &TargetPlanMeta) -> Vec<String> {
+    let mut ids = meta.flatpak_ids.clone();
+    for extra in atomic_ime_flatpak_ids(paths, meta) {
+        if !ids.iter().any(|x| x == &extra) {
+            ids.push(extra);
+        }
+    }
+    ids
+}
+
 fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     if meta.ime_preset == ImePreset::None {
         return true;
@@ -1216,12 +1281,30 @@ fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
             ImePreset::Hangul => ("hangul", "hangul"),
             ImePreset::None => return true,
         };
-        if command_exists("fcitx5")
+        if (!paths.is_sandboxed() && command_exists("fcitx5"))
             || paths
                 .root_path("/usr/share/applications/org.fcitx.Fcitx5.desktop")
                 .is_file()
         {
-            write_fcitx5_kwin_profile(paths, meta, im);
+            write_fcitx5_kwin_profile(
+                paths,
+                meta,
+                im,
+                "/usr/share/applications/org.fcitx.Fcitx5.desktop",
+                false,
+            );
+            return true;
+        }
+        if atomic_needs_flatpak_fcitx5(paths, meta) {
+            // Bazzite KDE 45+ ships without native fcitx5 and officially prescribes the
+            // Flathub `org.fcitx.Fcitx5` Flatpak + addon (installed in `flatpak_online_stage`).
+            write_fcitx5_kwin_profile(
+                paths,
+                meta,
+                im,
+                "/var/lib/flatpak/exports/share/applications/org.fcitx.Fcitx5.desktop",
+                true,
+            );
             return true;
         }
         let mut xkb = meta.keyboard_layout.clone();
@@ -1274,8 +1357,8 @@ fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 ImePreset::Hangul => ("fcitx5-hangul", "hangul"),
                 ImePreset::None => return true,
             };
-            if !paths.is_sandboxed()
-                && !dnf_run(
+            if !paths.is_sandboxed() {
+                if !dnf_run(
                     paths,
                     &[
                         "install",
@@ -1287,26 +1370,58 @@ fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                         "fcitx5-gtk",
                         engine_pkg,
                     ],
-                )
-            {
-                return false;
+                ) {
+                    return false;
+                }
+                // Keep all installed KDE Frameworks 6 libraries (`kf6-kcoreaddons`, `kf6-kio-*`,
+                // etc.) on a matching minor release whenever `kcm-fcitx5` / `fcitx5-qt` pulls
+                // newer Qt6/Plasma/KF6 packages from Fedora `updates`, preventing
+                // `libKF6KIOWidgets.so.6: undefined symbol` crashes in `plasma-login-greeter`
+                // and `plasmashell`.
+                let _ = dnf_run(paths, &["upgrade", "kf6-*"]);
             }
-            write_fcitx5_kwin_profile(paths, meta, im);
+            write_fcitx5_kwin_profile(
+                paths,
+                meta,
+                im,
+                "/usr/share/applications/org.fcitx.Fcitx5.desktop",
+                false,
+            );
             true
         }
     }
 }
 
-fn write_fcitx5_kwin_profile(paths: &AgentPaths, meta: &TargetPlanMeta, im: &str) {
+fn write_fcitx5_kwin_profile(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    im: &str,
+    desktop_path: &str,
+    also_flatpak_config: bool,
+) {
     let kwinrc = paths.root_path("/etc/xdg/kwinrc");
     let existing = fs::read_to_string(&kwinrc).unwrap_or_default();
-    if !existing.contains("org.fcitx.Fcitx5.desktop") {
-        let next = format!(
-            "{}\n[Wayland]\nInputMethod[$e]=/usr/share/applications/org.fcitx.Fcitx5.desktop\n",
-            existing.trim_end()
-        );
-        let _ = write_file_mode(&kwinrc, next.as_bytes(), 0o644);
-    }
+    let im_line = format!("InputMethod[$e]={desktop_path}");
+    let next = if existing.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("InputMethod[$e]=") || t.starts_with("InputMethod=")
+    }) {
+        let mut out = Vec::new();
+        for l in existing.lines() {
+            let t = l.trim_start();
+            if t.starts_with("InputMethod[$e]=") || t.starts_with("InputMethod=") {
+                out.push(im_line.as_str());
+            } else {
+                out.push(l);
+            }
+        }
+        format!("{}\n", out.join("\n"))
+    } else if existing.trim().is_empty() {
+        format!("[Wayland]\n{im_line}\n")
+    } else {
+        format!("{}\n[Wayland]\n{im_line}\n", existing.trim_end())
+    };
+    let _ = write_file_mode(&kwinrc, next.as_bytes(), 0o644);
     let mut layout = meta.keyboard_layout.clone();
     if let Some(ref v) = meta.keyboard_variant
         && !v.is_empty()
@@ -1320,6 +1435,14 @@ fn write_fcitx5_kwin_profile(paths: &AgentPaths, meta: &TargetPlanMeta, im: &str
 [GroupOrder]\n0=Default"
     );
     let _ = write_user_file(paths, &meta.username, ".config/fcitx5/profile", &profile);
+    if also_flatpak_config {
+        let _ = write_user_file(
+            paths,
+            &meta.username,
+            ".var/app/org.fcitx.Fcitx5/config/fcitx5/profile",
+            &profile,
+        );
+    }
 }
 
 fn setup_cjk_fonts(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
@@ -1556,16 +1679,30 @@ fn setup_gaming(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlanS
                 return false;
             }
             let _ = apt_install_each(paths, &["mangohud", "steam-devices"]);
+            sync_gamemode_group(paths, meta);
             true
         }
         DistroFamily::Fedora => {
+            // Sync 64-bit Vulkan packages before installing their `.i686` multilib siblings so
+            // DNF5 never triggers RPM multilib file conflicts (e.g. `vulkan-loader.i686` from
+            // `updates` colliding with an older `vulkan-loader.x86_64` baked into the Live ISO).
+            let _ = dnf_run(
+                paths,
+                &[
+                    "upgrade",
+                    "vulkan-loader.x86_64",
+                    "mesa-vulkan-drivers.x86_64",
+                ],
+            );
             if !dnf_run(
                 paths,
                 &[
                     "install",
                     "gamemode",
                     "mangohud",
+                    "vulkan-loader.x86_64",
                     "vulkan-loader.i686",
+                    "mesa-vulkan-drivers.x86_64",
                     "mesa-vulkan-drivers.i686",
                 ],
             ) {
@@ -1573,6 +1710,7 @@ fn setup_gaming(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlanS
             }
             let _ = ensure_rpmfusion(paths, meta, secrets);
             let _ = dnf_install_each(paths, &["steam-devices"]);
+            sync_gamemode_group(paths, meta);
             true
         }
     }
@@ -1643,13 +1781,47 @@ fn setup_container_runtime(
         }
     };
     if meta.is_atomic {
-        if meta.container_runtime == ContainerRuntime::Docker && command_exists("systemctl") {
-            if Path::new("/usr/lib/systemd/system/docker.socket").exists() {
-                let _ = enable_unit("docker.socket");
-            } else if Path::new("/usr/lib/systemd/system/docker.service").exists() {
-                let _ = enable_unit("docker.service");
+        if meta.container_runtime == ContainerRuntime::Docker {
+            let has_native_docker = Path::new("/usr/lib/systemd/system/docker.socket").exists()
+                || Path::new("/usr/lib/systemd/system/docker.service").exists();
+            if has_native_docker && command_exists("systemctl") {
+                if Path::new("/usr/lib/systemd/system/docker.socket").exists() {
+                    let _ = enable_unit("docker.socket");
+                } else {
+                    let _ = enable_unit("docker.service");
+                }
             } else if Path::new("/usr/lib/systemd/system/podman.socket").exists() {
-                let _ = enable_unit("podman.socket");
+                // Bazzite standard images ship Podman without `dockerd`; expose full Docker CLI &
+                // `/run/docker.sock` compatibility via `podman.socket` (mirroring `podman-docker`).
+                if command_exists("systemctl") {
+                    let _ = enable_unit("podman.socket");
+                }
+                if !paths.root_path("/usr/bin/docker").exists()
+                    && paths.root_path("/usr/bin/podman").is_file()
+                {
+                    let _ = write_file_mode(
+                        &paths.root_path("/usr/local/bin/docker"),
+                        b"#!/bin/sh\nexec /usr/bin/podman \"$@\"\n",
+                        0o755,
+                    );
+                }
+                let tmpf = paths.root_path("/etc/tmpfiles.d/95-goforlinux-podman-docker.conf");
+                let _ = write_file_mode(
+                    &tmpf,
+                    b"# Managed by GoForLinux: Docker API socket compatibility via podman.socket\nL+ /run/docker.sock - - - - /run/podman/podman.sock\n",
+                    0o644,
+                );
+                if !is_in_chroot() && command_exists("systemd-tmpfiles") {
+                    let _ = run_logged(
+                        paths,
+                        "systemd-tmpfiles",
+                        &[
+                            "--create",
+                            "/etc/tmpfiles.d/95-goforlinux-podman-docker.conf",
+                        ],
+                        &[],
+                    );
+                }
             }
         }
         sync_container_access(paths, meta, secrets);
@@ -1700,6 +1872,10 @@ fn setup_container_runtime(
     }
 }
 
+fn sshd_is_installed(paths: &AgentPaths) -> bool {
+    paths.root_path("/usr/sbin/sshd").is_file() || paths.root_path("/usr/bin/sshd").is_file()
+}
+
 fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     if paths.is_sandboxed() {
         return true;
@@ -1719,7 +1895,7 @@ fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     }
     match meta.family {
         DistroFamily::Ubuntu => {
-            if !apt_install(paths, &["openssh-server"]) {
+            if !sshd_is_installed(paths) && !apt_install(paths, &["openssh-server"]) {
                 return false;
             }
             if command_exists("systemctl") {
@@ -1728,7 +1904,7 @@ fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
             true
         }
         DistroFamily::Fedora => {
-            if !dnf_run(paths, &["install", "openssh-server"]) {
+            if !sshd_is_installed(paths) && !dnf_run(paths, &["install", "openssh-server"]) {
                 return false;
             }
             if command_exists("systemctl") {
@@ -1785,6 +1961,59 @@ fn create_private_cache_dir(prefix: &str) -> io::Result<PathBuf> {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
+}
+
+/// Returns `true` iff `rpm -U --test` reported missing dependencies AND every single missing
+/// requirement is a harmless font metapackage (such as `liberation-fonts`, a 0-byte virtual
+/// metapackage omitted from Fedora KDE Live even though system fonts are already installed).
+fn rpm_missing_deps_are_benign_font_meta(stderr: &str) -> bool {
+    let mut missing = Vec::new();
+    for line in stderr.lines() {
+        let trimmed = line.trim();
+        if let Some((dep, _rest)) = trimmed.split_once(" is needed by ") {
+            missing.push(dep.trim());
+        }
+    }
+    !missing.is_empty() && missing.iter().all(|&d| d == "liberation-fonts")
+}
+
+/// Install a SHA-256-pinned offline `.rpm` from `GFLCACHE/direct/`.
+///
+/// NOTE: Only called AFTER `verify_package_file(..., Some(pinned_sha))` has cryptographically
+/// verified the package digest against our 64-hex SHA-256 pin! Passing `--nosignature` avoids
+/// RPM 6.0 (`%_pkgverify_level signature` on Fedora 45+) rejecting vendor packages before their
+/// online GPG key can be fetched in air-gapped environments.
+fn install_offline_rpm(paths: &AgentPaths, dst_s: &str) -> bool {
+    if run_logged(
+        paths,
+        "rpm",
+        &["-Uvh", "--replacepkgs", "--nosignature", dst_s],
+        &[],
+    ) {
+        return true;
+    }
+    // Check whether the only unmet dependency offline is a 0-byte font metapackage
+    // (never bypass real missing shared library / binary dependencies). Force `LC_ALL=C` so
+    // localized RPM output (e.g. `zh_CN` "被 ... 需要") parses deterministically.
+    if let Ok(out) = Command::new("rpm")
+        .env("LC_ALL", "C")
+        .args(["-U", "--test", "--nosignature", dst_s])
+        .output()
+    {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if rpm_missing_deps_are_benign_font_meta(&stderr) {
+            paths.log(
+                "offline RPM only lacks 0-byte `liberation-fonts` metapackage (system fonts already present); installing offline with --nodeps",
+            );
+            return run_logged(
+                paths,
+                "rpm",
+                &["-Uvh", "--replacepkgs", "--nosignature", "--nodeps", dst_s],
+                &[],
+            );
+        }
+    }
+    false
 }
 
 fn try_offline_direct_only(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir: &Path) {
@@ -1845,7 +2074,7 @@ fn try_offline_direct_only(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir:
                     false
                 }
             }
-            "rpm" => run_logged(paths, "rpm", &["-Uvh", "--replacepkgs", &dst_s], &[]),
+            "rpm" => install_offline_rpm(paths, &dst_s),
             _ => false,
         };
         if ok {
@@ -2061,12 +2290,8 @@ fn setup_native_apps(
                                         || run_logged(paths, "dpkg", &["-i", &dst_s], &[])
                                 }
                                 "rpm" => {
-                                    run_logged(
-                                        paths,
-                                        "rpm",
-                                        &["-Uvh", "--replacepkgs", &dst_s],
-                                        &[],
-                                    ) || dnf_run(paths, &["install", &dst_s])
+                                    install_offline_rpm(paths, &dst_s)
+                                        || dnf_run(paths, &["install", &dst_s])
                                 }
                                 _ => false,
                             };
@@ -2166,6 +2391,27 @@ fn native_stage(
     paths.clear_failure("step:mirrors");
 
     let mut ok = true;
+    // Self-heal Fedora To-Go golden images built with `--setopt=install_weak_deps=False` that
+    // omitted `systemd-pam` (`/usr/lib64/security/pam_systemd.so`, required for Wayland logind sessions).
+    if meta.family == DistroFamily::Fedora
+        && !meta.is_atomic
+        && !paths.is_sandboxed()
+        && !Path::new("/usr/lib64/security/pam_systemd.so").is_file()
+    {
+        ok &= run_step(
+            paths,
+            "fedora-systemd-pam",
+            "Restoring systemd-pam Wayland session support",
+            || dnf_run(paths, &["install", "systemd-pam"]),
+        );
+    }
+    // Enable OpenSSH server FIRST when requested so remote access & live diagnostics work
+    // immediately while heavier language/codec/gaming/dev packages finish installing.
+    if meta.enable_ssh_server {
+        ok &= run_step(paths, "ssh-server", "Enabling OpenSSH server", || {
+            setup_ssh_server(paths, meta)
+        });
+    }
     ok &= run_step(paths, "language", "Installing language support", || {
         setup_language_support(paths, meta)
     });
@@ -2210,15 +2456,10 @@ fn native_stage(
             || setup_container_runtime(paths, meta, secrets),
         );
     }
-    if meta.enable_ssh_server {
-        ok &= run_step(paths, "ssh-server", "Enabling OpenSSH server", || {
-            setup_ssh_server(paths, meta)
-        });
-    }
     ok &= run_step(paths, "native-apps", "Installing your apps", || {
         setup_native_apps(paths, meta, secrets, cache_dir)
     });
-    if !meta.flatpak_ids.is_empty() {
+    if !effective_flatpak_ids(paths, meta).is_empty() {
         ok &= run_step(paths, "flatpak-base", "Preparing Flatpak", || {
             setup_flatpak_base(paths, meta)
         });
@@ -2242,14 +2483,15 @@ fn flatpak_installed(app_id: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn all_flatpaks_installed(meta: &TargetPlanMeta) -> bool {
-    if meta.flatpak_ids.is_empty() {
+fn all_flatpaks_installed(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    let ids = effective_flatpak_ids(paths, meta);
+    if ids.is_empty() {
         return true;
     }
     if !command_exists("flatpak") {
         return false;
     }
-    meta.flatpak_ids.iter().all(|id| flatpak_installed(id))
+    ids.iter().all(|id| flatpak_installed(id))
 }
 
 fn ensure_flathub_flatpakrepo(paths: &AgentPaths) -> PathBuf {
@@ -2379,21 +2621,238 @@ impl Drop for FlathubRemoteRestoreGuard<'_> {
     }
 }
 
-/// Offline Flatpak sideload from `<GFLCACHE>/.ostree/repo`.
+/// Decode RFC 3986 percent-encoded bytes (`%XX`) in a URL path segment (preserving literal `+`
+/// characters, which OSTree base64url delta directory names use!).
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Resolve a URL request path safely under `canonical_root`, rejecting traversal (`..`, null bytes,
+/// absolute escapes, or symlinks escaping `canonical_root`).
+fn resolve_ostree_http_path(canonical_root: &Path, raw_target: &str) -> Option<PathBuf> {
+    let path_only = raw_target.split('?').next().unwrap_or(raw_target);
+    let decoded = percent_decode_path(path_only)?;
+    if decoded.contains('\0') {
+        return None;
+    }
+    let rel = decoded.trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let mut candidate = canonical_root.to_path_buf();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        candidate.push(seg);
+    }
+    let canon = fs::canonicalize(&candidate).ok()?;
+    if canon.starts_with(canonical_root) && canon.is_file() {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+fn serve_ostree_http_conn(mut stream: std::net::TcpStream, canonical_root: &Path) {
+    use std::io::{BufRead, BufReader, Write};
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let Ok(read_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_stream);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let req_line = line.trim_end_matches(['\r', '\n']);
+        if req_line.is_empty() {
+            continue;
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("").to_string();
+        let version = parts.next().unwrap_or("HTTP/1.1");
+        let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
+
+        // Drain request headers until blank line.
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {
+                    let h = line.trim_end_matches(['\r', '\n']);
+                    if h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("connection")
+                    {
+                        if v.to_ascii_lowercase().contains("close") {
+                            close_conn = true;
+                        } else if v.to_ascii_lowercase().contains("keep-alive") {
+                            close_conn = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        let conn_hdr = if close_conn { "close" } else { "keep-alive" };
+        if method != "GET" && method != "HEAD" {
+            let resp = format!(
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+            );
+            if stream.write_all(resp.as_bytes()).is_err() || close_conn {
+                break;
+            }
+            continue;
+        }
+
+        let Some(file_path) = resolve_ostree_http_path(canonical_root, &target) else {
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+            );
+            if stream.write_all(resp.as_bytes()).is_err() || close_conn {
+                break;
+            }
+            continue;
+        };
+
+        let Ok(mut f) = fs::File::open(&file_path) else {
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+            );
+            if stream.write_all(resp.as_bytes()).is_err() || close_conn {
+                break;
+            }
+            continue;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {len}\r\nConnection: {conn_hdr}\r\n\r\n"
+        );
+        if stream.write_all(hdr.as_bytes()).is_err() {
+            break;
+        }
+        if method == "GET" && std::io::copy(&mut f, &mut stream).is_err() {
+            break;
+        }
+        if stream.flush().is_err() || close_conn {
+            break;
+        }
+    }
+}
+
+/// Ephemeral in-process read-only loopback HTTP/1.1 server for `GFLCACHE/.ostree/repo`.
 ///
-/// **P0 Fix**: Always restores BOTH `--url=<online_mirror>` AND `--collection-id=` (clearing the
-/// local sideload collection ID) via RAII guard so future `flatpak update` calls against CN mirrors never fail!
+/// Why HTTP loopback instead of `file://`:
+/// Upstream `libostree` ONLY consumes `indexed-deltas` (`delta-indexes/` + `deltas/`) over HTTP(S)
+/// remotes; over `file://` URLs, `ostree_repo_pull_with_options()` bypasses static deltas entirely
+/// and demands unpacked `objects/xx/yyyy.dirtree` files (plus a `tmp/` directory). Serving our
+/// prefetched Flathub static-delta mirror on `127.0.0.1:<ephemeral>` makes `flatpak install` pull
+/// verified static deltas with full Flathub GPG verification and ZERO external internet access!
+struct LoopbackOstreeHttpServer {
+    addr: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackOstreeHttpServer {
+    fn start(repo_dir: &Path) -> io::Result<Self> {
+        let canonical_root = std::sync::Arc::new(fs::canonicalize(repo_dir)?);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_bg = std::sync::Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if stop_bg.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = conn {
+                    let root = std::sync::Arc::clone(&canonical_root);
+                    std::thread::spawn(move || serve_ostree_http_conn(stream, &root));
+                }
+            }
+        });
+        Ok(Self {
+            addr,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for LoopbackOstreeHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Offline Flatpak sideload from `<GFLCACHE>/.ostree/repo` over an ephemeral loopback HTTP/1.1
+/// server so `libostree` uses our Flathub `indexed-deltas` with full GPG signature verification
+/// and zero external internet access.
+///
+/// **P0 Fix**: Always restores `--url=<online_mirror>` and clears `--collection-id=` via RAII guard
+/// so future `flatpak update` calls against CN/global mirrors work cleanly.
 fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir: &Path) -> bool {
-    if meta.flatpak_ids.is_empty() || paths.is_sandboxed() {
+    let ids = effective_flatpak_ids(paths, meta);
+    if ids.is_empty() || paths.is_sandboxed() {
         return true;
     }
-    if all_flatpaks_installed(meta) {
+    if all_flatpaks_installed(paths, meta) {
         return true;
     }
     let repo_dir = cache_dir.join(".ostree/repo");
     if !repo_dir.join("summary.idx").is_file() || !command_exists("flatpak") {
         return false;
     }
+    let Ok(http_server) = LoopbackOstreeHttpServer::start(&repo_dir) else {
+        paths.log("failed to bind loopback HTTP server for offline Flatpak static-delta repo");
+        return false;
+    };
+    let loopback_url = http_server.base_url();
+
+    // Bypass any configured system proxy when talking to 127.0.0.1!
+    let no_proxy_env: &[(&str, &str)] = &[
+        ("HTTP_PROXY", ""),
+        ("HTTPS_PROXY", ""),
+        ("http_proxy", ""),
+        ("https_proxy", ""),
+        ("NO_PROXY", "127.0.0.1,localhost"),
+        ("no_proxy", "127.0.0.1,localhost"),
+    ];
 
     let repo_file = ensure_flathub_flatpakrepo(paths);
     if !run_logged(
@@ -2406,7 +2865,7 @@ fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir
             "flathub",
             &repo_file.to_string_lossy(),
         ],
-        &[],
+        no_proxy_env,
     ) {
         return false;
     }
@@ -2414,27 +2873,27 @@ fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir
         paths,
         "flatpak",
         &["remote-modify", "--system", "--enable", "flathub"],
-        &[],
+        no_proxy_env,
     );
     let _ = run_logged(
         paths,
         "flatpak",
         &["remote-modify", "--system", "--no-filter", "flathub"],
-        &[],
+        no_proxy_env,
     );
 
-    let file_url = format!("--url=file://{}", repo_dir.display());
+    let url_arg = format!("--url={loopback_url}");
     if !run_logged(
         paths,
         "flatpak",
         &[
             "remote-modify",
             "--system",
-            "--collection-id=org.flathub.Stable",
-            &file_url,
+            "--collection-id=",
+            &url_arg,
             "flathub",
         ],
-        &[],
+        no_proxy_env,
     ) {
         return false;
     }
@@ -2447,11 +2906,12 @@ fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir
     let _restore_guard = FlathubRemoteRestoreGuard { paths, restore_url };
 
     paths.log(&format!(
-        "sideloading {} Flatpak app(s) offline from {}",
-        meta.flatpak_ids.len(),
+        "sideloading {} Flatpak app(s) offline via loopback static-delta mirror {} ({})",
+        ids.len(),
+        loopback_url,
         repo_dir.display()
     ));
-    for id in &meta.flatpak_ids {
+    for id in &ids {
         if flatpak_installed(id) {
             paths.clear_failure(&format!("flatpak:{id}"));
             continue;
@@ -2468,7 +2928,7 @@ fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir
                 "flathub",
                 id,
             ],
-            &[],
+            no_proxy_env,
         ) {
             paths.clear_failure(&format!("flatpak:{id}"));
             paths.mark_done("offline-cache-used");
@@ -2487,15 +2947,16 @@ fn flatpak_offline_sideload(paths: &AgentPaths, meta: &TargetPlanMeta, cache_dir
                     "flathub",
                     &format!("org.freedesktop.Platform.VulkanLayer.MangoHud//{br}"),
                 ],
-                &[],
+                no_proxy_env,
             );
         }
     }
 
     drop(_restore_guard);
+    drop(http_server);
     // Do NOT trigger online MangoHud downloads during the offline sideload stage.
     apply_flatpak_gaming_overrides(paths, meta, false);
-    all_flatpaks_installed(meta)
+    all_flatpaks_installed(paths, meta)
 }
 
 fn flatpak_online_stage(
@@ -2504,14 +2965,15 @@ fn flatpak_online_stage(
     secrets: &TargetPlanSecrets,
     deadline: Instant,
 ) {
-    if meta.flatpak_ids.is_empty() || paths.is_sandboxed() {
+    let ids = effective_flatpak_ids(paths, meta);
+    if ids.is_empty() || paths.is_sandboxed() {
         return;
     }
     if !command_exists("flatpak") {
         let _ = setup_flatpak_base(paths, meta);
     }
     if !command_exists("flatpak") {
-        for id in &meta.flatpak_ids {
+        for id in &ids {
             paths.record_failure(&format!("flatpak:{id}"));
         }
         return;
@@ -2533,7 +2995,7 @@ fn flatpak_online_stage(
         ],
         &env_refs,
     ) {
-        for id in &meta.flatpak_ids {
+        for id in &ids {
             paths.record_failure(&format!("flatpak:{id}"));
         }
         return;
@@ -2584,14 +3046,14 @@ fn flatpak_online_stage(
         }
     }
     let Some(mut cur_idx) = active_idx else {
-        for id in &meta.flatpak_ids {
+        for id in &ids {
             paths.record_failure(&format!("flatpak:{id}"));
         }
         return;
     };
 
-    let total = meta.flatpak_ids.len();
-    for (i, id) in meta.flatpak_ids.iter().enumerate() {
+    let total = ids.len();
+    for (i, id) in ids.iter().enumerate() {
         if flatpak_installed(id) {
             paths.clear_failure(&format!("flatpak:{id}"));
             continue;
@@ -2916,8 +3378,8 @@ fn mark_deferred_items(paths: &AgentPaths, meta: &TargetPlanMeta) {
     if meta.dotfiles_repo.as_deref().is_some_and(|s| !s.is_empty()) && !paths.is_done("dotfiles") {
         paths.record_failure("step:dotfiles");
     }
-    for id in &meta.flatpak_ids {
-        if !command_exists("flatpak") || !flatpak_installed(id) {
+    for id in effective_flatpak_ids(paths, meta) {
+        if !command_exists("flatpak") || !flatpak_installed(&id) {
             paths.record_failure(&format!("flatpak:{id}"));
         }
     }
@@ -2972,7 +3434,7 @@ fn cmd_register_firstboot(paths: &AgentPaths, meta: &TargetPlanMeta) -> Result<(
         meta.dotfiles_repo.as_deref().is_none_or(str::is_empty) || paths.is_done("dotfiles");
     let dualboot_pending = meta.dualboot_safe && !paths.is_done("step-dualboot-rtc");
     if paths.is_done("native")
-        && all_flatpaks_installed(meta)
+        && all_flatpaks_installed(paths, meta)
         && dotfiles_done
         && !dualboot_pending
         && !paths.has_failures()
@@ -3001,6 +3463,9 @@ fn cmd_firstboot(
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(FIRSTBOOT_BUDGET_SECS);
     paths.log("=== GoForLinux first boot (background non-blocking) ===");
+    if meta.is_togo {
+        crate::togo::reconcile_post_seed(paths, meta);
+    }
     apply_wifi_regdom(paths, meta);
     offline_stage(paths, meta, secrets);
 
@@ -3017,7 +3482,7 @@ fn cmd_firstboot(
     let dotfiles_done =
         meta.dotfiles_repo.as_deref().is_none_or(str::is_empty) || paths.is_done("dotfiles");
     if paths.is_done("native")
-        && all_flatpaks_installed(meta)
+        && all_flatpaks_installed(paths, meta)
         && dotfiles_done
         && !paths.has_failures()
     {
@@ -3335,5 +3800,127 @@ mod tests {
             next_free_subid_start("alice:100000:65536\nbob:165536:65536\n"),
             231_072
         );
+
+        assert!(rpm_missing_deps_are_benign_font_meta(
+            "error: Failed dependencies:\n\tliberation-fonts is needed by google-chrome-stable-159.0-1.x86_64\n"
+        ));
+        assert!(!rpm_missing_deps_are_benign_font_meta(
+            "error: Failed dependencies:\n\tliberation-fonts is needed by google-chrome-stable\n\tlibgtk-3.so.0()(64bit) is needed by google-chrome-stable\n"
+        ));
+        assert!(!rpm_missing_deps_are_benign_font_meta(""));
+
+        // Verify LoopbackOstreeHttpServer serves literal `+` and `%2B` paths over keep-alive HTTP/1.1
+        // and blocks path traversal (`..`).
+        let td = tempfile::tempdir().unwrap();
+        let fake_repo = td.path().join("repo");
+        fs::create_dir_all(fake_repo.join("deltas/bh")).unwrap();
+        fs::write(fake_repo.join("summary.idx"), b"GFL_IDX").unwrap();
+        fs::write(fake_repo.join("deltas/bh/a+b"), b"DELTA_OK").unwrap();
+        let srv = LoopbackOstreeHttpServer::start(&fake_repo).unwrap();
+        {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(srv.addr).unwrap();
+            s.write_all(
+                b"GET /summary.idx HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+                  GET /deltas/bh/a%2Bb HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n\
+                  GET /../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("200 OK") && resp.contains("GFL_IDX"));
+            assert!(resp.contains("DELTA_OK"));
+            assert!(resp.contains("404 Not Found"));
+        }
+        drop(srv);
+    }
+
+    #[test]
+    fn atomic_kde_fcitx5_flatpak_ime_and_kwinrc() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(tmp.path().to_path_buf()), None, None);
+        fs::create_dir_all(paths.root_path("/etc")).unwrap();
+        let home = paths.root_path("/home/gamer");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            paths.root_path("/etc/passwd"),
+            "gamer:x:1000:1000:Gamer:/home/gamer:/bin/bash\n",
+        )
+        .unwrap();
+
+        let mut meta = TargetPlanMeta {
+            schema_version: 1,
+            gfl_version: "0.5.0".into(),
+            distro_id: "bazzite-kde".into(),
+            family: DistroFamily::Fedora,
+            is_atomic: true,
+            is_togo: false,
+            dualboot_safe: false,
+            ubuntu_codename: None,
+            fedora_version: "45".into(),
+            region: RegionProfile::Cn,
+            username: "gamer".into(),
+            display_name: "Gamer".into(),
+            hostname: "bazzite".into(),
+            locale: "zh_CN.UTF-8".into(),
+            timezone: "Asia/Shanghai".into(),
+            keyboard_layout: "us".into(),
+            keyboard_variant: None,
+            ime_preset: ImePreset::Pinyin,
+            cjk_font_tuning: true,
+            multimedia_codecs: true,
+            auto_gpu_driver: true,
+            gaming_ready: true,
+            windows_like_desktop: true,
+            dev_toolchain: false,
+            container_runtime: ContainerRuntime::PodmanRootless,
+            dotfiles_repo: None,
+            recipe_share_url: "https://beingnoability.github.io/GoForLinux/".into(),
+            auto_login: false,
+            enable_ssh_server: true,
+            ssh_authorized_keys: vec![],
+            dnf_override: false,
+            pkg_mirrors: vec![],
+            rpmfusion_mirrors: vec![],
+            flathub_mirrors: vec!["https://dl.flathub.org/repo".into()],
+            apt_packages: vec![],
+            dnf_packages: vec![],
+            needs_rpmfusion: false,
+            direct_packages: vec![],
+            flatpak_ids: vec!["com.bitwarden.desktop".into()],
+        };
+
+        let eff = effective_flatpak_ids(&paths, &meta);
+        assert_eq!(
+            eff,
+            vec![
+                "com.bitwarden.desktop",
+                "org.fcitx.Fcitx5",
+                "org.fcitx.Fcitx5.Addon.ChineseAddons"
+            ]
+        );
+        assert!(setup_ime(&paths, &meta));
+        let kwin = fs::read_to_string(paths.root_path("/etc/xdg/kwinrc")).unwrap();
+        assert!(kwin.contains(
+            "InputMethod[$e]=/var/lib/flatpak/exports/share/applications/org.fcitx.Fcitx5.desktop"
+        ));
+        let fp_prof =
+            fs::read_to_string(home.join(".var/app/org.fcitx.Fcitx5/config/fcitx5/profile"))
+                .unwrap();
+        assert!(fp_prof.contains("DefaultIM=pinyin"));
+
+        // Re-running with Mozc updates kwinrc cleanly without duplicating InputMethod lines.
+        meta.ime_preset = ImePreset::Mozc;
+        assert_eq!(
+            atomic_ime_flatpak_ids(&paths, &meta),
+            vec!["org.fcitx.Fcitx5", "org.fcitx.Fcitx5.Addon.Mozc"]
+        );
+        assert!(setup_ime(&paths, &meta));
+        let kwin2 = fs::read_to_string(paths.root_path("/etc/xdg/kwinrc")).unwrap();
+        assert_eq!(kwin2.matches("InputMethod").count(), 1);
+        let fp_prof2 =
+            fs::read_to_string(home.join(".var/app/org.fcitx.Fcitx5/config/fcitx5/profile"))
+                .unwrap();
+        assert!(fp_prof2.contains("DefaultIM=mozc"));
     }
 }

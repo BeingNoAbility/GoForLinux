@@ -351,17 +351,19 @@ fn detect_container_ready(paths: &AgentPaths, meta: Option<&TargetPlanMeta>) -> 
             if paths.is_sandboxed() {
                 paths.is_done("step-container-runtime")
             } else {
-                command_exists("docker")
-                    && user_in_group(&m.username, "docker")
-                    && command_exists("systemctl")
-                    && (Command::new("systemctl")
-                        .args(["is-active", "--quiet", "docker.service"])
-                        .status()
-                        .is_ok_and(|s| s.success())
-                        || Command::new("systemctl")
-                            .args(["is-active", "--quiet", "docker.socket"])
+                let is_active = |unit: &str| {
+                    command_exists("systemctl")
+                        && Command::new("systemctl")
+                            .args(["is-active", "--quiet", unit])
                             .status()
-                            .is_ok_and(|s| s.success()))
+                            .is_ok_and(|s| s.success())
+                };
+                let native_docker_ok = command_exists("docker")
+                    && user_in_group(&m.username, "docker")
+                    && (is_active("docker.service") || is_active("docker.socket"));
+                let atomic_podman_docker_ok =
+                    m.is_atomic && command_exists("docker") && is_active("podman.socket");
+                native_docker_ok || atomic_podman_docker_ok
             }
         }
     }

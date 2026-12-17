@@ -1211,6 +1211,16 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             aligned.write_all(&scrub_zero)?;
             gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
 
+            let cache_raw_bytes = cache_plan.as_ref().map_or(0u64, |(_, _, _, raw)| *raw);
+            let mut part1_progress = |mut p: WriteProgress| {
+                if cache_raw_bytes > 0 {
+                    p.bytes_total = p.bytes_total.saturating_add(cache_raw_bytes);
+                    if p.current.is_empty() && p.bytes_done < p.bytes_total {
+                        return;
+                    }
+                }
+                progress(p);
+            };
             let mut builder =
                 Fat32Builder::new(&mut aligned, start, len, VOLUME_LABEL, &payload.distro_id)?;
             let mut r = populate(
@@ -1219,7 +1229,7 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
                 &analysis,
                 &entries,
                 payload,
-                progress,
+                &mut part1_progress,
             )?;
             builder.create_dir_all("gfl")?;
             builder.write_file(
@@ -1330,13 +1340,23 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             if let Some(max_ext) = options.iso9660_max_extent_bytes {
                 iso_builder = iso_builder.with_max_extent_bytes(max_ext)?;
             }
+            let cache_raw_bytes = cache_plan.as_ref().map_or(0u64, |(_, _, _, raw)| *raw);
+            let mut part2_progress = |mut p: WriteProgress| {
+                if cache_raw_bytes > 0 {
+                    p.bytes_total = p.bytes_total.saturating_add(cache_raw_bytes);
+                    if p.current.is_empty() && p.bytes_done < p.bytes_total {
+                        return;
+                    }
+                }
+                progress(p);
+            };
             let mut r = populate(
                 &mut iso_builder,
                 iso_path,
                 &analysis,
                 &entries,
                 payload,
-                progress,
+                &mut part2_progress,
             )?;
             iso_builder.create_dir_all("gfl")?;
             iso_builder.write_file(
