@@ -295,7 +295,7 @@ EOF
             locale-gen "$loc" || true
         done
         systemctl set-default graphical.target >/dev/null 2>&1 || true
-        systemctl disable ssh.service ssh.socket >/dev/null 2>&1 || true
+        systemctl disable ssh.service ssh.socket sshd.service sshd.socket >/dev/null 2>&1 || true
 
         for kver in $(find /lib/modules/ -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | sort -V); do
             dracut --force --no-hostonly "/boot/initrd.img-${kver}" "$kver"
@@ -383,7 +383,7 @@ elif [ "$FAMILY" = "fedora" ]; then
                 @kde-desktop @base-graphical @core @fonts @input-methods \
                 @multimedia @hardware-support @networkmanager-submodules @standard \
                 kernel linux-firmware dracut btrfs-progs zram-generator-defaults \
-                flatpak NetworkManager sudo shadow-utils util-linux findutils procps-ng \
+                flatpak NetworkManager openssh-server sudo shadow-utils util-linux findutils procps-ng \
                 systemd systemd-pam systemd-udev shim-x64 grub2-efi-x64 grub2-efi-x64-modules \
                 grub2-tools grub2-tools-minimal grub2-common efibootmgr dosfstools \
                 glibc-langpack-en glibc-langpack-zh glibc-langpack-ja glibc-langpack-ko
@@ -409,7 +409,7 @@ elif [ "$FAMILY" = "fedora" ]; then
     chroot "$WORK_MNT" bash -euo pipefail -c '
         systemd-hwdb update >/dev/null 2>&1 || true
         systemctl set-default graphical.target >/dev/null 2>&1 || true
-        systemctl disable ssh.service ssh.socket >/dev/null 2>&1 || true
+        systemctl disable ssh.service ssh.socket sshd.service sshd.socket >/dev/null 2>&1 || true
         if [ -f /usr/lib/systemd/system/plasmalogin.service ]; then
             systemctl enable -f plasmalogin.service >/dev/null 2>&1 || true
         elif [ -f /usr/lib/systemd/system/sddm.service ]; then

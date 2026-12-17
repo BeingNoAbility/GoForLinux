@@ -52,16 +52,21 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build static PIE musl `gfl-agent` binary
+      - name: Build static PIE musl `gfl-agent` and release `gfl` CLI
         run: |
           cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
           file target/x86_64-unknown-linux-musl/release-agent/gfl-agent | grep -qiE "statically linked|static-pie linked"
+          cargo build --locked --release -p gfl-cli
+          mkdir -p gfl-bin
+          cp target/x86_64-unknown-linux-musl/release-agent/gfl-agent gfl-bin/gfl-agent
+          cp target/release/gfl gfl-bin/gfl
+          chmod +x gfl-bin/gfl-agent gfl-bin/gfl
 
-      - name: Upload static `gfl-agent` artifact
+      - name: Upload static `gfl-agent` and `gfl` CLI artifacts
         uses: actions/upload-artifact@v7
         with:
           name: gfl-agent-linux-musl
-          path: target/x86_64-unknown-linux-musl/release-agent/gfl-agent
+          path: gfl-bin/
           if-no-files-found: error
 
   build-togo-golden:
@@ -90,7 +95,7 @@ jobs:
 
       - name: Free runner disk headroom & install image build tools
         run: |
-          chmod +x "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
+          chmod +x "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent" "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl"
           sudo rm -rf \
             /usr/share/dotnet \
             /usr/local/lib/android \
@@ -101,7 +106,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             btrfs-progs ca-certificates debootstrap dosfstools e2fsprogs \
-            gdisk grub-common openssl ovmf parted podman python3 qemu-system-x86 \
+            gdisk grub-common openssl ovmf parted podman python3 \
+            python3-virt-firmware qemu-system-x86 \
             sbsigntool shellcheck util-linux zstd
 
       - name: Lint reproducible builder script
@@ -138,8 +144,7 @@ jobs:
             echo "No /dev/kvm on hosted runner; L0 static contract gate already enforced inside build-togo-image.sh."
             exit 0
           fi
-          export GFL_AGENT_BIN="${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
-          cargo build --locked --release -p gfl-cli
+          sudo chmod 666 /dev/kvm 2>/dev/null || true
           IMG_SRC="$(find ./dist-togo -maxdepth 1 -name '*.raw.zst' | head -n 1 || true)"
           TMP_JOIN=""
           if [ -z "$IMG_SRC" ]; then
@@ -151,7 +156,8 @@ jobs:
           python3 scripts/verify-fast-kvm.py togo-gate \
             --image "$IMG_SRC" \
             --distro "$TARGET_DISTRO" \
-            --gfl target/release/gfl \
+            --gfl "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl" \
+            --boot-timeout 360 \
             --skip-l0
 
       - name: Attest SLSA build provenance for `.raw.zst` image & parts
