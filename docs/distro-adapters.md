@@ -1,6 +1,7 @@
 # GoForLinux — 发行版 Adapter 与注入规范
 
-> 本文档与 `crates/gfl-adapter` 及 `crates/gfl-usb` 代码实现同步，说明 **Ubuntu 26.04 LTS Desktop**、**Fedora KDE Plasma 45** 与 **Bazzite (Fedora Atomic)** 的无人值守配置、凭据隔离、单内置盘清盘守卫、UEFI GRUB 菜单渲染、首次开机后台收尾以及 **`Linux To Go` 随身系统首启流水线**。
+> 本文档记录**当前版本**在 `crates/gfl-adapter`、`crates/gfl-agent` 与 `crates/gfl-usb` 中的发行版适配与注入实现方式，覆盖 `ubuntu-subiquity-v1`、`fedora-anaconda-live-v1`、`fedora-atomic-v1` 以及 `Linux To Go` 流水线。
+> 底层设计原则见 [AGENTS.md](../AGENTS.md)，方案取舍见 [design-tradeoffs.md](./design-tradeoffs.md)，当前实测上游契约见 [UPSTREAM_CONTRACTS.md](./UPSTREAM_CONTRACTS.md)。
 
 ## 1. 通用架构约束（所有 Adapter 强制遵守）
 
@@ -53,22 +54,27 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
         └── user-data
 ```
 
-- `late-commands` 自动从 `/cdrom/gfl/payload`（或只读临时挂载 `CIDATA` / `GOFORLINUX` / `GFLBOOT` 至 `/run/gfl-cidata`）通过 `install -D -m {mode}` 复制文件至 `/target/...`。
+- `gfl/payload/manifest.json`（及种子镜像内 `gfl-payload/manifest.json`）声明所有待落盘文件的相对路径、目标路径与权限位；`early-commands` 与 `late-commands` 通过极简引导指令调用 `gfl-agent storage-guard`、`gfl-agent stage-payload`、`gfl-agent cache-mount`（挂载至 `/target/var/cache/gfl-offline-cache`）与 `gfl-agent cache-umount`，避免路径穿越与 `umask 077` 目录权限污染。
 - 针对 **Ventoy** 同镜像多配方共存菜单：模板按用户名与主机名生成确定性无冲突路径 `gfl/ventoy/<distro-id>--<slug>-safe.yaml`（Fedora 为 `.ks` + 共享 `live-bridge.tar.gz`），`gfl-usb` 在合并 `ventoy/ventoy.json` 时默认按同一 `image` 追加并去重 `"template"` 数组，允许同一份 `/ISO/<filename>.iso` 并存多套不同装机配方（同时支持网页端纯前端 WebCrypto `$6$` SHA-512 离线生成 `GoForLinux-Ventoy-Bundle.zip`）。
 
 ### 2.2 Subiquity 防卡死、HiDPI 与桌面调优要点
 
 - 强制关闭安装器自更新与在线驱动探测：`refresh-installer.update: false`、`apt.geoip: false`、`drivers.install: false`、`oem.install: false`、`codecs.install: false`、`source.search_drivers: false`。
-- `apt.fallback: offline-install` + 安装期临时 `disable_suites: [security]`；进入 `provision.sh install` 后，无论联网或离线均写入含 `${suite}-security` 的完整 DEB822 `/etc/apt/sources.list.d/ubuntu.sources`（代理配置 `/etc/apt/apt.conf.d/95goforlinux-proxy` 严格设为 `0600`，并自动将 `socks5://` 归一为 `socks5h://` 供 APT 解析）。
+- `apt.fallback: offline-install` + 安装期临时 `disable_suites: [security]`；进入 `gfl-agent apply --stage install` 后，无论联网或离线均写入含 `${suite}-security` 的完整 DEB822 `/etc/apt/sources.list.d/ubuntu.sources`（代理配置 `/etc/apt/apt.conf.d/95goforlinux-proxy` 严格设为 `0600`，并自动将 `socks5://` 归一为 `socks5h://` 供 APT 解析）。
 - Wayland 原生输入法与高分屏缩放：Ubuntu GNOME 使用原生 `ibus`（`ibus-libpinyin` / `ibus-mozc` / `ibus-hangul`），并在 Mutter `experimental-features` 中同时开启 `['scale-monitor-framebuffer', 'xwayland-native-scaling']`，解决 2K/2.5K 笔记本分数缩放下 XWayland 应用（Steam / VS Code / 微信）字体模糊问题。
 
 ## 3. Adapter B：Fedora KDE Plasma Live（`fedora-anaconda-live-v1`）
 
-### 3.1 Fedora 42–45 Live 安装器机制、`%pre` 上游配置保留与单盘守护
+### 3.1 Fedora Live 多 Initrd 引导、`gfl-live-boot.service` 与单盘守护
 
-- `gfl-usb` 在写入前执行 `preflight_iso` 扫描全部候选 `grub_cfg_paths`，自动穿透 Kiwi 的 `EFI/BOOT/grub.cfg` 桩文件提取真实内核与 initrd（保留 `set prefix=($root)/boot/grub2`），并校验目标盘容量。
-- `gfl-adapter` 纯 Rust 生成标准 RFC 1952 gzip 封装的 SVR4 `newc` (`070701`) cpio 归档 `gfl/updates-safe.img`（及可选 `gfl/updates-wipe.img`），内含 `usr/share/anaconda/interactive-defaults.ks`。
-- Kickstart 内置 `%pre --log=/tmp/goforlinux-ks-pre.log` 并在正文头部引入 `%include /tmp/gfl-upstream-defaults.ks` 与 `%include /tmp/gfl-storage.ks`，无损保留上游 `liveimg`/`selinux` 等默认指令，并在全自动模式下执行相同的单内盘门禁守护。
+- `gfl-usb` 在写入前执行 `preflight_iso` 扫描全部候选 `grub_cfg_paths`，自动穿透 Kiwi 的 `EFI/BOOT/grub.cfg` 桩文件提取真实内核与 initrd（保留 `set prefix=($root)/boot/grub2`），并在生成 `submenu` 时剥离上游 `if` 块内嵌的 `function` 声明以兼容 GRUB 2.12 语法。
+- `gfl-adapter` 纯 Rust 生成 gzip 封装的 SVR4 `newc` (`070701`) cpio 叠加层 `gfl/live-overlay-safe.img`（及可选 `gfl/live-overlay-wipe.img`），通过 GRUB 原生多 Initrd（`initrd <iso_initrd> /gfl/live-overlay-*.img`）加载；由上游 Dracut `90dmsquash-live` 的 `20-apply-live-updates.sh` 合并 `/updates/*` 至 `$NEWROOT`，注入：
+  - `updates/usr/local/bin/gfl-agent`（`0755`）
+  - `updates/usr/share/anaconda/interactive-defaults.ks`（`0600`）
+  - `updates/etc/systemd/system/gfl-live-boot.service`（`Before=display-manager.service`，含 `ExecStartPre=-/usr/sbin/restorecon`）及 `multi-user.target.wants` 软链
+  - `updates/etc/systemd/system-preset/00-gfl-live-boot.preset`（`enable gfl-live-boot.service`，确保空 `machine-id` 下 `preset-all` 保留启用态）
+- `Try Live` 菜单项不附加额外 initrd；未修改官方 ISO 的虚拟机种子盘模式（`vm_seed`）继续使用标准 `updates.img` 经 1 行 `livesys-session-late-extra` 转发至 `gfl-agent live-boot`；Ventoy 注入归档使用 `var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh` 并同步写入 `00-gfl-live-boot.preset`。
+- Kickstart 保持薄声明式：%pre 调用 1 行 `gfl-agent ks-pre --mode live [--wipe]` 生成 `/tmp/gfl-upstream-defaults.ks` 与 `/tmp/gfl-storage.ks`，%post `--nochroot` 调用 1 行 `gfl-agent cache-mount --copy-agent` / `cache-umount`。
 - **Chroot 感知的 NVIDIA + Secure Boot 三态决策与诚实桌面提醒（`gfl_secure_boot_state`）**：
   - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `disabled`、`enabled` 或 `unknown`。
   - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
@@ -80,9 +86,9 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
 
 1. **后台异步运行与休眠防中断**：
    - `gfl-firstboot.service` 仅声明 `After=NetworkManager.service network-online.target ...`，**严禁声明 `Before=display-manager.service`**，确保用户首次开机秒进图形登录界面与桌面，后台异步完成 Flatpak 下载与收尾。
-   - `provision.sh firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:idle` 保护安装过程不被笔记本合盖休眠打断；硬超时 `TimeoutStartSec=1200` + `ExecStopPost=finalize-firstboot` 确保永不死循环，超时未完成项自动生成 `Finish GoForLinux Setup` 一键补装快捷方式。
-2. **本地化桌面目录自动同步（`gfl_sync_localized_desktop_shortcuts`）**：
-   - 安装期与 root 首次开机时尚未运行 `xdg-user-dirs-update`，中文等语言用户首次登录图形会话后才会生成 `~/桌面`。`/etc/xdg/autostart/goforlinux-desktop-check.desktop` 在用户登录后运行 `provision.sh desktop-check`，自动解析 `xdg-user-dir DESKTOP` 并将 `~/Desktop/goforlinux-*.desktop` 待办向导无缝迁移至真实本地化桌面目录（如 `~/桌面`），在 KDE / GNOME 下自动标记可执行与 `metadata::trusted`。
+   - `gfl-agent apply --stage firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:idle` 保护安装过程不被笔记本合盖休眠打断；硬超时 `TimeoutStartSec=1200` + `ExecStopPost` 收尾确保永不死循环，超时未完成项自动生成 `Finish GoForLinux Setup` 一键补装快捷方式。
+2. **本地化桌面目录自动同步**：
+   - 安装期与 root 首次开机时尚未运行 `xdg-user-dirs-update`，中文等语言用户首次登录图形会话后才会生成 `~/桌面`。`/etc/xdg/autostart/goforlinux-desktop-check.desktop` 在用户登录后运行 `gfl-agent apply --stage desktop-check`，自动解析 `xdg-user-dir DESKTOP` 并将 `~/Desktop/goforlinux-*.desktop` 待办向导无缝迁移至真实本地化桌面目录（如 `~/桌面`），在 KDE / GNOME 下自动标记可执行与 `metadata::trusted`。
 3. **游戏栈多分支自适应与 `gamemode` 后置加组**：
    - **动态 Flatpak MangoHud 分支匹配**：`gfl_flatpak_stage` 安装完游戏应用后，动态查询已安装的 `org.freedesktop.Platform` 运行时分支（如 `24.08`、`25.08` 等，默认兜底 `24.08`），按实际分支逐一安装 `org.freedesktop.Platform.VulkanLayer.MangoHud//<branch>`，并为 Flatpak Steam / Heroic / Lutris 注入 `--filesystem=xdg-config/MangoHud:ro`，为 ProtonUp-Qt（`net.davidotek.pupgui2`）打通 Steam（原生 + Flatpak）、Heroic 与 Lutris 的 `compatibilitytools.d` 沙箱目录权限。
    - **`gamemode` 组时序保障**：在 `gfl_native_stage` 安装完 `gamemode` 软件包后再次无锁执行 `gfl_sync_gamemode_group`，确保安装前尚不存在 `gamemode` 系统组时也能把目标用户可靠加入 `gamemode` 组。

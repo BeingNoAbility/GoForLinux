@@ -1,6 +1,8 @@
 # GoForLinux — 系统架构说明
 
-> **关联文档**：[schemas.md](./schemas.md)（核心数据契约）、[distro-adapters.md](./distro-adapters.md)（发行版适配器与 `Linux To Go` 注入规范）
+> **文档导航**：[AGENTS.md](../AGENTS.md)（工程宪法与基本原则）、[schemas.md](./schemas.md)（核心数据契约）、[distro-adapters.md](./distro-adapters.md)（发行版适配器实现）、[verification.md](./verification.md)（构建与验证实现）、[design-tradeoffs.md](./design-tradeoffs.md)（架构权衡）、[case-studies.md](./case-studies.md)（故障模式案例）、[UPSTREAM_CONTRACTS.md](./UPSTREAM_CONTRACTS.md)（当前上游契约快照）
+>
+> 本文档描述**当下系统架构与模块边界**；如未来演进出更简洁或更可靠的架构，应在符合工程宪法的前提下直接替换并同步更新本文档。
 
 ## 1. 设计目标与产品边界
 
@@ -48,12 +50,13 @@ flowchart TB
 ## 3. 代码仓库结构
 
 ```text
+├── AGENTS.md                        # 工程宪法（基本原则与文档导航）
 ├── apps/
 │   └── desktop/
 │       ├── src-tauri/               # Tauri v2 桌面后端与按需提权 helper
 │       └── web/                     # React 19 + TypeScript + Tailwind v4 工作台与在线配方工坊
 ├── catalog/
-│   ├── catalog.v1.json              # 发行版、镜像源池、场景套装与精选应用目录
+│   ├── catalog.v1.json              # 发行版、镜像源池、场景套装与精选应用目录（单一事实源）
 │   └── catalog.v1.json.minisig      # Minisign Ed25519 目录签名
 ├── crates/
 │   ├── gfl-schema/                  # 核心数据结构、配方编解码与输入校验
@@ -61,18 +64,22 @@ flowchart TB
 │   ├── gfl-mirror/                  # 分区域并发镜像测速与安全重定向策略
 │   ├── gfl-catalog/                 # 双公钥环验签加载器、内置扩展项与 Flathub 搜索
 │   ├── gfl-download/                # 多源断点续传下载器与 GFLCACHE 离线仓库预拉取
-│   ├── gfl-agent/                   # 目标机端静态 musl 运维代理（装机/To-Go/守卫/自检）
-│   ├── gfl-adapter/                 # 发行版无人值守配置生成与内嵌 gfl-agent 打包
+│   ├── gfl-agent/                   # 目标机端静态 musl 运维代理（装机编排/To-Go/守卫/自检）
+│   ├── gfl-adapter/                 # 薄声明式发行版配置生成与内嵌 gfl-agent 打包
 │   ├── gfl-usb/                     # 纯 Rust GPT/FAT32/ISO9660/exFAT 写盘、zstd 流式直刷与回读校验
 │   ├── gfl-platform/                # Windows / Linux / macOS 硬件预检、外置盘枚举与 4K 随机写测速
 │   ├── gfl-engine/                  # 桌面端与 CLI 共用的端到端编排与下载刷盘引擎
 │   ├── gfl-cli/                     # 命令行入口 (`gfl`)
 │   └── gfl-testkit/                 # 本地可编程 HTTP 测试桩服务
+├── docs/                            # 架构、实现规范、权衡、验证指南、上游契约与案例文档
 ├── scripts/
-│   └── build-togo-image.sh          # Linux To Go `.raw.zst` 系统底包可复现构建脚本
+│   ├── build-togo-image.sh          # Linux To Go `.raw.zst` 系统底包构建脚本（含构建期 L0 门禁）
+│   ├── verify-upstream-contracts.py # L0 静态契约与上游制品检查器
+│   ├── verify-fast-kvm.py           # L2 无头遥测微 KVM 验证工具
+│   └── verify-full-matrix-kvm.py    # 完整 KVM + OVMF Secure Boot 矩阵回归工具
 └── tests/
     ├── fixtures/                    # 多发行版与多区域参考配置样例
-    └── e2e-qemu/run.sh              # QEMU + OVMF (Microsoft Secure Boot) 端到端引导测试
+    └── e2e-docker/                  # L1 目标版本容器断网仿真与桌面 ABI 检查
 ```
 
 ## 4. 核心子系统
@@ -100,5 +107,5 @@ flowchart TB
 
 ## 5. 自动化质量门禁与多平台分发
 
-- **持续集成（`.github/workflows/ci.yml`）**：每次提交与合并请求均在 Linux、Windows MSVC 与 macOS Apple Silicon 三端执行 `rustfmt`、`shellcheck`、`clippy -D warnings`、Rust 工作区与 Tauri 后端单测、前端 TypeScript 类型检查与测试，并在 QEMU + OVMF 微软 UEFI Secure Boot 固件下验证纯 Rust 生成的 GPT+FAT32 启动镜像可正常引导。
+- **分层验证与持续集成**：从静态契约检查（L0）、目标版本容器仿真（L1）、无头微 KVM 门禁（L2）到完整 KVM 回归与上游漂移巡检（L3）的当前实现与命令见 [verification.md](./verification.md)。
 - **三端发布流水线（`.github/workflows/release-windows.yml`）**：并行构建 Windows（`.exe` 安装包、便携版、`.msi`）、macOS Apple Silicon（`.dmg`）与 Linux x86_64（`.deb`、`.rpm`）桌面客户端及三端 `gfl` CLI，汇总生成 `SHA256SUMS.txt` 与 GitHub SLSA 构建溯源证明。
