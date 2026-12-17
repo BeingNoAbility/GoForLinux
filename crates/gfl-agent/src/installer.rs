@@ -974,7 +974,7 @@ mod tests {
         fs::create_dir_all(&d).unwrap();
         fs::write(d.join("size"), format!("{sectors}\n")).unwrap();
         fs::write(d.join("ro"), "0\n").unwrap();
-        fs::write(d.join("removable"), "0\n").unwrap();
+        fs::write(d.join("removable"), if usb { "1\n" } else { "0\n" }).unwrap();
         if usb {
             let fake_usb = sys_block.parent().unwrap().join("devices/pci0/usb1/target");
             fs::create_dir_all(&fake_usb).unwrap();
