@@ -585,7 +585,16 @@ EOCF
     if [ ! -s "$ESP_MNT/EFI/BOOT/bootuuid.cfg" ] && [ -n "$FALLBACK_BOOTUUID" ]; then
         cp -f "$FALLBACK_BOOTUUID" "$ESP_MNT/EFI/BOOT/bootuuid.cfg"
     fi
-    UBLUE_DER="$( { find "$WORK_MNT/ostree/deploy" -maxdepth 6 -path '*/etc/pki/akmods/certs/akmods-ublue.der' -type f 2>/dev/null || true; } | head -n 1 )"
+    UBLUE_DER=""
+    for cand in "$WORK_MNT"/ostree/deploy/*/deploy/*.0/etc/pki/akmods/certs/akmods-ublue.der; do
+        if [ -s "$cand" ]; then
+            UBLUE_DER="$cand"
+            break
+        fi
+    done
+    if [ -z "$UBLUE_DER" ]; then
+        UBLUE_DER="$( { find "$WORK_MNT/ostree/deploy" -maxdepth 10 -path '*/etc/pki/akmods/certs/akmods-ublue.der' -type f 2>/dev/null || true; } | head -n 1 )"
+    fi
     if [ -n "$UBLUE_DER" ] && [ -s "$UBLUE_DER" ]; then
         cp -f "$UBLUE_DER" "$ESP_MNT/EFI/BOOT/ublue-secureboot.der"
     fi
