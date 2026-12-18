@@ -85,7 +85,7 @@ export function EmergencyQrCheatSheetCard({
   const isArmed = !isLinuxToGo && safetyMode === "full_wipe_unattended";
 
   return (
-    <div className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+    <div className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3.5">
       <div className="space-y-1.5">
         <div className="text-xs font-medium text-fg-secondary">
           {t.flashExtras.oemQr.brandPickerLabel}
@@ -102,7 +102,7 @@ export function EmergencyQrCheatSheetCard({
               <RadioGroup.Item
                 key={brandId}
                 value={brandId}
-                className="gfl-touch-target h-7 px-2.5 rounded text-xs font-medium border transition cursor-pointer select-none bg-surface-well hover:bg-surface-hover border-border-subtle text-fg-muted hover:text-fg-primary data-[state=checked]:bg-emerald-500/20 data-[state=checked]:border-emerald-400/65 data-[state=checked]:text-emerald-200 data-[state=checked]:font-semibold"
+                className="gfl-touch-target h-7 px-2.5 rounded-md text-xs font-medium border transition cursor-pointer select-none bg-surface-well hover:bg-surface-hover border-border-subtle text-fg-muted hover:text-fg-primary data-[state=checked]:bg-accent-soft data-[state=checked]:border-accent-solid data-[state=checked]:text-accent-fg data-[state=checked]:font-semibold"
               >
                 {prof.pillLabel[uiLang]}
               </RadioGroup.Item>
@@ -113,7 +113,7 @@ export function EmergencyQrCheatSheetCard({
 
       <div className="flex flex-col @md:flex-row items-center @md:items-start gap-4">
         {cheatSheetQr && (
-          <div className="p-2 rounded-lg bg-white shrink-0 shadow-xs">
+          <div className="p-2 rounded-lg bg-white border border-border-subtle shrink-0 shadow-card">
             <svg
               viewBox={`0 0 ${cheatSheetQr.viewBoxSize} ${cheatSheetQr.viewBoxSize}`}
               width={168}
@@ -135,7 +135,7 @@ export function EmergencyQrCheatSheetCard({
         <div className="min-w-0 flex-1 space-y-2.5 w-full">
           <div>
             <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
-              <QrCode className="w-4 h-4 text-emerald-400 shrink-0" />
+              <QrCode className="w-4 h-4 text-accent-fg shrink-0" />
               <span>{t.flashExtras.cheatSheetTitle}</span>
             </div>
             <p className="text-xs text-fg-muted mt-0.5 leading-relaxed">
@@ -149,7 +149,7 @@ export function EmergencyQrCheatSheetCard({
                 {t.flashExtras.cheatSheetBootKeyLabel} ·{" "}
                 {t.flashExtras.oemQr.biosSetupKeyLabel}
               </div>
-              <div className="font-mono font-semibold text-emerald-300 truncate mt-0.5">
+              <div className="font-mono font-semibold text-accent-fg break-words mt-0.5">
                 {bootKeySummary}{" "}
                 <span className="text-fg-muted font-normal">
                   (BIOS: {resolvedOem.biosSetupKey})
@@ -210,7 +210,7 @@ export function EmergencyQrCheatSheetCard({
 
       {!isLinuxToGo && (
         <div className="rounded-md bg-surface-well border border-border-subtle px-3 py-2 text-xs text-fg-secondary leading-relaxed">
-          <span className="font-semibold text-emerald-300">
+          <span className="font-semibold text-accent-fg">
             {t.flashExtras.oemQr.vmdTipLabel}:{" "}
           </span>
           <span>{resolvedOem.vmdTip}</span>

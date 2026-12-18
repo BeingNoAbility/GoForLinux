@@ -23,8 +23,9 @@ pub use payload::*;
 pub use plan::*;
 pub use recipe::*;
 pub use validation::{
-    MAX_SSH_AUTHORIZED_KEYS, ValidationError, hash_password_sha512, is_safe_url, is_sha512_crypt,
-    is_valid_dotfiles_repo_url, is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone,
+    MAX_SSH_AUTHORIZED_KEYS, ValidationError, build_github_candidate_urls, hash_password_sha512,
+    is_github_accelerable_url, is_safe_url, is_sha512_crypt, is_valid_dotfiles_repo_url,
+    is_valid_github_mirror_url, is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone,
     validate_hostname, validate_username,
 };
 

@@ -1,6 +1,8 @@
 import { Suspense, lazy } from "react";
 import { PanelSystem } from "./components/PanelSystem";
 import { WorkbenchShell } from "./components/WorkbenchShell";
+import { GuidedShell } from "./components/guided/GuidedShell";
+import { WelcomeChoiceScreen } from "./components/guided/WelcomeChoiceScreen";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { LiveRegion } from "./components/ui/LiveRegion";
 import { PanelSkeleton } from "./components/ui/PanelSkeleton";
@@ -55,19 +57,28 @@ function ActiveWorkbenchPanel() {
 }
 
 function AppBoundary() {
-  const { t } = useEnvironment();
+  const { t, activeUiMode, setGuidedStep } = useEnvironment();
   const { setSection } = useIntentConfig();
 
   return (
     <ErrorBoundary
       title={t.studio.errorBoundaryTitle}
       reloadLabel={t.studio.errorBoundaryReload}
-      onReset={() => setSection("system")}
+      onReset={() => {
+        setSection("system");
+        setGuidedStep(0);
+      }}
     >
       <LiveRegion />
-      <WorkbenchShell>
-        <ActiveWorkbenchPanel />
-      </WorkbenchShell>
+      {activeUiMode === "welcome" ? (
+        <WelcomeChoiceScreen />
+      ) : activeUiMode === "guided" ? (
+        <GuidedShell />
+      ) : (
+        <WorkbenchShell>
+          <ActiveWorkbenchPanel />
+        </WorkbenchShell>
+      )}
     </ErrorBoundary>
   );
 }

@@ -72,15 +72,26 @@ pub struct ProvisionContext {
 }
 
 /// Use the speed-tested chain if present, else the catalog's regional order; always make
-/// sure the pool's official endpoint is the final fallback.
+/// sure the pool's official endpoint is the final fallback. When `use_mirrors == false`,
+/// strictly return ONLY the official upstream endpoint (zero third-party mirrors).
 fn chain(
     catalog: &RemoteCatalog,
     distro: &DistroSpec,
     pool_id: &str,
     tested: &[String],
     tags: &[String],
+    use_mirrors: bool,
 ) -> Result<Vec<String>, AdapterError> {
     let pool = catalog.pool(distro, pool_id)?;
+    if !use_mirrors {
+        if let Some(official) = pool.official() {
+            return Ok(vec![official.base_url.clone()]);
+        }
+        if let Some(first) = pool.mirrors.first() {
+            return Ok(vec![first.base_url.clone()]);
+        }
+        return Ok(Vec::new());
+    }
     let mut out: Vec<String> = if tested.is_empty() {
         pool.default_order(tags)
     } else {
@@ -110,10 +121,25 @@ impl ProvisionContext {
             &intent.localization.timezone,
         );
         let m = &intent.mirrors;
-        let pkg_mirrors = chain(catalog, distro, &distro.pools.pkg, &m.pkg, &tags)?;
-        let flathub_mirrors = chain(catalog, distro, &distro.pools.flathub, &m.flathub, &tags)?;
+        let use_mirrors = m.use_mirrors;
+        let pkg_mirrors = chain(
+            catalog,
+            distro,
+            &distro.pools.pkg,
+            &m.pkg,
+            &tags,
+            use_mirrors,
+        )?;
+        let flathub_mirrors = chain(
+            catalog,
+            distro,
+            &distro.pools.flathub,
+            &m.flathub,
+            &tags,
+            use_mirrors,
+        )?;
         let rpmfusion_mirrors = match &distro.pools.rpmfusion {
-            Some(p) => chain(catalog, distro, p, &m.rpmfusion, &tags)?,
+            Some(p) => chain(catalog, distro, p, &m.rpmfusion, &tags, use_mirrors)?,
             None => Vec::new(),
         };
         let software = catalog.resolve_software_for_distro(intent, distro)?;
@@ -239,7 +265,9 @@ impl ProvisionContext {
             auto_login: i.identity.auto_login,
             enable_ssh_server: i.identity.enable_ssh_server,
             ssh_authorized_keys: i.identity.ssh_authorized_keys.clone(),
-            dnf_override: !matches!(i.localization.region_profile, RegionProfile::Global),
+            use_mirrors: i.mirrors.use_mirrors,
+            dnf_override: i.mirrors.use_mirrors
+                && !matches!(i.localization.region_profile, RegionProfile::Global),
             pkg_mirrors: self.pkg_mirrors.clone(),
             rpmfusion_mirrors: self.rpmfusion_mirrors.clone(),
             flathub_mirrors: self.flathub_mirrors.clone(),

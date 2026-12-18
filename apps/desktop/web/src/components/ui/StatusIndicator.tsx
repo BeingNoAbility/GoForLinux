@@ -12,11 +12,11 @@ export interface StatusIndicatorProps {
 }
 
 const TONE_STYLE: Record<StatusTone, string> = {
-  success: "text-emerald-300",
-  warning: "text-amber-300",
-  danger: "text-rose-300",
-  info: "text-sky-300",
-  loading: "text-emerald-300",
+  success: "text-success-fg",
+  warning: "text-warning-fg",
+  danger: "text-danger-fg",
+  info: "text-info-fg",
+  loading: "text-accent-fg",
 };
 
 /**

@@ -8,6 +8,7 @@ import {
   ExternalLink,
   Gauge,
   HardDrive,
+  Info,
   Lock,
   RefreshCw,
   Rocket,
@@ -79,6 +80,7 @@ export function PanelFlash() {
     activeRecipeBanner,
     output,
     setOutput,
+    githubMirror,
     targetPcScope,
     setTargetPcScope,
     outputPath,
@@ -116,6 +118,11 @@ export function PanelFlash() {
     isoInspectError,
     inspectLocalIso,
     invalidateIsoInspection,
+    togoInspection,
+    inspectingToGo,
+    togoInspectError,
+    inspectLocalToGoImage,
+    invalidateToGoInspection,
     skipLocalChecksum,
     setSkipLocalChecksum,
   } = useDiagnostics();
@@ -149,6 +156,9 @@ export function PanelFlash() {
   >(null);
 
   const isToGo = output.mode === "linux_to_go";
+  const isVmSeed = output.mode === "vm_seed";
+  const supportsLiveEntry =
+    output.mode === "usb_uefi" || output.mode === "virtual_usb_image";
   const isPhysicalUsbMode =
     output.mode === "usb_uefi" || output.mode === "linux_to_go";
   const needsIso =
@@ -273,6 +283,7 @@ export function PanelFlash() {
     const picked = await gflApi.pickToGoImageFile();
     if (picked) {
       setOutput({ iso_source: { kind: "local", local_path: picked } });
+      await inspectLocalToGoImage(picked, false);
     }
   };
 
@@ -280,6 +291,12 @@ export function PanelFlash() {
     const p = output.iso_source.local_path?.trim();
     if (!p || isBusy) return;
     await inspectLocalIso(p, true);
+  };
+
+  const handleInspectToGoImage = async () => {
+    const p = output.iso_source.local_path?.trim();
+    if (!p || isBusy) return;
+    await inspectLocalToGoImage(p, true);
   };
 
   const handleBrowseDestination = async () => {
@@ -371,7 +388,7 @@ export function PanelFlash() {
       .slice()
       .reverse()
       .find((e) => e.phase === "checksum_verified")?.sha256 ??
-    (!isToGo ? isoInspection?.sha256 : null) ??
+    (isToGo ? togoInspection?.sha256 : isoInspection?.sha256) ??
     (isToGo ? currentToGoSpec?.sha256 : currentDistro?.iso.sha256) ??
     null;
 
@@ -385,6 +402,117 @@ export function PanelFlash() {
     t.flashExtras.stages.partition,
     t.flashExtras.stages.write,
   ];
+
+  const usbEraseConfirmModal = (
+    /* Physical USB / Portable SSD Erase Confirmation Modal (NEVER green confirm button!) */
+    <Modal
+      open={Boolean(usbEraseModalOpen && selectedUsbDisk)}
+      onClose={() => setUsbEraseModalOpen(false)}
+      labelledBy={usbEraseTitleId}
+      srTitle={
+        isToGo
+          ? t.flashExtras.linuxToGo.eraseModalTitle
+          : t.flashExtras.usbEraseModalTitle
+      }
+    >
+      {selectedUsbDisk && (
+        <div
+          className={`rounded-2xl bg-surface-elevated border p-5 space-y-4 shadow-elevated ${
+            isArmed || selectedUsbIsFixed
+              ? "border-danger-solid"
+              : "border-warning-border"
+          }`}
+        >
+          <div
+            className={`flex items-center gap-2 font-semibold text-[15px] ${
+              isArmed || selectedUsbIsFixed
+                ? "text-danger-fg"
+                : "text-warning-fg"
+            }`}
+          >
+            <Usb className="w-5 h-5 shrink-0" />
+            <h3 id={usbEraseTitleId}>
+              {isToGo
+                ? t.flashExtras.linuxToGo.eraseModalTitle
+                : t.flashExtras.usbEraseModalTitle}
+            </h3>
+          </div>
+
+          <div className="rounded-xl bg-surface-well border border-border-subtle p-3.5 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-fg-primary">
+                {selectedUsbDisk.model}
+              </span>
+              <span className="font-mono tabular-nums font-semibold text-warning-fg shrink-0">
+                {formatSize(selectedUsbDisk.size_bytes)}
+              </span>
+            </div>
+            {formatDiskVolumesSummary(selectedUsbDisk) && (
+              <div className="font-medium text-accent-fg">
+                {t.v05.flash.volumesPrefix}{" "}
+                {formatDiskVolumesSummary(selectedUsbDisk)}
+              </div>
+            )}
+            <div className="text-[11px] text-fg-muted font-mono">
+              {selectedUsbDisk.disk_id}
+              {selectedUsbDisk.serial
+                ? ` · SN:${selectedUsbDisk.serial}`
+                : ""}
+            </div>
+            <div className="pt-1.5 border-t border-border-subtle text-xs text-fg-secondary font-medium">
+              → {currentDistro?.name ?? distroId}
+              {isToGo ? ` (${t.v05.toGoBadge})` : ""}
+            </div>
+          </div>
+
+          <p className="text-xs text-fg-secondary leading-relaxed">
+            {isToGo
+              ? t.flashExtras.linuxToGo.eraseModalBody
+              : t.flashExtras.usbEraseModalBody}
+          </p>
+
+          {selectedUsbIsFixed && (
+            <div className="rounded-lg bg-danger-soft border border-danger-border p-3 flex items-start gap-2 text-xs text-danger-fg leading-relaxed">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{t.v05.flash.usbEraseWarningFixed}</span>
+            </div>
+          )}
+
+          {isArmed && (
+            <div className="rounded-lg bg-danger-soft border border-danger-border p-3 space-y-1 text-xs">
+              <div className="font-semibold text-danger-fg flex items-center gap-1.5">
+                <ShieldAlert className="w-4 h-4 shrink-0" />
+                <span>{t.v05.flash.usbEraseArmedExtraTitle}</span>
+              </div>
+              <p className="text-fg-secondary leading-relaxed pl-5">
+                {t.v05.flash.usbEraseArmedExtraBody}
+              </p>
+            </div>
+          )}
+
+          <div className="flex justify-end gap-2 pt-1">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setUsbEraseModalOpen(false)}
+            >
+              {t.step4.cancel}
+            </Button>
+            <Button
+              variant={isArmed || selectedUsbIsFixed ? "danger" : "warning"}
+              size="md"
+              onClick={() => {
+                setUsbEraseModalOpen(false);
+                void startBuild();
+              }}
+            >
+              {t.flashExtras.usbEraseConfirmBtn}
+            </Button>
+          </div>
+        </div>
+      )}
+    </Modal>
+  );
 
   // Web Recipe Studio delegates directly to Step 3 handoff panel
   if (!isTauri) {
@@ -422,10 +550,10 @@ export function PanelFlash() {
   if (buildResult && !building) {
     return (
       <div className="space-y-4">
-        <section className="rounded-xl bg-emerald-500/[0.08] border border-emerald-500/45 p-5 space-y-4">
+        <section className="rounded-2xl bg-success-soft border border-success-border p-5 space-y-4 shadow-card">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1">
-              <div className="flex items-center gap-2 text-base font-semibold text-emerald-300">
+              <div className="flex items-center gap-2 text-base font-semibold text-success-fg">
                 <CheckCircle2 className="w-5 h-5 shrink-0" />
                 <h1>{t.step4.doneTitle}</h1>
               </div>
@@ -434,12 +562,12 @@ export function PanelFlash() {
               </p>
             </div>
             {buildResult.mode === "linux_to_go" ? (
-              <span className="text-xs font-mono px-2.5 py-1 rounded bg-surface-2 text-emerald-300 border border-emerald-500/35 shrink-0">
+              <span className="text-xs font-mono px-2.5 py-1 rounded bg-surface-2 text-accent-fg border border-accent-border shrink-0">
                 Linux To Go · Btrfs zstd:1
               </span>
             ) : (
               buildResult.usb_layout && (
-                <span className="text-xs font-mono px-2.5 py-1 rounded bg-surface-2 text-emerald-300 border border-emerald-500/35 shrink-0">
+                <span className="text-xs font-mono px-2.5 py-1 rounded bg-surface-2 text-accent-fg border border-accent-border shrink-0">
                   {buildResult.usb_layout === "dual_esp_iso9660"
                     ? t.step4.layoutDualEsp
                     : t.step4.layoutSingleFat32}
@@ -451,9 +579,9 @@ export function PanelFlash() {
           {(buildResult.mode === "usb_uefi" ||
             buildResult.mode === "linux_to_go") &&
             hostFlashCaps.showWindowsFormatPopupWarning && (
-              <div className="rounded-lg bg-amber-500/[0.12] border border-amber-500/45 p-3.5 space-y-1">
-                <div className="flex items-start gap-2 text-xs font-semibold text-amber-200">
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="rounded-xl bg-warning-soft border border-warning-border p-3.5 space-y-1">
+                <div className="flex items-start gap-2 text-xs font-semibold text-warning-fg">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{t.flashExtras.antiFormatTitle}</span>
                 </div>
                 <p className="text-xs text-fg-primary leading-relaxed pl-6">
@@ -462,7 +590,7 @@ export function PanelFlash() {
               </div>
             )}
 
-          <div className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-2">
+          <div className="rounded-xl bg-surface-2 border border-border-subtle p-4 space-y-2">
             <h2 className="text-[13.5px] font-semibold text-fg-primary">
               {t.v05.flash.completionStepsTitle}
             </h2>
@@ -477,7 +605,7 @@ export function PanelFlash() {
               buildResult.mode === "linux_to_go" ||
               buildResult.mode === "ventoy_bundle") &&
               hostFlashCaps.showWindowsShiftRestartTip && (
-                <p className="text-xs text-emerald-200 leading-relaxed pt-1">
+                <p className="text-xs text-accent-fg leading-relaxed pt-1">
                   {t.flashExtras.shiftRestartTip}
                 </p>
               )}
@@ -537,7 +665,7 @@ export function PanelFlash() {
               </p>
             </div>
             {building && (
-              <span className="font-mono text-lg font-semibold tabular-nums text-emerald-300">
+              <span className="font-mono text-lg font-semibold tabular-nums text-accent-fg">
                 {monotonicPct}%
               </span>
             )}
@@ -550,23 +678,23 @@ export function PanelFlash() {
               return (
                 <div
                   key={label}
-                  className={`px-2.5 py-2 rounded-md border text-xs font-medium flex items-center justify-center gap-1.5 transition ${
+                  className={`px-2.5 py-2 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition ${
                     done
-                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                      ? "bg-accent-soft border-accent-border text-accent-fg"
                       : current
-                        ? "bg-surface-well border-emerald-400/70 text-fg-primary"
-                        : "bg-surface-well/60 border-border-subtle text-fg-muted"
+                        ? "bg-surface-well border-accent-solid text-fg-primary"
+                        : "bg-surface-well border-border-subtle text-fg-muted"
                   }`}
                 >
                   {done ? (
-                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <Check className="w-3.5 h-3.5 text-accent-fg shrink-0" />
                   ) : (
                     <span
                       aria-hidden="true"
                       className={`w-2 h-2 rounded-full shrink-0 ${
                         current
-                          ? "bg-emerald-400 animate-pulse motion-reduce:animate-none"
-                          : "bg-zinc-600"
+                          ? "bg-accent-solid animate-pulse motion-reduce:animate-none"
+                          : "bg-border-control"
                       }`}
                     />
                   )}
@@ -589,28 +717,30 @@ export function PanelFlash() {
               <div
                 className={`h-full transition-all duration-200 ${
                   buildError
-                    ? "bg-rose-500"
+                    ? "bg-danger-solid"
                     : isArmed
-                      ? "bg-rose-400"
-                      : "bg-emerald-400"
+                      ? "bg-danger-solid"
+                      : "bg-accent-solid"
                 }`}
                 style={{ width: `${Math.max(monotonicPct, 6)}%` }}
               />
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-mono text-fg-secondary truncate">
-                {progressInfo ? progressInfo.label : t.step4.building}
-              </span>
-              {progressInfo?.telemetry && building && (
-                <span className="font-mono tabular-nums px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 shrink-0">
-                  {progressInfo.telemetry}
+            {(building || progressInfo) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-mono text-fg-secondary truncate">
+                  {progressInfo ? progressInfo.label : t.step4.building}
                 </span>
-              )}
-            </div>
+                {progressInfo?.telemetry && building && (
+                  <span className="font-mono tabular-nums px-2 py-0.5 rounded bg-accent-soft border border-accent-border text-accent-fg shrink-0">
+                    {progressInfo.telemetry}
+                  </span>
+                )}
+              </div>
+            )}
 
             {building && isPhysicalUsbMode && activeStageIdx >= 3 && (
-              <div className="text-xs font-medium text-amber-300">
+              <div className="text-xs font-medium text-warning-fg">
                 {t.flashExtras.rawWriteLockHint}
               </div>
             )}
@@ -623,7 +753,7 @@ export function PanelFlash() {
           </div>
 
           {friendlyError && (
-            <div className="rounded-lg bg-rose-500/[0.09] border border-rose-500/45 p-4 space-y-2.5 text-xs">
+            <div className="rounded-xl bg-danger-soft border border-danger-border p-4 space-y-2.5 text-xs">
               <StatusIndicator
                 tone="danger"
                 size="md"
@@ -632,11 +762,26 @@ export function PanelFlash() {
               <p className="text-fg-primary leading-relaxed">
                 {friendlyError.suggestion}
               </p>
+              {isTauri && friendlyError.suggestGithubMirror && (
+                <div className="pt-0.5">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      clearBuildFeedback();
+                      jumpToField("account", "gfl-input-github-mirror");
+                    }}
+                    leftIcon={<Rocket className="w-3.5 h-3.5 text-accent-fg" />}
+                  >
+                    {t.flashExtras.linuxToGo.configureGithubMirrorBtn}
+                  </Button>
+                </div>
+              )}
               <Disclosure
                 title={t.v05.flash.progressTechnicalDetails}
                 className="bg-surface-well"
               >
-                <pre className="font-mono text-[11px] text-rose-200 whitespace-pre-wrap break-all">
+                <pre className="font-mono text-[11px] text-danger-fg whitespace-pre-wrap break-all">
                   {friendlyError.rawDetail}
                 </pre>
               </Disclosure>
@@ -684,7 +829,10 @@ export function PanelFlash() {
                 <Button
                   variant="secondary"
                   size="md"
-                  onClick={() => clearBuildFeedback()}
+                  onClick={() => {
+                    setUsbEraseModalOpen(false);
+                    clearBuildFeedback();
+                  }}
                   leftIcon={<ArrowLeft className="w-4 h-4" />}
                 >
                   {t.v05.flash.progressBackBtn}
@@ -705,6 +853,7 @@ export function PanelFlash() {
             )}
           </div>
         </section>
+        {usbEraseConfirmModal}
       </div>
     );
   }
@@ -797,10 +946,10 @@ export function PanelFlash() {
                 type="button"
                 disabled={isBusy}
                 onClick={() => jumpToField(iss.section, iss.domId)}
-                className={`gfl-touch-target px-2.5 py-1.5 rounded-md border text-xs inline-flex items-center gap-2 transition cursor-pointer ${
+                className={`gfl-touch-target px-2.5 py-1.5 rounded-lg border text-xs inline-flex items-center gap-2 transition cursor-pointer ${
                   iss.kind === "invalid"
-                    ? "bg-rose-500/[0.09] hover:bg-rose-500/15 border-rose-500/40 text-rose-200"
-                    : "bg-amber-500/[0.09] hover:bg-amber-500/15 border-amber-500/35 text-amber-200"
+                    ? "bg-danger-soft hover:opacity-90 border-danger-border text-danger-fg"
+                    : "bg-warning-soft hover:opacity-90 border-warning-border text-warning-fg"
                 }`}
               >
                 <span>{iss.message}</span>
@@ -824,16 +973,16 @@ export function PanelFlash() {
                 ),
               })
             }
-            className={`gfl-touch-target w-full text-left rounded-md p-3 border flex items-start gap-2.5 transition cursor-pointer select-none ${
+            className={`gfl-touch-target w-full text-left rounded-lg p-3 border flex items-start gap-2.5 transition cursor-pointer select-none ${
               output.bundle_offline_packages
-                ? "bg-emerald-500/[0.07] border-emerald-500/45"
+                ? "bg-accent-soft border-accent-border"
                 : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
             }`}
           >
             <span
               className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                 output.bundle_offline_packages
-                  ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                  ? "bg-accent-solid border-accent-solid text-accent-on"
                   : "bg-surface-2 border-border-control text-transparent"
               }`}
             >
@@ -842,7 +991,7 @@ export function PanelFlash() {
             <div className="space-y-1 min-w-0">
               <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-fg-primary leading-snug">
                 <span>{t.flashExtras.bundleOfflineTitle}</span>
-                <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
                   {t.flashExtras.bundleOfflineBadge}
                 </span>
               </div>
@@ -854,9 +1003,15 @@ export function PanelFlash() {
         )}
       </section>
 
-      {/* 2. Target PC Scope Toggle & Interactive Prep Checklist (Installer Modes Only) */}
-      {!isToGo && (
-        <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3">
+      {/* 2. Target PC Scope Toggle & Interactive Prep Checklist (Physical/Ventoy/Virtual USB Installer Modes Only) */}
+      {isVmSeed ? (
+        <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-3.5 flex items-start gap-2.5 text-xs text-fg-secondary leading-relaxed">
+          <Info className="w-4 h-4 text-accent-fg shrink-0 mt-0.5" />
+          <span>{t.flashExtras.vmSeedModeNote}</span>
+        </section>
+      ) : (
+        !isToGo && (
+        <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3">
           <div className="flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
             <span className="text-[13.5px] font-semibold text-fg-primary">
               {t.v05.flash.targetScopeTitle}
@@ -877,7 +1032,7 @@ export function PanelFlash() {
                     onClick={() => setTargetPcScope(scope)}
                     className={`gfl-touch-target px-3 h-8 rounded-md text-xs font-medium transition cursor-pointer select-none ${
                       active
-                        ? "bg-emerald-500 text-zinc-950 font-semibold"
+                        ? "bg-accent-solid text-accent-on font-semibold"
                         : "text-fg-muted hover:text-fg-primary"
                     }`}
                   >
@@ -898,8 +1053,8 @@ export function PanelFlash() {
             dualBootAdvisories.length > 0 && (
               <div className="space-y-2.5 pt-2 border-t border-border-subtle">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-amber-200 flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="text-xs font-semibold text-warning-fg flex items-center gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5" />
                     <span>{t.v05.flash.prepChecklistTitle}</span>
                   </span>
                   <Button
@@ -943,12 +1098,12 @@ export function PanelFlash() {
                     return (
                       <div
                         key={adv.code}
-                        className={`rounded-md p-3 border text-xs space-y-2 ${
+                        className={`rounded-lg p-3 border text-xs space-y-2 ${
                           isChecked
-                            ? "bg-surface-well border-emerald-500/35 opacity-80"
+                            ? "bg-surface-well border-accent-border opacity-80"
                             : isBlocker
-                              ? "bg-rose-500/[0.08] border-rose-500/40"
-                              : "bg-amber-500/[0.07] border-amber-500/35"
+                              ? "bg-danger-soft border-danger-border"
+                              : "bg-warning-soft border-warning-border"
                         }`}
                       >
                         <div className="flex flex-col @md:flex-row @md:items-center justify-between gap-2">
@@ -967,7 +1122,7 @@ export function PanelFlash() {
                             <span
                               className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                                 isChecked
-                                  ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                                  ? "bg-accent-solid border-accent-solid text-accent-on"
                                   : "bg-surface-2 border-border-control text-transparent"
                               }`}
                             >
@@ -1009,9 +1164,9 @@ export function PanelFlash() {
                         )}
 
                         {isVmd && (
-                          <div className="ml-6 rounded-md bg-surface-well border border-border-subtle p-3 space-y-2">
+                          <div className="ml-6 rounded-lg bg-surface-well border border-border-subtle p-3 space-y-2">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-amber-200">
+                              <span className="font-semibold text-warning-fg">
                                 {t.v05.flash.vmdGuideTitle}
                               </span>
                               <Button
@@ -1031,7 +1186,7 @@ export function PanelFlash() {
                                 }}
                                 leftIcon={
                                   vmdCopied ? (
-                                    <Check className="w-3 h-3 text-emerald-400" />
+                                    <Check className="w-3 h-3 text-success-fg" />
                                   ) : (
                                     <Copy className="w-3 h-3" />
                                   )
@@ -1055,7 +1210,7 @@ export function PanelFlash() {
                 </div>
 
                 {diskMgmtError && (
-                  <div className="text-xs text-rose-300 font-mono">
+                  <div className="text-xs text-danger-fg font-mono">
                     {diskMgmtError}
                   </div>
                 )}
@@ -1063,14 +1218,15 @@ export function PanelFlash() {
             )
           )}
         </section>
+        )
       )}
 
       {/* 3. Disk Safety Policy OR Linux To Go Engineering Overview */}
       {isToGo ? (
-        <section className="rounded-lg p-4 border bg-surface-2 border-emerald-500/45 space-y-3">
+        <section className="rounded-xl p-4 border bg-surface-2 border-accent-border shadow-card space-y-3">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+              <span className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
                 {t.flashExtras.linuxToGo.safetyBypassBadge}
               </span>
               <h2 className="text-[13.5px] font-semibold text-fg-primary">
@@ -1107,9 +1263,9 @@ export function PanelFlash() {
             ].map(({ icon: Icon, title, desc }) => (
               <div
                 key={title}
-                className="rounded-md bg-surface-well border border-border-subtle p-2.5 space-y-1"
+                className="rounded-lg bg-surface-well border border-border-subtle p-2.5 space-y-1"
               >
-                <div className="font-semibold text-emerald-300 flex items-center gap-1.5">
+                <div className="font-semibold text-accent-fg flex items-center gap-1.5">
                   <Icon className="w-3.5 h-3.5 shrink-0" />
                   <span>{title}</span>
                 </div>
@@ -1122,26 +1278,26 @@ export function PanelFlash() {
         </section>
       ) : (
         <section
-          className={`rounded-lg p-4 border transition space-y-3 ${
+          className={`rounded-xl p-4 border transition space-y-3 shadow-card ${
             isArmed
-              ? "gfl-armed-stripes border-rose-500/60"
-              : "bg-surface-2 border-emerald-500/35"
+              ? "gfl-armed-stripes border-danger-solid"
+              : "bg-surface-2 border-accent-border"
           }`}
         >
           <div className="flex flex-col @md:flex-row @md:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5 min-w-0">
               {isArmed ? (
-                <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <ShieldAlert className="w-4 h-4 text-danger-fg shrink-0 mt-0.5" />
               ) : (
-                <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <ShieldCheck className="w-4 h-4 text-accent-fg shrink-0 mt-0.5" />
               )}
               <div className="space-y-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span
                     className={`text-[10.5px] font-semibold px-1.5 py-0.5 rounded ${
                       isArmed
-                        ? "bg-danger-solid text-white"
-                        : "bg-emerald-500/15 text-emerald-300 border border-emerald-500/35"
+                        ? "bg-danger-solid text-danger-on"
+                        : "bg-accent-soft text-accent-fg border border-accent-border"
                     }`}
                   >
                     {isArmed
@@ -1184,27 +1340,29 @@ export function PanelFlash() {
             )}
           </div>
 
-          <div className="pt-2.5 border-t border-border-subtle">
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={includeLiveEntry}
-              disabled={isBusy}
-              onClick={() => setIncludeLiveEntry(!includeLiveEntry)}
-              className="gfl-touch-target inline-flex items-center gap-2 text-xs text-fg-secondary disabled:opacity-40 cursor-pointer select-none"
-            >
-              <span
-                className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
-                  includeLiveEntry
-                    ? "bg-emerald-500 border-emerald-500 text-zinc-950"
-                    : "bg-surface-well border-border-control text-transparent"
-                }`}
+          {supportsLiveEntry && (
+            <div className="pt-2.5 border-t border-border-subtle">
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={includeLiveEntry}
+                disabled={isBusy}
+                onClick={() => setIncludeLiveEntry(!includeLiveEntry)}
+                className="gfl-touch-target inline-flex items-center gap-2 text-xs text-fg-secondary disabled:opacity-40 cursor-pointer select-none"
               >
-                <Check className="w-3 h-3 stroke-[2.75]" />
-              </span>
-              <span>{t.step4.includeLive}</span>
-            </button>
-          </div>
+                <span
+                  className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                    includeLiveEntry
+                      ? "bg-accent-solid border-accent-solid text-accent-on"
+                      : "bg-surface-well border-border-control text-transparent"
+                  }`}
+                >
+                  <Check className="w-3 h-3 stroke-[2.75]" />
+                </span>
+                <span>{t.step4.includeLive}</span>
+              </button>
+            </div>
+          )}
         </section>
       )}
 
@@ -1221,7 +1379,11 @@ export function PanelFlash() {
           setOutput={setOutput}
           cachedImageEntry={cachedImageEntry}
           deleteCachedIsoFile={deleteCachedIsoFile}
-          localIsoPlaceholder={hostFlashCaps.localIsoPlaceholder}
+          localIsoPlaceholder={
+            isToGo
+              ? `${hostFlashCaps.localIsoPlaceholder} (.part00)`
+              : hostFlashCaps.localIsoPlaceholder
+          }
           handleBrowseToGoImage={handleBrowseToGoImage}
           handleBrowseIso={handleBrowseIso}
           handleInspectIso={handleInspectIso}
@@ -1229,9 +1391,19 @@ export function PanelFlash() {
           isoInspectError={isoInspectError}
           isoInspection={isoInspection}
           invalidateIsoInspection={invalidateIsoInspection}
+          handleInspectToGoImage={handleInspectToGoImage}
+          inspectingToGo={inspectingToGo}
+          togoInspectError={togoInspectError}
+          togoInspection={togoInspection}
+          invalidateToGoInspection={invalidateToGoInspection}
+          githubMirror={githubMirror}
+          onConfigureGithubMirror={() =>
+            jumpToField("account", "gfl-input-github-mirror")
+          }
           effectiveUsbLayout={effectiveUsbLayout}
           skipLocalChecksum={skipLocalChecksum}
           setSkipLocalChecksum={setSkipLocalChecksum}
+          uiLang={uiLang}
           t={t}
         />
 
@@ -1284,7 +1456,7 @@ export function PanelFlash() {
       </fieldset>
 
       {/* 5. Single Primary Launch Bar */}
-      <section className="rounded-lg bg-surface-well border border-border-control/70 p-4 flex flex-col @md:flex-row @md:items-center justify-between gap-3">
+      <section className="rounded-lg bg-surface-well border border-border-control p-4 flex flex-col @md:flex-row @md:items-center justify-between gap-3">
         <div className="min-w-0 space-y-0.5 text-xs">
           <div className="text-fg-secondary font-medium">{t.step4.idleHint}</div>
           {verifiedSha && (
@@ -1318,114 +1490,7 @@ export function PanelFlash() {
         </Button>
       </section>
 
-      {/* Physical USB / Portable SSD Erase Confirmation Modal (NEVER green confirm button!) */}
-      <Modal
-        open={Boolean(usbEraseModalOpen && selectedUsbDisk)}
-        onClose={() => setUsbEraseModalOpen(false)}
-        labelledBy={usbEraseTitleId}
-        srTitle={
-          isToGo
-            ? t.flashExtras.linuxToGo.eraseModalTitle
-            : t.flashExtras.usbEraseModalTitle
-        }
-      >
-        {selectedUsbDisk && (
-          <div
-            className={`rounded-xl bg-surface-elevated border p-5 space-y-4 shadow-2xl ${
-              isArmed || selectedUsbIsFixed
-                ? "border-rose-500/60"
-                : "border-amber-500/55"
-            }`}
-          >
-            <div
-              className={`flex items-center gap-2 font-semibold text-[15px] ${
-                isArmed || selectedUsbIsFixed
-                  ? "text-rose-300"
-                  : "text-amber-300"
-              }`}
-            >
-              <Usb className="w-5 h-5 shrink-0" />
-              <h3 id={usbEraseTitleId}>
-                {isToGo
-                  ? t.flashExtras.linuxToGo.eraseModalTitle
-                  : t.flashExtras.usbEraseModalTitle}
-              </h3>
-            </div>
-
-            <div className="rounded-lg bg-surface-well border border-border-subtle p-3.5 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-fg-primary">
-                  {selectedUsbDisk.model}
-                </span>
-                <span className="font-mono tabular-nums font-semibold text-amber-300 shrink-0">
-                  {formatSize(selectedUsbDisk.size_bytes)}
-                </span>
-              </div>
-              {formatDiskVolumesSummary(selectedUsbDisk) && (
-                <div className="font-medium text-emerald-300">
-                  {t.v05.flash.volumesPrefix}{" "}
-                  {formatDiskVolumesSummary(selectedUsbDisk)}
-                </div>
-              )}
-              <div className="text-[11px] text-fg-muted font-mono">
-                {selectedUsbDisk.disk_id}
-                {selectedUsbDisk.serial
-                  ? ` · SN:${selectedUsbDisk.serial}`
-                  : ""}
-              </div>
-              <div className="pt-1.5 border-t border-border-subtle text-xs text-fg-secondary font-medium">
-                → {currentDistro?.name ?? distroId}
-                {isToGo ? ` (${t.v05.toGoBadge})` : ""}
-              </div>
-            </div>
-
-            <p className="text-xs text-fg-secondary leading-relaxed">
-              {isToGo
-                ? t.flashExtras.linuxToGo.eraseModalBody
-                : t.flashExtras.usbEraseModalBody}
-            </p>
-
-            {selectedUsbIsFixed && (
-              <div className="rounded-md bg-rose-500/[0.1] border border-rose-500/45 p-3 flex items-start gap-2 text-xs text-rose-200 leading-relaxed">
-                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-                <span>{t.v05.flash.usbEraseWarningFixed}</span>
-              </div>
-            )}
-
-            {isArmed && (
-              <div className="rounded-md bg-rose-500/[0.12] border border-rose-500/55 p-3 space-y-1 text-xs">
-                <div className="font-semibold text-rose-200 flex items-center gap-1.5">
-                  <ShieldAlert className="w-4 h-4 text-rose-400 shrink-0" />
-                  <span>{t.v05.flash.usbEraseArmedExtraTitle}</span>
-                </div>
-                <p className="text-rose-100 leading-relaxed pl-5">
-                  {t.v05.flash.usbEraseArmedExtraBody}
-                </p>
-              </div>
-            )}
-
-            <div className="flex justify-end gap-2 pt-1">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setUsbEraseModalOpen(false)}
-              >
-                {t.step4.cancel}
-              </Button>
-              <Button
-                variant={isArmed || selectedUsbIsFixed ? "danger" : "warning"}
-                size="md"
-                onClick={() => {
-                  setUsbEraseModalOpen(false);
-                  void startBuild();
-                }}
-              >
-                {t.flashExtras.usbEraseConfirmBtn}
-              </Button>
-            </div>
-          </div>
-        )}
-      </Modal>
+      {usbEraseConfirmModal}
 
       {/* Double-Confirmation Modal for Full-Wipe Arming */}
       <Modal
@@ -1435,8 +1500,8 @@ export function PanelFlash() {
         srTitle={t.step4.wipeModalTitle}
         initialFocusRef={wipeInputRef}
       >
-        <div className="rounded-xl bg-surface-elevated border border-rose-500/55 p-5 space-y-3.5 shadow-2xl">
-          <div className="flex items-center gap-2 text-rose-300 font-semibold text-[15px]">
+        <div className="rounded-2xl bg-surface-elevated border border-danger-solid p-5 space-y-3.5 shadow-elevated">
+          <div className="flex items-center gap-2 text-danger-fg font-semibold text-[15px]">
             <AlertTriangle className="w-5 h-5 shrink-0" />
             <h3 id={wipeTitleId}>{t.step4.wipeModalTitle}</h3>
           </div>
@@ -1455,7 +1520,7 @@ export function PanelFlash() {
               }
             }}
             placeholder={t.step4.wipeConfirmPlaceholder}
-            className="font-mono text-xs border-rose-500/50"
+            className="font-mono text-xs border-danger-border"
           />
           <div className="flex justify-end gap-2 pt-1">
             <Button

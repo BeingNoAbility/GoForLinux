@@ -6,11 +6,15 @@ import {
 } from "../data/presetFlatpakSeeds";
 import { gflApi } from "../lib/ipc";
 import {
+  recommendConfigForPurpose,
+  type GuidedPurposeId,
+} from "../lib/guidedRecommendations";
+import {
   clearSavedPreferences,
   loadSavedPreferences,
   savePreferences,
 } from "../lib/preferences";
-import { validateRecipe } from "../lib/recipe";
+import { hasRecipeParamInLocation, validateRecipe } from "../lib/recipe";
 import {
   applyPresetMasterToggle,
   applySingleAppToggle,
@@ -146,8 +150,7 @@ function isAnyBusy(): boolean {
 function loadInitialSaved() {
   if (
     typeof window !== "undefined" &&
-    (window.location.hash.includes("r=") ||
-      window.location.search.includes("r="))
+    hasRecipeParamInLocation(window.location.hash, window.location.search)
   ) {
     return null;
   }
@@ -218,6 +221,8 @@ export interface IntentState {
 
   wifi: WifiConfig | null;
   proxy: ProxyConfig;
+  useMirrors: boolean;
+  githubMirror: string | null;
 
   experience: ExperienceConfig;
   gamingReadyTouchedManually: boolean;
@@ -226,6 +231,7 @@ export interface IntentState {
 
   software: SoftwareSelection;
   softwareAttribution: SoftwareAttribution;
+  softwareTouched: boolean;
   preservedAppsNotice: string[];
 
   output: OutputConfig;
@@ -246,6 +252,7 @@ export interface IntentState {
   clearPendingFocus: () => void;
   jumpToField: (section: WorkbenchSection, domId?: string) => void;
   setDistroId: (id: string) => void;
+  applyGuidedPurpose: (purpose: GuidedPurposeId) => void;
   setSafetyMode: (mode: SafetyMode) => void;
   setIncludeLiveEntry: (v: boolean) => void;
   setDisplayName: (name: string) => void;
@@ -261,6 +268,8 @@ export interface IntentState {
   dismissRegionPrunedNotice: () => void;
   setWifi: (w: WifiConfig | null) => void;
   setProxy: (patch: Partial<ProxyConfig>) => void;
+  setUseMirrors: (v: boolean) => void;
+  setGithubMirror: (v: string | null) => void;
   setExperience: (patch: Partial<ExperienceConfig>) => void;
   toggleGamingReadyExplicit: (next?: boolean) => void;
   setAllowPendingRecipeDotfiles: (allow: boolean) => void;
@@ -338,6 +347,8 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
   wifi: null,
   proxy: INITIAL_SAVED?.proxy ?? DEFAULT_PROXY,
+  useMirrors: INITIAL_SAVED?.useMirrors ?? true,
+  githubMirror: INITIAL_SAVED?.githubMirror ?? null,
 
   experience: INITIAL_SAVED?.experience
     ? {
@@ -358,6 +369,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
   software: INITIAL_SW.software,
   softwareAttribution: INITIAL_SW.attribution,
+  softwareTouched: Boolean(INITIAL_SAVED?.software),
   preservedAppsNotice: [],
 
   output: {
@@ -415,6 +427,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     useHardwareStore.getState().clearMirrorsAndSpeedtest();
     useHardwareStore.getState().invalidateIsoInspection();
+    useHardwareStore.getState().invalidateToGoInspection();
     if (distroChanged) {
       useHardwareStore.getState().setSkipLocalChecksum(false);
     }
@@ -451,7 +464,94 @@ export const useIntentStore = create<IntentState>((set, get) => ({
         prev.localization.region_profile,
         prev.localization.timezone,
         prev.proxy,
+        prev.useMirrors,
       );
+  },
+
+  applyGuidedPurpose: (purpose) => {
+    if (isAnyBusy()) return;
+    const prev = get();
+    const env = useEnvStore.getState();
+    env.setGuidedPurpose(purpose);
+
+    if (purpose === "custom") {
+      return;
+    }
+
+    const rec = recommendConfigForPurpose(purpose, {
+      region: prev.localization.region_profile,
+      hostPreflight: env.hostPreflight,
+      catalog: env.catalog,
+      currentDistroId: prev.distroId,
+    });
+
+    if (rec.distroId !== prev.distroId) {
+      get().setDistroId(rec.distroId);
+    }
+
+    const afterDistro = get();
+    // Preserve any apps the user explicitly hand-picked while swapping preset recommendations.
+    const manualCurated = afterDistro.software.curated_ids.filter((id) =>
+      afterDistro.softwareAttribution.curatedSources[id]?.includes("manual"),
+    );
+    const manualFlatpaks = afterDistro.software.flatpak_ids.filter((id) =>
+      afterDistro.softwareAttribution.flatpakSources[id]?.includes("manual"),
+    );
+
+    const materialized = materializeSoftwareSelection(
+      {
+        preset_ids: rec.presetIds,
+        curated_ids: Array.from(
+          new Set([...rec.extraCuratedIds, ...manualCurated]),
+        ),
+        flatpak_ids: manualFlatpaks,
+      },
+      Boolean(rec.experiencePatch.gaming_ready),
+      afterDistro.localization.region_profile,
+      env.catalog,
+    );
+
+    const curatedSources = { ...materialized.attribution.curatedSources };
+    const flatpakSources = { ...materialized.attribution.flatpakSources };
+    const manualCuratedSet = new Set(manualCurated);
+    for (const extraId of rec.extraCuratedIds) {
+      if (!manualCuratedSet.has(extraId)) {
+        const cur = curatedSources[extraId] ?? [];
+        const withoutManual = cur.filter((s) => s !== "manual");
+        const guidedTag = `guided:${purpose}`;
+        curatedSources[extraId] = withoutManual.includes(guidedTag)
+          ? withoutManual
+          : [...withoutManual, guidedTag];
+      }
+    }
+    for (const cid of manualCurated) {
+      if (materialized.software.curated_ids.includes(cid)) {
+        const cur = curatedSources[cid] ?? [];
+        if (!cur.includes("manual")) {
+          curatedSources[cid] = [...cur, "manual"];
+        }
+      }
+    }
+    for (const fid of manualFlatpaks) {
+      if (materialized.software.flatpak_ids.includes(fid)) {
+        const cur = flatpakSources[fid] ?? [];
+        if (!cur.includes("manual")) {
+          flatpakSources[fid] = [...cur, "manual"];
+        }
+      }
+    }
+
+    set({
+      experience: {
+        ...afterDistro.experience,
+        ...rec.experiencePatch,
+        gaming_ready: materialized.gamingReady,
+      },
+      gamingReadyTouchedManually: Boolean(rec.experiencePatch.gaming_ready),
+      software: materialized.software,
+      softwareAttribution: { curatedSources, flatpakSources },
+      preservedAppsNotice: [],
+    });
   },
 
   setSafetyMode: (safetyMode) => {
@@ -540,13 +640,31 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     if (patch.keyboard_variant !== undefined) {
       delete nextErrors["localization.keyboard_variant"];
     }
+    const nextLoc = { ...prev.localization, ...patch };
     set({
-      localization: { ...prev.localization, ...patch },
+      localization: nextLoc,
       localeTouched: patch.locale !== undefined ? true : prev.localeTouched,
       regionTouched:
         patch.region_profile !== undefined ? true : prev.regionTouched,
       backendErrors: nextErrors,
     });
+    if (
+      patch.timezone !== undefined &&
+      patch.timezone !== prev.localization.timezone &&
+      nextLoc.region_profile === "global" &&
+      prev.useMirrors
+    ) {
+      useHardwareStore.getState().clearMirrorsAndSpeedtest();
+      void useHardwareStore
+        .getState()
+        .runSpeedtestFor(
+          prev.distroId,
+          nextLoc.region_profile,
+          nextLoc.timezone,
+          prev.proxy,
+          true,
+        );
+    }
   },
 
   switchRegion: (region) => {
@@ -586,7 +704,13 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     void useHardwareStore
       .getState()
-      .runSpeedtestFor(prev.distroId, region, prev.localization.timezone, prev.proxy);
+      .runSpeedtestFor(
+        prev.distroId,
+        region,
+        prev.localization.timezone,
+        prev.proxy,
+        prev.useMirrors,
+      );
   },
 
   dismissRegionPrunedNotice: () => set({ regionPrunedNotice: [] }),
@@ -607,6 +731,34 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     delete nextErrors["network.proxy"];
     delete nextErrors["network.proxy.no_proxy"];
     set({ proxy: { ...prev.proxy, ...patch }, backendErrors: nextErrors });
+  },
+
+  setUseMirrors: (useMirrors) => {
+    if (isAnyBusy()) return;
+    const prev = get();
+    set({ useMirrors });
+    if (!useMirrors) {
+      useHardwareStore.getState().clearMirrorsAndSpeedtest();
+    } else {
+      void useHardwareStore
+        .getState()
+        .runSpeedtestFor(
+          prev.distroId,
+          prev.localization.region_profile,
+          prev.localization.timezone,
+          prev.proxy,
+          true,
+        );
+    }
+  },
+
+  setGithubMirror: (raw) => {
+    if (isAnyBusy()) return;
+    const prev = get();
+    const nextErrors = { ...prev.backendErrors };
+    delete nextErrors["network.github_mirror"];
+    const next = raw && raw.trim().length > 0 ? raw : null;
+    set({ githubMirror: next, backendErrors: nextErrors });
   },
 
   setExperience: (patch) => {
@@ -687,6 +839,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     set({
       software: res.software,
       softwareAttribution: res.attribution,
+      softwareTouched: true,
       experience:
         res.gamingReady !== prev.experience.gaming_ready
           ? { ...prev.experience, gaming_ready: res.gamingReady }
@@ -710,6 +863,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     set({
       software: res.software,
       softwareAttribution: res.attribution,
+      softwareTouched: true,
       preservedAppsNotice: [],
     });
   },
@@ -731,6 +885,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     set({
       software: res.software,
       softwareAttribution: res.attribution,
+      softwareTouched: true,
       preservedAppsNotice: [],
     });
   },
@@ -740,6 +895,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     set((prev) => ({
       software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
       softwareAttribution: { curatedSources: {}, flatpakSources: {} },
+      softwareTouched: true,
       preservedAppsNotice: [],
       experience: prev.gamingReadyTouchedManually
         ? prev.experience
@@ -762,11 +918,14 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       patch.iso_source === undefined &&
       prev.output.iso_source.kind === "local"
     ) {
-      const lp = (prev.output.iso_source.local_path ?? "").trim().toLowerCase();
+      const lp = (prev.output.iso_source.local_path ?? "")
+        .trim()
+        .toLowerCase()
+        .replace(/\.part[0-9]+$/, "");
       if (
         (patch.mode === "linux_to_go" && lp.endsWith(".iso")) ||
         (prev.output.mode === "linux_to_go" &&
-          (lp.endsWith(".zst") || lp.endsWith(".raw")))
+          (lp.endsWith(".zst") || lp.endsWith(".raw") || lp.endsWith(".img")))
       ) {
         nextIsoSource = { kind: "download", local_path: null };
       }
@@ -891,6 +1050,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     useHardwareStore.getState().clearMirrorsAndSpeedtest();
     useHardwareStore.getState().invalidateIsoInspection();
+    useHardwareStore.getState().invalidateToGoInspection();
     if (distroChanged) {
       useHardwareStore.getState().setSkipLocalChecksum(false);
     }
@@ -911,6 +1071,8 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       gaming_ready: materialized.gamingReady,
     };
     delete safeExp.dotfiles_repo;
+
+    useEnvStore.getState().setGuidedPurpose(null);
 
     set({
       distroTouched: true,
@@ -943,6 +1105,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       gamingReadyTouchedManually: recipe.experience.gaming_ready,
       software: materialized.software,
       softwareAttribution: materialized.attribution,
+      softwareTouched: true,
       preservedAppsNotice: [],
       regionPrunedNotice: [],
       activeRecipeBanner: buildRecipeBanner(
@@ -965,6 +1128,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
         recipe.region_profile,
         prev.localization.timezone,
         prev.proxy,
+        prev.useMirrors,
       );
   },
 
@@ -1032,8 +1196,23 @@ export const useIntentStore = create<IntentState>((set, get) => ({
           https_url: s.proxy.https_url?.trim() || null,
           no_proxy: s.proxy.no_proxy.trim() || "localhost,127.0.0.1,::1",
         },
+        ...(s.githubMirror?.trim()
+          ? {
+              github_mirror: s.githubMirror.trim().includes("{url}")
+                ? s.githubMirror.trim()
+                : s.githubMirror.trim().replace(/\/+$/, ""),
+            }
+          : {}),
       },
-      mirrors,
+      mirrors: s.useMirrors
+        ? { ...mirrors, use_mirrors: true }
+        : {
+            iso: [],
+            pkg: [],
+            rpmfusion: [],
+            flathub: [],
+            use_mirrors: false,
+          },
       experience: normalizedExperience,
       software: {
         preset_ids: [],
@@ -1093,11 +1272,24 @@ export const useIntentStore = create<IntentState>((set, get) => ({
   resetSavedPreferences: () => {
     if (isAnyBusy()) return;
     clearSavedPreferences();
-    const { catalog, hostInfo } = useEnvStore.getState();
+    const env = useEnvStore.getState();
+    const { catalog, hostInfo } = env;
+    // Immediately preserve user's language, theme, and UI mode across preference reset.
+    savePreferences({
+      uiLang: env.uiLang,
+      theme: env.themePreference,
+      uiMode: env.uiModePreference ?? undefined,
+    });
+    useEnvStore.setState({ guidedStep: 0, guidedPurpose: null });
     const nextRegion = hostInfo?.region_profile ?? "global";
     const nextTz = hostInfo?.timezone ?? "America/Los_Angeles";
     const freshSw = materializeSoftwareSelection(
-      { preset_ids: ["everyday"], curated_ids: [], flatpak_ids: [] },
+      {
+        preset_ids:
+          nextRegion === "cn" ? ["everyday", "cn_daily"] : ["everyday"],
+        curated_ids: [],
+        flatpak_ids: [],
+      },
       false,
       nextRegion,
       catalog,
@@ -1134,6 +1326,8 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       localeTouched: false,
       wifi: null,
       proxy: DEFAULT_PROXY,
+      useMirrors: true,
+      githubMirror: null,
       experience: {
         ime_preset: defaultImeForRegion(nextRegion),
         cjk_font_tuning: nextRegion !== "global",
@@ -1147,6 +1341,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       allowPendingRecipeDotfiles: false,
       software: freshSw.software,
       softwareAttribution: freshSw.attribution,
+      softwareTouched: false,
       activeRecipeBanner: null,
       preservedAppsNotice: [],
       regionPrunedNotice: [],
@@ -1157,7 +1352,13 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     void useHardwareStore
       .getState()
-      .runSpeedtestFor("ubuntu-26.04-lts-desktop", nextRegion, nextTz, DEFAULT_PROXY);
+      .runSpeedtestFor(
+        "ubuntu-26.04-lts-desktop",
+        nextRegion,
+        nextTz,
+        DEFAULT_PROXY,
+        true,
+      );
   },
 }));
 
@@ -1177,6 +1378,8 @@ export function schedulePreferencesPersistence(): void {
     const s = useIntentStore.getState();
     savePreferences({
       uiLang: env.uiLang,
+      theme: env.themePreference,
+      uiMode: env.uiModePreference ?? undefined,
       distroId: s.distroId,
       includeLiveEntry: s.includeLiveEntry,
       bundleOfflinePackages: Boolean(s.output.bundle_offline_packages),
@@ -1190,6 +1393,8 @@ export function schedulePreferencesPersistence(): void {
       experience: s.experience,
       software: s.software,
       proxy: s.proxy,
+      useMirrors: s.useMirrors,
+      githubMirror: s.githubMirror,
     });
   }, 300);
 }

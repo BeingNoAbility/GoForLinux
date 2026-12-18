@@ -61,6 +61,8 @@ pub struct InitIntentParams<'a> {
     pub locale: Option<&'a str>,
     pub timezone: Option<&'a str>,
     pub keyboard: Option<&'a str>,
+    pub use_mirrors: bool,
+    pub github_mirror: Option<&'a str>,
 }
 
 /// Build a validated [`UserIntent`] applying ALL explicit overrides BEFORE running `validate()`
@@ -167,6 +169,18 @@ pub fn build_initialized_intent(
     if let Some(kb) = params.keyboard.map(str::trim).filter(|s| !s.is_empty()) {
         intent.localization.keyboard_layout = kb.to_string();
     }
+    intent.mirrors.use_mirrors = params.use_mirrors;
+    if let Some(gm) = params
+        .github_mirror
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        intent.network.github_mirror = Some(if gm.contains("{url}") {
+            gm.to_string()
+        } else {
+            gm.trim_end_matches('/').to_string()
+        });
+    }
 
     if let Err(errs) = intent.validate() {
         return Err(EngineError::Validation(
@@ -260,6 +274,8 @@ mod tests {
                 locale: Some("zh_CN.UTF-8"),
                 timezone: Some("Asia/Shanghai"),
                 keyboard: Some("us"),
+                use_mirrors: true,
+                github_mirror: None,
             },
         )
         .unwrap();

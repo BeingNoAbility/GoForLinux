@@ -553,10 +553,64 @@ pub struct ParsedDeltaSuperblock {
     pub fallbacks: Vec<DeltaFallbackObject>,
 }
 
+/// Determine byte order of integer size fields inside a static-delta superblock, matching
+/// upstream `libostree` (`ostree_static_delta_superblock_get_endianness()`):
+/// 1. Check `ostree.endianness` (`y`) in `fields[0]` metadata (`b'l'` = LE, `b'B'` = BE).
+/// 2. Fall back to inspecting `parts[0]`'s `u32` version field (always small, e.g. `0..=255`).
+/// 3. Default to little-endian (matching x86_64/arm64 Flathub builders).
+fn detect_superblock_big_endian(meta_bytes: &[u8], parts_raw: &[&[u8]]) -> Result<bool, String> {
+    if !meta_bytes.is_empty() {
+        let meta = parse_asv(meta_bytes)?;
+        if let Some(&(val, ty)) = meta.get("ostree.endianness")
+            && ty == "y"
+            && val.len() == 1
+        {
+            return match val[0] {
+                b'B' => Ok(true),
+                b'l' => Ok(false),
+                other => Err(format!(
+                    "unsupported ostree.endianness byte `{other:#x}` in delta superblock"
+                )),
+            };
+        }
+    }
+    if let Some(first_part) = parts_raw.first() {
+        let pf = split_tuple(
+            first_part,
+            &[
+                FieldSpec::U32,
+                FieldSpec::VAR_1,
+                FieldSpec::U64,
+                FieldSpec::U64,
+                FieldSpec::VAR_1,
+            ],
+        )?;
+        let raw_ver: [u8; 4] = pf[0].try_into().unwrap();
+        let le_ver = u32::from_le_bytes(raw_ver);
+        let be_ver = u32::from_be_bytes(raw_ver);
+        if be_ver > 0 && be_ver <= 255 && le_ver > 255 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[inline]
+fn decode_u64_endian(bytes: &[u8], big_endian: bool) -> u64 {
+    let arr: [u8; 8] = bytes.try_into().unwrap();
+    if big_endian {
+        u64::from_be_bytes(arr)
+    } else {
+        u64::from_le_bytes(arr)
+    }
+}
+
 /// Parse `deltas/<d0>/<d1>/superblock` (`OSTREE_STATIC_DELTA_SUPERBLOCK_FORMAT` =
 /// `(a{sv}tayayayaya(uayttay)a(yaytt))`).
 ///
-/// Integer sizes inside OSTree static delta superblocks are stored in network (big-endian) order.
+/// Per upstream `libostree`, only the top-level `timestamp` (`fields[1]`) is fixed big-endian;
+/// size integers inside `parts` (`a(uayttay)`) and `fallbacks` (`a(yaytt)`) follow the
+/// `ostree.endianness` byte (`'l'` little-endian on x86_64 Flathub, `'B'` big-endian).
 pub fn parse_delta_superblock(buf: &[u8]) -> Result<ParsedDeltaSuperblock, String> {
     let fields = split_tuple(
         buf,
@@ -587,8 +641,11 @@ pub fn parse_delta_superblock(buf: &[u8]) -> Result<ParsedDeltaSuperblock, Strin
     let from_csum = fields[2].to_vec();
     let commit_bytes = fields[4].to_vec();
 
-    let mut parts = Vec::new();
-    for (idx, pbuf) in split_var_array(fields[6], 8)?.into_iter().enumerate() {
+    let parts_raw = split_var_array(fields[6], 8)?;
+    let big_endian = detect_superblock_big_endian(fields[0], &parts_raw)?;
+
+    let mut parts = Vec::with_capacity(parts_raw.len());
+    for (idx, pbuf) in parts_raw.into_iter().enumerate() {
         let pf = split_tuple(
             pbuf,
             &[
@@ -602,8 +659,8 @@ pub fn parse_delta_superblock(buf: &[u8]) -> Result<ParsedDeltaSuperblock, Strin
         if pf[1].len() != 32 {
             return Err(format!("delta part {idx} checksum is not 32 bytes"));
         }
-        let csize = u64::from_be_bytes(pf[2].try_into().unwrap());
-        let usize_bytes = u64::from_be_bytes(pf[3].try_into().unwrap());
+        let csize = decode_u64_endian(pf[2], big_endian);
+        let usize_bytes = decode_u64_endian(pf[3], big_endian);
         parts.push(DeltaPartSpec {
             index: idx,
             sha256: hex::encode(pf[1]),
@@ -627,7 +684,7 @@ pub fn parse_delta_superblock(buf: &[u8]) -> Result<ParsedDeltaSuperblock, Strin
             return Err(format!("delta fallback {idx} checksum is not 32 bytes"));
         }
         let obj_type = ff[0][0];
-        let csize = u64::from_be_bytes(ff[2].try_into().unwrap());
+        let csize = decode_u64_endian(ff[2], big_endian);
         let fb = DeltaFallbackObject {
             obj_type,
             sha256: hex::encode(ff[1]),
@@ -820,5 +877,82 @@ mod tests {
         assert!(!vlc.has_extra_data);
         let chrome = &parsed["app/com.google.Chrome/x86_64/stable"];
         assert!(chrome.has_extra_data);
+    }
+
+    #[test]
+    fn parse_delta_superblock_respects_ostree_endianness_little_and_big() {
+        use super::test_helpers::{gv_str, gv_tuple, gv_var_array, gv_variant};
+
+        let make_sb = |endian_opt: Option<u8>, big_endian: bool, part_csize: u64, fb_csize: u64| {
+            let meta = if let Some(eb) = endian_opt {
+                let k = gv_str("ostree.endianness");
+                let v = gv_variant(&[eb], "y");
+                let kv = gv_tuple(&[(&k, FieldSpec::VAR_1), (&v, FieldSpec::VAR_8)]);
+                gv_var_array(&[kv], 8)
+            } else {
+                Vec::new()
+            };
+            let ver = if big_endian {
+                0u32.to_be_bytes()
+            } else {
+                0u32.to_le_bytes()
+            };
+            let enc_u64 = |v: u64| {
+                if big_endian {
+                    v.to_be_bytes()
+                } else {
+                    v.to_le_bytes()
+                }
+            };
+            let p_c = enc_u64(part_csize);
+            let p_u = enc_u64(part_csize * 3);
+            let p0 = gv_tuple(&[
+                (&ver, FieldSpec::U32),
+                (&[0xAAu8; 32], FieldSpec::VAR_1),
+                (&p_c, FieldSpec::U64),
+                (&p_u, FieldSpec::U64),
+                (b"ops", FieldSpec::VAR_1),
+            ]);
+            let parts = gv_var_array(&[p0], 8);
+            let fb_c = enc_u64(fb_csize);
+            let fb_u = enc_u64(fb_csize * 2);
+            let fb0 = gv_tuple(&[
+                (&[1u8], FieldSpec::BYTE),
+                (&[0xBBu8; 32], FieldSpec::VAR_1),
+                (&fb_c, FieldSpec::U64),
+                (&fb_u, FieldSpec::U64),
+            ]);
+            let fbs = gv_var_array(&[fb0], 8);
+            gv_tuple(&[
+                (&meta, FieldSpec::VAR_8),
+                (&0x6553_f100u64.to_be_bytes(), FieldSpec::U64),
+                (&[], FieldSpec::VAR_1),
+                (&[0xCCu8; 32], FieldSpec::VAR_1),
+                (b"COMMIT", FieldSpec::VAR_1),
+                (&[], FieldSpec::VAR_1),
+                (&parts, FieldSpec::VAR_8),
+                (&fbs, FieldSpec::VAR_8),
+            ])
+        };
+
+        // Real Flathub x86_64 VLC part[0] size (8,147,805 bytes) stored little-endian (`'l'`).
+        // Previously `from_be_bytes` decoded this as 6,724,855,008,036,126,720 (~6.26 billion GiB).
+        let sb_le = make_sb(Some(b'l'), false, 8_147_805, 1_234_567);
+        let parsed_le = parse_delta_superblock(&sb_le).unwrap();
+        assert_eq!(parsed_le.parts[0].compressed_bytes, 8_147_805);
+        assert_eq!(parsed_le.parts[0].uncompressed_bytes, 8_147_805 * 3);
+        assert_eq!(parsed_le.fallbacks[0].compressed_bytes, 1_234_567);
+
+        // Explicit big-endian (`'B'`) superblock.
+        let sb_be = make_sb(Some(b'B'), true, 4_096_000, 512_000);
+        let parsed_be = parse_delta_superblock(&sb_be).unwrap();
+        assert_eq!(parsed_be.parts[0].compressed_bytes, 4_096_000);
+        assert_eq!(parsed_be.fallbacks[0].compressed_bytes, 512_000);
+
+        // Missing `ostree.endianness` with version 0 defaults to little-endian.
+        let sb_default_le = make_sb(None, false, 8_147_805, 65_536);
+        let parsed_def = parse_delta_superblock(&sb_default_le).unwrap();
+        assert_eq!(parsed_def.parts[0].compressed_bytes, 8_147_805);
+        assert_eq!(parsed_def.fallbacks[0].compressed_bytes, 65_536);
     }
 }

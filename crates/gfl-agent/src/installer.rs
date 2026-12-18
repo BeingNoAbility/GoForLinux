@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use crate::storage_guard::{
     StorageGuardConfig, apply_fedora_kickstart, discover_qualifying_internal_disks,
 };
-use crate::sys::{command_exists, join_root, write_file_mode};
+use crate::sys::{
+    command_exists, find_mounted_subdir_with_file, find_mounted_ventoy_cache_dir,
+    find_ventoy_data_block_device, is_valid_offline_cache_dir, join_root, write_file_mode,
+};
 
 /// Conflicting Kickstart top-level directives stripped from upstream `interactive-defaults.ks`
 /// because GoForLinux emits authoritative user-chosen replacements.
@@ -63,7 +66,10 @@ const CACHE_DIR_CANDIDATES: &[&str] = &[
     "/run/install/source/gfl/cache",
     "/cdrom/gfl/cache",
     "/isodevice/gfl/cache",
+    "/mnt/ventoy/gfl/cache",
 ];
+
+const VENTOY_CACHE_STAGE_MP: &str = "/run/gfl-ventoy-cache-src";
 
 const LIVE_DM_MODULES: &[&str] = &[
     "raid0",
@@ -159,6 +165,7 @@ pub struct LiveBootOptions {
 #[derive(Debug, Clone)]
 pub struct StagePayloadOptions {
     pub from_dir: Option<PathBuf>,
+    pub ventoy_subdir: Option<String>,
     pub target_root: PathBuf,
     pub cdrom_dir: PathBuf,
     pub by_label_dir: PathBuf,
@@ -807,11 +814,17 @@ pub fn run_cache_mount(
     }
 
     if !mounted {
-        for cand in CACHE_DIR_CANDIDATES {
-            let p = Path::new(cand);
+        let mut dir_candidates: Vec<PathBuf> =
+            CACHE_DIR_CANDIDATES.iter().map(PathBuf::from).collect();
+        if let Some(ventoy_dir) = find_mounted_ventoy_cache_dir(Path::new("/proc/mounts"))
+            && !dir_candidates.contains(&ventoy_dir)
+        {
+            dir_candidates.push(ventoy_dir);
+        }
+        for p in dir_candidates {
             if p.is_dir()
                 && Command::new("mount")
-                    .args(["--bind", cand, &target_mp.to_string_lossy()])
+                    .args(["--bind", &p.to_string_lossy(), &target_mp.to_string_lossy()])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status()
@@ -826,8 +839,56 @@ pub fn run_cache_mount(
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
+                mounted = true;
                 break;
             }
+        }
+    }
+
+    if !mounted && let Some(vdev) = find_ventoy_data_block_device(by_label_dir) {
+        let stage_mp = PathBuf::from(VENTOY_CACHE_STAGE_MP);
+        let _ = ensure_dir_0755(&stage_mp);
+        let ok = Command::new("mount")
+            .args([
+                "-o",
+                "ro,nosuid,nodev,noexec",
+                &vdev.to_string_lossy(),
+                &stage_mp.to_string_lossy(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let sub = stage_mp.join("gfl/cache");
+        if ok && is_valid_offline_cache_dir(&sub) {
+            if Command::new("mount")
+                .args([
+                    "--bind",
+                    &sub.to_string_lossy(),
+                    &target_mp.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let _ = Command::new("mount")
+                    .args([
+                        "-o",
+                        "remount,bind,ro,nosuid,nodev,noexec",
+                        &target_mp.to_string_lossy(),
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        } else if ok {
+            let _ = Command::new("umount")
+                .arg(&stage_mp)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = fs::remove_dir(&stage_mp);
         }
     }
     Ok(())
@@ -843,6 +904,15 @@ pub fn run_cache_umount(sysroot: Option<&Path>, target: Option<&Path>) -> Result
         .stderr(Stdio::null())
         .status();
     let _ = fs::remove_dir(&target_mp);
+    let stage_mp = PathBuf::from(VENTOY_CACHE_STAGE_MP);
+    if stage_mp.is_dir() {
+        let _ = Command::new("umount")
+            .arg(&stage_mp)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_dir(&stage_mp);
+    }
     Ok(())
 }
 
@@ -872,7 +942,64 @@ fn validate_dest_abs(dest: &str) -> Result<(), String> {
 pub fn run_stage_payload(opts: &StagePayloadOptions) -> Result<(), String> {
     let mut _guard: Option<TempMountGuard> = None;
 
-    let src_dir: PathBuf = if let Some(ref d) = opts.from_dir {
+    let src_dir: PathBuf = if let Some(ref d) = opts.from_dir
+        && d.join("manifest.json").is_file()
+    {
+        d.clone()
+    } else if let Some(ref vsub) = opts.ventoy_subdir {
+        let clean = vsub.trim_start_matches('/');
+        if clean.is_empty()
+            || clean.contains("..")
+            || clean.contains('\\')
+            || Path::new(clean)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir))
+        {
+            return Err(format!("unsafe --ventoy-subdir `{vsub}`"));
+        }
+        let mut found: Option<PathBuf> = None;
+        for base in [opts.cdrom_dir.as_path(), Path::new("/mnt/ventoy")] {
+            let cand = base.join(clean);
+            if cand.join("manifest.json").is_file() {
+                found = Some(cand);
+                break;
+            }
+        }
+        if found.is_none() && !opts.skip_host_probes {
+            found =
+                find_mounted_subdir_with_file(Path::new("/proc/mounts"), clean, "manifest.json");
+        }
+        if found.is_none()
+            && !opts.skip_host_probes
+            && let Some(vdev) = find_ventoy_data_block_device(&opts.by_label_dir)
+        {
+            let _ = ensure_dir_0755(&opts.mount_dir);
+            if Command::new("mount")
+                .args([
+                    "-o",
+                    "ro,nosuid,nodev,noexec",
+                    &vdev.to_string_lossy(),
+                    &opts.mount_dir.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let guard = TempMountGuard::new(opts.mount_dir.clone());
+                let cand = opts.mount_dir.join(clean);
+                if cand.join("manifest.json").is_file() {
+                    found = Some(cand);
+                    _guard = Some(guard);
+                }
+            }
+        }
+        found.ok_or_else(|| {
+            format!(
+                "Ventoy staged payload directory `{clean}` not found in live injection dir or on Ventoy USB"
+            )
+        })?
+    } else if let Some(ref d) = opts.from_dir {
         d.clone()
     } else {
         let mut found: Option<PathBuf> = None;
@@ -1230,6 +1357,7 @@ mod tests {
 
         run_stage_payload(&StagePayloadOptions {
             from_dir: None,
+            ventoy_subdir: None,
             target_root: target.clone(),
             cdrom_dir: tmp.path().join("cdrom"),
             by_label_dir: tmp.path().join("by-label"),
@@ -1276,6 +1404,7 @@ mod tests {
         assert!(
             run_stage_payload(&StagePayloadOptions {
                 from_dir: Some(src),
+                ventoy_subdir: None,
                 target_root: target,
                 cdrom_dir: tmp.path().join("cdrom"),
                 by_label_dir: tmp.path().join("by-label"),

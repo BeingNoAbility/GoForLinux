@@ -75,46 +75,46 @@ function MiniDesktopWireframe({
       <div
         aria-hidden="true"
         className={`w-20 sm:w-24 h-[52px] sm:h-[56px] rounded-md bg-surface-well border relative overflow-hidden transition ${
-          selected ? "border-emerald-500/55" : "border-border-subtle"
+          selected ? "border-accent-solid" : "border-border-subtle"
         }`}
       >
         {family === "ubuntu" && (
-          <div className="absolute inset-x-0 top-0 h-1.5 bg-white/[0.08] flex items-center justify-center">
-            <span className="w-3 h-0.5 rounded-full bg-zinc-400/60" />
+          <div className="absolute inset-x-0 top-0 h-1.5 bg-surface-chip flex items-center justify-center">
+            <span className="w-3 h-0.5 rounded-full bg-fg-muted/60" />
           </div>
         )}
 
         <div
-          className={`absolute rounded-[3px] bg-surface-2 border border-white/[0.09] transition-all duration-200 ${
+          className={`absolute rounded-[3px] bg-surface-2 border border-border-subtle transition-all duration-200 ${
             isBottomTaskbar
               ? "top-2.5 left-3 right-3 bottom-3.5"
               : "top-2.5 left-4 right-2 bottom-2"
           }`}
         >
-          <div className="h-1.5 border-b border-white/[0.06] flex items-center justify-end gap-0.5 px-1">
-            <span className="w-1 h-1 rounded-full bg-zinc-500" />
-            <span className="w-1 h-1 rounded-full bg-emerald-400/70" />
+          <div className="h-1.5 border-b border-border-subtle flex items-center justify-end gap-0.5 px-1">
+            <span className="w-1 h-1 rounded-full bg-fg-muted/60" />
+            <span className="w-1 h-1 rounded-full bg-accent-solid/80" />
           </div>
         </div>
 
         <div
           className={`absolute transition-all duration-200 flex items-center ${
             isBottomTaskbar
-              ? "left-1.5 right-1.5 bottom-1 h-2 rounded-[3px] bg-emerald-500/25 border border-emerald-400/45 px-1 justify-between"
-              : "left-1 top-2.5 bottom-1.5 w-2 rounded-[3px] bg-zinc-700/60 border border-white/[0.12] py-1 flex-col justify-start gap-0.5"
+              ? "left-1.5 right-1.5 bottom-1 h-2 rounded-[3px] bg-accent-soft-strong border border-accent-border px-1 justify-between"
+              : "left-1 top-2.5 bottom-1.5 w-2 rounded-[3px] bg-surface-hover-strong border border-border-subtle py-1 flex-col justify-start gap-0.5"
           }`}
         >
           <div className="flex items-center gap-0.5">
-            <span className="w-1 h-1 rounded-[1px] bg-emerald-300" />
+            <span className="w-1 h-1 rounded-[1px] bg-accent-solid" />
             {isBottomTaskbar && (
               <>
-                <span className="w-1 h-1 rounded-full bg-zinc-300/80" />
-                <span className="w-1 h-1 rounded-full bg-zinc-300/80" />
+                <span className="w-1 h-1 rounded-full bg-fg-muted/70" />
+                <span className="w-1 h-1 rounded-full bg-fg-muted/70" />
               </>
             )}
           </div>
           {isBottomTaskbar && (
-            <span className="w-2 h-0.5 rounded-full bg-zinc-400/70" />
+            <span className="w-2 h-0.5 rounded-full bg-fg-muted/65" />
           )}
         </div>
       </div>
@@ -167,6 +167,8 @@ export function PanelSystem() {
   }, [recipeToast, setRecipeToast]);
 
   const distros = catalog?.distros ?? [];
+  const selectedDistro = distros.find((d) => d.id === distroId);
+  const isAtomicDistro = selectedDistro?.adapter === "fedora-atomic-v1";
   const ubuntuDistro = distros.find((d) => d.family === "ubuntu");
   const bazziteNvidiaDistro = distros.find((d) => d.id === "bazzite-nvidia");
   const criticalAdvisories =
@@ -244,7 +246,7 @@ export function PanelSystem() {
                 description: t.studio.modeCards.usb_uefi.desc,
                 icon: (
                   <Usb
-                    className="w-4 h-4 text-emerald-400 shrink-0"
+                    className="w-4 h-4 text-accent-fg shrink-0"
                     aria-hidden="true"
                   />
                 ),
@@ -255,7 +257,7 @@ export function PanelSystem() {
                 description: t.studio.modeCards.linux_to_go.desc,
                 icon: (
                   <HardDrive
-                    className="w-4 h-4 text-emerald-400 shrink-0"
+                    className="w-4 h-4 text-accent-fg shrink-0"
                     aria-hidden="true"
                   />
                 ),
@@ -269,7 +271,7 @@ export function PanelSystem() {
             title={t.v05.modes.advancedTitle}
             summary={t.v05.modes.advancedSummary}
             badge={
-              <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+              <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-warning-soft text-warning-fg border border-warning-border">
                 {t.v05.modes.betaBadge}
               </span>
             }
@@ -289,7 +291,7 @@ export function PanelSystem() {
                   description: t.studio.modeCards.ventoy_bundle.desc,
                   icon: (
                     <Sparkles
-                      className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                      className="w-3.5 h-3.5 text-accent-fg shrink-0"
                       aria-hidden="true"
                     />
                   ),
@@ -300,7 +302,7 @@ export function PanelSystem() {
                   description: t.studio.modeCards.vm_seed.desc,
                   icon: (
                     <Disc
-                      className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                      className="w-3.5 h-3.5 text-accent-fg shrink-0"
                       aria-hidden="true"
                     />
                   ),
@@ -311,7 +313,7 @@ export function PanelSystem() {
                   description: t.v05.modes.virtualUsbDesc,
                   icon: (
                     <HardDrive
-                      className="w-3.5 h-3.5 text-emerald-400 shrink-0"
+                      className="w-3.5 h-3.5 text-accent-fg shrink-0"
                       aria-hidden="true"
                     />
                   ),
@@ -324,9 +326,9 @@ export function PanelSystem() {
 
       {/* Web Recipe Studio: Inline Region & Mirror Strategy Picker */}
       {!isTauri && (
-        <section className="rounded-lg bg-surface-2 border border-border-subtle p-3.5 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
+        <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-3.5 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
           <div className="flex items-center gap-2 text-[13px] font-semibold text-fg-primary">
-            <Globe2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <Globe2 className="w-4 h-4 text-accent-fg shrink-0" />
             <label htmlFor="gfl-web-select-region">
               {t.studio.webRegionLabel}
             </label>
@@ -347,10 +349,10 @@ export function PanelSystem() {
 
       {/* Linux To Go Active Mode Clarification Banner */}
       {isToGoMode && (
-        <div className="rounded-lg p-3 border bg-emerald-500/[0.08] border-emerald-500/35 text-xs flex items-start gap-2.5">
-          <HardDrive className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+        <div className="rounded-xl p-3 border bg-accent-soft border-accent-border text-xs flex items-start gap-2.5">
+          <HardDrive className="w-4 h-4 text-accent-fg shrink-0 mt-0.5" />
           <div className="space-y-0.5 min-w-0">
-            <div className="font-semibold text-emerald-200">
+            <div className="font-semibold text-accent-fg">
               {t.flashExtras.linuxToGo.safetyBypassTitle}
             </div>
             <p className="text-fg-secondary leading-relaxed">
@@ -361,11 +363,11 @@ export function PanelSystem() {
       )}
 
       {/* 1-Click Starter Recipes Gallery with instant micro-feedback toast */}
-      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-2.5">
+      <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-2.5">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="space-y-0.5">
             <div className="flex items-center gap-1.5 text-[13.5px] font-semibold text-fg-primary">
-              <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <Sparkles className="w-3.5 h-3.5 text-accent-fg shrink-0" />
               <h2>{t.recipes.galleryTitle}</h2>
             </div>
             <p className="text-xs text-fg-muted leading-relaxed">
@@ -373,8 +375,8 @@ export function PanelSystem() {
             </p>
           </div>
           {recipeToast && (
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/35 text-emerald-200">
-              <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-md bg-accent-soft border border-accent-border text-accent-fg">
+              <Check className="w-3.5 h-3.5 shrink-0" />
               <span>{recipeToast}</span>
             </span>
           )}
@@ -394,18 +396,18 @@ export function PanelSystem() {
                 key={tpl.id}
                 type="button"
                 onClick={() => handleSelectFeaturedRecipe(tpl)}
-                className={`gfl-touch-target text-left rounded-lg p-3 border transition space-y-1 cursor-pointer select-none ${
+                className={`gfl-touch-target text-left rounded-xl p-3 border transition space-y-1 cursor-pointer select-none ${
                   isActive
-                    ? "bg-emerald-500/[0.09] border-emerald-400/65"
+                    ? "bg-accent-soft border-accent-solid"
                     : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                  <span className="text-[11px] font-semibold px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
                     {tpl.badge[uiLang]}
                   </span>
                   {isActive && (
-                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <Check className="w-3.5 h-3.5 text-accent-fg shrink-0" />
                   )}
                 </div>
                 <div className="text-[13px] font-semibold text-fg-primary leading-snug">
@@ -445,21 +447,21 @@ export function PanelSystem() {
             return (
               <div
                 key={adv.code}
-                className={`rounded-lg p-3 border text-xs flex flex-col @md:flex-row @md:items-center justify-between gap-3 ${
+                className={`rounded-xl p-3 border text-xs flex flex-col @md:flex-row @md:items-center justify-between gap-3 ${
                   isBlocker
-                    ? "bg-rose-500/[0.09] border-rose-500/40 text-rose-100"
+                    ? "bg-danger-soft border-danger-border text-danger-fg"
                     : isInfo
-                      ? "bg-emerald-500/[0.07] border-emerald-500/35 text-emerald-100"
-                      : "bg-amber-500/[0.08] border-amber-500/35 text-amber-100"
+                      ? "bg-accent-soft border-accent-border text-accent-fg"
+                      : "bg-warning-soft border-warning-border text-warning-fg"
                 }`}
               >
                 <div className="flex items-start gap-2.5">
                   {isInfo ? (
-                    <Info className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                    <Info className="w-4 h-4 shrink-0 mt-0.5 text-accent-fg" />
                   ) : (
                     <AlertTriangle
                       className={`w-4 h-4 shrink-0 mt-0.5 ${
-                        isBlocker ? "text-rose-400" : "text-amber-400"
+                        isBlocker ? "text-danger-fg" : "text-warning-fg"
                       }`}
                     />
                   )}
@@ -509,10 +511,10 @@ export function PanelSystem() {
             <RadioGroup.Item
               key={d.id}
               value={d.id}
-              className={`group text-left rounded-lg p-3.5 sm:p-4 border transition flex flex-col justify-between gap-3 cursor-pointer select-none ${
+              className={`group text-left rounded-xl p-3.5 sm:p-4 border transition flex flex-col justify-between gap-3 cursor-pointer select-none shadow-card ${
                 selected
-                  ? "bg-emerald-500/[0.08] border-emerald-400/70"
-                  : "bg-surface-2 hover:bg-surface-hover border-border-subtle"
+                  ? "bg-accent-soft border-accent-solid"
+                  : "bg-surface-2 hover:bg-surface-hover-soft border-border-subtle"
               }`}
             >
               <div className="space-y-2.5">
@@ -523,7 +525,7 @@ export function PanelSystem() {
                         aria-hidden="true"
                         className={`mt-0.5 w-4 h-4 rounded-full flex items-center justify-center border shrink-0 ${
                           selected
-                            ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                            ? "bg-accent-solid border-accent-solid text-accent-on"
                             : "bg-surface-well border-border-control text-transparent"
                         }`}
                       >
@@ -533,7 +535,7 @@ export function PanelSystem() {
                         {d.name}
                       </div>
                     </div>
-                    <span className="inline-block text-xs px-2 py-0.5 rounded bg-white/[0.06] text-fg-secondary border border-border-subtle">
+                    <span className="inline-block text-xs px-2 py-0.5 rounded bg-surface-chip text-fg-secondary border border-border-subtle">
                       {badge}
                     </span>
                   </div>
@@ -552,14 +554,14 @@ export function PanelSystem() {
                 </p>
 
                 {showNvidiaTag && (
-                  <div className="inline-flex items-center gap-1.5 text-xs text-emerald-200 bg-emerald-500/12 border border-emerald-500/30 rounded px-2 py-1">
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <div className="inline-flex items-center gap-1.5 text-xs text-accent-fg bg-accent-soft border border-accent-border rounded px-2 py-1">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                     <span>{t.flashExtras.nvidiaAffinity}</span>
                   </div>
                 )}
                 {showBazziteNvidiaTag && (
-                  <div className="inline-flex items-center gap-1.5 text-xs text-emerald-200 bg-emerald-500/12 border border-emerald-500/30 rounded px-2 py-1">
-                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <div className="inline-flex items-center gap-1.5 text-xs text-accent-fg bg-accent-soft border border-accent-border rounded px-2 py-1">
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
                     <span>{t.flashExtras.bazziteNvidiaAffinity}</span>
                   </div>
                 )}
@@ -569,7 +571,7 @@ export function PanelSystem() {
                 {isToGoMode && d.togo ? (
                   <span>
                     To-Go:{" "}
-                    <strong className="text-emerald-300 font-semibold">
+                    <strong className="text-accent-fg font-semibold">
                       {formatGiB(d.togo.compressed_bytes)}
                     </strong>
                   </span>
@@ -590,9 +592,9 @@ export function PanelSystem() {
 
       {/* Explicit Fedora KDE + NVIDIA + Secure Boot MOK Advisory */}
       {hasNvidiaSecureBoot && distroId.startsWith("fedora") && (
-        <div className="rounded-lg p-3.5 border bg-amber-500/[0.08] border-amber-500/35 text-xs flex flex-col @lg:flex-row @lg:items-center justify-between gap-3">
+        <div className="rounded-xl p-3.5 border bg-warning-soft border-warning-border text-xs flex flex-col @lg:flex-row @lg:items-center justify-between gap-3">
           <div className="flex items-start gap-2.5 min-w-0">
-            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <AlertTriangle className="w-4 h-4 text-warning-fg shrink-0 mt-0.5" />
             <div className="space-y-1 min-w-0">
               <div className="font-semibold text-fg-primary">
                 {t.flashExtras.fedoraNvidiaTitle}
@@ -628,15 +630,15 @@ export function PanelSystem() {
       )}
 
       {/* Out-of-the-Box Desktop Experience Tweaks */}
-      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3">
+      <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3">
         <h2 className="text-[13.5px] font-semibold text-fg-primary">
           {t.step1.experienceTitle}
         </h2>
 
         {pendingRecipeDotfilesRepo && (
-          <div className="rounded-md bg-amber-500/[0.09] border border-amber-500/40 p-3 space-y-2 text-xs">
+          <div className="rounded-lg bg-warning-soft border border-warning-border p-3 space-y-2 text-xs">
             <div className="flex items-start gap-2">
-              <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <ShieldAlert className="w-4 h-4 text-warning-fg shrink-0 mt-0.5" />
               <div className="space-y-1 min-w-0">
                 <div className="font-semibold text-fg-primary">
                   {t.step1.pendingDotfilesTitle}
@@ -644,7 +646,7 @@ export function PanelSystem() {
                 <p className="text-fg-secondary leading-relaxed">
                   {t.step1.pendingDotfilesDetail}
                 </p>
-                <div className="font-mono text-[11px] text-amber-200 bg-surface-well border border-border-subtle rounded px-2 py-1 break-all">
+                <div className="font-mono text-[11px] text-warning-fg bg-surface-well border border-border-subtle rounded px-2 py-1 break-all">
                   {pendingRecipeDotfilesRepo}
                 </div>
               </div>
@@ -661,7 +663,7 @@ export function PanelSystem() {
               <span
                 className={`w-4 h-4 rounded flex items-center justify-center border ${
                   allowPendingRecipeDotfiles
-                    ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                    ? "bg-accent-solid border-accent-solid text-accent-on"
                     : "bg-surface-well border-border-control text-transparent"
                 }`}
               >
@@ -684,6 +686,7 @@ export function PanelSystem() {
             icon={<Cpu className="w-4 h-4" />}
             title={t.step1.autoGpu}
             desc={t.step1.autoGpuDesc}
+            badge={isAtomicDistro ? t.step1.atomicPrebakedBadge : undefined}
             checked={experience.auto_gpu_driver}
             onChange={(v) => setExperience({ auto_gpu_driver: v })}
           />
@@ -691,6 +694,7 @@ export function PanelSystem() {
             icon={<Film className="w-4 h-4" />}
             title={t.step1.codecs}
             desc={t.step1.codecsDesc}
+            badge={isAtomicDistro ? t.step1.atomicPrebakedBadge : undefined}
             checked={experience.multimedia_codecs}
             onChange={(v) => setExperience({ multimedia_codecs: v })}
           />
@@ -698,6 +702,7 @@ export function PanelSystem() {
             icon={<Gamepad2 className="w-4 h-4" />}
             title={t.step1.gamingReady}
             desc={t.step1.gamingReadyDesc}
+            badge={isAtomicDistro ? t.step1.atomicPrebakedBadge : undefined}
             checked={experience.gaming_ready}
             onChange={(v) => setExperience({ gaming_ready: v })}
           />
@@ -705,6 +710,7 @@ export function PanelSystem() {
             icon={<Type className="w-4 h-4" />}
             title={t.step1.cjkFonts}
             desc={t.step1.cjkFontsDesc}
+            badge={isAtomicDistro ? t.step1.atomicPrebakedBadge : undefined}
             checked={experience.cjk_font_tuning}
             onChange={(v) => setExperience({ cjk_font_tuning: v })}
           />
@@ -735,7 +741,7 @@ export function PanelSystem() {
               onOpenChange={setDevDrawerOpen}
               title={
                 <span className="inline-flex items-center gap-2">
-                  <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <Terminal className="w-4 h-4 text-accent-fg shrink-0" />
                   <span>{t.studio.devDrawerTitle}</span>
                 </span>
               }
@@ -745,14 +751,18 @@ export function PanelSystem() {
               <ExperienceToggleCard
                 icon={<Terminal className="w-4 h-4" />}
                 title={t.step1.devToolchain}
-                desc={t.step1.devToolchainDesc}
+                desc={
+                  isAtomicDistro
+                    ? t.step1.atomicDevToolchainDesc
+                    : t.step1.devToolchainDesc
+                }
                 checked={Boolean(experience.dev_toolchain)}
                 onChange={(v) => setExperience({ dev_toolchain: v })}
               />
 
               <div className="rounded-md bg-surface-2 border border-border-subtle p-3 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
                 <div className="flex items-center gap-2 text-[13px] font-medium text-fg-secondary">
-                  <Terminal className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <Terminal className="w-4 h-4 text-accent-fg shrink-0" />
                   <label htmlFor="gfl-select-container">
                     {t.step1.containerRuntimeLabel}
                   </label>
@@ -787,7 +797,7 @@ export function PanelSystem() {
                 >
                   {({ inputId, describedBy, invalid }) => (
                     <div className="relative">
-                      <GitBranch className="w-3.5 h-3.5 text-emerald-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <GitBranch className="w-3.5 h-3.5 text-accent-fg absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                       <TextInput
                         id={inputId}
                         type="url"
@@ -820,12 +830,14 @@ function ExperienceToggleCard({
   icon,
   title,
   desc,
+  badge,
   checked,
   onChange,
 }: {
   icon: React.ReactNode;
   title: string;
   desc: string;
+  badge?: string;
   checked: boolean;
   onChange: (next: boolean) => void;
 }) {
@@ -835,27 +847,32 @@ function ExperienceToggleCard({
       role="checkbox"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className={`gfl-touch-target text-left rounded-md p-3 border flex items-start gap-2.5 transition cursor-pointer select-none ${
+      className={`gfl-touch-target text-left rounded-lg p-3 border flex items-start gap-2.5 transition cursor-pointer select-none ${
         checked
-          ? "bg-emerald-500/[0.08] border-emerald-500/45"
+          ? "bg-accent-soft border-accent-border"
           : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
       }`}
     >
       <span
         className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
           checked
-            ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+            ? "bg-accent-solid border-accent-solid text-accent-on"
             : "bg-surface-2 border-border-control text-transparent"
         }`}
       >
         <Check className="w-3 h-3 stroke-[2.75]" />
       </span>
       <div className="space-y-1 min-w-0">
-        <div className="flex items-center gap-1.5 text-[13px] font-medium text-fg-primary leading-snug">
-          <span className={checked ? "text-emerald-400" : "text-fg-muted"}>
+        <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-medium text-fg-primary leading-snug">
+          <span className={checked ? "text-accent-fg" : "text-fg-muted"}>
             {icon}
           </span>
           <span>{title}</span>
+          {badge && (
+            <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
+              {badge}
+            </span>
+          )}
         </div>
         <p className="text-xs text-fg-muted leading-relaxed">{desc}</p>
       </div>

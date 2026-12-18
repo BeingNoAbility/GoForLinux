@@ -5,9 +5,10 @@ use std::path::PathBuf;
 
 use gfl_download::{OfflineCacheStatus, clear_offline_cache_dir, inspect_offline_cache_dir};
 pub use gfl_engine::download::{
-    CachedIsoEntry, IsoCacheStatus, LocalIsoInspection as IsoInspectResult, delete_cached_iso_file,
-    inspect_iso_cache_dir, inspect_local_iso as engine_inspect_local_iso,
-    is_safe_cached_iso_filename,
+    CachedIsoEntry, IsoCacheStatus, LocalIsoInspection as IsoInspectResult,
+    LocalToGoInspection as ToGoInspectResult, delete_cached_iso_file, inspect_iso_cache_dir,
+    inspect_local_iso as engine_inspect_local_iso,
+    inspect_local_togo_image as engine_inspect_local_togo_image, is_safe_cached_iso_filename,
 };
 use gfl_platform::{
     PhysicalDisk, PlatformError, RestoredUsb, UsbSpeedBenchmarkReport, native_disk_service,
@@ -206,6 +207,7 @@ pub async fn inspect_local_iso(
     distro_id: String,
     verify_checksum: bool,
     proxy: Option<ProxyConfig>,
+    github_mirror: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<IsoInspectResult, String> {
     let iso_path = PathBuf::from(&path);
@@ -213,8 +215,50 @@ pub async fn inspect_local_iso(
         Some(ref p) => client_for_proxy(&state.client, p)?,
         None => state.client.clone(),
     };
+    let clean_gm = github_mirror
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let cat = state.catalog.read().await.catalog.clone();
-    engine_inspect_local_iso(&client, &cat, &iso_path, &distro_id, verify_checksum)
-        .await
-        .map_err(|e| e.to_string())
+    engine_inspect_local_iso(
+        &client,
+        &cat,
+        &iso_path,
+        &distro_id,
+        verify_checksum,
+        clean_gm,
+    )
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn inspect_local_togo_image(
+    path: String,
+    distro_id: String,
+    verify_checksum: bool,
+    proxy: Option<ProxyConfig>,
+    github_mirror: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<ToGoInspectResult, String> {
+    let img_path = PathBuf::from(&path);
+    let client = match proxy {
+        Some(ref p) => client_for_proxy(&state.client, p)?,
+        None => state.client.clone(),
+    };
+    let clean_gm = github_mirror
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let cat = state.catalog.read().await.catalog.clone();
+    engine_inspect_local_togo_image(
+        &client,
+        &cat,
+        &img_path,
+        &distro_id,
+        verify_checksum,
+        clean_gm,
+    )
+    .await
+    .map_err(|e| e.to_string())
 }

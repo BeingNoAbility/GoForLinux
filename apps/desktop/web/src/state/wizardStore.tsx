@@ -2,10 +2,15 @@ import { useCallback, useEffect, useMemo, type ReactNode } from "react";
 import { detectBrowserUiLang, loadDictionary } from "../i18n";
 import { enrichBundledCatalog } from "../lib/catalogOverlay";
 import { gflApi, subscribeDeepLinkRecipe } from "../lib/ipc";
-import { decodeRecipeShareInput, validateRecipe } from "../lib/recipe";
+import {
+  decodeRecipeShareInput,
+  hasRecipeParamInLocation,
+  validateRecipe,
+} from "../lib/recipe";
 import {
   computePresetStatus,
   isRegionAllowed,
+  materializeSoftwareSelection,
   type PresetStatusSummary,
 } from "../lib/softwareModel";
 import {
@@ -15,8 +20,17 @@ import {
   type WorkbenchSection,
 } from "../lib/validation";
 import { announceStatus } from "../components/ui/LiveRegion";
+import {
+  applyThemeToDocument,
+  subscribeSystemTheme,
+  type ActiveUiMode,
+} from "../lib/theme";
 import { useBuildStore } from "../stores/buildStore";
-import { BUNDLED_CATALOG, useEnvStore } from "../stores/envStore";
+import {
+  BUNDLED_CATALOG,
+  hasUrlRecipeInLocation,
+  useEnvStore,
+} from "../stores/envStore";
 import { useHardwareStore } from "../stores/hardwareStore";
 import {
   DEFAULT_PROXY,
@@ -28,11 +42,52 @@ import {
 } from "../stores/intentStore";
 import type {
   FieldValidationError,
+  HostInfoResponse,
+  LocalizationConfig,
   RemoteCatalog,
   WifiConfig,
 } from "../types/gfl";
 
 export { PREVIEW_UNSET_PASSWORD_SENTINEL, type ActiveRecipeBanner };
+
+/**
+ * Pure helper computing the host-default localization & IME patch to apply on startup.
+ *
+ * Critically checks ONLY `regionTouched` / `localeTouched` (NEVER `distroTouched` or
+ * `outputModeTouched`) so clicking Bazzite or Linux To Go before `getHostDefaults()` resolves
+ * NEVER leaves a Chinese/Japanese/Korean user silently stuck on `en_US.UTF-8`!
+ */
+export function computeHostDefaultsPatch(
+  hostRes: HostInfoResponse,
+  state: {
+    regionTouched: boolean;
+    localeTouched: boolean;
+    localization: LocalizationConfig;
+    experience: {
+      ime_preset: "none" | "pinyin" | "mozc" | "hangul";
+      cjk_font_tuning: boolean;
+    };
+  },
+): {
+  localization: LocalizationConfig;
+  ime_preset: "none" | "pinyin" | "mozc" | "hangul";
+  cjk_font_tuning: boolean;
+} | null {
+  if (state.regionTouched || state.localeTouched) {
+    return null;
+  }
+  return {
+    localization: {
+      locale: hostRes.posix_locale,
+      timezone: hostRes.timezone,
+      keyboard_layout: hostRes.keyboard_layout,
+      keyboard_variant: hostRes.keyboard_variant,
+      region_profile: hostRes.region_profile,
+    },
+    ime_preset: defaultImeForRegion(hostRes.region_profile),
+    cjk_font_tuning: hostRes.region_profile !== "global",
+  };
+}
 
 export function useIsBusy(): boolean {
   const building = useBuildStore((s) => s.building);
@@ -47,6 +102,16 @@ export function useEnvironment() {
   const uiLang = useEnvStore((s) => s.uiLang);
   const setUiLang = useEnvStore((s) => s.setUiLang);
   const t = useEnvStore((s) => s.t);
+  const themePreference = useEnvStore((s) => s.themePreference);
+  const resolvedTheme = useEnvStore((s) => s.resolvedTheme);
+  const setThemePreference = useEnvStore((s) => s.setThemePreference);
+  const uiModePreference = useEnvStore((s) => s.uiModePreference);
+  const hasStartupRecipeLink = useEnvStore((s) => s.hasStartupRecipeLink);
+  const setUiMode = useEnvStore((s) => s.setUiMode);
+  const guidedStep = useEnvStore((s) => s.guidedStep);
+  const setGuidedStep = useEnvStore((s) => s.setGuidedStep);
+  const guidedPurpose = useEnvStore((s) => s.guidedPurpose);
+  const setGuidedPurpose = useEnvStore((s) => s.setGuidedPurpose);
   const catalog = useEnvStore((s) => s.catalog);
   const catalogSource = useEnvStore((s) => s.catalogSource);
   const hostInfo = useEnvStore((s) => s.hostInfo);
@@ -55,6 +120,16 @@ export function useEnvironment() {
   const refreshHostPreflight = useEnvStore((s) => s.refreshHostPreflight);
   const webDownloadOs = useEnvStore((s) => s.webDownloadOs);
   const setWebDownloadOs = useEnvStore((s) => s.setWebDownloadOs);
+  const activeRecipeBanner = useIntentStore((s) => s.activeRecipeBanner);
+
+  const activeUiMode: ActiveUiMode =
+    uiModePreference !== null
+      ? uiModePreference
+      : hasStartupRecipeLink ||
+          hasUrlRecipeInLocation() ||
+          activeRecipeBanner !== null
+        ? "guided"
+        : "welcome";
 
   return {
     appMode,
@@ -62,6 +137,16 @@ export function useEnvironment() {
     uiLang,
     setUiLang,
     t,
+    themePreference,
+    resolvedTheme,
+    setThemePreference,
+    uiModePreference,
+    activeUiMode,
+    setUiMode,
+    guidedStep,
+    setGuidedStep,
+    guidedPurpose,
+    setGuidedPurpose,
     catalog,
     catalogSource,
     hostInfo,
@@ -85,6 +170,7 @@ export function useIntentConfig() {
     (s) => s.togoSpeedOverrideByDisk,
   );
   const isoInspection = useHardwareStore((s) => s.isoInspection);
+  const togoInspection = useHardwareStore((s) => s.togoInspection);
   const skipLocalChecksum = useHardwareStore((s) => s.skipLocalChecksum);
 
   const intent = useIntentStore();
@@ -138,12 +224,14 @@ export function useIntentConfig() {
         keyboardVariant: intent.localization.keyboard_variant,
         wifi: intent.wifi,
         proxy: intent.proxy,
+        githubMirror: intent.githubMirror,
         output: intent.output,
         outputPath,
         usbDisks,
         usbBenchmarks,
         togoSpeedOverrideByDisk,
         isoInspection,
+        togoInspection,
         skipLocalChecksum,
         copyIsoToVentoy: intent.copyIsoToVentoy,
         sshAuthorizedKeys: parsedSshKeys,
@@ -163,6 +251,7 @@ export function useIntentConfig() {
         proxyEmpty: v.proxyEmpty,
         proxyInvalidUrl: (u) => `${v.proxyInvalidUrl}\`${u}\``,
         noProxyInvalid: v.noProxyInvalid,
+        githubMirrorInvalid: t.accountExtras.githubMirrorInvalid,
         sshKeyInvalid: t.accountExtras.sshKeyInvalid,
         dotfilesInvalid: t.step1.dotfilesInvalid,
         displayNamePending: rm.displayNamePending,
@@ -218,13 +307,16 @@ export function useIntentConfig() {
     intent.plainPassword,
     intent.confirmPassword,
     intent.proxy,
+    intent.githubMirror,
     intent.username,
     intent.wifi,
     isTauri,
     isoInspection,
+    togoInspection,
     outputPath,
     parsedSshKeys,
     skipLocalChecksum,
+    t.accountExtras.githubMirrorInvalid,
     t.accountExtras.sshKeyInvalid,
     t.flashExtras.readinessMsgs,
     t.step1.dotfilesInvalid,
@@ -277,6 +369,7 @@ export function useIntentConfig() {
     jumpToField: intent.jumpToField,
     distroId: intent.distroId,
     setDistroId: intent.setDistroId,
+    applyGuidedPurpose: intent.applyGuidedPurpose,
     safetyMode: intent.safetyMode,
     setSafetyMode: intent.setSafetyMode,
     includeLiveEntry: intent.includeLiveEntry,
@@ -308,6 +401,10 @@ export function useIntentConfig() {
     setWifi: intent.setWifi,
     proxy: intent.proxy,
     setProxy: intent.setProxy,
+    useMirrors: intent.useMirrors,
+    setUseMirrors: intent.setUseMirrors,
+    githubMirror: intent.githubMirror,
+    setGithubMirror: intent.setGithubMirror,
     experience: intent.experience,
     setExperience: intent.setExperience,
     toggleGamingReadyExplicit: intent.toggleGamingReadyExplicit,
@@ -315,6 +412,7 @@ export function useIntentConfig() {
     allowPendingRecipeDotfiles: intent.allowPendingRecipeDotfiles,
     setAllowPendingRecipeDotfiles: intent.setAllowPendingRecipeDotfiles,
     software: intent.software,
+    softwareTouched: intent.softwareTouched,
     selectedAppCount,
     presetStatuses,
     preservedAppsNotice: intent.preservedAppsNotice,
@@ -368,6 +466,7 @@ export function useDiagnostics() {
         s.localization.region_profile,
         s.localization.timezone,
         s.proxy,
+        s.useMirrors,
       );
   }, [isBusy]);
 
@@ -428,7 +527,31 @@ export function useDiagnostics() {
       const s = useIntentStore.getState();
       await useHardwareStore
         .getState()
-        .inspectLocalIso(path, s.distroId, verifyChecksum, s.proxy, isBusy);
+        .inspectLocalIso(
+          path,
+          s.distroId,
+          verifyChecksum,
+          s.proxy,
+          isBusy,
+          s.githubMirror,
+        );
+    },
+    [isBusy],
+  );
+
+  const inspectLocalToGoImage = useCallback(
+    async (path: string, verifyChecksum: boolean) => {
+      const s = useIntentStore.getState();
+      await useHardwareStore
+        .getState()
+        .inspectLocalToGoImage(
+          path,
+          s.distroId,
+          verifyChecksum,
+          s.proxy,
+          isBusy,
+          s.githubMirror,
+        );
     },
     [isBusy],
   );
@@ -507,6 +630,11 @@ export function useDiagnostics() {
     isoInspectError: hw.isoInspectError,
     inspectLocalIso,
     invalidateIsoInspection: hw.invalidateIsoInspection,
+    togoInspection: hw.togoInspection,
+    inspectingToGo: hw.inspectingToGo,
+    togoInspectError: hw.togoInspectError,
+    inspectLocalToGoImage,
+    invalidateToGoInspection: hw.invalidateToGoInspection,
     skipLocalChecksum: hw.skipLocalChecksum,
     setSkipLocalChecksum,
     knownFlatpaks: hw.knownFlatpaks,
@@ -658,10 +786,41 @@ export function useBuildPipeline() {
 export function WizardProvider({ children }: { children: ReactNode }) {
   const isTauri = useEnvStore((s) => s.isTauri);
   const uiLang = useEnvStore((s) => s.uiLang);
+  const themePreference = useEnvStore((s) => s.themePreference);
+  const uiModePreference = useEnvStore((s) => s.uiModePreference);
+  const hasStartupRecipeLink = useEnvStore((s) => s.hasStartupRecipeLink);
+  const guidedStep = useEnvStore((s) => s.guidedStep);
   const section = useIntentStore((s) => s.section);
+  const activeRecipeBanner = useIntentStore((s) => s.activeRecipeBanner);
   const outputMode = useIntentStore((s) => s.output.mode);
   const ventoyBundlePath = useIntentStore((s) => s.outputPaths.ventoy_bundle);
   const flathubQuery = useHardwareStore((s) => s.flathubQuery);
+  const building = useBuildStore((s) => s.building);
+  const restoringUsb = useBuildStore((s) => s.restoringUsb);
+
+  // Sync light/dark theme attribute on <html> and react to OS theme changes when set to "system".
+  useEffect(() => {
+    const resolved = applyThemeToDocument(themePreference);
+    useEnvStore.getState().setResolvedTheme(resolved);
+    if (themePreference !== "system") return;
+    return subscribeSystemTheme((isDark) => {
+      const next = applyThemeToDocument("system", isDark);
+      useEnvStore.getState().setResolvedTheme(next);
+    });
+  }, [themePreference]);
+
+  // While a build or USB restore is running on Desktop, keep Guided mode pinned to Step 4 progress view
+  // and keep Expert mode focused on the Flash progress panel when a build is active.
+  useEffect(() => {
+    if (isTauri && (building || restoringUsb)) {
+      if (useEnvStore.getState().guidedStep !== 3) {
+        useEnvStore.getState().setGuidedStep(3);
+      }
+    }
+    if (isTauri && building && useIntentStore.getState().section !== "flash") {
+      useIntentStore.getState().setSection("flash");
+    }
+  }, [building, isTauri, restoringUsb]);
 
   // Sync <html lang>, lazily load active locale bundle, and relocalize seeded Flatpak labels.
   useEffect(() => {
@@ -686,7 +845,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       schedulePreferencesPersistence();
     });
     const unsubEnv = useEnvStore.subscribe((state, prev) => {
-      if (state.uiLang !== prev.uiLang) {
+      if (
+        state.uiLang !== prev.uiLang ||
+        state.themePreference !== prev.themePreference ||
+        state.uiModePreference !== prev.uiModePreference
+      ) {
         schedulePreferencesPersistence();
       }
     });
@@ -696,9 +859,19 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Only query Flathub when the Apps panel is active or the user changes the search query (debounced 300ms).
+  // Only query Flathub when either the Expert Apps panel or the Guided Apps step is active.
+  const effectiveMode =
+    uiModePreference ??
+    (hasStartupRecipeLink || hasUrlRecipeInLocation() || activeRecipeBanner !== null
+      ? "guided"
+      : "welcome");
+  const isAppsViewActive =
+    (effectiveMode === "expert" && section === "apps") ||
+    (effectiveMode === "guided" &&
+      ((isTauri && guidedStep === 2) || (!isTauri && guidedStep === 1)));
+
   useEffect(() => {
-    if (section !== "apps") return;
+    if (!isAppsViewActive) return;
     const timer = window.setTimeout(() => {
       const proxy = useIntentStore.getState().proxy;
       void useHardwareStore.getState().searchFlathub(flathubQuery, proxy);
@@ -706,7 +879,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [section, flathubQuery]);
+  }, [isAppsViewActive, flathubQuery]);
 
   // Refresh Ventoy installed recipes when Ventoy path changes in Desktop mode.
   useEffect(() => {
@@ -729,6 +902,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       try {
         const cat = useEnvStore.getState().catalog;
         const validated = validateRecipe(recipe, cat);
+        useEnvStore.getState().setHasStartupRecipeLink(true);
         useIntentStore.getState().applyRecipe(validated, cat);
       } catch {
         // Ignore malformed deep link payloads
@@ -776,10 +950,88 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         });
     }
 
+    // 1. Immediately detect & apply host defaults IN PARALLEL (never blocked behind the remote
+    //    catalog fetch, which can take up to 10s to fall back on restricted networks).
+    const hostDefaultsPromise = gflApi
+      .getHostDefaults()
+      .then((hostRes) => {
+        if (!active || !hostRes) return null;
+        useEnvStore.getState().setHostInfo(hostRes);
+
+        if (!useEnvStore.getState().uiLangTouched) {
+          const detected = detectBrowserUiLang(hostRes.os_locale);
+          if (detected !== useEnvStore.getState().uiLang) {
+            useEnvStore.getState().setUiLang(detected, false);
+          }
+        }
+
+        const intentNow = useIntentStore.getState();
+        if (
+          !intentNow.outputModeTouched &&
+          !hostRes.supports_usb_flashing &&
+          isTauri
+        ) {
+          useIntentStore.setState((prev) => ({
+            output: { ...prev.output, mode: "virtual_usb_image" },
+          }));
+        }
+
+        const patch = computeHostDefaultsPatch(hostRes, intentNow);
+        if (patch) {
+          const catNow = useEnvStore.getState().catalog;
+          const cnStarterSw =
+            !intentNow.softwareTouched &&
+            patch.localization.region_profile === "cn"
+              ? materializeSoftwareSelection(
+                  {
+                    preset_ids: ["everyday", "cn_daily"],
+                    curated_ids: [],
+                    flatpak_ids: [],
+                  },
+                  intentNow.experience.gaming_ready,
+                  "cn",
+                  catNow,
+                )
+              : null;
+          useIntentStore.setState((prev) => ({
+            localization: patch.localization,
+            experience: {
+              ...prev.experience,
+              ime_preset: patch.ime_preset,
+              cjk_font_tuning: patch.cjk_font_tuning,
+            },
+            ...(cnStarterSw
+              ? {
+                  software: cnStarterSw.software,
+                  softwareAttribution: cnStarterSw.attribution,
+                }
+              : {}),
+          }));
+        }
+
+        const refreshed = useIntentStore.getState();
+        if (refreshed.useMirrors && !useHardwareStore.getState().hasRunSpeedtest()) {
+          void useHardwareStore
+            .getState()
+            .runSpeedtestFor(
+              refreshed.distroId,
+              refreshed.localization.region_profile,
+              refreshed.localization.timezone,
+              refreshed.proxy ?? DEFAULT_PROXY,
+              true,
+            );
+        }
+        return hostRes;
+      })
+      .catch(() => null);
+
+    // 2. Refresh signed catalog & apply any startup/URL recipe independently of host defaults.
     (async () => {
       let activeCatalog: RemoteCatalog = BUNDLED_CATALOG;
       try {
-        const catRes = await gflApi.getCatalog();
+        const catRes = await gflApi.getCatalog(
+          useIntentStore.getState().githubMirror,
+        );
         const enriched = enrichBundledCatalog(catRes.catalog);
         if (active) {
           useEnvStore.getState().setCatalog(enriched, catRes.source);
@@ -793,10 +1045,9 @@ export function WizardProvider({ children }: { children: ReactNode }) {
       let cameFromTauriStartupArg = false;
       if (
         typeof window !== "undefined" &&
-        (window.location.hash.includes("r=") ||
-          window.location.search.includes("r="))
+        hasRecipeParamInLocation(window.location.hash, window.location.search)
       ) {
-        const rawUrlToken = window.location.hash.includes("r=")
+        const rawUrlToken = hasRecipeParamInLocation(window.location.hash, "")
           ? window.location.hash
           : window.location.href;
         try {
@@ -820,83 +1071,25 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      const hostRes = await gflApi.getHostDefaults().catch(() => null);
-      if (!active || !hostRes) return;
-
-      useEnvStore.getState().setHostInfo(hostRes);
-
-      if (!useEnvStore.getState().uiLangTouched) {
-        const detected = detectBrowserUiLang(hostRes.os_locale);
-        if (detected !== useEnvStore.getState().uiLang) {
-          useEnvStore.getState().setUiLang(detected, false);
-        }
-      }
-
-      const intentNow = useIntentStore.getState();
-      if (
-        !intentNow.outputModeTouched &&
-        !hostRes.supports_usb_flashing &&
-        isTauri
-      ) {
-        useIntentStore.setState((prev) => ({
-          output: { ...prev.output, mode: "virtual_usb_image" },
-        }));
-      }
+      const hostRes = await hostDefaultsPromise;
+      if (!active) return;
 
       if (startupRecipe) {
+        useEnvStore.getState().setHasStartupRecipeLink(true);
         if (cameFromTauriStartupArg) {
           void gflApi.ackStartupRecipe().catch(() => {});
         }
-        useIntentStore.setState((prev) => ({
-          localization: {
-            ...prev.localization,
-            timezone: hostRes.timezone,
-            keyboard_layout: hostRes.keyboard_layout,
-            keyboard_variant: hostRes.keyboard_variant,
-          },
-        }));
-        useIntentStore.getState().applyRecipe(startupRecipe, activeCatalog);
-        return;
-      }
-
-      if (intentNow.regionTouched || intentNow.distroTouched) {
-        if (!useHardwareStore.getState().hasRunSpeedtest()) {
-          void useHardwareStore
-            .getState()
-            .runSpeedtestFor(
-              intentNow.distroId,
-              intentNow.localization.region_profile,
-              intentNow.localization.timezone,
-              intentNow.proxy,
-            );
+        if (hostRes) {
+          useIntentStore.setState((prev) => ({
+            localization: {
+              ...prev.localization,
+              timezone: hostRes.timezone,
+              keyboard_layout: hostRes.keyboard_layout,
+              keyboard_variant: hostRes.keyboard_variant,
+            },
+          }));
         }
-        return;
-      }
-
-      useIntentStore.setState((prev) => ({
-        localization: {
-          locale: hostRes.posix_locale,
-          timezone: hostRes.timezone,
-          keyboard_layout: hostRes.keyboard_layout,
-          keyboard_variant: hostRes.keyboard_variant,
-          region_profile: hostRes.region_profile,
-        },
-        experience: {
-          ...prev.experience,
-          ime_preset: defaultImeForRegion(hostRes.region_profile),
-          cjk_font_tuning: hostRes.region_profile !== "global",
-        },
-      }));
-
-      if (!useHardwareStore.getState().hasRunSpeedtest()) {
-        void useHardwareStore
-          .getState()
-          .runSpeedtestFor(
-            useIntentStore.getState().distroId,
-            hostRes.region_profile,
-            hostRes.timezone,
-            DEFAULT_PROXY,
-          );
+        useIntentStore.getState().applyRecipe(startupRecipe, activeCatalog);
       }
     })();
 

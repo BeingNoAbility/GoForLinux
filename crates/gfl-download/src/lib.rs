@@ -16,7 +16,7 @@ pub use offline_cache::{
 };
 
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,10 +26,10 @@ use futures::StreamExt;
 use gfl_http::{
     is_captive_html, is_sha256_hex, join_url, read_bounded_bytes, response_content_type,
 };
-use gfl_schema::IsoSpec;
+use gfl_schema::{IsoSpec, build_github_candidate_urls};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
 /// Maximum size (4 MiB) of an official `SHA256SUMS` / `CHECKSUM` document.
 const MAX_CHECKSUM_DOC_BYTES: usize = 4 * 1024 * 1024;
@@ -62,6 +62,10 @@ pub struct DownloadOptions {
     /// Minisign-verified `SHA256SUMS` document. When `Some`, multipart fallback uses these
     /// verified entries directly without re-fetching an unverified `SHA256SUMS`.
     pub pre_resolved_multipart: Option<Vec<(String, String)>>,
+    /// Optional HTTPS GitHub mirror accelerator prefix or `{url}` template applied to GitHub
+    /// release/checksum URLs (always falling back to the original URL; Ed25519 + SHA-256 remain
+    /// strictly enforced).
+    pub github_mirror: Option<String>,
 }
 
 impl Default for DownloadOptions {
@@ -71,6 +75,7 @@ impl Default for DownloadOptions {
             min_speed_bps: 30 * 1024,
             attempts_per_mirror: 2,
             pre_resolved_multipart: None,
+            github_mirror: None,
         }
     }
 }
@@ -276,6 +281,28 @@ pub async fn resolve_expected_checksum_verified(
     trusted_pubkeys: &[&str],
     require_signature: bool,
 ) -> Result<ResolvedChecksum, DownloadError> {
+    resolve_expected_checksum_verified_with_mirror(
+        client,
+        iso,
+        trusted_pubkeys,
+        require_signature,
+        None,
+    )
+    .await
+}
+
+/// Like [`resolve_expected_checksum_verified`], accelerating GitHub checksum + `.minisig` fetches
+/// via an optional HTTPS `github_mirror` with automatic fallback to `iso.checksum_url`.
+///
+/// Cryptographic continuity: `trusted_pubkeys` and `require_signature` apply identically to
+/// mirrored and direct responses; a tampered or unsigned mirror is rejected and never trusted.
+pub async fn resolve_expected_checksum_verified_with_mirror(
+    client: &reqwest::Client,
+    iso: &IsoSpec,
+    trusted_pubkeys: &[&str],
+    require_signature: bool,
+    github_mirror: Option<&str>,
+) -> Result<ResolvedChecksum, DownloadError> {
     if let Some(h) = &iso.sha256 {
         if !is_sha256_hex(h) {
             return Err(DownloadError::Checksum(format!(
@@ -287,59 +314,88 @@ pub async fn resolve_expected_checksum_verified(
             multipart_parts: Vec::new(),
         });
     }
-    let raw = fetch_checksum_document_bytes(client, &iso.checksum_url).await?;
-    if !trusted_pubkeys.is_empty() {
-        let sig_url = format!("{}.minisig", iso.checksum_url);
-        let sig_resp = client
-            .get(&sig_url)
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await;
-        match sig_resp {
-            Ok(r) if r.status().is_success() => {
-                let sig_bytes = read_bounded_bytes(r, 64 * 1024, true, None, None)
-                    .await
-                    .map_err(|e| DownloadError::Checksum(e.to_string()))?;
-                let sig_str = std::str::from_utf8(&sig_bytes).map_err(|_| {
-                    DownloadError::Checksum("checksum minisig is not valid UTF-8".into())
-                })?;
-                verify_minisig_any(&raw, sig_str, trusted_pubkeys)?;
-            }
-            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && !require_signature => {
-                tracing::debug!(
-                    sig_url,
-                    "detached checksum minisig not published; relying on HTTPS"
-                );
-            }
-            Ok(r) => {
-                if require_signature {
-                    return Err(DownloadError::Checksum(format!(
-                        "required checksum signature `{sig_url}` returned HTTP {} (set GFL_TOGO_MINISIGN_KEY in CI to publish `.minisig`)",
-                        r.status().as_u16()
-                    )));
-                }
-            }
+    let checksum_candidates = build_github_candidate_urls(&iso.checksum_url, github_mirror);
+    let sig_candidates =
+        build_github_candidate_urls(&format!("{}.minisig", iso.checksum_url), github_mirror);
+    if checksum_candidates.is_empty() {
+        return Err(DownloadError::Checksum("empty checksum_url".into()));
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    for (idx, checksum_url) in checksum_candidates.iter().enumerate() {
+        let raw = match fetch_checksum_document_bytes(client, checksum_url).await {
+            Ok(b) => b,
             Err(e) => {
-                if require_signature {
-                    return Err(DownloadError::Checksum(format!(
-                        "required checksum signature `{sig_url}` unavailable: {e}"
-                    )));
+                errors.push(format!("{checksum_url}: {e}"));
+                continue;
+            }
+        };
+        if !trusted_pubkeys.is_empty() {
+            let sig_url = sig_candidates
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("{checksum_url}.minisig"));
+            let sig_resp = client
+                .get(&sig_url)
+                .timeout(Duration::from_secs(15))
+                .send()
+                .await;
+            let sig_check: Result<(), DownloadError> = match sig_resp {
+                Ok(r) if r.status().is_success() => {
+                    match read_bounded_bytes(r, 64 * 1024, true, None, None).await {
+                        Ok(sig_bytes) => match std::str::from_utf8(&sig_bytes) {
+                            Ok(sig_str) => verify_minisig_any(&raw, sig_str, trusted_pubkeys),
+                            Err(_) => Err(DownloadError::Checksum(
+                                "checksum minisig is not valid UTF-8".into(),
+                            )),
+                        },
+                        Err(e) => Err(DownloadError::Checksum(e.to_string())),
+                    }
                 }
+                Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND && !require_signature => {
+                    tracing::debug!(
+                        sig_url,
+                        "detached checksum minisig not published; relying on HTTPS"
+                    );
+                    Ok(())
+                }
+                Ok(r) => {
+                    if require_signature {
+                        Err(DownloadError::Checksum(format!(
+                            "required checksum signature `{sig_url}` returned HTTP {} (set GFL_TOGO_MINISIGN_KEY in CI to publish `.minisig`)",
+                            r.status().as_u16()
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => {
+                    if require_signature {
+                        Err(DownloadError::Checksum(format!(
+                            "required checksum signature `{sig_url}` unavailable: {e}"
+                        )))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(e) = sig_check {
+                errors.push(format!("{checksum_url}: {e}"));
+                continue;
             }
         }
+        let text = String::from_utf8_lossy(&raw);
+        let Some(sha256) = parse_checksum_file(&text, &iso.filename) else {
+            errors.push(format!("{} not listed in {checksum_url}", iso.filename));
+            continue;
+        };
+        let multipart_parts = parse_multipart_checksums(&text, &iso.filename, &iso.relative_path);
+        return Ok(ResolvedChecksum {
+            sha256,
+            multipart_parts,
+        });
     }
-    let text = String::from_utf8_lossy(&raw);
-    let sha256 = parse_checksum_file(&text, &iso.filename).ok_or_else(|| {
-        DownloadError::Checksum(format!(
-            "{} not listed in {}",
-            iso.filename, iso.checksum_url
-        ))
-    })?;
-    let multipart_parts = parse_multipart_checksums(&text, &iso.filename, &iso.relative_path);
-    Ok(ResolvedChecksum {
-        sha256,
-        multipart_parts,
-    })
+    Err(DownloadError::Checksum(errors.join("; ")))
 }
 
 /// Like [`resolve_expected_sha256`], and when `trusted_pubkeys` is non-empty also fetches and
@@ -354,6 +410,25 @@ pub async fn resolve_expected_sha256_verified(
     resolve_expected_checksum_verified(client, iso, trusted_pubkeys, require_signature)
         .await
         .map(|r| r.sha256)
+}
+
+/// Mirror-accelerated variant of [`resolve_expected_sha256_verified`].
+pub async fn resolve_expected_sha256_verified_with_mirror(
+    client: &reqwest::Client,
+    iso: &IsoSpec,
+    trusted_pubkeys: &[&str],
+    require_signature: bool,
+    github_mirror: Option<&str>,
+) -> Result<String, DownloadError> {
+    resolve_expected_checksum_verified_with_mirror(
+        client,
+        iso,
+        trusted_pubkeys,
+        require_signature,
+        github_mirror,
+    )
+    .await
+    .map(|r| r.sha256)
 }
 
 /// Stream a local file through SHA-256 (for user-supplied ISOs).
@@ -391,6 +466,37 @@ pub fn sha256_file_cancellable(
             break;
         }
         h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Stream a byte range `[start_offset .. start_offset + len)` of a local file through SHA-256
+/// while checking `cancel_flag` every 1 MiB chunk.
+fn sha256_file_range_cancellable(
+    path: &Path,
+    start_offset: u64,
+    len: u64,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, DownloadError> {
+    if is_cancelled(cancel_flag) {
+        return Err(DownloadError::Cancelled);
+    }
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(start_offset))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut remaining = len;
+    while remaining > 0 {
+        if is_cancelled(cancel_flag) {
+            return Err(DownloadError::Cancelled);
+        }
+        let want = (remaining as usize).min(buf.len());
+        let n = f.read(&mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        remaining -= n as u64;
     }
     Ok(hex::encode(h.finalize()))
 }
@@ -571,117 +677,168 @@ pub async fn download_iso_with_fallback_cancellable(
     let mut cached_multipart: Option<Vec<(String, String)>> = opts.pre_resolved_multipart.clone();
 
     for base in mirror_bases {
-        let url = join_url(base, &iso.relative_path);
-        for _ in 0..opts.attempts_per_mirror.max(1) {
-            if is_cancelled(cancel_flag.as_deref()) {
-                return Err(DownloadError::Cancelled);
-            }
-            match attempt(
+        let raw_url = join_url(base, &iso.relative_path);
+        // If `pre_resolved_multipart` already identified contiguous `.partNN` chunks from the
+        // Minisign-verified `SHA256SUMS`, download those chunks directly without wasting a doomed
+        // HTTP 404 round-trip on the unsplit filename.
+        if let Some(parts) = cached_multipart.as_deref()
+            && !parts.is_empty()
+        {
+            match download_multipart_from_mirror(
                 client,
-                &url,
+                base,
+                parts,
+                dest,
                 &part,
                 iso.size_bytes,
+                expected_sha256,
                 opts,
-                cancel_flag.as_deref(),
+                cancel_flag.clone(),
                 &mut on_event,
             )
             .await
             {
-                Ok(streamed_sha) => {
-                    let actual = match streamed_sha {
-                        Some(sha) => sha,
-                        None => {
-                            let cancel_for_hash = cancel_flag.clone();
-                            tokio::task::spawn_blocking({
-                                let part = part.clone();
-                                move || sha256_file_cancellable(&part, cancel_for_hash.as_deref())
-                            })
-                            .await
-                            .map_err(|e| std::io::Error::other(e.to_string()))??
-                        }
-                    };
-                    if actual.eq_ignore_ascii_case(expected_sha256) {
-                        tokio::fs::rename(&part, dest).await?;
-                        on_event(DownloadEvent::Verified { sha256: actual });
-                        return Ok(dest.to_path_buf());
-                    }
-                    let _ = tokio::fs::remove_file(&part).await;
-                    let reason = format!("checksum mismatch (got {actual})");
+                Ok(done_path) => return Ok(done_path),
+                Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                Err(e) => {
+                    let mp_reason = format!("multipart download failed: {e}");
                     on_event(DownloadEvent::MirrorFailed {
-                        url: url.clone(),
-                        reason: reason.clone(),
+                        url: raw_url.clone(),
+                        reason: mp_reason.clone(),
                     });
-                    failures.push(format!("{url}: {reason}"));
-                    break;
-                }
-                Err(AttemptError::Cancelled) => return Err(DownloadError::Cancelled),
-                Err(AttemptError::FatalIo(io_err)) => return Err(DownloadError::Io(io_err)),
-                Err(AttemptError::Retryable(reason)) => {
-                    // Check if single-file HTTP 404 is actually a multi-part (<2 GiB/chunk) release artifact.
-                    if reason == "HTTP 404" && !iso.checksum_url.is_empty() {
-                        if cached_multipart.is_none() {
-                            cached_multipart = Some(
-                                fetch_checksum_document(client, &iso.checksum_url)
-                                    .await
-                                    .map(|doc| {
-                                        parse_multipart_checksums(
-                                            &doc,
-                                            &iso.filename,
-                                            &iso.relative_path,
-                                        )
-                                    })
-                                    .unwrap_or_default(),
-                            );
-                        }
-                        if let Some(parts) = cached_multipart.as_deref()
-                            && !parts.is_empty()
-                        {
-                            match download_multipart_from_mirror(
-                                client,
-                                base,
-                                parts,
-                                dest,
-                                &part,
-                                iso.size_bytes,
-                                expected_sha256,
-                                opts,
-                                cancel_flag.clone(),
-                                &mut on_event,
-                            )
-                            .await
-                            {
-                                Ok(done_path) => return Ok(done_path),
-                                Err(DownloadError::Cancelled) => {
-                                    return Err(DownloadError::Cancelled);
-                                }
-                                Err(e) => {
-                                    let mp_reason = format!("multipart download failed: {e}");
-                                    on_event(DownloadEvent::MirrorFailed {
-                                        url: url.clone(),
-                                        reason: mp_reason.clone(),
-                                    });
-                                    failures.push(format!("{url}: {mp_reason}"));
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    on_event(DownloadEvent::MirrorFailed {
-                        url: url.clone(),
-                        reason: reason.clone(),
-                    });
-                    failures.push(format!("{url}: {reason}"));
-                }
-                Err(AttemptError::Restart(reason)) => {
-                    let _ = tokio::fs::remove_file(&part).await;
-                    on_event(DownloadEvent::MirrorFailed {
-                        url: url.clone(),
-                        reason: reason.clone(),
-                    });
-                    failures.push(format!("{url}: {reason}"));
+                    failures.push(format!("{raw_url}: {mp_reason}"));
+                    continue;
                 }
             }
         }
+
+        let candidate_urls = build_github_candidate_urls(&raw_url, opts.github_mirror.as_deref());
+        let mut switched_to_multipart = false;
+        'cand: for url in candidate_urls {
+            for _ in 0..opts.attempts_per_mirror.max(1) {
+                if is_cancelled(cancel_flag.as_deref()) {
+                    return Err(DownloadError::Cancelled);
+                }
+                match attempt_at_offset(
+                    client,
+                    &url,
+                    &part,
+                    0,
+                    iso.size_bytes,
+                    opts,
+                    cancel_flag.as_deref(),
+                    None,
+                    &mut on_event,
+                )
+                .await
+                {
+                    Ok((_, streamed_sha)) => {
+                        let actual = match streamed_sha {
+                            Some(sha) => sha,
+                            None => {
+                                let cancel_for_hash = cancel_flag.clone();
+                                tokio::task::spawn_blocking({
+                                    let part = part.clone();
+                                    move || {
+                                        sha256_file_cancellable(&part, cancel_for_hash.as_deref())
+                                    }
+                                })
+                                .await
+                                .map_err(|e| std::io::Error::other(e.to_string()))??
+                            }
+                        };
+                        if actual.eq_ignore_ascii_case(expected_sha256) {
+                            let stale_state =
+                                dest.with_file_name(format!("{dest_name}.parts.state"));
+                            let _ = tokio::fs::remove_file(&stale_state).await;
+                            tokio::fs::rename(&part, dest).await?;
+                            on_event(DownloadEvent::Verified { sha256: actual });
+                            return Ok(dest.to_path_buf());
+                        }
+                        let _ = tokio::fs::remove_file(&part).await;
+                        let reason = format!("checksum mismatch (got {actual})");
+                        on_event(DownloadEvent::MirrorFailed {
+                            url: url.clone(),
+                            reason: reason.clone(),
+                        });
+                        failures.push(format!("{url}: {reason}"));
+                        break;
+                    }
+                    Err(AttemptError::Cancelled) => return Err(DownloadError::Cancelled),
+                    Err(AttemptError::FatalIo(io_err)) => return Err(DownloadError::Io(io_err)),
+                    Err(AttemptError::Retryable(reason)) => {
+                        // Check if single-file HTTP 404 is actually a multi-part (<2 GiB/chunk) release artifact.
+                        if reason == "HTTP 404" && !iso.checksum_url.is_empty() {
+                            if cached_multipart.is_none() {
+                                let c_urls = build_github_candidate_urls(
+                                    &iso.checksum_url,
+                                    opts.github_mirror.as_deref(),
+                                );
+                                let mut parsed_parts = Vec::new();
+                                for cu in c_urls {
+                                    if let Ok(doc) = fetch_checksum_document(client, &cu).await {
+                                        parsed_parts = parse_multipart_checksums(
+                                            &doc,
+                                            &iso.filename,
+                                            &iso.relative_path,
+                                        );
+                                        break;
+                                    }
+                                }
+                                cached_multipart = Some(parsed_parts);
+                            }
+                            if let Some(parts) = cached_multipart.as_deref()
+                                && !parts.is_empty()
+                            {
+                                switched_to_multipart = true;
+                                match download_multipart_from_mirror(
+                                    client,
+                                    base,
+                                    parts,
+                                    dest,
+                                    &part,
+                                    iso.size_bytes,
+                                    expected_sha256,
+                                    opts,
+                                    cancel_flag.clone(),
+                                    &mut on_event,
+                                )
+                                .await
+                                {
+                                    Ok(done_path) => return Ok(done_path),
+                                    Err(DownloadError::Cancelled) => {
+                                        return Err(DownloadError::Cancelled);
+                                    }
+                                    Err(e) => {
+                                        let mp_reason = format!("multipart download failed: {e}");
+                                        on_event(DownloadEvent::MirrorFailed {
+                                            url: url.clone(),
+                                            reason: mp_reason.clone(),
+                                        });
+                                        failures.push(format!("{url}: {mp_reason}"));
+                                        break 'cand;
+                                    }
+                                }
+                            }
+                        }
+                        on_event(DownloadEvent::MirrorFailed {
+                            url: url.clone(),
+                            reason: reason.clone(),
+                        });
+                        failures.push(format!("{url}: {reason}"));
+                    }
+                    Err(AttemptError::Restart(reason)) => {
+                        let _ = tokio::fs::remove_file(&part).await;
+                        on_event(DownloadEvent::MirrorFailed {
+                            url: url.clone(),
+                            reason: reason.clone(),
+                        });
+                        failures.push(format!("{url}: {reason}"));
+                    }
+                }
+            }
+        }
+        let _ = switched_to_multipart;
     }
     Err(DownloadError::AllMirrorsFailed(failures.join("; ")))
 }
@@ -690,15 +847,29 @@ pub async fn download_iso_with_fallback_cancellable(
 struct MultipartResumeState {
     completed_parts: usize,
     assembled_bytes: u64,
+    expected_full_sha256: String,
     part_hashes: Vec<String>,
 }
 
 fn parse_multipart_state(raw: &str) -> Option<MultipartResumeState> {
     let mut lines = raw.lines();
     let header = lines.next()?.trim();
-    let (count_str, bytes_str) = header.split_once(':')?;
-    let completed_parts = count_str.parse::<usize>().ok()?;
-    let assembled_bytes = bytes_str.parse::<u64>().ok()?;
+    let mut parts = header.split(':');
+    if parts.next()? != "v2" {
+        return None;
+    }
+    let completed_parts = parts.next()?.parse::<usize>().ok()?;
+    let assembled_bytes = parts.next()?.parse::<u64>().ok()?;
+    let expected_full_sha256 = parts.next()?.trim().to_ascii_lowercase();
+    if parts.next().is_some()
+        || expected_full_sha256.len() != 64
+        || !expected_full_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    if (completed_parts == 0) != (assembled_bytes == 0) {
+        return None;
+    }
     let mut part_hashes = Vec::with_capacity(completed_parts);
     for l in lines {
         let h = l.trim();
@@ -712,17 +883,143 @@ fn parse_multipart_state(raw: &str) -> Option<MultipartResumeState> {
     Some(MultipartResumeState {
         completed_parts,
         assembled_bytes,
+        expected_full_sha256,
         part_hashes,
     })
 }
 
 fn serialize_multipart_state(st: &MultipartResumeState) -> String {
-    let mut out = format!("{}:{}\n", st.completed_parts, st.assembled_bytes);
+    let mut out = format!(
+        "v2:{}:{}:{}\n",
+        st.completed_parts,
+        st.assembled_bytes,
+        st.expected_full_sha256.to_ascii_lowercase()
+    );
     for h in &st.part_hashes {
         out.push_str(h);
         out.push('\n');
     }
     out
+}
+
+fn is_non_binary_probe_response(resp: &reqwest::Response) -> bool {
+    let ct = response_content_type(resp);
+    if is_captive_html(ct, &[]) {
+        return true;
+    }
+    ct.is_some_and(|t| t.to_ascii_lowercase().starts_with("text/"))
+}
+
+fn parse_header_content_length(resp: &reqwest::Response) -> Option<u64> {
+    resp.headers()
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or_else(|| resp.content_length().filter(|&n| n > 0))
+}
+
+async fn probe_single_part_length(
+    client: &reqwest::Client,
+    raw_part_url: &str,
+    github_mirror: Option<&str>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Option<u64> {
+    let candidates = build_github_candidate_urls(raw_part_url, github_mirror);
+    let probe_timeout = Duration::from_secs(6);
+    for url in candidates {
+        if is_cancelled(cancel_flag) {
+            return None;
+        }
+        // 1. Cheap HEAD request for Content-Length (rejecting HTML/text error or captive pages).
+        // NOTE: `reqwest::Response::content_length()` inspects Hyper's body size hint (0 for
+        // bodyless HEAD responses), so we parse the `Content-Length` HTTP header directly first.
+        let mut try_range_fallback = false;
+        if let Ok(Ok(Ok(resp))) = await_with_stall_and_cancel(
+            client.head(&url).timeout(probe_timeout).send(),
+            probe_timeout,
+            cancel_flag,
+        )
+        .await
+        {
+            let status = resp.status();
+            if status.is_success() && !is_non_binary_probe_response(&resp) {
+                if let Some(cl) = parse_header_content_length(&resp) {
+                    return Some(cl);
+                }
+                try_range_fallback = true;
+            } else if matches!(
+                status,
+                reqwest::StatusCode::METHOD_NOT_ALLOWED | reqwest::StatusCode::NOT_IMPLEMENTED
+            ) {
+                try_range_fallback = true;
+            }
+        }
+        if !try_range_fallback {
+            // Do not waste another 6s timeout probing an unreachable, 403/404, or captive-HTML host.
+            continue;
+        }
+        // 2. Fallback: 1-byte Range GET (`Content-Range: bytes 0-0/<total>`)
+        if let Ok(Ok(Ok(resp))) = await_with_stall_and_cancel(
+            client
+                .get(&url)
+                .header(reqwest::header::RANGE, "bytes=0-0")
+                .timeout(probe_timeout)
+                .send(),
+            probe_timeout,
+            cancel_flag,
+        )
+        .await
+            && !is_non_binary_probe_response(&resp)
+        {
+            if let Some(cr) = parse_content_range(&resp)
+                && let Some(total) = cr.total.filter(|&n| n > 0)
+            {
+                return Some(total);
+            }
+            if resp.status() == reqwest::StatusCode::OK
+                && let Some(cl) = resp.content_length().filter(|&n| n > 0)
+            {
+                return Some(cl);
+            }
+        }
+    }
+    None
+}
+
+async fn probe_multipart_sizes(
+    client: &reqwest::Client,
+    base: &str,
+    parts: &[(String, String)],
+    start_idx: usize,
+    github_mirror: Option<&str>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Vec<Option<u64>> {
+    let mut known: Vec<Option<u64>> = vec![None; parts.len()];
+    let futs = (start_idx..parts.len()).map(|idx| {
+        let raw_url = join_url(base, &parts[idx].0);
+        let gm = github_mirror.map(str::to_string);
+        async move {
+            let sz = probe_single_part_length(client, &raw_url, gm.as_deref(), cancel_flag).await;
+            (idx, sz)
+        }
+    });
+    let probed: Vec<(usize, Option<u64>)> = futures::stream::iter(futs)
+        .buffer_unordered(4)
+        .collect()
+        .await;
+    for (idx, sz) in probed {
+        known[idx] = sz;
+    }
+    known
+}
+
+async fn truncate_assembled_to(path: &Path, len: u64) {
+    if len == 0 {
+        let _ = tokio::fs::remove_file(path).await;
+    } else if let Ok(f) = tokio::fs::OpenOptions::new().write(true).open(path).await {
+        let _ = f.set_len(len).await;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -743,200 +1040,240 @@ async fn download_multipart_from_mirror(
         .and_then(|n| n.to_str())
         .unwrap_or("download.iso");
     let state_path = dest.with_file_name(format!("{dest_name}.parts.state"));
-    let chunk_tmp = dest.with_file_name(format!("{dest_name}.chunk.part"));
+    let legacy_chunk_tmp = dest.with_file_name(format!("{dest_name}.chunk.part"));
+    let _ = tokio::fs::remove_file(&legacy_chunk_tmp).await;
 
     // Validate existing assembled partial file against recorded verified chunks so resumes
-    // never re-download already-verified 1.9 GiB parts. If an earlier append was interrupted
-    // mid-chunk (`meta.len() > st.assembled_bytes`), truncate cleanly back to the last verified
-    // chunk boundary instead of discarding gigabytes of valid prior parts.
-    let mut state = match (
+    // never re-download already-verified 1.9 GiB parts, while preserving any partial bytes of the
+    // currently in-flight chunk (`meta.len() > st.assembled_bytes`) for seamless mid-chunk resume!
+    // If `state_path` is missing or stale (e.g. from an older release with different part hashes),
+    // wipe BOTH `assembled_part` and `state_path` so we never splice new release chunks onto old bytes.
+    let (mut state, state_valid) = match (
         tokio::fs::read_to_string(&state_path).await,
         tokio::fs::metadata(assembled_part).await,
     ) {
         (Ok(raw), Ok(meta)) => match parse_multipart_state(&raw) {
             Some(st)
-                if st.completed_parts <= parts.len()
-                    && meta.len() >= st.assembled_bytes
+                if st
+                    .expected_full_sha256
+                    .eq_ignore_ascii_case(expected_full_sha256)
+                    && st.completed_parts <= parts.len()
+                    && (if st.completed_parts == parts.len() {
+                        meta.len() == st.assembled_bytes
+                    } else {
+                        meta.len() >= st.assembled_bytes
+                    })
                     && st
                         .part_hashes
                         .iter()
                         .zip(parts.iter().map(|(_, sha)| sha))
                         .all(|(got, want)| got.eq_ignore_ascii_case(want)) =>
             {
-                if meta.len() > st.assembled_bytes {
-                    let f = tokio::fs::OpenOptions::new()
-                        .write(true)
-                        .open(assembled_part)
-                        .await?;
-                    f.set_len(st.assembled_bytes).await?;
-                }
-                st
+                (st, true)
             }
-            _ => MultipartResumeState::default(),
+            _ => (MultipartResumeState::default(), false),
         },
-        _ => MultipartResumeState::default(),
+        _ => (MultipartResumeState::default(), false),
     };
 
-    if state.completed_parts == 0 {
+    if !state_valid {
         let _ = tokio::fs::remove_file(assembled_part).await;
         let _ = tokio::fs::remove_file(&state_path).await;
+        state = MultipartResumeState {
+            completed_parts: 0,
+            assembled_bytes: 0,
+            expected_full_sha256: expected_full_sha256.to_ascii_lowercase(),
+            part_hashes: Vec::new(),
+        };
     }
 
-    // When assembling from part 0, hash chunks as they are appended so we skip a redundant
-    // multi-GB full-file disk pass at the end.
-    let mut streaming_full_hasher: Option<Sha256> = (state.completed_parts == 0).then(Sha256::new);
+    // Concurrently probe exact Content-Length for all remaining chunks so the progress bar shows
+    // the true total byte size from byte 0 (no 1.9 GiB * N overestimation or end-of-download jump).
+    let mut known_part_sizes = probe_multipart_sizes(
+        client,
+        base,
+        parts,
+        state.completed_parts,
+        opts.github_mirror.as_deref(),
+        cancel_flag.as_deref(),
+    )
+    .await;
+    if is_cancelled(cancel_flag.as_deref()) {
+        return Err(DownloadError::Cancelled);
+    }
+
+    // Persist initial v2 state header bound to `expected_full_sha256` BEFORE starting chunk 0 so
+    // an interrupted multi-GB `part00` download resumes cleanly via HTTP Range on retry instead of
+    // being treated as an untrusted legacy/stale `.part` file.
+    if !state_valid {
+        tokio::fs::write(&state_path, serialize_multipart_state(&state)).await?;
+    }
+
+    // When assembling cleanly from byte 0, clone-commit the streaming full-file SHA-256 hasher
+    // per chunk so we avoid a redundant multi-GB disk read at the end AND eliminate the 1.9 GiB
+    // post-chunk copy stall completely.
+    let initial_file_len = tokio::fs::metadata(assembled_part)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut streaming_full_hasher: Option<Sha256> =
+        (state.completed_parts == 0 && initial_file_len == 0).then(Sha256::new);
 
     for (idx, (part_rel, part_expected_sha)) in parts.iter().enumerate().skip(state.completed_parts)
     {
-        let part_url = join_url(base, part_rel);
+        let raw_part_url = join_url(base, part_rel);
+        let part_candidates =
+            build_github_candidate_urls(&raw_part_url, opts.github_mirror.as_deref());
         let base_bytes = state.assembled_bytes;
         let remaining_parts = (parts.len() - idx) as u64;
-        let mut chunk_ok = false;
+        let tail_known: u64 = known_part_sizes[idx + 1..].iter().flatten().copied().sum();
+        let tail_unknown = known_part_sizes[idx + 1..]
+            .iter()
+            .filter(|s| s.is_none())
+            .count() as u64;
+        let exact_total_opt = (tail_unknown == 0)
+            .then(|| known_part_sizes[idx])
+            .flatten()
+            .map(|cur| base_bytes.saturating_add(cur).saturating_add(tail_known));
+
+        let mut chunk_done_len: Option<u64> = None;
         let mut last_err = String::new();
 
-        for _ in 0..opts.attempts_per_mirror.max(1) {
-            if is_cancelled(cancel_flag.as_deref()) {
-                return Err(DownloadError::Cancelled);
-            }
-            let mut map_event = |ev: DownloadEvent| match ev {
-                DownloadEvent::MirrorStarted { url, resume_from } => {
-                    on_event(DownloadEvent::MirrorStarted {
-                        url,
-                        resume_from: base_bytes + resume_from,
-                    });
+        'part_cand: for part_url in &part_candidates {
+            for _ in 0..opts.attempts_per_mirror.max(1) {
+                if is_cancelled(cancel_flag.as_deref()) {
+                    return Err(DownloadError::Cancelled);
                 }
-                DownloadEvent::Progress {
-                    downloaded,
-                    total: chunk_total,
-                    speed_bps,
-                    eta_secs: _,
-                } => {
-                    let overall_downloaded = base_bytes + downloaded;
-                    let est_total = if expected_total_hint > overall_downloaded {
-                        expected_total_hint
-                    } else if chunk_total > 0 {
-                        base_bytes + chunk_total.saturating_mul(remaining_parts)
-                    } else {
-                        0
-                    };
-                    let eta_secs = match speed_bps {
-                        Some(bps) if bps > 0 && est_total > overall_downloaded => {
-                            Some((est_total - overall_downloaded).div_ceil(bps))
-                        }
-                        Some(_) if est_total > 0 => Some(0),
-                        _ => None,
-                    };
-                    on_event(DownloadEvent::Progress {
-                        downloaded: overall_downloaded,
-                        total: est_total,
-                        speed_bps,
-                        eta_secs,
-                    });
-                }
-                other => on_event(other),
-            };
-
-            match attempt(
-                client,
-                &part_url,
-                &chunk_tmp,
-                0,
-                opts,
-                cancel_flag.as_deref(),
-                &mut map_event,
-            )
-            .await
-            {
-                Ok(streamed_chunk_sha) => {
-                    let actual_chunk_sha = match streamed_chunk_sha {
-                        Some(sha) => sha,
-                        None => {
-                            let cancel_for_hash = cancel_flag.clone();
-                            let chunk_path = chunk_tmp.clone();
-                            tokio::task::spawn_blocking(move || {
-                                sha256_file_cancellable(&chunk_path, cancel_for_hash.as_deref())
-                            })
-                            .await
-                            .map_err(|e| std::io::Error::other(e.to_string()))??
-                        }
-                    };
-
-                    if actual_chunk_sha.eq_ignore_ascii_case(part_expected_sha) {
-                        chunk_ok = true;
-                        break;
+                let mut cand_full_hasher = streaming_full_hasher.clone();
+                let mut map_event = |ev: DownloadEvent| match ev {
+                    DownloadEvent::MirrorStarted { url, resume_from } => {
+                        on_event(DownloadEvent::MirrorStarted {
+                            url,
+                            resume_from: base_bytes + resume_from,
+                        });
                     }
-                    let _ = tokio::fs::remove_file(&chunk_tmp).await;
-                    last_err = format!(
-                        "part {idx:02} checksum mismatch (expected {part_expected_sha}, got {actual_chunk_sha})"
-                    );
-                    on_event(DownloadEvent::MirrorFailed {
-                        url: part_url.clone(),
-                        reason: last_err.clone(),
-                    });
-                }
-                Err(AttemptError::Cancelled) => return Err(DownloadError::Cancelled),
-                Err(AttemptError::FatalIo(io_err)) => return Err(DownloadError::Io(io_err)),
-                Err(AttemptError::Retryable(reason)) => {
-                    last_err = reason.clone();
-                    on_event(DownloadEvent::MirrorFailed {
-                        url: part_url.clone(),
-                        reason,
-                    });
-                }
-                Err(AttemptError::Restart(reason)) => {
-                    let _ = tokio::fs::remove_file(&chunk_tmp).await;
-                    last_err = reason.clone();
-                    on_event(DownloadEvent::MirrorFailed {
-                        url: part_url.clone(),
-                        reason,
-                    });
+                    DownloadEvent::Progress {
+                        downloaded,
+                        total: chunk_total,
+                        speed_bps,
+                        eta_secs: _,
+                    } => {
+                        let overall_downloaded = base_bytes + downloaded;
+                        let est_total = if tail_unknown == 0 && chunk_total > 0 {
+                            base_bytes
+                                .saturating_add(chunk_total)
+                                .saturating_add(tail_known)
+                                .max(overall_downloaded)
+                        } else if let Some(exact) = exact_total_opt {
+                            exact.max(overall_downloaded)
+                        } else if expected_total_hint > overall_downloaded {
+                            expected_total_hint
+                        } else if chunk_total > 0 {
+                            base_bytes.saturating_add(chunk_total.saturating_mul(remaining_parts))
+                        } else {
+                            0
+                        };
+                        let eta_secs = match speed_bps {
+                            Some(bps) if bps > 0 && est_total > overall_downloaded => {
+                                Some((est_total - overall_downloaded).div_ceil(bps))
+                            }
+                            Some(_) if est_total > 0 => Some(0),
+                            _ => None,
+                        };
+                        on_event(DownloadEvent::Progress {
+                            downloaded: overall_downloaded,
+                            total: est_total,
+                            speed_bps,
+                            eta_secs,
+                        });
+                    }
+                    other => on_event(other),
+                };
+
+                // Do NOT pass unauthenticated `HEAD` Content-Length as a hard rejection gate:
+                // each chunk is cryptographically authenticated via Minisign-verified `part_expected_sha`.
+                match attempt_at_offset(
+                    client,
+                    part_url,
+                    assembled_part,
+                    base_bytes,
+                    0,
+                    opts,
+                    cancel_flag.as_deref(),
+                    cand_full_hasher.as_mut(),
+                    &mut map_event,
+                )
+                .await
+                {
+                    Ok((written_chunk_len, streamed_chunk_sha)) => {
+                        let (actual_chunk_sha, streamed_from_zero) = match streamed_chunk_sha {
+                            Some(sha) => (sha, true),
+                            None => {
+                                let cancel_for_hash = cancel_flag.clone();
+                                let assembled_clone = assembled_part.to_path_buf();
+                                let sha = tokio::task::spawn_blocking(move || {
+                                    sha256_file_range_cancellable(
+                                        &assembled_clone,
+                                        base_bytes,
+                                        written_chunk_len,
+                                        cancel_for_hash.as_deref(),
+                                    )
+                                })
+                                .await
+                                .map_err(|e| std::io::Error::other(e.to_string()))??;
+                                (sha, false)
+                            }
+                        };
+
+                        if actual_chunk_sha.eq_ignore_ascii_case(part_expected_sha) {
+                            known_part_sizes[idx] = Some(written_chunk_len);
+                            if streamed_from_zero {
+                                streaming_full_hasher = cand_full_hasher;
+                            } else {
+                                // Resumed mid-chunk: fall back to final full-file SHA-256 verification.
+                                streaming_full_hasher = None;
+                            }
+                            chunk_done_len = Some(written_chunk_len);
+                            break 'part_cand;
+                        }
+                        truncate_assembled_to(assembled_part, base_bytes).await;
+                        last_err = format!(
+                            "part {idx:02} checksum mismatch (expected {part_expected_sha}, got {actual_chunk_sha})"
+                        );
+                        on_event(DownloadEvent::MirrorFailed {
+                            url: part_url.clone(),
+                            reason: last_err.clone(),
+                        });
+                    }
+                    Err(AttemptError::Cancelled) => return Err(DownloadError::Cancelled),
+                    Err(AttemptError::FatalIo(io_err)) => return Err(DownloadError::Io(io_err)),
+                    Err(AttemptError::Retryable(reason)) => {
+                        last_err = reason.clone();
+                        on_event(DownloadEvent::MirrorFailed {
+                            url: part_url.clone(),
+                            reason,
+                        });
+                    }
+                    Err(AttemptError::Restart(reason)) => {
+                        truncate_assembled_to(assembled_part, base_bytes).await;
+                        last_err = reason.clone();
+                        on_event(DownloadEvent::MirrorFailed {
+                            url: part_url.clone(),
+                            reason,
+                        });
+                    }
                 }
             }
         }
 
-        if !chunk_ok {
+        let Some(appended) = chunk_done_len else {
             return Err(DownloadError::AllMirrorsFailed(format!(
-                "{part_url}: {last_err}"
+                "{raw_part_url}: {last_err}"
             )));
-        }
-
-        // Append verified chunk into `assembled_part` and delete `chunk_tmp` immediately so
-        // peak extra disk space stays <= 1 chunk (~1.9 GiB).
-        let mut src = tokio::fs::File::open(&chunk_tmp).await?;
-        let mut dst = if idx == 0 && state.assembled_bytes == 0 {
-            tokio::fs::File::create(assembled_part).await?
-        } else {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(assembled_part)
-                .await?
         };
-        let mut buf = vec![0u8; 1 << 20];
-        let mut appended: u64 = 0;
-        loop {
-            if is_cancelled(cancel_flag.as_deref()) {
-                let _ = dst.flush().await;
-                let _ = dst.set_len(state.assembled_bytes).await;
-                return Err(DownloadError::Cancelled);
-            }
-            let n = src.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            dst.write_all(&buf[..n]).await?;
-            if let Some(h) = streaming_full_hasher.as_mut() {
-                h.update(&buf[..n]);
-            }
-            appended += n as u64;
-        }
-        dst.flush().await?;
-        drop(dst);
-        drop(src);
-        let _ = tokio::fs::remove_file(&chunk_tmp).await;
 
         state.completed_parts = idx + 1;
-        state.assembled_bytes += appended;
+        state.assembled_bytes = base_bytes + appended;
         state.part_hashes.push(part_expected_sha.clone());
         tokio::fs::write(&state_path, serialize_multipart_state(&state)).await?;
     }
@@ -976,24 +1313,33 @@ async fn download_multipart_from_mirror(
     Ok(dest.to_path_buf())
 }
 
-async fn attempt(
+#[allow(clippy::too_many_arguments)]
+async fn attempt_at_offset(
     client: &reqwest::Client,
     url: &str,
     part: &Path,
+    base_offset: u64,
     expected_size: u64,
     opts: &DownloadOptions,
     cancel_flag: Option<&AtomicBool>,
+    mut extra_hasher: Option<&mut Sha256>,
     on_event: &mut impl FnMut(DownloadEvent),
-) -> Result<Option<String>, AttemptError> {
+) -> Result<(u64, Option<String>), AttemptError> {
     if is_cancelled(cancel_flag) {
         return Err(AttemptError::Cancelled);
     }
-    let have = tokio::fs::metadata(part)
+    let file_len = tokio::fs::metadata(part)
         .await
         .map(|m| m.len())
         .unwrap_or(0);
+    if file_len < base_offset {
+        return Err(AttemptError::Restart(
+            "partial file truncated below chunk boundary".into(),
+        ));
+    }
+    let have = file_len.saturating_sub(base_offset);
     if expected_size > 0 && have == expected_size {
-        return Ok(None);
+        return Ok((have, None));
     }
     if expected_size > 0 && have > expected_size {
         return Err(AttemptError::Restart(
@@ -1081,6 +1427,11 @@ async fn attempt(
             0
         }
         (h, 416) if h > 0 => {
+            if let Some(cr) = parse_content_range(&resp)
+                && cr.total == Some(h)
+            {
+                return Ok((h, None));
+            }
             return Err(AttemptError::Restart(
                 "HTTP 416 (stale partial file; restarting)".into(),
             ));
@@ -1094,12 +1445,21 @@ async fn attempt(
             AttemptError::Retryable(e.to_string())
         }
     };
-    let mut file = if offset == 0 {
-        tokio::fs::File::create(part).await
+    let write_start = base_offset + offset;
+    let mut file = if write_start == 0 {
+        tokio::fs::File::create(part).await.map_err(map_io)?
     } else {
-        tokio::fs::OpenOptions::new().append(true).open(part).await
-    }
-    .map_err(map_io)?;
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(part)
+            .await
+            .map_err(map_io)?;
+        f.set_len(write_start).await.map_err(map_io)?;
+        f.seek(SeekFrom::Start(write_start)).await.map_err(map_io)?;
+        f
+    };
 
     let total = if expected_size > 0 {
         expected_size
@@ -1119,6 +1479,9 @@ async fn attempt(
     let mut rate_sample_bytes: u64 = 0;
     let mut smoothed_bps: Option<f64> = None;
     let mut stream_hasher = (initial_offset == 0).then(Sha256::new);
+    if initial_offset > 0 {
+        extra_hasher = None;
+    }
     let mut head_sample: Vec<u8> = Vec::with_capacity(64);
     let mut checked_head = initial_offset > 0;
 
@@ -1140,7 +1503,13 @@ async fn attempt(
             Ok(Ok(item)) => item,
         };
         let Some(chunk) = next else { break };
-        let chunk = chunk.map_err(|e| AttemptError::Retryable(e.to_string()))?;
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = file.flush().await;
+                return Err(AttemptError::Retryable(e.to_string()));
+            }
+        };
         if !checked_head {
             let take = (64 - head_sample.len()).min(chunk.len());
             head_sample.extend_from_slice(&chunk[..take]);
@@ -1148,7 +1517,7 @@ async fn attempt(
                 checked_head = true;
                 if is_captive_html(content_type.as_deref(), &head_sample) {
                     drop(file);
-                    let _ = tokio::fs::remove_file(part).await;
+                    truncate_assembled_to(part, base_offset).await;
                     return Err(AttemptError::Retryable(
                         "unexpected HTML response (captive portal or soft 404)".into(),
                     ));
@@ -1158,6 +1527,9 @@ async fn attempt(
         file.write_all(&chunk).await.map_err(map_io)?;
         if let Some(h) = stream_hasher.as_mut() {
             h.update(&chunk);
+        }
+        if let Some(eh) = extra_hasher.as_deref_mut() {
+            eh.update(&chunk);
         }
         let chunk_len = chunk.len() as u64;
         offset += chunk_len;
@@ -1219,7 +1591,7 @@ async fn attempt(
     }
     if !checked_head && is_captive_html(content_type.as_deref(), &head_sample) {
         drop(file);
-        let _ = tokio::fs::remove_file(part).await;
+        truncate_assembled_to(part, base_offset).await;
         return Err(AttemptError::Retryable(
             "unexpected HTML response (captive portal or soft 404)".into(),
         ));
@@ -1246,7 +1618,7 @@ async fn attempt(
             "connection closed early ({offset}/{expected_size} bytes)"
         )));
     }
-    Ok(stream_hasher.map(|h| hex::encode(h.finalize())))
+    Ok((offset, stream_hasher.map(|h| hex::encode(h.finalize()))))
 }
 
 #[cfg(test)]
@@ -1510,5 +1882,736 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(verified, hash);
+    }
+
+    #[tokio::test]
+    async fn multipart_head_reports_exact_total_and_zero_copy_resume_works() {
+        use gfl_testkit::{MockServer, Route};
+
+        // Deliberately uneven part sizes matching Bazzite To-Go (~1.9G + ~1.9G + ~0.27G)
+        let p0 = vec![0xA1u8; 4096];
+        let p1 = vec![0xB2u8; 4096];
+        let p2 = vec![0xC3u8; 512];
+        let mut full = Vec::new();
+        full.extend_from_slice(&p0);
+        full.extend_from_slice(&p1);
+        full.extend_from_slice(&p2);
+
+        let exact_total = full.len() as u64;
+        let h_full = hex::encode(Sha256::digest(&full));
+        let h0 = hex::encode(Sha256::digest(&p0));
+        let h1 = hex::encode(Sha256::digest(&p1));
+        let h2 = hex::encode(Sha256::digest(&p2));
+
+        let srv = MockServer::start([
+            ("/img.raw.zst.part00", Route::ok(p0.clone())),
+            ("/img.raw.zst.part01", Route::ok(p1.clone())),
+            ("/img.raw.zst.part02", Route::ok(p2.clone())),
+        ])
+        .await;
+
+        let iso = IsoSpec {
+            filename: "img.raw.zst".into(),
+            size_bytes: 0,
+            sha256: None,
+            checksum_url: String::new(),
+            relative_path: "img.raw.zst".into(),
+        };
+        let opts = DownloadOptions {
+            pre_resolved_multipart: Some(vec![
+                ("img.raw.zst.part00".into(), h0.clone()),
+                ("img.raw.zst.part01".into(), h1.clone()),
+                ("img.raw.zst.part02".into(), h2.clone()),
+            ]),
+            ..DownloadOptions::default()
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("img.raw.zst");
+
+        // Pre-seed completed part00 + half of part01 to verify zero-copy mid-chunk resume
+        let part_path = tmp.path().join("img.raw.zst.part");
+        let state_path = tmp.path().join("img.raw.zst.parts.state");
+        let mut partial = p0.clone();
+        partial.extend_from_slice(&p1[..2048]);
+        std::fs::write(&part_path, &partial).unwrap();
+        std::fs::write(&state_path, format!("v2:1:{}:{h_full}\n{h0}\n", p0.len())).unwrap();
+
+        let mut progress_totals = Vec::new();
+        let out = download_iso_with_fallback(
+            &reqwest::Client::new(),
+            &iso,
+            &[srv.url("")],
+            &dest,
+            &h_full,
+            &opts,
+            |ev| {
+                if let DownloadEvent::Progress { total, .. } = ev {
+                    progress_totals.push(total);
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), full);
+        // Zero `chunk.part` temp file should exist!
+        assert!(!tmp.path().join("img.raw.zst.chunk.part").exists());
+        // Part 0 was already verified on disk and must NOT have been re-downloaded!
+        assert_eq!(srv.hits("/img.raw.zst.part00"), 0);
+        // Every progress event must report the exact total (8704), NEVER an inflated `4096 * 3 = 12288`!
+        assert!(!progress_totals.is_empty());
+        for &tot in &progress_totals {
+            assert_eq!(
+                tot, exact_total,
+                "inflated total detected: {progress_totals:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_wipes_stale_state_and_survives_poisoned_head_probe() {
+        use gfl_testkit::{MockServer, Route};
+
+        let p0 = vec![0x11u8; 4096];
+        let p1 = vec![0x22u8; 1024];
+        let mut full = Vec::new();
+        full.extend_from_slice(&p0);
+        full.extend_from_slice(&p1);
+        let h_full = hex::encode(Sha256::digest(&full));
+        let h0 = hex::encode(Sha256::digest(&p0));
+        let h1 = hex::encode(Sha256::digest(&p1));
+
+        // Server #1: returns `200 OK` with `Content-Type: text/html` on HEAD & GET (captive/WAF proxy).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = listener.local_addr().unwrap();
+        let bad_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let is_head = buf.starts_with(b"HEAD ");
+                    let body = b"<html><body>Rate limited by proxy</body></html>";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    if !is_head {
+                        let _ = sock.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        // Server #2: returns WRONG Content-Length (128) on HEAD (even with octet-stream),
+        // while GET serves the genuine binary chunks — proves unauthenticated HEAD never breaks GET!
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lie_addr = listener2.local_addr().unwrap();
+        let p0_srv = p0.clone();
+        let p1_srv = p1.clone();
+        let lie_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener2.accept().await else {
+                    break;
+                };
+                let p0_c = p0_srv.clone();
+                let p1_c = p1_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let is_head = first_line.starts_with("HEAD ");
+                    let body = if first_line.contains("part00") {
+                        &p0_c
+                    } else {
+                        &p1_c
+                    };
+                    if is_head {
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 128\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let iso = IsoSpec {
+            filename: "img.raw.zst".into(),
+            size_bytes: 0,
+            sha256: None,
+            checksum_url: String::new(),
+            relative_path: "img.raw.zst".into(),
+        };
+        let opts = DownloadOptions {
+            attempts_per_mirror: 1,
+            pre_resolved_multipart: Some(vec![
+                ("img.raw.zst.part00".into(), h0),
+                ("img.raw.zst.part01".into(), h1),
+            ]),
+            ..DownloadOptions::default()
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("img.raw.zst");
+
+        // Pre-seed a STALE `.parts.state` + `.part` from an older release (different hash, smaller than p0).
+        // With `attempts_per_mirror: 1`, failing to wipe stale `.part` would splice old bytes onto new p0 and fail!
+        std::fs::write(tmp.path().join("img.raw.zst.part"), vec![0xEEu8; 1024]).unwrap();
+        std::fs::write(
+            tmp.path().join("img.raw.zst.parts.state"),
+            format!("1:1024\n{}\n", "a".repeat(64)),
+        )
+        .unwrap();
+
+        let out = download_iso_with_fallback(
+            &reqwest::Client::new(),
+            &iso,
+            &[format!("http://{bad_addr}"), format!("http://{lie_addr}")],
+            &dest,
+            &h_full,
+            &opts,
+            |_| {},
+        )
+        .await
+        .expect(
+            "fallback must succeed despite HTML HEAD, lying binary HEAD, and stale release state",
+        );
+        assert_eq!(out, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), full);
+
+        bad_task.abort();
+        lie_task.abort();
+
+        // Also verify `probe_single_part_length` strictly rejects HTML HEAD responses.
+        let html_srv = MockServer::start([("/x.part00", Route::ok(p0))]).await;
+        let probed = probe_single_part_length(
+            &reqwest::Client::new(),
+            &html_srv.url("/x.part00"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(probed, Some(4096));
+    }
+
+    #[tokio::test]
+    async fn multipart_preserves_mid_part00_resume_and_wipes_mismatched_release_state() {
+        use std::sync::Mutex;
+
+        let mut p0 = Vec::with_capacity(64 * 1024);
+        for i in 0..(64 * 1024) {
+            p0.push(((i * 31 + 7) & 0xFF) as u8);
+        }
+        let p1 = vec![0xB7u8; 8 * 1024];
+        let mut full = Vec::new();
+        full.extend_from_slice(&p0);
+        full.extend_from_slice(&p1);
+
+        let h_full = hex::encode(Sha256::digest(&full));
+        let h0 = hex::encode(Sha256::digest(&p0));
+        let h1 = hex::encode(Sha256::digest(&p1));
+        let split_at = 24 * 1024usize;
+
+        let part00_ranges: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let drop_first_part00 = Arc::new(AtomicBool::new(true));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p0_srv = p0.clone();
+        let p1_srv = p1.clone();
+        let ranges_srv = part00_ranges.clone();
+        let drop_flag_srv = drop_first_part00.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p0_c = p0_srv.clone();
+                let p1_c = p1_srv.clone();
+                let ranges_c = ranges_srv.clone();
+                let drop_c = drop_flag_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let mut tokens = first_line.split_whitespace();
+                    let method = tokens.next().unwrap_or("");
+                    let path = tokens.next().unwrap_or("/");
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_string())
+                    });
+
+                    let body = match path {
+                        "/img.raw.zst.part00" => &p0_c,
+                        "/img.raw.zst.part01" => &p1_c,
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                    };
+
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
+                    }
+
+                    if range_hdr.as_deref() == Some("bytes=0-0") {
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&body[..1]).await;
+                        return;
+                    }
+
+                    if path == "/img.raw.zst.part00" {
+                        ranges_c.lock().unwrap().push(range_hdr.clone());
+                        if range_hdr.is_none() && drop_c.swap(false, Ordering::SeqCst) {
+                            // Truncate mid-stream after `split_at` bytes to simulate a dropped connection.
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(&body[..split_at]).await;
+                            let _ = sock.shutdown().await;
+                            return;
+                        }
+                    }
+
+                    if let Some(ref rh) = range_hdr
+                        && let Some(start_str) =
+                            rh.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                        && let Ok(start) = start_str.parse::<usize>()
+                        && start < body.len()
+                    {
+                        let slice = &body[start..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            start,
+                            body.len() - 1,
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                        return;
+                    }
+
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let iso = IsoSpec {
+            filename: "img.raw.zst".into(),
+            size_bytes: 0,
+            sha256: None,
+            checksum_url: String::new(),
+            relative_path: "img.raw.zst".into(),
+        };
+        let opts = DownloadOptions {
+            attempts_per_mirror: 1,
+            pre_resolved_multipart: Some(vec![
+                ("img.raw.zst.part00".into(), h0.clone()),
+                ("img.raw.zst.part01".into(), h1.clone()),
+            ]),
+            ..DownloadOptions::default()
+        };
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // (a) Stale v2 `.parts.state` bound to a DIFFERENT release (`expected_full_sha256` mismatch)
+        // MUST wipe the stale `.part` file cleanly rather than sending a Range header on old bytes.
+        let tmp_stale = tempfile::tempdir().unwrap();
+        let dest_stale = tmp_stale.path().join("img.raw.zst");
+        let stale_part = tmp_stale.path().join("img.raw.zst.part");
+        let stale_state = tmp_stale.path().join("img.raw.zst.parts.state");
+        let other_release_sha = "f".repeat(64);
+        assert_ne!(other_release_sha, h_full);
+        std::fs::write(&stale_part, vec![0xDEu8; 8192]).unwrap();
+        std::fs::write(&stale_state, format!("v2:0:0:{other_release_sha}\n")).unwrap();
+
+        // First call wipes stale release state, writes `v2:0:0:{h_full}`, downloads `split_at` bytes
+        // of `part00`, and fails mid-chunk when the server drops the connection.
+        let err = download_iso_with_fallback_cancellable(
+            &client,
+            &iso,
+            std::slice::from_ref(&base),
+            &dest_stale,
+            &h_full,
+            &opts,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DownloadError::AllMirrorsFailed(_)), "{err:?}");
+
+        // (b) Verify the partial `part00` bytes and `v2:0:0:<h_full>` state survived the failure!
+        // Note: Hyper may report unexpected-EOF while reading the final loopback TCP segment
+        // (coalesced with HTTP headers), so the flushed prefix on disk is in `(0, split_at]`.
+        let partial_len = std::fs::metadata(&stale_part).unwrap().len();
+        assert!(
+            partial_len >= 16 * 1024 && partial_len <= split_at as u64,
+            "expected substantial mid-part00 partial bytes on disk, got {partial_len}"
+        );
+        let persisted_state = std::fs::read_to_string(&stale_state).unwrap();
+        assert_eq!(persisted_state, format!("v2:0:0:{h_full}\n"));
+
+        // Re-invoking MUST preserve the partial `part00` bytes and send `Range: bytes=<partial_len>-`!
+        let out = download_iso_with_fallback_cancellable(
+            &client,
+            &iso,
+            std::slice::from_ref(&base),
+            &dest_stale,
+            &h_full,
+            &opts,
+            None,
+            |_| {},
+        )
+        .await
+        .expect("mid-part00 retry must resume via Range and complete cleanly");
+        assert_eq!(out, dest_stale);
+        assert_eq!(std::fs::read(&dest_stale).unwrap(), full);
+        assert!(!stale_state.exists());
+
+        let recorded_ranges = part00_ranges.lock().unwrap().clone();
+        assert_eq!(
+            recorded_ranges,
+            vec![None, Some(format!("bytes={partial_len}-"))],
+            "expected fresh GET after stale wipe, then Range resume from mid-part00"
+        );
+
+        // (c) Also verify legacy v1 `.parts.state` (even with matching `h0`) is rejected & wiped.
+        let tmp_legacy = tempfile::tempdir().unwrap();
+        let dest_legacy = tmp_legacy.path().join("img.raw.zst");
+        std::fs::write(tmp_legacy.path().join("img.raw.zst.part"), &p0).unwrap();
+        std::fs::write(
+            tmp_legacy.path().join("img.raw.zst.parts.state"),
+            format!("1:{}\n{h0}\n", p0.len()),
+        )
+        .unwrap();
+        part00_ranges.lock().unwrap().clear();
+        let out_legacy = download_iso_with_fallback_cancellable(
+            &client,
+            &iso,
+            std::slice::from_ref(&base),
+            &dest_legacy,
+            &h_full,
+            &opts,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_legacy, dest_legacy);
+        assert_eq!(std::fs::read(&dest_legacy).unwrap(), full);
+        assert_eq!(
+            *part00_ranges.lock().unwrap(),
+            vec![None],
+            "legacy v1 state must fail validation and restart part00 cleanly"
+        );
+
+        server.abort();
+    }
+
+    #[test]
+    fn parse_multipart_state_rejects_legacy_and_inconsistent_headers() {
+        let sha = "a".repeat(64);
+        let h0 = "b".repeat(64);
+        // Valid v2 initial state before chunk 0 completes
+        let init = parse_multipart_state(&format!("v2:0:0:{sha}\n")).unwrap();
+        assert_eq!(init.completed_parts, 0);
+        assert_eq!(init.assembled_bytes, 0);
+        assert_eq!(init.expected_full_sha256, sha);
+        assert!(init.part_hashes.is_empty());
+
+        // Rejects legacy v1
+        assert!(parse_multipart_state(&format!("1:4096\n{h0}\n")).is_none());
+        // Rejects completed_parts == 0 with non-zero assembled_bytes
+        assert!(parse_multipart_state(&format!("v2:0:128:{sha}\n")).is_none());
+        // Rejects completed_parts > 0 with zero assembled_bytes
+        assert!(parse_multipart_state(&format!("v2:1:0:{sha}\n{h0}\n")).is_none());
+        // Rejects missing part hash lines
+        assert!(parse_multipart_state(&format!("v2:1:4096:{sha}\n")).is_none());
+        // Rejects non-hex expected_full_sha256
+        assert!(parse_multipart_state("v2:0:0:not-a-sha\n").is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_single_part_length_uses_head_content_length_without_fallback_get() {
+        use std::sync::atomic::AtomicUsize;
+
+        let head_hits = Arc::new(AtomicUsize::new(0));
+        let get_hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h_srv = head_hits.clone();
+        let g_srv = get_hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let h_c = h_srv.clone();
+                let g_c = g_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    if first.starts_with("HEAD ") {
+                        h_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1987654321\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    } else {
+                        g_c.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let probed = probe_single_part_length(
+            &reqwest::Client::new(),
+            &format!("http://{addr}/img.raw.zst.part00"),
+            None,
+            None,
+        )
+        .await;
+        server.abort();
+        assert_eq!(probed, Some(1_987_654_321));
+        assert_eq!(head_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            get_hits.load(Ordering::SeqCst),
+            0,
+            "HEAD with Content-Length must not trigger an extra Range GET round-trip"
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_404_fallback_preserves_mid_part00_on_cancel_and_resumes_via_range() {
+        use std::sync::Mutex;
+
+        let mut p0 = Vec::with_capacity(128 * 1024);
+        for i in 0..(128 * 1024) {
+            p0.push(((i * 17 + 3) & 0xFF) as u8);
+        }
+        let p1 = vec![0xD4u8; 16 * 1024];
+        let mut full = Vec::new();
+        full.extend_from_slice(&p0);
+        full.extend_from_slice(&p1);
+        let h_full = hex::encode(Sha256::digest(&full));
+        let h0 = hex::encode(Sha256::digest(&p0));
+        let h1 = hex::encode(Sha256::digest(&p1));
+        let sums = format!(
+            "{h_full}  togo.raw.zst\n\
+             {h0}  togo.raw.zst.part00\n\
+             {h1}  togo.raw.zst.part01\n"
+        );
+
+        let part00_ranges: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p0_srv = p0.clone();
+        let p1_srv = p1.clone();
+        let sums_srv = sums.clone();
+        let ranges_srv = part00_ranges.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p0_c = p0_srv.clone();
+                let p1_c = p1_srv.clone();
+                let sums_c = sums_srv.clone();
+                let ranges_c = ranges_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let mut toks = first.split_whitespace();
+                    let method = toks.next().unwrap_or("");
+                    let path = toks.next().unwrap_or("/");
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_string())
+                    });
+
+                    if path == "/SHA256SUMS" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            sums_c.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(sums_c.as_bytes()).await;
+                        return;
+                    }
+                    let body = match path {
+                        "/togo.raw.zst.part00" => &p0_c,
+                        "/togo.raw.zst.part01" => &p1_c,
+                        _ => {
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            return;
+                        }
+                    };
+                    if method == "HEAD" {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        return;
+                    }
+                    if path == "/togo.raw.zst.part00" {
+                        ranges_c.lock().unwrap().push(range_hdr.clone());
+                    }
+                    if let Some(ref rh) = range_hdr
+                        && let Some(start_str) =
+                            rh.strip_prefix("bytes=").and_then(|s| s.strip_suffix('-'))
+                        && let Ok(start) = start_str.parse::<usize>()
+                        && start < body.len()
+                    {
+                        let slice = &body[start..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            start,
+                            body.len() - 1,
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                        return;
+                    }
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    // Send the first 32 KiB of part00 and pause so `cancel_flag` deterministically
+                    // aborts mid-chunk without any timer race.
+                    let split = 32 * 1024usize;
+                    if path == "/togo.raw.zst.part00" && range_hdr.is_none() && body.len() > split {
+                        let _ = sock.write_all(&body[..split]).await;
+                        let _ = sock.flush().await;
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        return;
+                    }
+                    let _ = sock.write_all(body).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        let iso = IsoSpec {
+            filename: "togo.raw.zst".into(),
+            size_bytes: full.len() as u64,
+            sha256: None,
+            checksum_url: format!("{base}/SHA256SUMS"),
+            relative_path: "togo.raw.zst".into(),
+        };
+        let opts = DownloadOptions::default(); // Note: `pre_resolved_multipart: None` (404 fallback path!)
+        let client = reqwest::Client::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("togo.raw.zst");
+        let part_path = tmp.path().join("togo.raw.zst.part");
+        let state_path = tmp.path().join("togo.raw.zst.parts.state");
+
+        // Trigger cancellation as soon as part00 writes its first progress chunk.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_trigger = cancel.clone();
+        let err = download_iso_with_fallback_cancellable(
+            &client,
+            &iso,
+            std::slice::from_ref(&base),
+            &dest,
+            &h_full,
+            &opts,
+            Some(cancel),
+            move |ev| {
+                if let DownloadEvent::Progress { downloaded, .. } = ev
+                    && downloaded > 0
+                {
+                    cancel_trigger.store(true, Ordering::SeqCst);
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, DownloadError::Cancelled), "{err:?}");
+
+        let partial_len = std::fs::metadata(&part_path).unwrap().len();
+        assert!(
+            partial_len > 0 && partial_len < p0.len() as u64,
+            "expected partial mid-part00 bytes on disk, got {partial_len}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state_path).unwrap(),
+            format!("v2:0:0:{h_full}\n")
+        );
+
+        // Retry without cancellation -> MUST resume from `partial_len` via Range header!
+        let out = download_iso_with_fallback_cancellable(
+            &client,
+            &iso,
+            std::slice::from_ref(&base),
+            &dest,
+            &h_full,
+            &opts,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(out, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), full);
+        assert!(!state_path.exists());
+        assert_eq!(
+            *part00_ranges.lock().unwrap(),
+            vec![None, Some(format!("bytes={partial_len}-"))]
+        );
     }
 }

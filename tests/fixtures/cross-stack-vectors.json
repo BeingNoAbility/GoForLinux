@@ -264,6 +264,72 @@
         "input": "https://git.corp.internal/user/dotfiles",
         "valid": false
       }
+    ],
+    "github_mirror_urls": [
+      {
+        "input": "https://gh-proxy.org",
+        "valid": true
+      },
+      {
+        "input": "https://gh-proxy.org/",
+        "valid": true
+      },
+      {
+        "input": "https://mirror.example.com/gh/",
+        "valid": true
+      },
+      {
+        "input": "https://mirror.example.com/proxy?url={url}",
+        "valid": true
+      },
+      {
+        "input": "https://mirror.example.com/gh/{url}",
+        "valid": true
+      },
+      {
+        "input": "http://gh-proxy.org/",
+        "valid": false
+      },
+      {
+        "input": "https://user:pass@gh-proxy.org/",
+        "valid": false
+      },
+      {
+        "input": "https://gh-proxy.org/#frag",
+        "valid": false
+      },
+      {
+        "input": "https://gh-proxy.org/?foo=bar",
+        "valid": false
+      },
+      {
+        "input": "https://{url}",
+        "valid": false
+      },
+      {
+        "input": "https://{url}.evil.com/x",
+        "valid": false
+      },
+      {
+        "input": "https://gh-proxy.org/{other}",
+        "valid": false
+      },
+      {
+        "input": "https://gh-proxy.org/{url}/{url}",
+        "valid": false
+      },
+      {
+        "input": "https://gh-proxy.org/../evil",
+        "valid": false
+      },
+      {
+        "input": "https://localhost/",
+        "valid": false
+      },
+      {
+        "input": " https://gh-proxy.org/ ",
+        "valid": false
+      }
     ]
   },
   "software_resolution_vectors": [

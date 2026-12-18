@@ -83,6 +83,27 @@ export const en = {
     sshKeyOnlyBadge: "Key-Only Auth Hardened",
     sshKeyInvalid:
       "Enter valid single-line OpenSSH public keys (ssh-ed25519 / ecdsa / ssh-rsa, max 16, no command= options)",
+    nonAsciiUsernameAlertTitle:
+      "Your Linux login username is automatically set to `linuxuser`",
+    nonAsciiUsernameAlertBody:
+      "Non-ASCII display names cannot be used as Linux login accounts. At the login screen, enter username `linuxuser` (or click below to customize an English username).",
+    nonAsciiUsernameCustomizeBtn: "Customize Linux Username",
+    useMirrorsToggle:
+      "Use regional acceleration mirrors (auto speedtest & package mirrors)",
+    useMirrorsDesc:
+      "Turn off to use only official upstream ISO, APT/DNF, Flathub, and PyPI/Cargo/Go servers without third-party mirrors.",
+    useMirrorsOffSummary: "Official upstream sources only (mirrors disabled)",
+    useMirrorsOffNote:
+      "Third-party mirrors are disabled. Downloads, OS package updates, and Flatpaks will pull directly from official upstream servers.",
+    githubMirrorTitle: "GitHub Release Mirror Acceleration (Optional · HTTPS)",
+    githubMirrorDesc:
+      "Accelerates Linux To Go images (.raw.zst / .part00), catalog updates, and release checksums when GitHub is slow or unreachable.",
+    githubMirrorPlaceholder: "https://gh-proxy.org",
+    githubMirrorDirectPreset: "Direct GitHub (Default)",
+    githubMirrorInvalid:
+      "Enter a valid HTTPS mirror prefix URL without credentials, query strings, or fragments (e.g. https://gh-proxy.org)",
+    githubMirrorTrustBadge:
+      "Ed25519 Minisign + SHA-256 strictly verified even via mirror",
     keyboardLayouts: {
       us: "US (QWERTY)",
       gb: "UK (QWERTY)",
@@ -147,10 +168,12 @@ export const en = {
       togoSpeedTooSlow:
         "Selected USB drive failed the 5.0 MB/s 4K random-write Linux To Go redline",
       localToGoImageMissing:
-        "Choose a local Linux To Go golden image (.raw.zst / .img.zst / .raw)",
+        "Choose a local Linux To Go golden image (.raw.zst / .part00 / .img.zst / .raw)",
       localToGoImageInvalidExt:
-        "Select a valid .raw.zst, .img.zst, .raw, or .img Linux To Go image",
+        "Select a valid .raw.zst, .raw.zst.part00, .img.zst, .raw, or .img Linux To Go image",
     },
+    vmSeedModeNote:
+      "VM Seed ISO builds a tiny (~1 MiB) unattended configuration ISO (CIDATA / OEMDRV) for virtual machines. Attach it as a secondary CD-ROM alongside an unmodified official Linux ISO.",
     armingSafeBadge: "SAFE GUARD",
     armingSafeSummary:
       "Safe Pre-Configured Install: configures account, Wi-Fi, mirrors, drivers, and apps automatically, pausing at disk selection for your confirmation.",
@@ -270,8 +293,15 @@ export const en = {
       imageDownload:
         "Auto-download official .raw.zst system image & stream directly",
       imageLocal:
-        "Use a local .raw.zst / .img.zst / .raw system image",
+        "Use a local .raw.zst / .raw.zst.part00 / .img.zst / .raw system image (split parts stream directly without manual merging)",
       browseImage: "Choose Image...",
+      inspectImage: "Verify Image",
+      inspectingImage: "Checking...",
+      multipartBadge: "parts · zero-merge stream",
+      layoutValid: "Valid GPT + UEFI ESP + Rootfs",
+      githubMirrorLabel: "GitHub Download Route:",
+      githubMirrorDirect: "Direct GitHub",
+      configureGithubMirrorBtn: "Configure Mirror",
       compressedBadge: "Download",
       expandedBadge: "Auto-Expands to Full SSD",
       capacityBlockedBadge: "< 32 GB MINIMUM",
@@ -505,10 +535,13 @@ export const en = {
     cjkFonts: "Crisp CJK fonts (Noto Sans / Serif CJK)",
     cjkFontsDesc:
       "Prevents tofu boxes and blurry glyphs when browsing Chinese, Japanese, or Korean content.",
+    atomicPrebakedBadge: "Built into Bazzite",
     devToolchain:
       "Developer Toolchain & CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
     devToolchainDesc:
       "Installs essential compilers, terminal tools, and coding fonts (plus TUNA PyPI/Cargo mirrors in CN).",
+    atomicDevToolchainDesc:
+      "Bazzite uses an immutable base image (install compilers via Homebrew/Distrobox/ujust); enabling this still applies China PyPI/Cargo/Go mirrors when mirrors are enabled in CN.",
     containerRuntimeLabel: "Container Engine (Classroom Lab & Dev)",
     containerRuntimes: {
       none: "None — No container daemon pre-installed",
@@ -905,6 +938,210 @@ export const en = {
       webPreviewSubtitle:
         "Zero-secret recipe JSON (excludes passwords, Wi-Fi keys, and personal account details).",
       webPreviewTabRecipe: "Recipe JSON",
+    },
+  },
+  guided: {
+    theme: {
+      groupLabel: "Color theme",
+      system: "Follow system",
+      light: "Light",
+      dark: "Dark",
+      cycleLabel: "Switch light/dark theme",
+    },
+    modeSwitch: {
+      toExpert: "Expert Mode",
+      toGuided: "Guided Setup",
+      toExpertTitle: "Switch to full Expert Workbench (all settings preserved)",
+      toGuidedTitle: "Switch to step-by-step Guided Setup (all settings preserved)",
+    },
+    welcome: {
+      badge: "Easy Linux Setup",
+      title: "Start Your Linux Journey, Effortlessly",
+      subtitle:
+        "Pick the experience that feels right for you — your choice is saved and you can switch anytime.",
+      guidedTag: "Recommended",
+      guidedTitle: "Guided Setup",
+      guidedDesc:
+        "Answer 3–4 simple everyday questions. We automatically match the best Linux edition, drivers, language, and apps — with built-in safety against accidental disk wipes.",
+      guidedBullets: [
+        "No technical jargon — choose by what you want to do",
+        "Auto-detects graphics card, language, and input method",
+        "Never touches your existing Windows or macOS files without confirmation",
+      ],
+      guidedCta: "Start Guided Setup",
+      expertTitle: "Expert Workbench",
+      expertDesc:
+        "Direct control over all 5 output modes, distro comparisons, SSH keys, Docker/Podman, mirror speedtests, partition layouts, and raw config previews.",
+      expertBullets: [
+        "All 5 media targets (USB, Linux To Go, Ventoy, VM Seed, Disk Image)",
+        "Mirror speedtest ranking, GitHub mirrors, and local split-volume verification",
+        "Full autoinstall/Kickstart & GRUB source inspection",
+      ],
+      expertCta: "Open Expert Workbench",
+      footerNote:
+        "Both modes share the exact same configuration — switching back and forth never loses your progress.",
+      blockerWarningTitle: "Important note about this computer",
+    },
+    shell: {
+      desktopSteps: [
+        "How to Use",
+        "What You Do",
+        "Pick Apps",
+        "Account & Start",
+      ],
+      webSteps: ["What You Do", "Pick Apps", "Take Your Recipe"],
+      stepProgressLabel: "Step",
+      importedBannerPrefix: "Imported shared recipe:",
+      prevBtn: "Back",
+      nextBtn: "Next",
+    },
+    goalStep: {
+      title: "How would you like to use Linux?",
+      subtitle:
+        "Pick the way that fits you best — both options keep your current computer safe.",
+      togoBadge: "Zero risk · Keeps your PC untouched",
+      togoTitle: "Run from a Portable SSD Anywhere",
+      togoDesc:
+        "Install a full Linux desktop onto an external portable SSD. Plug it in to boot Linux on any computer; unplug it and your PC stays completely unchanged.",
+      togoTip: "Requires an external portable SSD (32 GB or larger)",
+      usbBadge: "Installer USB · You confirm the disk",
+      usbTitle: "Install onto a Computer",
+      usbDesc:
+        "Create a ready-to-use Linux installer USB stick. Restart your PC to install alongside Windows (dual boot) or replace an old system — you always pick the drive yourself.",
+      usbTip: "Works with any spare 8 GB+ USB flash drive",
+      advancedToggle:
+        "Need Ventoy multi-boot, a virtual machine seed, or unattended full-disk wipe?",
+      advancedSummary:
+        "Ventoy drive, VM seed ISO, raw disk image, or switch to Expert Mode",
+      advancedSwitchExpert: "Switch to Expert Mode for full-wipe & deep options",
+    },
+    purposeStep: {
+      title: "What do you mainly do on this computer?",
+      subtitle:
+        "Choose the closest match and we'll automatically pick the right Linux edition, drivers, and everyday settings.",
+      cards: {
+        everyday: {
+          title: "Everyday Work, Browsing & Study",
+          badge: "Stable & Familiar",
+          desc: "Smooth web browsing, office documents, video streaming, and reviving older laptops with 5 years of updates.",
+        },
+        gaming: {
+          title: "PC Gaming (Steam / AAA / Controllers)",
+          badge: "Game Ready",
+          desc: "Steam, controller support, and graphics drivers come pre-configured so you can jump straight into games.",
+        },
+        dev: {
+          title: "Coding, Learning & Sleek Desktop",
+          badge: "Modern & Crisp",
+          desc: "Familiar Windows-style taskbar paired with clean developer tools and up-to-date system packages.",
+        },
+        custom: {
+          title: "I Have a Preference — Let Me Pick",
+          badge: "Choose Manually",
+          desc: "Browse all 4 supported Linux editions yourself and customize your desktop style.",
+        },
+      },
+      recommendationTitle: "Matched for you:",
+      reasons: {
+        everydayDefault:
+          "Chosen for rock-solid hardware compatibility and the easiest learning curve.",
+        gamingNvidia:
+          "Detected your NVIDIA graphics card — automatically matched the pre-built NVIDIA gaming edition.",
+        gamingAmdIntel:
+          "Steam, Proton, and AMD/Intel graphics drivers are pre-baked with zero extra driver setup.",
+        devDefault:
+          "Clean Windows-style KDE desktop with fresh developer tools and zero Snap slowdown.",
+        devNvidiaSecureBoot:
+          "Detected NVIDIA graphics with Secure Boot enabled — matched Ubuntu so drivers work smoothly without disabling Secure Boot.",
+        customChoice:
+          "Using your manually chosen Linux edition with your preferred desktop settings.",
+      },
+      summaryTaskbarBottom: "Familiar bottom taskbar",
+      summaryTaskbarSide: "Classic side dock",
+      summaryDriversCodecs: "Auto GPU drivers & media playback",
+      summaryImePrefix: "Input method:",
+      tuneToggleOpen: "Fine-tune system or desktop style",
+      tuneToggleClose: "Hide fine-tuning",
+      chooseDistroLabel: "Pick a Linux edition",
+      desktopStyleLabel: "Taskbar style",
+      desktopStyleBottom: "Bottom taskbar (Windows-style)",
+      desktopStyleDefault: "Distro default layout",
+      webRegionTitle: "Your region",
+      webRegionHint:
+        "Tailors recommended everyday apps, input method, and fast local mirrors.",
+    },
+    appsStep: {
+      title: "Would you like these everyday apps pre-installed?",
+      subtitle:
+        "We've pre-checked a handy starter set for your goal. Tap any app to add or remove it.",
+      selectedPrefix: "Selected",
+      selectedUnit: "apps",
+      noneSelected: "None selected — clean desktop only",
+      clearBtn: "Clear",
+      searchPlaceholder: "Search apps (e.g. Chrome, VLC, Obsidian)…",
+      includedBadge: "Built-in",
+      offlineTitle: "Store apps on the drive ahead of time (Recommended for 32 GB+ drives)",
+      offlineDesc:
+        "Downloads your chosen apps while creating the drive so they install immediately on first boot — no waiting on slow downloads later.",
+    },
+    setupStep: {
+      title: "Set up your account & choose your drive",
+      subtitle:
+        "Almost done! Add your sign-in info, pick your USB drive or SSD, and check the final summary.",
+      accountTitle: "1. Your Linux Account",
+      accountHint:
+        "Used to sign in to your new Linux desktop. Stays strictly on your computer.",
+      passwordHint:
+        "Used to sign in and approve system changes (at least 4 characters)",
+      nonAsciiNoticePrefix: "Your sign-in username will be",
+      nonAsciiCustomizeLink: "Change to a custom English name",
+      autoLoginLabel: "Sign in to the desktop automatically when turning on",
+      wifiTitle: "2. Connect Wi-Fi Automatically (Optional)",
+      wifiSubtitle:
+        "Your new Linux desktop will connect to Wi-Fi right away on first boot.",
+      wifiSyncBtn: "Sync Current Computer's Wi-Fi",
+      wifiSyncedBadge: "Ready to connect:",
+      wifiManualToggle: "Enter Wi-Fi name and password manually",
+      regionSummaryTitle: "3. Language, Download Speed & Local Image",
+      regionEditBtn: "Edit",
+      regionDoneBtn: "Done",
+      regionMirrorsOn: "Fast local mirrors enabled",
+      regionMirrorsOff: "Official servers only",
+      regionLocalImageTag: "Local image",
+      regionGithubMirrorTag: "GitHub acceleration active",
+      driveTitle: "4. Pick Your Target Drive",
+      confirmTitle: "Final Check Before Starting",
+      confirmRowGoal: "What we're creating",
+      confirmRowSystem: "System & apps",
+      confirmRowAccount: "Sign-in account",
+      confirmRowTarget: "Drive to be erased",
+      confirmNotSet: "Not set yet",
+      confirmAutoLogin: "Auto sign-in",
+      confirmPasswordLogin: "Ask password on boot",
+      confirmSafeBanner:
+        "Safe for your PC: this will NOT touch your computer's built-in hard drive or existing Windows / macOS files.",
+      confirmWipeWarning:
+        "Full-disk wipe boot entry is currently armed. Switch back to Safe Mode unless you intend to erase the target PC's internal drive.",
+      confirmDisarmBtn: "Switch Back to Safe Mode",
+      missingCtaPrefix: "Almost ready — first:",
+      stages: [
+        "Preparing Setup",
+        "Downloading & Verifying",
+        "Writing to Drive",
+        "Final Checks",
+      ],
+      githubQuickFixTitle:
+        "GitHub download timed out? Apply a 1-click accelerator and retry:",
+      githubQuickFixHint:
+        "Cryptographic signature & SHA-256 verification remain strictly enforced.",
+      githubQuickFixBtn: "Use",
+      githubCustomBtn: "Open Mirror Settings",
+      doneTitle: "All Done! Your Linux Drive Is Ready",
+      doneSubtitle:
+        "Safely keep it plugged in or take it to your target PC and follow the quick start steps below.",
+      webHandoffTitle: "Your Linux Recipe Is Ready!",
+      webHandoffSubtitle:
+        "Copy the link, scan the QR code, or download GoForLinux on your computer to build your drive with these exact settings — zero passwords stored online.",
     },
   },
 };

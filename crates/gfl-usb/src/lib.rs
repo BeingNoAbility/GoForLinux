@@ -63,9 +63,12 @@ pub use restore::{
 };
 pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 pub use togo::{
-    LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, TOGO_ROOT_LABEL, TOGO_SEED_BYTES, TOGO_SEED_LABEL,
-    ToGoPreflightReport, ToGoWriteOptions, ZSTD_FRAME_MAGIC, preflight_linux_togo_image,
-    verify_linux_togo_device, write_linux_togo_device, write_linux_togo_from_reader,
+    LinuxToGoWriteReport, LocalToGoSource, MIN_TOGO_DISK_BYTES, MultiPartFileReader,
+    TOGO_ROOT_LABEL, TOGO_SEED_BYTES, TOGO_SEED_LABEL, ToGoPreflightReport, ToGoVerifyReport,
+    ToGoWriteOptions, ZSTD_FRAME_MAGIC, preflight_linux_togo_from_reader,
+    preflight_linux_togo_image, resolve_local_togo_parts, sha256_local_togo_source,
+    verify_linux_togo_device, verify_linux_togo_standalone, write_linux_togo_device,
+    write_linux_togo_from_reader,
 };
 pub use verify::{
     FlashDigestManifest, UsbVerifyReport, sha256_reader_with_progress,

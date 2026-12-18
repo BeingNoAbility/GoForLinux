@@ -85,6 +85,27 @@ export const koKR: Dictionary = {
     sshKeyOnlyBadge: "공개 키 전용 인증 강화됨",
     sshKeyInvalid:
       "유효한 단일 줄 OpenSSH 공개 키를 입력하세요 (ssh-ed25519 / ecdsa / ssh-rsa, 최대 16개, command= 옵션 불가)",
+    nonAsciiUsernameAlertTitle:
+      "Linux 로그인 사용자 이름이 자동으로 `linuxuser`로 설정됩니다",
+    nonAsciiUsernameAlertBody:
+      "한글 등 비-ASCII 표시 이름은 Linux 로그인 계정으로 사용할 수 없습니다. 로그인 화면에서 사용자 이름 `linuxuser`를 입력하거나 아래에서 영문 사용자 이름을 직접 지정하세요.",
+    nonAsciiUsernameCustomizeBtn: "영문 사용자 이름 변경",
+    useMirrorsToggle:
+      "지역 가속 미러 서버 사용 (자동 속도 테스트 및 패키지 미러)",
+    useMirrorsDesc:
+      "끄면 타사 미러를 사용하지 않고 공식 업스트림 ISO, APT/DNF, Flathub 서버에만 직접 연결합니다.",
+    useMirrorsOffSummary: "공식 업스트림 원본만 사용 (미러 비활성화)",
+    useMirrorsOffNote:
+      "타사 미러 가속이 꺼져 있습니다. 다운로드, OS 업데이트 및 Flatpak은 모두 공식 업스트림 서버에서 직접 가져옵니다.",
+    githubMirrorTitle: "GitHub 릴리스 미러 가속 (선택 · HTTPS 전용)",
+    githubMirrorDesc:
+      "GitHub 연결이 느리거나 차단된 환경에서 Linux To Go 이미지(.raw.zst / .part00), 카탈로그 및 체크섬 다운로드를 가속합니다.",
+    githubMirrorPlaceholder: "https://gh-proxy.org",
+    githubMirrorDirectPreset: "GitHub 직접 연결 (기본값)",
+    githubMirrorInvalid:
+      "자격 증명이나 쿼리 문자열이 없는 유효한 HTTPS 미러 접두사 URL을 입력하세요 (예: https://gh-proxy.org)",
+    githubMirrorTrustBadge:
+      "미러 경유 시에도 Ed25519 Minisign 서명 + SHA-256 검증을 엄격히 유지",
     keyboardLayouts: {
       us: "영어 US (QWERTY)",
       gb: "영어 UK (QWERTY)",
@@ -151,10 +172,12 @@ export const koKR: Dictionary = {
       togoSpeedTooSlow:
         "선택한 USB 드라이브가 Linux To Go 5.0 MB/s 4K 랜덤 쓰기 기준에 미달합니다",
       localToGoImageMissing:
-        "로컬 Linux To Go 골든 이미지(.raw.zst / .img.zst / .raw)를 선택하세요",
+        "로컬 Linux To Go 골든 이미지(.raw.zst / .part00 / .img.zst / .raw)를 선택하세요",
       localToGoImageInvalidExt:
-        "유효한 .raw.zst, .img.zst, .raw 또는 .img 이미지를 선택하세요",
+        "유효한 .raw.zst, .raw.zst.part00, .img.zst, .raw 또는 .img 이미지를 선택하세요",
     },
+    vmSeedModeNote:
+      "VM 시드 ISO는 가상 머신용 초경량(~1 MiB) 무인 설정 ISO(CIDATA / OEMDRV)를 생성합니다. 수정되지 않은 공식 Linux ISO와 함께 보조 CD-ROM 드라이브로 마운트하세요.",
     armingSafeBadge: "안전 보호 모드",
     armingSafeSummary:
       "안전 사전 설정 설치: 계정, Wi-Fi, 미러, 드라이버 및 앱을 자동 구성하며, Windows 드라이브 보호를 위해 디스크 선택 화면에서만 멈춥니다.",
@@ -275,8 +298,15 @@ export const koKR: Dictionary = {
       imageDownload:
         "공식 .raw.zst 시스템 이미지 자동 다운로드 및 직접 스트리밍",
       imageLocal:
-        "로컬에 다운로드한 .raw.zst / .img.zst / .raw 시스템 이미지 사용",
+        "로컬에 다운로드한 .raw.zst / .raw.zst.part00 분할 파일 / .img.zst / .raw 시스템 이미지 사용 (수동 병합 없이 직접 스트리밍)",
       browseImage: "이미지 선택...",
+      inspectImage: "이미지 검증",
+      inspectingImage: "검증 중...",
+      multipartBadge: "개 분할 · 무병합 스트리밍",
+      layoutValid: "유효한 GPT + UEFI ESP + Rootfs",
+      githubMirrorLabel: "GitHub 다운로드 경로:",
+      githubMirrorDirect: "GitHub 직접 연결",
+      configureGithubMirrorBtn: "미러 설정",
       compressedBadge: "다운로드 용량",
       expandedBadge: "첫 부팅 시 SSD 전체 용량으로 확장",
       capacityBlockedBadge: "< 32 GB 용량 부족",
@@ -509,10 +539,13 @@ export const koKR: Dictionary = {
     cjkFonts: "선명한 한중일 글꼴 렌더링 (Noto Sans / Serif CJK)",
     cjkFontsDesc:
       "한국어, 중국어, 일본어 웹페이지와 문서에서 글자 깨짐(두부 상자)과 흐릿함을 방지합니다.",
+    atomicPrebakedBadge: "Bazzite 기본 내장",
     devToolchain:
       "개발자 툴체인 & CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
     devToolchainDesc:
       "필수 컴파일러, 터미널 도구 및 코딩용 고정폭 글꼴을 한 번에 설치합니다.",
+    atomicDevToolchainDesc:
+      "Bazzite는 불변(Immutable) OS이므로 컴파일러는 Homebrew / Distrobox / ujust로 설치합니다. 이 옵션을 켜면 CN 지역 미러 활성화 시 PyPI/Cargo/Go 미러 설정은 적용됩니다.",
     containerRuntimeLabel: "컨테이너 엔진 (실습실 및 개발용)",
     containerRuntimes: {
       none: "없음 — 컨테이너 데몬 사전 설치 안 함",
@@ -906,6 +939,184 @@ export const koKR: Dictionary = {
       webPreviewSubtitle:
         "비밀 정보가 없는 레시피 JSON(비밀번호 및 Wi-Fi 키 제외).",
       webPreviewTabRecipe: "레시피 JSON",
+    },
+  },
+  guided: {
+    theme: {
+      groupLabel: "화면 테마",
+      system: "시스템 설정",
+      light: "라이트",
+      dark: "다크",
+      cycleLabel: "라이트/다크 테마 전환",
+    },
+    modeSwitch: {
+      toExpert: "전문가 모드",
+      toGuided: "초보자 가이드",
+      toExpertTitle: "전체 전문가 워크벤치로 전환 (모든 설정 유지)",
+      toGuidedTitle: "단계별 초보자 가이드로 돌아가기 (모든 설정 유지)",
+    },
+    welcome: {
+      badge: "쉬운 Linux 시작",
+      title: "가장 편한 방식으로 Linux를 시작하세요",
+      subtitle:
+        "원하는 방식을 선택하면 자동으로 기억되며, 오른쪽 상단에서 언제든 전환할 수 있습니다.",
+      guidedTag: "추천",
+      guidedTitle: "초보자 맞춤 가이드",
+      guidedDesc:
+        "간단한 질문 3~4개에 답하면 용도에 맞는 Linux, 그래픽 드라이버, 한글 입력기, 필수 앱까지 안전하게 자동 구성합니다.",
+      guidedBullets: [
+        "어려운 용어 없이 평소 사용 목적만으로 간편 선택",
+        "그래픽 카드와 한국어·입력기 자동 맞춤 설정",
+        "기존 Windows/macOS를 실수로 지우지 않는 안전 설계",
+      ],
+      guidedCta: "초보자 가이드 시작",
+      expertTitle: "전문가 워크벤치",
+      expertDesc:
+        "5가지 제작 모드, 배포판 비교, SSH 키, Docker/Podman, 미러 속도 측정 및 원본 설정 프리뷰를 직접 제어합니다.",
+      expertBullets: [
+        "전체 5가지 출력 모드(USB, Linux To Go, Ventoy, VM 시드, 디스크 이미지)",
+        "미러 속도 테스트, GitHub 미러 및 로컬 분할 이미지 검증",
+        "자동 설치 설정 및 GRUB 소스 전체 미리보기",
+      ],
+      expertCta: "전문가 워크벤치 열기",
+      footerNote: "두 모드는 동일한 설정을 공유하므로 언제든 전환해도 입력 내용이 사라지지 않습니다.",
+      blockerWarningTitle: "이 컴퓨터에 대한 중요 안내",
+    },
+    shell: {
+      desktopSteps: ["사용 방식", "주요 용도", "앱 선택", "계정 및 제작"],
+      webSteps: ["주요 용도", "앱 선택", "레시피 가져오기"],
+      stepProgressLabel: "단계",
+      importedBannerPrefix: "공유 레시피를 불러왔습니다:",
+      prevBtn: "이전",
+      nextBtn: "다음",
+    },
+    goalStep: {
+      title: "이 Linux를 어떻게 사용하고 싶으신가요?",
+      subtitle: "원하는 방식을 골라주세요. 두 방식 모두 현재 컴퓨터의 데이터를 안전하게 보호합니다.",
+      togoBadge: "기존 PC 무변경 · 무위험 체험",
+      togoTitle: "외장 SSD에 담아 어느 PC에서나 부팅",
+      togoDesc:
+        "외장 포터블 SSD에 완전한 Linux를 담습니다. 꽂으면 바로 내 Linux로 부팅되고, 빼면 원래 컴퓨터는 그대로 유지됩니다.",
+      togoTip: "32 GB 이상의 외장 포터블 SSD가 필요합니다",
+      usbBadge: "설치 USB · 설치 디스크 직접 확인",
+      usbTitle: "컴퓨터에 설치 (Windows와 듀얼 부팅 또는 교체)",
+      usbDesc:
+        "범용 Linux 설치 USB를 만듭니다. 재부팅 후 Windows 옆에 함께 설치하거나 원하는 디스크를 직접 확인해 설치할 수 있습니다.",
+      usbTip: "8 GB 이상의 빈 USB 메모리만 있으면 됩니다",
+      advancedToggle: "Ventoy 멀티부팅, 가상 머신 시드 또는 전체 디스크 자동 삭제가 필요하신가요?",
+      advancedSummary: "Ventoy 드라이브, VM 시드 ISO, 가상 디스크 또는 전문가 모드 전환",
+      advancedSwitchExpert: "고급/초기화 옵션을 위해 전문가 모드로 전환",
+    },
+    purposeStep: {
+      title: "이 컴퓨터로 주로 무엇을 하시나요?",
+      subtitle:
+        "가장 비슷한 용도를 선택하면 최적의 Linux 배포판, 드라이버, 한국어 환경을 자동으로 맞춰드립니다.",
+      cards: {
+        everyday: {
+          title: "일상 업무, 웹 서핑, 영상 시청, 학습",
+          badge: "안정적 & 익숙함",
+          desc: "웹 서핑, 문서 작업, 영상 감상, 구형 노트북 활용에 가장 안정적이며 5년 무료 보안 업데이트를 제공합니다.",
+        },
+        gaming: {
+          title: "PC 게임 (Steam / AAA / 게임패드)",
+          badge: "즉시 플레이",
+          desc: "Steam, 컨트롤러 지원, 그래픽 드라이버가 사전 구성되어 첫 부팅 후 바로 게임을 즐길 수 있습니다.",
+        },
+        dev: {
+          title: "코딩, 개발 학습, 깔끔한 데스크톱",
+          badge: "모던 & 쾌적",
+          desc: "익숙한 Windows 스타일 하단 작업 표시줄과 최신 개발 도구를 쾌적하게 사용할 수 있습니다.",
+        },
+        custom: {
+          title: "선호하는 Linux가 있어 직접 고를게요",
+          badge: "직접 선택",
+          desc: "지원되는 4가지 Linux 배포판을 직접 비교하고 데스크톱 스타일을 선택합니다.",
+        },
+      },
+      recommendationTitle: "맞춤 추천 구성:",
+      reasons: {
+        everydayDefault: "하드웨어 호환성이 가장 뛰어나고 누구나 쉽게 적응할 수 있습니다.",
+        gamingNvidia: "NVIDIA 그래픽 카드가 감지되어 드라이버가 사전 탑재된 게이밍 버전을 자동 선택했습니다.",
+        gamingAmdIntel: "Steam, Proton 및 AMD/Intel 드라이버가 사전 내장되어 별도 설정 없이 바로 플레이할 수 있습니다.",
+        devDefault: "익숙한 Windows 스타일 KDE 데스크톱과 최신 개발 도구를 함께 제공합니다.",
+        devNvidiaSecureBoot:
+          "NVIDIA 그래픽과 보안 부팅(Secure Boot)이 감지되어 보안 부팅을 끄지 않아도 원활한 Ubuntu를 우선 추천했습니다.",
+        customChoice: "직접 선택한 Linux 배포판과 데스크톱 설정을 사용합니다.",
+      },
+      summaryTaskbarBottom: "익숙한 하단 작업 표시줄",
+      summaryTaskbarSide: "기본 측면 독",
+      summaryDriversCodecs: "GPU 드라이버 및 미디어 코덱 자동 구성",
+      summaryImePrefix: "입력기:",
+      tuneToggleOpen: "시스템 또는 데스크톱 스타일 미세 조정",
+      tuneToggleClose: "미세 조정 닫기",
+      chooseDistroLabel: "Linux 배포판 변경",
+      desktopStyleLabel: "작업 표시줄 스타일",
+      desktopStyleBottom: "하단 작업 표시줄 (Windows 스타일)",
+      desktopStyleDefault: "배포판 기본 레이아웃",
+      webRegionTitle: "사용 지역",
+      webRegionHint: "지역에 맞는 필수 앱, 입력기, 빠른 미러 서버를 자동으로 맞춰줍니다.",
+    },
+    appsStep: {
+      title: "자주 쓰는 앱도 함께 설치해 드릴까요?",
+      subtitle:
+        "선택하신 용도에 맞춰 필수 앱을 미리 체크해 두었습니다. 눌러서 자유롭게 추가하거나 뺄 수 있습니다.",
+      selectedPrefix: "선택됨",
+      selectedUnit: "개 앱",
+      noneSelected: "선택된 앱 없음 (깔끔한 기본 구성)",
+      clearBtn: "전체 해제",
+      searchPlaceholder: "앱 검색 (예: Chrome, VLC, VS Code)…",
+      includedBadge: "기본 내장",
+      offlineTitle: "설치 드라이브에 앱 미리 담아두기 (32 GB 이상 권장)",
+      offlineDesc:
+        "드라이브를 만들 때 앱을 미리 내려받아 저장하므로 첫 부팅 후 기다리지 않고 바로 사용할 수 있습니다.",
+    },
+    setupStep: {
+      title: "계정 설정 및 드라이브 선택",
+      subtitle: "거의 다 끝났습니다! 로그인 정보와 대상 드라이브를 선택하고 마지막으로 확인해 주세요.",
+      accountTitle: "1. 로그인 계정",
+      accountHint: "새 Linux 데스크톱 로그인에 사용되며 이 컴퓨터 안에서만 안전하게 처리됩니다.",
+      passwordHint: "로그인 및 시스템 변경 확인에 사용됩니다 (최소 4자)",
+      nonAsciiNoticePrefix: "로그인 사용자 이름은 자동으로 다음으로 설정됩니다:",
+      nonAsciiCustomizeLink: "영문 이름으로 직접 변경",
+      autoLoginLabel: "컴퓨터를 켜면 자동으로 데스크톱에 로그인",
+      wifiTitle: "2. Wi-Fi 자동 연결 (선택)",
+      wifiSubtitle: "첫 부팅부터 자동으로 Wi-Fi에 연결되도록 미리 설정합니다.",
+      wifiSyncBtn: "현재 컴퓨터의 Wi-Fi 한 번에 가져오기",
+      wifiSyncedBadge: "자동 연결 Wi-Fi:",
+      wifiManualToggle: "Wi-Fi 이름과 비밀번호 직접 입력",
+      regionSummaryTitle: "3. 지역, 다운로드 속도 및 로컬 이미지",
+      regionEditBtn: "수정",
+      regionDoneBtn: "닫기",
+      regionMirrorsOn: "빠른 지역 미러 자동 최적화 켜짐",
+      regionMirrorsOff: "공식 서버만 사용",
+      regionLocalImageTag: "로컬 이미지",
+      regionGithubMirrorTag: "GitHub 가속 켜짐",
+      driveTitle: "4. 대상 드라이브 선택",
+      confirmTitle: "제작 전 최종 확인",
+      confirmRowGoal: "제작 대상",
+      confirmRowSystem: "시스템 및 앱",
+      confirmRowAccount: "로그인 계정",
+      confirmRowTarget: "초기화될 드라이브",
+      confirmNotSet: "미설정",
+      confirmAutoLogin: "자동 로그인",
+      confirmPasswordLogin: "부팅 시 비밀번호 입력",
+      confirmSafeBanner:
+        "안전 보장: 위에서 선택한 외장 드라이브에만 기록되며, 컴퓨터의 내장 디스크나 기존 Windows/macOS 파일은 절대 건드리지 않습니다.",
+      confirmWipeWarning:
+        "현재 '대상 PC 전체 디스크 삭제' 항목이 활성화되어 있습니다. 안전하게 체험하려면 안전 모드로 되돌리세요.",
+      confirmDisarmBtn: "안전 모드로 되돌리기",
+      missingCtaPrefix: "잠깐 — 먼저 완료해 주세요:",
+      stages: ["설정 준비", "다운로드 및 검증", "드라이브 기록", "마무리 확인"],
+      githubQuickFixTitle:
+        "GitHub 다운로드 시간이 초과되었나요? 한 번 클릭해 가속 미러를 적용하고 다시 시도하세요:",
+      githubQuickFixHint: "미러를 사용해도 암호화 서명 및 SHA-256 무결성 검증은 동일하게 유지됩니다.",
+      githubQuickFixBtn: "적용:",
+      githubCustomBtn: "미러 설정 열기",
+      doneTitle: "제작 완료! Linux 부팅 드라이브가 준비되었습니다",
+      doneSubtitle: "아래 3단계 안내에 따라 재부팅하면 바로 새 Linux를 사용할 수 있습니다.",
+      webHandoffTitle: "Linux 레시피가 준비되었습니다!",
+      webHandoffSubtitle:
+        "링크를 복사하거나 QR 코드를 스캔해 PC의 데스크톱 앱으로 그대로 가져가세요 — 비밀번호 등 개인정보는 저장되지 않습니다.",
     },
   },
 };

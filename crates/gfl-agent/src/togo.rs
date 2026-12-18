@@ -22,7 +22,7 @@ use std::time::Duration;
 use gfl_schema::{ContainerRuntime, RegionProfile};
 
 use crate::apply::{
-    apply_autologin, apply_dev_cn_mirrors, apply_gaming_offline_tuning,
+    apply_autologin, apply_dev_cn_mirrors, apply_gaming_offline_tuning, apply_windows_like_offline,
     install_ntfs_steam_shortcut, install_welcome_autostart, register_firstboot_unit,
     setup_ssh_keys, sync_container_access,
 };
@@ -54,7 +54,15 @@ pub fn run_togo_init(
             apply_roaming_and_host_isolation(paths);
             Ok(())
         }
-        ToGoAction::GrowAndSeed => grow_and_seed(paths, seed_dir_override),
+        ToGoAction::GrowAndSeed => {
+            let res = grow_and_seed(paths, seed_dir_override);
+            if let Err(ref e) = res {
+                emit_togo_fatal_diagnostic(paths, e);
+            } else {
+                let _ = fs::remove_file(paths.root_path("/etc/issue.d/99-gfl-error.issue"));
+            }
+            res
+        }
     }
 }
 
@@ -281,8 +289,8 @@ swap-priority = 100\n";
     );
 }
 
-/// 3. Iron Law 4 — Cross-Machine Hardware Roaming & Host-Disk Isolation.
-pub fn apply_roaming_and_host_isolation(paths: &AgentPaths) {
+/// 3a. Write roaming & host-disk isolation config files WITHOUT triggering udev storms.
+fn write_roaming_and_host_isolation_files(paths: &AgentPaths) {
     let _ = fs::remove_file(paths.root_path("/etc/X11/xorg.conf"));
     if let Ok(entries) = fs::read_dir(paths.root_path("/etc/X11/xorg.conf.d")) {
         for e in entries.flatten() {
@@ -303,20 +311,52 @@ pub fn apply_roaming_and_host_isolation(paths: &AgentPaths) {
         b"# Managed by GoForLinux (Linux To Go Iron Law 4: Host Internal Disk Isolation)\nSUBSYSTEM==\"block\", ENV{ID_BUS}!=\"usb\", KERNEL==\"nvme*|sd*|vd*|mmcblk*\", ENV{UDISKS_AUTO}=\"0\"\n",
         0o644,
     );
-    if !paths.is_sandboxed() && command_exists("udevadm") {
-        let _ = run_logged(paths, "udevadm", &["control", "--reload-rules"], &[]);
-        let _ = run_logged(
-            paths,
-            "udevadm",
-            &["trigger", "--subsystem-match=block"],
-            &[],
-        );
-    }
     let _ = write_file_mode(
         &paths.root_path("/etc/systemd/sleep.conf.d/90-gfl-togo.conf"),
         b"# Managed by GoForLinux (Linux To Go Iron Law 4: Safe Cross-PC Portable SSD Roaming)\n[Sleep]\nAllowHibernation=no\nAllowHybridSleep=no\nAllowSuspendThenHibernate=no\n",
         0o644,
     );
+}
+
+/// 3b. Reload udev rules and issue a lightweight `change` trigger AFTER `GFLSEED` wipe so
+/// `UDISKS_AUTO=0` takes effect for desktop sessions without ever causing a boot-time udev storm.
+fn reload_host_isolation_udev_rules(paths: &AgentPaths) {
+    if !paths.is_sandboxed() && command_exists("udevadm") {
+        let _ = run_logged(paths, "udevadm", &["control", "--reload-rules"], &[]);
+        let _ = run_logged(
+            paths,
+            "udevadm",
+            &["trigger", "--subsystem-match=block", "--action=change"],
+            &[],
+        );
+    }
+}
+
+/// 3. Iron Law 4 — Cross-Machine Hardware Roaming & Host-Disk Isolation.
+pub fn apply_roaming_and_host_isolation(paths: &AgentPaths) {
+    write_roaming_and_host_isolation_files(paths);
+    reload_host_isolation_udev_rules(paths);
+}
+
+fn emit_togo_fatal_diagnostic(paths: &AgentPaths, err: &str) {
+    paths.log(&format!("FATAL To-Go grow-and-seed error: {err}"));
+    let banner = format!(
+        "\n====================================================================\n\
+         GoForLinux Linux To Go First-Boot Seeding Failed!\n\
+         Reason : {err}\n\
+         Details: Inspect /var/log/goforlinux.log (or journalctl -u gfl-togo-early)\n\
+         ====================================================================\n"
+    );
+    let _ = write_file_mode(
+        &paths.root_path("/etc/issue.d/99-gfl-error.issue"),
+        banner.as_bytes(),
+        0o644,
+    );
+    if !paths.is_sandboxed()
+        && let Ok(mut con) = OpenOptions::new().write(true).open("/dev/console")
+    {
+        let _ = con.write_all(banner.as_bytes());
+    }
 }
 
 /// Resolve the whole parent disk name (e.g. `sda` or `nvme0n1`) for a partition device path.
@@ -352,6 +392,27 @@ fn parent_whole_disk_name(dev: &Path) -> Option<String> {
     None
 }
 
+/// Parse a FAT16/FAT32 volume label directly from a 512-byte boot sector (returns `None` if
+/// the sector is not a valid FAT16/FAT32 boot sector or carries an empty/`NO NAME` label).
+fn parse_fat_boot_sector_label(sec: &[u8; 512]) -> Option<String> {
+    if sec[510] != 0x55 || sec[511] != 0xAA {
+        return None;
+    }
+    let raw_label = if &sec[82..87] == b"FAT32" {
+        &sec[71..82]
+    } else if &sec[54..57] == b"FAT" {
+        &sec[43..54]
+    } else {
+        return None;
+    };
+    let s = String::from_utf8_lossy(raw_label).trim().to_string();
+    if s.is_empty() || s.eq_ignore_ascii_case("NO NAME") {
+        None
+    } else {
+        Some(s)
+    }
+}
+
 /// Fail-closed FAT12/FAT16/FAT32 boot-sector magic verifier used whenever `blkid` is absent.
 fn verify_fat_boot_sector(dev: &Path) -> Result<(), String> {
     let mut f = fs::File::open(dev).map_err(|e| {
@@ -377,6 +438,166 @@ fn verify_fat_boot_sector(dev: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Resolve a `findmnt` / `/proc/mounts` source specification (including Btrfs `[subvol]` suffixes
+/// and `UUID=` / `LABEL=` / `PARTUUID=` / `PARTLABEL=` tokens) into a concrete `/dev/...` path.
+fn resolve_mount_source_device(raw_src: &str) -> Option<PathBuf> {
+    let dev_only = raw_src.split('[').next().unwrap_or(raw_src).trim();
+    if dev_only.starts_with("/dev/") {
+        return Some(PathBuf::from(dev_only));
+    }
+    for (prefix, dir) in [
+        ("UUID=", "/dev/disk/by-uuid"),
+        ("LABEL=", "/dev/disk/by-label"),
+        ("PARTUUID=", "/dev/disk/by-partuuid"),
+        ("PARTLABEL=", "/dev/disk/by-partlabel"),
+    ] {
+        if let Some(val) = dev_only.strip_prefix(prefix) {
+            let p = Path::new(dir).join(val.trim_matches('"'));
+            if p.exists() {
+                return Some(fs::canonicalize(&p).unwrap_or(p));
+            }
+            if command_exists("blkid")
+                && let Ok(out) = Command::new("blkid")
+                    .env("LC_ALL", "C")
+                    .env("LANG", "C")
+                    .args(["-t", dev_only, "-o", "device"])
+                    .output()
+                && out.status.success()
+            {
+                let resolved = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if resolved.starts_with("/dev/") {
+                    return Some(PathBuf::from(resolved));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Determine the booted whole parent disk name (e.g. `sda`, `nvme0n1`, `vda`) backing the live
+/// Linux To Go OS, checking `/var`, `/sysroot`, and `/` (handles Bazzite composefs + OSTree).
+fn detect_booted_root_whole_disk() -> Option<String> {
+    if command_exists("findmnt") {
+        for mp in ["/var", "/sysroot", "/"] {
+            if let Ok(out) = Command::new("findmnt")
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(["-n", "-o", "SOURCE", mp])
+                .output()
+                && out.status.success()
+            {
+                let raw_src = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if let Some(dev) = resolve_mount_source_device(&raw_src)
+                    && let Some(pk) = parent_whole_disk_name(&dev)
+                {
+                    return Some(pk);
+                }
+            }
+        }
+    }
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        for wanted_mp in ["/var", "/sysroot", "/"] {
+            for line in mounts.lines() {
+                let mut cols = line.split_whitespace();
+                let (Some(src), Some(mp)) = (cols.next(), cols.next()) else {
+                    continue;
+                };
+                if mp == wanted_mp
+                    && let Some(dev) = resolve_mount_source_device(src)
+                    && let Some(pk) = parent_whole_disk_name(&dev)
+                {
+                    return Some(pk);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Check whether block device `dev` is a `vfat` partition labeled `GFLSEED`, using `blkid` first
+/// and falling back to a pure-Rust FAT16/FAT32 boot-sector check (immune to udev symlink lag).
+fn device_is_vfat_gflseed(dev: &Path) -> bool {
+    if command_exists("blkid")
+        && let Ok(out) = Command::new("blkid")
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args([
+                "-s",
+                "TYPE",
+                "-s",
+                "LABEL",
+                "-o",
+                "export",
+                &dev.to_string_lossy(),
+            ])
+            .output()
+        && out.status.success()
+    {
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut is_vfat = false;
+        let mut is_label = false;
+        for line in txt.lines() {
+            if let Some(t) = line.strip_prefix("TYPE=") {
+                is_vfat = t.trim().eq_ignore_ascii_case("vfat");
+            } else if let Some(l) = line.strip_prefix("LABEL=") {
+                is_label = l.trim().eq_ignore_ascii_case("GFLSEED");
+            }
+        }
+        if is_vfat && is_label {
+            return true;
+        }
+    }
+    if let Ok(mut f) = fs::File::open(dev) {
+        let mut sec = [0u8; 512];
+        if f.read_exact(&mut sec).is_ok()
+            && let Some(lbl) = parse_fat_boot_sector_label(&sec)
+            && lbl.eq_ignore_ascii_case("GFLSEED")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Deterministically discover `GFLSEED` ONLY among partitions belonging to `root_disk`
+/// (`/sys/block/<root_disk>/<part>`), completely bypassing global `/dev/disk/by-label/GFLSEED`
+/// races and decoy `GFLSEED` partitions on unrelated host internal disks!
+fn find_gflseed_on_disk(root_disk: &str) -> Option<PathBuf> {
+    let sys_disk = Path::new("/sys/block").join(root_disk);
+    let mut part_names: Vec<String> = fs::read_dir(&sys_disk)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().join("partition").is_file())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    part_names.sort();
+    for part in part_names {
+        let size_sectors: u64 = fs::read_to_string(sys_disk.join(&part).join("size"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(u64::MAX);
+        let bytes = size_sectors.saturating_mul(512);
+        if bytes == 0 || bytes > MAX_GFLSEED_BYTES {
+            continue;
+        }
+        let dev = PathBuf::from("/dev").join(&part);
+        if dev.exists() && device_is_vfat_gflseed(&dev) {
+            return Some(dev);
+        }
+    }
+    None
 }
 
 /// Sample-read the beginning and midpoint of a block device after `blkdiscard` to ensure the USB
@@ -408,6 +629,10 @@ struct SeedMountGuard {
 impl SeedMountGuard {
     fn new(path: PathBuf) -> Self {
         Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
     }
 
     fn unmount_explicit(&mut self) -> bool {
@@ -484,38 +709,11 @@ fn verify_safe_gflseed_device(
         ));
     }
 
-    // Check same parent disk as `/` or `/sysroot`!
+    // Check same parent disk as `/var`, `/sysroot`, or `/`!
     let seed_parent = parent_whole_disk_name(&canonical)
         .ok_or_else(|| format!("cannot determine parent disk of `{}`", canonical.display()))?;
-    let mut root_parent = None;
-    if command_exists("findmnt") {
-        for mp in ["/sysroot", "/"] {
-            if let Ok(out) = Command::new("findmnt")
-                .env("LC_ALL", "C")
-                .env("LANG", "C")
-                .args(["-n", "-o", "SOURCE", mp])
-                .output()
-                && out.status.success()
-            {
-                let raw_src = String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
-                // Strip btrfs subvolume suffix e.g. `/dev/sda2[/root]` -> `/dev/sda2`.
-                let dev_only = raw_src.split('[').next().unwrap_or(&raw_src);
-                if dev_only.starts_with("/dev/")
-                    && let Some(pk) = parent_whole_disk_name(Path::new(dev_only))
-                {
-                    root_parent = Some(pk);
-                    break;
-                }
-            }
-        }
-    }
-    let root_parent =
-        root_parent.ok_or_else(|| "cannot determine booted root parent disk".to_string())?;
+    let root_parent = detect_booted_root_whole_disk()
+        .ok_or_else(|| "cannot determine booted root parent disk".to_string())?;
     if seed_parent != root_parent {
         return Err(format!(
             "SECURITY BLOCK: GFLSEED `{}` is on disk `{seed_parent}`, NOT booted To-Go disk `{root_parent}`!",
@@ -567,6 +765,35 @@ fn seed_user_account(
                 "failed to create To-Go user `{username}` via useradd (aborting before wiping GFLSEED)"
             ));
         }
+        // Apply password hash IMMEDIATELY after `useradd` (before `usermod -aG`) so a transient
+        // failure in secondary groups can never leave the account with a locked `!` password.
+        if !clean_hash.is_empty() {
+            let mut child = Command::new("chpasswd")
+                .arg("-e")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("failed to spawn `chpasswd -e`: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                writeln!(stdin, "{username}:{clean_hash}")
+                    .map_err(|e| format!("failed writing password hash to chpasswd: {e}"))?;
+            }
+            let out = child
+                .wait_with_output()
+                .map_err(|e| format!("failed waiting on chpasswd: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "chpasswd -e failed for `{username}` (status {}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+        }
+        // Lock root account for parity with Mode 1/3/4/5 installers (`rootpw --lock`).
+        if command_exists("passwd") {
+            let _ = run_logged(paths, "passwd", &["-l", "root"], &[]);
+        }
         // Materialize `/usr/lib/group` entries into `/etc/group` (essential for Bazzite `nss-altfiles`!)
         // before calling `usermod -aG`.
         let mut granted_admin = false;
@@ -591,29 +818,6 @@ fn seed_user_account(
             return Err(format!(
                 "neither `wheel` nor `sudo` group was found/applied for `{username}` (aborting before wiping GFLSEED)"
             ));
-        }
-        if !clean_hash.is_empty() {
-            let mut child = Command::new("chpasswd")
-                .arg("-e")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("failed to spawn `chpasswd -e`: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                writeln!(stdin, "{username}:{clean_hash}")
-                    .map_err(|e| format!("failed writing password hash to chpasswd: {e}"))?;
-            }
-            let out = child
-                .wait_with_output()
-                .map_err(|e| format!("failed waiting on chpasswd: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "chpasswd -e failed for `{username}` (status {}): {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
         }
     } else {
         fs::create_dir_all(paths.root_path(&format!("/home/{username}")))
@@ -723,6 +927,12 @@ fn seed_system_identity(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
     {
         let _ = run_logged(paths, "locale-gen", &[&meta.locale], &[]);
     }
+    // Propagate LANG into PID 1's environment block so the display manager (`plasmalogin`, `gdm`,
+    // `sddm`) starting right after `gfl-togo-early.service` immediately renders the user's locale!
+    if !paths.is_sandboxed() && !meta.locale.is_empty() && command_exists("systemctl") {
+        let lang_env = format!("LANG={}", meta.locale);
+        let _ = run_logged(paths, "systemctl", &["set-environment", &lang_env], &[]);
+    }
 
     let tz_link = paths.root_path("/etc/localtime");
     let _ = fs::remove_file(&tz_link);
@@ -755,6 +965,24 @@ fn seed_system_identity(paths: &AgentPaths, meta: &gfl_schema::TargetPlanMeta) {
     let _ = write_file_mode(
         &paths.root_path("/etc/default/keyboard"),
         kb_body.as_bytes(),
+        0o644,
+    );
+    let mut xorg_kb = format!(
+        "# Managed by GoForLinux (Linux To Go pre-greeter keyboard layout)\n\
+         Section \"InputClass\"\n\
+         \tIdentifier \"system-keyboard\"\n\
+         \tMatchIsKeyboard \"on\"\n\
+         \tOption \"XkbLayout\" \"{}\"\n\
+         \tOption \"XkbModel\" \"pc105\"\n",
+        meta.keyboard_layout
+    );
+    if !kb_var.is_empty() {
+        xorg_kb.push_str(&format!("\tOption \"XkbVariant\" \"{kb_var}\"\n"));
+    }
+    xorg_kb.push_str("EndSection\n");
+    let _ = write_file_mode(
+        &paths.root_path("/etc/X11/xorg.conf.d/00-keyboard.conf"),
+        xorg_kb.as_bytes(),
         0o644,
     );
 }
@@ -1003,26 +1231,43 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     paths.log("starting Linux To Go pre-display-manager grow-and-seed");
     expand_rootfs(paths);
     apply_wear_protection(paths);
-    apply_roaming_and_host_isolation(paths);
+    // Write roaming/host-isolation config files ONLY; defer `udevadm trigger` until AFTER GFLSEED
+    // discovery & wipe so we never cause a boot-time udev storm that breaks GFLSEED probing!
+    write_roaming_and_host_isolation_files(paths);
 
-    // Wait for USB block device enumeration (`udevadm settle` + up to 5s bounded retry)
-    // so slow USB bridges never falsely report missing `GFLSEED`.
+    // Deterministically discover `GFLSEED` on the booted To-Go whole disk (zero `udevadm settle`,
+    // zero vulnerability to decoy host `GFLSEED` partitions; bounded 10s retry for slow USB bridges).
     let mut seed_dev: Option<PathBuf> = None;
     let mut verified_disk: Option<(String, u32)> = None;
     let mut seed_mount_guard: Option<SeedMountGuard> = None;
 
     let seed_mp: PathBuf = if let Some(ov) = seed_dir_override {
+        // When self-bootstrapped via `GFL_TOGO_REEXECED=1`, re-adopt the already-mounted GFLSEED
+        // guard and verified block device so the upgraded agent still wipes & deletes P3 cleanly!
+        if !paths.is_sandboxed()
+            && std::env::var("GFL_TOGO_REEXECED").as_deref() == Ok("1")
+            && let Ok(dev_str) = std::env::var("GFL_TOGO_SEED_DEV")
+            && !dev_str.is_empty()
+        {
+            let dev = PathBuf::from(dev_str);
+            let info = verify_safe_gflseed_device(paths, &dev)?;
+            seed_dev = Some(dev);
+            verified_disk = Some(info);
+            seed_mount_guard = Some(SeedMountGuard::new(ov.to_path_buf()));
+        }
         ov.to_path_buf()
     } else {
-        if command_exists("udevadm") {
-            let _ = run_logged(paths, "udevadm", &["settle", "--timeout=15"], &[]);
-        }
-        for attempt in 0..10 {
-            if let Some(dev) = find_block_by_label("GFLSEED") {
+        for attempt in 0..20 {
+            let found = if let Some(root_disk) = detect_booted_root_whole_disk() {
+                find_gflseed_on_disk(&root_disk)
+            } else {
+                find_block_by_label("GFLSEED")
+            };
+            if let Some(dev) = found {
                 seed_dev = Some(dev);
                 break;
             }
-            if attempt < 9 {
+            if attempt < 19 {
                 thread::sleep(Duration::from_millis(500));
             }
         }
@@ -1076,6 +1321,62 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         ));
     }
 
+    // Install & immediately self-bootstrap (`exec`) the newer `gfl-agent` from `GFLSEED` if it
+    // differs from the running binary, ensuring even older golden To-Go images run the exact
+    // seeding logic shipped with the host app!
+    let already_reexeced = std::env::var("GFL_TOGO_REEXECED").as_deref() == Ok("1");
+    if !already_reexeced
+        && let Ok(agent_bin) = fs::read(togo_dir.join("gfl-agent"))
+        && agent_bin.starts_with(b"\x7fELF")
+    {
+        let installed_agent = paths.root_path("/usr/local/bin/gfl-agent");
+        let _ = write_file_mode(&installed_agent, &agent_bin, 0o755);
+        let _ = write_file_mode(
+            &paths.root_path("/usr/local/bin/gfl-doctor"),
+            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent doctor \"$@\"\n",
+            0o755,
+        );
+        let _ = write_file_mode(
+            &paths.root_path("/usr/local/bin/gfl-ntfs-steam-helper"),
+            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent ntfs-steam \"$@\"\n",
+            0o755,
+        );
+        let _ = write_file_mode(
+            &paths.root_path("/usr/local/bin/gfl-setup-nvidia-mok"),
+            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent setup-nvidia-mok \"$@\"\n",
+            0o755,
+        );
+        // Relabel `/usr/local` (`/var/usrlocal` on Bazzite) BEFORE `exec` so SELinux Enforcing
+        // never blocks self-bootstrap or emits an AVC denial.
+        restorecon_paths(paths, &["/usr/local"]);
+        #[cfg(unix)]
+        if !paths.is_sandboxed() && installed_agent.is_file() {
+            let self_bytes = std::env::current_exe().ok().and_then(|p| fs::read(p).ok());
+            if self_bytes.as_deref() != Some(agent_bin.as_slice()) {
+                use std::os::unix::process::CommandExt;
+                paths.log("upgrading live To-Go seeder via exec(/usr/local/bin/gfl-agent)");
+                if let Some(ref mut g) = seed_mount_guard {
+                    g.disarm();
+                }
+                let mut cmd = Command::new(&installed_agent);
+                cmd.args(["togo-init", "--action", "grow-and-seed", "--seed-dir"])
+                    .arg(&seed_mp)
+                    .env("GFL_TOGO_REEXECED", "1");
+                if let Some(ref dev) = seed_dev {
+                    cmd.env("GFL_TOGO_SEED_DEV", dev);
+                }
+                let err = cmd.exec();
+                // Only reached if `exec` itself failed — re-arm mount guard and continue cleanly.
+                paths.log(&format!(
+                    "exec(/usr/local/bin/gfl-agent) failed ({err}); continuing with current binary"
+                ));
+                if let Some(ref mut g) = seed_mount_guard {
+                    g.active = true;
+                }
+            }
+        }
+    }
+
     // Stage plan-meta.json (0644), plan-secrets.json (0600, password stripped after seeding), and receipt.
     let _ = fs::create_dir_all(&paths.lib_dir);
     let seed_meta_path = togo_dir.join(PLAN_META_FILENAME);
@@ -1103,34 +1404,6 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     let meta = paths
         .load_meta()
         .map_err(|e| format!("load installed plan-meta.json: {e}"))?;
-
-    // Refresh `/usr/local/bin/gfl-agent` and CLI wrappers from `GFLSEED` so even older golden
-    // To-Go images (including Bazzite where `/usr/local` -> `/var/usrlocal` is writable) receive
-    // the exact agent matching the generated plan.
-    if let Ok(agent_bin) = fs::read(togo_dir.join("gfl-agent"))
-        && agent_bin.starts_with(b"\x7fELF")
-    {
-        let _ = write_file_mode(
-            &paths.root_path("/usr/local/bin/gfl-agent"),
-            &agent_bin,
-            0o755,
-        );
-        let _ = write_file_mode(
-            &paths.root_path("/usr/local/bin/gfl-doctor"),
-            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent doctor \"$@\"\n",
-            0o755,
-        );
-        let _ = write_file_mode(
-            &paths.root_path("/usr/local/bin/gfl-ntfs-steam-helper"),
-            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent ntfs-steam \"$@\"\n",
-            0o755,
-        );
-        let _ = write_file_mode(
-            &paths.root_path("/usr/local/bin/gfl-setup-nvidia-mok"),
-            b"#!/bin/sh\nexec /usr/local/bin/gfl-agent setup-nvidia-mok \"$@\"\n",
-            0o755,
-        );
-    }
 
     // Install offline HTML Setup Receipt & launcher.
     let (receipt_dir, app_dir) = if meta.is_atomic {
@@ -1187,10 +1460,22 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         let _ = apply_gaming_offline_tuning(paths, &meta);
         install_ntfs_steam_shortcut(paths, &meta);
     }
-    if meta.region == RegionProfile::Cn
+    if meta.use_mirrors
+        && meta.region == RegionProfile::Cn
         && (meta.dev_toolchain || meta.container_runtime != ContainerRuntime::None)
     {
         let _ = apply_dev_cn_mirrors(paths, &meta);
+    }
+    if meta.windows_like_desktop {
+        let _ = apply_windows_like_offline(paths, &meta);
+    }
+    if meta.is_atomic
+        || paths.root_path("/usr/bin/plasma-setup").is_file()
+        || paths
+            .root_path("/usr/lib/systemd/system/plasma-setup.service")
+            .exists()
+    {
+        let _ = write_file_mode(&paths.root_path("/etc/plasma-setup-done"), b"done\n", 0o644);
     }
     if meta.container_runtime != ContainerRuntime::None {
         sync_container_access(paths, &meta, &secrets);
@@ -1260,6 +1545,9 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     }
 
     paths.mark_done("togo-seeded");
+
+    // Apply udev host-disk isolation rules cleanly AFTER GFLSEED wipe/deletion.
+    reload_host_isolation_udev_rules(paths);
 
     // P0 Fix: Start `gfl-firstboot.service` non-blockingly on Boot #1!
     if !paths.is_sandboxed() && command_exists("systemctl") {
@@ -1337,6 +1625,7 @@ mod tests {
             auto_login: true,
             enable_ssh_server: true,
             ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITest alex@pc".into()],
+            use_mirrors: true,
             dnf_override: false,
             pkg_mirrors: vec!["https://mirrors.tuna.tsinghua.edu.cn/ubuntu".into()],
             rpmfusion_mirrors: vec![],
@@ -1411,6 +1700,9 @@ mod tests {
                 .is_file()
         );
         assert!(root.join("home/alex/.ssh/authorized_keys").is_file());
+        let xorg_kb =
+            fs::read_to_string(root.join("etc/X11/xorg.conf.d/00-keyboard.conf")).unwrap();
+        assert!(xorg_kb.contains("\"XkbLayout\" \"us\""));
 
         // Ephemeral password hash stripped from installed plan-secrets.json AND wiped from GFLSEED!
         assert!(!togo_dir.join(PLAN_SECRETS_FILENAME).exists());
@@ -1493,5 +1785,82 @@ mod tests {
         assert!(pri_ent[256..384].iter().all(|&b| b == 0)); // P3 deleted!
         let new_ecrc = u32::from_le_bytes(after[512 + 88..512 + 92].try_into().unwrap());
         assert_eq!(new_ecrc, crc32_ieee(pri_ent));
+    }
+
+    #[test]
+    fn fat_boot_sector_label_and_mount_source_helpers_work() {
+        let mut fat32 = [0u8; 512];
+        fat32[510] = 0x55;
+        fat32[511] = 0xAA;
+        fat32[82..87].copy_from_slice(b"FAT32");
+        fat32[71..82].copy_from_slice(b"GFLSEED    ");
+        assert_eq!(
+            parse_fat_boot_sector_label(&fat32).as_deref(),
+            Some("GFLSEED")
+        );
+
+        fat32[71..82].copy_from_slice(b"NO NAME    ");
+        assert_eq!(parse_fat_boot_sector_label(&fat32), None);
+
+        let mut fat16 = [0u8; 512];
+        fat16[510] = 0x55;
+        fat16[511] = 0xAA;
+        fat16[54..57].copy_from_slice(b"FAT");
+        fat16[43..54].copy_from_slice(b"GFLSEED    ");
+        assert_eq!(
+            parse_fat_boot_sector_label(&fat16).as_deref(),
+            Some("GFLSEED")
+        );
+
+        assert_eq!(
+            resolve_mount_source_device("/dev/sda2[/root]"),
+            Some(PathBuf::from("/dev/sda2"))
+        );
+        assert_eq!(
+            resolve_mount_source_device("/dev/nvme0n1p3[/ostree/deploy/default/var]"),
+            Some(PathBuf::from("/dev/nvme0n1p3"))
+        );
+    }
+
+    #[test]
+    fn togo_respects_use_mirrors_false_writes_plasma_setup_done_and_emits_error_issue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let paths = AgentPaths::resolve(Some(root.clone()), None, None);
+
+        // Missing gfl/togo triggers fatal diagnostic banner at `/etc/issue.d/99-gfl-error.issue`.
+        assert!(run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).is_err());
+        let issue = fs::read_to_string(root.join("etc/issue.d/99-gfl-error.issue")).unwrap();
+        assert!(issue.contains("First-Boot Seeding Failed"));
+
+        // Now populate valid atomic Bazzite seed with `use_mirrors: false`.
+        let togo_dir = seed.join("gfl/togo");
+        fs::create_dir_all(&togo_dir).unwrap();
+        let mut meta = sample_meta();
+        meta.is_atomic = true;
+        meta.use_mirrors = false;
+        meta.distro_id = "bazzite-kde".into();
+        fs::write(
+            togo_dir.join(PLAN_META_FILENAME),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            togo_dir.join(PLAN_SECRETS_FILENAME),
+            br#"{"password_sha512":"$6$rounds=5000$salt$hash"}"#,
+        )
+        .unwrap();
+
+        run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).unwrap();
+        assert!(!root.join("etc/issue.d/99-gfl-error.issue").exists());
+        assert!(root.join("etc/plasma-setup-done").is_file());
+        assert!(
+            !root
+                .join("etc/environment.d/60-goforlinux-cn-dev.conf")
+                .exists()
+        );
+        assert!(!root.join("home/alex/.config/pip/pip.conf").exists());
     }
 }

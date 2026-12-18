@@ -4,6 +4,7 @@ export interface FriendlyErrorMessage {
   headline: string;
   suggestion: string;
   rawDetail: string;
+  suggestGithubMirror?: boolean;
 }
 
 /**
@@ -65,6 +66,46 @@ export function translateBackendError(
     };
   }
 
+  const isNetworkTransportErr =
+    lower.includes("timed out") ||
+    lower.includes("timeout") ||
+    lower.includes("connect") ||
+    lower.includes("unavailable") ||
+    lower.includes("dns") ||
+    lower.includes("error sending request") ||
+    lower.includes("connection reset") ||
+    lower.includes("tls") ||
+    lower.includes("handshake") ||
+    lower.includes("unexpected eof") ||
+    lower.includes("broken pipe") ||
+    lower.includes("http status server error");
+
+  const mentionsGithub =
+    lower.includes("github.com") ||
+    lower.includes("githubusercontent") ||
+    lower.includes("github.io");
+
+  if (mentionsGithub && isNetworkTransportErr) {
+    return {
+      headline: isZh
+        ? "无法连接 GitHub 下载镜像或校验文件"
+        : isJa
+          ? "GitHub からイメージまたはチェックサムを取得できませんでした"
+          : isKo
+            ? "GitHub에서 이미지 또는 체크섬 파일을 가져오지 못했습니다"
+            : "Could not reach GitHub to fetch image or checksum files",
+      suggestion: isZh
+        ? "当前网络直连 GitHub 超时或受阻。请点击下方「配置 GitHub 镜像加速」填入 HTTPS 镜像前缀（或配置代理）后重试；开启加速后仍会强制验证 Ed25519 签名与 SHA-256，无需跳过校验。"
+        : isJa
+          ? "GitHub への直接接続がタイムアウトしました。「GitHub ミラー設定」から HTTPS ミラー（またはプロキシ）を設定して再試行してください。Ed25519 署名と SHA-256 検証は引き続き強制されます。"
+          : isKo
+            ? "GitHub 직접 연결이 시간 초과되었습니다. 아래에서 HTTPS GitHub 미러(또는 프록시)를 설정한 뒤 다시 시도하세요. Ed25519 서명 및 SHA-256 검증은 그대로 유지됩니다."
+            : "Direct access to GitHub timed out or was blocked. Configure an HTTPS GitHub mirror accelerator (or proxy) and retry — Ed25519 Minisign + SHA-256 verification remain strictly enforced.",
+      rawDetail: raw,
+      suggestGithubMirror: true,
+    };
+  }
+
   if (lower.includes("sha-256") || lower.includes("checksum") || lower.includes("signature")) {
     return {
       headline: isZh
@@ -75,13 +116,14 @@ export function translateBackendError(
             ? "이미지 무결성 검증에 실패했습니다"
             : "Image integrity verification failed",
       suggestion: isZh
-        ? "下载的文件可能损坏或与官方校验和不一致。请前往「磁盘与缓存工具」清理损坏缓存后重试。"
+        ? "下载的文件可能损坏或与官方校验和不一致。请前往「磁盘与缓存工具」清理损坏缓存后重试；若因 GitHub 校验文件拉取失败，可先配置 HTTPS GitHub 镜像加速。"
         : isJa
           ? "ダウンロード済みファイルが破損している可能性があります。「ツール」からキャッシュを削除して再試行してください。"
           : isKo
             ? "다운로드된 파일이 손상되었을 수 있습니다. '도구'에서 캐시를 비운 뒤 다시 시도하세요."
             : "The downloaded file may be corrupted or tampered with. Clear the cached image in Disk & Cache Tools and try again.",
       rawDetail: raw,
+      suggestGithubMirror: mentionsGithub || lower.includes("minisig"),
     };
   }
 

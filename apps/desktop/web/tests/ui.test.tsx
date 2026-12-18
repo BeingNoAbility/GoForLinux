@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { useState } from "react";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,13 +10,22 @@ import { PanelApps } from "../src/components/PanelApps";
 import { PanelFlash } from "../src/components/PanelFlash";
 import { PanelSystem } from "../src/components/PanelSystem";
 import { PayloadPreviewModal } from "../src/components/PayloadPreviewModal";
+import { GuidedAppsStep } from "../src/components/guided/GuidedAppsStep";
+import { GuidedPurposeStep } from "../src/components/guided/GuidedPurposeStep";
+import { GuidedSetupAndStartStep } from "../src/components/guided/GuidedSetupAndStartStep";
+import { GuidedWebHandoffStep } from "../src/components/guided/GuidedWebHandoffStep";
 import { Field, TextInput } from "../src/components/ui/Field";
 import { Modal } from "../src/components/ui/Modal";
 import { RadioCards } from "../src/components/ui/RadioCards";
 import { StatusIndicator } from "../src/components/ui/StatusIndicator";
 import { TabPanel, Tabs } from "../src/components/ui/Tabs";
 import { en } from "../src/i18n/en";
+import { jaJP } from "../src/i18n/ja-JP";
+import { koKR } from "../src/i18n/ko-KR";
+import { zhCN } from "../src/i18n/zh-CN";
 import { encodeRecipeShareHash } from "../src/lib/recipe";
+import { gflApi } from "../src/lib/ipc";
+import { decodeRecipeShareInput } from "../src/lib/recipe";
 import { useBuildStore } from "../src/stores/buildStore";
 import { BUNDLED_CATALOG, useEnvStore } from "../src/stores/envStore";
 import { useHardwareStore } from "../src/stores/hardwareStore";
@@ -107,12 +118,19 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
       isTauri: false,
       uiLang: "en",
       t: en,
+      themePreference: "system",
+      resolvedTheme: "light",
+      uiModePreference: "expert",
+      hasStartupRecipeLink: false,
+      guidedStep: 0,
+      guidedPurpose: null,
       catalog: BUNDLED_CATALOG,
       hostPreflight: null,
       refreshingPreflight: false,
     });
     useIntentStore.setState({
       section: "system",
+      activeRecipeBanner: null,
       distroId: "ubuntu-26.04-lts-desktop",
       displayName: "",
       username: "",
@@ -128,6 +146,13 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
         bundle_offline_packages: false,
       },
       software: { preset_ids: [], curated_ids: ["chrome"], flatpak_ids: [] },
+      softwareAttribution: {
+        curatedSources: { chrome: ["preset:everyday"] },
+        flatpakSources: {},
+      },
+      softwareTouched: false,
+      sshKeysInput: "",
+      enableSshServer: false,
       touchedFields: {},
       submitAttempted: false,
       backendErrors: {},
@@ -574,5 +599,1092 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
     await user.tab();
 
     expect(screen.queryByText(en.step2.validation.passwordMismatch)).toBeNull();
+  });
+
+  it("alerts when non-ASCII display name defaults to linuxuser, toggles useMirrors, and configures GitHub mirror", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({ appMode: "desktop", isTauri: true });
+    useIntentStore.setState({
+      useMirrors: true,
+      githubMirror: null,
+      usernameTouched: false,
+    });
+    render(<PanelAccount />);
+
+    // Non-ASCII display name triggers prominent `linuxuser` alert
+    const displayInput = screen.getByLabelText(/Full Name/i);
+    await user.type(displayInput, "测试用户");
+    expect(
+      screen.getByText(en.accountExtras.nonAsciiUsernameAlertTitle),
+    ).toBeInTheDocument();
+
+    // Clicking Customize reveals username input
+    await user.click(
+      screen.getByRole("button", {
+        name: en.accountExtras.nonAsciiUsernameCustomizeBtn,
+      }),
+    );
+    expect(screen.getByLabelText(en.step2.username)).toHaveValue("linuxuser");
+
+    // Toggle "Use regional acceleration mirrors" OFF -> disables speedtest & shows official-only summary
+    const useMirrorsToggle = screen.getByRole("checkbox", {
+      name: new RegExp(en.accountExtras.useMirrorsToggle.slice(0, 24), "i"),
+    });
+    expect(useMirrorsToggle).toHaveAttribute("aria-checked", "true");
+    await user.click(useMirrorsToggle);
+    expect(useIntentStore.getState().useMirrors).toBe(false);
+    expect(
+      screen.getByText(en.accountExtras.useMirrorsOffSummary),
+    ).toBeInTheDocument();
+
+    // Open Mirrors & Proxy disclosure -> verify official-only note & GitHub mirror preset + Minisign badge
+    await user.click(
+      screen.getByRole("button", {
+        name: new RegExp(en.v05.account.mirrorProxyTitle.slice(0, 16), "i"),
+      }),
+    );
+    expect(screen.getByText(en.accountExtras.useMirrorsOffNote)).toBeInTheDocument();
+    expect(
+      screen.getByText(en.accountExtras.githubMirrorTrustBadge),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "https://gh-proxy.org" }));
+    expect(useIntentStore.getState().githubMirror).toBe("https://gh-proxy.org");
+  });
+
+  it("shows honest Bazzite pre-baked badges in PanelSystem and hides dead mode switches in PanelFlash", async () => {
+    useEnvStore.setState({ appMode: "desktop", isTauri: true });
+    useIntentStore.setState({ distroId: "bazzite-kde" });
+    const { unmount } = render(<PanelSystem />);
+
+    expect(
+      screen.getAllByText(en.step1.atomicPrebakedBadge).length,
+    ).toBeGreaterThanOrEqual(4);
+    unmount();
+
+    // VM Seed mode hides includeLiveEntry & host targetScope checklist and shows vmSeedModeNote
+    useIntentStore.setState({
+      output: {
+        mode: "vm_seed",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+      },
+    });
+    const vmRender = render(<PanelFlash />);
+    expect(screen.getByText(en.flashExtras.vmSeedModeNote)).toBeInTheDocument();
+    expect(screen.queryByText(en.step4.includeLive)).toBeNull();
+    expect(screen.queryByText(en.v05.flash.targetScopeTitle)).toBeNull();
+    vmRender.unmount();
+
+    // Ventoy mode hides includeLiveEntry too
+    useIntentStore.setState({
+      output: {
+        mode: "ventoy_bundle",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+      },
+    });
+    const ventoyRender = render(<PanelFlash />);
+    expect(screen.queryByText(en.step4.includeLive)).toBeNull();
+    ventoyRender.unmount();
+
+    // Linux To Go local multipart inspection shows multipart badge + GitHub Download Route bar
+    useIntentStore.setState({
+      githubMirror: "https://gh-proxy.org",
+      output: {
+        mode: "linux_to_go",
+        iso_source: {
+          kind: "local",
+          local_path: "/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00",
+        },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+      },
+    });
+    useHardwareStore.setState({
+      togoInspection: {
+        path: "/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00",
+        display_name: "gfl-togo-bazzite-kde-45-x86_64.raw.zst (3 parts)",
+        is_multipart: true,
+        part_count: 3,
+        total_bytes: 4_300_000_000,
+        is_zstd: true,
+        base_partition_count: 3,
+        layout_valid: true,
+        layout_error: null,
+        sha256: "abc123",
+        expected_sha256: "abc123",
+        checksum_matched: true,
+        checksum_error: null,
+      },
+    });
+    render(<PanelFlash />);
+    expect(screen.getByText("https://gh-proxy.org")).toBeInTheDocument();
+    expect(
+      screen.getByText(new RegExp(`3\\s+${en.flashExtras.linuxToGo.multipartBadge}`)),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(en.flashExtras.linuxToGo.layoutValid),
+    ).toBeInTheDocument();
+  });
+
+  it("translates local To-Go checksum_error with localized GitHub timeout guidance and 1-click mirror jump", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({
+      appMode: "desktop",
+      isTauri: true,
+      uiLang: "zh-CN",
+      t: zhCN,
+    });
+    useIntentStore.setState({
+      section: "flash",
+      pendingFocusDomId: null,
+      distroId: "bazzite-kde",
+      githubMirror: null,
+      output: {
+        mode: "linux_to_go",
+        iso_source: {
+          kind: "local",
+          local_path: "/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00",
+        },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+      },
+    });
+    const rawGithubTimeout =
+      "checksum resolution failed: https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS.minisig unavailable: operation timed out";
+    useHardwareStore.setState({
+      togoInspection: {
+        path: "/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00",
+        display_name: "gfl-togo-bazzite-kde-45-x86_64.raw.zst (3 parts)",
+        is_multipart: true,
+        part_count: 3,
+        total_bytes: 4_300_000_000,
+        is_zstd: true,
+        base_partition_count: 3,
+        layout_valid: true,
+        layout_error: null,
+        sha256: null,
+        expected_sha256: null,
+        checksum_matched: null,
+        checksum_error: rawGithubTimeout,
+      },
+    });
+
+    render(<PanelFlash />);
+
+    const errBox = screen.getByTestId("togo-checksum-error");
+    expect(errBox).toHaveTextContent("无法连接 GitHub 下载镜像或校验文件");
+    expect(errBox).toHaveTextContent("GitHub 镜像加速");
+
+    // Raw backend detail is preserved cleanly inside the expandable Disclosure.
+    await user.click(
+      within(errBox).getByRole("button", {
+        name: zhCN.v05.flash.progressTechnicalDetails,
+      }),
+    );
+    expect(errBox).toHaveTextContent(rawGithubTimeout);
+
+    // Clicking the 1-click GitHub mirror shortcut jumps straight to the Account GitHub mirror input.
+    await user.click(
+      within(errBox).getByRole("button", {
+        name: zhCN.flashExtras.linuxToGo.configureGithubMirrorBtn,
+      }),
+    );
+    expect(useIntentStore.getState().section).toBe("account");
+    expect(useIntentStore.getState().pendingFocusDomId).toBe(
+      "gfl-input-github-mirror",
+    );
+  });
+
+  it("handles real Rust GitHub 502 checksum_error and omits mirror shortcut on non-GitHub errors", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({
+      appMode: "desktop",
+      isTauri: true,
+      uiLang: "en",
+      t: en,
+    });
+    useIntentStore.setState({
+      section: "flash",
+      pendingFocusDomId: null,
+      distroId: "bazzite-kde",
+      githubMirror: null,
+      output: {
+        mode: "linux_to_go",
+        iso_source: {
+          kind: "local",
+          local_path: "/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00",
+        },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+      },
+    });
+    const baseInspection = {
+      path: "/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00",
+      display_name: "gfl-togo-bazzite-kde-45-x86_64.raw.zst (3 parts)",
+      is_multipart: true,
+      part_count: 3,
+      total_bytes: 4_300_000_000,
+      is_zstd: true,
+      base_partition_count: 3,
+      layout_valid: true,
+      layout_error: null,
+      sha256: null,
+      expected_sha256: null,
+      checksum_matched: null,
+    };
+
+    // 1. Real Rust `DownloadError::Checksum` wrapping GitHub HTTP 502 -> GitHub mirror CTA rendered.
+    const rawGithub502 =
+      "could not obtain the official checksum: https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS: HTTP status server error (502 Bad Gateway) for url (https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS)";
+    useHardwareStore.setState({
+      togoInspection: {
+        ...baseInspection,
+        checksum_error: rawGithub502,
+      },
+    });
+    const r1 = render(<PanelFlash />);
+    const errBox1 = screen.getByTestId("togo-checksum-error");
+    expect(errBox1).toHaveTextContent(
+      "Could not reach GitHub to fetch image or checksum files",
+    );
+    expect(
+      within(errBox1).getByRole("button", {
+        name: en.flashExtras.linuxToGo.configureGithubMirrorBtn,
+      }),
+    ).toBeInTheDocument();
+    r1.unmount();
+
+    // 2. Non-GitHub checksum_error -> localized message + raw detail, NO redundant mirror button inside box.
+    const rawNonGithub = "could not obtain the official checksum: empty checksum_url";
+    useHardwareStore.setState({
+      togoInspection: {
+        ...baseInspection,
+        checksum_error: rawNonGithub,
+      },
+    });
+    render(<PanelFlash />);
+    const errBox2 = screen.getByTestId("togo-checksum-error");
+    expect(errBox2).toHaveTextContent("Image integrity verification failed");
+    expect(
+      within(errBox2).queryByRole("button", {
+        name: en.flashExtras.linuxToGo.configureGithubMirrorBtn,
+      }),
+    ).toBeNull();
+    await user.click(
+      within(errBox2).getByRole("button", {
+        name: en.v05.flash.progressTechnicalDetails,
+      }),
+    );
+    expect(errBox2).toHaveTextContent(rawNonGithub);
+  });
+});
+
+describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.history.replaceState(null, "", "/");
+    window.localStorage.clear();
+    useEnvStore.setState({
+      appMode: "desktop",
+      isTauri: true,
+      uiLang: "en",
+      t: en,
+      themePreference: "system",
+      resolvedTheme: "light",
+      uiModePreference: null,
+      hasStartupRecipeLink: false,
+      guidedStep: 0,
+      guidedPurpose: null,
+      catalog: BUNDLED_CATALOG,
+      hostInfo: {
+        os_locale: "en-US",
+        posix_locale: "en_US.UTF-8",
+        timezone: "America/Los_Angeles",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+        host_os: "windows",
+        supports_usb_flashing: true,
+        supports_wifi_import: true,
+      },
+      hostPreflight: null,
+      refreshingPreflight: false,
+    });
+    useIntentStore.setState({
+      section: "system",
+      distroId: "ubuntu-26.04-lts-desktop",
+      displayName: "",
+      username: "",
+      usernameTouched: false,
+      plainPassword: "",
+      confirmPassword: "",
+      hostname: "",
+      hostnameTouched: false,
+      safetyMode: "interactive_storage",
+      useMirrors: true,
+      githubMirror: null,
+      activeRecipeBanner: null,
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        windows_like_desktop: true,
+      },
+      output: {
+        mode: "usb_uefi",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+      },
+      software: { preset_ids: [], curated_ids: ["chrome"], flatpak_ids: [] },
+      softwareAttribution: {
+        curatedSources: { chrome: ["preset:everyday"] },
+        flatpakSources: {},
+      },
+      softwareTouched: false,
+      sshKeysInput: "",
+      enableSshServer: false,
+      touchedFields: {},
+      submitAttempted: false,
+      backendErrors: {},
+    });
+    useHardwareStore.setState({
+      usbDisks: [],
+      usbBenchmarks: {},
+      includeFixedUsb: false,
+      flathubQuery: "",
+      flathubCategory: "all",
+      flathubResults: [],
+      flathubSearching: false,
+      togoInspection: null,
+    });
+    useBuildStore.setState({
+      building: false,
+      cancellingBuild: false,
+      restoringUsb: false,
+      pipelineEvents: [],
+      maxProgressPct: 0,
+      buildError: null,
+      buildResult: null,
+      restoreUsbError: null,
+      restoreUsbResult: null,
+    });
+  });
+
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+    cleanup();
+  });
+
+  it("shows Welcome choice screen on fresh launch and remembers Guided vs Expert selection", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(screen.getByText(en.guided.welcome.title)).toBeInTheDocument();
+    expect(screen.getByTestId("welcome-choose-guided")).toBeInTheDocument();
+    expect(screen.getByTestId("welcome-choose-expert")).toBeInTheDocument();
+
+    // Choosing Guided Setup enters Desktop 4-step guided flow and updates uiModePreference
+    await user.click(screen.getByTestId("welcome-choose-guided"));
+    expect(useEnvStore.getState().uiModePreference).toBe("guided");
+    expect(screen.getByText(en.guided.goalStep.title)).toBeInTheDocument();
+
+    // Switching back to fresh state and picking Expert opens classic WorkbenchShell
+    cleanup();
+    useEnvStore.setState({ uiModePreference: null });
+    render(<App />);
+    await user.click(screen.getByTestId("welcome-choose-expert"));
+    expect(useEnvStore.getState().uiModePreference).toBe("expert");
+    expect(
+      screen.getByRole("navigation", { name: en.v05.navAriaLabel }),
+    ).toHaveTextContent(`1. ${en.workbench.sections.system}`);
+  });
+
+  it("bypasses Welcome screen and opens Guided Setup directly when launched with a #r= share link", async () => {
+    const user = userEvent.setup();
+    const shareHash = encodeRecipeShareHash({
+      schema_version: 1,
+      name: "Shared Gaming Setup",
+      distro_id: "bazzite-kde",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: true,
+        windows_like_desktop: true,
+      },
+      software: { preset_ids: [], curated_ids: ["steam"], flatpak_ids: [] },
+    });
+    window.history.replaceState(null, "", `/${shareHash}`);
+    vi.mocked(gflApi.importRecipe).mockImplementationOnce(async (raw: string) =>
+      decodeRecipeShareInput(raw, BUNDLED_CATALOG),
+    );
+    useEnvStore.setState({ appMode: "web", isTauri: false, uiModePreference: null });
+
+    render(<App />);
+
+    // Welcome screen is skipped immediately
+    expect(screen.queryByTestId("welcome-choose-guided")).toBeNull();
+    expect(screen.getByText(en.guided.purposeStep.title)).toBeInTheDocument();
+
+    // Shared recipe is decoded and banner displayed
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("guided-imported-recipe-banner"),
+      ).toHaveTextContent("Shared Gaming Setup");
+    });
+
+    // User can still switch to Expert Mode in 1 click from the top bar
+    await user.click(screen.getByTestId("guided-switch-expert"));
+    expect(useEnvStore.getState().uiModePreference).toBe("expert");
+    expect(screen.getByText(en.step1.title)).toBeInTheDocument();
+  });
+
+  it("completes 4-step Desktop guided flow with NVIDIA auto-match, linuxuser notice, .part00/GitHub mirror, and zero-loss mode switching", async () => {
+    const user = userEvent.setup();
+    const nvidiaPreflight = {
+      firmware: "uefi" as const,
+      secure_boot: true,
+      gpus: [{ name: "NVIDIA GeForce RTX 4080", vendor: "nvidia" as const, pnp_id: null }],
+      intel_rst_vmd_active: false,
+      fast_startup_enabled: false,
+      bitlocker_active: false,
+      wifi_adapters: [],
+      advisories: [],
+    };
+    vi.mocked(gflApi.getHostPreflight).mockResolvedValueOnce(nvidiaPreflight);
+    useEnvStore.setState({
+      uiModePreference: "guided",
+      hostPreflight: nvidiaPreflight,
+    });
+    render(<App />);
+
+    // Step 1: Pick Portable SSD (Linux To Go)
+    await user.click(
+      screen.getByRole("radio", { name: new RegExp(en.guided.goalStep.togoTitle, "i") }),
+    );
+    expect(useIntentStore.getState().output.mode).toBe("linux_to_go");
+    await user.click(screen.getByRole("button", { name: en.guided.shell.nextBtn }));
+
+    // Step 2: Pick Gaming -> NVIDIA GPU auto-selects bazzite-nvidia with plain-language reason
+    await user.click(screen.getByTestId("guided-purpose-gaming"));
+    expect(useIntentStore.getState().distroId).toBe("bazzite-nvidia");
+    expect(screen.getByTestId("guided-recommendation-card")).toHaveTextContent(
+      en.guided.purposeStep.reasons.gamingNvidia,
+    );
+    await user.click(screen.getByRole("button", { name: en.guided.shell.nextBtn }));
+
+    // Step 3: Guided Apps hides DEB/RPM/Flatpak jargon and toggles offline bundling
+    await waitFor(() => {
+      expect(screen.getByText(en.guided.appsStep.title)).toBeInTheDocument();
+    });
+    expect(screen.queryByText("Flatpak")).toBeNull();
+    expect(screen.queryByText("RPM")).toBeNull();
+    expect(screen.getAllByText(en.guided.appsStep.includedBadge).length).toBeGreaterThan(0);
+
+    await user.click(
+      screen.getByRole("checkbox", {
+        name: new RegExp(en.guided.appsStep.offlineTitle.slice(0, 24), "i"),
+      }),
+    );
+    expect(useIntentStore.getState().output.bundle_offline_packages).toBe(true);
+    await user.click(screen.getByRole("button", { name: en.guided.shell.nextBtn }));
+
+    // Step 4: Chinese display name triggers `linuxuser` notice; Edit network reveals GitHub mirror + local .part00
+    await waitFor(() => {
+      expect(screen.getByText(en.guided.setupStep.title)).toBeInTheDocument();
+    });
+    await user.type(screen.getByLabelText(/Full Name/i), "测试用户");
+    expect(screen.getByTestId("guided-non-ascii-notice")).toHaveTextContent("linuxuser");
+
+    await user.click(screen.getByTestId("guided-edit-network-btn"));
+    expect(
+      screen.getByText(en.accountExtras.githubMirrorTrustBadge),
+    ).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "https://gh-proxy.org" }));
+    expect(useIntentStore.getState().githubMirror).toBe("https://gh-proxy.org");
+
+    // Local image radio supports .part00 split To-Go path
+    await user.click(
+      screen.getByRole("radio", { name: en.flashExtras.linuxToGo.imageLocal }),
+    );
+    const localInput = screen.getByLabelText(en.flashExtras.linuxToGo.imageLocal);
+    await user.type(localInput, "/tmp/bazzite.raw.zst.part00");
+    expect(useIntentStore.getState().output.iso_source.local_path).toBe(
+      "/tmp/bazzite.raw.zst.part00",
+    );
+
+    // Switch to Expert Mode and back -> assert zero state loss
+    await user.click(screen.getByTestId("guided-switch-expert"));
+    expect(useEnvStore.getState().uiModePreference).toBe("expert");
+    expect(useIntentStore.getState().distroId).toBe("bazzite-nvidia");
+    expect(useIntentStore.getState().output.mode).toBe("linux_to_go");
+    expect(useIntentStore.getState().displayName).toBe("测试用户");
+    expect(useIntentStore.getState().githubMirror).toBe("https://gh-proxy.org");
+    expect(useIntentStore.getState().output.bundle_offline_packages).toBe(true);
+
+    // Switch back to Guided Setup -> state remains identical
+    const guidedBtns = screen.getAllByRole("button", {
+      name: en.guided.modeSwitch.toGuided,
+    });
+    await user.click(guidedBtns[0]);
+    expect(useEnvStore.getState().uiModePreference).toBe("guided");
+    expect(useIntentStore.getState().distroId).toBe("bazzite-nvidia");
+    expect(useIntentStore.getState().displayName).toBe("测试用户");
+  });
+
+  it("runs 3-step Web Guided Recipe Studio with zero password prompts and QR handoff", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({
+      appMode: "web",
+      isTauri: false,
+      uiModePreference: "guided",
+      guidedStep: 0,
+    });
+
+    render(<App />);
+
+    // Step 1: Purpose + Region selector, NO Desktop Goal step
+    expect(screen.getByText(en.guided.purposeStep.title)).toBeInTheDocument();
+    expect(screen.getByLabelText(en.guided.purposeStep.webRegionTitle)).toBeInTheDocument();
+    expect(screen.queryByText(en.guided.goalStep.title)).toBeNull();
+
+    // Advance to Step 2: Apps (zero offline-USB toggle on Web)
+    await user.click(screen.getByRole("button", { name: en.guided.shell.nextBtn }));
+    await waitFor(() => {
+      expect(screen.getByText(en.guided.appsStep.title)).toBeInTheDocument();
+    });
+    expect(screen.queryByText(en.guided.appsStep.offlineTitle)).toBeNull();
+
+    // Advance to Step 3: Take Your Recipe (QR + Copy Link, zero passwords)
+    await user.click(screen.getByRole("button", { name: en.guided.shell.nextBtn }));
+    await waitFor(() => {
+      expect(screen.getByText(en.guided.setupStep.webHandoffTitle)).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("web-mobile-handoff")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Login password/i)).toBeNull();
+  });
+
+  it("toggles Light/Dark theme on document root, preserves theme/lang on reset, and supports 1-click GitHub recovery in Guided Step 4", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({
+      uiModePreference: "guided",
+      themePreference: "light",
+      resolvedTheme: "light",
+      uiLang: "zh-CN",
+      uiLangTouched: true,
+      t: zhCN,
+    });
+    render(<App />);
+
+    // Switch theme to Dark via ThemeToggle radio button
+    await user.click(screen.getByRole("radio", { name: zhCN.guided.theme.dark }));
+    expect(useEnvStore.getState().themePreference).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+
+    // Switch back to Light
+    await user.click(screen.getByRole("radio", { name: zhCN.guided.theme.light }));
+    expect(useEnvStore.getState().themePreference).toBe("light");
+    expect(document.documentElement.dataset.theme).toBe("light");
+
+    // Resetting saved preferences preserves language, theme, and uiMode
+    useIntentStore.setState({ distroId: "fedora-kde-45" });
+    useIntentStore.getState().resetSavedPreferences();
+    expect(useIntentStore.getState().distroId).toBe("ubuntu-26.04-lts-desktop");
+    expect(useEnvStore.getState().uiLang).toBe("zh-CN");
+    expect(useEnvStore.getState().themePreference).toBe("light");
+    expect(useEnvStore.getState().uiModePreference).toBe("guided");
+
+    // Guided Step 4 GitHub timeout error renders 1-click GitHub accelerator button
+    cleanup();
+    useBuildStore.setState({
+      building: false,
+      buildError:
+        "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS.minisig unavailable: operation timed out",
+    });
+    render(<GuidedSetupAndStartStep />);
+    expect(screen.getByText(zhCN.guided.setupStep.githubQuickFixTitle)).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", {
+        name: `${zhCN.guided.setupStep.githubQuickFixBtn} https://gh-proxy.org`,
+      }),
+    );
+    expect(useIntentStore.getState().githubMirror).toBe("https://gh-proxy.org");
+    expect(useBuildStore.getState().buildError).toBeNull();
+  });
+
+  it("enforces Article II physical USB erase confirmation modal with warning/danger styling in Guided Step 4", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({ uiModePreference: "guided", guidedStep: 3 });
+    useIntentStore.setState({
+      displayName: "Sam",
+      username: "sam",
+      plainPassword: "password123",
+      confirmPassword: "password123",
+      hostname: "sam-pc",
+      output: {
+        mode: "usb_uefi",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: "\\\\.\\PhysicalDrive2",
+        bundle_offline_packages: false,
+      },
+    });
+    useHardwareStore.setState({
+      usbDisks: [
+        {
+          disk_number: 2,
+          disk_id: "\\\\.\\PhysicalDrive2",
+          model: "Samsung BAR Plus",
+          serial: "SB999",
+          size_bytes: 64_000_000_000,
+          bus: "usb",
+          removable: true,
+          is_system_disk: false,
+          volumes: [{ mount_point: "F:\\", label: "LINUX_USB", fs_type: "FAT32" }],
+        },
+      ],
+    });
+
+    render(<GuidedSetupAndStartStep />);
+    await user.click(screen.getByRole("button", { name: en.step4.startFlash }));
+
+    const dialog = screen.getByRole("dialog");
+    expect(dialog).toHaveTextContent(/F: LINUX_USB \(FAT32\)/);
+    const confirmBtn = within(dialog).getByRole("button", {
+      name: en.flashExtras.usbEraseConfirmBtn,
+    });
+    expect(confirmBtn.className).not.toContain("bg-accent-solid");
+    expect(confirmBtn.className).not.toContain("bg-emerald-");
+    expect(confirmBtn.className).toContain("bg-warning-solid");
+  });
+
+  it("enforces zero dark-only hardcoded color classes across all component files (dual-theme static hygiene)", () => {
+    const componentsRoot = path.resolve(process.cwd(), "src/components");
+    const forbiddenPattern =
+      /\b(?:text-(?:emerald|amber|rose|sky|zinc)-[1234]00|bg-(?:emerald|amber|rose|sky|zinc)-|border-(?:emerald|amber|rose|sky|zinc)-|bg-white\/\[|border-white\/\[|bg-black\/)/;
+
+    const collectTsx = (dir: string): string[] => {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      const files: string[] = [];
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          files.push(...collectTsx(full));
+        } else if (entry.name.endsWith(".tsx")) {
+          files.push(full);
+        }
+      }
+      return files;
+    };
+
+    const violations: string[] = [];
+    for (const file of collectTsx(componentsRoot)) {
+      const content = fs.readFileSync(file, "utf8");
+      const lines = content.split("\n");
+      lines.forEach((line, idx) => {
+        const match = line.match(forbiddenPattern);
+        if (match) {
+          violations.push(
+            `${path.relative(componentsRoot, file)}:${idx + 1}: ${match[0]}`,
+          );
+        }
+      });
+    }
+
+    expect(violations).toEqual([]);
+  });
+
+  it("deduplicates Flathub apps covered by curated immutable_installer, strips IME jargon in Guided Purpose, and avoids duplicate mobile QR-too-large text", () => {
+    // 1. Flathub search returns com.google.Chrome -> must deduplicate against curated chrome
+    useHardwareStore.setState({
+      flathubQuery: "",
+      flathubCategory: "all",
+      flathubResults: [
+        {
+          app_id: "com.google.Chrome",
+          name: "Google Chrome",
+          summary: "The web browser from Google",
+          icon_url: "https://dl.flathub.org/repo/appstream/x86_64/icons/128x128/com.google.Chrome.png",
+          category: "Network",
+          developer: "Google",
+          verified: false,
+        },
+      ],
+    });
+    render(<GuidedAppsStep />);
+    expect(screen.getAllByRole("checkbox", { name: /Google Chrome/i })).toHaveLength(1);
+    expect(screen.queryByText("The web browser from Google")).toBeNull();
+    cleanup();
+
+    render(<PanelApps />);
+    expect(screen.queryByText("The web browser from Google")).toBeNull();
+    expect(
+      screen.getByText(/Google's web browser/i),
+    ).toBeInTheDocument();
+    cleanup();
+
+    // 2. Guided Purpose summary chip strips technical "(Ubuntu IBus / Fedora Fcitx 5)" parenthetical
+    useEnvStore.setState({
+      uiLang: "zh-CN",
+      uiLangTouched: true,
+      t: zhCN,
+    });
+    useIntentStore.setState((s) => ({
+      experience: { ...s.experience, ime_preset: "pinyin" },
+    }));
+    render(<GuidedPurposeStep />);
+    const summaryCard = screen.getByTestId("guided-recommendation-card");
+    expect(summaryCard.textContent).toContain("简体中文 — 拼音输入法");
+    expect(summaryCard.textContent).not.toContain("IBus");
+    expect(summaryCard.textContent).not.toContain("Fcitx");
+    cleanup();
+
+    // 3. Mobile Web Handoff does not duplicate webRecipeQrTooLarge when QR exceeds capacity
+    useEnvStore.setState({
+      appMode: "web",
+      isTauri: false,
+      uiLang: "en",
+      t: en,
+    });
+    const hugeFlatpaks = Array.from({ length: 45 }, (_, i) => `org.example.LongAppIdentifier${i}.Desktop`);
+    useIntentStore.setState((s) => ({
+      software: { ...s.software, flatpak_ids: hugeFlatpaks },
+    }));
+    render(<GuidedWebHandoffStep />);
+    const mobileSection = screen.getByTestId("web-mobile-handoff");
+    expect(within(mobileSection).getAllByText(en.studio.webRecipeQrTooLarge)).toHaveLength(1);
+  });
+
+  it("does not bypass WelcomeChoiceScreen on unrelated ?user= / ?filter= query parameters", () => {
+    window.history.replaceState(null, "", "/?user=alice&filter=gaming");
+    useEnvStore.setState({
+      appMode: "web",
+      isTauri: false,
+      uiModePreference: null,
+      hasStartupRecipeLink: false,
+    });
+
+    render(<App />);
+    expect(screen.getByTestId("welcome-choose-guided")).toBeInTheDocument();
+  });
+
+  it("opens Article II USB erase modal on State B retry in both Guided and Expert modes, includes isArmed warning, and wires 1-click GitHub recovery retry", async () => {
+    const user = userEvent.setup();
+    const readyUsb = {
+      disk_number: 2,
+      disk_id: "\\\\.\\PhysicalDrive2",
+      model: "Samsung Portable SSD T7",
+      serial: "S7788",
+      size_bytes: 500_000_000_000,
+      bus: "usb",
+      removable: true,
+      is_system_disk: false,
+      volumes: [{ mount_point: "E:\\", label: "SSD_T7", fs_type: "exFAT" }],
+    };
+    useEnvStore.setState({ uiModePreference: "guided", guidedStep: 3 });
+    useIntentStore.setState({
+      displayName: "Sam",
+      username: "sam",
+      plainPassword: "password123",
+      confirmPassword: "password123",
+      hostname: "sam-pc",
+      safetyMode: "full_wipe_unattended",
+      output: {
+        mode: "usb_uefi",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: readyUsb.disk_id,
+        bundle_offline_packages: false,
+      },
+    });
+    useHardwareStore.setState({ usbDisks: [readyUsb] });
+    useBuildStore.setState({
+      building: false,
+      pipelineEvents: [],
+      buildError:
+        "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS.minisig unavailable: operation timed out",
+    });
+
+    // 1. Guided Step 4 State B: no misleading "Building Boot Media..." label, no raw FAT32/ISO9660 jargon in header
+    render(<GuidedSetupAndStartStep />);
+    expect(screen.queryByText(en.step4.building)).toBeNull();
+    expect(screen.queryByText(/ISO 9660/i)).toBeNull();
+
+    // Clicking Retry in State B opens the Article II erase confirmation modal WITH isArmed Full-Wipe extra warning
+    await user.click(screen.getByRole("button", { name: en.step4.startFlash }));
+    const guidedDialog = screen.getByRole("dialog");
+    expect(guidedDialog).toHaveTextContent(en.v05.flash.usbEraseArmedExtraTitle);
+    await user.click(within(guidedDialog).getByRole("button", { name: en.step4.cancel }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Clicking 1-click GitHub mirror preset when ready sets mirror, clears error, and opens erase confirmation modal
+    await user.click(
+      screen.getByRole("button", {
+        name: `${en.guided.setupStep.githubQuickFixBtn} https://gh-proxy.org`,
+      }),
+    );
+    expect(useIntentStore.getState().githubMirror).toBe("https://gh-proxy.org");
+    expect(useBuildStore.getState().buildError).toBeNull();
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    cleanup();
+
+    // 2. Expert PanelFlash State B: clicking Retry ALSO opens the Article II erase confirmation modal
+    useBuildStore.setState({
+      building: false,
+      pipelineEvents: [],
+      buildError: "simulated write timeout",
+    });
+    render(<PanelFlash />);
+    expect(screen.queryByText(en.step4.building)).toBeNull();
+    await user.click(
+      screen.getByRole("button", { name: en.flashExtras.startFlashArmed }),
+    );
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      en.v05.flash.usbEraseArmedExtraTitle,
+    );
+  });
+
+  it("handles GuidedPurposeStep manual distro override, collapsible custom drawer, jargon-free IME dropdown, Web CN region apps, and manual app preservation", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({
+      appMode: "web",
+      isTauri: false,
+      uiModePreference: "guided",
+      guidedStep: 0,
+      guidedPurpose: null,
+    });
+    render(<GuidedPurposeStep />);
+
+    // 1. Pick Gaming -> fine-tune to Fedora KDE -> reason switches to customChoice (no contradictory Bazzite copy)
+    await user.click(screen.getByTestId("guided-purpose-gaming"));
+    expect(screen.getByTestId("guided-recommendation-card")).toHaveTextContent(
+      en.guided.purposeStep.reasons.gamingAmdIntel,
+    );
+    await user.click(
+      screen.getByRole("button", { name: en.guided.purposeStep.tuneToggleOpen }),
+    );
+    await user.click(
+      screen.getByRole("radio", { name: /Fedora KDE Plasma Desktop 45/i }),
+    );
+    expect(screen.getByTestId("guided-recommendation-card")).toHaveTextContent(
+      en.guided.purposeStep.reasons.customChoice,
+    );
+
+    // 2. Guided IME dropdown options strip IBus/Fcitx jargon while preserving "(Latin / European keyboards)"
+    const imeSelect = screen.getByLabelText(
+      en.guided.purposeStep.summaryImePrefix.replace(/[:：]\s*$/, ""),
+    );
+    expect(imeSelect.textContent).not.toContain("IBus");
+    expect(imeSelect.textContent).not.toContain("Fcitx");
+    expect(imeSelect.textContent).toContain("Latin / European keyboards");
+
+    // 3. Pick Custom -> toggle button can actually collapse the fine-tune drawer (no dead button)
+    await user.click(screen.getByTestId("guided-purpose-custom"));
+    const hideBtn = screen.getByRole("button", {
+      name: en.guided.purposeStep.tuneToggleClose,
+    });
+    await user.click(hideBtn);
+    expect(
+      screen.getByRole("button", { name: en.guided.purposeStep.tuneToggleOpen }),
+    ).toBeInTheDocument();
+
+    // 4. Web region switch to CN while softwareTouched is false auto-populates cn_daily apps (WeChat/QQ/WPS)
+    await user.click(screen.getByTestId("guided-purpose-everyday"));
+    await user.selectOptions(
+      screen.getByLabelText(en.guided.purposeStep.webRegionTitle),
+      "cn",
+    );
+    expect(useIntentStore.getState().software.curated_ids).toContain("wechat");
+    expect(useIntentStore.getState().software.flatpak_ids).toContain("com.qq.QQ");
+
+    // 5. Manually adding an app then switching Purpose preserves the user's manual selection
+    useIntentStore.getState().toggleFlatpakApp("md.obsidian.Obsidian");
+    await user.click(screen.getByTestId("guided-purpose-gaming"));
+    expect(useIntentStore.getState().software.flatpak_ids).toContain(
+      "md.obsidian.Obsidian",
+    );
+    expect(useIntentStore.getState().software.curated_ids).toContain("steam");
+
+    // 6. Applying a recipe clears stale guidedPurpose so GuidedPurposeStep syncs to the imported recipe
+    useIntentStore.getState().applyRecipe({
+      schema_version: 1,
+      distro_id: "fedora-kde-45",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: false,
+        multimedia_codecs: false,
+        gaming_ready: false,
+        windows_like_desktop: true,
+        dev_toolchain: true,
+      },
+      software: { preset_ids: [], curated_ids: ["vscode"], flatpak_ids: [] },
+    });
+    expect(useEnvStore.getState().guidedPurpose).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByTestId("guided-purpose-dev")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+    });
+    expect(
+      screen.queryByText(en.guided.purposeStep.summaryDriversCodecs),
+    ).toBeNull();
+  });
+
+  it("redirects Expert-only validation errors from Guided Step 4 to Expert Workbench and hides technical partition summary in Guided Step 4", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({ uiModePreference: "guided", guidedStep: 3 });
+    useIntentStore.setState({
+      displayName: "Sam",
+      username: "sam",
+      plainPassword: "password123",
+      confirmPassword: "password123",
+      hostname: "sam-pc",
+      sshKeysInput: "not-a-valid-ssh-key",
+      output: {
+        mode: "usb_uefi",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: "\\\\.\\PhysicalDrive2",
+        bundle_offline_packages: false,
+      },
+    });
+    const usbList = [
+      {
+        disk_number: 2,
+        disk_id: "\\\\.\\PhysicalDrive2",
+        model: "SanDisk Extreme",
+        serial: "SD123",
+        size_bytes: 64_000_000_000,
+        bus: "usb" as const,
+        removable: true,
+        is_system_disk: false,
+      },
+    ];
+    vi.mocked(gflApi.listUsbDisks).mockResolvedValueOnce(usbList);
+    useHardwareStore.setState({ usbDisks: usbList });
+
+    render(<App />);
+    await waitFor(() => {
+      expect(screen.getByText(en.guided.setupStep.title)).toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(
+        screen.getByText(en.v05.flash.topologyToggleTitle),
+      ).toBeInTheDocument();
+    });
+
+    // Collapsed partition disclosure in Guided Step 4 hides raw GPT/ESP/ISO9660 technical summary
+    expect(screen.queryByText(en.step4.layoutDualEsp)).toBeNull();
+
+    // Clicking Fix on the Expert-only SSH key issue seamlessly switches to Expert Workbench on Account
+    const fixBtn = screen.getByRole("button", {
+      name: new RegExp(en.flashExtras.readinessFixAction, "i"),
+    });
+    await user.click(fixBtn);
+    await waitFor(() => {
+      expect(useEnvStore.getState().uiModePreference).toBe("expert");
+      expect(useIntentStore.getState().section).toBe("account");
+    });
+  });
+
+  it("stacks Guided Step 3 search & wrapping category tabs cleanly and uses jargon-free Guided Step 4 passwordHint across all 4 locales", async () => {
+    const user = userEvent.setup();
+
+    // 1. Guided Step 3: stacked full-width search row + wrapping tablist (no narrow sm:w-60 / overflow-x-auto squeeze)
+    render(<GuidedAppsStep />);
+    const searchInput = screen.getByPlaceholderText(
+      en.guided.appsStep.searchPlaceholder,
+    );
+    const searchWrapper = searchInput.parentElement!;
+    const controlsContainer = searchWrapper.parentElement!;
+    const tablist = screen.getByRole("tablist", {
+      name: en.guided.appsStep.title,
+    });
+
+    expect(controlsContainer.className).toContain("flex-col");
+    expect(controlsContainer.className).not.toContain("sm:flex-row");
+    expect(searchWrapper.className).toContain("w-full");
+    expect(searchWrapper.className).not.toContain("sm:w-60");
+    expect(searchInput.className).toContain("gfl-touch-target");
+    expect(searchInput.className).toContain("pr-3");
+    expect(searchInput.className).not.toContain("pr-9");
+    expect(tablist.className).toContain("flex-wrap");
+    expect(tablist.className).not.toContain("flex-nowrap");
+    expect(tablist.closest(".overflow-x-auto")).toBeNull();
+    for (const tab of screen.getAllByRole("tab")) {
+      expect(tab.className).toContain("border-transparent");
+    }
+
+    // Filtering reserves coarse-pointer space for the clear button and clearing resets padding
+    await user.type(searchInput, "Chrome");
+    expect(searchInput.className).toContain("pr-9");
+    expect(searchInput.className).toContain("pointer-coarse:pr-11");
+    const clearBtn = screen.getByRole("button", {
+      name: en.v05.apps.clearSearchLabel,
+    });
+    expect(clearBtn).toBeInTheDocument();
+    expect(clearBtn.className).toContain("pointer-coarse:right-0");
+    await user.click(clearBtn);
+    expect(searchInput).toHaveValue("");
+    expect(searchInput.className).toContain("pr-3");
+    cleanup();
+
+    // 2. Guided Step 4: plain-language passwordHint across all 4 locales (zero `sudo` jargon)
+    const locales = [
+      { lang: "en" as const, dict: en },
+      { lang: "zh-CN" as const, dict: zhCN },
+      { lang: "ja-JP" as const, dict: jaJP },
+      { lang: "ko-KR" as const, dict: koKR },
+    ];
+    for (const { lang, dict } of locales) {
+      expect(dict.guided.setupStep.passwordHint.trim().length).toBeGreaterThan(0);
+      expect(dict.guided.setupStep.passwordHint).not.toMatch(/sudo/i);
+
+      useEnvStore.setState({ uiLang: lang, uiLangTouched: true, t: dict });
+      useIntentStore.setState({
+        plainPassword: "",
+        confirmPassword: "",
+        touchedFields: {},
+      });
+      render(<GuidedSetupAndStartStep />);
+
+      const pwdInput = screen.getByLabelText(
+        new RegExp(dict.step2.password.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+      );
+      expect(
+        screen.getByText(dict.guided.setupStep.passwordHint),
+      ).toBeInTheDocument();
+      expect(screen.queryByText(/sudo/i)).toBeNull();
+
+      // Short (< 4 char) password error replaces hint and contains zero `sudo` jargon
+      await user.type(pwdInput, "ab");
+      await user.tab();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        dict.step2.validation.passwordShort,
+      );
+      expect(
+        screen.queryByText(dict.guided.setupStep.passwordHint),
+      ).toBeNull();
+      expect(screen.queryByText(/sudo/i)).toBeNull();
+
+      // Typing a valid 4+ char password clears both error and hint
+      await user.type(pwdInput, "cd");
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(
+        screen.queryByText(dict.guided.setupStep.passwordHint),
+      ).toBeNull();
+      cleanup();
+    }
   });
 });

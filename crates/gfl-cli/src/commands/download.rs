@@ -7,7 +7,7 @@ use gfl_download::{DownloadEvent, OfflineCacheEvent, prefetch_offline_bundle};
 use gfl_engine::default_cache_root;
 use gfl_engine::download::{download_distro_iso, download_togo_image, verify_local_iso_detailed};
 use gfl_engine::offline::{ResolvedOfflineCache, resolve_offline_cache};
-use gfl_engine::speedtest::run_distro_speedtest;
+use gfl_engine::speedtest::run_distro_speedtest_with_options;
 use gfl_mirror::{ProbeConfig, build_client};
 use gfl_schema::{RegionProfile, RemoteCatalog, UserIntent};
 
@@ -80,10 +80,12 @@ pub async fn resolve_cli_offline_cache(
                 bytes_done,
                 bytes_total,
             } if bytes_done == bytes_total && bytes_total > 0 => {
-                eprintln!(
-                    "   [{item_index}/{item_total}] cached {label} ({:.1} MiB)",
-                    bytes_done as f64 / (1024.0 * 1024.0)
-                );
+                let mib = bytes_done as f64 / (1024.0 * 1024.0);
+                if item_index > 0 {
+                    eprintln!("   [{item_index}/{item_total}] cached {label} ({mib:.1} MiB)");
+                } else {
+                    eprintln!("   cached {label} ({mib:.1} MiB)");
+                }
             }
             _ => {}
         },
@@ -106,6 +108,7 @@ pub async fn cmd_speedtest(
     region: RegionProfile,
     timezone: String,
     timeout_ms: u64,
+    use_mirrors: bool,
     json: bool,
 ) -> Result<(), CliError> {
     let client = build_client();
@@ -113,7 +116,16 @@ pub async fn cmd_speedtest(
         timeout: Duration::from_millis(timeout_ms),
         ..Default::default()
     };
-    let entries = run_distro_speedtest(&client, cat, &distro, region, &timezone, &cfg).await?;
+    let entries = run_distro_speedtest_with_options(
+        &client,
+        cat,
+        &distro,
+        region,
+        &timezone,
+        use_mirrors,
+        &cfg,
+    )
+    .await?;
     if json {
         let reports: Vec<_> = entries.into_iter().map(|e| e.report).collect();
         println!("{}", serde_json::to_string_pretty(&reports)?);
@@ -161,8 +173,12 @@ pub async fn cmd_prefetch_packages(
     cat: &RemoteCatalog,
     intent_path: PathBuf,
     out: PathBuf,
+    use_mirrors: bool,
 ) -> Result<(), CliError> {
-    let intent = load_intent(&intent_path)?;
+    let mut intent = load_intent(&intent_path)?;
+    if !use_mirrors {
+        intent.mirrors.use_mirrors = false;
+    }
     let _ = generate_payload(&intent, cat)?;
     let client = build_client();
     let cache_root = default_cache_root().join("offline-packages");
@@ -177,7 +193,11 @@ pub async fn cmd_prefetch_packages(
             && bytes_done == bytes_total
             && bytes_total > 0
         {
-            eprintln!("   [{item_index}/{item_total}] {label}");
+            if item_index > 0 {
+                eprintln!("   [{item_index}/{item_total}] {label}");
+            } else {
+                eprintln!("   {label}");
+            }
         }
     })
     .await?;
@@ -197,6 +217,8 @@ pub async fn cmd_download_iso(
     out: PathBuf,
     region: RegionProfile,
     timezone: String,
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
 ) -> Result<(), CliError> {
     let client = build_client();
     let (path, _sha) = download_distro_iso(
@@ -207,6 +229,8 @@ pub async fn cmd_download_iso(
         region,
         &timezone,
         &[],
+        use_mirrors,
+        github_mirror,
         None,
         make_cli_download_logger(),
     )
@@ -221,6 +245,8 @@ pub async fn cmd_download_togo(
     out: PathBuf,
     region: RegionProfile,
     timezone: String,
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
 ) -> Result<(), CliError> {
     let client = build_client();
     let (path, sha) = download_togo_image(
@@ -230,6 +256,8 @@ pub async fn cmd_download_togo(
         &out,
         region,
         &timezone,
+        use_mirrors,
+        github_mirror,
         None,
         make_cli_download_logger(),
     )
@@ -246,6 +274,7 @@ pub async fn cmd_verify_iso(
     iso: PathBuf,
     distro: Option<String>,
     sha256: Option<String>,
+    github_mirror: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
     let client = build_client();
@@ -256,6 +285,7 @@ pub async fn cmd_verify_iso(
         distro.as_deref(),
         sha256.as_deref(),
         json,
+        github_mirror,
     )
     .await?;
     if json {

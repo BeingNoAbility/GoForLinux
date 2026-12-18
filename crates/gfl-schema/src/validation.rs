@@ -235,6 +235,117 @@ pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
     })
 }
 
+/// Validate an optional HTTPS-only GitHub mirror accelerator prefix (`https://gh-proxy.com/`)
+/// or `{url}` template (`https://mirror.example.com/proxy?url={url}`).
+///
+/// Rejects non-HTTPS schemes, embedded credentials (`user:pass@`), fragments, shell
+/// metacharacters, malformed `{...}` placeholders, and templates placing `{url}` inside the
+/// scheme or authority/host component.
+pub fn is_valid_github_mirror_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || !trimmed.starts_with("https://") {
+        return false;
+    }
+    if trimmed != raw {
+        // Require callers to trim whitespace explicitly so stored config stays canonical.
+        return false;
+    }
+    let placeholder_count = trimmed.matches("{url}").count();
+    if placeholder_count > 1 {
+        return false;
+    }
+    if placeholder_count == 0 && trimmed.contains('?') {
+        // Query strings are only permitted in `{url}` template mode (e.g. `?url={url}`).
+        return false;
+    }
+    let without_placeholder = trimmed.replace("{url}", "");
+    if without_placeholder.contains(['{', '}']) {
+        return false;
+    }
+    if trimmed.contains("/../") || trimmed.ends_with("/..") || trimmed.contains("/./") {
+        return false;
+    }
+    if let Some(pos) = trimmed.find("{url}") {
+        // `{url}` MUST appear strictly after `https://<host>/` (in path or query, never authority).
+        let after_scheme = &trimmed["https://".len()..pos];
+        if !after_scheme.contains('/') {
+            return false;
+        }
+    }
+    let sample =
+        "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS";
+    let expanded = if placeholder_count == 1 {
+        trimmed.replace("{url}", sample)
+    } else {
+        format!("{}/{}", trimmed.trim_end_matches('/'), sample)
+    };
+    if !is_safe_url(&expanded) || !expanded.starts_with("https://") {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(&expanded) else {
+        return false;
+    };
+    let Some(Host::Domain(host)) = parsed.host() else {
+        return false;
+    };
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2
+        && labels.iter().all(|l| HOSTNAME_LABEL_RE.is_match(l))
+        && labels
+            .last()
+            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+}
+
+/// Returns `true` if `url` points to an HTTPS GitHub / GitHub Pages endpoint eligible for
+/// transparent GitHub mirror acceleration.
+pub fn is_github_accelerable_url(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(Host::Domain(host)) = parsed.host() else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "github.com"
+            | "raw.githubusercontent.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "codeload.github.com"
+            | "beingnoability.github.io"
+    )
+}
+
+/// Build an ordered candidate URL list `[mirrored_url, original_url]` for GitHub endpoints when a
+/// valid HTTPS `github_mirror` is configured. Non-GitHub URLs or absent/invalid mirrors return
+/// `[original_url]` unchanged.
+pub fn build_github_candidate_urls(original_url: &str, github_mirror: Option<&str>) -> Vec<String> {
+    let orig = original_url.trim();
+    if orig.is_empty() {
+        return Vec::new();
+    }
+    let Some(mirror_raw) = github_mirror.map(str::trim).filter(|s| !s.is_empty()) else {
+        return vec![orig.to_string()];
+    };
+    if !is_valid_github_mirror_url(mirror_raw) || !is_github_accelerable_url(orig) {
+        return vec![orig.to_string()];
+    }
+    let rewritten = if mirror_raw.contains("{url}") {
+        mirror_raw.replace("{url}", orig)
+    } else {
+        format!("{}/{}", mirror_raw.trim_end_matches('/'), orig)
+    };
+    if rewritten == orig {
+        vec![orig.to_string()]
+    } else {
+        vec![rewritten, orig.to_string()]
+    }
+}
+
 /// Strictly validate a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
 /// including optional `user:pass@`, valid hostname / IPv4 / `[IPv6]`, and numeric port `1..=65535`.
 pub fn is_valid_proxy_url(u: &str) -> bool {
@@ -497,6 +608,14 @@ impl UserIntent {
                 "comma-separated hosts only",
             )));
         }
+        if let Some(gm) = &self.network.github_mirror
+            && !is_valid_github_mirror_url(gm)
+        {
+            push(Err(field(
+                "network.github_mirror",
+                "must be an HTTPS mirror prefix (e.g. `https://gh-proxy.com/`) or `{url}` template without credentials",
+            )));
+        }
 
         // Mirrors: must be plain https/http URLs without credentials or shell metacharacters.
         let m = &self.mirrors;
@@ -599,6 +718,7 @@ impl UserIntent {
         for u in [
             &mut c.network.proxy.http_url,
             &mut c.network.proxy.https_url,
+            &mut c.network.github_mirror,
         ]
         .into_iter()
         .flatten()
@@ -776,5 +896,58 @@ mod tests {
         ));
         assert!(!is_valid_ssh_public_key("ssh-ed25519 not_valid_base64!"));
         assert!(!is_valid_ssh_public_key("ssh-dss AAAAC3NzaC1kc3MAAACB"));
+    }
+
+    #[test]
+    fn github_mirror_validation_and_candidate_url_rewriting() {
+        assert!(is_valid_github_mirror_url("https://gh-proxy.com/"));
+        assert!(is_valid_github_mirror_url("https://gh-proxy.com"));
+        assert!(is_valid_github_mirror_url(
+            "https://mirror.example.com/proxy?url={url}"
+        ));
+        assert!(is_valid_github_mirror_url(
+            "https://mirror.example.com/gh/{url}"
+        ));
+
+        // Reject plaintext HTTP, credentials, fragments, bad placeholders, or host-position `{url}`
+        assert!(!is_valid_github_mirror_url("http://gh-proxy.com/"));
+        assert!(!is_valid_github_mirror_url(
+            "https://user:pass@gh-proxy.com/"
+        ));
+        assert!(!is_valid_github_mirror_url("https://gh-proxy.com/#frag"));
+        assert!(!is_valid_github_mirror_url("https://{url}"));
+        assert!(!is_valid_github_mirror_url("https://{url}.evil.com/x"));
+        assert!(!is_valid_github_mirror_url("https://gh-proxy.com/{other}"));
+        assert!(!is_valid_github_mirror_url(
+            "https://gh-proxy.com/{url}/{url}"
+        ));
+        assert!(!is_valid_github_mirror_url(" https://gh-proxy.com/ "));
+        assert!(!is_valid_github_mirror_url("https://gh-proxy.com/?foo=bar"));
+        assert!(!is_valid_github_mirror_url("https://gh-proxy.com/../evil"));
+        assert!(!is_valid_github_mirror_url("https://localhost/"));
+
+        let gh_url = "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS";
+        assert_eq!(
+            build_github_candidate_urls(gh_url, Some("https://gh-proxy.com/")),
+            vec![format!("https://gh-proxy.com/{gh_url}"), gh_url.to_string(),]
+        );
+        assert_eq!(
+            build_github_candidate_urls(gh_url, Some("https://mirror.example.com/fetch?u={url}")),
+            vec![
+                format!("https://mirror.example.com/fetch?u={gh_url}"),
+                gh_url.to_string(),
+            ]
+        );
+        // Non-GitHub upstream URLs are untouched
+        let ubuntu_url = "https://releases.ubuntu.com/26.04/SHA256SUMS";
+        assert_eq!(
+            build_github_candidate_urls(ubuntu_url, Some("https://gh-proxy.com/")),
+            vec![ubuntu_url.to_string()]
+        );
+        // Invalid mirror falls back safely to original URL
+        assert_eq!(
+            build_github_candidate_urls(gh_url, Some("http://insecure.example/")),
+            vec![gh_url.to_string()]
+        );
     }
 }

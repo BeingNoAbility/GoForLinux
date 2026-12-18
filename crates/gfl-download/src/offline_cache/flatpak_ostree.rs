@@ -437,7 +437,12 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         .pool(distro, &distro.pools.flathub)
         .map_err(|e| DownloadError::Checksum(e.to_string()))?;
 
-    let mut fh_mirrors: Vec<String> = if intent.mirrors.flathub.is_empty() {
+    let mut fh_mirrors: Vec<String> = if !intent.mirrors.use_mirrors {
+        fh_pool
+            .official()
+            .map(|o| vec![o.base_url.clone()])
+            .unwrap_or_else(|| fh_pool.default_order(&tags))
+    } else if intent.mirrors.flathub.is_empty() {
         fh_pool.default_order(&tags)
     } else {
         intent
@@ -529,6 +534,14 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         .map(|m| format!("{}/summaries/{sub_sha}.gz", m.trim_end_matches('/')))
         .collect();
     let cache_sub_gz = cache_repo.join("summaries").join(format!("{sub_sha}.gz"));
+    let summary_label = format!("Flathub summary ({arch})");
+    let summary_total_items =
+        direct_job_count.saturating_add(flatpak_ids.len().max(1).saturating_mul(4));
+    let summary_item_index = if direct_job_count > 0 {
+        direct_job_count + 1
+    } else {
+        0
+    };
     download_verified_file(
         client,
         &sub_urls,
@@ -541,7 +554,15 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         None,
         MAX_ARCH_SUMMARY_BYTES as u64,
         cancel_flag,
-        |_, _| {},
+        |done, total| {
+            on_event(OfflineCacheEvent::DownloadingAsset {
+                label: summary_label.clone(),
+                item_index: summary_item_index,
+                item_total: summary_total_items,
+                bytes_done: done,
+                bytes_total: total.max(done),
+            });
+        },
     )
     .await?;
     let sub_gz_bytes = read_bounded_meta_file(&cache_sub_gz, MAX_ARCH_SUMMARY_BYTES)?;

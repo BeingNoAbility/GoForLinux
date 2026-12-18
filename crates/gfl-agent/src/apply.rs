@@ -251,7 +251,7 @@ frametime";
 }
 
 pub fn apply_dev_cn_mirrors(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
-    if meta.region != RegionProfile::Cn {
+    if !meta.use_mirrors || meta.region != RegionProfile::Cn {
         return true;
     }
     let pip_body = "[global]\nindex-url = https://pypi.tuna.tsinghua.edu.cn/simple\ntrusted-host = pypi.tuna.tsinghua.edu.cn";
@@ -530,7 +530,11 @@ fn dconf_write(paths: &AgentPaths, allow_apt_install: bool, name: &str, content:
     true
 }
 
-fn apply_windows_like(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+fn apply_windows_like_inner(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    allow_apt_install: bool,
+) -> bool {
     if meta.is_atomic {
         if paths.root_path("/etc/dconf").is_dir()
             && !paths.root_path("/usr/bin/startplasma-wayland").is_file()
@@ -547,7 +551,7 @@ fn apply_windows_like(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     match meta.family {
         DistroFamily::Ubuntu => dconf_write(
             paths,
-            true,
+            allow_apt_install,
             "20-goforlinux-layout",
             "[org/gnome/shell/extensions/dash-to-dock]\n\
 dock-position='BOTTOM'\n\
@@ -559,6 +563,16 @@ button-layout='appmenu:minimize,maximize,close'",
         ),
         DistroFamily::Fedora => true, // KDE Plasma already uses bottom taskbar
     }
+}
+
+fn apply_windows_like(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    apply_windows_like_inner(paths, meta, true)
+}
+
+/// Offline-safe variant for `gfl-togo-early.service` (before `NetworkManager`): never runs
+/// `apt-get install dconf-cli`; if `dconf` is missing, `gfl-firstboot` will complete it online.
+pub(crate) fn apply_windows_like_offline(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    apply_windows_like_inner(paths, meta, false)
 }
 
 pub fn apply_autologin(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
@@ -1251,13 +1265,10 @@ fn atomic_ime_flatpak_ids(paths: &AgentPaths, meta: &TargetPlanMeta) -> Vec<Stri
     if !atomic_needs_flatpak_fcitx5(paths, meta) {
         return Vec::new();
     }
-    let addon = match meta.ime_preset {
-        ImePreset::Pinyin => "org.fcitx.Fcitx5.Addon.ChineseAddons",
-        ImePreset::Mozc => "org.fcitx.Fcitx5.Addon.Mozc",
-        ImePreset::Hangul => "org.fcitx.Fcitx5.Addon.Hangul",
-        ImePreset::None => return Vec::new(),
-    };
-    vec!["org.fcitx.Fcitx5".to_string(), addon.to_string()]
+    gfl_schema::atomic_ime_flatpak_ids(meta.ime_preset)
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 fn effective_flatpak_ids(paths: &AgentPaths, meta: &TargetPlanMeta) -> Vec<String> {
@@ -3588,6 +3599,9 @@ fn cmd_retry(
     apply_wifi_regdom(paths, meta);
     let cache = OfflineCacheGuard::locate_or_mount(paths);
     let cache_dir = cache.as_ref().map(|c| c.dir.as_path());
+    if let Some(cdir) = cache_dir {
+        try_offline_direct_only(paths, meta, cdir);
+    }
     if native_stage(paths, meta, secrets, cache_dir) {
         paths.clear_failure("step:native-incomplete");
     }
@@ -3911,6 +3925,7 @@ mod tests {
             auto_login: false,
             enable_ssh_server: true,
             ssh_authorized_keys: vec![],
+            use_mirrors: true,
             dnf_override: false,
             pkg_mirrors: vec![],
             rpmfusion_mirrors: vec![],
@@ -3954,5 +3969,16 @@ mod tests {
             fs::read_to_string(home.join(".var/app/org.fcitx.Fcitx5/config/fcitx5/profile"))
                 .unwrap();
         assert!(fp_prof2.contains("DefaultIM=mozc"));
+
+        // When `use_mirrors` is false, CN developer mirrors MUST NOT be written even in RegionProfile::Cn.
+        meta.use_mirrors = false;
+        assert!(apply_dev_cn_mirrors(&paths, &meta));
+        assert!(
+            !paths
+                .root_path("/etc/environment.d/60-goforlinux-cn-dev.conf")
+                .exists()
+        );
+        assert!(!home.join(".config/pip/pip.conf").exists());
+        assert!(!home.join(".cargo/config.toml").exists());
     }
 }

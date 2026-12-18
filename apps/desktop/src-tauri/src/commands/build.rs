@@ -91,6 +91,10 @@ pub enum PipelineEvent {
     },
     VerifyingChecksum {
         path: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bytes_done: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bytes_total: Option<u64>,
     },
     ChecksumVerified {
         sha256: String,
@@ -149,6 +153,19 @@ fn forward_media_event(
         MediaAcquireEvent::VerifyingLocal { path } => {
             let _ = ch.send(PipelineEvent::VerifyingChecksum {
                 path: path.to_string_lossy().into_owned(),
+                bytes_done: None,
+                bytes_total: None,
+            });
+        }
+        MediaAcquireEvent::VerifyingLocalProgress {
+            path,
+            bytes_done,
+            bytes_total,
+        } => {
+            let _ = ch.send(PipelineEvent::VerifyingChecksum {
+                path: path.to_string_lossy().into_owned(),
+                bytes_done: Some(bytes_done),
+                bytes_total: Some(bytes_total),
             });
         }
         MediaAcquireEvent::Download(DownloadEvent::MirrorStarted { url, resume_from }) => {
@@ -221,6 +238,23 @@ fn make_offline_event_forwarder(ch: Channel<PipelineEvent>) -> impl FnMut(Offlin
             }
         }
         OfflineCacheEvent::Completed { .. } => {}
+    }
+}
+
+fn emit_verify_progress(
+    ch: &Channel<PipelineEvent>,
+    last_emit: &mut Instant,
+    path: String,
+    bytes_done: u64,
+    bytes_total: u64,
+) {
+    if bytes_done == bytes_total || last_emit.elapsed() >= Duration::from_millis(120) {
+        let _ = ch.send(PipelineEvent::VerifyingChecksum {
+            path,
+            bytes_done: Some(bytes_done),
+            bytes_total: Some(bytes_total),
+        });
+        *last_emit = Instant::now();
     }
 }
 
@@ -374,6 +408,8 @@ pub async fn execute_build(
                 request.intent.localization.region_profile,
                 &request.intent.localization.timezone,
                 &request.intent.mirrors.iso,
+                request.intent.mirrors.use_mirrors,
+                request.intent.network.github_mirror.as_deref(),
                 Some(Arc::clone(&state.cancel_flag)),
                 |ev| forward_media_event(&on_event, ev, spec.iso.size_bytes, &mut mirror),
             )
@@ -587,6 +623,8 @@ pub async fn execute_build(
             &state.iso_cache_dir,
             request.intent.localization.region_profile,
             &request.intent.localization.timezone,
+            request.intent.mirrors.use_mirrors,
+            request.intent.network.github_mirror.as_deref(),
             Some(Arc::clone(&state.cancel_flag)),
             |ev| forward_media_event(&on_event, ev, fallback_total, &mut mirror),
         )
@@ -644,10 +682,6 @@ pub async fn execute_build(
         }
         ensure_not_cancelled(&state.cancel_flag)?;
 
-        let _ = on_event.send(PipelineEvent::FormattingUsb {
-            disk_id: target.disk_id.clone(),
-        });
-
         let job = FlashToGoJob {
             disk_id: target.disk_id.clone(),
             image_path: togo_image_path,
@@ -659,6 +693,7 @@ pub async fn execute_build(
             offline_cache_dir: resolved_cache.stage_dir.clone(),
             expected_offline_direct_sha256: resolved_cache.pinned_direct_shas.clone(),
         };
+        let disk_id_for_fmt = target.disk_id.clone();
         let ch = on_event.clone();
         let cancel_for_flash = Arc::clone(&state.cancel_flag);
         let flash_lock = build_guard.take();
@@ -666,15 +701,34 @@ pub async fn execute_build(
             let _lock = flash_lock;
             let mut meter = ThroughputMeter::new();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
-            flash_togo_raw_privileged(job, Some(cancel_for_flash), &mut |wp| {
-                emit_write_progress(
-                    &ch,
-                    &mut meter,
-                    &mut last_emit,
-                    wp.current,
-                    wp.bytes_done,
-                    wp.bytes_total,
-                );
+            let mut last_verify_emit = Instant::now() - Duration::from_secs(1);
+            let mut emitted_formatting = false;
+            flash_togo_raw_privileged(job, Some(cancel_for_flash), &mut |hp| {
+                let wp = hp.progress;
+                if hp.is_verify {
+                    emit_verify_progress(
+                        &ch,
+                        &mut last_verify_emit,
+                        wp.current,
+                        wp.bytes_done,
+                        wp.bytes_total,
+                    );
+                } else {
+                    if !emitted_formatting {
+                        emitted_formatting = true;
+                        let _ = ch.send(PipelineEvent::FormattingUsb {
+                            disk_id: disk_id_for_fmt.clone(),
+                        });
+                    }
+                    emit_write_progress(
+                        &ch,
+                        &mut meter,
+                        &mut last_emit,
+                        wp.current,
+                        wp.bytes_done,
+                        wp.bytes_total,
+                    );
+                }
             })
         })
         .await
@@ -719,6 +773,8 @@ pub async fn execute_build(
         request.intent.localization.region_profile,
         &request.intent.localization.timezone,
         &request.intent.mirrors.iso,
+        request.intent.mirrors.use_mirrors,
+        request.intent.network.github_mirror.as_deref(),
         Some(Arc::clone(&state.cancel_flag)),
         |ev| forward_media_event(&on_event, ev, spec.iso.size_bytes, &mut mirror),
     )
@@ -872,10 +928,6 @@ pub async fn execute_build(
 
             ensure_not_cancelled(&state.cancel_flag)?;
 
-            let _ = on_event.send(PipelineEvent::FormattingUsb {
-                disk_id: disk_id.clone(),
-            });
-
             let job = FlashUsbJob {
                 disk_id: disk_id.clone(),
                 iso_path,
@@ -888,6 +940,7 @@ pub async fn execute_build(
                 expected_iso_sha256: verified_sha.clone(),
                 expected_offline_direct_sha256: resolved_cache.pinned_direct_shas.clone(),
             };
+            let disk_id_for_fmt = disk_id.clone();
             let ch = on_event.clone();
             let cancel_for_flash = Arc::clone(&state.cancel_flag);
             let flash_lock = build_guard.take();
@@ -895,15 +948,34 @@ pub async fn execute_build(
                 let _lock = flash_lock;
                 let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
-                flash_usb_raw_privileged(job, Some(cancel_for_flash), &mut |wp| {
-                    emit_write_progress(
-                        &ch,
-                        &mut meter,
-                        &mut last_emit,
-                        wp.current,
-                        wp.bytes_done,
-                        wp.bytes_total,
-                    );
+                let mut last_verify_emit = Instant::now() - Duration::from_secs(1);
+                let mut emitted_formatting = false;
+                flash_usb_raw_privileged(job, Some(cancel_for_flash), &mut |hp| {
+                    let wp = hp.progress;
+                    if hp.is_verify {
+                        emit_verify_progress(
+                            &ch,
+                            &mut last_verify_emit,
+                            wp.current,
+                            wp.bytes_done,
+                            wp.bytes_total,
+                        );
+                    } else {
+                        if !emitted_formatting {
+                            emitted_formatting = true;
+                            let _ = ch.send(PipelineEvent::FormattingUsb {
+                                disk_id: disk_id_for_fmt.clone(),
+                            });
+                        }
+                        emit_write_progress(
+                            &ch,
+                            &mut meter,
+                            &mut last_emit,
+                            wp.current,
+                            wp.bytes_done,
+                            wp.bytes_total,
+                        );
+                    }
                 })
             })
             .await

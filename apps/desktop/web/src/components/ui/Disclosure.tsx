@@ -41,14 +41,14 @@ export function Disclosure({
 
   return (
     <div
-      className={`rounded-lg border border-border-subtle bg-surface-2 ${className}`}
+      className={`rounded-xl border border-border-subtle bg-surface-2 shadow-card ${className}`}
     >
       <button
         type="button"
         aria-expanded={isOpen}
         aria-controls={contentId}
         onClick={toggle}
-        className="gfl-touch-target w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left rounded-lg hover:bg-surface-hover-soft transition cursor-pointer select-none"
+        className="gfl-touch-target w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left rounded-xl hover:bg-surface-hover-soft transition cursor-pointer select-none"
       >
         <div className="min-w-0 flex items-center gap-2">
           {isOpen ? (

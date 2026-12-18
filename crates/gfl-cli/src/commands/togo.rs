@@ -13,6 +13,7 @@ use crate::commands::CliError;
 use crate::commands::download::{make_cli_download_logger, resolve_cli_offline_cache};
 use crate::commands::recipe::load_intent;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_build_virtual_togo(
     cat: &RemoteCatalog,
     intent_path: PathBuf,
@@ -21,8 +22,12 @@ pub async fn cmd_build_virtual_togo(
     size_gib: u64,
     bundle_packages: bool,
     offline_cache_dir: Option<PathBuf>,
+    use_mirrors: bool,
 ) -> Result<(), CliError> {
-    let intent = load_intent(&intent_path)?;
+    let mut intent = load_intent(&intent_path)?;
+    if !use_mirrors {
+        intent.mirrors.use_mirrors = false;
+    }
     if let Err(errs) = intent.validate() {
         return Err(CliError::Msg(
             errs.into_iter()
@@ -67,6 +72,8 @@ pub async fn cmd_flash_togo(
     bundle_packages: bool,
     offline_cache_dir: Option<PathBuf>,
     skip_speed_gate: bool,
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
     yes: bool,
 ) -> Result<(), CliError> {
     if !yes {
@@ -74,7 +81,10 @@ pub async fn cmd_flash_togo(
             "refusing to wipe USB SSD without `--yes` confirmation flag".into(),
         ));
     }
-    let intent = load_intent(&intent_path)?;
+    let mut intent = load_intent(&intent_path)?;
+    if !use_mirrors {
+        intent.mirrors.use_mirrors = false;
+    }
     if let Err(errs) = intent.validate() {
         return Err(CliError::Msg(
             errs.into_iter()
@@ -84,6 +94,7 @@ pub async fn cmd_flash_togo(
         ));
     }
     let spec = cat.distro(&intent.target.distro_id)?.clone();
+    let effective_gm = github_mirror.or(intent.network.github_mirror.as_deref());
 
     let (image_path, expected_zst_sha) = match image {
         Some(local_p) => {
@@ -111,6 +122,8 @@ pub async fn cmd_flash_togo(
                 &cache_dest,
                 intent.localization.region_profile,
                 &intent.localization.timezone,
+                intent.mirrors.use_mirrors,
+                effective_gm,
                 None,
                 make_cli_download_logger(),
             )

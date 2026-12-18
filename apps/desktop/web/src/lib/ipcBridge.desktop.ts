@@ -22,6 +22,7 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
+  ToGoInspectResult,
   UsbSpeedBenchmarkReport,
   UserIntent,
   VentoyInstalledRecipe,
@@ -54,8 +55,10 @@ export async function subscribeDeepLinkRecipe(
 }
 
 export const gflApi = {
-  async getCatalog(): Promise<CatalogResponse> {
-    return invoke<CatalogResponse>("get_catalog");
+  async getCatalog(githubMirror?: string | null): Promise<CatalogResponse> {
+    return invoke<CatalogResponse>("get_catalog", {
+      githubMirror: githubMirror?.trim() || null,
+    });
   },
 
   async getStartupRecipe(): Promise<GflRecipe | null> {
@@ -173,11 +176,13 @@ export const gflApi = {
     region: RegionProfile,
     timezone: string,
     proxy: ProxyConfig,
+    useMirrors = true,
   ): Promise<SpeedtestBundle> {
     return invoke<SpeedtestBundle>("run_speedtest", {
       distroId,
       region,
       timezone,
+      useMirrors,
       proxy,
     });
   },
@@ -227,12 +232,30 @@ export const gflApi = {
     distroId: string,
     verifyChecksum = false,
     proxy?: ProxyConfig,
+    githubMirror?: string | null,
   ): Promise<IsoInspectResult> {
     return invoke<IsoInspectResult>("inspect_local_iso", {
       path,
       distroId,
       verifyChecksum,
       proxy: proxy ?? null,
+      githubMirror: githubMirror?.trim() || null,
+    });
+  },
+
+  async inspectLocalToGoImage(
+    path: string,
+    distroId: string,
+    verifyChecksum = false,
+    proxy?: ProxyConfig,
+    githubMirror?: string | null,
+  ): Promise<ToGoInspectResult> {
+    return invoke<ToGoInspectResult>("inspect_local_togo_image", {
+      path,
+      distroId,
+      verifyChecksum,
+      proxy: proxy ?? null,
+      githubMirror: githubMirror?.trim() || null,
     });
   },
 
@@ -263,8 +286,26 @@ export const gflApi = {
       directory: false,
       filters: [
         {
-          name: "Linux To Go Disk Image (.raw.zst, .img.zst, .raw)",
-          extensions: ["zst", "raw", "img"],
+          name: "Linux To Go Disk Image (.raw.zst, .part00, .img.zst, .raw)",
+          extensions: [
+            "zst",
+            "raw",
+            "img",
+            "part00",
+            "part01",
+            "part02",
+            "part03",
+            "part04",
+            "part05",
+            "part06",
+            "part07",
+            "part08",
+            "part09",
+          ],
+        },
+        {
+          name: "All Files (*.*)",
+          extensions: ["*"],
         },
       ],
     });

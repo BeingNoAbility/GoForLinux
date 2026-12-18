@@ -10,13 +10,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use gfl_usb::WriteProgress;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::elevate::protocol::{
-    AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, MAX_CLIENT_HELLO_BYTES,
-    MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
+    AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, HelperProgress,
+    MAX_CLIENT_HELLO_BYTES, MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
     parse_validated_stream_line, verify_client_hello_line,
 };
 
@@ -343,7 +342,7 @@ pub fn serve_unix_stream_handshake_once<J, O>(
     token: &str,
     req: &J,
     aborted: &AtomicBool,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<Option<Result<O, String>>, String>
 where
     J: Serialize + Clone,
@@ -358,7 +357,7 @@ pub fn serve_unix_stream_handshake_once_for_uid<J, O>(
     req: &J,
     aborted: &AtomicBool,
     expected_peer_uid: libc::uid_t,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<Option<Result<O, String>>, String>
 where
     J: Serialize + Clone,
@@ -467,7 +466,7 @@ pub fn invoke_unix_elevated_stream_helper<J, O>(
     subcmd: &str,
     req: J,
     cancel: Option<Arc<AtomicBool>>,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<O, String>
 where
     J: Serialize + Clone + Send + 'static,
@@ -496,7 +495,7 @@ where
     let mut child = spawn_unix_elevated_child(&helper_args)?;
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_worker = Arc::clone(&aborted);
-    let (prog_tx, prog_rx) = mpsc::channel::<WriteProgress>();
+    let (prog_tx, prog_rx) = mpsc::channel::<HelperProgress>();
 
     let worker = std::thread::spawn(move || {
         let res = serve_unix_stream_handshake_once::<J, O>(

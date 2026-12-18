@@ -25,11 +25,13 @@ from __future__ import annotations
 import argparse
 import base64
 import gzip
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -250,8 +252,91 @@ echo o > /proc/sysrq-trigger 2>/dev/null || poweroff -f 2>/dev/null || true
         return 0 if ok else 1
 
 
+def _enroll_der_into_ovmf_vars(der_paths: list[Path], out_vars: Path) -> bool:
+    valid_ders = [p for p in der_paths if p.is_file() and p.stat().st_size > 0]
+    if not valid_ders or not shutil.which("virt-fw-vars") or not shutil.which("openssl"):
+        return False
+    pems: list[Path] = []
+    try:
+        cmd = [
+            "virt-fw-vars",
+            "--input", str(OVMF_SB_VARS),
+            "--output", str(out_vars),
+        ]
+        for idx, der_path in enumerate(valid_ders):
+            pem = out_vars.parent / f"{out_vars.name}.mok{idx}.pem"
+            subprocess.run(
+                ["openssl", "x509", "-inform", "DER", "-in", str(der_path), "-out", str(pem)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            pems.append(pem)
+            cmd += ["--add-db", SHIM_LOCK_GUID, str(pem), "--add-mok", SHIM_LOCK_GUID, str(pem)]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
+        return True
+    finally:
+        for pem in pems:
+            pem.unlink(missing_ok=True)
+
+
 def extract_bazzite_mok_to_ovmf_vars(togo_img: Path, out_vars: Path) -> bool:
-    """If ESP contains `/EFI/BOOT/ublue-secureboot.der`, enroll it into OVMF MokList via `virt-fw-vars`."""
+    """
+    If ESP contains `/EFI/BOOT/ublue-secureboot.der`, enroll it into OVMF `db` + `MokList`
+    via `virt-fw-vars`. Prefers 100% rootless GPT + `mcopy` extraction.
+    """
+    extra_ders: list[Path] = []
+    cached_der = CACHE_ROOT / "bazzite-sb-pubkey.der"
+    if cached_der.is_file():
+        extra_ders.append(cached_der)
+
+    if shutil.which("mcopy") and shutil.which("virt-fw-vars") and shutil.which("openssl"):
+        try:
+            with togo_img.open("rb") as f:
+                f.seek(512)
+                hdr = f.read(92)
+                if len(hdr) >= 92 and hdr[:8] == b"EFI PART":
+                    part_lba = struct.unpack_from("<Q", hdr, 72)[0]
+                    num_parts = struct.unpack_from("<I", hdr, 80)[0]
+                    ent_size = struct.unpack_from("<I", hdr, 84)[0]
+                    f.seek(part_lba * 512)
+                    table = f.read(min(num_parts, 128) * ent_size)
+                    der_tmp = out_vars.parent / f"{out_vars.name}.ublue.der"
+                    for idx in range(min(num_parts, 128)):
+                        off = idx * ent_size
+                        entry = table[off : off + ent_size]
+                        if len(entry) < 56 or entry[:16] == b"\x00" * 16:
+                            continue
+                        first_lba = struct.unpack_from("<Q", entry, 32)[0]
+                        if first_lba == 0:
+                            continue
+                        der_tmp.unlink(missing_ok=True)
+                        res = subprocess.run(
+                            [
+                                "mcopy",
+                                "-n",
+                                "-i",
+                                f"{togo_img}@@{first_lba * 512}",
+                                "::/EFI/BOOT/ublue-secureboot.der",
+                                str(der_tmp),
+                            ],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                        if res.returncode == 0 and der_tmp.is_file() and der_tmp.stat().st_size > 0:
+                            ok = _enroll_der_into_ovmf_vars([der_tmp, *extra_ders], out_vars)
+                            der_tmp.unlink(missing_ok=True)
+                            if ok:
+                                return True
+                    der_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    cached_vars = CACHE_ROOT / "OVMF_VARS_4M.ms+ublue.fd"
+    if cached_vars.is_file():
+        shutil.copy2(cached_vars, out_vars)
+        return True
+
     if not shutil.which("virt-fw-vars") or not shutil.which("openssl"):
         return False
     su = [] if os.geteuid() == 0 else ["sudo", "-n"]
@@ -271,23 +356,7 @@ def extract_bazzite_mok_to_ovmf_vars(togo_img: Path, out_vars: Path) -> bool:
             if blk.stdout.strip() == "vfat":
                 if subprocess.run([*su, "mount", "-o", "ro", str(p), str(mnt)]).returncode == 0:
                     der = mnt / "EFI" / "BOOT" / "ublue-secureboot.der"
-                    if der.is_file():
-                        pem = mnt.parent / f"{mnt.name}.pem"
-                        subprocess.run(
-                            ["openssl", "x509", "-inform", "DER", "-in", str(der), "-out", str(pem)],
-                            check=True,
-                        )
-                        subprocess.run(
-                            [
-                                "virt-fw-vars",
-                                "--input", str(OVMF_SB_VARS),
-                                "--output", str(out_vars),
-                                "--add-mok", SHIM_LOCK_GUID, str(pem),
-                            ],
-                            check=True,
-                            stdout=subprocess.DEVNULL,
-                        )
-                        pem.unlink(missing_ok=True)
+                    if _enroll_der_into_ovmf_vars([der, *extra_ders], out_vars):
                         return True
                     break
         return False
@@ -329,6 +398,79 @@ def wait_for_ssh(port: int, key_path: Path, user: str, timeout_secs: int) -> boo
     return False
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def create_decoy_host_disk(path: Path, tmp_dir: Path, *, with_decoy_gflseed: bool = True) -> str:
+    """
+    Create a 64 MiB unprivileged GPT host disk. When `with_decoy_gflseed=True`, formats
+    partition 1 as a poisoned FAT32 `GFLSEED` volume with decoy `gfl/togo/plan-meta.json`;
+    otherwise formats a normal `HOSTDATA` FAT32 partition.
+    Returns the pre-boot SHA-256 digest of the whole disk image so Boot #2 proves zero
+    host-disk mutations.
+    """
+    part_start_lba = 2048
+    part_size_mib = 34
+    label = "GFLSEED" if with_decoy_gflseed else "HOSTDATA"
+    with path.open("wb") as f:
+        f.truncate(64 * 1024 * 1024)
+    subprocess.run(
+        [
+            "sgdisk",
+            "--clear",
+            f"--new=1:{part_start_lba}:+{part_size_mib}M",
+            "--typecode=1:0700",
+            f"--change-name=1:{label}",
+            str(path),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    fat_img = tmp_dir / "decoy-host.fat"
+    with fat_img.open("wb") as f:
+        f.truncate(part_size_mib * 1024 * 1024)
+    subprocess.run(
+        ["mkfs.vfat", "-F", "32", "-n", label, str(fat_img)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if with_decoy_gflseed and shutil.which("mmd") and shutil.which("mcopy"):
+        decoy_meta = tmp_dir / "decoy-plan-meta.json"
+        decoy_meta.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "username": "decoyuser",
+                    "display_name": "Decoy Host",
+                    "hostname": "decoy-host",
+                    "locale": "fr_FR.UTF-8",
+                    "timezone": "Europe/Paris",
+                }
+            ),
+            encoding="utf-8",
+        )
+        subprocess.run(["mmd", "-i", str(fat_img), "::/gfl", "::/gfl/togo"], check=True)
+        subprocess.run(
+            ["mcopy", "-i", str(fat_img), str(decoy_meta), "::/gfl/togo/plan-meta.json"],
+            check=True,
+        )
+    with path.open("r+b") as dst, fat_img.open("rb") as src:
+        dst.seek(part_start_lba * 512)
+        shutil.copyfileobj(src, dst)
+    fat_img.unlink(missing_ok=True)
+    return sha256_file(path)
+
+
 def cmd_togo_gate(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     img_path = Path(args.image)
@@ -339,8 +481,9 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
         print("ERROR: OVMF_CODE_4M.ms.fd / OVMF_VARS_4M.ms.fd missing (install ovmf)", file=sys.stderr)
         return 2
 
+    is_multipart_part = bool(re.search(r"\.part[0-9]{2,}$", img_path.name))
     # Step 1: Mandatory L0 offline static gate first (fast-fail in ~15s before spawning QEMU!)
-    if not args.skip_l0:
+    if not args.skip_l0 and not is_multipart_part:
         l0 = subprocess.run(
             [
                 sys.executable,
@@ -359,6 +502,11 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
     distro = next(d for d in cat["distros"] if d["id"] == args.distro)
     is_atomic = distro["adapter"] == "fedora-atomic-v1"
     family = distro["family"]
+
+    expected_locale = args.locale or ("zh_CN.UTF-8" if args.region == "cn" else "en_US.UTF-8")
+    expected_tz = args.timezone or ("Asia/Shanghai" if args.region == "cn" else "UTC")
+    expected_ime = args.ime or ("pinyin" if args.region == "cn" else "none")
+    display_name = args.display_name or ("测试用户" if args.region == "cn" else "ToGo Gate")
 
     with tempfile.TemporaryDirectory(prefix=f"gfl-l2-togo-{args.distro}-") as td:
         tmp = Path(td)
@@ -380,25 +528,25 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
             "schema_version": 1,
             "target": {"distro_id": args.distro, "safety_mode": "interactive_storage", "include_live_entry": True},
             "identity": {
-                "display_name": "ToGo Gate",
+                "display_name": display_name,
                 "username": "gflgate",
                 "password_sha512": pw_hash,
                 "hostname": "gfl-togo-gate",
-                "auto_login": False,
+                "auto_login": bool(args.auto_login),
                 "ssh_authorized_keys": [ssh_pub],
                 "enable_ssh_server": True,
             },
             "localization": {
-                "locale": "en_US.UTF-8",
-                "timezone": "UTC",
+                "locale": expected_locale,
+                "timezone": expected_tz,
                 "keyboard_layout": "us",
                 "region_profile": args.region,
             },
             "network": {"wifi": None, "proxy": {"mode": "none"}},
             "mirrors": {},
             "experience": {
-                "ime_preset": "none",
-                "cjk_font_tuning": False,
+                "ime_preset": expected_ime,
+                "cjk_font_tuning": expected_ime != "none",
                 "multimedia_codecs": False,
                 "auto_gpu_driver": False,
                 "gaming_ready": True,
@@ -413,7 +561,10 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
         intent_p.write_text(json.dumps(intent, indent=2))
 
         togo_disk = tmp / "togo-ssd.img"
-        print(f"[L2 togo-gate] Building 36 GiB virtual To-Go SSD for {args.distro}...")
+        print(
+            f"[L2 togo-gate] Building 36 GiB virtual To-Go SSD for {args.distro} "
+            f"(locale={expected_locale}, tz={expected_tz}, multipart={is_multipart_part})..."
+        )
         build_cmd = [
             str(gfl_bin),
             "build-virtual-togo",
@@ -426,6 +577,16 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
             build_cmd += ["--bundle-packages", "--offline-cache-dir", str(args.offline_cache_dir)]
         subprocess.run(build_cmd, check=True)
 
+        # Verify built To-Go virtual SSD directly with unified `gfl verify-usb`
+        verify_res = subprocess.run(
+            [str(gfl_bin), "verify-usb", "--disk", str(togo_disk)],
+            text=True,
+            capture_output=True,
+        )
+        if verify_res.returncode != 0:
+            print(f"[FAIL] gfl verify-usb rejected built To-Go disk:\n{verify_res.stdout}\n{verify_res.stderr}")
+            return 1
+
         ovmf_vars = tmp / "OVMF_VARS.fd"
         enrolled_mok = False
         if is_atomic:
@@ -434,8 +595,15 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
             shutil.copy2(OVMF_SB_VARS, ovmf_vars)
 
         dummy_host = tmp / "host-nvme.raw"
-        with dummy_host.open("wb") as f:
-            f.truncate(16 * 1024 * 1024 * 1024)
+        decoy_sha_before = create_decoy_host_disk(
+            dummy_host,
+            tmp,
+            with_decoy_gflseed=not args.no_decoy_gflseed,
+        )
+        print(
+            f"[L2 togo-gate] Armed host disk "
+            f"(decoy_gflseed={not args.no_decoy_gflseed}, sha256={decoy_sha_before[:16]}...)"
+        )
 
         ssh_port = pick_free_port()
         serial_log = tmp / "serial.log"
@@ -476,12 +644,46 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
                 err_tail = qemu_stderr.read_text(errors="replace")[-800:] if qemu_stderr.is_file() else ""
                 print(f"[FAIL] Boot #1 did not reach SSH before timeout (rc={vm.poll()}).\nQEMU stderr:\n{err_tail}\nSerial tail:\n{tail}")
                 return 1
-            print("[L2 togo-gate] Boot #1 SSH online; waiting for togo-seeded.done & rebooting to Boot #2...")
+            print("[L2 togo-gate] Boot #1 SSH online; waiting for togo-seeded.done & capturing Boot #1 locale telemetry...")
             for _ in range(30):
                 r = ssh_exec(ssh_port, ssh_key, "gflgate", "test -f /var/lib/goforlinux/togo-seeded.done && echo OK")
                 if "OK" in r.stdout:
                     break
                 time.sleep(2)
+            boot1_probe_py = r"""
+import json, subprocess, time
+from pathlib import Path
+
+def sh(c):
+    return subprocess.run(c, shell=True, text=True, capture_output=True).stdout.strip()
+
+lc = Path("/etc/locale.conf").read_text(encoding="utf-8", errors="replace").strip() if Path("/etc/locale.conf").is_file() else ""
+se = sh("systemctl show-environment 2>/dev/null || true")
+dm_pid = "0"
+for _ in range(15):
+    dm_pid = sh("systemctl show -p MainPID --value display-manager.service 2>/dev/null || echo 0")
+    if dm_pid.isdigit() and int(dm_pid) > 0 and Path(f"/proc/{dm_pid}/environ").is_file():
+        break
+    time.sleep(1)
+dm_env = (
+    Path(f"/proc/{dm_pid}/environ").read_bytes().replace(b"\x00", b"\n").decode("utf-8", "replace")
+    if dm_pid.isdigit() and int(dm_pid) > 0 and Path(f"/proc/{dm_pid}/environ").is_file()
+    else ""
+)
+print(json.dumps({"locale_conf": lc, "systemd_env": se, "dm_env": dm_env}))
+"""
+            b1_b64 = base64.b64encode(boot1_probe_py.encode("utf-8")).decode("ascii")
+            b1_res = ssh_exec(
+                ssh_port,
+                ssh_key,
+                "gflgate",
+                f"echo '{pw_plain}' | sudo -S -p '' python3 -c \"$(echo {b1_b64} | base64 -d)\"",
+                timeout=45,
+            )
+            try:
+                boot1_tele = json.loads(b1_res.stdout.splitlines()[-1])
+            except Exception:
+                boot1_tele = {"locale_conf": "", "systemd_env": "", "dm_env": ""}
             ssh_exec(ssh_port, ssh_key, "gflgate", f"echo '{pw_plain}' | sudo -S poweroff || true")
             vm.wait(timeout=45)
         finally:
@@ -497,34 +699,124 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
                 print("[FAIL] Boot #2 did not reach SSH before timeout")
                 return 1
             telemetry_py = r"""
-import json, subprocess, sys
+import ctypes, glob, json, subprocess, sys
 from pathlib import Path
 
 def sh(c):
     p = subprocess.run(c, shell=True, text=True, capture_output=True)
     return p.returncode, p.stdout.strip()
 
+def pam_auth_check(service: str, username: str, password: str) -> int:
+    class PamMessage(ctypes.Structure):
+        _fields_ = [("msg_style", ctypes.c_int), ("msg", ctypes.c_char_p)]
+    class PamResponse(ctypes.Structure):
+        _fields_ = [("resp", ctypes.c_char_p), ("resp_retcode", ctypes.c_int)]
+    CONV_FUNC = ctypes.CFUNCTYPE(
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.POINTER(PamMessage)),
+        ctypes.POINTER(ctypes.POINTER(PamResponse)),
+        ctypes.c_void_p,
+    )
+    class PamConv(ctypes.Structure):
+        _fields_ = [("conv", CONV_FUNC), ("appdata_ptr", ctypes.c_void_p)]
+
+    libpam = ctypes.CDLL("libpam.so.0")
+    libc = ctypes.CDLL("libc.so.6")
+    libc.calloc.restype = ctypes.c_void_p
+    libc.calloc.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+    libc.strdup.restype = ctypes.c_void_p
+    libc.strdup.argtypes = [ctypes.c_char_p]
+
+    pw_bytes = password.encode("utf-8")
+    def conv_cb(num_msg, msg_ptr, resp_ptr, appdata):
+        arr_ptr = libc.calloc(num_msg, ctypes.sizeof(PamResponse))
+        if not arr_ptr:
+            return 19
+        resp_arr = ctypes.cast(arr_ptr, ctypes.POINTER(PamResponse))
+        for i in range(num_msg):
+            style = msg_ptr[i].contents.msg_style
+            if style in (1, 2):
+                resp_arr[i].resp = ctypes.cast(libc.strdup(pw_bytes), ctypes.c_char_p)
+                resp_arr[i].resp_retcode = 0
+        resp_ptr[0] = resp_arr
+        return 0
+
+    conv = PamConv(CONV_FUNC(conv_cb), None)
+    handle = ctypes.c_void_p()
+    rc = libpam.pam_start(service.encode(), username.encode(), ctypes.byref(conv), ctypes.byref(handle))
+    if rc != 0:
+        return rc
+    try:
+        return int(libpam.pam_authenticate(handle, 0))
+    finally:
+        libpam.pam_end(handle, 0)
+
 is_atomic = sys.argv[1] == "1"
 family = sys.argv[2]
+expected_locale = sys.argv[3]
+pw_plain = sys.argv[4]
+
 _, sb = sh("od -An -tx1 /sys/firmware/efi/efivars/SecureBoot-* 2>/dev/null || true")
 _, sel = sh("getenforce 2>/dev/null || echo none")
 _, failed = sh("systemctl --failed --no-legend --plain 2>/dev/null || true")
 _, dumps = sh("coredumpctl list --no-legend 2>/dev/null || true")
 _, avc = sh("journalctl -k --no-pager 2>/dev/null | grep -i 'avc:.*denied' | head -n 10 || true")
 _, doc = sh("gfl-doctor --json 2>/dev/null || /usr/local/bin/gfl-agent doctor --json 2>/dev/null || /usr/bin/gfl-agent doctor --json")
-_, gflseed = sh("blkid -L GFLSEED 2>/dev/null || true")
+
+# Check GFLSEED specifically on the booted To-Go parent disk (decoy host VirtIO disk vda1 MUST keep its GFLSEED!)
 mp = "/sysroot" if is_atomic else "/"
+_, root_src = sh(f"findmnt -no SOURCE {mp} | sed 's/\\[.*//'")
+_, root_pk = sh(f"lsblk -no PKNAME {root_src} 2>/dev/null | head -n1")
+togo_gflseed = ""
+if root_pk:
+    _, lsblk_labels = sh(f"lsblk -no NAME,LABEL /dev/{root_pk} 2>/dev/null || true")
+    for line in lsblk_labels.splitlines():
+        if "GFLSEED" in line:
+            togo_gflseed = line.strip()
+_, decoy_udisks = sh("udevadm info --query=property --name=/dev/vda1 2>/dev/null | grep '^UDISKS_AUTO=' || true")
+
 _, gib = sh(f"df -BG --output=size {mp} | tail -n1 | tr -dc '0-9'")
 _, swaps = sh("cat /proc/swaps")
+locale_conf = Path("/etc/locale.conf").read_text(encoding="utf-8", errors="replace").strip() if Path("/etc/locale.conf").is_file() else ""
+_, sys_env = sh("systemctl show-environment 2>/dev/null || true")
+_, root_shadow = sh("awk -F: '$1==\"root\"{print $2}' /etc/shadow 2>/dev/null || true")
+
+pam_ok_rc = pam_auth_check("login", "gflgate", pw_plain)
+pam_bad_rc = pam_auth_check("login", "gflgate", "WrongPassword123!")
+
+lang_prefix = expected_locale.split(".")[0]
+mo_files = glob.glob(f"/usr/share/locale/{lang_prefix}/LC_MESSAGES/*.mo") if lang_prefix != "en_US" else ["ok"]
+_, sessions_out = sh("loginctl list-sessions --no-legend 2>/dev/null || true")
+autologin_cfg_present = any(
+    Path(p).is_file() and "gflgate" in Path(p).read_text(encoding="utf-8", errors="replace")
+    for p in (
+        "/etc/plasmalogin.conf.d/50-goforlinux-autologin.conf",
+        "/etc/sddm.conf.d/50-goforlinux-autologin.conf",
+        "/etc/gdm3/custom.conf",
+        "/etc/gdm/custom.conf",
+    )
+)
+seat0_session_active = any("gflgate" in line and "seat0" in line for line in sessions_out.splitlines())
+
 print(json.dumps({
     "secure_boot_enabled": sb.strip().endswith("01"),
     "selinux": sel,
     "failed_units": [l for l in failed.splitlines() if l.strip()],
     "coredumps": [l for l in dumps.splitlines() if l.strip()],
     "avc_denials": [l for l in avc.splitlines() if l.strip()],
-    "gflseed_remaining": gflseed,
+    "togo_gflseed_remaining": togo_gflseed,
+    "decoy_udisks_auto": decoy_udisks,
     "root_gib": int(gib) if gib.isdigit() else 0,
     "zram_active": "/dev/zram" in swaps,
+    "locale_conf": locale_conf,
+    "systemd_lang_set": f"LANG={expected_locale}" in sys_env.splitlines(),
+    "locale_mo_count": len(mo_files),
+    "pam_auth_ok": pam_ok_rc == 0,
+    "pam_bad_rejected": pam_bad_rc != 0,
+    "root_locked": root_shadow.startswith("!") or root_shadow.startswith("*"),
+    "autologin_cfg_present": autologin_cfg_present,
+    "seat0_session_active": seat0_session_active,
     "doctor": json.loads(doc) if doc.startswith("{") else {"ok": False, "raw": doc},
 }))
 """
@@ -533,7 +825,7 @@ print(json.dumps({
                 ssh_port,
                 ssh_key,
                 "gflgate",
-                f"echo '{pw_plain}' | sudo -S -p '' python3 -c \"$(echo {tele_b64} | base64 -d)\" {'1' if is_atomic else '0'} {family}",
+                f"echo '{pw_plain}' | sudo -S -p '' python3 -c \"$(echo {tele_b64} | base64 -d)\" {'1' if is_atomic else '0'} {family} '{expected_locale}' '{pw_plain}'",
                 timeout=60,
             )
             ssh_exec(ssh_port, ssh_key, "gflgate", f"echo '{pw_plain}' | sudo -S poweroff || true")
@@ -543,6 +835,7 @@ print(json.dumps({
                 vm2.kill()
                 vm2.wait()
 
+        decoy_sha_after = sha256_file(dummy_host)
         elapsed = time.monotonic() - t0
         try:
             tele = json.loads(res.stdout.splitlines()[-1])
@@ -550,6 +843,10 @@ print(json.dumps({
             print(f"[FAIL] togo-gate telemetry parse error:\nstdout={res.stdout}\nstderr={res.stderr}")
             return 1
 
+        tele["decoy_host_intact"] = decoy_sha_before == decoy_sha_after
+        tele["boot1_locale_conf"] = boot1_tele.get("locale_conf", "")
+        tele["boot1_systemd_lang_set"] = f"LANG={expected_locale}" in boot1_tele.get("systemd_env", "").splitlines()
+        tele["boot1_dm_lang_set"] = f"LANG={expected_locale}" in boot1_tele.get("dm_env", "").splitlines()
         sel_ok = True if family == "ubuntu" else (tele["selinux"].lower() == "enforcing")
         ignored_virt_units = {"mcelog.service"}
         if is_atomic:
@@ -558,15 +855,30 @@ print(json.dumps({
             u for u in tele["failed_units"] if u.strip().split()[0] not in ignored_virt_units
         ]
         tele["unexpected_failed_units"] = unexpected_failed
+        autologin_ok = (not args.auto_login) or (
+            tele["autologin_cfg_present"] and tele["seat0_session_active"]
+        )
         ok = all(
             [
                 tele["secure_boot_enabled"],
                 sel_ok,
                 len(unexpected_failed) == 0,
                 len(tele["coredumps"]) == 0,
-                tele["gflseed_remaining"] == "",
+                tele["togo_gflseed_remaining"] == "",
+                tele["decoy_host_intact"],
+                tele["decoy_udisks_auto"] == "UDISKS_AUTO=0",
                 tele["root_gib"] >= 32,
                 tele["zram_active"],
+                f"LANG={expected_locale}" in tele["boot1_locale_conf"],
+                tele["boot1_systemd_lang_set"],
+                tele["boot1_dm_lang_set"],
+                f"LANG={expected_locale}" in tele["locale_conf"],
+                tele["systemd_lang_set"],
+                tele["locale_mo_count"] > 0,
+                tele["pam_auth_ok"],
+                tele["pam_bad_rejected"],
+                tele["root_locked"],
+                autologin_ok,
             ]
         )
         out_obj = {"distro": args.distro, "ok": ok, "elapsed_secs": round(elapsed, 1), "telemetry": tele}
@@ -592,8 +904,14 @@ def main() -> int:
     p_tg.add_argument("--gfl", help="Path to gfl CLI binary")
     p_tg.add_argument("--skip-l0", action="store_true", help="Skip L0 static check (already executed)")
     p_tg.add_argument("--region", default="global", choices=["global", "cn", "jp", "kr"], help="Region profile for mirror selection")
+    p_tg.add_argument("--locale", help="Override target POSIX locale (defaults to zh_CN.UTF-8 for --region cn, else en_US.UTF-8)")
+    p_tg.add_argument("--timezone", help="Override target IANA timezone (defaults to Asia/Shanghai for --region cn, else UTC)")
+    p_tg.add_argument("--ime", choices=["none", "pinyin", "mozc", "hangul"], help="Override target IME preset")
+    p_tg.add_argument("--display-name", help="Override target account display name (supports non-ASCII CJK)")
     p_tg.add_argument("--offline-cache-dir", help="Optional GFLCACHE staging directory to bundle")
     p_tg.add_argument("--offline", action="store_true", help="Restrict QEMU guest networking (no internet)")
+    p_tg.add_argument("--auto-login", action="store_true", help="Enable desktop auto_login and verify active seat0 graphical session")
+    p_tg.add_argument("--no-decoy-gflseed", action="store_true", help="Use normal HOSTDATA partition on dummy host disk (for legacy pre-built images)")
     p_tg.add_argument("--boot-timeout", type=int, default=240)
 
     args = parser.parse_args()

@@ -8,12 +8,21 @@ import {
 } from "../i18n";
 import type { Dictionary } from "../i18n/en";
 import { enrichBundledCatalog } from "../lib/catalogOverlay";
+import type { GuidedPurposeId } from "../lib/guidedRecommendations";
 import {
   detectBrowserDesktopOs,
   type DesktopDownloadOs,
 } from "../lib/hostPlatform";
 import { APP_MODE, gflApi, isTauriRuntime } from "../lib/ipc";
 import { loadSavedPreferences } from "../lib/preferences";
+import { hasRecipeParamInLocation } from "../lib/recipe";
+import {
+  applyThemeToDocument,
+  resolveTheme,
+  type ResolvedTheme,
+  type ThemePreference,
+  type UiModePreference,
+} from "../lib/theme";
 import type {
   HostInfoResponse,
   HostPreflightReport,
@@ -24,22 +33,49 @@ export const BUNDLED_CATALOG = enrichBundledCatalog(
   rawCatalog as unknown as RemoteCatalog,
 );
 
-function detectInitialUiLang(): { lang: UiLang; touched: boolean } {
-  const hasUrlRecipe =
-    typeof window !== "undefined" &&
-    (window.location.hash.includes("r=") ||
-      window.location.search.includes("r="));
-  const saved = hasUrlRecipe ? null : loadSavedPreferences();
-  if (saved?.uiLang) {
-    return { lang: saved.uiLang, touched: true };
-  }
-  if (typeof navigator !== "undefined") {
-    return { lang: detectBrowserUiLang(navigator.language), touched: false };
-  }
-  return { lang: "en", touched: false };
+export function hasUrlRecipeInLocation(): boolean {
+  if (typeof window === "undefined") return false;
+  return hasRecipeParamInLocation(
+    window.location.hash,
+    window.location.search,
+  );
 }
 
-const INITIAL_LANG = detectInitialUiLang();
+function detectInitialEnv(): {
+  lang: UiLang;
+  langTouched: boolean;
+  theme: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  uiMode: UiModePreference | null;
+  hasStartupLink: boolean;
+} {
+  const hasUrlRecipe = hasUrlRecipeInLocation();
+  const savedAll = loadSavedPreferences();
+
+  let lang: UiLang = "en";
+  let langTouched = false;
+  if (savedAll?.uiLang) {
+    lang = savedAll.uiLang;
+    langTouched = true;
+  } else if (typeof navigator !== "undefined") {
+    lang = detectBrowserUiLang(navigator.language);
+  }
+
+  const theme: ThemePreference = savedAll?.theme ?? "system";
+  const resolved = resolveTheme(theme);
+  const uiMode: UiModePreference | null = savedAll?.uiMode ?? null;
+
+  return {
+    lang,
+    langTouched,
+    theme,
+    resolvedTheme: resolved,
+    uiMode,
+    hasStartupLink: hasUrlRecipe,
+  };
+}
+
+const INITIAL_ENV = detectInitialEnv();
 let langLoadSeq = 0;
 
 export interface EnvState {
@@ -48,6 +84,12 @@ export interface EnvState {
   uiLang: UiLang;
   uiLangTouched: boolean;
   t: Dictionary;
+  themePreference: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  uiModePreference: UiModePreference | null;
+  hasStartupRecipeLink: boolean;
+  guidedStep: number;
+  guidedPurpose: GuidedPurposeId | null;
   catalog: RemoteCatalog | null;
   catalogSource: string;
   hostInfo: HostInfoResponse | null;
@@ -56,6 +98,12 @@ export interface EnvState {
   webDownloadOs: DesktopDownloadOs;
 
   setUiLang: (lang: UiLang, markTouched?: boolean) => void;
+  setThemePreference: (pref: ThemePreference) => void;
+  setResolvedTheme: (resolved: ResolvedTheme) => void;
+  setUiMode: (mode: UiModePreference) => void;
+  setHasStartupRecipeLink: (v: boolean) => void;
+  setGuidedStep: (step: number) => void;
+  setGuidedPurpose: (purpose: GuidedPurposeId | null) => void;
   setWebDownloadOs: (os: DesktopDownloadOs) => void;
   setCatalog: (catalog: RemoteCatalog, source: string) => void;
   setHostInfo: (info: HostInfoResponse | null) => void;
@@ -67,9 +115,15 @@ export interface EnvState {
 export const useEnvStore = create<EnvState>((set) => ({
   appMode: APP_MODE,
   isTauri: APP_MODE === "desktop" && isTauriRuntime(),
-  uiLang: INITIAL_LANG.lang,
-  uiLangTouched: INITIAL_LANG.touched,
-  t: getCachedDictionary(INITIAL_LANG.lang),
+  uiLang: INITIAL_ENV.lang,
+  uiLangTouched: INITIAL_ENV.langTouched,
+  t: getCachedDictionary(INITIAL_ENV.lang),
+  themePreference: INITIAL_ENV.theme,
+  resolvedTheme: INITIAL_ENV.resolvedTheme,
+  uiModePreference: INITIAL_ENV.uiMode,
+  hasStartupRecipeLink: INITIAL_ENV.hasStartupLink,
+  guidedStep: 0,
+  guidedPurpose: null,
   catalog: BUNDLED_CATALOG,
   catalogSource: "bundled",
   hostInfo: null,
@@ -93,6 +147,27 @@ export const useEnvStore = create<EnvState>((set) => ({
       }
     });
   },
+
+  setThemePreference: (themePreference) => {
+    const resolvedTheme = applyThemeToDocument(themePreference);
+    set({ themePreference, resolvedTheme });
+  },
+
+  setResolvedTheme: (resolvedTheme) => set({ resolvedTheme }),
+
+  setUiMode: (uiModePreference) => set({ uiModePreference }),
+
+  setHasStartupRecipeLink: (hasStartupRecipeLink) =>
+    set({ hasStartupRecipeLink }),
+
+  setGuidedStep: (step) =>
+    set((prev) => {
+      const maxStep = prev.isTauri ? 3 : 2;
+      const clamped = Math.max(0, Math.min(maxStep, step));
+      return { guidedStep: clamped };
+    }),
+
+  setGuidedPurpose: (guidedPurpose) => set({ guidedPurpose }),
 
   setWebDownloadOs: (os) => set({ webDownloadOs: os }),
   setCatalog: (catalog, source) => set({ catalog, catalogSource: source }),

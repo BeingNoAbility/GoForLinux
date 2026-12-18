@@ -1,17 +1,23 @@
 import type { UiLang } from "../i18n/index.ts";
+import type { ThemePreference, UiModePreference } from "./theme.ts";
 import type {
   ExperienceConfig,
   LocalizationConfig,
   ProxyConfig,
   SoftwareSelection,
 } from "../types/gfl.ts";
-import { isValidDotfilesRepoUrl } from "./validation.ts";
+import {
+  isValidDotfilesRepoUrl,
+  isValidGithubMirrorUrl,
+} from "./validation.ts";
 
 export const PREFS_STORAGE_KEY = "gfl.workbench.prefs.v1";
 
 export interface SavedWorkbenchPreferences {
   schema_version: 1;
   uiLang?: UiLang;
+  theme?: ThemePreference;
+  uiMode?: UiModePreference;
   distroId?: string;
   includeLiveEntry?: boolean;
   bundleOfflinePackages?: boolean;
@@ -25,6 +31,8 @@ export interface SavedWorkbenchPreferences {
   experience?: ExperienceConfig;
   software?: SoftwareSelection;
   proxy?: ProxyConfig;
+  useMirrors?: boolean;
+  githubMirror?: string | null;
 }
 
 function urlContainsCredentials(url: string | null | undefined): boolean {
@@ -79,12 +87,29 @@ function sanitizeExperienceForStorage(
   return { ...exp, dotfiles_repo: repo };
 }
 
+function sanitizeGithubMirrorForStorage(
+  raw: string | null | undefined,
+): string | null | undefined {
+  if (raw === undefined) return undefined;
+  const trimmedRaw = (raw ?? "").trim();
+  const trimmed = trimmedRaw.includes("{url}")
+    ? trimmedRaw
+    : trimmedRaw.replace(/\/+$/, "");
+  if (!trimmed) return null;
+  if (urlContainsCredentials(trimmed) || !isValidGithubMirrorUrl(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
 export function serializeWorkbenchPreferences(
   prefs: Omit<SavedWorkbenchPreferences, "schema_version">,
 ): string {
   const payload: SavedWorkbenchPreferences = {
     schema_version: 1,
     uiLang: prefs.uiLang,
+    theme: prefs.theme,
+    uiMode: prefs.uiMode,
     distroId: prefs.distroId,
     includeLiveEntry: prefs.includeLiveEntry,
     bundleOfflinePackages: prefs.bundleOfflinePackages,
@@ -104,11 +129,15 @@ export function serializeWorkbenchPreferences(
         }
       : undefined,
     proxy: prefs.proxy ? sanitizeProxyForStorage(prefs.proxy) : undefined,
+    useMirrors: prefs.useMirrors,
+    githubMirror: sanitizeGithubMirrorForStorage(prefs.githubMirror),
   };
   return JSON.stringify(payload);
 }
 
 const VALID_UI_LANGS = new Set<string>(["en", "zh-CN", "ja-JP", "ko-KR"]);
+const VALID_THEMES = new Set<string>(["system", "light", "dark"]);
+const VALID_UI_MODES = new Set<string>(["guided", "expert"]);
 
 export function parseWorkbenchPreferences(
   raw: string | null | undefined,
@@ -122,6 +151,14 @@ export function parseWorkbenchPreferences(
     const uiLang =
       typeof parsed.uiLang === "string" && VALID_UI_LANGS.has(parsed.uiLang)
         ? (parsed.uiLang as UiLang)
+        : undefined;
+    const theme =
+      typeof parsed.theme === "string" && VALID_THEMES.has(parsed.theme)
+        ? (parsed.theme as ThemePreference)
+        : undefined;
+    const uiMode =
+      typeof parsed.uiMode === "string" && VALID_UI_MODES.has(parsed.uiMode)
+        ? (parsed.uiMode as UiModePreference)
         : undefined;
     const distroId =
       typeof parsed.distroId === "string" && parsed.distroId.length <= 64
@@ -167,6 +204,8 @@ export function parseWorkbenchPreferences(
     return {
       schema_version: 1,
       uiLang,
+      theme,
+      uiMode,
       distroId,
       includeLiveEntry:
         typeof parsed.includeLiveEntry === "boolean"
@@ -201,6 +240,14 @@ export function parseWorkbenchPreferences(
           : undefined,
       software,
       proxy,
+      useMirrors:
+        typeof parsed.useMirrors === "boolean" ? parsed.useMirrors : undefined,
+      githubMirror:
+        typeof parsed.githubMirror === "string"
+          ? (sanitizeGithubMirrorForStorage(parsed.githubMirror) ?? null)
+          : parsed.githubMirror === null
+            ? null
+            : undefined,
     };
   } catch {
     return null;

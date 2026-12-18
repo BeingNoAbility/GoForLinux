@@ -1262,3 +1262,146 @@ fn ventoy_multi_recipe_lifecycle_sidecars_inspect_cache_merge_and_granular_remov
         "replace_templates=true must delete superseded template and .meta.json from disk"
     );
 }
+
+#[test]
+fn ventoy_replace_templates_removes_obsolete_ubuntu_payload_dirs_and_preserves_referenced() {
+    let cat: RemoteCatalog = serde_json::from_str(
+        &std::fs::read_to_string(root().join("catalog/catalog.v1.json")).unwrap(),
+    )
+    .unwrap();
+    let base_ubu: UserIntent = serde_json::from_str(
+        &std::fs::read_to_string(root().join("tests/fixtures/ubuntu-global.json")).unwrap(),
+    )
+    .unwrap();
+
+    let mut alice_intent = base_ubu.clone();
+    alice_intent.identity.username = "alice".into();
+    alice_intent.identity.hostname = "alice-box".into();
+    let p_alice = gfl_adapter::generate_payload(&alice_intent, &cat).unwrap();
+
+    let mut shared_intent = base_ubu.clone();
+    shared_intent.identity.username = "shared".into();
+    shared_intent.identity.hostname = "shared-box".into();
+    let p_shared = gfl_adapter::generate_payload(&shared_intent, &cat).unwrap();
+
+    let mut carol_intent = base_ubu.clone();
+    carol_intent.identity.username = "carol".into();
+    carol_intent.identity.hostname = "carol-box".into();
+    let p_carol = gfl_adapter::generate_payload(&carol_intent, &cat).unwrap();
+
+    let mut bob_intent = base_ubu.clone();
+    bob_intent.identity.username = "bob".into();
+    bob_intent.identity.hostname = "bob-laptop".into();
+    let p_bob = gfl_adapter::generate_payload(&bob_intent, &cat).unwrap();
+
+    // Dash-prefixed sibling slug (`alice-box-2` has `alice-box-` as prefix!)
+    let mut alice2_intent = base_ubu;
+    alice2_intent.identity.username = "alice".into();
+    alice2_intent.identity.hostname = "alice-box-2".into();
+    let p_alice2 = gfl_adapter::generate_payload(&alice2_intent, &cat).unwrap();
+
+    let d = tempfile::tempdir().unwrap();
+    let primary_iso = "/ubuntu-26.04-desktop-amd64.iso";
+    let alt_iso = "/ISO/ubuntu-26.04-alt.iso";
+
+    // Seed primary ISO with `alice` + `shared`, and secondary ISO with `carol` + `shared`.
+    gfl_usb::export_ventoy_bundle_with_mode(&p_alice, d.path(), Some(primary_iso), false).unwrap();
+    gfl_usb::export_ventoy_bundle_with_mode(&p_shared, d.path(), Some(primary_iso), false).unwrap();
+    gfl_usb::export_ventoy_bundle_with_mode(&p_carol, d.path(), Some(alt_iso), false).unwrap();
+    gfl_usb::export_ventoy_bundle_with_mode(&p_shared, d.path(), Some(alt_iso), false).unwrap();
+
+    let payload_dir = |slug: &str| {
+        d.path().join(format!(
+            "gfl/ventoy/ubuntu-26.04-lts-desktop--{slug}-payload"
+        ))
+    };
+    let alice_payload = payload_dir("alice-box");
+    let shared_payload = payload_dir("shared-box");
+    let carol_payload = payload_dir("carol-box");
+    let bob_payload = payload_dir("bob-laptop");
+
+    assert!(
+        alice_payload.join("manifest.json").is_file(),
+        "expected Ubuntu Ventoy payload dir at {}",
+        alice_payload.display()
+    );
+    assert!(shared_payload.join("manifest.json").is_file());
+    assert!(carol_payload.join("manifest.json").is_file());
+
+    // Replace templates on `primary_iso` with `bob`:
+    // - `alice` is no longer referenced anywhere -> payload dir MUST be deleted.
+    // - `shared` is still referenced by `alt_iso` -> payload dir MUST be preserved.
+    // - `carol` belongs to `alt_iso` -> payload dir MUST be preserved.
+    gfl_usb::export_ventoy_bundle_with_mode(&p_bob, d.path(), Some(primary_iso), true).unwrap();
+
+    assert!(
+        !alice_payload.exists(),
+        "obsolete Ubuntu payload dir with staged secrets must be removed on replace_templates=true"
+    );
+    assert!(
+        shared_payload.join("manifest.json").is_file(),
+        "payload dir still referenced by another ISO must be preserved"
+    );
+    assert!(
+        carol_payload.join("manifest.json").is_file(),
+        "payload dir for unrelated ISO must be preserved"
+    );
+    assert!(
+        bob_payload.join("manifest.json").is_file(),
+        "newly exported Ubuntu payload dir must exist"
+    );
+
+    let alice2_payload = payload_dir("alice-box-2");
+
+    // Replacing `alice-box` with dash-prefixed sibling `alice-box-2` (`replace_templates = true`)
+    // MUST still remove `alice-box-payload` rather than treating `alice-box-2-safe.yaml` as a
+    // prefix match for `alice-box`.
+    gfl_usb::export_ventoy_bundle_with_mode(&p_alice, d.path(), Some(primary_iso), true).unwrap();
+    assert!(alice_payload.join("manifest.json").is_file());
+    gfl_usb::export_ventoy_bundle_with_mode(&p_alice2, d.path(), Some(primary_iso), true).unwrap();
+    assert!(
+        !alice_payload.exists(),
+        "replacing `alice-box` with dash-prefixed sibling `alice-box-2` must delete `alice-box-payload`"
+    );
+    assert!(alice2_payload.join("manifest.json").is_file());
+
+    // Coexisting `alice-box` + `alice-box-2`: removing `alice-box` via `remove_ventoy_recipe`
+    // must likewise delete `alice-box-payload` while preserving `alice-box-2-payload`.
+    gfl_usb::export_ventoy_bundle_with_mode(&p_alice, d.path(), Some(primary_iso), false).unwrap();
+    assert!(alice_payload.join("manifest.json").is_file());
+    assert!(
+        gfl_usb::remove_ventoy_recipe(
+            d.path(),
+            "/gfl/ventoy/ubuntu-26.04-lts-desktop--alice-box-safe.yaml"
+        )
+        .unwrap()
+    );
+    assert!(
+        !alice_payload.exists(),
+        "removing `alice-box` recipe must delete `alice-box-payload` even when `alice-box-2` remains"
+    );
+    assert!(alice2_payload.join("manifest.json").is_file());
+
+    // Restore `bob` on primary_iso before the symlink safety check.
+    gfl_usb::export_ventoy_bundle_with_mode(&p_bob, d.path(), Some(primary_iso), true).unwrap();
+    assert!(bob_payload.join("manifest.json").is_file());
+
+    #[cfg(unix)]
+    {
+        // Safety: if an obsolete `-payload` path is a symlink to an external directory,
+        // `replace_templates = true` MUST NOT follow or delete the external target.
+        let external = tempfile::tempdir().unwrap();
+        let sentinel = external.path().join("do-not-delete.txt");
+        std::fs::write(&sentinel, b"precious").unwrap();
+
+        std::fs::remove_dir_all(&bob_payload).unwrap();
+        std::os::unix::fs::symlink(external.path(), &bob_payload).unwrap();
+
+        gfl_usb::export_ventoy_bundle_with_mode(&p_alice, d.path(), Some(primary_iso), true)
+            .unwrap();
+        assert!(
+            sentinel.is_file(),
+            "symlinked payload directory must never be followed or deleted"
+        );
+    }
+}

@@ -1,7 +1,7 @@
 //! Privileged `--gfl-helper` worker execution with TOCTOU-hardened file descriptor verification,
 //! offline cache manifest validation, and shared `gfl-engine` pure-Rust restore.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 
 use crate::elevate::protocol::{
     AuthenticatedStreamRequest, ClientHello, FlashToGoJob, FlashToGoOutcome, FlashUsbJob,
-    FlashUsbOutcome, HelperEnvelope, HelperStreamMsg, MAX_FLASH_REQUEST_BYTES,
+    FlashUsbOutcome, HelperEnvelope, HelperProgress, HelperStreamMsg, MAX_FLASH_REQUEST_BYTES,
     is_valid_elev_pipe_name, is_valid_hex_128, parse_helper_flags, read_elev_token_file,
 };
 
@@ -213,7 +213,7 @@ fn verify_offline_cache_directory(
 pub fn execute_raw_flash_job(
     req: &FlashUsbJob,
     cancel: Option<Arc<AtomicBool>>,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashUsbOutcome, String> {
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(gfl_usb::UsbError::Cancelled.to_string());
@@ -225,7 +225,12 @@ pub fn execute_raw_flash_job(
             exp_sha,
             "ISO",
             cancel.as_deref(),
-            on_progress,
+            &mut |wp| {
+                on_progress(HelperProgress {
+                    progress: wp,
+                    is_verify: true,
+                })
+            },
         )?;
     }
     let _locked_offline_files = verify_offline_cache_directory(
@@ -272,7 +277,12 @@ pub fn execute_raw_flash_job(
         &iso_read_path,
         &req.payload,
         write_opts,
-        on_progress,
+        &mut |wp| {
+            on_progress(HelperProgress {
+                progress: wp,
+                is_verify: false,
+            })
+        },
     )
     .map_err(|e| e.to_string())?;
     drop(locked_iso);
@@ -281,10 +291,13 @@ pub fn execute_raw_flash_job(
         return Err(gfl_usb::UsbError::Cancelled.to_string());
     }
 
-    on_progress(WriteProgress {
-        bytes_done: report.bytes_written,
-        bytes_total: report.bytes_written,
-        current: "Verifying flashed GPT & SHA-256 manifest".to_string(),
+    on_progress(HelperProgress {
+        progress: WriteProgress {
+            bytes_done: report.bytes_written,
+            bytes_total: report.bytes_written,
+            current: "Verifying flashed GPT & SHA-256 manifest".to_string(),
+        },
+        is_verify: false,
     });
     let verify_report =
         gfl_usb::verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align)
@@ -304,29 +317,52 @@ pub fn execute_raw_flash_job(
 pub fn execute_raw_togo_job(
     req: &FlashToGoJob,
     cancel: Option<&AtomicBool>,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashToGoOutcome, String> {
-    let locked_image = open_locked_source_file(&req.image_path, "Linux To Go image")?;
+    // Resolve single-file or contiguous `.part00..partNN` sequence and lock EVERY file descriptor
+    // up-front (`FILE_SHARE_READ` on Windows, `O_NOFOLLOW` on Unix) so zero TOCTOU swap is possible.
+    let source = gfl_usb::resolve_local_togo_parts(&req.image_path).map_err(|e| {
+        format!(
+            "Cannot open Linux To Go image `{}` from elevated helper ({e}). If the file is on a mapped network drive, copy it to a local folder first.",
+            req.image_path.display()
+        )
+    })?;
+    let mut locked_parts = Vec::with_capacity(source.part_count());
+    for part_path in source.paths() {
+        locked_parts.push(open_locked_source_file(part_path, "Linux To Go image")?);
+    }
+    let mut reader =
+        gfl_usb::MultiPartFileReader::from_open_files(locked_parts).map_err(|e| e.to_string())?;
+    let total_source_len = reader.total_len();
+
     let _locked_offline_files = verify_offline_cache_directory(
         req.offline_cache_dir.as_deref(),
         &req.expected_offline_direct_sha256,
     )?;
 
-    let image_read_path = verified_read_path(&req.image_path, &locked_image);
     let togo_opts = ToGoWriteOptions {
         expected_compressed_sha256: req.expected_compressed_sha256.clone(),
         offline_cache_dir: req.offline_cache_dir.clone(),
         ..ToGoWriteOptions::default()
     };
-    gfl_usb::preflight_linux_togo_image(
-        &image_read_path,
+    gfl_usb::preflight_linux_togo_from_reader(
+        &mut reader,
+        total_source_len,
         &req.seed_files,
         &togo_opts,
         req.expected_size,
         cancel,
-        on_progress,
+        &mut |wp| {
+            on_progress(HelperProgress {
+                progress: wp,
+                is_verify: true,
+            })
+        },
     )
     .map_err(|e| e.to_string())?;
+    reader
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("failed to rewind Linux To Go image reader: {e}"))?;
 
     let mut raw = native_disk_service()
         .open_raw_usb_verified(
@@ -337,23 +373,32 @@ pub fn execute_raw_togo_job(
         )
         .map_err(|e| e.to_string())?;
     let disk_id = raw.disk_id.clone();
-    let report = gfl_usb::write_linux_togo_device(
+    let report = gfl_usb::write_linux_togo_from_reader(
         &mut raw.file,
         raw.size_bytes,
         raw.sector_align,
-        &image_read_path,
+        &mut reader,
+        total_source_len,
         &req.seed_files,
         togo_opts,
         cancel,
-        on_progress,
+        &mut |wp| {
+            on_progress(HelperProgress {
+                progress: wp,
+                is_verify: false,
+            })
+        },
     )
     .map_err(|e| e.to_string())?;
-    drop(locked_image);
+    drop(reader);
 
-    on_progress(WriteProgress {
-        bytes_done: report.raw_image_bytes,
-        bytes_total: report.raw_image_bytes.max(1),
-        current: "Verifying relocated Linux To Go GPT, ESP & GFLSEED".to_string(),
+    on_progress(HelperProgress {
+        progress: WriteProgress {
+            bytes_done: report.raw_image_bytes,
+            bytes_total: report.raw_image_bytes.max(1),
+            current: "Verifying relocated Linux To Go GPT, ESP & GFLSEED".to_string(),
+        },
+        is_verify: false,
     });
     gfl_usb::verify_linux_togo_device(
         &mut raw.file,
@@ -462,7 +507,7 @@ pub fn run_authenticated_helper_stream_unix<J, O, F>(
 where
     J: DeserializeOwned,
     O: Serialize,
-    F: FnOnce(&J, Arc<AtomicBool>, &mut dyn FnMut(WriteProgress)) -> Result<O, String>,
+    F: FnOnce(&J, Arc<AtomicBool>, &mut dyn FnMut(HelperProgress)) -> Result<O, String>,
 {
     let Ok(mut writer) = stream.try_clone() else {
         return 2;
@@ -529,7 +574,8 @@ where
 
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let cancel_for_prog = Arc::clone(&cancel);
-    let res = runner(&job, Arc::clone(&cancel), &mut |wp| {
+    let res = runner(&job, Arc::clone(&cancel), &mut |hp| {
+        let wp = hp.progress;
         let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
         if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
             let pmsg = HelperStreamMsg::<O>::Progress {
@@ -537,6 +583,7 @@ where
                 current: wp.current,
                 bytes_done: wp.bytes_done,
                 bytes_total: wp.bytes_total,
+                is_verify: hp.is_verify,
             };
             if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
                 bytes.push(b'\n');
@@ -586,7 +633,7 @@ pub fn run_authenticated_helper_stream_win<J, O, F>(
 where
     J: DeserializeOwned,
     O: Serialize,
-    F: FnOnce(&J, Arc<AtomicBool>, &mut dyn FnMut(WriteProgress)) -> Result<O, String>,
+    F: FnOnce(&J, Arc<AtomicBool>, &mut dyn FnMut(HelperProgress)) -> Result<O, String>,
 {
     let pipe_arc = Arc::new(pipe_file);
     let mut writer = SharedPipeFile(Arc::clone(&pipe_arc));
@@ -625,11 +672,12 @@ where
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let cancel_for_prog = Arc::clone(&cancel);
     let pipe_for_prog = Arc::clone(&pipe_arc);
-    let res = runner(&job, Arc::clone(&cancel), &mut |wp| {
+    let res = runner(&job, Arc::clone(&cancel), &mut |hp| {
         if crate::elevate::win_pipe::poll_pipe_cancelled_or_broken(&pipe_for_prog, token) {
             cancel_for_prog.store(true, Ordering::SeqCst);
             return;
         }
+        let wp = hp.progress;
         let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
         if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
             let pmsg = HelperStreamMsg::<O>::Progress {
@@ -637,6 +685,7 @@ where
                 current: wp.current,
                 bytes_done: wp.bytes_done,
                 bytes_total: wp.bytes_total,
+                is_verify: hp.is_verify,
             };
             if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
                 bytes.push(b'\n');

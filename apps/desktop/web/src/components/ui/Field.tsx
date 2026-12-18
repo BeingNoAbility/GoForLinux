@@ -53,7 +53,7 @@ export function Field({
         >
           <span>{label}</span>
           {required && (
-            <span className="text-rose-400" aria-hidden="true">
+            <span className="text-danger-fg" aria-hidden="true">
               *
             </span>
           )}
@@ -69,7 +69,7 @@ export function Field({
         <p
           id={errorId}
           role="alert"
-          className="text-[11.5px] text-rose-300 leading-snug"
+          className="text-[11.5px] text-danger-fg leading-snug"
         >
           {error}
         </p>
@@ -84,12 +84,12 @@ export function Field({
 }
 
 const BASE_CONTROL_CLASSES =
-  "w-full rounded-md bg-surface-well text-[13px] text-fg-primary placeholder:text-fg-muted/75 border transition select-text";
+  "w-full rounded-lg bg-surface-well text-[13px] text-fg-primary placeholder:text-fg-muted/80 border transition select-text";
 
 function controlBorder(invalid?: boolean): string {
   return invalid
-    ? "border-rose-500/80 focus:border-rose-400"
-    : "border-border-control hover:border-zinc-400/80 focus:border-emerald-400";
+    ? "border-danger-solid focus:border-danger-solid"
+    : "border-border-control hover:border-fg-muted focus:border-accent-solid";
 }
 
 export interface TextInputProps extends InputHTMLAttributes<HTMLInputElement> {

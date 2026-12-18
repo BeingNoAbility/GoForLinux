@@ -52,6 +52,8 @@ pub fn cmd_init_intent(
     locale: Option<String>,
     timezone: Option<String>,
     keyboard: Option<String>,
+    use_mirrors: bool,
+    github_mirror: Option<String>,
     out: PathBuf,
 ) -> Result<(), CliError> {
     let plain = match password {
@@ -91,6 +93,8 @@ pub fn cmd_init_intent(
             locale: locale.as_deref(),
             timezone: timezone.as_deref(),
             keyboard: keyboard.as_deref(),
+            use_mirrors,
+            github_mirror: github_mirror.as_deref(),
         },
     )?;
 

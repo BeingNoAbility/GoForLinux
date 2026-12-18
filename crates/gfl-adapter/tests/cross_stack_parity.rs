@@ -11,8 +11,9 @@ use gfl_adapter::context::compute_ventoy_profile_slug;
 use gfl_catalog::bundled_catalog;
 use gfl_schema::{
     AppInstaller, GflRecipe, IdentityConfig, LocalizationConfig, RegionProfile, SafetyMode,
-    SoftwareSelection, TargetConfig, UserIntent, is_valid_dotfiles_repo_url, is_valid_proxy_url,
-    is_valid_ssh_public_key, is_valid_timezone, validate_hostname, validate_username,
+    SoftwareSelection, TargetConfig, UserIntent, is_valid_dotfiles_repo_url,
+    is_valid_github_mirror_url, is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone,
+    validate_hostname, validate_username,
 };
 use serde::Deserialize;
 
@@ -30,6 +31,7 @@ struct ValidationVectors {
     ssh_keys: Vec<BoolVector>,
     proxy_urls: Vec<BoolVector>,
     dotfiles_urls: Vec<BoolVector>,
+    github_mirror_urls: Vec<BoolVector>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,6 +164,14 @@ fn cross_stack_golden_equivalence_contract() {
             is_valid_dotfiles_repo_url(&v.input),
             v.valid,
             "dotfiles_url vector mismatch: {}",
+            v.input
+        );
+    }
+    for v in &vecs.validation_vectors.github_mirror_urls {
+        assert_eq!(
+            is_valid_github_mirror_url(&v.input),
+            v.valid,
+            "github_mirror_url vector mismatch: {}",
             v.input
         );
     }

@@ -318,7 +318,10 @@ pub async fn prefetch_offline_bundle(
 
     let mut direct_jobs = collect_direct_deb_jobs(&resolved.native);
     direct_jobs.extend(collect_direct_rpm_jobs(&resolved.native));
-    let approx_total = (direct_jobs.len() + resolved.flatpak_ids.len()).max(1);
+    let approx_total = direct_jobs
+        .len()
+        .saturating_add(resolved.flatpak_ids.len().saturating_mul(4))
+        .max(1);
 
     let (staged_direct, direct_bytes) = stage_direct_packages(
         client,
@@ -469,11 +472,15 @@ mod tests {
         part0_len: u64,
         fallback_filez: Option<(&[u8; 32], u64, u64)>,
     ) -> Vec<u8> {
+        let meta_k = gv_str("ostree.endianness");
+        let meta_v = gv_variant(b"l", "y");
+        let meta_kv = gv_tuple(&[(&meta_k, FieldSpec::VAR_1), (&meta_v, FieldSpec::VAR_8)]);
+        let meta_arr = gv_var_array(&[meta_kv], 8);
         let p0 = gv_tuple(&[
-            (&1u32.to_be_bytes(), FieldSpec::U32),
+            (&0u32.to_le_bytes(), FieldSpec::U32),
             (part0_sha.as_slice(), FieldSpec::VAR_1),
-            (&part0_len.to_be_bytes(), FieldSpec::U64),
-            (&part0_len.to_be_bytes(), FieldSpec::U64),
+            (&part0_len.to_le_bytes(), FieldSpec::U64),
+            (&part0_len.to_le_bytes(), FieldSpec::U64),
             (b"ops", FieldSpec::VAR_1),
         ]);
         let parts_arr = gv_var_array(&[p0], 8);
@@ -481,15 +488,15 @@ mod tests {
             let fb = gv_tuple(&[
                 (&[1u8], FieldSpec::BYTE),
                 (fb_sha.as_slice(), FieldSpec::VAR_1),
-                (&csz.to_be_bytes(), FieldSpec::U64),
-                (&usz.to_be_bytes(), FieldSpec::U64),
+                (&csz.to_le_bytes(), FieldSpec::U64),
+                (&usz.to_le_bytes(), FieldSpec::U64),
             ]);
             gv_var_array(&[fb], 8)
         } else {
             Vec::new()
         };
         gv_tuple(&[
-            (&[], FieldSpec::VAR_8),
+            (&meta_arr, FieldSpec::VAR_8),
             (&0x6553_f100u64.to_be_bytes(), FieldSpec::U64),
             (&[], FieldSpec::VAR_1),
             (to_csum.as_slice(), FieldSpec::VAR_1),
@@ -1092,5 +1099,155 @@ version = 1.4
         .unwrap_err();
         assert!(bomb_err.to_string().contains("safety cap"), "{bomb_err}");
         assert!(!bomb_dest.exists());
+    }
+
+    #[tokio::test]
+    async fn flathub_summary_progress_uses_estimated_ref_total_without_overshoot() {
+        let raw_summary = build_synthetic_arch_summary(&[]);
+        let gz_summary = gzip_bytes(&raw_summary);
+        let raw_digest_bytes: [u8; 32] = Sha256::digest(&raw_summary).into();
+        let raw_sha_hex = hex::encode(raw_digest_bytes);
+        let summary_idx = build_summary_idx_for_x86_64(&raw_digest_bytes);
+
+        let routes: Vec<(String, Route)> = vec![
+            ("/flathub/summary.idx".into(), Route::ok(summary_idx)),
+            (
+                "/flathub/summary.idx.sig".into(),
+                Route::ok(b"FAKE_SIG".to_vec()),
+            ),
+            (
+                format!("/flathub/summaries/{raw_sha_hex}.gz"),
+                Route::ok(gz_summary),
+            ),
+        ];
+        let leaked: Vec<(&'static str, Route)> = routes
+            .into_iter()
+            .map(|(k, v)| (&*Box::leak(k.into_boxed_str()), v))
+            .collect();
+        let srv = MockServer::start(leaked).await;
+
+        let mut cat: RemoteCatalog =
+            serde_json::from_str(include_str!("../../../../catalog/catalog.v1.json")).unwrap();
+        cat.mirror_pools.get_mut("flathub").unwrap().mirrors = vec![gfl_schema::MirrorEntry {
+            id: "official".into(),
+            name: "Mock Flathub".into(),
+            regions: vec!["global".into()],
+            base_url: srv.url("/flathub"),
+            official: true,
+        }];
+        let distro = cat.distro("ubuntu-26.04-lts-desktop").unwrap().clone();
+        let intent = UserIntent {
+            schema_version: gfl_schema::SCHEMA_VERSION,
+            target: gfl_schema::TargetConfig {
+                distro_id: distro.id.clone(),
+                safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
+                include_live_entry: true,
+            },
+            identity: gfl_schema::IdentityConfig {
+                display_name: "Alex".into(),
+                username: "alex".into(),
+                password_sha512: gfl_schema::hash_password_sha512("correct-horse").unwrap(),
+                hostname: "alex-pc".into(),
+                auto_login: false,
+                ssh_authorized_keys: Vec::new(),
+                enable_ssh_server: false,
+            },
+            localization: gfl_schema::LocalizationConfig {
+                locale: "en_US.UTF-8".into(),
+                timezone: "UTC".into(),
+                keyboard_layout: "us".into(),
+                keyboard_variant: None,
+                region_profile: gfl_schema::RegionProfile::Global,
+            },
+            network: Default::default(),
+            mirrors: gfl_schema::MirrorSelection {
+                flathub: vec![srv.url("/flathub")],
+                ..Default::default()
+            },
+            experience: Default::default(),
+            software: gfl_schema::SoftwareSelection {
+                preset_ids: Vec::new(),
+                curated_ids: Vec::new(),
+                flatpak_ids: vec!["org.videolan.VLC".into()],
+            },
+            output: gfl_schema::OutputConfig {
+                bundle_offline_packages: true,
+                ..Default::default()
+            },
+        };
+        let flatpak_ids = vec!["org.videolan.VLC".to_string()];
+
+        // 1. With `direct_job_count == 0` and 1 Flatpak app -> `item_index == 0, item_total == 4`.
+        let tmp0 = tempfile::tempdir().unwrap();
+        let mut events0 = Vec::new();
+        let err0 = prefetch_flatpak_ostree_repo(
+            &reqwest::Client::new(),
+            &intent,
+            &cat,
+            &distro,
+            &flatpak_ids,
+            false,
+            0,
+            &tmp0.path().join("cache"),
+            &tmp0.path().join("stage"),
+            None,
+            &mut |ev| events0.push(ev),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err0.to_string().contains("not found in Flathub summary"),
+            "{err0}"
+        );
+        let summary_ev0 = events0
+            .iter()
+            .find_map(|ev| match ev {
+                OfflineCacheEvent::DownloadingAsset {
+                    label,
+                    item_index,
+                    item_total,
+                    ..
+                } if label.starts_with("Flathub summary") => Some((*item_index, *item_total)),
+                _ => None,
+            })
+            .expect("expected Flathub summary progress event");
+        assert_eq!(summary_ev0, (0, 4));
+
+        // 2. With `direct_job_count == 2` and 1 Flatpak app -> `item_index == 3, item_total == 6`
+        //    (not `3/3` which would prematurely hit 100% and stall).
+        let tmp2 = tempfile::tempdir().unwrap();
+        let mut events2 = Vec::new();
+        let err2 = prefetch_flatpak_ostree_repo(
+            &reqwest::Client::new(),
+            &intent,
+            &cat,
+            &distro,
+            &flatpak_ids,
+            false,
+            2,
+            &tmp2.path().join("cache"),
+            &tmp2.path().join("stage"),
+            None,
+            &mut |ev| events2.push(ev),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("not found in Flathub summary"),
+            "{err2}"
+        );
+        let summary_ev2 = events2
+            .iter()
+            .find_map(|ev| match ev {
+                OfflineCacheEvent::DownloadingAsset {
+                    label,
+                    item_index,
+                    item_total,
+                    ..
+                } if label.starts_with("Flathub summary") => Some((*item_index, *item_total)),
+                _ => None,
+            })
+            .expect("expected Flathub summary progress event");
+        assert_eq!(summary_ev2, (3, 6));
     }
 }

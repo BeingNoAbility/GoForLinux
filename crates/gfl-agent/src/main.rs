@@ -216,6 +216,8 @@ enum Commands {
     StagePayload {
         #[arg(long)]
         from_dir: Option<PathBuf>,
+        #[arg(long)]
+        ventoy_subdir: Option<String>,
         #[arg(long, default_value = "/target")]
         target: PathBuf,
         #[arg(long, default_value = "/cdrom")]
@@ -427,6 +429,7 @@ fn main() -> ExitCode {
         }
         Commands::StagePayload {
             from_dir,
+            ventoy_subdir,
             target,
             cdrom_dir,
             by_label,
@@ -435,6 +438,7 @@ fn main() -> ExitCode {
         } => {
             let opts = StagePayloadOptions {
                 from_dir,
+                ventoy_subdir,
                 target_root: target,
                 cdrom_dir,
                 by_label_dir: by_label,

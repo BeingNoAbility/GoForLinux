@@ -85,6 +85,27 @@ export const jaJP: Dictionary = {
     sshKeyOnlyBadge: "公開鍵認証のみに強化済",
     sshKeyInvalid:
       "有効な1行形式の OpenSSH 公開鍵を入力してください（ssh-ed25519 / ecdsa / ssh-rsa、最大16鍵、command= 不可）",
+    nonAsciiUsernameAlertTitle:
+      "Linux ログインユーザー名は自動的に `linuxuser` に設定されます",
+    nonAsciiUsernameAlertBody:
+      "日本語などの非ASCII表示名は Linux のログインIDに使用できません。ログイン画面ではユーザー名 `linuxuser` を入力するか、下のボタンから半角英数のユーザー名を設定してください。",
+    nonAsciiUsernameCustomizeBtn: "ユーザー名を変更",
+    useMirrorsToggle:
+      "地域ミラーサーバーを使用する（自動速度計測・ミラー最適化）",
+    useMirrorsDesc:
+      "オフにするとサードパーティミラーを使用せず、公式の ISO / APT / DNF / Flathub サーバーのみへ直接接続します。",
+    useMirrorsOffSummary: "公式アップストリームのみ使用（ミラー無効）",
+    useMirrorsOffNote:
+      "地域ミラーは無効です。ダウンロード、OSパッケージ更新、Flatpak はすべて公式サーバーから直接取得されます。",
+    githubMirrorTitle: "GitHub リリース用ミラー加速（任意・HTTPSのみ）",
+    githubMirrorDesc:
+      "GitHub への接続が遅い・不安定な環境で、Linux To Go イメージ（.raw.zst / .part00）やカタログ・チェックサムの取得を高速化します。",
+    githubMirrorPlaceholder: "https://gh-proxy.org",
+    githubMirrorDirectPreset: "GitHub 直結（デフォルト）",
+    githubMirrorInvalid:
+      "認証情報やクエリ文字列を含まない有効な HTTPS ミラープレフィックス URL を入力してください（例: https://gh-proxy.org）",
+    githubMirrorTrustBadge:
+      "ミラー経由でも Ed25519 Minisign 署名＋SHA-256 検証を厳格に維持",
     keyboardLayouts: {
       us: "英語 US (QWERTY)",
       gb: "英語 UK (QWERTY)",
@@ -151,10 +172,12 @@ export const jaJP: Dictionary = {
       togoSpeedTooSlow:
         "選択したUSBドライブが Linux To Go の 5.0 MB/s 4Kランダム書込基準を満たしていません",
       localToGoImageMissing:
-        "ローカルの Linux To Go イメージ (.raw.zst / .img.zst / .raw) を選択してください",
+        "ローカルの Linux To Go イメージ (.raw.zst / .part00 / .img.zst / .raw) を選択してください",
       localToGoImageInvalidExt:
-        "有効な .raw.zst、.img.zst、.raw、または .img イメージを選択してください",
+        "有効な .raw.zst、.raw.zst.part00、.img.zst、.raw、または .img イメージを選択してください",
     },
+    vmSeedModeNote:
+      "VM シード ISO は仮想マシン向けの軽量（約 1 MiB）無人設定 ISO（CIDATA / OEMDRV）を生成します。未改変の公式 Linux ISO と並べて第2光学ドライブとして接続してください。",
     armingSafeBadge: "安全保護モード",
     armingSafeSummary:
       "安全な事前設定インストール：アカウント、Wi-Fi、ミラー、ドライバ、アプリを自動設定し、ディスク選択画面でのみ停止して Windows 環境を保護します。",
@@ -275,8 +298,15 @@ export const jaJP: Dictionary = {
       imageDownload:
         "公式 .raw.zst システムイメージを自動取得して直接ストリーム書込",
       imageLocal:
-        "ローカルの .raw.zst / .img.zst / .raw イメージファイルを使用",
+        "ローカルの .raw.zst / .raw.zst.part00 分割ファイル / .img.zst / .raw イメージを使用（手動結合不要で直接書込）",
       browseImage: "イメージを選択...",
+      inspectImage: "イメージ検証",
+      inspectingImage: "検証中...",
+      multipartBadge: "分割パート・結合不要",
+      layoutValid: "GPT + UEFI ESP + Rootfs 正常",
+      githubMirrorLabel: "GitHub ダウンロード経路:",
+      githubMirrorDirect: "GitHub 直結",
+      configureGithubMirrorBtn: "ミラー設定",
       compressedBadge: "ダウンロード容量",
       expandedBadge: "初回起動時にSSD全容量へ自動拡張",
       capacityBlockedBadge: "< 32 GB 容量不足",
@@ -511,10 +541,13 @@ export const jaJP: Dictionary = {
       "Steam Proton で Windows ゲームを快適に動かすためのランタイムを一括準備します。",
     cjkFonts: "美しい日本語・中国語・韓国語フォント (Noto Sans / Serif CJK)",
     cjkFontsDesc: "文字化け（豆腐）や滲みを防ぎ、鮮明な東アジア文字表示を実現します。",
+    atomicPrebakedBadge: "Bazzite に標準内蔵",
     devToolchain:
       "開発ツールチェーン＆CLI (Git, C/C++, CMake, Python, ripgrep, JetBrains Mono)",
     devToolchainDesc:
       "必須コンパイラ、ターミナルツール、コーディング用等幅フォントを一括導入します。",
+    atomicDevToolchainDesc:
+      "Bazzite はイミュータブルOSのためコンパイラは Homebrew / Distrobox / ujust で導入します（中国地域・ミラー有効時の PyPI/Cargo/Go ミラー設定には引き続き反映されます）。",
     containerRuntimeLabel: "コンテナ実行環境（開発・演習向け）",
     containerRuntimes: {
       none: "なし — コンテナデーモンを導入しない",
@@ -913,6 +946,184 @@ export const jaJP: Dictionary = {
       webPreviewSubtitle:
         "機密情報を含まないレシピ JSON（パスワードや Wi-Fi キーは含まれません）。",
       webPreviewTabRecipe: "レシピ JSON",
+    },
+  },
+  guided: {
+    theme: {
+      groupLabel: "外観テーマ",
+      system: "システムに従う",
+      light: "ライト",
+      dark: "ダーク",
+      cycleLabel: "ライト/ダークテーマを切替",
+    },
+    modeSwitch: {
+      toExpert: "エキスパート",
+      toGuided: "ガイドモード",
+      toExpertTitle: "全機能ワークベンチへ切替（設定はすべて保持されます）",
+      toGuidedTitle: "質問形式ガイドへ戻る（設定はすべて保持されます）",
+    },
+    welcome: {
+      badge: "かんたん Linux セットアップ",
+      title: "もっと気軽に Linux をはじめよう",
+      subtitle:
+        "使いやすい進め方を選んでください。選択は保存され、右上からいつでも切り替えられます。",
+      guidedTag: "おすすめ",
+      guidedTitle: "かんたん質問ガイド",
+      guidedDesc:
+        "3〜4つのシンプルな質問に答えるだけで、最適な Linux・ドライバ・日本語入力・定番アプリを自動設定します。",
+      guidedBullets: [
+        "専門用語なし — 普段の使い道から選ぶだけ",
+        "グラフィックボードや日本語入力を自動で最適化",
+        "既存の Windows / macOS を勝手に消さない安全設計",
+      ],
+      guidedCta: "質問ガイドをはじめる",
+      expertTitle: "エキスパート・ワークベンチ",
+      expertDesc:
+        "5つの作成モード、ディストロ比較、SSH鍵、Docker/Podman、ミラー速度測定、設定ファイル検証をすべて直接操作できます。",
+      expertBullets: [
+        "全5モード対応（USB、Linux To Go、Ventoy、VMシード、仮想ディスク）",
+        "ミラー速度計測・GitHubミラー・ローカル分割イメージ検証",
+        "自動インストール設定と GRUB ソースの完全プレビュー",
+      ],
+      expertCta: "ワークベンチを開く",
+      footerNote: "どちらのモードも同じ設定を共有するため、途中で切り替えても入力内容は消えません。",
+      blockerWarningTitle: "この PC に関する重要なお知らせ",
+    },
+    shell: {
+      desktopSteps: ["使い方", "主な用途", "アプリ選択", "設定と作成"],
+      webSteps: ["主な用途", "アプリ選択", "レシピを持ち出す"],
+      stepProgressLabel: "ステップ",
+      importedBannerPrefix: "共有レシピを読み込みました:",
+      prevBtn: "戻る",
+      nextBtn: "次へ",
+    },
+    goalStep: {
+      title: "この Linux をどのように使いますか？",
+      subtitle: "目的に合う方法を選んでください。どちらを選んでも今の PC のデータは守られます。",
+      togoBadge: "内蔵ディスク無変更・リスクゼロ",
+      togoTitle: "外付け SSD に入れてどの PC でも起動",
+      togoDesc:
+        "完全な Linux 環境を外付けポータブル SSD に作成します。挿せば Linux が起動し、抜けば元の PC は一切変わりません。",
+      togoTip: "32 GB 以上の外付けポータブル SSD が必要です",
+      usbBadge: "インストール USB・保存先は手動確認",
+      usbTitle: "PC 本体にインストール（共存または入替）",
+      usbDesc:
+        "汎用の Linux インストール USB を作成します。再起動後、Windows とのデュアルブートや単独インストールを自分で確認して選べます。",
+      usbTip: "8 GB 以上の空き USB メモリがあれば OK",
+      advancedToggle: "Ventoy マルチブート・仮想マシン用・全自動消去が必要ですか？",
+      advancedSummary: "Ventoy、VM シード ISO、仮想ディスク、またはエキスパートモード",
+      advancedSwitchExpert: "エキスパートモードで高度なオプションを開く",
+    },
+    purposeStep: {
+      title: "この PC では主に何をしますか？",
+      subtitle:
+        "近い使い道を選ぶだけで、最適な Linux エディション・ドライバ・日本語環境を自動で整えます。",
+      cards: {
+        everyday: {
+          title: "普段使い・ネット・動画・学習",
+          badge: "安心・定番",
+          desc: "ブラウジング、書類作成、動画視聴、古い PC の再生まで安定して使える定番構成です。",
+        },
+        gaming: {
+          title: "PC ゲーム（Steam / 大作 / コントローラ）",
+          badge: "即プレイ対応",
+          desc: "Steam・コントローラ・GPU ドライバが最初から整っており、ログインしてすぐ遊べます。",
+        },
+        dev: {
+          title: "プログラミング・学習・快適なデスクトップ",
+          badge: "モダン＆高速",
+          desc: "Windows 風の下部タスクバーと最新の開発ツールを最初から快適に利用できます。",
+        },
+        custom: {
+          title: "自分で Linux システムを選びたい",
+          badge: "自由に選択",
+          desc: "対応する4つの Linux エディションから自由に比較・選択できます。",
+        },
+      },
+      recommendationTitle: "あなたにおすすめの構成:",
+      reasons: {
+        everydayDefault: "ハードウェア互換性と安定性が最も高く、初めての Linux に最適です。",
+        gamingNvidia: "NVIDIA GPU を検出しました — NVIDIA ドライバ内蔵のゲーム向け版を自動選択しました。",
+        gamingAmdIntel: "Steam・Proton・AMD/Intel ドライバが事前統合されており、初回起動からすぐ遊べます。",
+        devDefault: "馴染みやすい Windows 風デスクトップに最新パッケージと開発ツールを備えています。",
+        devNvidiaSecureBoot:
+          "NVIDIA GPU とセキュアブート有効を検出したため、セキュアブートのまま動く Ubuntu を優先選択しました。",
+        customChoice: "手動で選択した Linux エディションとデスクトップ設定を使用します。",
+      },
+      summaryTaskbarBottom: "馴染みのある下部タスクバー",
+      summaryTaskbarSide: "標準のサイドドック",
+      summaryDriversCodecs: "GPU ドライバ＆動画コーデック自動設定",
+      summaryImePrefix: "入力方式:",
+      tuneToggleOpen: "OS やデスクトップ設定を微調整",
+      tuneToggleClose: "微調整を閉じる",
+      chooseDistroLabel: "Linux エディションを変更",
+      desktopStyleLabel: "タスクバーの配置",
+      desktopStyleBottom: "下部タスクバー（Windows 風）",
+      desktopStyleDefault: "ディストロ標準レイアウト",
+      webRegionTitle: "お住まいの地域",
+      webRegionHint: "地域に合う定番アプリ・日本語入力・高速ミラーを自動で合わせます。",
+    },
+    appsStep: {
+      title: "これらの定番アプリも一緒に入れますか？",
+      subtitle:
+        "選んだ用途に合う定番アプリを先にチェックしています。タップで自由に追加・解除できます。",
+      selectedPrefix: "選択中",
+      selectedUnit: "個",
+      noneSelected: "未選択（最小構成）",
+      clearBtn: "すべて解除",
+      searchPlaceholder: "アプリ検索（例: Chrome, VLC, VS Code）…",
+      includedBadge: "標準内蔵",
+      offlineTitle: "アプリを起動ドライブに事前保存（32 GB 以上におすすめ）",
+      offlineDesc:
+        "作成時にアプリをドライブ内へ保存しておくため、初回起動後にダウンロードを待たずすぐ使えます。",
+    },
+    setupStep: {
+      title: "アカウント設定とドライブ選択",
+      subtitle: "あと少しです！ログイン情報と書き込むドライブを選んで内容を確認しましょう。",
+      accountTitle: "1. ログインアカウント",
+      accountHint: "新しい Linux のサインインに使います。パスワードはこの PC 内のみで処理されます。",
+      passwordHint: "ログインやシステム変更の確認に使います（4文字以上）",
+      nonAsciiNoticePrefix: "ログイン用ユーザー名は自動的に次になります:",
+      nonAsciiCustomizeLink: "半角英数字で変更する",
+      autoLoginLabel: "電源を入れたら自動でデスクトップへ入る",
+      wifiTitle: "2. Wi-Fi 自動接続（任意）",
+      wifiSubtitle: "初回起動時から自動で Wi-Fi に接続できるようにします。",
+      wifiSyncBtn: "この PC の Wi-Fi をワンクリック取得",
+      wifiSyncedBadge: "接続予定の Wi-Fi:",
+      wifiManualToggle: "Wi-Fi 名とパスワードを手動入力",
+      regionSummaryTitle: "3. 地域・ダウンロード経路・ローカルイメージ",
+      regionEditBtn: "変更",
+      regionDoneBtn: "閉じる",
+      regionMirrorsOn: "高速ミラー自動最適化 ON",
+      regionMirrorsOff: "公式サーバーのみ",
+      regionLocalImageTag: "ローカルイメージ",
+      regionGithubMirrorTag: "GitHub 高速化 ON",
+      driveTitle: "4. 作成先のドライブを選択",
+      confirmTitle: "作成前の最終確認",
+      confirmRowGoal: "作成内容",
+      confirmRowSystem: "OS とアプリ",
+      confirmRowAccount: "ログイン名",
+      confirmRowTarget: "消去されるドライブ",
+      confirmNotSet: "未設定",
+      confirmAutoLogin: "自動ログイン",
+      confirmPasswordLogin: "起動時にパスワード入力",
+      confirmSafeBanner:
+        "安心設計: 上記で選んだ外付けドライブのみに書き込みます。PC 内蔵ディスクや既存の Windows / macOS は変更しません。",
+      confirmWipeWarning:
+        "現在「内蔵ディスク全消去」起動項目が有効です。安全な試用や共存の場合は安全モードへ戻してください。",
+      confirmDisarmBtn: "安全モードに戻す",
+      missingCtaPrefix: "あと少し — 先に完了してください:",
+      stages: ["設定を準備", "取得と検証", "ドライブ書込", "完了確認"],
+      githubQuickFixTitle:
+        "GitHub からの取得がタイムアウトしました。ワンクリックで高速ミラーを設定して再試行できます:",
+      githubQuickFixHint: "ミラー経由でも電子署名と SHA-256 検証は厳格に維持されます。",
+      githubQuickFixBtn: "使用する:",
+      githubCustomBtn: "ミラー設定を開く",
+      doneTitle: "作成完了！Linux 起動ドライブの準備ができました",
+      doneSubtitle: "下の 3 ステップに沿って再起動すれば、新しい Linux をすぐ体験できます。",
+      webHandoffTitle: "Linux レシピが完成しました！",
+      webHandoffSubtitle:
+        "リンクをコピーするか QR コードで PC へ送り、デスクトップ版でそのまま作成できます（パスワード等の秘密情報は一切含まれません）。",
     },
   },
 };

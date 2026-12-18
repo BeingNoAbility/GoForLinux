@@ -284,9 +284,319 @@ fn build_gpt_header_sector(
     h
 }
 
-/// Stream-flash a `.raw.zst` (or uncompressed `.raw`) Golden Portable Linux GPT image from
-/// `image_path` onto `dev`, relocate Backup GPT, expand `GFLROOT`, and append `GFLSEED` (+
-/// optional `GFLCACHE`).
+/// Resolved local Linux To Go image input: either a single `.raw.zst`/`.raw`/`.img` file or a
+/// contiguous multi-part sequence (`.raw.zst.part00`, `.part01`, ...) streamed directly without
+/// creating a merged temporary copy on disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalToGoSource {
+    Single {
+        path: PathBuf,
+        total_bytes: u64,
+    },
+    MultiPart {
+        base_name: String,
+        parts: Vec<PathBuf>,
+        total_bytes: u64,
+    },
+}
+
+impl LocalToGoSource {
+    pub fn paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Single { path, .. } => std::slice::from_ref(path),
+            Self::MultiPart { parts, .. } => parts,
+        }
+    }
+
+    pub fn part_count(&self) -> usize {
+        self.paths().len()
+    }
+
+    pub fn is_multipart(&self) -> bool {
+        matches!(self, Self::MultiPart { .. })
+    }
+
+    pub fn primary_path(&self) -> &Path {
+        &self.paths()[0]
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        match self {
+            Self::Single { total_bytes, .. } | Self::MultiPart { total_bytes, .. } => *total_bytes,
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Single { path, .. } => path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+            Self::MultiPart { base_name, .. } => base_name.clone(),
+        }
+    }
+}
+
+/// Inspect a filename for a numeric split-part suffix `<base>.part<digits>` (e.g.
+/// `gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00`), returning `(base_name, index, digit_width)`.
+///
+/// Deliberately ignores `.part` (no digits, an incomplete download temp file).
+fn split_numeric_part_filename(name: &str) -> Option<(&str, usize, usize)> {
+    let (base, digits) = name.rsplit_once(".part")?;
+    if base.is_empty() || digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let idx = digits.parse::<usize>().ok()?;
+    Some((base, idx, digits.len()))
+}
+
+/// Resolve a user-selected Linux To Go image path into either a single regular file or a validated,
+/// contiguous multi-part `.part00..partNN` sequence in the same directory.
+///
+/// Fail-closed invariants:
+/// - Every file is verified as a regular non-symlink file via `open_regular_file_nofollow`.
+/// - Multi-part sequences MUST start at index `0`, contain at least 2 parts, have zero gaps
+///   (e.g. `part00` + `part02` missing `part01` errors immediately naming the missing file), and
+///   have no duplicate numeric indices.
+pub fn resolve_local_togo_parts(path: &Path) -> Result<LocalToGoSource, UsbError> {
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        UsbError::Layout(format!("invalid Linux To Go path `{}`", path.display()))
+    })?;
+
+    let Some((base_name, _selected_idx, width)) = split_numeric_part_filename(file_name) else {
+        let (_, meta) = open_regular_file_nofollow(path)?;
+        return Ok(LocalToGoSource::Single {
+            path: path.to_path_buf(),
+            total_bytes: meta.len(),
+        });
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = format!("{base_name}.part");
+    let mut by_index: std::collections::BTreeMap<usize, PathBuf> =
+        std::collections::BTreeMap::new();
+    let rd = std::fs::read_dir(parent).map_err(|e| {
+        UsbError::Io(io::Error::new(
+            e.kind(),
+            format!(
+                "cannot read directory `{}` for split To-Go parts: {e}",
+                parent.display()
+            ),
+        ))
+    })?;
+    for entry in rd {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(digits) = name_str.strip_prefix(&prefix)
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+            && let Ok(idx) = digits.parse::<usize>()
+            && by_index.insert(idx, entry.path()).is_some()
+        {
+            return Err(UsbError::Layout(format!(
+                "ambiguous duplicate split part index {idx} for `{base_name}` in `{}`",
+                parent.display()
+            )));
+        }
+    }
+
+    const MAX_SPLIT_PARTS: usize = 256;
+    if by_index.is_empty() {
+        return Err(UsbError::Layout(format!(
+            "no split parts found for `{base_name}` in `{}`",
+            parent.display()
+        )));
+    }
+    let max_idx = *by_index.keys().next_back().unwrap();
+    if max_idx >= MAX_SPLIT_PARTS {
+        return Err(UsbError::Layout(format!(
+            "split part index {max_idx} for `{base_name}` exceeds maximum supported {MAX_SPLIT_PARTS} parts"
+        )));
+    }
+    let mut parts = Vec::with_capacity(by_index.len());
+    let mut total_bytes = 0u64;
+    for expected in 0..=max_idx {
+        let Some(part_path) = by_index.remove(&expected) else {
+            let missing_name = format!("{base_name}.part{expected:0width$}");
+            return Err(UsbError::Layout(format!(
+                "missing split part `{missing_name}` (found parts 0..={max_idx} in `{}`; place all contiguous `.partNN` files in the same folder)",
+                parent.display()
+            )));
+        };
+        let (_, meta) = open_regular_file_nofollow(&part_path)?;
+        if meta.len() == 0 {
+            return Err(UsbError::Layout(format!(
+                "split part `{}` is empty (0 bytes)",
+                part_path.display()
+            )));
+        }
+        total_bytes = total_bytes
+            .checked_add(meta.len())
+            .ok_or_else(|| UsbError::Layout("split Linux To Go total size overflow".into()))?;
+        parts.push(part_path);
+    }
+
+    if parts.len() < 2 {
+        let next_name = format!("{base_name}.part{:0width$}", 1);
+        return Err(UsbError::Layout(format!(
+            "incomplete split Linux To Go image: only `{file_name}` was found (missing `{next_name}` in `{}`)",
+            parent.display()
+        )));
+    }
+
+    Ok(LocalToGoSource::MultiPart {
+        base_name: base_name.to_string(),
+        parts,
+        total_bytes,
+    })
+}
+
+/// Zero-copy sequential & seekable reader over one or more ordered regular files (e.g.
+/// `.raw.zst.part00`, `.part01`, `.part02`), presenting them as a single contiguous byte stream
+/// without writing a merged copy to disk.
+pub struct MultiPartFileReader {
+    files: Vec<(std::fs::File, u64)>,
+    current_idx: usize,
+    current_offset: u64,
+    global_pos: u64,
+    total_len: u64,
+}
+
+impl MultiPartFileReader {
+    pub fn open_source(source: &LocalToGoSource) -> Result<Self, UsbError> {
+        let mut open_files = Vec::with_capacity(source.part_count());
+        for p in source.paths() {
+            let (f, _) = open_regular_file_nofollow(p)?;
+            open_files.push(f);
+        }
+        Self::from_open_files(open_files).map_err(UsbError::Io)
+    }
+
+    pub fn from_open_files(files: Vec<std::fs::File>) -> io::Result<Self> {
+        let mut entries = Vec::with_capacity(files.len());
+        let mut total_len = 0u64;
+        for mut f in files {
+            let len = f.metadata()?.len();
+            f.seek(SeekFrom::Start(0))?;
+            total_len = total_len.checked_add(len).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "multi-part file length overflow",
+                )
+            })?;
+            entries.push((f, len));
+        }
+        Ok(Self {
+            files: entries,
+            current_idx: 0,
+            current_offset: 0,
+            global_pos: 0,
+            total_len,
+        })
+    }
+
+    pub fn total_len(&self) -> u64 {
+        self.total_len
+    }
+}
+
+impl Read for MultiPartFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.current_idx < self.files.len() {
+            let (ref mut file, len) = self.files[self.current_idx];
+            if self.current_offset >= len {
+                self.current_idx += 1;
+                self.current_offset = 0;
+                if let Some((next_f, _)) = self.files.get_mut(self.current_idx) {
+                    next_f.seek(SeekFrom::Start(0))?;
+                }
+                continue;
+            }
+            let remaining = (len - self.current_offset) as usize;
+            let want = buf.len().min(remaining);
+            let n = file.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "split part file was truncated during read",
+                ));
+            }
+            self.current_offset += n as u64;
+            self.global_pos += n as u64;
+            return Ok(n);
+        }
+        Ok(0)
+    }
+}
+
+impl Seek for MultiPartFileReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let target: i128 = match pos {
+            SeekFrom::Start(o) => o as i128,
+            SeekFrom::End(o) => self.total_len as i128 + o as i128,
+            SeekFrom::Current(o) => self.global_pos as i128 + o as i128,
+        };
+        if target < 0 || target > self.total_len as i128 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek outside multi-part stream bounds",
+            ));
+        }
+        let target_u64 = target as u64;
+        let mut rem = target_u64;
+        let mut idx = 0usize;
+        while idx < self.files.len() && rem >= self.files[idx].1 {
+            if self.files[idx].1 == 0 {
+                idx += 1;
+                continue;
+            }
+            rem -= self.files[idx].1;
+            idx += 1;
+        }
+        self.current_idx = idx;
+        self.current_offset = rem;
+        self.global_pos = target_u64;
+        if let Some((f, _)) = self.files.get_mut(idx) {
+            f.seek(SeekFrom::Start(rem))?;
+        }
+        Ok(self.global_pos)
+    }
+}
+
+/// Compute the streaming SHA-256 of a local single-file or multi-part `.part00..partNN` Linux To
+/// Go image without creating any merged temporary copy.
+pub fn sha256_local_togo_source(
+    image_path: &Path,
+    cancel_flag: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<(LocalToGoSource, String), UsbError> {
+    let source = resolve_local_togo_parts(image_path)?;
+    let mut reader = MultiPartFileReader::open_source(&source)?;
+    let total = reader.total_len();
+    let label = format!("Verifying {}", source.display_name());
+    let sha = crate::sha256_reader_with_progress_cancellable(
+        &mut reader,
+        total,
+        &label,
+        cancel_flag,
+        progress,
+    )?;
+    Ok((source, sha))
+}
+
+/// Stream-flash a `.raw.zst` (or uncompressed `.raw`, including contiguous `.part00..partNN` split
+/// releases) Golden Portable Linux GPT image from `image_path` onto `dev`, relocate Backup GPT,
+/// expand `GFLROOT`, and append `GFLSEED` (+ optional `GFLCACHE`).
 #[allow(clippy::too_many_arguments)]
 pub fn write_linux_togo_device<D: Read + Write + Seek>(
     dev: D,
@@ -298,13 +608,14 @@ pub fn write_linux_togo_device<D: Read + Write + Seek>(
     cancel_flag: Option<&AtomicBool>,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<LinuxToGoWriteReport, UsbError> {
-    let (file, _) = open_regular_file_nofollow(image_path)?;
-    let source_len = file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+    let source = resolve_local_togo_parts(image_path)?;
+    let reader = MultiPartFileReader::open_source(&source)?;
+    let source_len = reader.total_len();
     write_linux_togo_from_reader(
         dev,
         target_disk_bytes,
         sector_align,
-        file,
+        reader,
         source_len,
         seed_files,
         options,
@@ -1096,17 +1407,35 @@ fn verify_esp_has_removable_bootx64<T: fatfs::ReadWriteSeek>(esp_slice: T) -> Re
     Ok(())
 }
 
-/// Non-destructive pre-flight check for a local `.raw.zst` or `.raw` `Linux To Go` image **before**
-/// opening or wiping the target USB SSD:
-/// 1. Validates `seed_files`, `offline_cache_dir`, and target SSD capacity headroom (`GFLROOT` +
-///    `GFLSEED` + `GFLCACHE`).
-/// 2. Verifies `expected_compressed_sha256` across the archive file when provided (closing TOCTOU
-///    between unprivileged download and elevated helper execution).
-/// 3. Decompresses/reads the leading GPT + EFI System Partition (`LBA 0..=esp_last_lba`) in memory
-///    using [`SparseRangeCapture`] and verifies Protective MBR, Primary GPT CRC-32s, `2..=4`
-///    partitions, and `/EFI/BOOT/BOOTX64.EFI` presence.
+/// Non-destructive pre-flight check for a local `.raw.zst` or `.raw` (or contiguous
+/// `.part00..partNN` split) `Linux To Go` image **before** opening or wiping the target USB SSD.
 pub fn preflight_linux_togo_image(
     image_path: &Path,
+    seed_files: &[OverlayFile],
+    options: &ToGoWriteOptions,
+    target_disk_bytes: Option<u64>,
+    cancel_flag: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<ToGoPreflightReport, UsbError> {
+    let source = resolve_local_togo_parts(image_path)?;
+    let mut reader = MultiPartFileReader::open_source(&source)?;
+    let total_len = reader.total_len();
+    preflight_linux_togo_from_reader(
+        &mut reader,
+        total_len,
+        seed_files,
+        options,
+        target_disk_bytes,
+        cancel_flag,
+        progress,
+    )
+}
+
+/// Reader-backed variant of [`preflight_linux_togo_image`] allowing elevated helpers to pass
+/// pre-locked file descriptors (e.g. [`MultiPartFileReader::from_open_files`]) with zero TOCTOU.
+pub fn preflight_linux_togo_from_reader<R: Read + Seek>(
+    file: &mut R,
+    file_len: u64,
     seed_files: &[OverlayFile],
     options: &ToGoWriteOptions,
     target_disk_bytes: Option<u64>,
@@ -1173,8 +1502,7 @@ pub fn preflight_linux_togo_image(
         None
     };
 
-    let (mut file, meta) = open_regular_file_nofollow(image_path)?;
-    let file_len = meta.len();
+    file.seek(SeekFrom::Start(0))?;
     if file_len < 4 {
         return Err(UsbError::Layout(
             "Linux To Go source image is truncated (< 4 bytes)".into(),
@@ -1243,7 +1571,7 @@ pub fn preflight_linux_togo_image(
         }
         let esp_off = parsed.esp_first_lba * LBA;
         let esp_len = (parsed.esp_last_lba - parsed.esp_first_lba + 1) * LBA;
-        verify_esp_has_removable_bootx64(ReadOnlyFatSlice::new(&mut file, esp_off, esp_len))?;
+        verify_esp_has_removable_bootx64(ReadOnlyFatSlice::new(&mut *file, esp_off, esp_len))?;
 
         if let Some(ref exp_r) = options.expected_raw_sha256 {
             file.seek(SeekFrom::Start(0))?;
@@ -1526,6 +1854,111 @@ pub fn verify_linux_togo_device<T: Read + Seek>(
     }
 
     Ok(parts)
+}
+
+/// Read-only verification summary for a standalone `Linux To Go` SSD or `.img` file (works both
+/// pre-first-boot while `GFLSEED` exists and post-first-boot after `GFLSEED` was wiped/deleted).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToGoVerifyReport {
+    pub distro_id: String,
+    pub partition_count: usize,
+    pub has_gflseed: bool,
+    pub has_offline_cache: bool,
+    pub verified_seed_files_count: usize,
+}
+
+/// Standalone read-only verification of a `Linux To Go` portable SSD or virtual `.img`:
+/// validates Primary & Backup GPT CRC-32s, removable `/EFI/BOOT/BOOTX64.EFI`, `GFLROOT` partition
+/// presence, plus `GFLSEED` (if still unbooted) and `GFLCACHE` (if present) FAT32 sanity.
+pub fn verify_linux_togo_standalone<T: Read + Seek>(
+    device: &mut T,
+    device_len: u64,
+    sector_align: usize,
+) -> Result<ToGoVerifyReport, UsbError> {
+    let usable_len = (device_len / LBA) * LBA;
+    let mut reader = AlignedReadDevice::with_align(device, usable_len, sector_align)?;
+    let parts = gpt::verify_gpt(&mut reader, usable_len)
+        .map_err(|e| UsbError::Layout(format!("Linux To Go GPT verification failed: {e}")))?;
+
+    let esp_guid = gpt::guid_bytes(gpt::EFI_SYSTEM);
+    let esp_part = parts
+        .iter()
+        .find(|p| p.type_guid == esp_guid)
+        .ok_or_else(|| {
+            UsbError::Layout("Linux To Go GPT is missing EFI System Partition".into())
+        })?;
+    let has_togo_marker = parts.iter().any(|p| {
+        p.name.eq_ignore_ascii_case(TOGO_ROOT_LABEL)
+            || p.name.eq_ignore_ascii_case(TOGO_SEED_LABEL)
+            || p.name.eq_ignore_ascii_case("GFLTOGOEFI")
+    });
+    if !has_togo_marker {
+        return Err(UsbError::Layout(
+            "GPT volume does not carry Linux To Go partition markers (`GFLROOT` / `GFLSEED` / `GFLTOGOEFI`)"
+                .into(),
+        ));
+    }
+
+    verify_esp_has_removable_bootx64(ReadOnlyFatSlice::new(
+        &mut reader,
+        esp_part.byte_offset(),
+        esp_part.byte_len(),
+    ))?;
+
+    let mut distro_id = "linux-togo".to_string();
+    let mut verified_seed_files_count = 0usize;
+    let has_gflseed = if let Some(seed_part) = parts
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(TOGO_SEED_LABEL))
+    {
+        let seed_fs = fatfs::FileSystem::new(
+            ReadOnlyFatSlice::new(&mut reader, seed_part.byte_offset(), seed_part.byte_len()),
+            fatfs::FsOptions::new(),
+        )
+        .map_err(|e| UsbError::Layout(format!("`{TOGO_SEED_LABEL}` FAT32 mount failed: {e}")))?;
+        sanity_walk_fat_root(&seed_fs)?;
+        if let Ok(mut fh) = seed_fs.root_dir().open_file("gfl/togo/plan-meta.json") {
+            let mut raw = String::new();
+            if fh.read_to_string(&mut raw).is_ok()
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                && let Some(d) = val.get("distro_id").and_then(|v| v.as_str())
+            {
+                distro_id = d.to_string();
+                verified_seed_files_count += 1;
+            }
+        }
+        if seed_fs.root_dir().open_file("gfl/togo/gfl-agent").is_ok() {
+            verified_seed_files_count += 1;
+        }
+        true
+    } else {
+        false
+    };
+
+    let has_offline_cache = if let Some(cache_part) = parts
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(OFFLINE_CACHE_LABEL))
+    {
+        let cache_fs = fatfs::FileSystem::new(
+            ReadOnlyFatSlice::new(&mut reader, cache_part.byte_offset(), cache_part.byte_len()),
+            fatfs::FsOptions::new(),
+        )
+        .map_err(|e| {
+            UsbError::Layout(format!("`{OFFLINE_CACHE_LABEL}` FAT32 mount failed: {e}"))
+        })?;
+        sanity_walk_fat_root(&cache_fs)?;
+        true
+    } else {
+        false
+    };
+
+    Ok(ToGoVerifyReport {
+        distro_id,
+        partition_count: parts.len(),
+        has_gflseed,
+        has_offline_cache,
+        verified_seed_files_count,
+    })
 }
 
 #[cfg(test)]
@@ -2157,5 +2590,154 @@ mod tests {
             .unwrap();
         assert_eq!(got_boot, stock_cfg);
         assert_eq!(got_fed, stock_cfg);
+    }
+
+    #[test]
+    fn resolve_local_togo_parts_handles_contiguous_split_gaps_and_lonely_part00() {
+        let tmp = tempfile::tempdir().unwrap();
+        let single = tmp.path().join("bazzite.raw.zst");
+        std::fs::write(&single, b"single-payload").unwrap();
+        assert_eq!(
+            resolve_local_togo_parts(&single).unwrap(),
+            LocalToGoSource::Single {
+                path: single.clone(),
+                total_bytes: 14,
+            }
+        );
+
+        let p0 = tmp.path().join("gfl-togo-bazzite.raw.zst.part00");
+        let p1 = tmp.path().join("gfl-togo-bazzite.raw.zst.part01");
+        let p2 = tmp.path().join("gfl-togo-bazzite.raw.zst.part02");
+
+        // Lonely `.part00` must fail-closed (never flash truncated chunk 0!).
+        std::fs::write(&p0, b"chunk-0").unwrap();
+        let lonely_err = resolve_local_togo_parts(&p0).unwrap_err();
+        assert!(
+            lonely_err.to_string().contains("part01"),
+            "expected lonely part00 error mentioning part01, got: {lonely_err}"
+        );
+
+        // Gap (`part00` + `part02`, missing `part01`) must fail-closed naming exact missing file!
+        std::fs::write(&p2, b"chunk-2").unwrap();
+        let gap_err = resolve_local_togo_parts(&p0).unwrap_err();
+        assert!(
+            gap_err
+                .to_string()
+                .contains("gfl-togo-bazzite.raw.zst.part01"),
+            "expected gap error naming exact missing part01, got: {gap_err}"
+        );
+
+        // Contiguous `part00..part02` resolves identically whether user picked `part00` or `part01`.
+        std::fs::write(&p1, b"chunk-1").unwrap();
+        let from_p0 = resolve_local_togo_parts(&p0).unwrap();
+        let from_p1 = resolve_local_togo_parts(&p1).unwrap();
+        assert_eq!(from_p0, from_p1);
+        match from_p0 {
+            LocalToGoSource::MultiPart {
+                base_name,
+                parts,
+                total_bytes,
+            } => {
+                assert_eq!(base_name, "gfl-togo-bazzite.raw.zst");
+                assert_eq!(parts, vec![p0, p1, p2]);
+                assert_eq!(total_bytes, 21);
+            }
+            other => panic!("expected MultiPart, got {other:?}"),
+        }
+
+        // Huge bogus part index must fail closed cleanly (never OOM-panic via Vec::with_capacity).
+        let huge = tmp.path().join("bogus.raw.zst.part9999999999");
+        std::fs::write(&huge, b"x").unwrap();
+        let huge_err = resolve_local_togo_parts(&huge).unwrap_err().to_string();
+        assert!(
+            huge_err.contains("exceeds maximum"),
+            "expected bounded part index error, got: {huge_err}"
+        );
+    }
+
+    #[test]
+    fn multipart_reader_streams_preflights_flashes_and_verifies_standalone_togo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_raw = build_synthetic_base_raw_image();
+        let zst_bytes = encode_multiframe_zst_with_skippable(&base_raw);
+        let expected_zst_sha = hex::encode(Sha256::digest(&zst_bytes));
+
+        // Split `.raw.zst` into 3 uneven chunks across arbitrary byte boundaries.
+        let cut1 = zst_bytes.len() / 3;
+        let cut2 = (zst_bytes.len() * 2) / 3 + 7;
+        let p0 = tmp.path().join("gfl-togo-bazzite.raw.zst.part00");
+        let p1 = tmp.path().join("gfl-togo-bazzite.raw.zst.part01");
+        let p2 = tmp.path().join("gfl-togo-bazzite.raw.zst.part02");
+        std::fs::write(&p0, &zst_bytes[..cut1]).unwrap();
+        std::fs::write(&p1, &zst_bytes[cut1..cut2]).unwrap();
+        std::fs::write(&p2, &zst_bytes[cut2..]).unwrap();
+
+        // 1. MultiPartFileReader Read + Seek across boundaries matches concatenated bytes.
+        let source = resolve_local_togo_parts(&p1).unwrap();
+        let mut mp = MultiPartFileReader::open_source(&source).unwrap();
+        assert_eq!(mp.total_len(), zst_bytes.len() as u64);
+        mp.seek(SeekFrom::Start((cut1 - 5) as u64)).unwrap();
+        let mut cross = [0u8; 16];
+        mp.read_exact(&mut cross).unwrap();
+        assert_eq!(&cross, &zst_bytes[cut1 - 5..cut1 + 11]);
+        mp.seek(SeekFrom::End(-12)).unwrap();
+        let mut tail = [0u8; 12];
+        mp.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, &zst_bytes[zst_bytes.len() - 12..]);
+
+        // 2. sha256_local_togo_source matches full archive SHA-256 without merging.
+        let (got_src, got_sha) = sha256_local_togo_source(&p1, None, &mut |_| {}).unwrap();
+        assert_eq!(got_sha, expected_zst_sha);
+        assert_eq!(got_src.total_bytes(), zst_bytes.len() as u64);
+
+        // 3. Preflight + direct-flash directly from `.part00` with zero temporary merged file.
+        let seeds = vec![
+            OverlayFile::text(
+                "gfl/togo/plan-meta.json",
+                "{\"distro_id\":\"bazzite-kde\"}\n",
+            ),
+            OverlayFile::binary("gfl/togo/gfl-agent", b"\x7fELF_FAKE_AGENT".to_vec()),
+        ];
+        let opts = ToGoWriteOptions {
+            min_target_bytes: 256 * MIB,
+            expected_compressed_sha256: Some(expected_zst_sha),
+            ..ToGoWriteOptions::default()
+        };
+        let ssd_bytes = 512 * MIB;
+        let pre =
+            preflight_linux_togo_image(&p0, &seeds, &opts, Some(ssd_bytes), None, &mut |_| {})
+                .expect("multipart preflight must succeed");
+        assert!(pre.is_zstd);
+        assert_eq!(pre.base_partition_count, 2);
+
+        let mut ssd = SparseMemDisk::new(ssd_bytes);
+        write_linux_togo_device(
+            &mut ssd,
+            ssd_bytes,
+            4096,
+            &p0,
+            &seeds,
+            opts,
+            None,
+            &mut |_| {},
+        )
+        .expect("multipart direct flash must succeed");
+
+        // 4. Standalone read-only verifier recognizes pre-first-boot To-Go volume with GFLSEED.
+        let rep = verify_linux_togo_standalone(&mut ssd, ssd_bytes, 4096)
+            .expect("standalone To-Go verification must pass");
+        assert_eq!(rep.distro_id, "bazzite-kde");
+        assert_eq!(rep.partition_count, 3);
+        assert!(rep.has_gflseed);
+        assert!(!rep.has_offline_cache);
+        assert_eq!(rep.verified_seed_files_count, 2);
+
+        // 5. Simulate post-first-boot disk (only ESP + GFLROOT, GFLSEED removed): still verifies!
+        let mut post_boot = io::Cursor::new(base_raw);
+        let post_len = post_boot.get_ref().len() as u64;
+        let post_rep = verify_linux_togo_standalone(&mut post_boot, post_len, 512)
+            .expect("post-first-boot To-Go disk without GFLSEED must still pass");
+        assert_eq!(post_rep.partition_count, 2);
+        assert!(!post_rep.has_gflseed);
     }
 }

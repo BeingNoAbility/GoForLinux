@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gfl_catalog::{CatalogStore, DEFAULT_CATALOG_URL, bundled_catalog};
 use gfl_engine::default_catalog_cache_dir;
 use gfl_mirror::build_client;
-use gfl_schema::{ContainerRuntime, RegionProfile};
+use gfl_schema::{ContainerRuntime, RegionProfile, is_valid_github_mirror_url};
 
 use crate::commands::CliError;
 
@@ -63,6 +63,12 @@ struct Cli {
     /// instead of using the offline bundled catalog.
     #[arg(long, global = true)]
     refresh_catalog: bool,
+
+    /// Optional HTTPS GitHub mirror/accelerator prefix (e.g. `https://gh-proxy.org`) for
+    /// GitHub Releases / Pages fetches (or via `GFL_GITHUB_MIRROR` env var; Ed25519 Minisign &
+    /// SHA-256 verification stay strictly enforced).
+    #[arg(long, global = true)]
+    github_mirror: Option<String>,
 
     #[command(subcommand)]
     cmd: Command,
@@ -174,6 +180,9 @@ enum Command {
         timezone: String,
         #[arg(long, default_value_t = 2500)]
         timeout_ms: u64,
+        /// Probe ONLY official upstream endpoints (skip third-party regional mirrors).
+        #[arg(long)]
+        no_mirrors: bool,
         #[arg(long)]
         json: bool,
     },
@@ -222,6 +231,9 @@ enum Command {
         timezone: Option<String>,
         #[arg(long)]
         keyboard: Option<String>,
+        /// Use ONLY official upstream package/Flathub/ISO sources (disable third-party mirrors).
+        #[arg(long)]
+        no_mirrors: bool,
         #[arg(long)]
         out: PathBuf,
     },
@@ -271,12 +283,21 @@ enum Command {
         out: PathBuf,
         #[arg(long)]
         image_path: Option<String>,
+        /// Copy the distro ISO (from `--iso` or auto-downloaded verified official ISO) onto the Ventoy drive.
+        #[arg(long)]
+        copy_iso: bool,
+        /// Optional local ISO path used with `--copy-iso`.
+        #[arg(long)]
+        iso: Option<PathBuf>,
         #[arg(long)]
         replace_templates: bool,
         #[arg(long)]
         bundle_packages: bool,
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
+        /// Force official upstream sources only (ignore third-party mirrors).
+        #[arg(long)]
+        no_mirrors: bool,
     },
     /// List GoForLinux auto-install recipes registered in `<dir>/ventoy/ventoy.json`.
     VentoyList {
@@ -298,6 +319,9 @@ enum Command {
         intent: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Force official upstream Flathub/package sources only (ignore third-party mirrors).
+        #[arg(long)]
+        no_mirrors: bool,
     },
     /// Download an official ISO using the fastest mirror with fallback and SHA-256 verification.
     DownloadIso {
@@ -309,6 +333,9 @@ enum Command {
         region: RegionArg,
         #[arg(long, default_value = "UTC")]
         timezone: String,
+        /// Download directly from the official upstream endpoint only.
+        #[arg(long)]
+        no_mirrors: bool,
     },
     /// Download an official `.raw.zst` Linux To Go Golden Portable SSD image with SHA-256 verification.
     DownloadTogo {
@@ -320,6 +347,9 @@ enum Command {
         region: RegionArg,
         #[arg(long, default_value = "UTC")]
         timezone: String,
+        /// Download directly from the official upstream endpoint only.
+        #[arg(long)]
+        no_mirrors: bool,
     },
     /// Verify a local Linux ISO's UEFI x86_64 layout and optional official or pinned SHA-256 checksum.
     VerifyIso {
@@ -344,8 +374,10 @@ enum Command {
         bundle_packages: bool,
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_mirrors: bool,
     },
-    /// Build a rootless `Linux To Go` GPT Portable SSD disk image (`.img`) from a `.raw.zst` / `.raw` golden image.
+    /// Build a rootless `Linux To Go` GPT Portable SSD disk image (`.img`) from a `.raw.zst` / `.raw` / `.part00` golden image.
     BuildVirtualTogo {
         #[arg(long)]
         intent: PathBuf,
@@ -359,6 +391,8 @@ enum Command {
         bundle_packages: bool,
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_mirrors: bool,
     },
     /// Extract an official ISO + GoForLinux overlay into an already mounted FAT32 volume directory.
     WriteDir {
@@ -373,8 +407,9 @@ enum Command {
     FlashUsb {
         #[arg(long)]
         intent: PathBuf,
+        /// Optional local official ISO; auto-downloads and SHA-256 verifies when omitted.
         #[arg(long)]
-        iso: PathBuf,
+        iso: Option<PathBuf>,
         #[arg(long)]
         disk: String,
         #[arg(long)]
@@ -387,6 +422,8 @@ enum Command {
         bundle_packages: bool,
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_mirrors: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -410,6 +447,8 @@ enum Command {
         offline_cache_dir: Option<PathBuf>,
         #[arg(long)]
         skip_speed_gate: bool,
+        #[arg(long)]
+        no_mirrors: bool,
         #[arg(long)]
         yes: bool,
     },
@@ -440,9 +479,34 @@ enum Command {
 }
 
 async fn run(cli: Cli) -> Result<(), CliError> {
+    let raw_gm = cli
+        .github_mirror
+        .or_else(|| std::env::var("GFL_GITHUB_MIRROR").ok());
+    let github_mirror = raw_gm
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.contains("{url}") {
+                s.to_string()
+            } else {
+                s.trim_end_matches('/').to_string()
+            }
+        });
+    if let Some(ref gm) = github_mirror
+        && !is_valid_github_mirror_url(gm)
+    {
+        return Err(CliError::Msg(format!(
+            "invalid `--github-mirror` URL `{gm}` (must be an HTTPS prefix e.g. `https://gh-proxy.org` or `{{url}}` template without credentials)"
+        )));
+    }
     let cat = if cli.refresh_catalog {
         let loaded = CatalogStore::default_trusted(default_catalog_cache_dir())
-            .load(&build_client(), Some(DEFAULT_CATALOG_URL))
+            .load_with_mirror(
+                &build_client(),
+                Some(DEFAULT_CATALOG_URL),
+                github_mirror.as_deref(),
+            )
             .await;
         for w in &loaded.warnings {
             tracing::warn!("{w}");
@@ -520,6 +584,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             region,
             timezone,
             timeout_ms,
+            no_mirrors,
             json,
         } => {
             commands::download::cmd_speedtest(
@@ -528,6 +593,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 region.into(),
                 timezone,
                 timeout_ms,
+                !no_mirrors,
                 json,
             )
             .await
@@ -553,6 +619,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             locale,
             timezone,
             keyboard,
+            no_mirrors,
             out,
         } => commands::recipe::cmd_init_intent(
             &cat,
@@ -572,6 +639,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             locale,
             timezone,
             keyboard,
+            !no_mirrors,
+            github_mirror,
             out,
         ),
         Command::Generate { intent, out } => commands::recipe::cmd_generate(&cat, intent, out),
@@ -593,18 +662,25 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             intent,
             out,
             image_path,
+            copy_iso,
+            iso,
             replace_templates,
             bundle_packages,
             offline_cache_dir,
+            no_mirrors,
         } => {
             commands::ventoy::cmd_export_ventoy(
                 &cat,
                 intent,
                 out,
                 image_path,
+                copy_iso,
+                iso,
                 replace_templates,
                 bundle_packages,
                 offline_cache_dir,
+                !no_mirrors,
+                github_mirror.as_deref(),
             )
             .await
         }
@@ -612,35 +688,70 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         Command::VentoyRemove { dir, template } => {
             commands::ventoy::cmd_ventoy_remove(dir, template)
         }
-        Command::PrefetchPackages { intent, out } => {
-            commands::download::cmd_prefetch_packages(&cat, intent, out).await
-        }
+        Command::PrefetchPackages {
+            intent,
+            out,
+            no_mirrors,
+        } => commands::download::cmd_prefetch_packages(&cat, intent, out, !no_mirrors).await,
         Command::DownloadIso {
             distro,
             out,
             region,
             timezone,
-        } => commands::download::cmd_download_iso(&cat, distro, out, region.into(), timezone).await,
+            no_mirrors,
+        } => {
+            commands::download::cmd_download_iso(
+                &cat,
+                distro,
+                out,
+                region.into(),
+                timezone,
+                !no_mirrors,
+                github_mirror.as_deref(),
+            )
+            .await
+        }
         Command::DownloadTogo {
             distro,
             out,
             region,
             timezone,
+            no_mirrors,
         } => {
-            commands::download::cmd_download_togo(&cat, distro, out, region.into(), timezone).await
+            commands::download::cmd_download_togo(
+                &cat,
+                distro,
+                out,
+                region.into(),
+                timezone,
+                !no_mirrors,
+                github_mirror.as_deref(),
+            )
+            .await
         }
         Command::VerifyIso {
             iso,
             distro,
             sha256,
             json,
-        } => commands::download::cmd_verify_iso(&cat, iso, distro, sha256, json).await,
+        } => {
+            commands::download::cmd_verify_iso(
+                &cat,
+                iso,
+                distro,
+                sha256,
+                github_mirror.as_deref(),
+                json,
+            )
+            .await
+        }
         Command::BuildVirtualUsb {
             intent,
             iso,
             out,
             bundle_packages,
             offline_cache_dir,
+            no_mirrors,
         } => {
             commands::usb::cmd_build_virtual_usb(
                 &cat,
@@ -649,6 +760,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 out,
                 bundle_packages,
                 offline_cache_dir,
+                !no_mirrors,
             )
             .await
         }
@@ -659,6 +771,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             size_gib,
             bundle_packages,
             offline_cache_dir,
+            no_mirrors,
         } => {
             commands::togo::cmd_build_virtual_togo(
                 &cat,
@@ -668,6 +781,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 size_gib,
                 bundle_packages,
                 offline_cache_dir,
+                !no_mirrors,
             )
             .await
         }
@@ -683,6 +797,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             expected_serial,
             bundle_packages,
             offline_cache_dir,
+            no_mirrors,
             yes,
         } => {
             commands::usb::cmd_flash_usb(
@@ -695,6 +810,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 expected_serial,
                 bundle_packages,
                 offline_cache_dir,
+                !no_mirrors,
+                github_mirror.as_deref(),
                 yes,
             )
             .await
@@ -709,6 +826,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             bundle_packages,
             offline_cache_dir,
             skip_speed_gate,
+            no_mirrors,
             yes,
         } => {
             commands::togo::cmd_flash_togo(
@@ -722,6 +840,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 bundle_packages,
                 offline_cache_dir,
                 skip_speed_gate,
+                !no_mirrors,
+                github_mirror.as_deref(),
                 yes,
             )
             .await
@@ -934,6 +1054,8 @@ mod tests {
                 locale: None,
                 timezone: None,
                 keyboard: None,
+                use_mirrors: true,
+                github_mirror: None,
             },
         )
         .unwrap();

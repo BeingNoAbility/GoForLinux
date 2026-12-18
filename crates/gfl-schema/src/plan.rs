@@ -60,6 +60,9 @@ pub struct TargetPlanMeta {
     pub enable_ssh_server: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_authorized_keys: Vec<String>,
+    /// Whether regional third-party mirrors are enabled (`false` = official upstream endpoints only).
+    #[serde(default = "default_true")]
+    pub use_mirrors: bool,
     pub dnf_override: bool,
     #[serde(default)]
     pub pkg_mirrors: Vec<String>,
@@ -91,4 +94,8 @@ pub struct TargetPlanSecrets {
     /// Present ONLY in ephemeral Linux To Go `GFLSEED` payloads; wiped immediately after seeding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_sha512: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }

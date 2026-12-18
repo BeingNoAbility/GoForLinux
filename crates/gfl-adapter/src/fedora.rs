@@ -509,7 +509,8 @@ pub fn build_ventoy_live_bridge_targz() -> Vec<u8> {
 }
 
 /// Ubuntu `casper` / `initramfs-tools` `init-bottom` hook executed right before `switch_root`
-/// so Ventoy's injected `/usr/local/bin/gfl-agent` survives into the live Subiquity rootfs.
+/// so Ventoy's injected `/usr/local/bin/gfl-agent` and `0700` `/var/lib/gfl-vp` staged payload
+/// survive into the live Subiquity rootfs.
 const UBUNTU_VENTOY_INIT_BOTTOM_HOOK: &str = "\
 #!/bin/sh
 PREREQ=\"\"
@@ -518,11 +519,18 @@ case \"${1:-}\" in
   prereqs) prereqs; exit 0 ;;
 esac
 src=\"${GFL_VENTOY_SRC:-/usr/local/bin/gfl-agent}\"
+vp_src=\"${GFL_VENTOY_VP_SRC:-/var/lib/gfl-vp}\"
 target_root=\"${rootmnt:-/root}\"
 if [ -x \"$src\" ] && [ -d \"$target_root\" ]; then
   mkdir -p \"$target_root/usr/local/bin\" 2>/dev/null || true
   cp -f \"$src\" \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
   chmod 0755 \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
+fi
+if [ -d \"$vp_src\" ] && [ -d \"$target_root\" ]; then
+  umask 077
+  mkdir -p \"$target_root/var/lib\" 2>/dev/null || true
+  cp -rf \"$vp_src\" \"$target_root/var/lib/\" 2>/dev/null || true
+  chmod 0700 \"$target_root/var/lib/gfl-vp\" 2>/dev/null || true
 fi
 exit 0
 ";
@@ -532,11 +540,18 @@ exit 0
 const UBUNTU_VENTOY_DRACUT_HOOK: &str = "\
 #!/bin/sh
 src=\"${GFL_VENTOY_SRC:-/usr/local/bin/gfl-agent}\"
+vp_src=\"${GFL_VENTOY_VP_SRC:-/var/lib/gfl-vp}\"
 target_root=\"${NEWROOT:-/sysroot}\"
 if [ -x \"$src\" ] && [ -d \"$target_root\" ]; then
   mkdir -p \"$target_root/usr/local/bin\" 2>/dev/null || true
   cp -f \"$src\" \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
   chmod 0755 \"$target_root/usr/local/bin/gfl-agent\" 2>/dev/null || true
+fi
+if [ -d \"$vp_src\" ] && [ -d \"$target_root\" ]; then
+  umask 077
+  mkdir -p \"$target_root/var/lib\" 2>/dev/null || true
+  cp -rf \"$vp_src\" \"$target_root/var/lib/\" 2>/dev/null || true
+  chmod 0700 \"$target_root/var/lib/gfl-vp\" 2>/dev/null || true
 fi
 ";
 
@@ -553,9 +568,20 @@ for order in /scripts/casper-bottom/ORDER /scripts/init-bottom/ORDER; do
 done
 ";
 
-/// Build a compact usrmerge- & Dracut-symlink-safe Ventoy `injection` `.tar.gz` for Ubuntu Live.
-pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
-    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + 8192);
+/// Build a compact usrmerge- & Dracut-symlink-safe Ventoy `injection` `.tar.gz` for Ubuntu Live
+/// carrying `/usr/local/bin/gfl-agent`, boot hooks, AND the root-only (`0700`/`0600`) staged
+/// config payload under `var/lib/gfl-vp/<digest>/` so zero secrets ever enter `user-data` YAML!
+pub fn build_ventoy_ubuntu_payload_targz(
+    digest: &str,
+    manifest_json: &str,
+    staged_files: &[(String, Vec<u8>)],
+) -> Vec<u8> {
+    let extra_bytes: usize = manifest_json.len()
+        + staged_files
+            .iter()
+            .map(|(_, b)| b.len() + 512)
+            .sum::<usize>();
+    let mut tar = Vec::with_capacity(GFL_AGENT_BIN.len() + extra_bytes + 12288);
     for dir in [
         "var/",
         "var/lib/",
@@ -570,6 +596,25 @@ pub fn build_ventoy_agent_only_targz() -> Vec<u8> {
         "live_injection_7ed136ec_7a61_4b54_adc3_ae494d5106ea/",
     ] {
         push_tar_ustar_entry(&mut tar, dir, 0o755, b'5', &[]);
+    }
+    push_tar_ustar_entry(&mut tar, "var/lib/gfl-vp/", 0o700, b'5', &[]);
+    let vp_dir = format!("var/lib/gfl-vp/{digest}/");
+    push_tar_ustar_entry(&mut tar, &vp_dir, 0o700, b'5', &[]);
+    push_tar_ustar_entry(
+        &mut tar,
+        &format!("{vp_dir}manifest.json"),
+        0o600,
+        b'0',
+        manifest_json.as_bytes(),
+    );
+    for (staged_name, bytes) in staged_files {
+        push_tar_ustar_entry(
+            &mut tar,
+            &format!("{vp_dir}{staged_name}"),
+            0o600,
+            b'0',
+            bytes,
+        );
     }
     push_tar_ustar_entry(
         &mut tar,

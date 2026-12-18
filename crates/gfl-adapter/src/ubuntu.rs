@@ -2,8 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64_STD;
 use gfl_schema::{
     BootEntry, BootEntryKind, BootMenu, DistroSpec, GeneratedPayload, OverlayFile, ProxyMode,
     RemoteCatalog, SafetyMode, UserIntent, VOLUME_LABEL,
@@ -11,7 +9,7 @@ use gfl_schema::{
 use serde_json::{Value, json};
 
 use crate::context::{GFL_AGENT_PATH, InstalledFile, ProvisionContext};
-use crate::fedora::build_ventoy_agent_only_targz;
+use crate::fedora::build_ventoy_ubuntu_payload_targz;
 use crate::{AdapterError, DistroAdapter};
 
 pub struct UbuntuSubiquityAdapter;
@@ -30,7 +28,8 @@ pub enum DeliveryMode {
     /// ever land in `user-data` or `/var/log/installer/subiquity-server-debug.log`.
     StagedPayload,
     /// Ventoy `auto_install` YAML template paired with a Ventoy `injection` archive delivering
-    /// `/usr/local/bin/gfl-agent`, while small config files are embedded via base64.
+    /// `/usr/local/bin/gfl-agent` AND root-only (`0700`/`0600`) staged config files so zero
+    /// secrets (`plan-secrets.json`, Wi-Fi PSK, proxy creds) ever appear in `user-data` YAML.
     EmbeddedForVentoy,
 }
 
@@ -44,18 +43,6 @@ fn url_has_credentials(url: &str) -> bool {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     authority.contains('@')
-}
-
-/// Self-contained `late-commands` fallback for small Ventoy config files (`set +x` suppresses xtrace;
-/// `umask 077` prevents any brief world-readable window before `chmod`).
-fn write_embedded_file_command(f: &InstalledFile) -> String {
-    format!(
-        "sh -c 'set +x; umask 077; mkdir -p \"${{GFL_TARGET_PREFIX:-}}/target{dir}\" && printf %s {data} | base64 -d > \"${{GFL_TARGET_PREFIX:-}}/target{path}\" && chmod {mode:o} \"${{GFL_TARGET_PREFIX:-}}/target{path}\"'",
-        dir = f.dir(),
-        data = B64_STD.encode(&f.contents),
-        path = f.path,
-        mode = f.mode
-    )
 }
 
 /// Shared minimal POSIX bootstrapper that locates static `gfl-agent` on `/usr/local/bin`,
@@ -179,15 +166,12 @@ pub fn render_user_data_with_mode(
     let mut late: Vec<String> = match mode {
         DeliveryMode::StagedPayload => vec![staged_payload_late_command(&agent_staged)],
         DeliveryMode::EmbeddedForVentoy => {
-            let mut cmds: Vec<String> = ctx
-                .installed_config_files()
-                .iter()
-                .map(write_embedded_file_command)
-                .collect();
-            cmds.push(format!(
-                "sh -ec 'install -D -m 0755 {GFL_AGENT_PATH} \"${{GFL_TARGET_PREFIX:-}}/target{GFL_AGENT_PATH}\"'"
-            ));
-            cmds
+            let digest = ctx.config_digest();
+            let vt_slug = ctx.ventoy_profile_slug();
+            let vt_subdir = format!("gfl/ventoy/{}--{vt_slug}-payload", ctx.distro.id);
+            vec![format!(
+                "sh -ec 'GFL_VP=\"${{GFL_VENTOY_PAYLOAD_DIR:-/var/lib/gfl-vp/{digest}}}\"; {GFL_AGENT_PATH} stage-payload --from-dir \"$GFL_VP\" --ventoy-subdir \"{vt_subdir}\" --target \"${{GFL_TARGET_PREFIX:-}}/target\" && install -D -m 0755 {GFL_AGENT_PATH} \"${{GFL_TARGET_PREFIX:-}}/target{GFL_AGENT_PATH}\" && rm -rf /var/lib/gfl-vp'"
+            )]
         }
     };
     // Mount offline cache at `/target/var/cache/gfl-offline-cache` (NEVER `/target/run/...`, which
@@ -382,16 +366,37 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ));
         }
 
-        // Ventoy auto-install plugin bundle: compact YAML template(s) + Ventoy injection archive
-        // delivering `/usr/local/bin/gfl-agent`.
+        // Ventoy auto-install plugin bundle: secret-free YAML template(s) + Ventoy injection
+        // archive delivering `/usr/local/bin/gfl-agent` & root-only `var/lib/gfl-vp/<digest>/`
+        // staged config payload + per-profile `gfl/ventoy/<distro>--<slug>-payload/` fallback
+        // for multi-profile Ventoy USB drives.
         let vt_slug = ctx.ventoy_profile_slug();
+        let vt_digest = ctx.config_digest();
         let safe_vt = format!("gfl/ventoy/{}--{vt_slug}-safe.yaml", distro.id);
         let bridge_vt = format!("gfl/ventoy/{}-agent-bridge.tar.gz", distro.id);
+        let vt_payload_dir = format!("gfl/ventoy/{}--{vt_slug}-payload", distro.id);
+        let vt_cfg_files = ctx.installed_config_files();
+        let vt_cfg_manifest = render_staged_manifest_json(&vt_cfg_files)?;
+        let vt_cfg_staged: Vec<(String, Vec<u8>)> = vt_cfg_files
+            .iter()
+            .enumerate()
+            .map(|(idx, f)| (staged_payload_filename(idx, f), f.contents.clone()))
+            .collect();
         let safe_vt_ud = render_user_data_with_mode(&ctx, false, DeliveryMode::EmbeddedForVentoy)?;
         let mut ventoy_files = vec![
             OverlayFile::text(safe_vt.clone(), safe_vt_ud),
-            OverlayFile::binary(bridge_vt.clone(), build_ventoy_agent_only_targz()),
+            OverlayFile::binary(
+                bridge_vt.clone(),
+                build_ventoy_ubuntu_payload_targz(&vt_digest, &vt_cfg_manifest, &vt_cfg_staged),
+            ),
+            OverlayFile::text(format!("{vt_payload_dir}/manifest.json"), vt_cfg_manifest),
         ];
+        for (staged_name, bytes) in vt_cfg_staged {
+            ventoy_files.push(OverlayFile::binary(
+                format!("{vt_payload_dir}/{staged_name}"),
+                bytes,
+            ));
+        }
         let mut templates = vec![json!(format!("/{safe_vt}"))];
         if wipe_enabled {
             let wipe_vt = format!("gfl/ventoy/{}--{vt_slug}-full-wipe.yaml", distro.id);

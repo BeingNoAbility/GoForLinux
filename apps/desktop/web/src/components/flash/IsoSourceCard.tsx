@@ -1,14 +1,24 @@
 import * as RadioGroup from "@radix-ui/react-radio-group";
-import { Check, CheckCircle2, Trash2, XCircle } from "lucide-react";
+import {
+  Check,
+  CheckCircle2,
+  Rocket,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import type { UiLang } from "../../i18n";
 import type { Dictionary } from "../../i18n/en";
+import { translateBackendError } from "../../lib/errorTranslator";
 import type {
   CachedIsoEntry,
   IsoInspectResult,
   OutputConfig,
   ToGoImageSpec,
+  ToGoInspectResult,
   UsbLayout,
 } from "../../types/gfl";
 import { Button } from "../ui/Button";
+import { Disclosure } from "../ui/Disclosure";
 import { TextInput } from "../ui/Field";
 import { formatSize } from "./PartitionBlueprints";
 
@@ -28,9 +38,17 @@ export interface IsoSourceCardProps {
   isoInspectError: string | null;
   isoInspection: IsoInspectResult | null;
   invalidateIsoInspection: () => void;
+  handleInspectToGoImage: () => Promise<void>;
+  inspectingToGo: boolean;
+  togoInspectError: string | null;
+  togoInspection: ToGoInspectResult | null;
+  invalidateToGoInspection: () => void;
+  githubMirror: string | null;
+  onConfigureGithubMirror: () => void;
   effectiveUsbLayout: UsbLayout;
   skipLocalChecksum: boolean;
   setSkipLocalChecksum: (v: boolean) => void;
+  uiLang: UiLang;
   t: Dictionary;
 }
 
@@ -50,9 +68,17 @@ export function IsoSourceCard({
   isoInspectError,
   isoInspection,
   invalidateIsoInspection,
+  handleInspectToGoImage,
+  inspectingToGo,
+  togoInspectError,
+  togoInspection,
+  invalidateToGoInspection,
+  githubMirror,
+  onConfigureGithubMirror,
   effectiveUsbLayout,
   skipLocalChecksum,
   setSkipLocalChecksum,
+  uiLang,
   t,
 }: IsoSourceCardProps) {
   if (!isToGo && !needsIso) return null;
@@ -68,11 +94,11 @@ export function IsoSourceCard({
     : t.step4.isoLocal;
 
   return (
-    <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3">
+    <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-[13.5px] font-semibold text-fg-primary">{title}</h2>
         {isToGo && currentToGoSpec && (
-          <span className="text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded px-2 py-0.5">
+          <span className="text-[11px] font-mono text-accent-fg bg-accent-soft border border-accent-border rounded px-2 py-0.5">
             {t.flashExtras.linuxToGo.compressedBadge}:{" "}
             {formatSize(currentToGoSpec.compressed_bytes)} →{" "}
             {t.flashExtras.linuxToGo.expandedBadge}
@@ -86,11 +112,37 @@ export function IsoSourceCard({
         </div>
       )}
 
+      {isToGo && (
+        <div className="rounded-lg bg-surface-well border border-border-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <Rocket className="w-3.5 h-3.5 text-accent-fg shrink-0" />
+            <span className="text-fg-muted shrink-0">
+              {t.flashExtras.linuxToGo.githubMirrorLabel}
+            </span>
+            <span className="font-mono text-fg-primary truncate">
+              {githubMirror?.trim() || t.flashExtras.linuxToGo.githubMirrorDirect}
+            </span>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={onConfigureGithubMirror}
+            className="shrink-0"
+          >
+            {t.flashExtras.linuxToGo.configureGithubMirrorBtn}
+          </Button>
+        </div>
+      )}
+
       <RadioGroup.Root
         value={output.iso_source.kind}
         onValueChange={(nextKind) => {
           if (nextKind === "download") {
-            if (!isToGo) invalidateIsoInspection();
+            if (isToGo) {
+              invalidateToGoInspection();
+            } else {
+              invalidateIsoInspection();
+            }
             setOutput({ iso_source: { kind: "download", local_path: null } });
           } else {
             setOutput({
@@ -112,7 +164,7 @@ export function IsoSourceCard({
             aria-hidden="true"
             className={`w-4 h-4 rounded-full flex items-center justify-center border shrink-0 ${
               output.iso_source.kind === "download"
-                ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                ? "bg-accent-solid border-accent-solid text-accent-on"
                 : "border-border-control text-transparent"
             }`}
           >
@@ -123,10 +175,10 @@ export function IsoSourceCard({
 
         {output.iso_source.kind === "download" && cachedImageEntry && (
           <div
-            className={`ml-6 rounded-md border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+            className={`ml-6 rounded-lg border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
               cachedImageEntry.is_partial
-                ? "bg-amber-500/[0.08] border-amber-500/35 text-amber-200"
-                : "bg-emerald-500/[0.08] border-emerald-500/35 text-emerald-200"
+                ? "bg-warning-soft border-warning-border text-warning-fg"
+                : "bg-success-soft border-success-border text-success-fg"
             }`}
           >
             <span className="inline-flex items-center gap-1.5 min-w-0">
@@ -161,7 +213,7 @@ export function IsoSourceCard({
             aria-hidden="true"
             className={`w-4 h-4 rounded-full flex items-center justify-center border shrink-0 ${
               output.iso_source.kind === "local"
-                ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                ? "bg-accent-solid border-accent-solid text-accent-on"
                 : "border-border-control text-transparent"
             }`}
           >
@@ -180,7 +232,11 @@ export function IsoSourceCard({
               aria-label={localLabel}
               value={output.iso_source.local_path ?? ""}
               onChange={(e) => {
-                if (!isToGo) invalidateIsoInspection();
+                if (isToGo) {
+                  invalidateToGoInspection();
+                } else {
+                  invalidateIsoInspection();
+                }
                 setOutput({
                   iso_source: {
                     kind: "local",
@@ -201,7 +257,20 @@ export function IsoSourceCard({
             >
               {isToGo ? t.flashExtras.linuxToGo.browseImage : t.step4.browseIso}
             </Button>
-            {!isToGo && (
+            {isToGo ? (
+              <Button
+                variant="secondary"
+                size="md"
+                loading={inspectingToGo}
+                disabled={!output.iso_source.local_path?.trim()}
+                onClick={() => void handleInspectToGoImage()}
+                className="shrink-0"
+              >
+                {inspectingToGo
+                  ? t.flashExtras.linuxToGo.inspectingImage
+                  : t.flashExtras.linuxToGo.inspectImage}
+              </Button>
+            ) : (
               <Button
                 variant="secondary"
                 size="md"
@@ -215,14 +284,112 @@ export function IsoSourceCard({
             )}
           </div>
 
+          {isToGo && togoInspectError && (
+            <div className="rounded-lg bg-danger-soft border border-danger-border p-2.5 text-xs text-danger-fg">
+              {togoInspectError}
+            </div>
+          )}
+
+          {isToGo && togoInspection && (
+            <div className="rounded-lg bg-surface-well border border-border-subtle p-3 text-xs space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-fg-primary font-mono tabular-nums">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <span className="font-semibold truncate">
+                    {togoInspection.display_name}
+                  </span>
+                  {togoInspection.is_multipart && (
+                    <span className="text-[10.5px] font-sans px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border shrink-0">
+                      {togoInspection.part_count}{" "}
+                      {t.flashExtras.linuxToGo.multipartBadge}
+                    </span>
+                  )}
+                </div>
+                <span className="shrink-0">
+                  {formatSize(togoInspection.total_bytes)}
+                </span>
+              </div>
+              <div className="text-fg-muted">
+                UEFI GPT:{" "}
+                <strong
+                  className={
+                    togoInspection.layout_valid
+                      ? "text-success-fg"
+                      : "text-danger-fg"
+                  }
+                >
+                  {togoInspection.layout_valid
+                    ? t.flashExtras.linuxToGo.layoutValid
+                    : togoInspection.layout_error}
+                </strong>
+              </div>
+              {togoInspection.checksum_matched !== null && (
+                <div className="flex items-center gap-1.5 pt-0.5">
+                  {togoInspection.checksum_matched ? (
+                    <span className="inline-flex items-center gap-1 text-success-fg font-medium">
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      {t.step4.shaVerified}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 text-danger-fg font-medium">
+                      <XCircle className="w-3.5 h-3.5" />
+                      {t.step4.shaMismatch}
+                    </span>
+                  )}
+                </div>
+              )}
+              {togoInspection.checksum_error &&
+                (() => {
+                  const friendlyErr = translateBackendError(
+                    togoInspection.checksum_error,
+                    uiLang,
+                  );
+                  return (
+                    <div
+                      data-testid="togo-checksum-error"
+                      className="rounded-lg bg-warning-soft border border-warning-border p-2.5 space-y-2 text-[11.5px] leading-relaxed"
+                    >
+                      <div className="font-semibold text-warning-fg">
+                        {friendlyErr.headline}
+                      </div>
+                      <p className="text-fg-secondary">
+                        {friendlyErr.suggestion}
+                      </p>
+                      {friendlyErr.suggestGithubMirror && (
+                        <div>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={onConfigureGithubMirror}
+                            leftIcon={
+                              <Rocket className="w-3.5 h-3.5 text-accent-fg" />
+                            }
+                          >
+                            {t.flashExtras.linuxToGo.configureGithubMirrorBtn}
+                          </Button>
+                        </div>
+                      )}
+                      <Disclosure
+                        title={t.v05.flash.progressTechnicalDetails}
+                        className="bg-surface-2"
+                      >
+                        <pre className="font-mono text-[10.5px] text-warning-fg whitespace-pre-wrap break-all">
+                          {friendlyErr.rawDetail}
+                        </pre>
+                      </Disclosure>
+                    </div>
+                  );
+                })()}
+            </div>
+          )}
+
           {!isToGo && isoInspectError && (
-            <div className="rounded-md bg-rose-500/[0.09] border border-rose-500/40 p-2.5 text-xs text-rose-200">
+            <div className="rounded-lg bg-danger-soft border border-danger-border p-2.5 text-xs text-danger-fg">
               {isoInspectError}
             </div>
           )}
 
           {!isToGo && isoInspection && (
-            <div className="rounded-md bg-surface-well border border-border-subtle p-3 text-xs space-y-1">
+            <div className="rounded-lg bg-surface-well border border-border-subtle p-3 text-xs space-y-1">
               <div className="flex items-center justify-between text-fg-primary font-mono tabular-nums">
                 <span className="font-semibold">
                   {isoInspection.volume_label}
@@ -234,8 +401,8 @@ export function IsoSourceCard({
                 <strong
                   className={
                     isoInspection.layout_valid
-                      ? "text-emerald-300"
-                      : "text-rose-300"
+                      ? "text-success-fg"
+                      : "text-danger-fg"
                   }
                 >
                   {isoInspection.layout_valid
@@ -248,12 +415,12 @@ export function IsoSourceCard({
               {isoInspection.checksum_matched !== null && (
                 <div className="flex items-center gap-1.5 pt-0.5">
                   {isoInspection.checksum_matched ? (
-                    <span className="inline-flex items-center gap-1 text-emerald-300 font-medium">
+                    <span className="inline-flex items-center gap-1 text-success-fg font-medium">
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       {t.step4.shaVerified}
                     </span>
                   ) : (
-                    <span className="inline-flex items-center gap-1 text-rose-300 font-medium">
+                    <span className="inline-flex items-center gap-1 text-danger-fg font-medium">
                       <XCircle className="w-3.5 h-3.5" />
                       {t.step4.shaMismatch}
                     </span>
@@ -273,7 +440,7 @@ export function IsoSourceCard({
             <span
               className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                 skipLocalChecksum
-                  ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                  ? "bg-accent-solid border-accent-solid text-accent-on"
                   : "bg-surface-well border-border-control text-transparent"
               }`}
             >

@@ -84,6 +84,27 @@ export const zhCN: Dictionary = {
     sshKeyOnlyBadge: "仅公钥免密加固",
     sshKeyInvalid:
       "请输入合法的单行 OpenSSH 公钥（支持 ssh-ed25519 / ecdsa / ssh-rsa，最多 16 条，禁止附带 command= 选项）",
+    nonAsciiUsernameAlertTitle:
+      "你的 Linux 登录用户名已自动设为 `linuxuser`",
+    nonAsciiUsernameAlertBody:
+      "Linux 系统登录账号仅支持英文小写字母。开机登录界面请输入用户名 `linuxuser` 与下方设置的密码（或点击右侧按钮自定义英文用户名）。",
+    nonAsciiUsernameCustomizeBtn: "自定义英文用户名",
+    useMirrorsToggle:
+      "启用区域镜像源加速（自动测速优选 ISO / 软件源 / Flathub 镜像）",
+    useMirrorsDesc:
+      "关闭后将全程直连官方原版源（Ubuntu / Fedora / Flathub / PyPI 等），不使用任何第三方镜像站。",
+    useMirrorsOffSummary: "仅使用官方原版源（已关闭第三方镜像）",
+    useMirrorsOffNote:
+      "已关闭第三方镜像加速。镜像下载、系统更新、Flatpak 与离线预打包都将直连官方上游服务器。",
+    githubMirrorTitle: "GitHub 镜像加速代理（可选 · 仅限 HTTPS）",
+    githubMirrorDesc:
+      "当直连 GitHub 缓慢或无法拉取 Linux To Go 镜像（.raw.zst / .part00）、目录更新与校验文件时，可配置 HTTPS 镜像前缀加速下载。",
+    githubMirrorPlaceholder: "https://gh-proxy.org",
+    githubMirrorDirectPreset: "直连 GitHub（默认）",
+    githubMirrorInvalid:
+      "请输入合法的 HTTPS 镜像前缀地址（禁止携带账号密码、? 参数或 # 锚点，例如 https://gh-proxy.org）",
+    githubMirrorTrustBadge:
+      "即使经过镜像代理，仍严格执行 Ed25519 Minisign 签名 + SHA-256 校验",
     keyboardLayouts: {
       us: "美式英语 (US QWERTY)",
       gb: "英式英语 (UK QWERTY)",
@@ -147,10 +168,12 @@ export const zhCN: Dictionary = {
       togoSpeedTooSlow:
         "所选 U 盘未达到 Linux To Go 5.0 MB/s 4K 随机写性能红线，已自动拦截防卡死",
       localToGoImageMissing:
-        "请选择本地 Linux To Go 黄金镜像文件 (.raw.zst / .img.zst / .raw)",
+        "请选择本地 Linux To Go 黄金镜像文件（支持 .raw.zst / .part00 分卷 / .img.zst / .raw）",
       localToGoImageInvalidExt:
-        "请选择合法的 .raw.zst、.img.zst、.raw 或 .img 随身系统镜像",
+        "请选择合法的 .raw.zst、.raw.zst.part00、.img.zst、.raw 或 .img 随身系统镜像",
     },
+    vmSeedModeNote:
+      "虚拟机无人值守 Seed ISO 仅生成约 1 MiB 的自动配置光盘（CIDATA / OEMDRV）。在 QEMU / VMware / VirtualBox / Proxmox 中将其作为第二光驱与官方原版 ISO 一起挂载即可。",
     armingSafeBadge: "安全守护中",
     armingSafeSummary:
       "安全预配置模式：自动配好语言、账号、网络、驱动与所选软件，安装时停在磁盘选择页由你确认目标分区。",
@@ -266,8 +289,16 @@ export const zhCN: Dictionary = {
         "“安全手动选盘 vs 全自动清盘”仅适用于往电脑内置硬盘装系统的安装盘；Linux To Go 本身就是装在移动固态硬盘里的完整系统，开机直接进入桌面。",
       imageSourceTitle: "Linux To Go 预装系统镜像来源 (.raw.zst)",
       imageDownload: "自动下载官方 .raw.zst 系统镜像并流式直刷",
-      imageLocal: "使用本地已下载的 .raw.zst / .img.zst / .raw 系统镜像",
+      imageLocal:
+        "使用本地已下载的 .raw.zst / .raw.zst.part00 分卷 / .img.zst / .raw 系统镜像（选任意分卷自动直刷，免手动合并）",
       browseImage: "选择镜像...",
+      inspectImage: "校验镜像",
+      inspectingImage: "正在校验...",
+      multipartBadge: "个分卷 · 免合并直刷",
+      layoutValid: "GPT + UEFI ESP + 根分区结构有效",
+      githubMirrorLabel: "GitHub 下载线路：",
+      githubMirrorDirect: "直连 GitHub",
+      configureGithubMirrorBtn: "配置镜像加速",
       compressedBadge: "下载体积",
       expandedBadge: "首次开机自动扩满整盘",
       capacityBlockedBadge: "< 32 GB 容量不足",
@@ -499,10 +530,13 @@ export const zhCN: Dictionary = {
       "一次性配齐 Steam Proton 运行 Windows 游戏所需的图形与性能组件。",
     cjkFonts: "高清中日韩字体渲染优化（Noto Sans / Serif CJK）",
     cjkFontsDesc: "彻底告别浏览器与办公软件中的方块字、发虚与异体字错乱。",
+    atomicPrebakedBadge: "Bazzite 镜像已内置",
     devToolchain:
       "开发者编译链与终端套件（Git / C/C++ / CMake / Python / ripgrep / 编程字体）",
     devToolchainDesc:
       "一次性装齐基础编译器、tmux、JetBrains Mono 等宽字体（CN 区域自动配置清华 PyPI 与 Cargo 稀疏索引镜像）。",
+    atomicDevToolchainDesc:
+      "Bazzite 为不可变原子系统（编译器请通过 Homebrew / Distrobox / ujust 安装）；开启此项后在 CN 区域仍会自动配置 PyPI / Cargo / Go 镜像源（启用镜像时）。",
     containerRuntimeLabel: "容器开发运行时（科研 / 实验课机房）",
     containerRuntimes: {
       none: "不预装容器引擎（保持轻量桌面）",
@@ -897,6 +931,182 @@ export const zhCN: Dictionary = {
       webPreviewSubtitle:
         "纯配方 JSON 预览（不含任何登录密码、Wi-Fi 密钥或个人凭据）。",
       webPreviewTabRecipe: "配方 JSON",
+    },
+  },
+  guided: {
+    theme: {
+      groupLabel: "界面主题",
+      system: "跟随系统",
+      light: "浅色",
+      dark: "深色",
+      cycleLabel: "切换浅色/深色主题",
+    },
+    modeSwitch: {
+      toExpert: "专业模式",
+      toGuided: "新手引导",
+      toExpertTitle: "切换到完整专业工作台（当前所有配置都会保留）",
+      toGuidedTitle: "切换回分步新手问答引导（当前所有配置都会保留）",
+    },
+    welcome: {
+      badge: "轻松上手 Linux",
+      title: "轻松开启你的 Linux 之旅",
+      subtitle: "选一种你顺手的方式开始，偏好会自动记住，随时可以在右上角一键切换。",
+      guidedTag: "推荐",
+      guidedTitle: "新手问答引导",
+      guidedDesc:
+        "回答 3–4 个日常小问题，自动为你配齐最合适的 Linux 系统、显卡驱动、中文输入法与常用软件，全程防误删。",
+      guidedBullets: [
+        "告别晦涩术语，按日常用途轻松做选择",
+        "自动识别显卡与语言，配好中文界面与输入法",
+        "默认保护电脑原系统，选盘时等你亲自确认",
+      ],
+      guidedCta: "开始新手引导",
+      expertTitle: "专业工作台",
+      expertDesc:
+        "直接掌控全部 5 种制作方式、发行版参数对比、SSH 公钥、Docker/Podman、镜像源测速与底层配置文件预览。",
+      expertBullets: [
+        "完整 5 种输出模式（启动 U 盘、移动固态、Ventoy、虚拟机等）",
+        "多源镜像测速、GitHub 镜像加速与本地分卷校验",
+        "完整自动安装脚本与 GRUB 源码预览",
+      ],
+      expertCta: "进入专业工作台",
+      footerNote: "两种模式共用同一份配置，随时来回切换都不会丢失已填内容。",
+      blockerWarningTitle: "检测到当前电脑有一项重要提示",
+    },
+    shell: {
+      desktopSteps: ["怎么用", "做什么", "装软件", "开机与制作"],
+      webSteps: ["做什么", "装软件", "带走配方"],
+      stepProgressLabel: "步骤",
+      importedBannerPrefix: "已导入分享配方：",
+      prevBtn: "上一步",
+      nextBtn: "下一步",
+    },
+    goalStep: {
+      title: "你打算怎么用这个 Linux？",
+      subtitle: "按你的想法选一种就行，两种方式都不会擅自改动你电脑里的原有文件。",
+      togoBadge: "不动原系统 · 零风险体验",
+      togoTitle: "装在移动固态里，插哪台电脑都能用",
+      togoDesc:
+        "把完整的 Linux 装进外接移动固态硬盘：插上就能开机进入自己的系统，拔掉后原电脑丝毫不变，非常适合尝鲜或随身办公。",
+      togoTip: "需要一块 32 GB 及以上的外接移动固态硬盘",
+      usbBadge: "启动 U 盘 · 选盘时等你确认",
+      usbTitle: "装到电脑里（与 Windows 共存或替换）",
+      usbDesc:
+        "制作一个通用 Linux 启动安装 U 盘：重启后可选择与 Windows 双系统共存，或安装到指定硬盘，每一步磁盘选择都会等你确认。",
+      usbTip: "准备一个 8 GB 及以上的空闲 U 盘即可",
+      advancedToggle: "需要 Ventoy 多系统、虚拟机镜像或无人值守清盘？",
+      advancedSummary: "Ventoy 多系统盘、虚拟机种子、虚拟磁盘镜像或切换专业模式",
+      advancedSwitchExpert: "切换到专业工作台以使用进阶与清盘选项",
+    },
+    purposeStep: {
+      title: "平时主要拿这台电脑做什么？",
+      subtitle:
+        "选一个最贴近的日常用途，我们会自动替你配好最合适的系统版本、驱动与中文体验。",
+      cards: {
+        everyday: {
+          title: "日常办公、上网、看视频、学习",
+          badge: "省心稳定",
+          desc: "上网追剧、文档办公、翻新老电脑都很顺手，拥有 5 年免费安全更新与最全教程。",
+        },
+        gaming: {
+          title: "打游戏（Steam / 3A 大作 / 手柄）",
+          badge: "开箱直玩",
+          desc: "出厂已内置 Steam、手柄支持与显卡驱动，开机登录账号就能直接开玩。",
+        },
+        dev: {
+          title: "写代码、开发学习、精致桌面",
+          badge: "现代流畅",
+          desc: "熟悉的类 Windows 底部任务栏，搭配清爽的现代桌面与常用开发工具链。",
+        },
+        custom: {
+          title: "我有偏好，自己挑 Linux 系统",
+          badge: "自由挑选",
+          desc: "展开查看全部 4 款主流系统卡片，按自己的喜好挑选并微调桌面习惯。",
+        },
+      },
+      recommendationTitle: "已为你配好方案：",
+      reasons: {
+        everydayDefault: "硬件兼容性最稳妥，上手几乎零门槛，适合绝大多数日常使用。",
+        gamingNvidia: "已检测到你的 NVIDIA 独显，自动匹配预装独显驱动的免折腾游戏版。",
+        gamingAmdIntel: "已预置 Steam、Proton 与 AMD/Intel 驱动，开机即可直玩无需折腾驱动。",
+        devDefault: "清爽的类 Windows 桌面布局，软件包新且自带常用开发工具。",
+        devNvidiaSecureBoot:
+          "检测到 NVIDIA 独显且开启了安全启动，为你优先匹配免关安全启动即可直驱的系统。",
+        customChoice: "按你自选的 Linux 系统与桌面习惯进行配置。",
+      },
+      summaryTaskbarBottom: "熟悉的底部任务栏",
+      summaryTaskbarSide: "系统默认侧边停靠栏",
+      summaryDriversCodecs: "自动显卡驱动与影音解码",
+      summaryImePrefix: "输入法：",
+      tuneToggleOpen: "微调系统或桌面习惯",
+      tuneToggleClose: "收起微调",
+      chooseDistroLabel: "切换 Linux 系统版本",
+      desktopStyleLabel: "桌面任务栏习惯",
+      desktopStyleBottom: "底部任务栏（类似 Windows）",
+      desktopStyleDefault: "系统原版默认布局",
+      webRegionTitle: "你所在的地区",
+      webRegionHint: "用于自动匹配更顺手的常用软件（如微信/QQ/WPS）与更快的本地下载源。",
+    },
+    appsStep: {
+      title: "这些常用软件要顺手装好吗？",
+      subtitle:
+        "已根据你的用途提前勾好常用软件，点一下就能增删，装完开机就会自动配齐。",
+      selectedPrefix: "已选",
+      selectedUnit: "款软件",
+      noneSelected: "暂未勾选（保持纯净系统）",
+      clearBtn: "清空",
+      searchPlaceholder: "搜索软件（如 浏览器、微信、VS Code）…",
+      includedBadge: "系统自带",
+      offlineTitle: "把软件提前存进启动盘（推荐 32 GB 以上设备）",
+      offlineDesc:
+        "制作启动盘时顺便把勾选的软件下载存进盘里，装完开机就能直接用，不用在开机后干等网络下载。",
+    },
+    setupStep: {
+      title: "设好账号并选择设备，准备开始",
+      subtitle: "最后一步！填好开机登录信息，选好你的 U 盘或移动固态，核对无误就能制作。",
+      accountTitle: "1. 开机账号",
+      accountHint: "用于登录你的新 Linux 桌面，密码仅保存在本机制作过程中。",
+      passwordHint: "用于开机登录与安装软件时确认身份（至少 4 位字符）",
+      nonAsciiNoticePrefix: "你的开机登录用户名将是",
+      nonAsciiCustomizeLink: "点此改为自定义英文名",
+      autoLoginLabel: "开机自动进入桌面（个人电脑推荐开启，省去每次输密码）",
+      wifiTitle: "2. 开机自动连 Wi-Fi（可选）",
+      wifiSubtitle: "提前带上 Wi-Fi 配置，装好开机直接有网，不用再重新找密码。",
+      wifiSyncBtn: "一键同步当前电脑的 Wi-Fi",
+      wifiSyncedBadge: "已同步 Wi-Fi：",
+      wifiManualToggle: "手动填写 Wi-Fi 名称和密码",
+      regionSummaryTitle: "3. 地区、下载源与本地镜像",
+      regionEditBtn: "修改",
+      regionDoneBtn: "收起",
+      regionMirrorsOn: "已自动优化下载路线",
+      regionMirrorsOff: "仅使用官方源",
+      regionLocalImageTag: "已选本地镜像",
+      regionGithubMirrorTag: "已开启 GitHub 加速",
+      driveTitle: "4. 选择目标设备",
+      confirmTitle: "制作前最后核对",
+      confirmRowGoal: "制作目标",
+      confirmRowSystem: "系统与软件",
+      confirmRowAccount: "开机登录名",
+      confirmRowTarget: "即将清空的设备",
+      confirmNotSet: "尚未设置",
+      confirmAutoLogin: "开机自动进桌面",
+      confirmPasswordLogin: "开机需输入密码",
+      confirmSafeBanner:
+        "安心保障：本次制作只会写入上方选中的外置设备，绝不会改动你电脑里的内置硬盘和原有 Windows / macOS 系统。",
+      confirmWipeWarning:
+        "当前已开启「目标电脑全盘清空」启动项。若你只是想安全试用或保留原系统，建议切回安全模式。",
+      confirmDisarmBtn: "切回安全模式",
+      missingCtaPrefix: "还差一步，请先完成：",
+      stages: ["准备配置", "下载与验证", "写入设备", "完成检查"],
+      githubQuickFixTitle: "GitHub 下载超时？点一下即可配置加速镜像并重试：",
+      githubQuickFixHint: "通过镜像下载依然会严格校验数字签名与完整性，安全不降级。",
+      githubQuickFixBtn: "使用",
+      githubCustomBtn: "手动设置镜像地址",
+      doneTitle: "制作完成！你的 Linux 启动盘已经就绪",
+      doneSubtitle: "按下方 3 步重启并从这个设备开机，即可开始体验全新系统。",
+      webHandoffTitle: "你的 Linux 装机配方已经准备好了！",
+      webHandoffSubtitle:
+        "复制链接发给电脑、手机扫码带走，或直接在电脑上打开桌面版一键制作——全程不包含任何密码等隐私信息。",
     },
   },
 };

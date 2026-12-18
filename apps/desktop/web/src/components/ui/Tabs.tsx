@@ -33,14 +33,14 @@ export function Tabs({
     <RadixTabs.Root value={value} onValueChange={onValueChange}>
       <RadixTabs.List
         aria-label={ariaLabel}
-        className={`inline-flex items-center gap-1 rounded-lg bg-surface-well p-1 border border-border-subtle ${listClassName}`}
+        className={`inline-flex items-center gap-1 rounded-xl bg-surface-well p-1 border border-border-subtle ${listClassName}`}
       >
         {items.map((item) => (
           <RadixTabs.Trigger
             key={item.value}
             value={item.value}
             disabled={item.disabled}
-            className="gfl-touch-target inline-flex items-center justify-center gap-1.5 px-3 h-8 rounded-md text-xs font-medium text-fg-muted hover:text-fg-primary transition cursor-pointer select-none data-[state=active]:bg-surface-elevated data-[state=active]:text-fg-primary data-[state=active]:shadow-xs data-[state=active]:border data-[state=active]:border-border-control/70 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="gfl-touch-target inline-flex items-center justify-center gap-1.5 px-3 h-8 rounded-lg border border-transparent text-xs font-medium text-fg-muted hover:text-fg-primary transition cursor-pointer select-none data-[state=active]:bg-surface-2 data-[state=active]:text-fg-primary data-[state=active]:shadow-card data-[state=active]:border-border-subtle disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {item.label}
             {item.badge}

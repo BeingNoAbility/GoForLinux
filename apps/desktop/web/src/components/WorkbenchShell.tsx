@@ -6,6 +6,7 @@ import {
   Boxes,
   Check,
   CheckCircle2,
+  Compass,
   Copy,
   Cpu,
   Disc,
@@ -22,7 +23,6 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
-  Terminal,
   UserCheck,
   Wrench,
   X,
@@ -44,6 +44,7 @@ import { Button } from "./ui/Button";
 import { announceStatus } from "./ui/LiveRegion";
 import { Modal } from "./ui/Modal";
 import { StatusIndicator } from "./ui/StatusIndicator";
+import { ThemeToggle } from "./ui/ThemeToggle";
 
 const DESKTOP_SECTION_LIST: WorkbenchSection[] = [
   "system",
@@ -96,7 +97,7 @@ function SidebarBuildDockCard({
           onClick={handleGoFlash}
           title={`${label} (${pct}%)`}
           aria-label={`${label} (${pct}%)`}
-          className="gfl-touch-target w-10 h-10 mx-auto rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/45 flex flex-col items-center justify-center gap-0.5 text-emerald-300 transition cursor-pointer select-none"
+          className="gfl-touch-target w-10 h-10 mx-auto rounded-lg bg-surface-2 hover:bg-surface-hover border border-accent-border flex flex-col items-center justify-center gap-0.5 text-accent-fg transition cursor-pointer select-none"
         >
           <Loader2 className="w-4 h-4 animate-spin motion-reduce:animate-none" />
           <span className="text-[9px] font-mono tabular-nums leading-none">
@@ -110,10 +111,10 @@ function SidebarBuildDockCard({
       <button
         type="button"
         onClick={handleGoFlash}
-        className="w-full text-left rounded-md bg-surface-2 hover:bg-surface-hover border border-emerald-500/45 p-2.5 space-y-1.5 transition cursor-pointer select-none"
+        className="w-full text-left rounded-lg bg-surface-2 hover:bg-surface-hover border border-accent-border p-2.5 space-y-1.5 transition cursor-pointer select-none shadow-card"
       >
         <div className="flex items-center justify-between gap-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 font-medium text-emerald-300 truncate">
+          <span className="inline-flex items-center gap-1.5 font-medium text-accent-fg truncate">
             <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none shrink-0" />
             <span className="truncate">{label}</span>
           </span>
@@ -128,7 +129,7 @@ function SidebarBuildDockCard({
         )}
         <div className="w-full h-1.5 rounded-full bg-surface-well overflow-hidden">
           <div
-            className="h-full bg-emerald-400 transition-all duration-200"
+            className="h-full bg-accent-solid transition-all duration-200"
             style={{ width: `${pct}%` }}
           />
         </div>
@@ -144,7 +145,7 @@ function SidebarBuildDockCard({
           onClick={handleGoFlash}
           title={t.step4.doneTitle}
           aria-label={t.step4.doneTitle}
-          className="gfl-touch-target w-10 h-9 mx-auto rounded-md bg-emerald-500/[0.12] border border-emerald-500/35 flex items-center justify-center text-emerald-300 cursor-pointer select-none"
+          className="gfl-touch-target w-10 h-9 mx-auto rounded-lg bg-success-soft border border-success-border flex items-center justify-center text-success-fg cursor-pointer select-none"
         >
           <CheckCircle2 className="w-4 h-4" />
         </button>
@@ -154,7 +155,7 @@ function SidebarBuildDockCard({
       <button
         type="button"
         onClick={handleGoFlash}
-        className="w-full text-left rounded-md bg-emerald-500/[0.09] hover:bg-emerald-500/[0.14] border border-emerald-500/35 px-2.5 py-2 flex items-center gap-2 text-xs text-emerald-300 transition cursor-pointer select-none"
+        className="w-full text-left rounded-lg bg-success-soft hover:bg-accent-soft-strong border border-success-border px-2.5 py-2 flex items-center gap-2 text-xs text-success-fg transition cursor-pointer select-none"
       >
         <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
         <span className="truncate font-medium">{t.step4.doneTitle}</span>
@@ -170,6 +171,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     isTauri,
     uiLang,
     setUiLang,
+    setUiMode,
     t,
     catalog,
     hostPreflight,
@@ -216,17 +218,32 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!pendingFocusDomId) return;
     setMobileDrawerOpen(false);
-    const timer = window.setTimeout(() => {
+    let cancelled = false;
+    let attempts = 0;
+    let timer = 0;
+    const tryFocus = () => {
+      if (cancelled) return;
       const el = document.getElementById(pendingFocusDomId);
       if (el) {
         el.scrollIntoView({ behavior: "smooth", block: "center" });
         if ("focus" in el && typeof el.focus === "function") {
           (el as HTMLElement).focus();
         }
+        clearPendingFocus();
+        return;
       }
-      clearPendingFocus();
-    }, 45);
-    return () => window.clearTimeout(timer);
+      attempts += 1;
+      if (attempts < 15) {
+        timer = window.setTimeout(tryFocus, 40);
+      } else {
+        clearPendingFocus();
+      }
+    };
+    timer = window.setTimeout(tryFocus, 45);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [clearPendingFocus, pendingFocusDomId, section]);
 
   useEffect(() => {
@@ -329,8 +346,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         <span
           className={`text-[11px] font-mono tabular-nums px-1.5 py-0.5 rounded shrink-0 ${
             selectedAppCount > 0
-              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-              : "bg-white/[0.06] text-fg-muted"
+              ? "bg-accent-soft text-accent-fg border border-accent-border"
+              : "bg-surface-chip text-fg-muted"
           }`}
         >
           {selectedAppCount}
@@ -403,11 +420,11 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             ? "success"
             : undefined,
       badge: isWipeArmed ? (
-        <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 border border-rose-500/40 shrink-0">
+        <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-danger-soft text-danger-fg border border-danger-border shrink-0">
           {t.v05.wipeBadge}
         </span>
       ) : isTauri && isToGoMode ? (
-        <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 shrink-0">
+        <span className="text-[10.5px] font-semibold px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border shrink-0">
           {t.v05.toGoBadge}
         </span>
       ) : readiness.sectionStatus.flash === "error" ? (
@@ -464,7 +481,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         <div
           onClick={() => setMobileDrawerOpen(false)}
           aria-hidden="true"
-          className="fixed inset-0 z-30 bg-black/75 backdrop-blur-[2px] md:hidden"
+          className="fixed inset-0 z-30 bg-overlay-backdrop backdrop-blur-[2px] md:hidden"
         />
       )}
 
@@ -488,7 +505,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 onClick={() => setDesktopCollapsed(false)}
                 title={t.workbench.status.expandSidebar}
                 aria-label={t.workbench.status.expandSidebar}
-                className="gfl-touch-target w-10 h-9 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-emerald-400 hover:text-emerald-300 transition cursor-pointer"
+                className="gfl-touch-target w-10 h-9 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-accent-fg transition cursor-pointer"
               >
                 <PanelLeftOpen className="w-4 h-4" />
               </button>
@@ -502,10 +519,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                       : t.workbench.status.hardwareOk
                   }
                   aria-label={t.v05.preflightModal.title}
-                  className={`gfl-touch-target w-10 h-8 rounded-md border flex items-center justify-center transition cursor-pointer ${
+                  className={`gfl-touch-target w-10 h-8 rounded-lg border flex items-center justify-center transition cursor-pointer ${
                     actionableAdvisories.length > 0
-                      ? "bg-amber-500/[0.1] border-amber-500/35 text-amber-300 hover:bg-amber-500/[0.16]"
-                      : "bg-surface-2 border-border-subtle text-emerald-400 hover:bg-surface-hover"
+                      ? "bg-warning-soft border-warning-border text-warning-fg hover:opacity-90"
+                      : "bg-surface-2 border-border-subtle text-success-fg hover:bg-surface-hover"
                   }`}
                 >
                   {actionableAdvisories.length > 0 ? (
@@ -518,7 +535,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 !isTauri && (
                   <div
                     title={t.workbench.status.webWorkshopSidebarBadge}
-                    className="w-10 h-8 rounded-md bg-emerald-500/[0.1] border border-emerald-500/35 flex items-center justify-center text-emerald-400"
+                    className="w-10 h-8 rounded-lg bg-accent-soft border border-accent-border flex items-center justify-center text-accent-fg"
                   >
                     <Sparkles className="w-3.5 h-3.5" />
                   </div>
@@ -529,15 +546,15 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             <>
               <div className="flex items-center justify-between gap-1.5">
                 <div className="flex items-center gap-2 min-w-0">
-                  <div className="w-7 h-7 rounded-md bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0">
-                    <Terminal className="w-4 h-4 stroke-[2.5]" />
+                  <div className="w-7 h-7 rounded-lg bg-accent-solid flex items-center justify-center text-accent-on shrink-0 shadow-card">
+                    <Compass className="w-4 h-4 stroke-[2.25]" />
                   </div>
                   <div className="min-w-0 flex items-center gap-1.5">
                     <span className="font-semibold text-[14px] tracking-tight text-fg-primary truncate">
                       GoForLinux
                     </span>
                     {!isTauri && (
-                      <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                      <span className="text-[10.5px] font-medium px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border shrink-0">
                         {t.v05.webBadge}
                       </span>
                     )}
@@ -567,8 +584,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               </div>
 
               {!isTauri ? (
-                <div className="px-2.5 py-1.5 rounded-md bg-emerald-500/[0.08] border border-emerald-500/25 flex items-center gap-1.5 text-xs text-emerald-200">
-                  <Sparkles className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <div className="px-2.5 py-1.5 rounded-lg bg-accent-soft border border-accent-border flex items-center gap-1.5 text-xs text-accent-fg">
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate font-medium">
                     {t.workbench.status.webWorkshopSidebarBadge}
                   </span>
@@ -581,17 +598,17 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                       setMobileDrawerOpen(false);
                       setPreflightModalOpen(true);
                     }}
-                    className={`gfl-touch-target w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md border text-xs transition cursor-pointer ${
+                    className={`gfl-touch-target w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition cursor-pointer ${
                       actionableAdvisories.length > 0
-                        ? "bg-amber-500/[0.08] border-amber-500/30 text-amber-200 hover:bg-amber-500/[0.14]"
+                        ? "bg-warning-soft border-warning-border text-warning-fg hover:opacity-90"
                         : "bg-surface-2 border-border-subtle text-fg-secondary hover:bg-surface-hover"
                     }`}
                   >
                     <span className="inline-flex items-center gap-1.5 truncate">
                       {actionableAdvisories.length > 0 ? (
-                        <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <AlertTriangle className="w-3.5 h-3.5 text-warning-fg shrink-0" />
                       ) : (
-                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <ShieldCheck className="w-3.5 h-3.5 text-success-fg shrink-0" />
                       )}
                       <span className="truncate">
                         {actionableAdvisories.length > 0
@@ -624,14 +641,14 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   title={`${item.title} — ${item.subtitle}`}
                   aria-label={item.title}
                   onClick={() => handleStepChange(item.id)}
-                  className={`gfl-touch-target w-10 h-10 mx-auto rounded-md relative flex items-center justify-center transition cursor-pointer ${
+                  className={`gfl-touch-target w-10 h-10 mx-auto rounded-lg relative flex items-center justify-center transition cursor-pointer ${
                     active
-                      ? "bg-white/[0.1] text-emerald-400"
+                      ? "bg-accent-soft text-accent-fg"
                       : "text-fg-muted hover:text-fg-primary hover:bg-surface-hover-soft"
                   }`}
                 >
                   {active && (
-                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[18px] rounded-r bg-emerald-400" />
+                    <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[18px] rounded-r bg-accent-solid" />
                   )}
                   {item.icon}
                   {item.railStatus && (
@@ -639,10 +656,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                       aria-hidden="true"
                       className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ${
                         item.railStatus === "danger"
-                          ? "bg-rose-400"
+                          ? "bg-danger-solid"
                           : item.railStatus === "warning"
-                            ? "bg-amber-400"
-                            : "bg-emerald-400"
+                            ? "bg-warning-solid"
+                            : "bg-success-solid"
                       }`}
                     />
                   )}
@@ -656,19 +673,19 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 type="button"
                 aria-current={active ? "page" : undefined}
                 onClick={() => handleStepChange(item.id)}
-                className={`gfl-touch-target w-full text-left px-3 py-2.5 rounded-md relative transition cursor-pointer ${
+                className={`gfl-touch-target w-full text-left px-3 py-2.5 rounded-lg relative transition cursor-pointer ${
                   active
-                    ? "bg-white/[0.08] text-fg-primary"
-                    : "text-fg-muted hover:text-fg-primary hover:bg-surface-hover-soft"
+                    ? "bg-surface-2 text-fg-primary shadow-card border border-border-subtle"
+                    : "text-fg-muted hover:text-fg-primary hover:bg-surface-hover-soft border border-transparent"
                 }`}
               >
                 {active && (
-                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[20px] rounded-r bg-emerald-400" />
+                  <span className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-[20px] rounded-r bg-accent-solid" />
                 )}
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-2 min-w-0">
                     <span
-                      className={active ? "text-emerald-400" : "text-fg-muted"}
+                      className={active ? "text-accent-fg" : "text-fg-muted"}
                     >
                       {item.icon}
                     </span>
@@ -692,9 +709,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           }`}
         >
           {!isRail && activeRecipeBanner && (
-            <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs">
+            <div className="rounded-lg bg-accent-soft border border-accent-border px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs">
               <div className="min-w-0">
-                <div className="flex items-center gap-1 text-emerald-300 font-medium truncate">
+                <div className="flex items-center gap-1 text-accent-fg font-medium truncate">
                   <Sparkles className="w-3 h-3 shrink-0" />
                   <span className="truncate">{activeRecipeBanner.title}</span>
                 </div>
@@ -721,13 +738,24 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
           {isRail ? (
             <div className="flex flex-col items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setUiMode("guided")}
+                disabled={isBusy}
+                title={t.guided.modeSwitch.toGuidedTitle}
+                aria-label={t.guided.modeSwitch.toGuided}
+                className="gfl-touch-target w-10 h-8 rounded-lg bg-accent-soft hover:bg-accent-soft-strong disabled:opacity-40 disabled:pointer-events-none border border-accent-border flex items-center justify-center text-accent-fg transition cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+              </button>
+              <ThemeToggle compact className="w-10" />
               {isTauri && (
                 <button
                   type="button"
                   onClick={() => setToolsModalOpen(true)}
                   title={t.v05.toolsBtn}
                   aria-label={t.v05.toolsBtn}
-                  className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
+                  className="gfl-touch-target w-10 h-8 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
                 >
                   <Wrench className="w-3.5 h-3.5" />
                 </button>
@@ -738,7 +766,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 disabled={isBusy}
                 title={t.recipes.button}
                 aria-label={t.recipes.button}
-                className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
+                className="gfl-touch-target w-10 h-8 rounded-lg bg-surface-2 hover:bg-surface-hover disabled:opacity-40 disabled:pointer-events-none border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
               >
                 <Share2 className="w-3.5 h-3.5" />
               </button>
@@ -747,7 +775,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 onClick={() => setPreviewOpen(true)}
                 title={t.nav.previewConfig}
                 aria-label={t.nav.previewConfig}
-                className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
+                className="gfl-touch-target w-10 h-8 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
               >
                 <Eye className="w-3.5 h-3.5" />
               </button>
@@ -755,13 +783,30 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={() => setUiLang(nextUiLang(uiLang))}
                 title={`${UI_LANG_LABELS[uiLang].full} → ${UI_LANG_LABELS[nextUiLang(uiLang)].full}`}
-                className="gfl-touch-target w-10 h-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-[11px] font-semibold text-fg-primary transition cursor-pointer"
+                className="gfl-touch-target w-10 h-8 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-subtle flex items-center justify-center text-[11px] font-semibold text-fg-primary transition cursor-pointer"
               >
                 {UI_LANG_LABELS[uiLang].short}
               </button>
             </div>
           ) : (
             <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-1.5">
+                <button
+                  type="button"
+                  disabled={isBusy}
+                  onClick={() => {
+                    setMobileDrawerOpen(false);
+                    setUiMode("guided");
+                  }}
+                  title={t.guided.modeSwitch.toGuidedTitle}
+                  className="gfl-touch-target flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-accent-soft hover:bg-accent-soft-strong disabled:opacity-40 disabled:pointer-events-none border border-accent-border inline-flex items-center justify-center gap-1.5 text-xs font-medium text-accent-fg transition cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{t.guided.modeSwitch.toGuided}</span>
+                </button>
+                <ThemeToggle />
+              </div>
+
               {isTauri && (
                 <button
                   type="button"
@@ -769,9 +814,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                     setMobileDrawerOpen(false);
                     setToolsModalOpen(true);
                   }}
-                  className="gfl-touch-target w-full h-8 px-2.5 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center gap-1.5 text-xs text-fg-secondary hover:text-fg-primary transition cursor-pointer"
+                  className="gfl-touch-target w-full h-8 px-2.5 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center gap-1.5 text-xs text-fg-secondary hover:text-fg-primary transition cursor-pointer"
                 >
-                  <Wrench className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <Wrench className="w-3.5 h-3.5 text-accent-fg shrink-0" />
                   <span className="truncate">{t.v05.toolsBtn}</span>
                 </button>
               )}
@@ -849,10 +894,10 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           >
             <Menu className="w-4 h-4 text-fg-secondary shrink-0" aria-hidden="true" />
             <span
-              className="w-5 h-5 rounded bg-emerald-500 flex items-center justify-center text-zinc-950 shrink-0"
+              className="w-5 h-5 rounded-md bg-accent-solid flex items-center justify-center text-accent-on shrink-0"
               aria-hidden="true"
             >
-              <Terminal className="w-3 h-3 stroke-[2.5]" />
+              <Compass className="w-3 h-3 stroke-[2.25]" />
             </span>
             <span className="sr-only">{t.workbench.status.openNavMenu}: </span>
             <span className="text-xs font-semibold truncate">
@@ -861,13 +906,24 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
           </button>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            <ThemeToggle compact />
+            <button
+              type="button"
+              onClick={() => setUiMode("guided")}
+              disabled={isBusy}
+              title={t.guided.modeSwitch.toGuidedTitle}
+              aria-label={t.guided.modeSwitch.toGuided}
+              className="gfl-touch-target h-8 px-2 rounded-lg bg-accent-soft hover:bg-accent-soft-strong disabled:opacity-40 border border-accent-border inline-flex items-center justify-center gap-1 text-xs font-medium text-accent-fg transition cursor-pointer"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+            </button>
             <button
               type="button"
               onClick={() => setRecipeModalOpen(true)}
               disabled={isBusy}
               title={t.recipes.button}
               aria-label={t.recipes.button}
-              className="gfl-touch-target h-8 w-8 rounded-md bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-border-subtle inline-flex items-center justify-center text-fg-primary transition cursor-pointer"
+              className="gfl-touch-target h-8 w-8 rounded-lg bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-border-subtle inline-flex items-center justify-center text-fg-primary transition cursor-pointer"
             >
               <Share2 className="w-3.5 h-3.5" />
             </button>
@@ -876,7 +932,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               onClick={() => setPreviewOpen(true)}
               title={t.nav.previewConfig}
               aria-label={t.nav.previewConfig}
-              className="gfl-touch-target h-8 w-8 rounded-md bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center text-fg-primary transition cursor-pointer"
+              className="gfl-touch-target h-8 w-8 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center text-fg-primary transition cursor-pointer"
             >
               <Eye className="w-3.5 h-3.5" />
             </button>
@@ -884,7 +940,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
               aria-label="UI Language"
               value={uiLang}
               onChange={(e) => setUiLang(e.target.value as UiLang)}
-              className="gfl-touch-target h-8 px-2 rounded-md bg-surface-2 border border-border-subtle text-xs font-semibold text-fg-primary cursor-pointer"
+              className="gfl-touch-target h-8 px-2 rounded-lg bg-surface-2 border border-border-subtle text-xs font-semibold text-fg-primary cursor-pointer"
             >
               {UI_LANG_ORDER.map((code) => (
                 <option key={code} value={code}>
@@ -897,9 +953,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
         {/* Slim Web Recipe Studio Banner (Download / OS Picker live cleanly in Step 3) */}
         {webLiveRecipe && (
-          <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-emerald-500/[0.07] border-b border-emerald-500/25 flex items-center justify-between gap-2 text-xs">
+          <div className="shrink-0 px-3.5 sm:px-6 py-2 bg-accent-soft border-b border-accent-border flex items-center justify-between gap-2 text-xs">
             <div className="hidden md:flex items-center gap-2 min-w-0">
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-semibold shrink-0">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-accent-soft-strong text-accent-fg font-semibold shrink-0">
                 <Sparkles className="w-3 h-3" />
                 <span>{t.recipes.webHubBadge}</span>
               </span>
@@ -951,9 +1007,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         )}
 
         {isBusy && (
-          <div className="min-h-8 shrink-0 px-3.5 sm:px-6 py-1 bg-amber-500/[0.09] border-b border-amber-500/30 flex items-center justify-between text-xs text-amber-200">
+          <div className="min-h-8 shrink-0 px-3.5 sm:px-6 py-1 bg-warning-soft border-b border-warning-border flex items-center justify-between text-xs text-warning-fg">
             <span className="inline-flex items-center gap-1.5 truncate">
-              <ShieldAlert className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">{t.workbench.status.buildingLocked}</span>
             </span>
           </div>
@@ -1041,13 +1097,13 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         maxWidthClass="max-w-lg"
       >
         {hostPreflight && (
-          <div className="rounded-xl bg-surface-elevated border border-border-control/70 p-5 space-y-4 shadow-2xl">
+          <div className="rounded-2xl bg-surface-elevated border border-border-subtle p-5 space-y-4 shadow-elevated">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2 text-[15px] font-semibold text-fg-primary">
                 {actionableAdvisories.length > 0 ? (
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  <AlertTriangle className="w-4 h-4 text-warning-fg shrink-0" />
                 ) : (
-                  <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <ShieldCheck className="w-4 h-4 text-success-fg shrink-0" />
                 )}
                 <h2 id={preflightTitleId}>{t.v05.preflightModal.title}</h2>
               </div>
@@ -1106,7 +1162,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
                   <div className="text-[11px] text-fg-muted">
                     {t.v05.preflightModal.bootMenuLabel}
                   </div>
-                  <div className="font-mono font-semibold text-emerald-300 mt-0.5 truncate">
+                  <div className="font-mono font-semibold text-accent-fg mt-0.5 truncate">
                     {hostPreflight.system_manufacturer
                       ? `${hostPreflight.system_manufacturer} · `
                       : ""}
@@ -1134,7 +1190,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
 
             {hostPreflight.gpus[0] && (
               <div className="flex items-center gap-2 rounded-md bg-surface-well border border-border-subtle px-3 py-2 text-xs text-fg-secondary">
-                <Cpu className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <Cpu className="w-3.5 h-3.5 text-accent-fg shrink-0" />
                 <span className="truncate">{hostPreflight.gpus[0].name}</span>
               </div>
             )}
@@ -1210,9 +1266,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         srTitle={t.studio.resetModalTitle}
         lockClose={isBusy}
       >
-        <div className="rounded-xl bg-surface-elevated border border-border-control/70 p-5 space-y-3.5 shadow-2xl">
+        <div className="rounded-2xl bg-surface-elevated border border-border-subtle p-5 space-y-3.5 shadow-elevated">
           <div className="flex items-center gap-2 text-fg-primary font-semibold text-sm">
-            <RotateCcw className="w-4 h-4 text-amber-400 shrink-0" />
+            <RotateCcw className="w-4 h-4 text-warning-fg shrink-0" />
             <h3 id={resetTitleId}>{t.studio.resetModalTitle}</h3>
           </div>
           <p className="text-xs text-fg-secondary leading-relaxed">

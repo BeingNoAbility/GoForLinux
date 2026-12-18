@@ -64,7 +64,7 @@ const CATEGORY_ORDER: UnifiedAppCategory[] = [
   "dev_creator",
 ];
 
-function AppIconBadge({
+export function AppIconBadge({
   iconUrl,
   monogram,
   name,
@@ -87,9 +87,9 @@ function AppIconBadge({
 
   return (
     <div
-      className={`relative w-8 h-8 rounded-md flex items-center justify-center text-[11px] font-mono font-semibold shrink-0 border overflow-hidden ${
+      className={`relative w-8 h-8 rounded-lg flex items-center justify-center text-[11px] font-mono font-semibold shrink-0 border overflow-hidden ${
         selected
-          ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-300"
+          ? "bg-accent-soft border-accent-border text-accent-fg"
           : "bg-surface-well border-border-subtle text-fg-secondary"
       }`}
     >
@@ -199,7 +199,9 @@ export function PanelApps() {
                 app_id: string;
               }
             ).app_id
-          : undefined);
+          : app.immutable_installer?.kind === "flatpak"
+            ? app.immutable_installer.app_id
+            : undefined);
       const delegatedIconUrl = delegatedFlatpakId
         ? (knownFlatpaks[delegatedFlatpakId]?.icon_url ?? null)
         : null;
@@ -348,7 +350,7 @@ export function PanelApps() {
           </p>
         </div>
 
-        <div className="rounded-lg bg-surface-2 border border-border-subtle px-3.5 py-2.5 space-y-2.5">
+        <div className="rounded-xl bg-surface-2 border border-border-subtle shadow-card px-3.5 py-2.5 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-xs">
               <span className="font-semibold text-fg-primary">
@@ -357,7 +359,7 @@ export function PanelApps() {
               <span
                 className={`font-mono tabular-nums px-1.5 py-0.5 rounded text-[11px] ${
                   selectedAppCount > 0
-                    ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                    ? "bg-accent-soft text-accent-fg border border-accent-border"
                     : "bg-surface-well text-fg-muted"
                 }`}
               >
@@ -382,7 +384,7 @@ export function PanelApps() {
                   type="button"
                   onClick={() => setQueueOpen((v) => !v)}
                   aria-expanded={queueOpen}
-                  className="gfl-touch-target inline-flex items-center gap-1 text-xs font-medium text-emerald-300 hover:text-emerald-200 cursor-pointer select-none"
+                  className="gfl-touch-target inline-flex items-center gap-1 text-xs font-medium text-accent-fg hover:underline cursor-pointer select-none"
                 >
                   <span>
                     {queueOpen
@@ -414,7 +416,7 @@ export function PanelApps() {
                   key={`sel-cur-${id}`}
                   type="button"
                   onClick={() => toggleCuratedApp(id)}
-                  className="gfl-touch-target min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.1] hover:bg-emerald-500/20 border border-emerald-500/35 text-xs text-fg-primary inline-flex items-center gap-1.5 transition cursor-pointer select-none"
+                  className="gfl-touch-target min-h-7 py-1 px-2.5 rounded-md bg-accent-soft hover:bg-accent-soft-strong border border-accent-border text-xs text-fg-primary inline-flex items-center gap-1.5 transition cursor-pointer select-none"
                 >
                   <span>{getMemberLabel("curated", id)}</span>
                   <X className="w-3 h-3 text-fg-muted hover:text-fg-primary" />
@@ -425,7 +427,7 @@ export function PanelApps() {
                   key={`sel-fp-${id}`}
                   type="button"
                   onClick={() => toggleFlatpakApp(id)}
-                  className="gfl-touch-target min-h-7 py-1 px-2.5 rounded bg-emerald-500/[0.1] hover:bg-emerald-500/20 border border-emerald-500/35 text-xs text-fg-primary inline-flex items-center gap-1.5 transition cursor-pointer select-none"
+                  className="gfl-touch-target min-h-7 py-1 px-2.5 rounded-md bg-accent-soft hover:bg-accent-soft-strong border border-accent-border text-xs text-fg-primary inline-flex items-center gap-1.5 transition cursor-pointer select-none"
                 >
                   <span>{getMemberLabel("flatpak", id)}</span>
                   <X className="w-3 h-3 text-fg-muted hover:text-fg-primary" />
@@ -439,7 +441,7 @@ export function PanelApps() {
       {/* Transparent, Customizable Tri-State Scenario Bundles */}
       <section className="space-y-2.5">
         <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
-          <Boxes className="w-4 h-4 text-emerald-400" />
+          <Boxes className="w-4 h-4 text-accent-fg" />
           <h2>{t.step3.presetsTitle}</h2>
         </div>
 
@@ -459,12 +461,12 @@ export function PanelApps() {
             return (
               <div
                 key={preset.id}
-                className={`rounded-lg p-3.5 border transition flex flex-col justify-between gap-2.5 ${
+                className={`rounded-xl p-3.5 border transition flex flex-col justify-between gap-2.5 shadow-card ${
                   isAll
-                    ? "bg-emerald-500/[0.08] border-emerald-500/55"
+                    ? "bg-accent-soft border-accent-solid"
                     : isPartial
-                      ? "bg-surface-2 border-emerald-500/35"
-                      : "bg-surface-2 hover:bg-surface-hover border-border-subtle"
+                      ? "bg-surface-2 border-accent-border"
+                      : "bg-surface-2 hover:bg-surface-hover-soft border-border-subtle"
                 }`}
               >
                 <button
@@ -479,9 +481,9 @@ export function PanelApps() {
                       <span
                         className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
                           isAll
-                            ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                            ? "bg-accent-solid border-accent-solid text-accent-on"
                             : isPartial
-                              ? "bg-emerald-500/20 border-emerald-400 text-emerald-300"
+                              ? "bg-accent-soft-strong border-accent-solid text-accent-fg"
                               : "bg-surface-well border-border-control text-transparent"
                         }`}
                       >
@@ -501,9 +503,9 @@ export function PanelApps() {
                     <span
                       className={`text-[11px] font-mono tabular-nums px-2 py-0.5 rounded shrink-0 ${
                         isAll
-                          ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                          ? "bg-accent-soft text-accent-fg border border-accent-border"
                           : isPartial
-                            ? "bg-surface-well text-emerald-300 border border-emerald-500/30"
+                            ? "bg-surface-well text-accent-fg border border-accent-border"
                             : "text-fg-muted"
                       }`}
                     >
@@ -539,18 +541,18 @@ export function PanelApps() {
                           role="checkbox"
                           aria-checked={member.selected}
                           onClick={handleMemberClick}
-                          className={`gfl-touch-target min-h-7 py-1 px-2.5 rounded text-xs inline-flex items-center gap-1.5 transition cursor-pointer select-none ${
+                          className={`gfl-touch-target min-h-7 py-1 px-2.5 rounded-md text-xs inline-flex items-center gap-1.5 transition cursor-pointer select-none ${
                             member.selected
-                              ? "bg-surface-well hover:bg-surface-hover-soft border border-emerald-500/40 text-fg-primary"
+                              ? "bg-surface-2 hover:bg-surface-hover-soft border border-accent-border text-fg-primary"
                               : isPartial
-                                ? "bg-transparent hover:bg-white/[0.04] border border-dashed border-border-control text-fg-muted line-through"
-                                : "bg-surface-well/70 hover:bg-surface-well border border-border-subtle text-fg-secondary hover:text-fg-primary"
+                                ? "bg-transparent hover:bg-surface-chip border border-dashed border-border-control text-fg-muted line-through"
+                                : "bg-surface-well hover:bg-surface-hover-soft border border-border-subtle text-fg-secondary hover:text-fg-primary"
                           }`}
                         >
                           <span
                             className={`w-3.5 h-3.5 rounded-[3px] flex items-center justify-center shrink-0 ${
                               member.selected
-                                ? "bg-emerald-500 text-zinc-950"
+                                ? "bg-accent-solid text-accent-on"
                                 : "border border-border-control text-transparent"
                             }`}
                           >
@@ -568,17 +570,17 @@ export function PanelApps() {
                       role="checkbox"
                       aria-checked={experience.gaming_ready}
                       onClick={() => toggleGamingReadyExplicit()}
-                      className={`gfl-touch-target w-full px-2.5 py-1.5 rounded border text-xs flex items-center justify-between gap-2 transition cursor-pointer select-none ${
+                      className={`gfl-touch-target w-full px-2.5 py-1.5 rounded-md border text-xs flex items-center justify-between gap-2 transition cursor-pointer select-none ${
                         experience.gaming_ready
-                          ? "bg-emerald-500/[0.09] border-emerald-500/35 text-emerald-200"
-                          : "bg-surface-well/70 border-dashed border-border-control text-fg-muted hover:text-fg-primary"
+                          ? "bg-accent-soft border-accent-border text-accent-fg"
+                          : "bg-surface-well border-dashed border-border-control text-fg-muted hover:text-fg-primary"
                       }`}
                     >
                       <span className="inline-flex items-center gap-1.5 truncate">
                         <Gamepad2
                           className={`w-3.5 h-3.5 shrink-0 ${
                             experience.gaming_ready
-                              ? "text-emerald-400"
+                              ? "text-accent-fg"
                               : "text-fg-muted"
                           }`}
                         />
@@ -589,7 +591,7 @@ export function PanelApps() {
                       <span
                         className={`w-3.5 h-3.5 rounded-[3px] flex items-center justify-center shrink-0 ${
                           experience.gaming_ready
-                            ? "bg-emerald-500 text-zinc-950"
+                            ? "bg-accent-solid text-accent-on"
                             : "border border-border-control text-transparent"
                         }`}
                       >
@@ -604,9 +606,9 @@ export function PanelApps() {
         </div>
 
         {preservedAppsNotice.length > 0 && (
-          <div className="rounded-md bg-surface-2 border border-border-subtle px-3 py-2 flex items-center justify-between gap-2 text-xs text-fg-secondary">
+          <div className="rounded-lg bg-surface-2 border border-border-subtle px-3 py-2 flex items-center justify-between gap-2 text-xs text-fg-secondary">
             <span className="inline-flex items-center gap-1.5">
-              <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <Info className="w-3.5 h-3.5 text-accent-fg shrink-0" />
               <span>
                 {t.bundleExtras.preservedNotice}
                 <strong className="text-fg-primary">
@@ -627,7 +629,7 @@ export function PanelApps() {
       </section>
 
       {/* Unified Categorized Software Library (Native + Flathub) */}
-      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+      <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3.5">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h2 className="text-[13.5px] font-semibold text-fg-primary">
@@ -640,7 +642,7 @@ export function PanelApps() {
           <div className="flex items-center gap-3">
             {flathubSearching && (
               <span className="inline-flex items-center gap-1.5 text-xs text-fg-muted">
-                <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-emerald-400" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-accent-fg" />
                 <span>{t.step3.searching}</span>
               </span>
             )}
@@ -654,7 +656,7 @@ export function PanelApps() {
               <span
                 className={`w-3.5 h-3.5 rounded-[3px] flex items-center justify-center border shrink-0 ${
                   showPkgFormats
-                    ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                    ? "bg-accent-solid border-accent-solid text-accent-on"
                     : "bg-surface-well border-border-control text-transparent"
                 }`}
               >
@@ -704,8 +706,8 @@ export function PanelApps() {
         </div>
 
         {unifiedEntries.some((e) => e.id === "com.valvesoftware.Steam") && (
-          <div className="rounded-md bg-emerald-500/[0.08] border border-emerald-500/30 px-3 py-2 flex items-start gap-2 text-xs text-emerald-100 leading-relaxed">
-            <Info className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+          <div className="rounded-lg bg-accent-soft border border-accent-border px-3 py-2 flex items-start gap-2 text-xs text-fg-secondary leading-relaxed">
+            <Info className="w-3.5 h-3.5 text-accent-fg shrink-0 mt-0.5" />
             <span>{t.bundleExtras.nativeSteamTip}</span>
           </div>
         )}
@@ -753,9 +755,9 @@ export function PanelApps() {
                       : undefined
                   }
                   onClick={handleToggle}
-                  className={`gfl-touch-target text-left rounded-md p-3 border flex items-start justify-between gap-2.5 transition cursor-pointer select-none ${
+                  className={`gfl-touch-target text-left rounded-lg p-3 border flex items-start justify-between gap-2.5 transition cursor-pointer select-none ${
                     entry.selected
-                      ? "bg-emerald-500/[0.08] border-emerald-400/60"
+                      ? "bg-accent-soft border-accent-solid"
                       : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
                   }`}
                 >
@@ -774,7 +776,7 @@ export function PanelApps() {
                         {entry.verified && (
                           <span
                             title={t.step3.verified}
-                            className="text-emerald-400 shrink-0"
+                            className="text-accent-fg shrink-0"
                           >
                             <BadgeCheck className="w-3.5 h-3.5" />
                           </span>
@@ -790,7 +792,7 @@ export function PanelApps() {
                             <span
                               className={`text-[10.5px] font-mono px-1.5 py-0.5 rounded border ${
                                 entry.badgeKind === "pre_baked"
-                                  ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-300"
+                                  ? "bg-accent-soft border-accent-border text-accent-fg"
                                   : "bg-surface-2 border-border-subtle text-fg-muted"
                               }`}
                             >
@@ -798,7 +800,7 @@ export function PanelApps() {
                             </span>
                           )}
                           {entry.kind === "curated" && entry.id === "steam" && (
-                            <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-medium">
+                            <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-accent-soft border border-accent-border text-accent-fg font-medium">
                               {t.flashExtras.nativeSteamRecommendedBadge}
                             </span>
                           )}
@@ -810,7 +812,7 @@ export function PanelApps() {
                   <span
                     className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
                       entry.selected
-                        ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                        ? "bg-accent-solid border-accent-solid text-accent-on"
                         : "bg-surface-2 border-border-control text-transparent"
                     }`}
                   >

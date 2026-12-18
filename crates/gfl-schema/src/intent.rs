@@ -128,6 +128,11 @@ pub struct NetworkConfig {
     pub wifi: Option<WifiConfig>,
     #[serde(default)]
     pub proxy: ProxyConfig,
+    /// Optional HTTPS GitHub mirror accelerator prefix (e.g. `https://gh-proxy.com/`) or `{url}`
+    /// template used when fetching GitHub release assets, `SHA256SUMS`/`.minisig`, and remote
+    /// catalog updates. Ed25519 Minisign + SHA-256 verification remain strictly enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github_mirror: Option<String>,
 }
 
 /// Wi-Fi key management mode.
@@ -201,9 +206,13 @@ pub enum ProxyMode {
 
 /// Ordered mirror fallback chains (fastest first) produced by the speed test.
 /// Empty lists mean "use the catalog's default order for my region".
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MirrorSelection {
+    /// Whether to use regional third-party mirrors (ISO, APT/DNF, RPM Fusion, Flathub, CN dev).
+    /// Defaults to `true`. When `false`, only upstream official endpoints are used end-to-end.
+    #[serde(default = "default_true")]
+    pub use_mirrors: bool,
     #[serde(default)]
     pub iso: Vec<String>,
     #[serde(default)]
@@ -212,6 +221,18 @@ pub struct MirrorSelection {
     pub rpmfusion: Vec<String>,
     #[serde(default)]
     pub flathub: Vec<String>,
+}
+
+impl Default for MirrorSelection {
+    fn default() -> Self {
+        Self {
+            use_mirrors: true,
+            iso: Vec::new(),
+            pkg: Vec::new(),
+            rpmfusion: Vec::new(),
+            flathub: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

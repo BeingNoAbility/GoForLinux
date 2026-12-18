@@ -19,21 +19,21 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
 
 const VARIANT_CLASSES: Record<ButtonVariant, string> = {
   primary:
-    "bg-emerald-500 hover:bg-emerald-400 active:bg-emerald-600 text-zinc-950 font-semibold border border-emerald-400/50 shadow-xs",
+    "bg-accent-solid hover:bg-accent-hover active:bg-accent-active text-accent-on font-semibold border border-accent-solid shadow-card active:scale-[0.99]",
   secondary:
-    "bg-surface-2 hover:bg-surface-hover active:bg-surface-hover-strong text-fg-primary font-medium border border-border-control/80",
+    "bg-surface-2 hover:bg-surface-hover active:bg-surface-hover-strong text-fg-primary font-medium border border-border-control shadow-card",
   ghost:
     "bg-transparent hover:bg-surface-hover/80 text-fg-secondary hover:text-fg-primary font-medium border border-transparent",
   danger:
-    "bg-danger-solid hover:bg-danger-hover active:bg-rose-800 text-white font-semibold border border-rose-400/40 shadow-xs",
+    "bg-danger-solid hover:bg-danger-hover active:opacity-95 text-danger-on font-semibold border border-danger-solid shadow-card active:scale-[0.99]",
   warning:
-    "bg-warning-solid hover:bg-warning-hover active:bg-amber-700 text-zinc-950 font-semibold border border-amber-300/50 shadow-xs",
+    "bg-warning-solid hover:bg-warning-hover active:opacity-95 text-warning-on font-semibold border border-warning-border shadow-card active:scale-[0.99]",
 };
 
 const SIZE_CLASSES: Record<ButtonSize, string> = {
-  sm: "h-8 px-2.5 text-xs gap-1.5 rounded-md",
-  md: "h-9 px-3.5 text-[13px] gap-2 rounded-md",
-  lg: "h-10 px-4 text-sm gap-2 rounded-lg",
+  sm: "h-8 px-2.5 text-xs gap-1.5 rounded-lg",
+  md: "h-9 px-3.5 text-[13px] gap-2 rounded-lg",
+  lg: "h-10 px-4.5 text-sm gap-2 rounded-xl",
 };
 
 export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(

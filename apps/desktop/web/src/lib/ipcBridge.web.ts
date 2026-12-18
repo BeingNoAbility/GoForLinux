@@ -32,6 +32,7 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
+  ToGoInspectResult,
   UsbSpeedBenchmarkReport,
   UserIntent,
   VentoyInstalledRecipe,
@@ -102,8 +103,41 @@ function rankRegionMirrors(
   poolId: string,
   pool: MirrorPool,
   region: RegionProfile,
+  useMirrors = true,
 ): MirrorSpeedReport {
-  const regionTags = region === "global" ? ["global"] : [region, "global"];
+  if (!useMirrors) {
+    const official = pool.mirrors.find((m) => m.official) ?? pool.mirrors[0];
+    return {
+      pool_id: poolId,
+      region_tags: ["official"],
+      tested_at: Math.floor(Date.now() / 1000),
+      results: official
+        ? [
+            {
+              mirror_id: official.id,
+              name: official.name,
+              base_url: official.base_url,
+              official: true,
+              reachable: true,
+              http_status: null,
+              ttfb_ms: null,
+              throughput_kbps: null,
+              score: 100,
+              error: null,
+            },
+          ]
+        : [],
+      ordered_fallback_urls: official ? [official.base_url] : [],
+    };
+  }
+  const regionTags =
+    region === "jp"
+      ? ["jp", "apac", "global"]
+      : region === "kr"
+        ? ["kr", "apac", "global"]
+        : region === "cn"
+          ? ["cn", "global"]
+          : ["global"];
   const results = pool.mirrors
     .map((m, idx) => {
       const matches =
@@ -148,7 +182,7 @@ export async function subscribeDeepLinkRecipe(
 }
 
 export const gflApi = {
-  async getCatalog(): Promise<CatalogResponse> {
+  async getCatalog(_githubMirror?: string | null): Promise<CatalogResponse> {
     return {
       catalog: BUNDLED_CATALOG,
       source: "bundled",
@@ -279,6 +313,7 @@ export const gflApi = {
     region: RegionProfile,
     _timezone: string,
     _proxy: ProxyConfig,
+    useMirrors = true,
   ): Promise<SpeedtestBundle> {
     const spec =
       BUNDLED_CATALOG.distros.find((d) => d.id === distroId) ??
@@ -289,22 +324,26 @@ export const gflApi = {
         spec.pools.iso,
         BUNDLED_CATALOG.mirror_pools[spec.pools.iso],
         region,
+        useMirrors,
       ),
       pkg: rankRegionMirrors(
         spec.pools.pkg,
         BUNDLED_CATALOG.mirror_pools[spec.pools.pkg],
         region,
+        useMirrors,
       ),
       flathub: rankRegionMirrors(
         spec.pools.flathub,
         BUNDLED_CATALOG.mirror_pools[spec.pools.flathub],
         region,
+        useMirrors,
       ),
       rpmfusion: spec.pools.rpmfusion
         ? rankRegionMirrors(
             spec.pools.rpmfusion,
             BUNDLED_CATALOG.mirror_pools[spec.pools.rpmfusion],
             region,
+            useMirrors,
           )
         : null,
     };
@@ -420,8 +459,21 @@ export const gflApi = {
     _distroId: string,
     _verifyChecksum = false,
     _proxy?: ProxyConfig,
+    _githubMirror?: string | null,
   ): Promise<IsoInspectResult> {
     throw new Error("Local ISO inspection requires the GoForLinux Desktop App.");
+  },
+
+  async inspectLocalToGoImage(
+    _path: string,
+    _distroId: string,
+    _verifyChecksum = false,
+    _proxy?: ProxyConfig,
+    _githubMirror?: string | null,
+  ): Promise<ToGoInspectResult> {
+    throw new Error(
+      "Local Linux To Go image inspection requires the GoForLinux Desktop App.",
+    );
   },
 
   async executeBuild(

@@ -351,6 +351,30 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
             ver.stdout.strip() or ver.stderr.strip(),
         )
 
+    # G-05: Linux To Go early unit MUST NOT pull systemd-udev-settle (udev storm / boot deadlock).
+    togo_unit_p = REPO_ROOT / "crates" / "gfl-adapter" / "assets" / "gfl-togo-early.service"
+    togo_unit_txt = togo_unit_p.read_text(encoding="utf-8") if togo_unit_p.is_file() else ""
+    rec.check(
+        "G-05",
+        "gfl-togo-early.service",
+        "After=" in togo_unit_txt
+        and "systemd-udevd.service" in togo_unit_txt
+        and "systemd-udev-settle.service" not in togo_unit_txt,
+        "gfl-togo-early.service orders after systemd-udevd.service without systemd-udev-settle.service",
+    )
+
+    # G-06: To-Go image builder ships Ubuntu CJK gettext language packs & masks Bazzite plasma-setup.
+    togo_builder_p = REPO_ROOT / "scripts" / "build-togo-image.sh"
+    togo_builder_txt = togo_builder_p.read_text(encoding="utf-8") if togo_builder_p.is_file() else ""
+    rec.check(
+        "G-06",
+        "build-togo-image.sh",
+        "language-pack-zh-hans" in togo_builder_txt
+        and "language-pack-gnome-zh-hans" in togo_builder_txt
+        and "plasma-setup.service" in togo_builder_txt,
+        "build-togo-image.sh includes Ubuntu CJK language packs and masks plasma-setup.service",
+    )
+
     with tempfile.TemporaryDirectory(prefix="gfl-l0-gen-") as td:
         tmp = Path(td)
         for distro in cat["distros"]:
@@ -500,7 +524,8 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                 )
                 for arc in archives:
                     with tarfile.open(arc, "r:gz") as tf:
-                        names = [m.name.lstrip("./") for m in tf.getmembers()]
+                        members = tf.getmembers()
+                        names = [m.name.lstrip("./") for m in members]
                         bad_lib = [n for n in names if n == "lib" or n.startswith("lib/")]
                         bad_dracut = [n for n in names if n.startswith("usr/lib/dracut/hooks")]
                         has_var_dracut = any(n.startswith("var/lib/dracut/hooks/pre-pivot/") for n in names)
@@ -509,12 +534,39 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                         if adapter == "fedora-anaconda-live-v1":
                             hk = tf.extractfile("var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh")
                             preset_hook_ok = hk is not None and b"00-gfl-live-boot.preset" in hk.read()
+                        ubuntu_vp_ok = True
+                        if adapter == "ubuntu-subiquity-v1":
+                            vp_members = [m for m in members if m.name.lstrip("./").startswith("var/lib/gfl-vp/")]
+                            ubuntu_vp_ok = (
+                                len(vp_members) > 0
+                                and any(m.name.endswith("/manifest.json") for m in vp_members)
+                                and all((m.mode & 0o077) == 0 for m in vp_members)
+                            )
                         rec.check(
                             "G-04",
                             f"{did}:{arc.name}",
-                            not bad_lib and not bad_dracut and has_var_dracut and has_agent and preset_hook_ok,
-                            f"bad_lib={bad_lib}, bad_dracut={bad_dracut}, var_dracut={has_var_dracut}, agent={has_agent}, preset_hook={preset_hook_ok}",
+                            not bad_lib
+                            and not bad_dracut
+                            and has_var_dracut
+                            and has_agent
+                            and preset_hook_ok
+                            and ubuntu_vp_ok,
+                            f"bad_lib={bad_lib}, bad_dracut={bad_dracut}, var_dracut={has_var_dracut}, agent={has_agent}, preset_hook={preset_hook_ok}, ubuntu_vp_0700_0600={ubuntu_vp_ok}",
                         )
+                if adapter == "ubuntu-subiquity-v1":
+                    yamls = list((vt_dir / "gfl" / "ventoy").glob("*.yaml"))
+                    yaml_clean = bool(yamls) and all(
+                        "top-secret-proxy-pw" not in yp.read_text(encoding="utf-8")
+                        and "plan-secrets.json" not in yp.read_text(encoding="utf-8")
+                        and "base64 -d" not in yp.read_text(encoding="utf-8")
+                        for yp in yamls
+                    )
+                    rec.check(
+                        "G-03",
+                        f"{did}:ventoy-yaml-secret-isolation",
+                        yaml_clean,
+                        f"{len(yamls)} Ubuntu Ventoy YAML template(s) contain zero secrets or base64 payload dumps",
+                    )
 
             # VM seed ISO export check
             r_vm = run_cmd([str(gfl_bin), "export-vm", "--intent", str(intent_path), "--out", str(vm_iso)])

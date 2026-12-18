@@ -128,7 +128,7 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
       srTitle={modalTitle}
       maxWidthClass="max-w-4xl"
     >
-      <div className="w-full max-h-[88vh] flex flex-col rounded-xl bg-surface-elevated border border-border-control/70 shadow-2xl overflow-hidden">
+      <div className="w-full max-h-[88vh] flex flex-col rounded-2xl bg-surface-elevated border border-border-subtle shadow-elevated overflow-hidden">
         <div className="px-4 sm:px-5 py-3.5 border-b border-border-subtle flex items-start justify-between gap-3">
           <div className="min-w-0">
             <h2
@@ -151,9 +151,9 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
 
         {/* Desktop-only placeholder password reminder (never shown in Web zero-secret mode) */}
         {isTauri && usedPlaceholder && !error && (
-          <div className="px-4 sm:px-5 py-2 bg-amber-500/[0.09] border-b border-amber-500/30 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
+          <div className="px-4 sm:px-5 py-2 bg-warning-soft border-b border-warning-border flex flex-wrap items-center justify-between gap-2 text-xs text-warning-fg">
             <span className="inline-flex items-start gap-1.5">
-              <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
               <span>{t.previewExtras.unsetPasswordBanner}</span>
             </span>
             <button
@@ -162,7 +162,7 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
                 onClose();
                 jumpToField("account", "gfl-input-password");
               }}
-              className="font-semibold text-emerald-300 hover:text-emerald-200 underline cursor-pointer shrink-0"
+              className="font-semibold text-accent-fg hover:underline cursor-pointer shrink-0"
             >
               {t.flashExtras.readinessFixAction}
             </button>
@@ -180,7 +180,7 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
           >
             <div className="mt-3 max-h-[55vh] overflow-auto rounded-lg bg-surface-well border border-border-subtle p-3.5 sm:p-4 font-mono text-xs">
               {error ? (
-                <pre className="text-rose-300 whitespace-pre-wrap break-words">
+                <pre className="text-danger-fg whitespace-pre-wrap break-words">
                   {error}
                 </pre>
               ) : !data ? (
@@ -207,7 +207,7 @@ export function PayloadPreviewModal({ onClose }: { onClose: () => void }) {
                           className="px-3 py-1.5 rounded-md bg-surface-2 border border-border-subtle break-all"
                         >
                           [{data.volume_label}]/
-                          <span className="text-emerald-300">{p}</span>
+                          <span className="text-accent-fg">{p}</span>
                         </li>
                       ))}
                     </ul>

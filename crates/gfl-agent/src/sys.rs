@@ -433,8 +433,8 @@ pub fn ensure_etc_group_entry(root_prefix: &Path, grp: &str) -> bool {
     write_file_mode(&etc_group, next.as_bytes(), 0o644).is_ok()
 }
 
-/// Restore SELinux file labels on Fedora / Bazzite (`restorecon -RF`), resolving the OSTree
-/// `/usr/local -> ../var/usrlocal` symlink so files under `/usr/local` actually get relabeled.
+/// Restore SELinux file labels on Fedora / Bazzite (`restorecon -RF`), resolving OSTree
+/// `/usr/local -> ../var/usrlocal` and `/home -> var/home` symlinks so files actually get relabeled.
 pub fn restorecon_paths(paths: &AgentPaths, targets: &[&str]) {
     if paths.is_sandboxed()
         || !Path::new("/sys/fs/selinux").is_dir()
@@ -447,6 +447,8 @@ pub fn restorecon_paths(paths: &AgentPaths, targets: &[&str]) {
     for &t in targets {
         let mapped = if t == "/usr/local" && Path::new("/var/usrlocal").is_dir() {
             "/var/usrlocal"
+        } else if t == "/home" && Path::new("/var/home").is_dir() {
+            "/var/home"
         } else {
             t
         };
@@ -1141,10 +1143,147 @@ pub fn detect_secure_boot(sys_efi_dir: &Path) -> SecureBootState {
     SecureBootState::Unknown
 }
 
-/// RAII guard for `/run/gfl-offline-cache` mounts: guarantees `umount` + `rmdir` on Drop!
+/// Unescape `/proc/mounts` octal escape sequences (e.g. `\040` -> `' '`).
+fn unescape_proc_mount_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..=i + 3]
+                .iter()
+                .all(|&b| (b'0'..=b'7').contains(&b))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Scan a `/proc/mounts`-formatted table for any already-mounted real filesystem containing a
+/// relative directory `rel_subdir` (e.g. `gfl/ventoy/<slug>-payload`) with a regular file
+/// `marker_file` (e.g. `manifest.json`).
+pub fn find_mounted_subdir_with_file(
+    proc_mounts_path: &Path,
+    rel_subdir: &str,
+    marker_file: &str,
+) -> Option<PathBuf> {
+    let clean = rel_subdir.trim_start_matches('/');
+    if clean.is_empty() || clean.contains("..") {
+        return None;
+    }
+    let raw = fs::read_to_string(proc_mounts_path).ok()?;
+    for line in raw.lines() {
+        let mut cols = line.split_whitespace();
+        let (Some(dev), Some(mp_raw), Some(fstype)) = (cols.next(), cols.next(), cols.next())
+        else {
+            continue;
+        };
+        if !dev.starts_with("/dev/")
+            || matches!(
+                fstype,
+                "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "cgroup" | "cgroup2"
+            )
+        {
+            continue;
+        }
+        let mp = unescape_proc_mount_path(mp_raw);
+        if mp == "/" {
+            continue;
+        }
+        let cand = PathBuf::from(&mp).join(clean);
+        if cand.join(marker_file).is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Scan a `/proc/mounts`-formatted table for any already-mounted real filesystem carrying a
+/// GoForLinux offline cache at `<mountpoint>/gfl/cache` (e.g. a Ventoy USB mounted by desktop
+/// udisks2 or initramfs at `/mnt/ventoy`, `/run/media/<user>/Ventoy`, etc.).
+pub fn find_mounted_ventoy_cache_dir(proc_mounts_path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(proc_mounts_path).ok()?;
+    for line in raw.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(dev) = cols.next() else {
+            continue;
+        };
+        let Some(mp_raw) = cols.next() else {
+            continue;
+        };
+        let Some(fstype) = cols.next() else {
+            continue;
+        };
+        if !dev.starts_with("/dev/")
+            || matches!(
+                fstype,
+                "proc" | "sysfs" | "devtmpfs" | "devpts" | "tmpfs" | "cgroup" | "cgroup2"
+            )
+        {
+            continue;
+        }
+        let mp = unescape_proc_mount_path(mp_raw);
+        if mp == "/" {
+            continue;
+        }
+        let cand = PathBuf::from(&mp).join("gfl/cache");
+        if is_valid_offline_cache_dir(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Locate a Ventoy USB data partition block device (either by label `Ventoy` or as partition 1 on
+/// the same physical disk as the `VTOYEFI` boot partition).
+pub fn find_ventoy_data_block_device(by_label_dir: &Path) -> Option<PathBuf> {
+    for lbl in ["Ventoy", "VENTOY", "ventoy"] {
+        let p = by_label_dir.join(lbl);
+        if p.exists() {
+            return Some(fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    if let Some(dev) = find_block_by_label("Ventoy").or_else(|| find_block_by_label("VENTOY")) {
+        return Some(dev);
+    }
+    let vtoyefi = by_label_dir
+        .join("VTOYEFI")
+        .exists()
+        .then(|| {
+            let p = by_label_dir.join("VTOYEFI");
+            fs::canonicalize(&p).unwrap_or(p)
+        })
+        .or_else(|| find_block_by_label("VTOYEFI"))?;
+    let base = vtoyefi.file_name()?.to_string_lossy().into_owned();
+    let sys_entry = Path::new("/sys/class/block").join(&base);
+    let resolved = fs::canonicalize(&sys_entry).ok()?;
+    let parent = resolved.parent()?;
+    let pk = parent.file_name()?.to_string_lossy().into_owned();
+    let p1_name = if pk.chars().last().is_some_and(|c| c.is_ascii_digit()) {
+        format!("{pk}p1")
+    } else {
+        format!("{pk}1")
+    };
+    let p1_dev = PathBuf::from("/dev").join(p1_name);
+    if p1_dev.exists() && p1_dev != vtoyefi {
+        return Some(p1_dev);
+    }
+    None
+}
+
+/// RAII guard for `/run/gfl-offline-cache` / `/run/gfl-ventoy-cache` mounts: guarantees
+/// `umount` + `rmdir` on Drop!
 pub struct OfflineCacheGuard {
     pub dir: PathBuf,
-    mounted_by_us: bool,
+    mount_point: Option<PathBuf>,
 }
 
 impl OfflineCacheGuard {
@@ -1152,9 +1291,11 @@ impl OfflineCacheGuard {
         let candidates = [
             paths.root_path("/var/cache/gfl-offline-cache"),
             paths.root_path("/run/gfl-offline-cache"),
+            paths.root_path("/mnt/ventoy/gfl/cache"),
             PathBuf::from("/cdrom/gfl/cache"),
             PathBuf::from("/hd-media/gfl/cache"),
             PathBuf::from("/media/gfl/cache"),
+            PathBuf::from("/mnt/ventoy/gfl/cache"),
             PathBuf::from("/run/initramfs/live/gfl/cache"),
             PathBuf::from("/run/install/repo/gfl/cache"),
             PathBuf::from("/run/install/source/gfl/cache"),
@@ -1164,51 +1305,84 @@ impl OfflineCacheGuard {
             if is_valid_offline_cache_dir(&cand) {
                 return Some(Self {
                     dir: cand,
-                    mounted_by_us: false,
+                    mount_point: None,
                 });
             }
         }
         if paths.is_sandboxed() {
             return None;
         }
-        let dev = find_block_by_label("GFLCACHE")?;
-        let mp = PathBuf::from("/run/gfl-offline-cache");
-        let _ = fs::create_dir_all(&mp);
-        let ok = Command::new("mount")
-            .args([
-                "-o",
-                "ro,nosuid,nodev,noexec",
-                &dev.to_string_lossy(),
-                &mp.to_string_lossy(),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if ok && is_valid_offline_cache_dir(&mp) {
-            Some(Self {
-                dir: mp,
-                mounted_by_us: true,
-            })
-        } else {
+        if let Some(mounted_ventoy) = find_mounted_ventoy_cache_dir(Path::new("/proc/mounts")) {
+            return Some(Self {
+                dir: mounted_ventoy,
+                mount_point: None,
+            });
+        }
+        if let Some(dev) = find_block_by_label("GFLCACHE") {
+            let mp = PathBuf::from("/run/gfl-offline-cache");
+            let _ = fs::create_dir_all(&mp);
+            let ok = Command::new("mount")
+                .args([
+                    "-o",
+                    "ro,nosuid,nodev,noexec",
+                    &dev.to_string_lossy(),
+                    &mp.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok && is_valid_offline_cache_dir(&mp) {
+                return Some(Self {
+                    dir: mp.clone(),
+                    mount_point: Some(mp),
+                });
+            }
             if ok {
                 let _ = Command::new("umount").arg(&mp).status();
             }
             let _ = fs::remove_dir(&mp);
-            None
         }
+        // Ventoy fallback: mount the Ventoy USB data partition read-only and inspect `gfl/cache`.
+        if let Some(vdev) = find_ventoy_data_block_device(Path::new("/dev/disk/by-label")) {
+            let mp = PathBuf::from("/run/gfl-ventoy-cache");
+            let _ = fs::create_dir_all(&mp);
+            let ok = Command::new("mount")
+                .args([
+                    "-o",
+                    "ro,nosuid,nodev,noexec",
+                    &vdev.to_string_lossy(),
+                    &mp.to_string_lossy(),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            let sub = mp.join("gfl/cache");
+            if ok && is_valid_offline_cache_dir(&sub) {
+                return Some(Self {
+                    dir: sub,
+                    mount_point: Some(mp),
+                });
+            }
+            if ok {
+                let _ = Command::new("umount").arg(&mp).status();
+            }
+            let _ = fs::remove_dir(&mp);
+        }
+        None
     }
 }
 
 impl Drop for OfflineCacheGuard {
     fn drop(&mut self) {
-        if self.mounted_by_us {
+        if let Some(ref mp) = self.mount_point {
             let _ = Command::new("umount")
-                .arg(&self.dir)
+                .arg(mp)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            let _ = fs::remove_dir(&self.dir);
+            let _ = fs::remove_dir(mp);
         }
     }
 }
@@ -1277,5 +1451,30 @@ mod tests {
         assert!(ensure_etc_group_entry(tmp.path(), "wheel"));
         assert_eq!(etc_group.matches("wheel:").count(), 1);
         assert!(!ensure_etc_group_entry(tmp.path(), "missing_group"));
+    }
+
+    #[test]
+    fn locates_ventoy_offline_cache_via_proc_mounts_and_sandbox_mountpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ventoy_mp = tmp.path().join("My Ventoy");
+        let cache_dir = ventoy_mp.join("gfl/cache");
+        fs::create_dir_all(cache_dir.join("direct")).unwrap();
+
+        let escaped = ventoy_mp.to_string_lossy().replace(' ', "\\040");
+        let proc_mounts = tmp.path().join("mounts");
+        fs::write(
+            &proc_mounts,
+            format!("/dev/sdb1 {escaped} exfat ro,relatime 0 0\n"),
+        )
+        .unwrap();
+        assert_eq!(find_mounted_ventoy_cache_dir(&proc_mounts), Some(cache_dir));
+
+        let root = tmp.path().join("sandbox-root");
+        let v_cache = root.join("mnt/ventoy/gfl/cache");
+        fs::create_dir_all(v_cache.join("direct")).unwrap();
+        let paths = AgentPaths::resolve(Some(root), None, None);
+        let guard = OfflineCacheGuard::locate_or_mount(&paths)
+            .expect("sandbox OfflineCacheGuard must discover /mnt/ventoy/gfl/cache");
+        assert_eq!(guard.dir, v_cache);
     }
 }

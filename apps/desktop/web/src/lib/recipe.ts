@@ -129,6 +129,26 @@ function findRParam(params: string): string | null {
   return null;
 }
 
+/**
+ * Strictly checks whether a URL hash (`#r=...`) or query string (`?r=...`) carries a
+ * standalone non-empty `r` parameter — avoiding substring false positives on unrelated
+ * parameters such as `?user=alice` or `?filter=foo`.
+ */
+export function hasRecipeParamInLocation(
+  hash: string,
+  search: string,
+): boolean {
+  const cleanHash = hash.startsWith("#") ? hash.slice(1) : hash;
+  if (cleanHash && findRParam(cleanHash) !== null) {
+    return true;
+  }
+  const cleanSearch = search.startsWith("?") ? search.slice(1) : search;
+  if (cleanSearch && findRParam(cleanSearch) !== null) {
+    return true;
+  }
+  return false;
+}
+
 export function extractShareToken(input: string): string | null {
   const trimmed = input.trim();
   if (!trimmed) return null;

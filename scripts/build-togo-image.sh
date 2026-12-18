@@ -282,6 +282,8 @@ EOF
             -o Dpkg::Options::="--force-confdef" \
             -o Dpkg::Options::="--force-confold" \
             ubuntu-desktop-minimal linux-generic linux-firmware locales \
+            language-pack-zh-hans language-pack-ja language-pack-ko \
+            language-pack-gnome-zh-hans language-pack-gnome-ja language-pack-gnome-ko \
             curl ca-certificates sudo openssh-client openssh-server gnupg systemd-resolved \
             dracut zstd binutils console-setup kbd cpio \
             btrfs-progs systemd-zram-generator flatpak network-manager \
@@ -515,6 +517,7 @@ COPY stage/usr/share/goforlinux/ /usr/share/goforlinux/
 RUN rm -f /etc/ssh/ssh_host_* && \
     printf 'uninitialized\n' > /etc/machine-id && \
     chmod 0444 /etc/machine-id && \
+    ln -sfn /dev/null /etc/systemd/system/plasma-setup.service && \
     ln -sfn /dev/null /etc/systemd/system/systemd-firstboot.service && \
     bootc container lint --fatal-warnings
 EOCF

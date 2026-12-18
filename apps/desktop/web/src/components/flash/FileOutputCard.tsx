@@ -69,11 +69,11 @@ export function FileOutputCard({
     <section
       id="gfl-flash-target-section"
       tabIndex={-1}
-      className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3"
+      className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
-          <FolderOpen className="w-4 h-4 text-emerald-400" />
+          <FolderOpen className="w-4 h-4 text-accent-fg" />
           <h2>{t.step4.outputPathLabel}</h2>
         </div>
         {mode === "ventoy_bundle" && (
@@ -90,7 +90,7 @@ export function FileOutputCard({
 
       {mode === "ventoy_bundle" && ventoyTargets.length > 0 && (
         <div className="space-y-1.5">
-          <div className="text-xs text-emerald-300 font-medium">
+          <div className="text-xs text-accent-fg font-medium">
             {t.flashExtras.ventoyDetectedTitle}:
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -108,13 +108,13 @@ export function FileOutputCard({
                     }
                     void refreshVentoyRecipes(vt.root_path);
                   }}
-                  className={`gfl-touch-target px-2.5 py-1.5 rounded-md border text-xs font-mono inline-flex items-center gap-1.5 transition cursor-pointer select-none ${
+                  className={`gfl-touch-target px-2.5 py-1.5 rounded-lg border text-xs font-mono inline-flex items-center gap-1.5 transition cursor-pointer select-none ${
                     isSel
-                      ? "bg-emerald-500/15 border-emerald-400/60 text-emerald-200"
+                      ? "bg-accent-soft border-accent-solid text-accent-fg"
                       : "bg-surface-well hover:bg-surface-hover border-border-subtle text-fg-secondary"
                   }`}
                 >
-                  <Usb className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  <Usb className="w-3.5 h-3.5 text-accent-fg shrink-0" />
                   <span>
                     {vt.root_path} ({vt.volume_label} ·{" "}
                     {formatSize(vt.free_bytes)})
@@ -158,7 +158,7 @@ export function FileOutputCard({
           (ventoyImagePath ||
             (activeVentoyTarget &&
               activeVentoyTarget.matching_isos.length > 0)) ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-emerald-300">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-success-fg">
               <span className="inline-flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 <span>
@@ -199,7 +199,7 @@ export function FileOutputCard({
             <span
               className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                 copyIsoToVentoy
-                  ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                  ? "bg-accent-solid border-accent-solid text-accent-on"
                   : "bg-surface-2 border-border-control text-transparent"
               }`}
             >
@@ -221,7 +221,7 @@ export function FileOutputCard({
             {activeVentoyTarget?.existing_templates &&
               activeVentoyTarget.existing_templates.length > 0 && (
                 <div className="space-y-1.5">
-                  <div className="text-xs text-emerald-300 font-mono">
+                  <div className="text-xs text-accent-fg font-mono">
                     {t.flashExtras.ventoyExistingCountPrefix}{" "}
                     {activeVentoyTarget.existing_templates.length} (
                     {activeVentoyTarget.existing_templates
@@ -241,7 +241,7 @@ export function FileOutputCard({
                     <span
                       className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                         replaceVentoyTemplates
-                          ? "bg-amber-400 border-amber-400 text-zinc-950"
+                          ? "bg-warning-solid border-warning-solid text-warning-on"
                           : "bg-surface-2 border-border-control text-transparent"
                       }`}
                     >
@@ -293,8 +293,8 @@ export function FileOutputCard({
                         <span
                           className={`text-[10.5px] font-mono px-1.5 py-0.5 rounded ${
                             rec.iso_exists_on_drive
-                              ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
-                              : "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                              ? "bg-success-soft text-success-fg border border-success-border"
+                              : "bg-warning-soft text-warning-fg border border-warning-border"
                           }`}
                         >
                           {rec.iso_exists_on_drive

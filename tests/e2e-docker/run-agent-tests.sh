@@ -233,6 +233,10 @@ if echo "${DOCTOR_OUT}" | grep -q "TOPSECRET_PROXY_PASS"; then
     echo "FAIL: gfl-doctor leaked secret from plan-secrets.json!" >&2
     exit 1
 fi
+# Minimal container has no gcc/cc/clang -> gfl-doctor MUST report real dev_toolchain probe (false), not echo plan-meta!
+if ! command -v gcc >/dev/null 2>&1 && ! command -v cc >/dev/null 2>&1 && ! command -v clang >/dev/null 2>&1; then
+    echo "${DOCTOR_OUT}" | grep -q "\"dev_toolchain\": false"
+fi
 su -s /bin/sh alex -c "HOME=/home/alex /usr/local/bin/gfl-agent desktop-check"
 
 # 2. Root symlink privilege-escalation defense + offline Flatpak ordering + SSH hardening + proxy 0600!
@@ -374,8 +378,31 @@ test ! -f /var/lib/goforlinux/direct-unpinned-evil.done
 grep -q "SECURITY: refusing unpinned GFLCACHE/direct package" /var/log/goforlinux.log
 rm -f /var/lib/goforlinux/firstboot.done
 cp /usr/local/lib/goforlinux/plan-meta.orig.json /usr/local/lib/goforlinux/plan-meta.json
-rm -rf /var/cache/gfl-offline-cache
+rm -rf /var/cache/gfl-offline-cache /run/gfl-offline-cache
 echo "   [OK] Unpinned GFLCACHE/direct fail-closed rejection verified."
+
+# 3b. Verify Ventoy `/mnt/ventoy/gfl/cache/direct` offline cache discovery & SHA-256-pinned install!
+mkdir -p /mnt/ventoy/gfl/cache/direct
+printf "!<arch>\nventoy-pinned-deb-payload\n" > /mnt/ventoy/gfl/cache/direct/ventoy-pinned.deb
+VENTOY_DEB_SHA="$(sha256sum /mnt/ventoy/gfl/cache/direct/ventoy-pinned.deb | awk "{print \$1}")"
+printf "{\"schema_version\":1,\"direct\":[\"ventoy-pinned.deb\"]}\n" > /mnt/ventoy/gfl/cache/gfl-cache-manifest.json
+sed "s/\"id\": \"unpinned-evil\"/\"id\": \"ventoy-pinned\"/; s|unpinned-evil.deb|ventoy-pinned.deb|; s/\"sha256\": null/\"sha256\": \"${VENTOY_DEB_SHA}\"/" \
+    /usr/local/lib/goforlinux/plan-meta-unpinned.json > /usr/local/lib/goforlinux/plan-meta.json
+rm -rf /var/lib/goforlinux/direct-ventoy-pinned.done /var/lib/goforlinux/offline-cache-used.done /var/lib/goforlinux/firstboot.done
+: > /tmp/ventoy-dpkg.log
+cat > /tmp/fp-mockbin/dpkg << "MOCK_VENTOY_DPKG"
+#!/usr/bin/env bash
+echo "VENTOY_DPKG:$*" >> /tmp/ventoy-dpkg.log
+exit 0
+MOCK_VENTOY_DPKG
+chmod 0755 /tmp/fp-mockbin/dpkg
+PATH="/tmp/fp-mockbin:${PATH}" /usr/local/bin/gfl-agent apply --stage retry || true
+test -f /var/lib/goforlinux/direct-ventoy-pinned.done
+test -f /var/lib/goforlinux/offline-cache-used.done
+grep -q "VENTOY_DPKG:-i " /tmp/ventoy-dpkg.log
+cp /usr/local/lib/goforlinux/plan-meta.orig.json /usr/local/lib/goforlinux/plan-meta.json
+rm -rf /mnt/ventoy /var/lib/goforlinux/firstboot.done /tmp/fp-mockbin/dpkg
+echo "   [OK] Ventoy /mnt/ventoy/gfl/cache offline pinned direct-package discovery verified."
 
 grep -q "APT_INSTALLED_FLATPAK" /tmp/fp-order.log
 grep -q "FLATPAK_OFFLINE_SIDELOAD_RAN" /tmp/fp-order.log
@@ -460,6 +487,8 @@ test -f /tmp/togo-root/etc/systemd/zram-generator.conf
 test -f /tmp/togo-root/etc/dracut.conf.d/90-gfl-togo-universal.conf
 test ! -e /tmp/togo-root/etc/initramfs-tools/conf.d/90-gfl-togo-universal.conf
 test -f /tmp/togo-root/etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules
+test -f /tmp/togo-root/etc/X11/xorg.conf.d/00-keyboard.conf
+grep -q "XkbLayout" /tmp/togo-root/etc/X11/xorg.conf.d/00-keyboard.conf
 grep -q "testsalt\$hashvalue" /tmp/togo-root/etc/shadow
 if grep -q "password_sha512" /tmp/togo-root/usr/local/lib/goforlinux/plan-secrets.json; then
     echo "FAIL: ephemeral password_sha512 was not stripped from persistent plan-secrets.json!" >&2
@@ -673,6 +702,7 @@ cat > /tmp/bazzite-seed/gfl/togo/plan-meta.json << "EOF"
   "gaming_ready": true,
   "windows_like_desktop": true,
   "dev_toolchain": true,
+  "use_mirrors": false,
   "container_runtime": "docker",
   "recipe_share_url": "https://beingnoability.github.io/GoForLinux/#r=test",
   "auto_login": false,
@@ -701,10 +731,13 @@ EOF
     --seed-dir /tmp/bazzite-seed
 grep -qE "^wheel:.*bazzuser" /tmp/bazzite-root/etc/group
 grep -q "bazzsalt\$bazzhash" /tmp/bazzite-root/etc/shadow
+test -f /tmp/bazzite-root/etc/plasma-setup-done
+test -f /tmp/bazzite-root/etc/X11/xorg.conf.d/00-keyboard.conf
+test ! -e /tmp/bazzite-root/home/bazzuser/.config/pip/pip.conf
 test ! -e /tmp/bazzite-seed/gfl/togo/plan-secrets.json
 test -f /tmp/bazzite-root/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf
 test "$(stat -c "%a" /tmp/bazzite-root/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf)" = "600"
-echo "   [OK] Bazzite nss-altfiles To-Go seeding & Podman-Docker proxy drop-in verified."
+echo "   [OK] Bazzite nss-altfiles To-Go seeding, plasma-setup-done, xorg keyboard, use_mirrors=false & Podman proxy verified."
 
 # 2b. Non-sandbox /usr/lib/group materialization with REAL `usermod -aG` on Fedora 45!
 useradd -m -s /bin/bash altuser

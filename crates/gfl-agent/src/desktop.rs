@@ -369,6 +369,16 @@ fn detect_container_ready(paths: &AgentPaths, meta: Option<&TargetPlanMeta>) -> 
     }
 }
 
+fn detect_dev_toolchain_present(paths: &AgentPaths) -> bool {
+    if paths.is_sandboxed() {
+        paths.root_path("/usr/bin/gcc").is_file()
+            || paths.root_path("/usr/bin/cc").is_file()
+            || paths.root_path("/usr/bin/clang").is_file()
+    } else {
+        command_exists("gcc") || command_exists("cc") || command_exists("clang")
+    }
+}
+
 pub fn build_doctor_report(
     paths: &AgentPaths,
     sys_efi_dir: &Path,
@@ -488,7 +498,7 @@ pub fn build_doctor_report(
         nvidia_mok_pending,
         vm_max_map_count,
         gamemode_group_member,
-        dev_toolchain: meta.as_ref().is_some_and(|m| m.dev_toolchain),
+        dev_toolchain: detect_dev_toolchain_present(paths),
         container_runtime,
         container_ready,
         ssh_server_enabled: meta.as_ref().is_some_and(|m| m.enable_ssh_server),
@@ -629,6 +639,7 @@ mod tests {
             auto_login: false,
             enable_ssh_server: true,
             ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest alex@pc".into()],
+            use_mirrors: true,
             dnf_override: false,
             pkg_mirrors: vec![],
             rpmfusion_mirrors: vec![],
@@ -671,6 +682,10 @@ mod tests {
         assert_eq!(rep.ssh_keys_count, 1);
         assert_eq!(rep.gpus.len(), 1);
         assert_eq!(rep.gpus[0].vendor_label, "NVIDIA");
+        assert!(
+            !rep.dev_toolchain,
+            "doctor must report actual toolchain presence, not echo meta"
+        );
 
         // `desktop-check` also must not panic or require `plan-secrets.json`.
         run_desktop_check(&paths);

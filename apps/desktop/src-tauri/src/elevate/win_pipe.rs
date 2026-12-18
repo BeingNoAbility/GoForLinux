@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use gfl_usb::WriteProgress;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use windows_sys::Win32::Foundation::{
@@ -46,8 +45,8 @@ use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, 
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::elevate::protocol::{
-    AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, MAX_CLIENT_HELLO_BYTES,
-    MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
+    AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, HelperProgress,
+    MAX_CLIENT_HELLO_BYTES, MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
     parse_validated_stream_line, quote_windows_arg, verify_cancel_control_line,
     verify_client_hello_line,
 };
@@ -544,7 +543,7 @@ pub fn invoke_elevated_stream_helper<J, O>(
     subcmd: &str,
     job: J,
     cancel: Option<Arc<AtomicBool>>,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<O, String>
 where
     J: Serialize,
@@ -621,7 +620,7 @@ where
         .collect::<Vec<_>>()
         .join(" ");
 
-    let (prog_tx, prog_rx) = mpsc::channel::<WriteProgress>();
+    let (prog_tx, prog_rx) = mpsc::channel::<HelperProgress>();
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_thread = Arc::clone(&aborted);
     let auth_token_thread = auth_token.clone();

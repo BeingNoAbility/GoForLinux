@@ -218,6 +218,7 @@ export interface ProxyConfig {
 export interface NetworkConfig {
   wifi: WifiConfig | null;
   proxy: ProxyConfig;
+  github_mirror?: string | null;
 }
 
 export interface MirrorSelection {
@@ -225,6 +226,7 @@ export interface MirrorSelection {
   pkg: string[];
   rpmfusion: string[];
   flathub: string[];
+  use_mirrors?: boolean;
 }
 
 export interface ExperienceConfig {
@@ -476,6 +478,22 @@ export interface IsoInspectResult {
   checksum_matched: boolean | null;
 }
 
+export interface ToGoInspectResult {
+  path: string;
+  display_name: string;
+  is_multipart: boolean;
+  part_count: number;
+  total_bytes: number;
+  is_zstd: boolean;
+  base_partition_count: number;
+  layout_valid: boolean;
+  layout_error: string | null;
+  sha256: string | null;
+  expected_sha256: string | null;
+  checksum_matched: boolean | null;
+  checksum_error: string | null;
+}
+
 export interface BuildRequest {
   intent: UserIntent;
   output_path?: string | null;
@@ -510,7 +528,12 @@ export type PipelineEvent =
       eta_secs?: number | null;
     }
   | { phase: "mirror_switched"; failed_url: string; reason: string }
-  | { phase: "verifying_checksum"; path: string }
+  | {
+      phase: "verifying_checksum";
+      path: string;
+      bytes_done?: number | null;
+      bytes_total?: number | null;
+    }
   | { phase: "checksum_verified"; sha256: string }
   | { phase: "generating_payload"; adapter_id: string }
   | {

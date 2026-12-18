@@ -1,4 +1,5 @@
 import type { Dictionary } from "../../i18n/en";
+import { computeRawEventProgress } from "../../stores/pipelineProgress";
 import type { AdvisoryCode, PipelineEvent, UsbLayout } from "../../types/gfl";
 import { Disclosure } from "../ui/Disclosure";
 
@@ -69,22 +70,21 @@ export function summarizeEvent(
         telemetry: null,
       };
     case "downloading_iso": {
-      const pct =
-        ev.total_bytes > 0
-          ? Math.round((ev.downloaded_bytes / ev.total_bytes) * 50) + 12
-          : 28;
       return {
         label: `${p.downloadingIso} ${ev.mirror_url} (${formatSize(ev.downloaded_bytes)} / ${formatSize(ev.total_bytes)})`,
-        pct: Math.min(62, pct),
+        pct: computeRawEventProgress(ev),
         stageIdx: 1,
         telemetry: formatSpeedEtaBadge(ev.speed_bps, ev.eta_secs),
       };
     }
     case "downloading_offline_packages": {
-      const ratio = ev.item_total > 0 ? ev.item_index / ev.item_total : 0.5;
+      const counter =
+        ev.item_index > 0
+          ? ` (${ev.item_index}/${Math.max(1, ev.item_total)})`
+          : "";
       return {
-        label: `${p.downloadingOfflinePackages}: ${ev.label} (${ev.item_index}/${Math.max(1, ev.item_total)})`,
-        pct: Math.min(75, Math.round(ratio * 12) + 63),
+        label: `${p.downloadingOfflinePackages}: ${ev.label}${counter}`,
+        pct: computeRawEventProgress(ev),
         stageIdx: 1,
         telemetry:
           ev.total_bytes > 0
@@ -99,35 +99,37 @@ export function summarizeEvent(
         stageIdx: 1,
         telemetry: null,
       };
-    case "verifying_checksum":
+    case "verifying_checksum": {
+      const hasBytes =
+        Boolean(ev.bytes_total && ev.bytes_total > 0) &&
+        typeof ev.bytes_done === "number";
       return {
         label: `${p.verifyingChecksum} (${ev.path})`,
-        pct: 65,
+        pct: computeRawEventProgress(ev),
         stageIdx: 2,
-        telemetry: null,
+        telemetry: hasBytes
+          ? `${Math.min(100, Math.round(((ev.bytes_done ?? 0) / (ev.bytes_total ?? 1)) * 100))}% · ${formatSize(ev.bytes_done ?? 0)} / ${formatSize(ev.bytes_total ?? 0)}`
+          : null,
       };
+    }
     case "checksum_verified":
       return {
         label: `${p.checksumVerified} (SHA256: ${ev.sha256.slice(0, 16)}…)`,
-        pct: 70,
+        pct: computeRawEventProgress(ev),
         stageIdx: 2,
         telemetry: null,
       };
     case "formatting_usb":
       return {
         label: `${p.formattingUsb} ${ev.disk_id}`,
-        pct: 76,
+        pct: computeRawEventProgress(ev),
         stageIdx: 3,
         telemetry: null,
       };
     case "writing_files": {
-      const pct =
-        ev.bytes_total > 0
-          ? Math.round((ev.bytes_done / ev.bytes_total) * 23) + 76
-          : 88;
       return {
         label: `${p.writingFiles} ${ev.current_file || "grub.cfg"} (${formatSize(ev.bytes_done)} / ${formatSize(ev.bytes_total)})`,
-        pct: Math.min(99, pct),
+        pct: computeRawEventProgress(ev),
         stageIdx: 4,
         telemetry: formatSpeedEtaBadge(ev.speed_bps, ev.eta_secs),
       };
@@ -147,12 +149,14 @@ export function UsbPartitionTopologyBlueprint({
   isoBytes,
   layout,
   bundleOffline,
+  hideTechnicalSummary = false,
   t,
 }: {
   diskBytes: number;
   isoBytes: number;
   layout: UsbLayout;
   bundleOffline: boolean;
+  hideTechnicalSummary?: boolean;
   t: Dictionary;
 }) {
   const isoPct = Math.min(
@@ -165,17 +169,17 @@ export function UsbPartitionTopologyBlueprint({
       ? [
           {
             label: t.v05.flash.topologyLegendEsp,
-            swatch: "bg-emerald-500/40 border-emerald-400/70",
+            swatch: "bg-accent-soft-strong border-accent-solid",
           },
           {
             label: `${t.v05.flash.topologyLegendIso} (${formatSize(isoBytes)})`,
-            swatch: "bg-zinc-600 border-zinc-400/60",
+            swatch: "bg-surface-hover-strong border-border-control",
           },
           ...(bundleOffline
             ? [
                 {
                   label: t.v05.flash.topologyLegendCache,
-                  swatch: "bg-sky-500/35 border-sky-400/65",
+                  swatch: "bg-info-soft border-info-border",
                 },
               ]
             : []),
@@ -187,13 +191,13 @@ export function UsbPartitionTopologyBlueprint({
       : [
           {
             label: `${t.v05.flash.topologyLegendSingle} (${formatSize(isoBytes)})`,
-            swatch: "bg-emerald-500/40 border-emerald-400/70",
+            swatch: "bg-accent-soft-strong border-accent-solid",
           },
           ...(bundleOffline
             ? [
                 {
                   label: t.v05.flash.topologyLegendCache,
-                  swatch: "bg-sky-500/35 border-sky-400/65",
+                  swatch: "bg-info-soft border-info-border",
                 },
               ]
             : []),
@@ -207,9 +211,11 @@ export function UsbPartitionTopologyBlueprint({
     <Disclosure
       title={t.v05.flash.topologyToggleTitle}
       summary={
-        layout === "dual_esp_iso9660"
-          ? t.step4.layoutDualEsp
-          : t.step4.layoutSingleFat32
+        hideTechnicalSummary
+          ? undefined
+          : layout === "dual_esp_iso9660"
+            ? t.step4.layoutDualEsp
+            : t.step4.layoutSingleFat32
       }
       className="bg-surface-2"
     >
@@ -221,12 +227,12 @@ export function UsbPartitionTopologyBlueprint({
           <>
             <div
               title={t.flashExtras.topologyEsp}
-              className="w-[16%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-400/60"
+              className="w-[16%] shrink-0 rounded-[2px] gfl-esp-stripes border border-accent-border"
             />
             <div
               style={{ width: `${Math.min(bundleOffline ? 46 : 56, isoPct)}%` }}
               title={`${t.flashExtras.topologyIso} (${formatSize(isoBytes)})`}
-              className="shrink-0 rounded-[2px] bg-zinc-600/80 border border-zinc-400/50"
+              className="shrink-0 rounded-[2px] bg-surface-hover-strong border border-border-control"
             />
           </>
         ) : (
@@ -235,13 +241,13 @@ export function UsbPartitionTopologyBlueprint({
               width: `${Math.min(bundleOffline ? 54 : 72, isoPct + 10)}%`,
             }}
             title={t.flashExtras.topologySingle}
-            className="shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-400/60"
+            className="shrink-0 rounded-[2px] gfl-esp-stripes border border-accent-border"
           />
         )}
         {bundleOffline && (
           <div
             title={t.flashExtras.topologyCache}
-            className="w-[20%] shrink-0 rounded-[2px] bg-sky-500/35 border border-sky-400/60"
+            className="w-[20%] shrink-0 rounded-[2px] bg-info-soft border border-info-border"
           />
         )}
         <div
@@ -268,39 +274,45 @@ export function UsbPartitionTopologyBlueprint({
 export function LinuxToGoPartitionTopologyBlueprint({
   diskBytes,
   bundleOffline,
+  hideTechnicalSummary = false,
   t,
 }: {
   diskBytes: number;
   bundleOffline: boolean;
+  hideTechnicalSummary?: boolean;
   t: Dictionary;
 }) {
   const legendItems = [
     {
       label: t.v05.flash.topologyLegendEsp,
-      swatch: "bg-emerald-500/40 border-emerald-400/70",
+      swatch: "bg-accent-soft-strong border-accent-solid",
     },
     {
       label: `${t.v05.flash.topologyLegendTogoRoot} (${formatSize(diskBytes)})`,
-      swatch: "bg-emerald-400/25 border-emerald-400/60",
+      swatch: "bg-accent-soft border-accent-border",
     },
     ...(bundleOffline
       ? [
           {
             label: t.v05.flash.topologyLegendCache,
-            swatch: "bg-sky-500/35 border-sky-400/65",
+            swatch: "bg-info-soft border-info-border",
           },
         ]
       : []),
     {
       label: t.v05.flash.topologyLegendTogoSeed,
-      swatch: "bg-amber-500/35 border-amber-400/65",
+      swatch: "bg-warning-soft border-warning-border",
     },
   ];
 
   return (
     <Disclosure
       title={t.v05.flash.topologyToggleTitle}
-      summary={t.flashExtras.linuxToGo.topologyTitle}
+      summary={
+        hideTechnicalSummary
+          ? undefined
+          : t.flashExtras.linuxToGo.topologyTitle
+      }
       className="bg-surface-2"
     >
       <div
@@ -309,21 +321,21 @@ export function LinuxToGoPartitionTopologyBlueprint({
       >
         <div
           title={t.flashExtras.linuxToGo.topologyEfi}
-          className="w-[15%] shrink-0 rounded-[2px] gfl-esp-stripes border border-emerald-400/60"
+          className="w-[15%] shrink-0 rounded-[2px] gfl-esp-stripes border border-accent-border"
         />
         <div
           title={`${t.flashExtras.linuxToGo.topologyRoot} (${formatSize(diskBytes)})`}
-          className="flex-1 rounded-[2px] bg-emerald-500/25 border border-emerald-400/55"
+          className="flex-1 rounded-[2px] bg-accent-soft border border-accent-border"
         />
         {bundleOffline && (
           <div
             title={t.flashExtras.topologyCache}
-            className="w-[18%] shrink-0 rounded-[2px] bg-sky-500/35 border border-sky-400/60"
+            className="w-[18%] shrink-0 rounded-[2px] bg-info-soft border border-info-border"
           />
         )}
         <div
           title={t.flashExtras.linuxToGo.topologySeed}
-          className="w-[14%] shrink-0 rounded-[2px] bg-amber-500/30 border border-amber-400/60"
+          className="w-[14%] shrink-0 rounded-[2px] bg-warning-soft border border-warning-border"
         />
       </div>
 

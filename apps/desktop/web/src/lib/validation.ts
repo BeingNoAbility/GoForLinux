@@ -3,6 +3,7 @@ import type {
   OutputConfig,
   PhysicalDisk,
   ProxyConfig,
+  ToGoInspectResult,
   UsbSpeedBenchmarkReport,
   WifiConfig,
 } from "../types/gfl";
@@ -15,12 +16,108 @@ export const MIN_LINUX_TO_GO_RANDOM_4K_MBPS = 5.0;
 export function isValidLocalToGoImagePath(rawPath: string): boolean {
   const lower = rawPath.trim().toLowerCase();
   if (!lower) return false;
+  // Support split multipart release files (`.raw.zst.part00`, `.part01`, ...) while rejecting
+  // bare `.part` incomplete download temporary files.
+  const logical = lower.replace(/\.part[0-9]+$/, "");
   return (
-    lower.endsWith(".raw.zst") ||
-    lower.endsWith(".img.zst") ||
-    lower.endsWith(".raw") ||
-    lower.endsWith(".img")
+    logical.endsWith(".raw.zst") ||
+    logical.endsWith(".img.zst") ||
+    logical.endsWith(".raw") ||
+    logical.endsWith(".img")
   );
+}
+
+/**
+ * Mirror `gfl_schema::is_valid_github_mirror_url` 1:1: clean HTTPS prefix (`https://gh-proxy.org/`)
+ * OR `{url}` template (`https://mirror.example.com/proxy?url={url}`), without credentials,
+ * fragments, stray `{...}` placeholders, whitespace, or path traversal.
+ */
+export function isValidGithubMirrorUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 512 ||
+    !trimmed.startsWith("https://") ||
+    trimmed !== raw
+  ) {
+    return false;
+  }
+  const placeholderMatches = trimmed.match(/\{url\}/g);
+  const placeholderCount = placeholderMatches ? placeholderMatches.length : 0;
+  if (placeholderCount > 1) {
+    return false;
+  }
+  if (placeholderCount === 0 && trimmed.includes("?")) {
+    return false;
+  }
+  const withoutPlaceholder = trimmed.replace("{url}", "");
+  if (withoutPlaceholder.includes("{") || withoutPlaceholder.includes("}")) {
+    return false;
+  }
+  if (
+    trimmed.includes("/../") ||
+    trimmed.endsWith("/..") ||
+    trimmed.includes("/./")
+  ) {
+    return false;
+  }
+  const phPos = trimmed.indexOf("{url}");
+  if (phPos !== -1) {
+    const afterScheme = trimmed.slice("https://".length, phPos);
+    if (!afterScheme.includes("/")) {
+      return false;
+    }
+  }
+  const sample =
+    "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS";
+  const expanded =
+    placeholderCount === 1
+      ? trimmed.replace("{url}", sample)
+      : `${trimmed.replace(/\/+$/, "")}/${sample}`;
+  if (
+    expanded.length > 2048 ||
+    !expanded.startsWith("https://") ||
+    expanded.startsWith("https:///")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < expanded.length; i++) {
+    const ch = expanded[i];
+    const code = expanded.charCodeAt(i);
+    if (
+      code <= 0x20 ||
+      code >= 0x7f ||
+      "\"'`$\\;|<>(){}*!#".includes(ch)
+    ) {
+      return false;
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(expanded);
+  } catch {
+    return false;
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.hash !== "" ||
+    parsed.port === "0" ||
+    parsed.hostname.startsWith("[") ||
+    parsed.pathname.includes("[") ||
+    parsed.pathname.includes("]") ||
+    parsed.search.includes("[") ||
+    parsed.search.includes("]")
+  ) {
+    return false;
+  }
+  const labels = parsed.hostname.split(".");
+  if (labels.length < 2 || !labels.every((l) => HOSTNAME_LABEL_RE.test(l))) {
+    return false;
+  }
+  const tld = labels[labels.length - 1] ?? "";
+  return tld.length >= 2 && /^[A-Za-z]+$/.test(tld);
 }
 
 /** Exact 36 reserved system accounts mirrored from `crates/gfl-schema/src/validation.rs`. */
@@ -341,6 +438,7 @@ export interface ValidationMessages {
   proxyEmpty: string;
   proxyInvalidUrl: (u: string) => string;
   noProxyInvalid: string;
+  githubMirrorInvalid?: string;
   sshKeyInvalid?: string;
   dotfilesInvalid?: string;
 }
@@ -356,6 +454,7 @@ export function validateStep2Fields(
     keyboardVariant: string | null;
     wifi: WifiConfig | null;
     proxy: ProxyConfig;
+    githubMirror?: string | null;
     sshAuthorizedKeys?: string[];
     dotfilesRepo?: string | null;
   },
@@ -458,6 +557,13 @@ export function validateStep2Fields(
 
   if (!isValidNoProxy(input.proxy.no_proxy.trim())) {
     errs["network.proxy.no_proxy"] = msg.noProxyInvalid;
+  }
+
+  const gmTrimmed = input.githubMirror?.trim() ?? "";
+  if (gmTrimmed && !isValidGithubMirrorUrl(gmTrimmed)) {
+    errs["network.github_mirror"] =
+      msg.githubMirrorInvalid ??
+      "Enter a valid HTTPS GitHub mirror prefix (e.g. https://gh-proxy.org) or {url} template without credentials";
   }
 
   return errs;
@@ -567,6 +673,10 @@ export const FIELD_SECTION_MAP: Record<
     section: "account",
     domId: "gfl-input-no-proxy",
   },
+  "network.github_mirror": {
+    section: "account",
+    domId: "gfl-input-github-mirror",
+  },
   "output.target_disk_id": {
     section: "flash",
     domId: "gfl-flash-target-section",
@@ -592,12 +702,14 @@ export function evaluateWorkbenchReadiness(
     keyboardVariant: string | null;
     wifi: WifiConfig | null;
     proxy: ProxyConfig;
+    githubMirror?: string | null;
     output: OutputConfig;
     outputPath: string;
     usbDisks: PhysicalDisk[];
     usbBenchmarks?: Record<string, UsbSpeedBenchmarkReport>;
     togoSpeedOverrideByDisk?: Record<string, boolean>;
     isoInspection: IsoInspectResult | null;
+    togoInspection?: ToGoInspectResult | null;
     skipLocalChecksum: boolean;
     copyIsoToVentoy?: boolean;
     sshAuthorizedKeys?: string[];
@@ -683,7 +795,27 @@ export function evaluateWorkbenchReadiness(
         kind: "invalid",
         message:
           msg.localToGoImageInvalidExt ??
-          "Select a valid .raw.zst, .img.zst, .raw, or .img Linux To Go image",
+          "Select a valid .raw.zst, .raw.zst.part00, .img.zst, .raw, or .img Linux To Go image",
+      });
+    } else if (input.togoInspection && !input.togoInspection.layout_valid) {
+      issues.push({
+        field: "output.local_iso",
+        section: "flash",
+        domId: "gfl-input-local-iso",
+        kind: "invalid",
+        message: input.togoInspection.layout_error || msg.localIsoLayoutInvalid,
+      });
+    } else if (
+      input.togoInspection &&
+      input.togoInspection.checksum_matched === false &&
+      !input.skipLocalChecksum
+    ) {
+      issues.push({
+        field: "output.local_iso",
+        section: "flash",
+        domId: "gfl-input-local-iso",
+        kind: "invalid",
+        message: msg.localIsoChecksumMismatch,
       });
     }
   } else if (needsIso && input.output.iso_source.kind === "local") {

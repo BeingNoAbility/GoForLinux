@@ -1,7 +1,7 @@
 //! Concurrent mirror pool ranking across a distribution's ISO, package, RPM Fusion, and Flathub pools.
 
 use gfl_mirror::{ProbeConfig, rank_pool};
-use gfl_schema::{MirrorSpeedReport, RegionProfile, RemoteCatalog, region_tags};
+use gfl_schema::{MirrorPool, MirrorSpeedReport, RegionProfile, RemoteCatalog, region_tags};
 use serde::{Deserialize, Serialize};
 
 use crate::EngineError;
@@ -21,6 +21,20 @@ pub struct DistroSpeedtestBundle {
     pub rpmfusion: Option<MirrorSpeedReport>,
 }
 
+fn official_only_pool(pool: &MirrorPool) -> MirrorPool {
+    let mirrors = pool
+        .official()
+        .cloned()
+        .or_else(|| pool.mirrors.first().cloned())
+        .into_iter()
+        .collect();
+    MirrorPool {
+        kind: pool.kind,
+        probe_path: pool.probe_path.clone(),
+        mirrors,
+    }
+}
+
 /// Concurrently probe ISO, package, Flathub, and optional RPM Fusion mirror pools for `distro_id`.
 pub async fn run_distro_speedtest_bundle(
     client: &reqwest::Client,
@@ -30,15 +44,49 @@ pub async fn run_distro_speedtest_bundle(
     timezone: &str,
     cfg: &ProbeConfig,
 ) -> Result<DistroSpeedtestBundle, EngineError> {
+    run_distro_speedtest_bundle_with_options(client, cat, distro_id, region, timezone, true, cfg)
+        .await
+}
+
+/// Concurrently probe pools for `distro_id`; when `use_mirrors == false`, strictly probe ONLY
+/// official upstream endpoints and never contact third-party mirrors.
+pub async fn run_distro_speedtest_bundle_with_options(
+    client: &reqwest::Client,
+    cat: &RemoteCatalog,
+    distro_id: &str,
+    region: RegionProfile,
+    timezone: &str,
+    use_mirrors: bool,
+    cfg: &ProbeConfig,
+) -> Result<DistroSpeedtestBundle, EngineError> {
     let spec = cat.distro(distro_id)?;
     let tags = region_tags(region, timezone);
 
-    let iso_pool = cat.pool(spec, &spec.pools.iso)?;
-    let pkg_pool = cat.pool(spec, &spec.pools.pkg)?;
-    let fh_pool = cat.pool(spec, &spec.pools.flathub)?;
-    let rf_pool = match spec.pools.rpmfusion.as_deref() {
+    let iso_pool_raw = cat.pool(spec, &spec.pools.iso)?;
+    let pkg_pool_raw = cat.pool(spec, &spec.pools.pkg)?;
+    let fh_pool_raw = cat.pool(spec, &spec.pools.flathub)?;
+    let rf_pool_raw = match spec.pools.rpmfusion.as_deref() {
         Some(rf_id) => Some((rf_id, cat.pool(spec, rf_id)?)),
         None => None,
+    };
+
+    let iso_owned;
+    let pkg_owned;
+    let fh_owned;
+    let rf_owned;
+    let (iso_pool, pkg_pool, fh_pool, rf_pool) = if use_mirrors {
+        (iso_pool_raw, pkg_pool_raw, fh_pool_raw, rf_pool_raw)
+    } else {
+        iso_owned = official_only_pool(iso_pool_raw);
+        pkg_owned = official_only_pool(pkg_pool_raw);
+        fh_owned = official_only_pool(fh_pool_raw);
+        rf_owned = rf_pool_raw.map(|(id, p)| (id, official_only_pool(p)));
+        (
+            &iso_owned,
+            &pkg_owned,
+            &fh_owned,
+            rf_owned.as_ref().map(|(id, p)| (*id, p)),
+        )
     };
 
     let iso_fut = rank_pool(
@@ -77,7 +125,29 @@ pub async fn run_distro_speedtest(
     timezone: &str,
     cfg: &ProbeConfig,
 ) -> Result<Vec<DistroSpeedtestEntry>, EngineError> {
-    let bundle = run_distro_speedtest_bundle(client, cat, distro_id, region, timezone, cfg).await?;
+    run_distro_speedtest_with_options(client, cat, distro_id, region, timezone, true, cfg).await
+}
+
+/// Variant of [`run_distro_speedtest`] honoring `use_mirrors`.
+pub async fn run_distro_speedtest_with_options(
+    client: &reqwest::Client,
+    cat: &RemoteCatalog,
+    distro_id: &str,
+    region: RegionProfile,
+    timezone: &str,
+    use_mirrors: bool,
+    cfg: &ProbeConfig,
+) -> Result<Vec<DistroSpeedtestEntry>, EngineError> {
+    let bundle = run_distro_speedtest_bundle_with_options(
+        client,
+        cat,
+        distro_id,
+        region,
+        timezone,
+        use_mirrors,
+        cfg,
+    )
+    .await?;
     let mut out = vec![
         DistroSpeedtestEntry {
             role: "iso".to_string(),

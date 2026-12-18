@@ -1,7 +1,7 @@
 //! Unified 3-OS pure-Rust USB flashing, Linux To Go SSD streaming, verification, atomic file
 //! staging, and full-capacity restore.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,12 +12,13 @@ use gfl_platform::{
 };
 use gfl_schema::{GeneratedPayload, OverlayFile};
 use gfl_usb::{
-    LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, ToGoWriteOptions, UsbVerifyReport, UsbWriteOptions,
-    WriteProgress, WriteReport, build_virtual_usb_with_cache_cancellable,
+    LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, ToGoVerifyReport, ToGoWriteOptions, UsbVerifyReport,
+    UsbWriteOptions, WriteProgress, WriteReport, build_virtual_usb_with_cache_cancellable,
     preflight_iso_with_options, preflight_linux_togo_image, restore_usb_device,
-    verify_linux_togo_device, verify_usb_image, verify_usb_image_aligned, write_linux_togo_device,
-    write_usb_device_with_options,
+    verify_linux_togo_device, verify_linux_togo_standalone, verify_usb_image,
+    verify_usb_image_aligned, write_linux_togo_device, write_usb_device_with_options,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{EngineError, MAX_WIN_FAT32_PART_BYTES};
 
@@ -170,6 +171,66 @@ pub fn restore_usb_full_capacity(
         volume_label: rep.volume_label,
         size_bytes,
     })
+}
+
+/// Unified read-only verification report covering both GoForLinux UEFI installer USBs and
+/// `Linux To Go` portable SSDs / `.img` files.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VerifiedMediaReport {
+    InstallerUsb(UsbVerifyReport),
+    LinuxToGo(ToGoVerifyReport),
+}
+
+fn combine_media_verify_error(
+    installer_err: gfl_usb::UsbError,
+    togo_err: gfl_usb::UsbError,
+) -> EngineError {
+    EngineError::Msg(format!(
+        "failed UEFI installer verification ({installer_err}) and Linux To Go verification ({togo_err})"
+    ))
+}
+
+fn verify_media_stream<T: Read + Seek>(
+    reader: &mut T,
+    len: u64,
+    installer_align: usize,
+    togo_align: usize,
+) -> Result<VerifiedMediaReport, EngineError> {
+    match verify_usb_image_aligned(reader, len, installer_align) {
+        Ok(rep) => Ok(VerifiedMediaReport::InstallerUsb(rep)),
+        Err(installer_err) => {
+            reader.seek(SeekFrom::Start(0))?;
+            match verify_linux_togo_standalone(reader, len, togo_align) {
+                Ok(togo_rep) => Ok(VerifiedMediaReport::LinuxToGo(togo_rep)),
+                Err(togo_err) => Err(combine_media_verify_error(installer_err, togo_err)),
+            }
+        }
+    }
+}
+
+/// Verify a flashed GoForLinux UEFI installer USB OR a `Linux To Go` portable SSD / `.img` file.
+pub fn verify_media_path_or_device(
+    svc: &dyn DiskService,
+    disk_or_img: &str,
+    allow_fixed_usb: bool,
+) -> Result<VerifiedMediaReport, EngineError> {
+    let as_path = Path::new(disk_or_img);
+    if let Ok(meta) = std::fs::metadata(as_path)
+        && meta.is_file()
+    {
+        let mut f = std::fs::File::open(as_path)?;
+        return verify_media_stream(&mut f, meta.len(), 4096, 512);
+    }
+    let mut raw = svc.open_raw_usb_readonly(disk_or_img, allow_fixed_usb, None, None)?;
+    let res = verify_media_stream(
+        &mut raw.file,
+        raw.size_bytes,
+        raw.sector_align,
+        raw.sector_align,
+    );
+    raw.finish()?;
+    res
 }
 
 /// Verify a flashed GoForLinux UEFI USB stick or `.img` file against GPT CRC-32s and
@@ -544,5 +605,81 @@ mod tests {
         assert!(err.is_cancelled());
         assert!(!dst.exists());
         assert!(!tmp.path().join("dest.iso.gfl-copy.part").exists());
+    }
+
+    #[test]
+    fn verify_media_surfaces_togo_error_alongside_installer_error_for_corrupt_togo_img() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("corrupt-togo.img");
+
+        // Build a minimal 8 MiB GPT image carrying Linux To Go partition markers (`GFLTOGOEFI` +
+        // `GFLROOT`) with a zeroed/corrupt FAT32 ESP so BOTH UEFI installer verification and
+        // Linux To Go verification fail for distinct reasons.
+        let size_bytes: u64 = 8 * 1024 * 1024;
+        let total_lbas = size_bytes / gfl_usb::gpt::LBA;
+        let [p1, p2] = gfl_usb::gpt::dual_partitions(
+            total_lbas,
+            2 * 1024 * 1024,
+            gfl_usb::gpt::EFI_SYSTEM,
+            "GFLTOGOEFI",
+            gfl_usb::gpt::LINUX_FILESYSTEM_DATA,
+            gfl_usb::TOGO_ROOT_LABEL,
+        )
+        .unwrap();
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&img)
+                .unwrap();
+            f.set_len(size_bytes).unwrap();
+            gfl_usb::gpt::write_gpt(&mut f, total_lbas, &[p1, p2], "corrupt-togo-test").unwrap();
+        }
+
+        let spy = ReadOnlySpyDiskService {
+            readonly_called: AtomicBool::new(false),
+        };
+        let err = verify_media_path_or_device(&spy, img.to_str().unwrap(), false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("failed UEFI installer verification"),
+            "missing UEFI installer diagnostic: {err}"
+        );
+        assert!(
+            err.contains("and Linux To Go verification"),
+            "missing Linux To Go diagnostic wrapper: {err}"
+        );
+        assert!(
+            err.contains("ESP") || err.contains("FAT32") || err.contains("BOOTX64"),
+            "expected specific To-Go ESP verification failure reason, got: {err}"
+        );
+
+        // Also exercise the 4K-aligned stream path used for raw block devices directly.
+        let mut f = std::fs::File::open(&img).unwrap();
+        let aligned_err = verify_media_stream(&mut f, size_bytes, 4096, 4096)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            aligned_err.contains("failed UEFI installer verification"),
+            "{aligned_err}"
+        );
+        assert!(
+            aligned_err.contains("and Linux To Go verification"),
+            "{aligned_err}"
+        );
+        assert!(
+            aligned_err.contains("ESP")
+                || aligned_err.contains("FAT32")
+                || aligned_err.contains("BOOTX64"),
+            "{aligned_err}"
+        );
+
+        // Non-file disk ID routes through readonly raw opener (never destructive opener).
+        let dev_err = verify_media_path_or_device(&spy, "PhysicalDrive9", false).unwrap_err();
+        assert!(matches!(dev_err, EngineError::Platform(_)));
+        assert!(spy.readonly_called.load(Ordering::SeqCst));
     }
 }

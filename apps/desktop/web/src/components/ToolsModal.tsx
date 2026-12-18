@@ -123,11 +123,11 @@ export function ToolsModal({
       lockClose={restoringUsb}
       maxWidthClass="max-w-2xl"
     >
-      <div className="rounded-xl bg-surface-elevated border border-border-control/70 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
+      <div className="rounded-2xl bg-surface-elevated border border-border-subtle shadow-elevated overflow-hidden flex flex-col max-h-[88vh]">
         <div className="px-4 sm:px-5 py-3.5 border-b border-border-subtle flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-0.5">
             <div className="flex items-center gap-2 text-[15px] font-semibold text-fg-primary">
-              <Wrench className="w-4 h-4 text-emerald-400 shrink-0" />
+              <Wrench className="w-4 h-4 text-accent-fg shrink-0" />
               <h2 id={titleId}>{t.v05.tools.title}</h2>
             </div>
             <p className="text-xs text-fg-muted leading-relaxed">
@@ -196,7 +196,7 @@ export function ToolsModal({
               </div>
 
               {usbDisks.length === 0 ? (
-                <div className="rounded-lg bg-amber-500/[0.08] border border-amber-500/30 p-3 text-xs text-amber-200">
+                <div className="rounded-lg bg-warning-soft border border-warning-border p-3 text-xs text-warning-fg">
                   {t.v05.tools.noDrivesFound}
                 </div>
               ) : (
@@ -218,7 +218,7 @@ export function ToolsModal({
                         }}
                         className={`w-full text-left rounded-lg p-3 border transition cursor-pointer flex items-center justify-between gap-3 ${
                           selected
-                            ? "bg-amber-500/[0.08] border-amber-400/60"
+                            ? "bg-warning-soft border-warning-solid"
                             : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
                         }`}
                       >
@@ -226,7 +226,7 @@ export function ToolsModal({
                           <span
                             className={`mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 ${
                               selected
-                                ? "bg-amber-400 border-amber-400 text-zinc-950"
+                                ? "bg-warning-solid border-warning-solid text-warning-on"
                                 : "border-border-control text-transparent"
                             }`}
                           >
@@ -234,16 +234,16 @@ export function ToolsModal({
                           </span>
                           <div className="min-w-0 space-y-0.5">
                             <div className="text-[13px] font-semibold text-fg-primary flex flex-wrap items-center gap-1.5">
-                              <HardDrive className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                              <HardDrive className="w-3.5 h-3.5 text-warning-fg shrink-0" />
                               <span className="truncate">{d.model}</span>
                               {!d.removable && (
-                                <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-200 border border-rose-500/35">
+                                <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-danger-soft text-danger-fg border border-danger-border">
                                   {t.step4.fixedUsbBadge}
                                 </span>
                               )}
                             </div>
                             {volumesSummary && (
-                              <div className="text-xs font-medium text-emerald-300">
+                              <div className="text-xs font-medium text-accent-fg">
                                 {t.v05.flash.volumesPrefix} {volumesSummary}
                               </div>
                             )}
@@ -273,7 +273,7 @@ export function ToolsModal({
                 <span
                   className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                     includeFixedUsb
-                      ? "bg-amber-400 border-amber-400 text-zinc-950"
+                      ? "bg-warning-solid border-warning-solid text-warning-on"
                       : "bg-surface-well border-border-control text-transparent"
                   }`}
                 >
@@ -302,12 +302,12 @@ export function ToolsModal({
                 )}
               </Field>
 
-              <div className="rounded-lg bg-amber-500/[0.08] border border-amber-500/35 p-3 flex items-start gap-2.5 text-xs text-amber-100 leading-relaxed">
-                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="rounded-lg bg-warning-soft border border-warning-border p-3 flex items-start gap-2.5 text-xs text-fg-primary leading-relaxed">
+                <AlertTriangle className="w-4 h-4 text-warning-fg shrink-0 mt-0.5" />
                 <div className="space-y-1">
                   <p>{t.v05.tools.restoreWarningHint}</p>
                   {isFixedDrive && (
-                    <p className="font-semibold text-rose-200">
+                    <p className="font-semibold text-danger-fg">
                       {t.v05.flash.usbEraseWarningFixed}
                     </p>
                   )}
@@ -315,8 +315,8 @@ export function ToolsModal({
               </div>
 
               {friendlyRestoreError && (
-                <div className="rounded-lg bg-rose-500/[0.09] border border-rose-500/40 p-3 space-y-1 text-xs">
-                  <div className="font-semibold text-rose-200">
+                <div className="rounded-lg bg-danger-soft border border-danger-border p-3 space-y-1 text-xs">
+                  <div className="font-semibold text-danger-fg">
                     {friendlyRestoreError.headline}
                   </div>
                   <p className="text-fg-secondary leading-relaxed">
@@ -329,8 +329,8 @@ export function ToolsModal({
               )}
 
               {restoreUsbResult && (
-                <div className="rounded-lg bg-emerald-500/[0.09] border border-emerald-500/40 p-3 space-y-1 text-xs">
-                  <div className="flex items-center gap-1.5 font-semibold text-emerald-300">
+                <div className="rounded-lg bg-success-soft border border-success-border p-3 space-y-1 text-xs">
+                  <div className="flex items-center gap-1.5 font-semibold text-success-fg">
                     <CheckCircle2 className="w-4 h-4 shrink-0" />
                     <span>{t.usbRestore.successTitle}</span>
                   </div>
@@ -452,7 +452,7 @@ export function ToolsModal({
                   </p>
                 ) : (
                   <div className="rounded-md bg-surface-well border border-border-subtle px-3 py-2 space-y-1">
-                    <div className="font-mono text-emerald-300 tabular-nums">
+                    <div className="font-mono text-accent-fg tabular-nums">
                       {formatSize(offlineCache.total_bytes)} —{" "}
                       {offlineCache.direct_packages.length}{" "}
                       {t.flashExtras.cacheDrawer.offlineDirectUnit} ·{" "}

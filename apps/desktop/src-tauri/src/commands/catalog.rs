@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use gfl_adapter::grub::render_grub_cfg;
 use gfl_adapter::{generate_payload, generate_togo_seed_files};
 use gfl_catalog::flathub::{FlathubAppCard, FlathubClient};
-use gfl_engine::speedtest::{DistroSpeedtestBundle, run_distro_speedtest_bundle};
+use gfl_engine::speedtest::{DistroSpeedtestBundle, run_distro_speedtest_bundle_with_options};
 use gfl_mirror::ProbeConfig;
 use gfl_schema::{
     DistroSpec, GflRecipe, OutputMode, ProxyConfig, RegionProfile, RemoteCatalog, UserIntent,
@@ -149,8 +149,15 @@ pub async fn ack_startup_recipe(state: State<'_, AppState>) -> Result<(), String
 }
 
 #[tauri::command]
-pub async fn get_catalog(state: State<'_, AppState>) -> Result<CatalogResponse, String> {
-    let snap = state.refresh_catalog().await;
+pub async fn get_catalog(
+    github_mirror: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<CatalogResponse, String> {
+    let clean_gm = github_mirror
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let snap = state.refresh_catalog_with_mirror(clean_gm).await;
     Ok(CatalogResponse {
         catalog: snap.catalog,
         source: snap.source.to_string(),
@@ -197,6 +204,7 @@ pub async fn run_speedtest(
     distro_id: String,
     region: RegionProfile,
     timezone: String,
+    use_mirrors: Option<bool>,
     proxy: Option<ProxyConfig>,
     state: State<'_, AppState>,
 ) -> Result<SpeedtestBundle, String> {
@@ -205,12 +213,13 @@ pub async fn run_speedtest(
         None => state.client.clone(),
     };
     let cat = state.catalog.read().await.catalog.clone();
-    run_distro_speedtest_bundle(
+    run_distro_speedtest_bundle_with_options(
         &client,
         &cat,
         &distro_id,
         region,
         &timezone,
+        use_mirrors.unwrap_or(true),
         &ProbeConfig::default(),
     )
     .await

@@ -103,6 +103,15 @@ pub struct AuthenticatedStreamRequest<J> {
     pub job: J,
 }
 
+/// Structured progress event emitted by the elevated helper, explicitly distinguishing
+/// pre-write SHA-256 verification (`is_verify == true`) from actual disk writing (`false`)
+/// so the UI progress bar never gets locked at 99% before writing begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperProgress {
+    pub progress: WriteProgress,
+    pub is_verify: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HelperStreamMsg<O> {
@@ -111,13 +120,15 @@ pub enum HelperStreamMsg<O> {
         current: String,
         bytes_done: u64,
         bytes_total: u64,
+        #[serde(default)]
+        is_verify: bool,
     },
     Done(HelperEnvelope<O>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ValidatedStreamEvent<O> {
-    Progress(WriteProgress),
+    Progress(HelperProgress),
     Outcome(Result<O, String>),
 }
 
@@ -146,14 +157,18 @@ pub fn parse_validated_stream_line<O: DeserializeOwned>(
             current,
             bytes_done,
             bytes_total,
+            is_verify,
         } => {
             if token != expected_token {
                 return Err("Elevated helper authentication token mismatch".into());
             }
-            Ok(ValidatedStreamEvent::Progress(WriteProgress {
-                bytes_done,
-                bytes_total,
-                current,
+            Ok(ValidatedStreamEvent::Progress(HelperProgress {
+                progress: WriteProgress {
+                    bytes_done,
+                    bytes_total,
+                    current,
+                },
+                is_verify,
             }))
         }
         HelperStreamMsg::Done(HelperEnvelope::Ok { token, data }) => {

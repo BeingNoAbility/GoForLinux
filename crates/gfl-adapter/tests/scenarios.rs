@@ -5,7 +5,37 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-use std::process::Command;
+use std::process::{Command, ExitStatus, Output};
+
+/// Retry `Command::output` on transient Linux `ETXTBSY` caused by sibling test threads
+/// momentarily holding inherited writable file descriptors across `fork()`/`execve()`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn output_retry_etxtbsy(cmd: &mut Command) -> Output {
+    for _ in 0..20 {
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("failed to run command {cmd:?}: {e}"),
+        }
+    }
+    cmd.output().unwrap()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn status_retry_etxtbsy(cmd: &mut Command) -> ExitStatus {
+    for _ in 0..20 {
+        match cmd.status() {
+            Ok(st) => return st,
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("failed to run command {cmd:?}: {e}"),
+        }
+    }
+    cmd.status().unwrap()
+}
 
 use flate2::read::GzDecoder;
 use gfl_adapter::context::GFL_AGENT_BIN;
@@ -150,7 +180,7 @@ fn embedded_static_gfl_agent_is_valid_x86_64_elf_and_runs_version() {
         let bin = d.path().join("gfl-agent");
         fs::write(&bin, GFL_AGENT_BIN).unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let out = Command::new(&bin).arg("--version").output().unwrap();
+        let out = output_retry_etxtbsy(Command::new(&bin).arg("--version"));
         assert!(
             out.status.success(),
             "gfl-agent --version failed: {}",
@@ -301,15 +331,12 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
         );
 
         // Execute the REAL copied static `gfl-agent doctor --json --root-prefix <target>`!
-        let doc_out = Command::new(&installed_agent)
-            .args([
-                "doctor",
-                "--json",
-                "--root-prefix",
-                target_root.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
+        let doc_out = output_retry_etxtbsy(Command::new(&installed_agent).args([
+            "doctor",
+            "--json",
+            "--root-prefix",
+            target_root.to_str().unwrap(),
+        ]));
         assert!(
             doc_out.status.success(),
             "gfl-agent doctor failed: {}",
@@ -605,12 +632,12 @@ fn fedora_multi_initrd_overlay_and_usrmerge_safe_ventoy_bridge_use_native_system
              user --name=conflict-fedora --password=bad\n",
         )
         .unwrap();
-        let st = Command::new(&agent)
-            .args(["ks-pre", "--mode", "live"])
-            .env("GFL_KS_TMP_DIR", &tmp_dir)
-            .env("GFL_ORIG_KS", &orig_ks)
-            .status()
-            .unwrap();
+        let st = status_retry_etxtbsy(
+            Command::new(&agent)
+                .args(["ks-pre", "--mode", "live"])
+                .env("GFL_KS_TMP_DIR", &tmp_dir)
+                .env("GFL_ORIG_KS", &orig_ks),
+        );
         assert!(st.success(), "gfl-agent ks-pre --mode live exited non-zero");
         let upstream = fs::read_to_string(tmp_dir.join("gfl-upstream-defaults.ks")).unwrap();
         assert!(upstream.contains("%anaconda"));
@@ -680,12 +707,12 @@ fn bazzite_atomic_pre_script_handles_percent_end_and_strips_conflicting_directiv
         )
         .unwrap();
 
-        let st = Command::new(&agent)
-            .args(["ks-pre", "--mode", "atomic"])
-            .env("GFL_KS_TMP_DIR", &tmp_dir)
-            .env("GFL_ORIG_KS", &orig_ks)
-            .status()
-            .unwrap();
+        let st = status_retry_etxtbsy(
+            Command::new(&agent)
+                .args(["ks-pre", "--mode", "atomic"])
+                .env("GFL_KS_TMP_DIR", &tmp_dir)
+                .env("GFL_ORIG_KS", &orig_ks),
+        );
         assert!(
             st.success(),
             "gfl-agent ks-pre --mode atomic exited non-zero"
@@ -755,18 +782,15 @@ fn linux_togo_seed_files_executed_by_real_gfl_agent_seed_and_wipe_secrets() {
         fs::write(&agent_bin, &agent_file.contents).unwrap();
         fs::set_permissions(&agent_bin, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let out = Command::new(&agent_bin)
-            .args([
-                "togo-init",
-                "--action",
-                "grow-and-seed",
-                "--root-prefix",
-                root_dir.to_str().unwrap(),
-                "--seed-dir",
-                seed_dir.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
+        let out = output_retry_etxtbsy(Command::new(&agent_bin).args([
+            "togo-init",
+            "--action",
+            "grow-and-seed",
+            "--root-prefix",
+            root_dir.to_str().unwrap(),
+            "--seed-dir",
+            seed_dir.to_str().unwrap(),
+        ]));
         assert!(
             out.status.success(),
             "gfl-agent togo-init failed:\nstdout: {}\nstderr: {}",
@@ -820,15 +844,14 @@ fn linux_togo_seed_files_executed_by_real_gfl_agent_seed_and_wipe_secrets() {
         assert!(root_dir.join("usr/local/bin/gfl-agent").is_file());
 
         // Run `gfl-agent doctor --json` against the seeded To-Go root!
-        let doc = Command::new(root_dir.join("usr/local/bin/gfl-agent"))
-            .args([
+        let doc = output_retry_etxtbsy(
+            Command::new(root_dir.join("usr/local/bin/gfl-agent")).args([
                 "doctor",
                 "--json",
                 "--root-prefix",
                 root_dir.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
+            ]),
+        );
         assert!(doc.status.success());
         let rep: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
         assert_eq!(rep["distro_id"], "ubuntu-26.04-lts-desktop");
@@ -847,4 +870,81 @@ fn setup_receipt_renders_valid_qr_svg_and_escapes_html_injection() {
     assert!(html.contains("<svg "));
     assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!html.contains("<script>alert(1)</script>"));
+}
+
+#[test]
+fn ubuntu_ventoy_isolates_secrets_out_of_yaml_and_use_mirrors_false_forces_official_sources() {
+    let cat = load_catalog();
+    let mut intent = load_fixture("ubuntu-cn-wipe.json");
+    intent.network.wifi = Some(gfl_schema::WifiConfig {
+        ssid: "CorpWiFi".into(),
+        psk: Some("SuperSecretWifiPass123!".into()),
+        security: None,
+        hidden: false,
+        inherited_from_windows: false,
+    });
+    intent.network.proxy = gfl_schema::ProxyConfig {
+        mode: gfl_schema::ProxyMode::Manual,
+        http_url: Some("http://proxyuser:ProxySecret999@10.0.0.2:7890".into()),
+        https_url: Some("http://proxyuser:ProxySecret999@10.0.0.2:7890".into()),
+        no_proxy: "localhost,127.0.0.1".into(),
+    };
+
+    let payload = gfl_adapter::generate_payload(&intent, &cat).unwrap();
+    let vt_yaml = payload
+        .ventoy_files
+        .iter()
+        .find(|f| f.path.ends_with("-safe.yaml"))
+        .expect("Ubuntu Ventoy safe YAML");
+    let yaml_str = std::str::from_utf8(&vt_yaml.contents).unwrap();
+    assert!(
+        !yaml_str.contains("base64 -d"),
+        "Ubuntu Ventoy YAML must not embed base64 secrets: {yaml_str}"
+    );
+    assert!(
+        !yaml_str.contains("SuperSecretWifiPass123!"),
+        "Wi-Fi PSK leaked into Ubuntu Ventoy YAML"
+    );
+    assert!(
+        !yaml_str.contains("ProxySecret999"),
+        "Proxy password leaked into Ubuntu Ventoy YAML"
+    );
+    assert!(
+        yaml_str.contains("stage-payload") && yaml_str.contains("--ventoy-subdir"),
+        "Ubuntu Ventoy YAML must invoke gfl-agent stage-payload"
+    );
+
+    // Bridge tar.gz contains root-only 0700/0600 staged payload under var/lib/gfl-vp/<digest>/.
+    let bridge = payload
+        .ventoy_files
+        .iter()
+        .find(|f| f.path.ends_with("-agent-bridge.tar.gz"))
+        .unwrap();
+    let entries = parse_tar_ustar(&gunzip(&bridge.contents));
+    let (vp_mode, _, _) = entries
+        .get("var/lib/gfl-vp/")
+        .expect("bridge tar.gz must include 0700 var/lib/gfl-vp/");
+    assert_eq!(*vp_mode, 0o700);
+    let secrets_entry = entries
+        .iter()
+        .find(|(k, _)| k.starts_with("var/lib/gfl-vp/") && k.ends_with("plan-secrets.json"))
+        .expect("bridge tar.gz must carry staged plan-secrets.json");
+    assert_eq!(secrets_entry.1.0, 0o600);
+    assert!(
+        std::str::from_utf8(&secrets_entry.1.2)
+            .unwrap()
+            .contains("ProxySecret999")
+    );
+
+    // Now disable mirrors (`use_mirrors = false`) even under China profile -> strictly official URLs!
+    intent.mirrors.use_mirrors = false;
+    intent.mirrors.pkg = vec!["https://mirrors.tuna.tsinghua.edu.cn/ubuntu".into()];
+    intent.mirrors.flathub = vec!["https://mirrors.sjtu.edu.cn/flathub".into()];
+    let distro = cat.distro(&intent.target.distro_id).unwrap();
+    let ctx = gfl_adapter::context::ProvisionContext::build(&intent, distro, &cat).unwrap();
+    assert_eq!(ctx.pkg_mirrors, vec!["https://archive.ubuntu.com/ubuntu"]);
+    assert_eq!(ctx.flathub_mirrors, vec!["https://dl.flathub.org/repo"]);
+    let meta = ctx.build_plan_meta();
+    assert!(!meta.use_mirrors);
+    assert!(!meta.dnf_override);
 }

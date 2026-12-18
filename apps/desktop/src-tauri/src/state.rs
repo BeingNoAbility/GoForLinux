@@ -133,11 +133,22 @@ impl AppState {
     }
 
     pub async fn refresh_catalog(&self) -> CatalogSnapshot {
+        self.refresh_catalog_with_mirror(None).await
+    }
+
+    pub async fn refresh_catalog_with_mirror(
+        &self,
+        github_mirror: Option<&str>,
+    ) -> CatalogSnapshot {
         if self.trusted_public_keys.is_empty() {
             return self.catalog.read().await.clone();
         }
         let loaded = CatalogStore::with_keys(&self.cache_dir, self.trusted_public_keys.clone())
-            .load(&self.client, self.remote_catalog_url.as_deref())
+            .load_with_mirror(
+                &self.client,
+                self.remote_catalog_url.as_deref(),
+                github_mirror,
+            )
             .await;
         let source = match loaded.source {
             CatalogSource::Remote => "remote",

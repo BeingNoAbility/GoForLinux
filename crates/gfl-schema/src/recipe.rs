@@ -55,6 +55,7 @@ const FORBIDDEN_RECIPE_KEYS: &[&str] = &[
     "password_sha512",
     "wifi",
     "proxy",
+    "github_mirror",
     "ssh_authorized_keys",
     "enable_ssh_server",
     "target_disk_id",
@@ -175,7 +176,10 @@ impl GflRecipe {
         base.target.include_live_entry = self.include_live_entry;
         base.target.safety_mode = SafetyMode::InteractiveStorage;
         base.localization.region_profile = self.region_profile;
-        base.mirrors = Default::default();
+        base.mirrors = crate::intent::MirrorSelection {
+            use_mirrors: base.mirrors.use_mirrors,
+            ..Default::default()
+        };
         let mut exp = self.experience.clone();
         if !allow_dotfiles {
             exp.dotfiles_repo = None;
@@ -565,6 +569,7 @@ mod tests {
                     https_url: None,
                     no_proxy: "localhost,127.0.0.1".to_string(),
                 },
+                github_mirror: Some("https://gh-proxy.com/".to_string()),
             },
             mirrors: MirrorSelection {
                 iso: vec!["https://mirrors.tuna.tsinghua.edu.cn/fedora".to_string()],
@@ -622,6 +627,7 @@ mod tests {
         assert!(!json.contains("full_wipe_unattended"));
         assert!(!json.contains("ssh-ed25519"));
         assert!(!json.contains("enable_ssh_server"));
+        assert!(!json.contains("gh-proxy.com"));
         assert!(json.contains("\"dev_toolchain\":true"));
     }
 

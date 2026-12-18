@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -8,6 +8,7 @@ import {
   Globe2,
   Info,
   RefreshCw,
+  Rocket,
   ShieldAlert,
   ShieldCheck,
   TerminalSquare,
@@ -15,7 +16,12 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import type { Dictionary } from "../i18n/en";
+import {
+  CITY_TIMEZONE_PRESETS,
+  COMMON_LAYOUT_CODES,
+  COMMON_LOCALES,
+  GITHUB_MIRROR_PRESETS,
+} from "../data/localizationPresets";
 import { parseSshAuthorizedKeysInput } from "../lib/validation";
 import {
   useDiagnostics,
@@ -27,126 +33,11 @@ import { Button } from "./ui/Button";
 import { Disclosure } from "./ui/Disclosure";
 import { Field, SelectInput, TextArea, TextInput } from "./ui/Field";
 
-const COMMON_LOCALES = [
-  { value: "en_US.UTF-8", label: "English (United States) — en_US.UTF-8" },
-  { value: "en_GB.UTF-8", label: "English (United Kingdom) — en_GB.UTF-8" },
-  { value: "de_DE.UTF-8", label: "Deutsch (Deutschland) — de_DE.UTF-8" },
-  { value: "fr_FR.UTF-8", label: "Français (France) — fr_FR.UTF-8" },
-  { value: "es_ES.UTF-8", label: "Español (España) — es_ES.UTF-8" },
-  { value: "pt_BR.UTF-8", label: "Português (Brasil) — pt_BR.UTF-8" },
-  { value: "zh_CN.UTF-8", label: "简体中文 (中国大陆) — zh_CN.UTF-8" },
-  { value: "zh_TW.UTF-8", label: "繁體中文 — zh_TW.UTF-8" },
-  { value: "ja_JP.UTF-8", label: "日本語 — ja_JP.UTF-8" },
-  { value: "ko_KR.UTF-8", label: "한국어 — ko_KR.UTF-8" },
-];
-
-interface CityTimezonePreset {
-  iana: string;
-  label: string;
-  searchTokens: string;
-}
-
-const CITY_TIMEZONE_PRESETS: CityTimezonePreset[] = [
-  {
-    iana: "Asia/Shanghai",
-    label: "北京 / 上海 / 深圳 (Asia/Shanghai · UTC+8)",
-    searchTokens: "beijing shanghai shenzhen china cn utc+8 北京 上海 深圳 中国",
-  },
-  {
-    iana: "Asia/Hong_Kong",
-    label: "香港 (Asia/Hong_Kong · UTC+8)",
-    searchTokens: "hong kong hk utc+8 香港",
-  },
-  {
-    iana: "Asia/Taipei",
-    label: "台北 (Asia/Taipei · UTC+8)",
-    searchTokens: "taipei taiwan tw utc+8 台北 台湾",
-  },
-  {
-    iana: "Asia/Tokyo",
-    label: "東京 / Tokyo (Asia/Tokyo · UTC+9)",
-    searchTokens: "tokyo osaka japan jp utc+9 東京 大阪 日本",
-  },
-  {
-    iana: "Asia/Seoul",
-    label: "서울 / Seoul (Asia/Seoul · UTC+9)",
-    searchTokens: "seoul korea kr utc+9 서울 한국 首尔",
-  },
-  {
-    iana: "Asia/Singapore",
-    label: "Singapore (Asia/Singapore · UTC+8)",
-    searchTokens: "singapore sg utc+8 新加坡",
-  },
-  {
-    iana: "Australia/Sydney",
-    label: "Sydney (Australia/Sydney · UTC+10)",
-    searchTokens: "sydney melbourne australia au 悉尼",
-  },
-  {
-    iana: "America/Los_Angeles",
-    label: "Los Angeles / San Francisco (America/Los_Angeles · PT)",
-    searchTokens: "los angeles san francisco seattle pacific us pst pdt 洛杉矶 旧金山",
-  },
-  {
-    iana: "America/Denver",
-    label: "Denver (America/Denver · MT)",
-    searchTokens: "denver mountain us mst mdt",
-  },
-  {
-    iana: "America/Chicago",
-    label: "Chicago (America/Chicago · CT)",
-    searchTokens: "chicago central us cst cdt 芝加哥",
-  },
-  {
-    iana: "America/New_York",
-    label: "New York / Toronto (America/New_York · ET)",
-    searchTokens: "new york boston toronto eastern us est edt 纽约 多伦多",
-  },
-  {
-    iana: "America/Sao_Paulo",
-    label: "São Paulo (America/Sao_Paulo · UTC-3)",
-    searchTokens: "sao paulo brazil br",
-  },
-  {
-    iana: "Europe/London",
-    label: "London (Europe/London · GMT/BST)",
-    searchTokens: "london uk britain gmt bst 伦敦",
-  },
-  {
-    iana: "Europe/Berlin",
-    label: "Berlin / Frankfurt / Paris (Europe/Berlin · CET)",
-    searchTokens: "berlin frankfurt munich paris germany cet 柏林 巴黎 德国",
-  },
-  {
-    iana: "Europe/Paris",
-    label: "Paris (Europe/Paris · CET)",
-    searchTokens: "paris france cet 巴黎",
-  },
-  {
-    iana: "Europe/Amsterdam",
-    label: "Amsterdam (Europe/Amsterdam · CET)",
-    searchTokens: "amsterdam netherlands cet",
-  },
-  {
-    iana: "Asia/Kolkata",
-    label: "Bengaluru / Mumbai (Asia/Kolkata · UTC+5:30)",
-    searchTokens: "india kolkata mumbai delhi bengaluru ist",
-  },
-  {
-    iana: "UTC",
-    label: "UTC (Coordinated Universal Time)",
-    searchTokens: "utc gmt universal zero",
-  },
-];
-
-const COMMON_LAYOUT_CODES: Array<
-  keyof Dictionary["accountExtras"]["keyboardLayouts"]
-> = ["us", "gb", "de", "fr", "es", "br", "jp", "kr"];
-
 export function PanelAccount() {
   const { isTauri, uiLang, t, hostInfo, hostPreflight } = useEnvironment();
   const {
     isBusy,
+    pendingFocusDomId,
     safetyMode,
     output,
     displayName,
@@ -176,6 +67,10 @@ export function PanelAccount() {
     setWifi,
     proxy,
     setProxy,
+    useMirrors,
+    setUseMirrors,
+    githubMirror,
+    setGithubMirror,
     markFieldTouched,
     visibleFieldError,
   } = useIntentConfig();
@@ -200,6 +95,13 @@ export function PanelAccount() {
     visibleFieldError("network.proxy") ||
       visibleFieldError("network.proxy.no_proxy"),
   );
+  const hasGithubMirrorError = Boolean(
+    visibleFieldError("network.github_mirror"),
+  );
+  const pendingMirrorFocus =
+    pendingFocusDomId === "gfl-input-github-mirror" ||
+    pendingFocusDomId === "gfl-input-proxy-http" ||
+    pendingFocusDomId === "gfl-input-no-proxy";
 
   const [showAdvanced, setShowAdvanced] = useState(
     () =>
@@ -210,8 +112,17 @@ export function PanelAccount() {
       enableSshServer,
   );
   const [mirrorDrawerOpen, setMirrorDrawerOpen] = useState(
-    () => proxy.mode === "manual",
+    () =>
+      proxy.mode === "manual" ||
+      Boolean(githubMirror?.trim()) ||
+      pendingMirrorFocus,
   );
+
+  useEffect(() => {
+    if (pendingMirrorFocus) {
+      setMirrorDrawerOpen(true);
+    }
+  }, [pendingMirrorFocus]);
   const [showPassword, setShowPassword] = useState(false);
   const [showWifiPass, setShowWifiPass] = useState(false);
   const [draftWifiSecurity, setDraftWifiSecurity] =
@@ -236,7 +147,15 @@ export function PanelAccount() {
 
   const effectiveAdvancedOpen = showAdvanced || hasAdvancedError;
   const effectiveMirrorOpen =
-    mirrorDrawerOpen || hasProxyError || Boolean(speedtestError);
+    mirrorDrawerOpen ||
+    hasProxyError ||
+    hasGithubMirrorError ||
+    pendingMirrorFocus ||
+    Boolean(speedtestError);
+  const showNonAsciiUsernameAlert =
+    /[^\x20-\x7e]/.test(displayName.trim()) &&
+    username === "linuxuser" &&
+    !usernameTouched;
   const passwordError = visibleFieldError("password");
   const confirmPasswordError = visibleFieldError("password.confirm");
   const isPasswordReady = [...plainPassword].length >= 4;
@@ -280,16 +199,16 @@ export function PanelAccount() {
       </div>
 
       {!isTauri && (
-        <div className="rounded-lg bg-emerald-500/[0.08] border border-emerald-500/35 p-3 flex items-start gap-2.5 text-xs text-emerald-100 leading-relaxed">
-          <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+        <div className="rounded-xl bg-accent-soft border border-accent-border p-3 flex items-start gap-2.5 text-xs text-fg-secondary leading-relaxed">
+          <ShieldCheck className="w-4 h-4 text-accent-fg shrink-0 mt-0.5" />
           <span>{t.accountExtras.webPrivacyNotice}</span>
         </div>
       )}
 
       {/* Primary Administrator Account Card (Local-Only Secrets, No Fake Prefills) */}
-      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+      <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3.5">
         <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
-          <UserCheck className="w-4 h-4 text-emerald-400 shrink-0" />
+          <UserCheck className="w-4 h-4 text-accent-fg shrink-0" />
           <h2>{t.step2.accountCard}</h2>
         </div>
 
@@ -339,13 +258,13 @@ export function PanelAccount() {
                   onChange={(e) => setPlainPassword(e.target.value)}
                   onBlur={() => markFieldTouched("password")}
                   className={`pr-16 ${
-                    isPasswordReady ? "border-emerald-500/60" : ""
+                    isPasswordReady ? "border-accent-solid" : ""
                   }`}
                 />
                 <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
                   {isPasswordReady && (
                     <Check
-                      className="w-3.5 h-3.5 text-emerald-400"
+                      className="w-3.5 h-3.5 text-success-fg"
                       aria-hidden="true"
                     />
                   )}
@@ -390,13 +309,13 @@ export function PanelAccount() {
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     onBlur={() => markFieldTouched("password.confirm")}
                     className={`pr-10 ${
-                      isConfirmPasswordMatched ? "border-emerald-500/60" : ""
+                      isConfirmPasswordMatched ? "border-accent-solid" : ""
                     }`}
                   />
                   {isConfirmPasswordMatched && (
                     <div className="absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none">
                       <Check
-                        className="w-3.5 h-3.5 text-emerald-400"
+                        className="w-3.5 h-3.5 text-success-fg"
                         aria-hidden="true"
                       />
                     </div>
@@ -406,6 +325,39 @@ export function PanelAccount() {
             </Field>
           )}
         </div>
+
+        {showNonAsciiUsernameAlert && (
+          <div className="rounded-lg bg-warning-soft border border-warning-border p-3 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5 text-xs">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-warning-fg shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold text-warning-fg">
+                  {t.accountExtras.nonAsciiUsernameAlertTitle}
+                </div>
+                <p className="text-fg-secondary leading-relaxed">
+                  {t.accountExtras.nonAsciiUsernameAlertBody}
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                setShowAdvanced(true);
+                window.requestAnimationFrame(() => {
+                  const el = document.getElementById(
+                    "gfl-input-username",
+                  ) as HTMLInputElement | null;
+                  el?.focus();
+                  el?.select();
+                });
+              }}
+              className="shrink-0"
+            >
+              {t.accountExtras.nonAsciiUsernameCustomizeBtn}
+            </Button>
+          </div>
+        )}
 
         <Disclosure
           open={effectiveAdvancedOpen}
@@ -423,7 +375,7 @@ export function PanelAccount() {
           }
           badge={
             (sshKeyCount > 0 || enableSshServer) && (
-              <span className="inline-flex items-center gap-1 font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+              <span className="inline-flex items-center gap-1 font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
                 <TerminalSquare className="w-3 h-3" />
                 SSH{sshKeyCount > 0 ? ` (${sshKeyCount})` : ""}
               </span>
@@ -568,7 +520,7 @@ export function PanelAccount() {
                 <span
                   className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
                     enableSshServer
-                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                      ? "bg-accent-solid border-accent-solid text-accent-on"
                       : "bg-surface-2 border-border-control text-transparent"
                   }`}
                 >
@@ -580,7 +532,7 @@ export function PanelAccount() {
               </button>
 
               {enableSshServer && sshKeyCount > 0 && (
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 shrink-0">
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border shrink-0">
                   <ShieldCheck className="w-3 h-3" />
                   <span>{t.accountExtras.sshKeyOnlyBadge}</span>
                 </span>
@@ -600,7 +552,7 @@ export function PanelAccount() {
           <span
             className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
               autoLogin
-                ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                ? "bg-accent-solid border-accent-solid text-accent-on"
                 : "bg-surface-well border-border-control text-transparent"
             }`}
           >
@@ -612,10 +564,10 @@ export function PanelAccount() {
 
       {/* Pre-Seeded Wi-Fi Card (Desktop Only, 1-Click Import Prominent) */}
       {isTauri && (
-        <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+        <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
-              <Wifi className="w-4 h-4 text-emerald-400 shrink-0" />
+              <Wifi className="w-4 h-4 text-accent-fg shrink-0" />
               <h2>{t.step2.wifiCard}</h2>
             </div>
 
@@ -647,8 +599,8 @@ export function PanelAccount() {
           </p>
 
           {wifiHardwareAdvisory && (
-            <div className="rounded-md bg-amber-500/[0.09] border border-amber-500/35 p-3 flex items-start gap-2.5 text-xs text-amber-100">
-              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div className="rounded-lg bg-warning-soft border border-warning-border p-3 flex items-start gap-2.5 text-xs text-warning-fg">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
               <div className="space-y-0.5">
                 <div className="font-semibold">
                   {uiLang === "en" && wifiHardwareAdvisory.title
@@ -665,7 +617,7 @@ export function PanelAccount() {
           )}
 
           {wifiNote && (
-            <p className="text-xs text-amber-200 bg-amber-500/[0.08] border border-amber-500/30 rounded-md px-3 py-2">
+            <p className="text-xs text-warning-fg bg-warning-soft border border-warning-border rounded-lg px-3 py-2">
               {wifiNote}
             </p>
           )}
@@ -797,7 +749,7 @@ export function PanelAccount() {
                 <span
                   className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                     wifi.hidden
-                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                      ? "bg-accent-solid border-accent-solid text-accent-on"
                       : "bg-surface-well border-border-control text-transparent"
                   }`}
                 >
@@ -806,8 +758,8 @@ export function PanelAccount() {
                 <span>{t.step2.wifiHidden}</span>
               </button>
 
-              <div className="flex items-start gap-2 rounded-md bg-amber-500/[0.08] border border-amber-500/30 p-2.5 text-xs text-amber-200">
-                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="flex items-start gap-2 rounded-lg bg-warning-soft border border-warning-border p-2.5 text-xs text-warning-fg">
+                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
                 <span>{t.step2.wifiUsbNote}</span>
               </div>
             </div>
@@ -816,10 +768,10 @@ export function PanelAccount() {
       )}
 
       {/* Region, Language, Searchable City/Timezone & Compact Inline Mirror Summary */}
-      <section className="rounded-lg bg-surface-2 border border-border-subtle p-4 space-y-3.5">
+      <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3.5">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
-            <Globe2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <Globe2 className="w-4 h-4 text-accent-fg shrink-0" />
             <h2>{t.accountExtras.regionCardTitle}</h2>
           </div>
           <p className="text-xs text-fg-muted">
@@ -828,9 +780,9 @@ export function PanelAccount() {
         </div>
 
         {regionPrunedNotice.length > 0 && (
-          <div className="rounded-md bg-amber-500/[0.09] border border-amber-500/30 px-3 py-2 flex items-center justify-between gap-2 text-xs text-amber-200">
+          <div className="rounded-lg bg-warning-soft border border-warning-border px-3 py-2 flex items-center justify-between gap-2 text-xs text-warning-fg">
             <span className="inline-flex items-start gap-1.5">
-              <Info className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
               <span>
                 {t.accountExtras.regionPrunedNotice}
                 <strong className="text-fg-primary">
@@ -979,99 +931,213 @@ export function PanelAccount() {
           )}
         </Field>
 
-        {/* Compact 1-Line Mirror Auto-Rank Summary + Collapsible Mirror Pool & Proxy */}
+        {/* Master Mirror Toggle — visible directly under Region / Language / Timezone */}
+        <div className="rounded-md bg-surface-well border border-border-subtle p-3 space-y-1.5">
+          <button
+            id="gfl-toggle-use-mirrors"
+            type="button"
+            role="checkbox"
+            aria-checked={useMirrors}
+            onClick={() => setUseMirrors(!useMirrors)}
+            className="gfl-touch-target w-full text-left inline-flex items-start gap-2.5 text-xs cursor-pointer select-none"
+          >
+            <span
+              className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
+                useMirrors
+                  ? "bg-accent-solid border-accent-solid text-accent-on"
+                  : "bg-surface-2 border-border-control text-transparent"
+              }`}
+            >
+              <Check className="w-3 h-3 stroke-[2.75]" />
+            </span>
+            <span className="space-y-0.5 min-w-0">
+              <span className="block font-semibold text-fg-primary leading-snug">
+                {t.accountExtras.useMirrorsToggle}
+              </span>
+              <span className="block text-fg-muted leading-relaxed">
+                {t.accountExtras.useMirrorsDesc}
+              </span>
+            </span>
+          </button>
+        </div>
+
+        {/* Compact 1-Line Mirror Auto-Rank Summary + Collapsible Mirror Pool, GitHub Mirror & Proxy */}
         <Disclosure
           open={effectiveMirrorOpen}
           onOpenChange={setMirrorDrawerOpen}
           title={
             <span className="inline-flex items-center gap-2">
-              <Gauge className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <Gauge className="w-3.5 h-3.5 text-accent-fg shrink-0" />
               <span>{t.v05.account.mirrorProxyTitle}</span>
             </span>
           }
           summary={
-            topIsoMirror
-              ? `${t.v05.account.mirrorSummaryPrefix} ${topIsoMirror.name}${typeof topIsoMirror.ttfb_ms === "number" ? ` (${topIsoMirror.ttfb_ms} ms)` : ""}`
-              : t.workbench.subtitles.mirrorDefault
+            !useMirrors
+              ? t.accountExtras.useMirrorsOffSummary
+              : topIsoMirror
+                ? `${t.v05.account.mirrorSummaryPrefix} ${topIsoMirror.name}${typeof topIsoMirror.ttfb_ms === "number" ? ` (${topIsoMirror.ttfb_ms} ms)` : ""}`
+                : t.workbench.subtitles.mirrorDefault
           }
           className="bg-surface-well"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-xs text-fg-muted">{t.step2.mirrorDesc}</p>
-            {isTauri && (
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={speedtesting}
-                onClick={() => void triggerSpeedtest()}
-                leftIcon={
-                  !speedtesting ? (
-                    <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
-                  ) : undefined
-                }
-              >
-                {speedtesting ? t.step2.testingMirrors : t.step2.runSpeedtest}
-              </Button>
-            )}
-          </div>
-
-          {speedtestError && (
-            <p className="text-xs text-rose-300 bg-rose-500/[0.09] border border-rose-500/35 rounded-md px-3 py-2">
-              {speedtestError}
-            </p>
-          )}
-
-          {speedtest && (
-            <div className="rounded-md bg-surface-2 border border-border-subtle divide-y divide-border-subtle text-xs">
-              {(
-                [
-                  [t.step2.poolIso, speedtest.iso],
-                  [t.step2.poolPkg, speedtest.pkg],
-                  [t.step2.poolFlathub, speedtest.flathub],
-                  ...(speedtest.rpmfusion
-                    ? [[t.step2.poolRpmfusion, speedtest.rpmfusion] as const]
-                    : []),
-                ] as const
-              ).map(([label, report]) => {
-                const top = report.results.find((r) => r.reachable);
-                const hasRealTelemetry =
-                  typeof top?.ttfb_ms === "number" ||
-                  typeof top?.throughput_kbps === "number";
-                const mbps = top?.throughput_kbps
-                  ? `${(top.throughput_kbps / 1024).toFixed(1)} MB/s`
-                  : null;
-                return (
-                  <div
-                    key={report.pool_id}
-                    className="px-3 py-2 flex flex-col @md:flex-row @md:items-center justify-between gap-1.5"
+          {!useMirrors ? (
+            <div className="rounded-lg bg-surface-2 border border-border-subtle px-3 py-2.5 flex items-start gap-2 text-xs text-fg-secondary leading-relaxed">
+              <Info className="w-4 h-4 text-accent-fg shrink-0 mt-0.5" />
+              <span>{t.accountExtras.useMirrorsOffNote}</span>
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-fg-muted">{t.step2.mirrorDesc}</p>
+                {isTauri && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    loading={speedtesting}
+                    onClick={() => void triggerSpeedtest()}
+                    leftIcon={
+                      !speedtesting ? (
+                        <RefreshCw className="w-3.5 h-3.5 text-accent-fg" />
+                      ) : undefined
+                    }
                   >
-                    <span className="text-fg-muted font-medium shrink-0">
-                      {label}
-                    </span>
-                    {top ? (
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <span className="text-emerald-300 font-medium shrink-0">
-                          {hasRealTelemetry
-                            ? t.step2.fastestMirror
-                            : t.networkExtras.mirrorPoolPreviewBadge}
+                    {speedtesting
+                      ? t.step2.testingMirrors
+                      : t.step2.runSpeedtest}
+                  </Button>
+                )}
+              </div>
+
+              {speedtestError && (
+                <p className="text-xs text-danger-fg bg-danger-soft border border-danger-border rounded-lg px-3 py-2">
+                  {speedtestError}
+                </p>
+              )}
+
+              {speedtest && (
+                <div className="rounded-md bg-surface-2 border border-border-subtle divide-y divide-border-subtle text-xs">
+                  {(
+                    [
+                      [t.step2.poolIso, speedtest.iso],
+                      [t.step2.poolPkg, speedtest.pkg],
+                      [t.step2.poolFlathub, speedtest.flathub],
+                      ...(speedtest.rpmfusion
+                        ? [[t.step2.poolRpmfusion, speedtest.rpmfusion] as const]
+                        : []),
+                    ] as const
+                  ).map(([label, report]) => {
+                    const top = report.results.find((r) => r.reachable);
+                    const hasRealTelemetry =
+                      typeof top?.ttfb_ms === "number" ||
+                      typeof top?.throughput_kbps === "number";
+                    const mbps = top?.throughput_kbps
+                      ? `${(top.throughput_kbps / 1024).toFixed(1)} MB/s`
+                      : null;
+                    return (
+                      <div
+                        key={report.pool_id}
+                        className="px-3 py-2 flex flex-col @md:flex-row @md:items-center justify-between gap-1.5"
+                      >
+                        <span className="text-fg-muted font-medium shrink-0">
+                          {label}
                         </span>
-                        <span className="text-fg-primary font-medium break-words">
-                          {top.name}
-                        </span>
-                        {hasRealTelemetry && (
-                          <span className="font-mono tabular-nums text-[11px] text-fg-muted bg-surface-well px-1.5 py-0.5 rounded border border-border-subtle shrink-0">
-                            {top.ttfb_ms ?? "-"} ms{mbps ? ` · ${mbps}` : ""}
+                        {top ? (
+                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="text-accent-fg font-medium shrink-0">
+                              {hasRealTelemetry
+                                ? t.step2.fastestMirror
+                                : t.networkExtras.mirrorPoolPreviewBadge}
+                            </span>
+                            <span className="text-fg-primary font-medium break-words">
+                              {top.name}
+                            </span>
+                            {hasRealTelemetry && (
+                              <span className="font-mono tabular-nums text-[11px] text-fg-muted bg-surface-well px-1.5 py-0.5 rounded border border-border-subtle shrink-0">
+                                {top.ttfb_ms ?? "-"} ms
+                                {mbps ? ` · ${mbps}` : ""}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-warning-fg font-mono text-[11px]">
+                            {t.step2.officialFallback}
                           </span>
                         )}
                       </div>
-                    ) : (
-                      <span className="text-amber-300 font-mono text-[11px]">
-                        {t.step2.officialFallback}
-                      </span>
-                    )}
-                  </div>
-                );
-              })}
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
+
+          {isTauri && (
+            <div className="pt-2.5 border-t border-border-subtle space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-fg-primary">
+                  <Rocket className="w-3.5 h-3.5 text-accent-fg shrink-0" />
+                  <span>{t.accountExtras.githubMirrorTitle}</span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  <span>{t.accountExtras.githubMirrorTrustBadge}</span>
+                </span>
+              </div>
+              <p className="text-xs text-fg-muted leading-relaxed">
+                {t.accountExtras.githubMirrorDesc}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setGithubMirror(null)}
+                  className={`gfl-touch-target px-2.5 py-1 rounded-md border text-[11.5px] font-medium transition cursor-pointer ${
+                    !githubMirror?.trim()
+                      ? "bg-accent-soft border-accent-solid text-accent-fg"
+                      : "bg-surface-2 hover:bg-surface-hover border-border-subtle text-fg-secondary"
+                  }`}
+                >
+                  {t.accountExtras.githubMirrorDirectPreset}
+                </button>
+                {GITHUB_MIRROR_PRESETS.map((preset) => {
+                  const active =
+                    (githubMirror ?? "").trim().replace(/\/+$/, "") === preset;
+                  return (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setGithubMirror(preset)}
+                      className={`gfl-touch-target px-2.5 py-1 rounded-md border font-mono text-[11px] transition cursor-pointer ${
+                        active
+                          ? "bg-accent-soft border-accent-solid text-accent-fg"
+                          : "bg-surface-2 hover:bg-surface-hover border-border-subtle text-fg-secondary"
+                      }`}
+                    >
+                      {preset}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <Field
+                htmlFor="gfl-input-github-mirror"
+                label={t.accountExtras.githubMirrorTitle}
+                error={visibleFieldError("network.github_mirror")}
+              >
+                {({ inputId, describedBy, invalid }) => (
+                  <TextInput
+                    id={inputId}
+                    type="url"
+                    invalid={invalid}
+                    aria-describedby={describedBy}
+                    value={githubMirror ?? ""}
+                    placeholder={t.accountExtras.githubMirrorPlaceholder}
+                    onChange={(e) => setGithubMirror(e.target.value || null)}
+                    onBlur={() => markFieldTouched("network.github_mirror")}
+                    className="font-mono text-xs"
+                  />
+                )}
+              </Field>
             </div>
           )}
 
@@ -1091,7 +1157,7 @@ export function PanelAccount() {
                 <span
                   className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
                     proxy.mode === "manual"
-                      ? "bg-emerald-500 border-emerald-500 text-zinc-950"
+                      ? "bg-accent-solid border-accent-solid text-accent-on"
                       : "bg-surface-2 border-border-control text-transparent"
                   }`}
                 >

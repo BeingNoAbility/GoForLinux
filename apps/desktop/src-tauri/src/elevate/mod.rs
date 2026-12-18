@@ -13,11 +13,11 @@ use std::sync::atomic::AtomicBool;
 
 use gfl_platform::{RestoredUsb, UsbSpeedBenchmarkReport, WifiImportOutcome, native_host_service};
 use gfl_schema::WifiConfig;
-use gfl_usb::WriteProgress;
 
 pub use protocol::{
-    FlashToGoJob, FlashToGoOutcome, FlashUsbJob, FlashUsbOutcome, is_valid_elev_pipe_name,
-    is_valid_elev_token_file_path, is_valid_hex_128, quote_posix_shell_arg, quote_windows_arg,
+    FlashToGoJob, FlashToGoOutcome, FlashUsbJob, FlashUsbOutcome, HelperProgress,
+    is_valid_elev_pipe_name, is_valid_elev_token_file_path, is_valid_hex_128,
+    quote_posix_shell_arg, quote_windows_arg,
 };
 
 /// Intercept `--gfl-helper` before starting the GUI runtime.
@@ -252,7 +252,7 @@ pub fn benchmark_usb_privileged(
 pub fn flash_usb_raw_privileged(
     req: FlashUsbJob,
     cancel: Option<Arc<AtomicBool>>,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashUsbOutcome, String> {
     #[cfg(windows)]
     {
@@ -292,7 +292,7 @@ pub fn flash_usb_raw_privileged(
 pub fn flash_togo_raw_privileged(
     req: FlashToGoJob,
     cancel: Option<Arc<AtomicBool>>,
-    on_progress: &mut dyn FnMut(WriteProgress),
+    on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashToGoOutcome, String> {
     #[cfg(windows)]
     {
@@ -403,6 +403,7 @@ mod tests {
             current: "casper/filesystem.squashfs".to_string(),
             bytes_done: 100,
             bytes_total: 200,
+            is_verify: false,
         };
         let line = serde_json::to_string(&prog).unwrap();
         assert!(parse_validated_stream_line::<FlashUsbOutcome>(&line, tok).is_ok());
@@ -566,10 +567,13 @@ mod tests {
                 &tok_client,
                 "cancel-test",
                 |_job, cancel, on_prog| {
-                    on_prog(WriteProgress {
-                        bytes_done: 10,
-                        bytes_total: 100,
-                        current: "flashing".into(),
+                    on_prog(HelperProgress {
+                        progress: gfl_usb::WriteProgress {
+                            bytes_done: 10,
+                            bytes_total: 100,
+                            current: "flashing".into(),
+                        },
+                        is_verify: false,
                     });
                     let deadline = Instant::now() + Duration::from_secs(3);
                     while Instant::now() < deadline {

@@ -33,7 +33,7 @@ fn fast_opts() -> DownloadOptions {
         stall_timeout: Duration::from_millis(400),
         min_speed_bps: 1,
         attempts_per_mirror: 1,
-        pre_resolved_multipart: None,
+        ..DownloadOptions::default()
     }
 }
 
@@ -314,7 +314,7 @@ async fn cancellation_aborts_promptly_and_preserves_partial_file_for_resume() {
         stall_timeout: Duration::from_secs(10),
         min_speed_bps: 1,
         attempts_per_mirror: 1,
-        pre_resolved_multipart: None,
+        ..DownloadOptions::default()
     };
     let started = std::time::Instant::now();
     let err = gfl_download::download_iso_with_fallback_cancellable(

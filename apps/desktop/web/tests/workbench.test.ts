@@ -5,12 +5,18 @@ import {
   buildInitialSeededFlatpaks,
 } from "../src/data/presetFlatpakSeeds";
 import { loadDictionary, type UiLang } from "../src/i18n";
+import { translateBackendError } from "../src/lib/errorTranslator";
+import {
+  inferPurposeFromIntent,
+  recommendConfigForPurpose,
+} from "../src/lib/guidedRecommendations";
 import { gflApi as webBridge } from "../src/lib/ipcBridge.web";
 import {
   parseWorkbenchPreferences,
   sanitizeProxyForStorage,
   serializeWorkbenchPreferences,
 } from "../src/lib/preferences";
+import { resolveTheme } from "../src/lib/theme";
 import {
   QR_MAX_UTF8_BYTES,
   buildOfflineCheatSheetText,
@@ -22,6 +28,7 @@ import {
   decodeRecipeShareInput,
   encodeRecipeDeepLink,
   encodeRecipeShareHash,
+  hasRecipeParamInLocation,
   validateRecipe,
 } from "../src/lib/recipe";
 import {
@@ -36,13 +43,17 @@ import {
   evaluateWorkbenchReadiness,
   formatDiskVolumesSummary,
   getHostFlashUiCapabilities,
+  isValidGithubMirrorUrl,
+  isValidLocalToGoImagePath,
 } from "../src/lib/validation";
-import { translateBackendError } from "../src/lib/errorTranslator";
+import { computeHostDefaultsPatch } from "../src/state/wizardStore";
 import { BUNDLED_CATALOG } from "../src/stores/envStore";
 import {
+  computeOfflinePackageRatio,
   computeRawEventProgress,
   summarizePipelineProgress,
 } from "../src/stores/pipelineProgress";
+import { summarizeEvent } from "../src/components/flash/PartitionBlueprints";
 import type { PipelineEvent } from "../src/types/gfl";
 
 const READINESS_MSGS = {
@@ -448,14 +459,327 @@ describe("GoForLinux Workbench Core Logic", () => {
     ).toEqual(recipe);
   });
 
-  it("lazily loads all 4 locale dictionaries with matching studio keys", async () => {
+  it("lazily loads all 4 locale dictionaries with matching studio and parity keys", async () => {
     const langs: UiLang[] = ["en", "zh-CN", "ja-JP", "ko-KR"];
     for (const lang of langs) {
       const dict = await loadDictionary(lang);
       expect(dict.studio.resetModalTitle.length).toBeGreaterThan(0);
       expect(dict.studio.webSteps.system.length).toBeGreaterThan(0);
       expect(dict.studio.badges.pre_baked.length).toBeGreaterThan(0);
+      expect(dict.accountExtras.useMirrorsToggle.length).toBeGreaterThan(0);
+      expect(dict.accountExtras.githubMirrorInvalid.length).toBeGreaterThan(0);
+      expect(dict.accountExtras.nonAsciiUsernameAlertTitle.length).toBeGreaterThan(0);
+      expect(dict.step1.atomicPrebakedBadge.length).toBeGreaterThan(0);
+      expect(dict.flashExtras.vmSeedModeNote.length).toBeGreaterThan(0);
+      expect(dict.guided.welcome.title.length).toBeGreaterThan(0);
+      expect(dict.guided.shell.desktopSteps).toHaveLength(4);
+      expect(dict.guided.shell.webSteps).toHaveLength(3);
+      expect(dict.guided.setupStep.stages).toHaveLength(4);
     }
+  });
+
+  it("applies host locale/region defaults even after user clicks a distro during startup", () => {
+    const cnHost = {
+      os_locale: "zh-CN",
+      posix_locale: "zh_CN.UTF-8",
+      timezone: "Asia/Shanghai",
+      keyboard_layout: "us",
+      keyboard_variant: null,
+      region_profile: "cn" as const,
+      host_os: "windows",
+      supports_usb_flashing: true,
+      supports_wifi_import: true,
+    };
+
+    // Clicking Bazzite AMD before startup finishes MUST NOT drop zh_CN.UTF-8 host defaults!
+    const patch = computeHostDefaultsPatch(cnHost, {
+      regionTouched: false,
+      localeTouched: false,
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "UTC",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+      },
+    });
+    expect(patch).not.toBeNull();
+    expect(patch?.localization.locale).toBe("zh_CN.UTF-8");
+    expect(patch?.localization.timezone).toBe("Asia/Shanghai");
+    expect(patch?.localization.region_profile).toBe("cn");
+    expect(patch?.ime_preset).toBe("pinyin");
+    expect(patch?.cjk_font_tuning).toBe(true);
+
+    // Explicit user region/locale selection is never overwritten by delayed host defaults
+    expect(
+      computeHostDefaultsPatch(cnHost, {
+        regionTouched: true,
+        localeTouched: false,
+        localization: {
+          locale: "ja_JP.UTF-8",
+          timezone: "Asia/Tokyo",
+          keyboard_layout: "jp",
+          keyboard_variant: null,
+          region_profile: "jp",
+        },
+        experience: {
+          ime_preset: "mozc",
+          cjk_font_tuning: true,
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it("validates split .raw.zst.partNN To-Go paths, HTTPS GitHub mirrors, and preference persistence", () => {
+    expect(isValidLocalToGoImagePath("/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst")).toBe(true);
+    expect(isValidLocalToGoImagePath("/tmp/gfl-togo-bazzite-kde-45-x86_64.raw.zst.part00")).toBe(true);
+    expect(isValidLocalToGoImagePath("C:\\Downloads\\gfl-togo-ubuntu.img.zst.part12")).toBe(true);
+    expect(isValidLocalToGoImagePath("/tmp/gfl-togo-bazzite.raw.zst.part")).toBe(false);
+    expect(isValidLocalToGoImagePath("/tmp/ubuntu.iso")).toBe(false);
+
+    expect(isValidGithubMirrorUrl("https://gh-proxy.org")).toBe(true);
+    expect(isValidGithubMirrorUrl("https://mirror.example.com/github")).toBe(true);
+    expect(isValidGithubMirrorUrl("https://mirror.example.com/proxy?url={url}")).toBe(true);
+    expect(isValidGithubMirrorUrl("https://mirror.example.com/gh/{url}")).toBe(true);
+    expect(isValidGithubMirrorUrl("http://gh-proxy.org")).toBe(false);
+    expect(isValidGithubMirrorUrl("https://user:pass@gh-proxy.org")).toBe(false);
+    expect(isValidGithubMirrorUrl("https://gh-proxy.org?foo=bar")).toBe(false);
+    expect(isValidGithubMirrorUrl("https://gh-proxy.org/../escape")).toBe(false);
+
+    const tmplSerialized = serializeWorkbenchPreferences({
+      uiLang: "zh-CN",
+      distroId: "bazzite-kde",
+      includeLiveEntry: true,
+      bundleOfflinePackages: false,
+      displayName: "",
+      username: "",
+      usernameTouched: false,
+      hostname: "",
+      hostnameTouched: false,
+      preferredAutoLogin: true,
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+      },
+      experience: {
+        ime_preset: "pinyin",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: true,
+        windows_like_desktop: true,
+      },
+      software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
+      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost" },
+      useMirrors: true,
+      githubMirror: "https://mirror.example.com/proxy?url={url}",
+    });
+    expect(parseWorkbenchPreferences(tmplSerialized)?.githubMirror).toBe(
+      "https://mirror.example.com/proxy?url={url}",
+    );
+
+    const ghErr = translateBackendError(
+      "checksum resolution failed: https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS.minisig unavailable: operation timed out",
+      "zh-CN",
+    );
+    expect(ghErr.suggestGithubMirror).toBe(true);
+    expect(ghErr.headline).toContain("GitHub");
+
+    const serialized = serializeWorkbenchPreferences({
+      uiLang: "zh-CN",
+      distroId: "bazzite-kde",
+      includeLiveEntry: true,
+      bundleOfflinePackages: false,
+      displayName: "",
+      username: "",
+      usernameTouched: false,
+      hostname: "",
+      hostnameTouched: false,
+      preferredAutoLogin: true,
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+      },
+      experience: {
+        ime_preset: "pinyin",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: true,
+        windows_like_desktop: true,
+      },
+      software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
+      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost" },
+      useMirrors: false,
+      githubMirror: "https://gh-proxy.org",
+    });
+    const parsed = parseWorkbenchPreferences(serialized);
+    expect(parsed?.useMirrors).toBe(false);
+    expect(parsed?.githubMirror).toBe("https://gh-proxy.org");
+
+    // Credential-bearing or non-HTTPS githubMirror stored by tampered prefs is dropped safely
+    const tampered = JSON.parse(serialized);
+    tampered.githubMirror = "https://user:pw@evil.example";
+    expect(parseWorkbenchPreferences(JSON.stringify(tampered))?.githubMirror).toBeNull();
+  });
+
+  it("tracks smooth byte-level offline package progress and separates pre-write verify from USB writing", async () => {
+    const enDict = await loadDictionary("en");
+    const offlineStart: PipelineEvent = {
+      phase: "downloading_offline_packages",
+      label: "Flathub summary (x86_64)",
+      item_index: 0,
+      item_total: 4,
+      downloaded_bytes: 50 * 1024 * 1024,
+      total_bytes: 100 * 1024 * 1024,
+    };
+    const offlineMid: PipelineEvent = {
+      ...offlineStart,
+      downloaded_bytes: 90 * 1024 * 1024,
+    };
+    expect(computeRawEventProgress(offlineMid)).toBeGreaterThan(
+      computeRawEventProgress(offlineStart),
+    );
+
+    // `item_index === 0` (summary fetch with no prior direct jobs) MUST omit `(0/N)` from labels.
+    const summaryZeroSummary = summarizePipelineProgress(
+      [offlineStart],
+      enDict,
+      0,
+    )!;
+    expect(summaryZeroSummary.label).toBe(
+      enDict.step4.phases.downloadingOfflinePackages,
+    );
+    expect(summaryZeroSummary.label).not.toContain("(0/");
+    expect(summaryZeroSummary.telemetry).toBe("Flathub summary (x86_64)");
+    const summaryZeroEvent = summarizeEvent(offlineStart, enDict);
+    expect(summaryZeroEvent.label).not.toContain("(0/");
+
+    // `item_index === 0` smoothly advances ratio within `[0, 1/N]` without ever jumping ahead.
+    expect(computeOfflinePackageRatio(0, 4, 0, 100)).toBe(0);
+    expect(computeOfflinePackageRatio(0, 4, 50, 100)).toBeCloseTo(0.125, 5);
+    expect(computeOfflinePackageRatio(0, 4, 100, 100)).toBeCloseTo(0.25, 5);
+
+    // With `direct_job_count = 2` and 1 Flatpak app (~4 transitive OSTree refs => `item_total = 6`),
+    // fetching the Flathub summary (`3/6`) stays at `0.50` (well below `1.0`) and subsequent real
+    // Rust OSTree refs (`r_idx = 0..3` => `item_no = 3..6`) progress smoothly without overshooting.
+    expect(computeOfflinePackageRatio(2, 6, 100, 100)).toBeCloseTo(2 / 6, 5);
+    expect(computeOfflinePackageRatio(3, 6, 50, 100)).toBeCloseTo(2.5 / 6, 5);
+    expect(computeOfflinePackageRatio(3, 6, 100, 100)).toBeCloseTo(3 / 6, 5);
+    expect(computeOfflinePackageRatio(4, 6, 100, 100)).toBeCloseTo(4 / 6, 5);
+    expect(computeOfflinePackageRatio(6, 6, 100, 100)).toBe(1);
+
+    const mixedEvents: PipelineEvent[] = [
+      {
+        phase: "downloading_offline_packages",
+        label: "direct:chrome.deb",
+        item_index: 1,
+        item_total: 6,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+      },
+      {
+        phase: "downloading_offline_packages",
+        label: "direct:vscode.deb",
+        item_index: 2,
+        item_total: 6,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+      },
+      {
+        phase: "downloading_offline_packages",
+        label: "Flathub summary (x86_64)",
+        item_index: 3,
+        item_total: 6,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+      },
+      {
+        phase: "downloading_offline_packages",
+        label: "app/org.mozilla.firefox/x86_64/stable",
+        item_index: 3,
+        item_total: 6,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+      },
+      {
+        phase: "downloading_offline_packages",
+        label: "runtime/org.freedesktop.Platform/x86_64/24.08",
+        item_index: 4,
+        item_total: 6,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+      },
+      {
+        phase: "downloading_offline_packages",
+        label: "runtime/org.freedesktop.Platform.GL.default/x86_64/24.08",
+        item_index: 6,
+        item_total: 6,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+      },
+    ];
+    const summaryStep = summarizePipelineProgress(
+      mixedEvents.slice(0, 3),
+      enDict,
+      0,
+    )!;
+    const firstRef = summarizePipelineProgress(
+      mixedEvents.slice(0, 4),
+      enDict,
+      summaryStep.pct,
+    )!;
+    const secondRef = summarizePipelineProgress(
+      mixedEvents.slice(0, 5),
+      enDict,
+      firstRef.pct,
+    )!;
+    const finalRef = summarizePipelineProgress(
+      mixedEvents,
+      enDict,
+      secondRef.pct,
+    )!;
+    expect(summaryStep.label).toContain("(3/6)");
+    expect(summaryStep.pct).toBeLessThan(75);
+    expect(firstRef.pct).toBeGreaterThanOrEqual(summaryStep.pct);
+    expect(secondRef.pct).toBeGreaterThan(summaryStep.pct);
+    expect(finalRef.pct).toBe(75);
+
+    const verifyHalf: PipelineEvent = {
+      phase: "verifying_checksum",
+      path: "bazzite.raw.zst.part00",
+      bytes_done: 2_000_000_000,
+      bytes_total: 4_000_000_000,
+    };
+    const verifyEventSummary = summarizeEvent(verifyHalf, enDict);
+    expect(verifyEventSummary.stageIdx).toBe(2);
+    expect(verifyEventSummary.pct).toBeGreaterThanOrEqual(61);
+    expect(verifyEventSummary.pct).toBeLessThanOrEqual(63);
+    const verifySummary = summarizePipelineProgress([verifyHalf], enDict, 0)!;
+    expect(verifySummary.pct).toBeGreaterThanOrEqual(61);
+    expect(verifySummary.pct).toBeLessThanOrEqual(63);
+    expect(verifySummary.telemetry).toContain("50%");
+
+    const writeStart: PipelineEvent = {
+      phase: "writing_files",
+      current_file: "Streaming Linux To Go image...",
+      bytes_done: 200_000_000,
+      bytes_total: 4_000_000_000,
+    };
+    expect(computeRawEventProgress(writeStart)).toBeGreaterThan(
+      computeRawEventProgress(verifyHalf),
+    );
+    expect(computeRawEventProgress(writeStart)).toBeLessThan(85);
   });
 
   it("keeps Web Recipe Studio bridge strictly zero-secret and hardware-free", async () => {
@@ -465,5 +789,180 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(await webBridge.listUsbDisks(true)).toEqual([]);
     expect(await webBridge.getHostPreflight()).toBeNull();
     await expect(webBridge.hashPassword("secret")).rejects.toThrow(/Desktop App/i);
+  });
+
+  it("recommends optimal Linux edition, IME, and starter apps by purpose + GPU + Secure Boot", () => {
+    const basePreflight = {
+      firmware: "uefi" as const,
+      secure_boot: false,
+      gpus: [{ name: "AMD Radeon RX 7800 XT", vendor: "amd" as const, pnp_id: null }],
+      intel_rst_vmd_active: false,
+      fast_startup_enabled: false,
+      bitlocker_active: false,
+      wifi_adapters: [],
+      advisories: [],
+    };
+    const nvidiaPreflight = {
+      ...basePreflight,
+      secure_boot: true,
+      gpus: [{ name: "NVIDIA GeForce RTX 4070", vendor: "nvidia" as const, pnp_id: null }],
+    };
+
+    // Everyday + CN -> Ubuntu + Pinyin + CJK fonts + cn_daily
+    const everydayCn = recommendConfigForPurpose("everyday", {
+      region: "cn",
+      hostPreflight: basePreflight,
+      catalog: BUNDLED_CATALOG,
+    });
+    expect(everydayCn.distroId).toBe("ubuntu-26.04-lts-desktop");
+    expect(everydayCn.experiencePatch.ime_preset).toBe("pinyin");
+    expect(everydayCn.experiencePatch.cjk_font_tuning).toBe(true);
+    expect(everydayCn.experiencePatch.windows_like_desktop).toBe(true);
+    expect(everydayCn.presetIds).toEqual(["everyday", "cn_daily"]);
+
+    // Everyday + JP/KR/Global IME alignment
+    expect(
+      recommendConfigForPurpose("everyday", {
+        region: "jp",
+        hostPreflight: null,
+        catalog: BUNDLED_CATALOG,
+      }).experiencePatch.ime_preset,
+    ).toBe("mozc");
+    expect(
+      recommendConfigForPurpose("everyday", {
+        region: "kr",
+        hostPreflight: null,
+        catalog: BUNDLED_CATALOG,
+      }).experiencePatch.ime_preset,
+    ).toBe("hangul");
+    const everydayGlobal = recommendConfigForPurpose("everyday", {
+      region: "global",
+      hostPreflight: null,
+      catalog: BUNDLED_CATALOG,
+    });
+    expect(everydayGlobal.experiencePatch.ime_preset).toBe("none");
+    expect(everydayGlobal.experiencePatch.cjk_font_tuning).toBe(false);
+    expect(everydayGlobal.presetIds).toEqual(["everyday"]);
+
+    // Gaming + AMD/Intel -> bazzite-kde; Gaming + NVIDIA -> bazzite-nvidia
+    const gamingAmd = recommendConfigForPurpose("gaming", {
+      region: "global",
+      hostPreflight: basePreflight,
+      catalog: BUNDLED_CATALOG,
+    });
+    expect(gamingAmd.distroId).toBe("bazzite-kde");
+    expect(gamingAmd.reasonKey).toBe("gamingAmdIntel");
+    expect(gamingAmd.experiencePatch.gaming_ready).toBe(true);
+    expect(gamingAmd.presetIds).toEqual(["everyday", "gaming"]);
+
+    const gamingNvidia = recommendConfigForPurpose("gaming", {
+      region: "cn",
+      hostPreflight: nvidiaPreflight,
+      catalog: BUNDLED_CATALOG,
+    });
+    expect(gamingNvidia.distroId).toBe("bazzite-nvidia");
+    expect(gamingNvidia.reasonKey).toBe("gamingNvidia");
+    expect(gamingNvidia.presetIds).toEqual(["everyday", "gaming", "cn_daily"]);
+
+    // Dev + AMD -> fedora-kde-45 + vscode; Dev + NVIDIA + Secure Boot -> ubuntu-26.04-lts-desktop
+    const devAmd = recommendConfigForPurpose("dev", {
+      region: "global",
+      hostPreflight: basePreflight,
+      catalog: BUNDLED_CATALOG,
+    });
+    expect(devAmd.distroId).toBe("fedora-kde-45");
+    expect(devAmd.reasonKey).toBe("devDefault");
+    expect(devAmd.experiencePatch.dev_toolchain).toBe(true);
+    expect(devAmd.extraCuratedIds).toEqual(["vscode"]);
+
+    const devNvidiaSb = recommendConfigForPurpose("dev", {
+      region: "global",
+      hostPreflight: nvidiaPreflight,
+      catalog: BUNDLED_CATALOG,
+    });
+    expect(devNvidiaSb.distroId).toBe("ubuntu-26.04-lts-desktop");
+    expect(devNvidiaSb.reasonKey).toBe("devNvidiaSecureBoot");
+
+    // Custom preserves current distro without clobbering experience/apps
+    const custom = recommendConfigForPurpose("custom", {
+      region: "global",
+      hostPreflight: null,
+      catalog: BUNDLED_CATALOG,
+      currentDistroId: "fedora-kde-45",
+    });
+    expect(custom.distroId).toBe("fedora-kde-45");
+    expect(custom.experiencePatch).toEqual({});
+
+    // Reverse inference for Expert -> Guided sync
+    expect(
+      inferPurposeFromIntent("bazzite-nvidia", {
+        gaming_ready: true,
+        dev_toolchain: false,
+      }),
+    ).toBe("gaming");
+    expect(
+      inferPurposeFromIntent("fedora-kde-45", {
+        gaming_ready: false,
+        dev_toolchain: true,
+      }),
+    ).toBe("dev");
+    expect(
+      inferPurposeFromIntent("ubuntu-26.04-lts-desktop", {
+        gaming_ready: false,
+        dev_toolchain: false,
+      }),
+    ).toBe("everyday");
+  });
+
+  it("resolves system/light/dark theme and preserves backward compatibility for theme & uiMode prefs", () => {
+    expect(resolveTheme("light", true)).toBe("light");
+    expect(resolveTheme("dark", false)).toBe("dark");
+    expect(resolveTheme("system", false)).toBe("light");
+    expect(resolveTheme("system", true)).toBe("dark");
+
+    const serialized = serializeWorkbenchPreferences({
+      uiLang: "zh-CN",
+      theme: "dark",
+      uiMode: "guided",
+      distroId: "ubuntu-26.04-lts-desktop",
+    });
+    const parsed = parseWorkbenchPreferences(serialized);
+    expect(parsed?.theme).toBe("dark");
+    expect(parsed?.uiMode).toBe("guided");
+
+    // Legacy v1 localStorage payload without theme/uiMode still parses cleanly
+    const legacy = JSON.stringify({
+      schema_version: 1,
+      uiLang: "en",
+      distroId: "fedora-kde-45",
+    });
+    const parsedLegacy = parseWorkbenchPreferences(legacy);
+    expect(parsedLegacy?.distroId).toBe("fedora-kde-45");
+    expect(parsedLegacy?.theme).toBeUndefined();
+    expect(parsedLegacy?.uiMode).toBeUndefined();
+
+    // Tampered theme/uiMode values are safely dropped
+    const tampered = JSON.stringify({
+      schema_version: 1,
+      theme: "neon-hacker",
+      uiMode: "root",
+    });
+    const parsedTampered = parseWorkbenchPreferences(tampered);
+    expect(parsedTampered?.theme).toBeUndefined();
+    expect(parsedTampered?.uiMode).toBeUndefined();
+  });
+
+  it("detects standalone #r= / ?r= recipe params strictly without false positives on ?user= / ?filter= / #other=", () => {
+    expect(hasRecipeParamInLocation("#r=abc123", "")).toBe(true);
+    expect(hasRecipeParamInLocation("#foo=1&r=abc123", "")).toBe(true);
+    expect(hasRecipeParamInLocation("", "?r=abc123")).toBe(true);
+    expect(hasRecipeParamInLocation("", "?utm=1&r=abc123")).toBe(true);
+
+    // Must NEVER false-positive on params ending in `r` or empty `r=`!
+    expect(hasRecipeParamInLocation("", "?user=alice")).toBe(false);
+    expect(hasRecipeParamInLocation("", "?filter=gaming&order=asc")).toBe(false);
+    expect(hasRecipeParamInLocation("#other=1", "")).toBe(false);
+    expect(hasRecipeParamInLocation("#r=", "")).toBe(false);
+    expect(hasRecipeParamInLocation("", "?r=")).toBe(false);
   });
 });

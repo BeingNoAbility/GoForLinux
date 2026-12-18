@@ -209,6 +209,18 @@ impl CatalogStore {
     ///
     /// Rollback protection: a verified catalog older than the bundled/cached one is ignored.
     pub async fn load(&self, client: &reqwest::Client, url: Option<&str>) -> LoadedCatalog {
+        self.load_with_mirror(client, url, None).await
+    }
+
+    /// Like [`Self::load`], trying an optional HTTPS `github_mirror` first for GitHub/Pages
+    /// endpoints before falling back to `url`. Ed25519 Minisign verification against
+    /// `self.trusted_public_keys` is enforced identically on mirrored and direct responses.
+    pub async fn load_with_mirror(
+        &self,
+        client: &reqwest::Client,
+        url: Option<&str>,
+        github_mirror: Option<&str>,
+    ) -> LoadedCatalog {
         let bundled = bundled_catalog();
         let mut warnings = Vec::new();
 
@@ -250,8 +262,28 @@ impl CatalogStore {
                 .iter()
                 .map(String::as_str)
                 .collect();
-            match fetch_signed(client, url, &keys_refs).await {
-                Ok((cat, json, sig)) if cat.generated_at > floor => {
+            let json_candidates = gfl_schema::build_github_candidate_urls(url, github_mirror);
+            let sig_candidates =
+                gfl_schema::build_github_candidate_urls(&format!("{url}.minisig"), github_mirror);
+            let mut last_err: Option<CatalogError> = None;
+            let mut fetched = None;
+            for (idx, json_url) in json_candidates.iter().enumerate() {
+                let sig_url = sig_candidates
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{json_url}.minisig"));
+                match fetch_signed_pair(client, json_url, &sig_url, &keys_refs).await {
+                    Ok(ok) => {
+                        fetched = Some(ok);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                    }
+                }
+            }
+            match fetched {
+                Some((cat, json, sig)) if cat.generated_at > floor => {
                     let cache_dir = self.cache_dir.clone();
                     let write_res = tokio::task::spawn_blocking(move || {
                         write_cache_sync(&cache_dir, &json, &sig)
@@ -268,15 +300,19 @@ impl CatalogStore {
                         warnings,
                     };
                 }
-                Ok((cat, _, _)) if cat.generated_at == floor => {
+                Some((cat, _, _)) if cat.generated_at == floor => {
                     // Identical timestamp to local catalog; keep local without rewriting cache
                     // or emitting a false rollback warning.
                 }
-                Ok((cat, _, _)) => warnings.push(format!(
+                Some((cat, _, _)) => warnings.push(format!(
                     "remote catalog ({}) is older than local ({floor}); ignored (rollback protection)",
                     cat.generated_at
                 )),
-                Err(e) => warnings.push(format!("remote catalog unavailable: {e}")),
+                None => {
+                    if let Some(e) = last_err {
+                        warnings.push(format!("remote catalog unavailable: {e}"));
+                    }
+                }
             }
         }
 
@@ -369,9 +405,10 @@ pub(crate) async fn read_bounded_bytes(
         .map_err(|e| CatalogError::Network(e.to_string()))
 }
 
-async fn fetch_signed(
+async fn fetch_signed_pair(
     client: &reqwest::Client,
-    url: &str,
+    json_url: &str,
+    sig_url: &str,
     keys_refs: &[&str],
 ) -> Result<(RemoteCatalog, Vec<u8>, String), CatalogError> {
     let get = |u: String| async move {
@@ -389,8 +426,8 @@ async fn fetch_signed(
         }
         read_bounded_bytes(resp, MAX_METADATA_BYTES).await
     };
-    let json = get(url.to_string()).await?;
-    let sig_bytes = get(format!("{url}.minisig")).await?;
+    let json = get(json_url.to_string()).await?;
+    let sig_bytes = get(sig_url.to_string()).await?;
     let sig = String::from_utf8(sig_bytes)
         .map_err(|_| CatalogError::Signature("signature is not UTF-8".into()))?;
     let cat = verify_and_parse_any(&json, &sig, keys_refs)?;

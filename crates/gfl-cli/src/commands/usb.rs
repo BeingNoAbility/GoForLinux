@@ -1,15 +1,19 @@
 use std::path::PathBuf;
 
 use gfl_adapter::{generate_payload, generate_payload_with_pinned_hashes};
+use gfl_engine::default_cache_root;
+use gfl_engine::download::download_distro_iso;
 use gfl_engine::usb::{
-    build_virtual_usb_image, flash_usb_direct, restore_usb_full_capacity, verify_usb_path_or_device,
+    VerifiedMediaReport, build_virtual_usb_image, flash_usb_direct, restore_usb_full_capacity,
+    verify_media_path_or_device,
 };
+use gfl_mirror::build_client;
 use gfl_platform::native_disk_service;
 use gfl_schema::{RemoteCatalog, VOLUME_LABEL};
 use gfl_usb::write_to_directory;
 
 use crate::commands::CliError;
-use crate::commands::download::resolve_cli_offline_cache;
+use crate::commands::download::{make_cli_download_logger, resolve_cli_offline_cache};
 use crate::commands::recipe::load_intent;
 
 pub async fn cmd_build_virtual_usb(
@@ -19,8 +23,12 @@ pub async fn cmd_build_virtual_usb(
     out: PathBuf,
     bundle_packages: bool,
     offline_cache_dir: Option<PathBuf>,
+    use_mirrors: bool,
 ) -> Result<(), CliError> {
-    let intent = load_intent(&intent_path)?;
+    let mut intent = load_intent(&intent_path)?;
+    if !use_mirrors {
+        intent.mirrors.use_mirrors = false;
+    }
     if let Err(errs) = intent.validate() {
         return Err(CliError::Msg(
             errs.into_iter()
@@ -73,13 +81,15 @@ pub fn cmd_write_dir(
 pub async fn cmd_flash_usb(
     cat: &RemoteCatalog,
     intent_path: PathBuf,
-    iso: PathBuf,
+    iso: Option<PathBuf>,
     disk: String,
     allow_fixed_usb: bool,
     expected_size: Option<u64>,
     expected_serial: Option<String>,
     bundle_packages: bool,
     offline_cache_dir: Option<PathBuf>,
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
     yes: bool,
 ) -> Result<(), CliError> {
     if !yes {
@@ -87,9 +97,36 @@ pub async fn cmd_flash_usb(
             "refusing to wipe disk without `--yes` confirmation flag".into(),
         ));
     }
-    let intent = load_intent(&intent_path)?;
+    let mut intent = load_intent(&intent_path)?;
+    if !use_mirrors {
+        intent.mirrors.use_mirrors = false;
+    }
+    let effective_gm = github_mirror.or(intent.network.github_mirror.as_deref());
+    let iso_path = match iso {
+        Some(local_p) => local_p,
+        None => {
+            let spec = cat.distro(&intent.target.distro_id)?;
+            let cache_dest = default_cache_root().join("isos").join(&spec.iso.filename);
+            let client = build_client();
+            let (dl_path, _sha) = download_distro_iso(
+                &client,
+                cat,
+                &spec.id,
+                &cache_dest,
+                intent.localization.region_profile,
+                &intent.localization.timezone,
+                &intent.mirrors.iso,
+                intent.mirrors.use_mirrors,
+                effective_gm,
+                None,
+                make_cli_download_logger(),
+            )
+            .await?;
+            dl_path
+        }
+    };
     let pre_payload = generate_payload(&intent, cat)?;
-    gfl_usb::preflight_iso(&iso, &pre_payload, None)?;
+    gfl_usb::preflight_iso(&iso_path, &pre_payload, None)?;
 
     let resolved =
         resolve_cli_offline_cache(&intent, cat, bundle_packages, offline_cache_dir).await?;
@@ -100,7 +137,7 @@ pub async fn cmd_flash_usb(
     let res = flash_usb_direct(
         svc.as_ref(),
         &disk,
-        &iso,
+        &iso_path,
         &payload,
         allow_fixed_usb,
         expected_size,
@@ -130,18 +167,24 @@ pub async fn cmd_flash_usb(
 
 pub fn cmd_verify_usb(disk: String, allow_fixed_usb: bool, json: bool) -> Result<(), CliError> {
     let svc = native_disk_service();
-    let report = verify_usb_path_or_device(svc.as_ref(), &disk, allow_fixed_usb)?;
+    let report = verify_media_path_or_device(svc.as_ref(), &disk, allow_fixed_usb)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!(
-            "OK verified GoForLinux UEFI media `{}` (distro={}, layout={:?}, verified_files={}, GFLCACHE={})",
-            disk,
-            report.distro_id,
-            report.layout,
-            report.verified_files_count,
-            report.has_offline_cache
-        );
+        match report {
+            VerifiedMediaReport::InstallerUsb(r) => {
+                println!(
+                    "OK verified GoForLinux UEFI media `{}` (distro={}, layout={:?}, verified_files={}, GFLCACHE={})",
+                    disk, r.distro_id, r.layout, r.verified_files_count, r.has_offline_cache
+                );
+            }
+            VerifiedMediaReport::LinuxToGo(r) => {
+                println!(
+                    "OK verified GoForLinux Linux To Go media `{}` (distro={}, partitions={}, GFLSEED={}, GFLCACHE={})",
+                    disk, r.distro_id, r.partition_count, r.has_gflseed, r.has_offline_cache
+                );
+            }
+        }
     }
     Ok(())
 }

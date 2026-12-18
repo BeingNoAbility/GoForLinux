@@ -28,6 +28,36 @@ export function formatThroughputTelemetry(
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
+function formatCompactSize(bytes: number): string {
+  const gib = bytes / (1024 * 1024 * 1024);
+  if (gib >= 1) return `${gib.toFixed(2)} GiB`;
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes > 0) return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+  return "0 B";
+}
+
+/**
+ * Compute smooth byte-level offline-package progress ratio in `[0, 1]`.
+ */
+export function computeOfflinePackageRatio(
+  itemIndex: number,
+  itemTotal: number,
+  downloadedBytes: number,
+  totalBytes: number,
+): number {
+  const safeTotalItems = Math.max(1, itemTotal);
+  const subRatio =
+    totalBytes > 0
+      ? Math.max(0, Math.min(1, downloadedBytes / totalBytes))
+      : 0;
+  if (itemIndex <= 0) {
+    // Summary/index fetch phase (`item_index === 0`) smoothly advances up to the first item slot.
+    return Math.min(1, subRatio / safeTotalItems);
+  }
+  const completedItems = Math.min(safeTotalItems, Math.max(0, itemIndex - 1));
+  return Math.max(0, Math.min(1, (completedItems + subRatio) / safeTotalItems));
+}
+
 /**
  * Compute raw progress percentage for a single `PipelineEvent`.
  */
@@ -39,23 +69,51 @@ export function computeRawEventProgress(ev: PipelineEvent): number {
       return 12;
     case "downloading_iso":
       return ev.total_bytes > 0
-        ? Math.min(60, Math.round((ev.downloaded_bytes / ev.total_bytes) * 48) + 12)
+        ? Math.min(
+            60,
+            Math.round(
+              (Math.min(ev.downloaded_bytes, ev.total_bytes) / ev.total_bytes) *
+                48,
+            ) + 12,
+          )
         : 28;
     case "mirror_switched":
       return 12;
-    case "verifying_checksum":
+    case "verifying_checksum": {
+      if (
+        ev.bytes_total &&
+        ev.bytes_total > 0 &&
+        typeof ev.bytes_done === "number"
+      ) {
+        const ratio = Math.max(
+          0,
+          Math.min(1, ev.bytes_done / ev.bytes_total),
+        );
+        return Math.min(63, Math.round(ratio * 2) + 61);
+      }
       return 61;
+    }
     case "checksum_verified":
       return 63;
     case "downloading_offline_packages": {
-      const ratio = ev.item_total > 0 ? ev.item_index / ev.item_total : 0.5;
+      const ratio = computeOfflinePackageRatio(
+        ev.item_index,
+        ev.item_total,
+        ev.downloaded_bytes,
+        ev.total_bytes,
+      );
       return Math.min(75, Math.round(ratio * 12) + 63);
     }
     case "formatting_usb":
       return 77;
     case "writing_files":
       return ev.bytes_total > 0
-        ? Math.min(99, Math.round((ev.bytes_done / ev.bytes_total) * 22) + 77)
+        ? Math.min(
+            99,
+            Math.round(
+              (Math.min(ev.bytes_done, ev.bytes_total) / ev.bytes_total) * 22,
+            ) + 77,
+          )
         : 88;
     case "completed":
       return 100;
@@ -93,7 +151,10 @@ export function summarizePipelineProgress(
       };
     case "downloading_offline_packages":
       return {
-        label: `${p.downloadingOfflinePackages} (${last.item_index}/${Math.max(1, last.item_total)})`,
+        label:
+          last.item_index > 0
+            ? `${p.downloadingOfflinePackages} (${last.item_index}/${Math.max(1, last.item_total)})`
+            : p.downloadingOfflinePackages,
         pct,
         telemetry: last.label || null,
       };
@@ -103,8 +164,15 @@ export function summarizePipelineProgress(
         pct,
         telemetry: last.reason || null,
       };
-    case "verifying_checksum":
-      return { label: p.verifyingChecksum, pct, telemetry: null };
+    case "verifying_checksum": {
+      const telemetry =
+        last.bytes_total &&
+        last.bytes_total > 0 &&
+        typeof last.bytes_done === "number"
+          ? `${Math.min(100, Math.round((last.bytes_done / last.bytes_total) * 100))}% · ${formatCompactSize(last.bytes_done)} / ${formatCompactSize(last.bytes_total)}`
+          : null;
+      return { label: p.verifyingChecksum, pct, telemetry };
+    }
     case "checksum_verified":
       return { label: p.checksumVerified, pct, telemetry: null };
     case "formatting_usb":

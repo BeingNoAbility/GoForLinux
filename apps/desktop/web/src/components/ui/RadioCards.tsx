@@ -42,23 +42,23 @@ export function RadioCards<T extends string = string>({
       {options.map((opt) => {
         const selectedClasses =
           opt.tone === "danger"
-            ? "data-[state=checked]:border-rose-500/80 data-[state=checked]:bg-rose-500/[0.1]"
+            ? "data-[state=checked]:border-danger-solid data-[state=checked]:bg-danger-soft"
             : opt.tone === "warning"
-              ? "data-[state=checked]:border-amber-400/80 data-[state=checked]:bg-amber-500/[0.1]"
-              : "data-[state=checked]:border-emerald-400/80 data-[state=checked]:bg-emerald-500/[0.1]";
+              ? "data-[state=checked]:border-warning-solid data-[state=checked]:bg-warning-soft"
+              : "data-[state=checked]:border-accent-solid data-[state=checked]:bg-accent-soft";
 
         return (
           <RadioGroup.Item
             key={opt.value}
             value={opt.value}
             disabled={opt.disabled}
-            className={`group text-left rounded-lg p-3.5 border border-border-control/70 bg-surface-well hover:bg-surface-hover-soft transition cursor-pointer select-none flex items-start gap-3 disabled:opacity-45 disabled:cursor-not-allowed ${selectedClasses}`}
+            className={`group text-left rounded-xl p-3.5 border border-border-subtle bg-surface-well hover:bg-surface-hover-soft shadow-card transition cursor-pointer select-none flex items-start gap-3 disabled:opacity-45 disabled:cursor-not-allowed ${selectedClasses}`}
           >
             <span
               aria-hidden="true"
-              className="mt-0.5 w-4 h-4 rounded-full border border-border-control flex items-center justify-center shrink-0 group-data-[state=checked]:border-emerald-400"
+              className="mt-0.5 w-4 h-4 rounded-full border border-border-control flex items-center justify-center shrink-0 group-data-[state=checked]:border-accent-solid"
             >
-              <RadioGroup.Indicator className="w-2 h-2 rounded-full bg-emerald-400" />
+              <RadioGroup.Indicator className="w-2 h-2 rounded-full bg-accent-solid" />
             </span>
             <div className="min-w-0 flex-1 space-y-1">
               <div className="flex items-center justify-between gap-2 flex-wrap">

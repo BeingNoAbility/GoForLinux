@@ -1,7 +1,7 @@
 [Unit]
 Description=GoForLinux To-Go Portable SSD First-Boot Expansion, Wear Tuning & Identity Seed
 DefaultDependencies=no
-After=local-fs.target systemd-remount-fs.service systemd-udev-settle.service
+After=systemd-udevd.service local-fs.target systemd-remount-fs.service
 Wants=local-fs.target
 Before=systemd-user-sessions.service display-manager.service gdm.service gdm3.service sddm.service plasmalogin.service NetworkManager.service NetworkManager-wait-online.service gfl-firstboot.service
 ConditionPathExists=!/var/lib/goforlinux/togo-seeded.done

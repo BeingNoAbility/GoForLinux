@@ -314,37 +314,44 @@ pub enum CatalogLookupError {
 
 /// Map a region profile + IANA timezone to mirror region tags (most specific first).
 ///
-/// `global` is always included so international mirrors stay candidates everywhere.
+/// Explicit regional profiles (`cn`, `jp`, `kr`) strictly isolate mirror selection to that region
+/// (plus `global` fallback) without leaking host timezone tags from another country.
+/// Under `RegionProfile::Global`, timezone hints refine geographic affinity (`na`, `eu`, `apac`,
+/// etc.) while deliberately mapping Mainland China timezones (`Asia/Shanghai`, etc.) to `apac`
+/// rather than `cn` so switching to `Global` genuinely leaves China mirrors.
 pub fn region_tags(profile: RegionProfile, timezone: &str) -> Vec<String> {
     let mut tags: Vec<&str> = Vec::new();
     match profile {
         RegionProfile::Cn => tags.push("cn"),
         RegionProfile::Jp => tags.extend(["jp", "apac"]),
         RegionProfile::Kr => tags.extend(["kr", "apac"]),
-        RegionProfile::Global => {}
+        RegionProfile::Global => {
+            let continent = timezone.split('/').next().unwrap_or("");
+            let tz_tags: &[&str] = match (continent, timezone) {
+                (_, "Asia/Shanghai" | "Asia/Chongqing" | "Asia/Harbin" | "Asia/Urumqi") => {
+                    &["apac"]
+                }
+                (_, "Asia/Tokyo") => &["jp", "apac"],
+                (_, "Asia/Seoul") => &["kr", "apac"],
+                (
+                    _,
+                    "America/Sao_Paulo"
+                    | "America/Buenos_Aires"
+                    | "America/Argentina/Buenos_Aires"
+                    | "America/Santiago"
+                    | "America/Bogota"
+                    | "America/Lima",
+                ) => &["sa", "na"],
+                ("America" | "US" | "Canada", _) => &["na"],
+                ("Europe", _) => &["eu"],
+                ("Africa", _) => &["af", "eu"],
+                ("Australia" | "Pacific", _) => &["oc", "apac"],
+                ("Asia", _) => &["apac"],
+                _ => &[],
+            };
+            tags.extend_from_slice(tz_tags);
+        }
     }
-    let continent = timezone.split('/').next().unwrap_or("");
-    let tz_tags: &[&str] = match (continent, timezone) {
-        (_, "Asia/Shanghai" | "Asia/Chongqing" | "Asia/Harbin" | "Asia/Urumqi") => &["cn"],
-        (_, "Asia/Tokyo") => &["jp", "apac"],
-        (_, "Asia/Seoul") => &["kr", "apac"],
-        (
-            _,
-            "America/Sao_Paulo"
-            | "America/Buenos_Aires"
-            | "America/Argentina/Buenos_Aires"
-            | "America/Santiago"
-            | "America/Bogota"
-            | "America/Lima",
-        ) => &["sa", "na"],
-        ("America" | "US" | "Canada", _) => &["na"],
-        ("Europe", _) => &["eu"],
-        ("Africa", _) => &["af", "eu"],
-        ("Australia" | "Pacific", _) => &["oc", "apac"],
-        ("Asia", _) => &["apac"],
-        _ => &[],
-    };
-    tags.extend_from_slice(tz_tags);
     tags.push("global");
     let mut out: Vec<String> = Vec::new();
     for t in tags {
@@ -353,6 +360,22 @@ pub fn region_tags(profile: RegionProfile, timezone: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Canonical Flathub Flatpak IDs providing Fcitx5 + language addon on immutable KDE Atomic
+/// systems (e.g. Bazzite KDE 45+, which ships without native `fcitx5` RPMs).
+///
+/// Single source of truth shared by `RemoteCatalog::resolve_software_for_distro`, `GFLCACHE`
+/// offline prefetching, `TargetPlanMeta`, `setup-receipt.html`, and `gfl-agent`.
+pub fn atomic_ime_flatpak_ids(ime: crate::intent::ImePreset) -> &'static [&'static str] {
+    match ime {
+        crate::intent::ImePreset::None => &[],
+        crate::intent::ImePreset::Pinyin => {
+            &["org.fcitx.Fcitx5", "org.fcitx.Fcitx5.Addon.ChineseAddons"]
+        }
+        crate::intent::ImePreset::Mozc => &["org.fcitx.Fcitx5", "org.fcitx.Fcitx5.Addon.Mozc"],
+        crate::intent::ImePreset::Hangul => &["org.fcitx.Fcitx5", "org.fcitx.Fcitx5.Addon.Hangul"],
+    }
 }
 
 /// `true` if a region list (`*`, `global`, `cn`, ...) applies to `region`.
@@ -840,6 +863,9 @@ impl RemoteCatalog {
         for id in &base.flatpak_ids {
             push_fp(id);
         }
+        for &ime_fp in atomic_ime_flatpak_ids(intent.experience.ime_preset) {
+            push_fp(ime_fp);
+        }
 
         Ok(ResolvedSoftware {
             native: Vec::new(),
@@ -1074,5 +1100,98 @@ mod tests {
         assert!(region_matches(&all, RegionProfile::Global));
         assert!(region_matches(&cn, RegionProfile::Cn));
         assert!(!region_matches(&cn, RegionProfile::Global));
+    }
+
+    #[test]
+    fn region_tags_strictly_isolate_explicit_regions_and_global_from_china_timezone() {
+        assert_eq!(
+            region_tags(RegionProfile::Jp, "Asia/Shanghai"),
+            vec!["jp", "apac", "global"]
+        );
+        assert_eq!(
+            region_tags(RegionProfile::Kr, "Asia/Shanghai"),
+            vec!["kr", "apac", "global"]
+        );
+        assert_eq!(
+            region_tags(RegionProfile::Global, "Asia/Shanghai"),
+            vec!["apac", "global"]
+        );
+        assert_eq!(
+            region_tags(RegionProfile::Cn, "America/New_York"),
+            vec!["cn", "global"]
+        );
+        assert_eq!(
+            region_tags(RegionProfile::Global, "Asia/Tokyo"),
+            vec!["jp", "apac", "global"]
+        );
+    }
+
+    #[test]
+    fn atomic_ime_flatpaks_are_included_in_resolve_software_for_distro() {
+        let mut cat = sample_catalog_with_direct_urls(
+            "https://vendor.example.com/pkg/app_amd64.deb",
+            "https://vendor.example.com/pkg/app_x86_64.rpm",
+        );
+        cat.distros[0].id = "bazzite-kde".into();
+        cat.distros[0].family = DistroFamily::Fedora;
+        cat.distros[0].adapter = "fedora-atomic-v1".into();
+
+        let mut intent = UserIntent {
+            schema_version: SCHEMA_VERSION,
+            target: crate::TargetConfig {
+                distro_id: "bazzite-kde".into(),
+                safety_mode: crate::SafetyMode::InteractiveStorage,
+                include_live_entry: true,
+            },
+            identity: crate::IdentityConfig {
+                display_name: "Alex".into(),
+                username: "alex".into(),
+                password_sha512: crate::hash_password_sha512("secret123").unwrap(),
+                hostname: "alex-pc".into(),
+                auto_login: false,
+                ssh_authorized_keys: Vec::new(),
+                enable_ssh_server: false,
+            },
+            localization: crate::LocalizationConfig {
+                locale: "zh_CN.UTF-8".into(),
+                timezone: "Asia/Shanghai".into(),
+                keyboard_layout: "us".into(),
+                keyboard_variant: None,
+                region_profile: RegionProfile::Cn,
+            },
+            network: Default::default(),
+            mirrors: Default::default(),
+            experience: crate::ExperienceConfig::for_region(RegionProfile::Cn),
+            software: Default::default(),
+            output: Default::default(),
+        };
+        let resolved = cat
+            .resolve_software_for_distro(&intent, &cat.distros[0])
+            .unwrap();
+        assert_eq!(
+            resolved.flatpak_ids,
+            vec![
+                "org.fcitx.Fcitx5".to_string(),
+                "org.fcitx.Fcitx5.Addon.ChineseAddons".to_string(),
+            ]
+        );
+
+        intent.experience.ime_preset = crate::ImePreset::Mozc;
+        let resolved_jp = cat
+            .resolve_software_for_distro(&intent, &cat.distros[0])
+            .unwrap();
+        assert_eq!(
+            resolved_jp.flatpak_ids,
+            vec![
+                "org.fcitx.Fcitx5".to_string(),
+                "org.fcitx.Fcitx5.Addon.Mozc".to_string(),
+            ]
+        );
+
+        intent.experience.ime_preset = crate::ImePreset::None;
+        let resolved_none = cat
+            .resolve_software_for_distro(&intent, &cat.distros[0])
+            .unwrap();
+        assert!(resolved_none.flatpak_ids.is_empty());
     }
 }

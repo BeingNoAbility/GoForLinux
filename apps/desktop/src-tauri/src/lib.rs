@@ -67,6 +67,7 @@ pub fn run() {
             commands::catalog::validate_intent,
             commands::catalog::preview_payload,
             commands::disk::inspect_local_iso,
+            commands::disk::inspect_local_togo_image,
             commands::disk::list_iso_cache,
             commands::disk::delete_cached_iso,
             commands::disk::inspect_offline_cache,

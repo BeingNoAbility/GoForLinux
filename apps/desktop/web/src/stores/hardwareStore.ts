@@ -16,6 +16,7 @@ import type {
   ProxyConfig,
   RegionProfile,
   SpeedtestBundle,
+  ToGoInspectResult,
   UsbSpeedBenchmarkReport,
   VentoyInstalledRecipe,
   VentoyTargetCandidate,
@@ -24,6 +25,7 @@ import { useEnvStore } from "./envStore";
 
 let speedtestReqId = 0;
 let inspectReqId = 0;
+let togoInspectReqId = 0;
 let flathubReqId = 0;
 let usbDisksReqId = 0;
 
@@ -51,6 +53,9 @@ export interface HardwareState {
   isoInspection: IsoInspectResult | null;
   inspectingIso: boolean;
   isoInspectError: string | null;
+  togoInspection: ToGoInspectResult | null;
+  inspectingToGo: boolean;
+  togoInspectError: string | null;
   skipLocalChecksum: boolean;
 
   knownFlatpaks: Record<string, FlathubAppCard>;
@@ -82,6 +87,7 @@ export interface HardwareState {
     region: RegionProfile,
     timezone: string,
     proxy: ProxyConfig,
+    useMirrors?: boolean,
   ) => Promise<void>;
   hasRunSpeedtest: () => boolean;
   refreshUsbDisks: (includeFixed?: boolean) => Promise<PhysicalDisk[]>;
@@ -105,12 +111,22 @@ export interface HardwareState {
     isBusy: boolean,
   ) => Promise<void>;
   invalidateIsoInspection: () => void;
+  invalidateToGoInspection: () => void;
   inspectLocalIso: (
     path: string,
     distroId: string,
     verifyChecksum: boolean,
     proxy: ProxyConfig,
     isBusy: boolean,
+    githubMirror?: string | null,
+  ) => Promise<void>;
+  inspectLocalToGoImage: (
+    path: string,
+    distroId: string,
+    verifyChecksum: boolean,
+    proxy: ProxyConfig,
+    isBusy: boolean,
+    githubMirror?: string | null,
   ) => Promise<void>;
   searchFlathub: (query: string, proxy: ProxyConfig) => Promise<void>;
 }
@@ -139,6 +155,9 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
   isoInspection: null,
   inspectingIso: false,
   isoInspectError: null,
+  togoInspection: null,
+  inspectingToGo: false,
+  togoInspectError: null,
   skipLocalChecksum: false,
 
   knownFlatpaks: buildInitialSeededFlatpaks(useEnvStore.getState().uiLang),
@@ -232,11 +251,38 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
 
   hasRunSpeedtest: () => speedtestReqId > 0,
 
-  runSpeedtestFor: async (distroId, region, timezone, proxy) => {
+  runSpeedtestFor: async (
+    distroId,
+    region,
+    timezone,
+    proxy,
+    useMirrors = true,
+  ) => {
     const reqId = ++speedtestReqId;
+    if (!useMirrors) {
+      set({
+        mirrors: {
+          iso: [],
+          pkg: [],
+          rpmfusion: [],
+          flathub: [],
+          use_mirrors: false,
+        },
+        speedtest: null,
+        speedtesting: false,
+        speedtestError: null,
+      });
+      return;
+    }
     set({ speedtesting: true, speedtestError: null });
     try {
-      const report = await gflApi.runSpeedtest(distroId, region, timezone, proxy);
+      const report = await gflApi.runSpeedtest(
+        distroId,
+        region,
+        timezone,
+        proxy,
+        true,
+      );
       if (reqId !== speedtestReqId) return;
       set({
         speedtest: report,
@@ -245,6 +291,7 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
           pkg: report.pkg.ordered_fallback_urls,
           flathub: report.flathub.ordered_fallback_urls,
           rpmfusion: report.rpmfusion?.ordered_fallback_urls ?? [],
+          use_mirrors: true,
         },
       });
     } catch (err: unknown) {
@@ -390,7 +437,23 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
     });
   },
 
-  inspectLocalIso: async (path, distroId, verifyChecksum, proxy, isBusy) => {
+  invalidateToGoInspection: () => {
+    togoInspectReqId += 1;
+    set({
+      inspectingToGo: false,
+      togoInspection: null,
+      togoInspectError: null,
+    });
+  },
+
+  inspectLocalIso: async (
+    path,
+    distroId,
+    verifyChecksum,
+    proxy,
+    isBusy,
+    githubMirror = null,
+  ) => {
     if (isBusy) return;
     const reqId = ++inspectReqId;
     set({ inspectingIso: true, isoInspectError: null });
@@ -400,6 +463,7 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
         distroId,
         verifyChecksum,
         proxy,
+        githubMirror,
       );
       if (reqId !== inspectReqId) return;
       set({ isoInspection: res });
@@ -412,6 +476,40 @@ export const useHardwareStore = create<HardwareState>((set, get) => ({
     } finally {
       if (reqId === inspectReqId) {
         set({ inspectingIso: false });
+      }
+    }
+  },
+
+  inspectLocalToGoImage: async (
+    path,
+    distroId,
+    verifyChecksum,
+    proxy,
+    isBusy,
+    githubMirror = null,
+  ) => {
+    if (isBusy) return;
+    const reqId = ++togoInspectReqId;
+    set({ inspectingToGo: true, togoInspectError: null });
+    try {
+      const res = await gflApi.inspectLocalToGoImage(
+        path,
+        distroId,
+        verifyChecksum,
+        proxy,
+        githubMirror,
+      );
+      if (reqId !== togoInspectReqId) return;
+      set({ togoInspection: res });
+    } catch (err: unknown) {
+      if (reqId !== togoInspectReqId) return;
+      set({
+        togoInspection: null,
+        togoInspectError: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      if (reqId === togoInspectReqId) {
+        set({ inspectingToGo: false });
       }
     }
   },

@@ -464,6 +464,34 @@ fn infer_distro_and_slug_from_template(template_path: &str) -> Option<(String, S
     Some((distro_id.to_string(), profile_slug, safety))
 }
 
+fn is_ventoy_profile_payload_referenced<'a>(
+    templates: impl IntoIterator<Item = &'a str>,
+    distro: &str,
+    slug: &str,
+) -> bool {
+    templates.into_iter().any(|tpl| {
+        let lower = tpl.to_ascii_lowercase();
+        infer_distro_and_slug_from_template(&lower)
+            .is_some_and(|(d, s, _)| d.eq_ignore_ascii_case(distro) && s.eq_ignore_ascii_case(slug))
+    })
+}
+
+fn remove_ventoy_profile_payload_dir_nofollow(root: &Path, distro: &str, slug: &str) {
+    if let Ok(valid_rel) =
+        validate_gfl_ventoy_path(&format!("/gfl/ventoy/{distro}--{slug}-payload"))
+    {
+        let payload_dir = valid_rel
+            .split('/')
+            .fold(root.to_path_buf(), |acc, c| acc.join(c));
+        if let Ok(meta) = std::fs::symlink_metadata(&payload_dir)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+        {
+            let _ = std::fs::remove_dir_all(&payload_dir);
+        }
+    }
+}
+
 fn build_recipe_meta_for_template(
     payload: &GeneratedPayload,
     template_path: &str,
@@ -953,7 +981,16 @@ pub fn export_ventoy_bundle_with_mode(
     write_and_sync(&ventoy_json_path, final_json.as_bytes())?;
     written.push("ventoy/ventoy.json".to_string());
 
-    // Delete replaced `/gfl/ventoy/*` template, `.meta.json`, and unused bridge archive files.
+    let still_referenced_templates: BTreeSet<String> = if obsolete_templates.is_empty() {
+        BTreeSet::new()
+    } else {
+        serde_json::from_str::<serde_json::Value>(&final_json)
+            .map(|doc| collect_referenced_gfl_ventoy_paths(&doc).0)
+            .unwrap_or_default()
+    };
+
+    // Delete replaced `/gfl/ventoy/*` template, `.meta.json`, unused per-profile payload
+    // directories, and unused bridge archive files.
     for old_tpl in obsolete_templates {
         if let Ok(rel_tpl) = validate_gfl_ventoy_path(&old_tpl) {
             let disk_tpl = rel_tpl
@@ -966,6 +1003,15 @@ pub fn export_ventoy_bundle_with_mode(
                 .split('/')
                 .fold(out_dir.to_path_buf(), |acc, c| acc.join(c));
             let _ = remove_file_nofollow(&disk_meta);
+        }
+        if let Some((distro, slug, _)) = infer_distro_and_slug_from_template(&old_tpl)
+            && !is_ventoy_profile_payload_referenced(
+                still_referenced_templates.iter().map(String::as_str),
+                &distro,
+                &slug,
+            )
+        {
+            remove_ventoy_profile_payload_dir_nofollow(out_dir, &distro, &slug);
         }
     }
     for old_arch in obsolete_archives {
@@ -1279,6 +1325,9 @@ pub fn remove_ventoy_recipe(ventoy_root: &Path, template_path: &str) -> Result<b
 
     let mut removed_any = false;
     let mut orphaned_archives: Vec<String> = Vec::new();
+    let mut profile_payload_still_referenced = false;
+    let target_profile =
+        infer_distro_and_slug_from_template(template_path).map(|(d, slug, _)| (d, slug));
     let json_path = ventoy_root.join("ventoy").join("ventoy.json");
 
     match read_to_string_bounded(&json_path, MAX_VENTOY_JSON_BYTES) {
@@ -1341,6 +1390,14 @@ pub fn remove_ventoy_recipe(ventoy_root: &Path, template_path: &str) -> Result<b
                     auto_arr.retain(|entry| {
                         !extract_template_strings(entry.get("template")).is_empty()
                     });
+                }
+
+                if let Some((ref distro, ref slug)) = target_profile {
+                    profile_payload_still_referenced = is_ventoy_profile_payload_referenced(
+                        remaining_gfl_templates.iter().map(String::as_str),
+                        distro,
+                        slug,
+                    );
                 }
 
                 // Prune GoForLinux `injection` entries if no templates remain for that image
@@ -1422,6 +1479,9 @@ pub fn remove_ventoy_recipe(ventoy_root: &Path, template_path: &str) -> Result<b
                 .fold(ventoy_root.to_path_buf(), |acc, c| acc.join(c));
             let _ = remove_file_nofollow(&disk_arch);
         }
+    }
+    if !profile_payload_still_referenced && let Some((ref distro, ref slug)) = target_profile {
+        remove_ventoy_profile_payload_dir_nofollow(ventoy_root, distro, slug);
     }
 
     Ok(removed_any)

@@ -15,6 +15,7 @@ import { resolveSoftwareForDistro } from "../src/lib/softwareModel";
 import {
   RESERVED_USERNAMES,
   isValidDotfilesRepoUrl,
+  isValidGithubMirrorUrl,
   isValidHostname,
   isValidProxyUrl,
   isValidSshPublicKey,
@@ -41,6 +42,7 @@ interface CrossStackVectors {
     ssh_keys: { input: string; valid: boolean }[];
     proxy_urls: { input: string; valid: boolean }[];
     dotfiles_urls: { input: string; valid: boolean }[];
+    github_mirror_urls: { input: string; valid: boolean }[];
   };
   software_resolution_vectors: {
     distro_id: string;
@@ -106,6 +108,11 @@ describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)
     }
     for (const v of vectors.validation_vectors.dotfiles_urls) {
       expect(isValidDotfilesRepoUrl(v.input), `dotfiles=${v.input}`).toBe(v.valid);
+    }
+    for (const v of vectors.validation_vectors.github_mirror_urls) {
+      expect(isValidGithubMirrorUrl(v.input), `github_mirror=${v.input}`).toBe(
+        v.valid,
+      );
     }
   });
 

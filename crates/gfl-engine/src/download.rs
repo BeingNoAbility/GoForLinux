@@ -8,15 +8,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use gfl_catalog::TRUSTED_CHECKSUM_PUBKEYS;
 use gfl_download::{
     DownloadEvent, DownloadOptions, download_iso_with_fallback_cancellable,
-    resolve_expected_checksum_verified, resolve_expected_sha256_verified, sha256_file,
-    sha256_file_cancellable,
+    resolve_expected_checksum_verified_with_mirror, resolve_expected_sha256_verified_with_mirror,
+    sha256_file,
 };
 use gfl_mirror::{ProbeConfig, rank_pool};
 use gfl_schema::{
-    DistroSpec, IsoSource, IsoSourceKind, IsoSpec, RegionProfile, RemoteCatalog, ToGoImageSpec,
-    region_tags,
+    DistroSpec, IsoSource, IsoSourceKind, IsoSpec, MirrorPool, RegionProfile, RemoteCatalog,
+    ToGoImageSpec, region_tags,
 };
-use gfl_usb::{UsbLayout, analyze, check_layout, select_usb_layout};
+use gfl_usb::{
+    ToGoWriteOptions, UsbLayout, analyze, check_layout, preflight_linux_togo_image,
+    resolve_local_togo_parts, select_usb_layout, sha256_local_togo_source,
+    sha256_reader_with_progress_cancellable,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::EngineError;
@@ -105,9 +109,41 @@ pub fn togo_as_iso_spec(tg: &ToGoImageSpec) -> IsoSpec {
 /// ISO or Linux To Go golden image.
 #[derive(Debug, Clone)]
 pub enum MediaAcquireEvent {
-    ResolvingChecksum { distro_id: String },
-    VerifyingLocal { path: PathBuf },
+    ResolvingChecksum {
+        distro_id: String,
+    },
+    VerifyingLocal {
+        path: PathBuf,
+    },
+    VerifyingLocalProgress {
+        path: PathBuf,
+        bytes_done: u64,
+        bytes_total: u64,
+    },
     Download(DownloadEvent),
+}
+
+async fn hash_local_with_progress<F, W>(
+    path: PathBuf,
+    worker: W,
+    on_event: &mut F,
+) -> Result<String, EngineError>
+where
+    F: FnMut(MediaAcquireEvent),
+    W: FnOnce(tokio::sync::mpsc::UnboundedSender<(u64, u64)>) -> Result<String, EngineError>
+        + Send
+        + 'static,
+{
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+    let handle = tokio::task::spawn_blocking(move || worker(tx));
+    while let Some((done, total)) = rx.recv().await {
+        on_event(MediaAcquireEvent::VerifyingLocalProgress {
+            path: path.clone(),
+            bytes_done: done,
+            bytes_total: total,
+        });
+    }
+    handle.await.map_err(|e| EngineError::Msg(e.to_string()))?
 }
 
 fn check_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<(), EngineError> {
@@ -116,6 +152,59 @@ fn check_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<(), EngineError> 
     } else {
         Ok(())
     }
+}
+
+struct PoolFallbackRequest<'a> {
+    pool_id: &'a str,
+    pool: &'a MirrorPool,
+    relative_path: Option<&'a str>,
+    region: RegionProfile,
+    timezone: &'a str,
+    preferred_mirrors: &'a [String],
+    use_mirrors: bool,
+}
+
+/// Resolve ordered fallback URLs for `pool`:
+/// - When `use_mirrors == false`, strictly return ONLY the official upstream URL (zero third-party mirrors).
+/// - When the pool has `<= 1` mirror (e.g. direct GitHub To-Go releases), skip redundant speedtest probes.
+/// - Otherwise use `preferred_mirrors` if non-empty, or run `rank_pool`.
+async fn resolve_pool_fallback_urls(
+    client: &reqwest::Client,
+    req: PoolFallbackRequest<'_>,
+) -> Vec<String> {
+    if !req.use_mirrors {
+        if let Some(official) = req.pool.official() {
+            return vec![official.base_url.clone()];
+        }
+        return req
+            .pool
+            .mirrors
+            .first()
+            .map(|m| vec![m.base_url.clone()])
+            .unwrap_or_default();
+    }
+    if !req.preferred_mirrors.is_empty() {
+        return req.preferred_mirrors.to_vec();
+    }
+    if req.pool.mirrors.len() <= 1 {
+        return req
+            .pool
+            .mirrors
+            .iter()
+            .map(|m| m.base_url.clone())
+            .collect();
+    }
+    let tags = region_tags(req.region, req.timezone);
+    rank_pool(
+        client,
+        req.pool_id,
+        req.pool,
+        req.relative_path,
+        &tags,
+        &ProbeConfig::default(),
+    )
+    .await
+    .ordered_fallback_urls
 }
 
 /// Acquire and SHA-256-verify either a local or downloaded distribution ISO with live streaming
@@ -131,6 +220,8 @@ pub async fn acquire_verified_iso_stream<F>(
     region: RegionProfile,
     timezone: &str,
     preferred_mirrors: &[String],
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
     cancel: Option<Arc<AtomicBool>>,
     mut on_event: F,
 ) -> Result<(PathBuf, Option<String>), EngineError>
@@ -161,22 +252,49 @@ where
             on_event(MediaAcquireEvent::ResolvingChecksum {
                 distro_id: spec.id.clone(),
             });
-            let expected = resolve_expected_sha256_verified(
+            let expected = resolve_expected_sha256_verified_with_mirror(
                 client,
                 &spec.iso,
                 TRUSTED_CHECKSUM_PUBKEYS,
                 require_sig,
+                github_mirror,
             )
             .await?;
             check_cancelled(cancel.as_ref())?;
             on_event(MediaAcquireEvent::VerifyingLocal { path: p.clone() });
             let p_hash = p.clone();
             let cancel_clone = cancel.clone();
-            let actual = tokio::task::spawn_blocking(move || {
-                sha256_file_cancellable(&p_hash, cancel_clone.as_deref())
-            })
-            .await
-            .map_err(|e| EngineError::Msg(e.to_string()))??;
+            let actual = hash_local_with_progress(
+                p.clone(),
+                move |tx| {
+                    let mut f = std::fs::File::open(&p_hash)?;
+                    let total = f.metadata()?.len();
+                    let label = p_hash
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let mut last = std::time::Instant::now()
+                        .checked_sub(std::time::Duration::from_secs(1))
+                        .unwrap_or_else(std::time::Instant::now);
+                    let sha = sha256_reader_with_progress_cancellable(
+                        &mut f,
+                        total,
+                        &label,
+                        cancel_clone.as_deref(),
+                        &mut |wp| {
+                            if wp.bytes_done >= wp.bytes_total
+                                || last.elapsed() >= std::time::Duration::from_millis(120)
+                            {
+                                let _ = tx.send((wp.bytes_done, wp.bytes_total));
+                                last = std::time::Instant::now();
+                            }
+                        },
+                    )?;
+                    Ok(sha)
+                },
+                &mut on_event,
+            )
+            .await?;
             if !actual.eq_ignore_ascii_case(&expected) {
                 return Err(EngineError::Msg(format!(
                     "ISO SHA-256 mismatch (expected {expected}, got {actual}). Re-download the official ISO or explicitly bypass verification."
@@ -191,36 +309,36 @@ where
             on_event(MediaAcquireEvent::ResolvingChecksum {
                 distro_id: spec.id.clone(),
             });
-            let resolved = resolve_expected_checksum_verified(
+            let resolved = resolve_expected_checksum_verified_with_mirror(
                 client,
                 &spec.iso,
                 TRUSTED_CHECKSUM_PUBKEYS,
                 require_sig,
+                github_mirror,
             )
             .await?;
             let expected = resolved.sha256;
             check_cancelled(cancel.as_ref())?;
             let dest = iso_cache_dir.join(&spec.iso.filename);
-            let mirrors = if !preferred_mirrors.is_empty() {
-                preferred_mirrors.to_vec()
-            } else {
-                let tags = region_tags(region, timezone);
-                let iso_pool = cat.pool(spec, &spec.pools.iso)?;
-                rank_pool(
-                    client,
-                    &spec.pools.iso,
-                    iso_pool,
-                    Some(&spec.iso.relative_path),
-                    &tags,
-                    &ProbeConfig::default(),
-                )
-                .await
-                .ordered_fallback_urls
-            };
+            let iso_pool = cat.pool(spec, &spec.pools.iso)?;
+            let mirrors = resolve_pool_fallback_urls(
+                client,
+                PoolFallbackRequest {
+                    pool_id: &spec.pools.iso,
+                    pool: iso_pool,
+                    relative_path: Some(&spec.iso.relative_path),
+                    region,
+                    timezone,
+                    preferred_mirrors,
+                    use_mirrors,
+                },
+            )
+            .await;
             check_cancelled(cancel.as_ref())?;
             let mut verified_digest = expected.clone();
             let dl_opts = DownloadOptions {
                 pre_resolved_multipart: Some(resolved.multipart_parts),
+                github_mirror: github_mirror.map(str::to_string),
                 ..DownloadOptions::default()
             };
             let path = download_iso_with_fallback_cancellable(
@@ -244,9 +362,9 @@ where
     }
 }
 
-/// Acquire and SHA-256-verify either a local or downloaded Linux To Go `.raw.zst` golden image
-/// with live streaming events, mirror ranking/fallback, first-party Minisign enforcement, and
-/// cooperative cancellation.
+/// Acquire and SHA-256-verify either a local (single-file or contiguous `.part00..partNN`) or
+/// downloaded Linux To Go `.raw.zst` golden image with live streaming events, mirror fallback,
+/// first-party Minisign enforcement, optional HTTPS GitHub mirror acceleration, and cancellation.
 #[allow(clippy::too_many_arguments)]
 pub async fn acquire_verified_togo_image_stream<F>(
     client: &reqwest::Client,
@@ -257,6 +375,8 @@ pub async fn acquire_verified_togo_image_stream<F>(
     iso_cache_dir: &Path,
     region: RegionProfile,
     timezone: &str,
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
     cancel: Option<Arc<AtomicBool>>,
     mut on_event: F,
 ) -> Result<(PathBuf, Option<String>), EngineError>
@@ -272,7 +392,8 @@ where
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
                     EngineError::Msg(
-                        "Please select a local `.raw.zst` or `.raw` Linux To Go image.".into(),
+                        "Please select a local `.raw.zst` (or `.raw.zst.part00`) Linux To Go image."
+                            .into(),
                     )
                 })?;
             let p = PathBuf::from(raw);
@@ -282,28 +403,53 @@ where
                     p.display()
                 )));
             }
+            // Validate contiguous split parts immediately (fail-closed on missing `.partNN` gaps).
+            let resolved_parts = resolve_local_togo_parts(&p)?;
+            let canonical_path = resolved_parts.primary_path().to_path_buf();
+
             if let Some(tg) = spec.togo.as_ref().filter(|_| !skip_local_checksum) {
                 let dl_spec = togo_as_iso_spec(tg);
                 let require_sig = should_require_checksum_signature(&dl_spec);
                 on_event(MediaAcquireEvent::ResolvingChecksum {
                     distro_id: spec.id.clone(),
                 });
-                let expected = resolve_expected_sha256_verified(
+                let expected = resolve_expected_sha256_verified_with_mirror(
                     client,
                     &dl_spec,
                     TRUSTED_CHECKSUM_PUBKEYS,
                     require_sig,
+                    github_mirror,
                 )
                 .await?;
                 check_cancelled(cancel.as_ref())?;
-                on_event(MediaAcquireEvent::VerifyingLocal { path: p.clone() });
-                let p_hash = p.clone();
+                on_event(MediaAcquireEvent::VerifyingLocal {
+                    path: canonical_path.clone(),
+                });
+                let p_hash = canonical_path.clone();
                 let cancel_clone = cancel.clone();
-                let actual = tokio::task::spawn_blocking(move || {
-                    sha256_file_cancellable(&p_hash, cancel_clone.as_deref())
-                })
-                .await
-                .map_err(|e| EngineError::Msg(e.to_string()))??;
+                let actual = hash_local_with_progress(
+                    canonical_path.clone(),
+                    move |tx| {
+                        let mut last = std::time::Instant::now()
+                            .checked_sub(std::time::Duration::from_secs(1))
+                            .unwrap_or_else(std::time::Instant::now);
+                        let (_, sha) = sha256_local_togo_source(
+                            &p_hash,
+                            cancel_clone.as_deref(),
+                            &mut |wp| {
+                                if wp.bytes_done >= wp.bytes_total
+                                    || last.elapsed() >= std::time::Duration::from_millis(120)
+                                {
+                                    let _ = tx.send((wp.bytes_done, wp.bytes_total));
+                                    last = std::time::Instant::now();
+                                }
+                            },
+                        )?;
+                        Ok(sha)
+                    },
+                    &mut on_event,
+                )
+                .await?;
                 if !actual.eq_ignore_ascii_case(&expected) {
                     return Err(EngineError::Msg(format!(
                         "Linux To Go image SHA-256 mismatch (expected {expected}, got {actual})."
@@ -312,9 +458,9 @@ where
                 on_event(MediaAcquireEvent::Download(DownloadEvent::Verified {
                     sha256: actual.clone(),
                 }));
-                Ok((p, Some(actual)))
+                Ok((canonical_path, Some(actual)))
             } else {
-                Ok((p, None))
+                Ok((canonical_path, None))
             }
         }
         IsoSourceKind::Download => {
@@ -329,33 +475,37 @@ where
             on_event(MediaAcquireEvent::ResolvingChecksum {
                 distro_id: spec.id.clone(),
             });
-            let resolved = resolve_expected_checksum_verified(
+            let resolved = resolve_expected_checksum_verified_with_mirror(
                 client,
                 &dl_spec,
                 TRUSTED_CHECKSUM_PUBKEYS,
                 require_sig,
+                github_mirror,
             )
             .await?;
             let expected = resolved.sha256;
             check_cancelled(cancel.as_ref())?;
             let dest = iso_cache_dir.join(&tg.filename);
-            let tags = region_tags(region, timezone);
             let togo_pool = cat.pool(spec, &tg.pool)?;
-            let mirrors = rank_pool(
+            let mirrors = resolve_pool_fallback_urls(
                 client,
-                &tg.pool,
-                togo_pool,
-                None,
-                &tags,
-                &ProbeConfig::default(),
+                PoolFallbackRequest {
+                    pool_id: &tg.pool,
+                    pool: togo_pool,
+                    relative_path: None,
+                    region,
+                    timezone,
+                    preferred_mirrors: &[],
+                    use_mirrors,
+                },
             )
-            .await
-            .ordered_fallback_urls;
+            .await;
             check_cancelled(cancel.as_ref())?;
 
             let mut verified_digest = expected.clone();
             let dl_opts = DownloadOptions {
                 pre_resolved_multipart: Some(resolved.multipart_parts),
+                github_mirror: github_mirror.map(str::to_string),
                 ..DownloadOptions::default()
             };
             let path = download_iso_with_fallback_cancellable(
@@ -390,6 +540,8 @@ pub async fn download_distro_iso<F>(
     region: RegionProfile,
     timezone: &str,
     preferred_mirrors: &[String],
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
     cancel: Option<Arc<AtomicBool>>,
     on_event: F,
 ) -> Result<(PathBuf, String), EngineError>
@@ -397,34 +549,34 @@ where
     F: FnMut(DownloadEvent),
 {
     let spec = cat.distro(distro_id)?;
-    let fallback_urls = if !preferred_mirrors.is_empty() {
-        preferred_mirrors.to_vec()
-    } else {
-        let tags = region_tags(region, timezone);
-        let iso_pool = cat.pool(spec, &spec.pools.iso)?;
-        let report = rank_pool(
-            client,
-            &spec.pools.iso,
-            iso_pool,
-            Some(&spec.iso.relative_path),
-            &tags,
-            &ProbeConfig::default(),
-        )
-        .await;
-        report.ordered_fallback_urls
-    };
+    let iso_pool = cat.pool(spec, &spec.pools.iso)?;
+    let fallback_urls = resolve_pool_fallback_urls(
+        client,
+        PoolFallbackRequest {
+            pool_id: &spec.pools.iso,
+            pool: iso_pool,
+            relative_path: Some(&spec.iso.relative_path),
+            region,
+            timezone,
+            preferred_mirrors,
+            use_mirrors,
+        },
+    )
+    .await;
 
     let require_sig = should_require_checksum_signature(&spec.iso);
-    let resolved = resolve_expected_checksum_verified(
+    let resolved = resolve_expected_checksum_verified_with_mirror(
         client,
         &spec.iso,
         TRUSTED_CHECKSUM_PUBKEYS,
         require_sig,
+        github_mirror,
     )
     .await?;
     let expected = resolved.sha256;
     let dl_opts = DownloadOptions {
         pre_resolved_multipart: Some(resolved.multipart_parts),
+        github_mirror: github_mirror.map(str::to_string),
         ..DownloadOptions::default()
     };
     let path = download_iso_with_fallback_cancellable(
@@ -442,7 +594,8 @@ where
 }
 
 /// Download an official `.raw.zst` Linux To Go golden portable SSD image with mirror fallback,
-/// enforced first-party `.minisig` checksum verification, and SHA-256 verification.
+/// enforced first-party `.minisig` checksum verification, pre-resolved multipart chunk streaming,
+/// optional HTTPS GitHub mirror acceleration, and SHA-256 verification.
 #[allow(clippy::too_many_arguments)]
 pub async fn download_togo_image<F>(
     client: &reqwest::Client,
@@ -451,6 +604,8 @@ pub async fn download_togo_image<F>(
     out: &Path,
     region: RegionProfile,
     timezone: &str,
+    use_mirrors: bool,
+    github_mirror: Option<&str>,
     cancel: Option<Arc<AtomicBool>>,
     on_event: F,
 ) -> Result<(PathBuf, String), EngineError>
@@ -464,20 +619,42 @@ where
         ))
     })?;
     let dl_spec = togo_as_iso_spec(tg);
-    let tags = region_tags(region, timezone);
     let pool = cat.pool(spec, &tg.pool)?;
-    let report = rank_pool(client, &tg.pool, pool, None, &tags, &ProbeConfig::default()).await;
+    let fallback_urls = resolve_pool_fallback_urls(
+        client,
+        PoolFallbackRequest {
+            pool_id: &tg.pool,
+            pool,
+            relative_path: None,
+            region,
+            timezone,
+            preferred_mirrors: &[],
+            use_mirrors,
+        },
+    )
+    .await;
     let require_sig = should_require_checksum_signature(&dl_spec);
-    let expected =
-        resolve_expected_sha256_verified(client, &dl_spec, TRUSTED_CHECKSUM_PUBKEYS, require_sig)
-            .await?;
+    let resolved = resolve_expected_checksum_verified_with_mirror(
+        client,
+        &dl_spec,
+        TRUSTED_CHECKSUM_PUBKEYS,
+        require_sig,
+        github_mirror,
+    )
+    .await?;
+    let expected = resolved.sha256;
+    let dl_opts = DownloadOptions {
+        pre_resolved_multipart: Some(resolved.multipart_parts),
+        github_mirror: github_mirror.map(str::to_string),
+        ..DownloadOptions::default()
+    };
     let path = download_iso_with_fallback_cancellable(
         client,
         &dl_spec,
-        &report.ordered_fallback_urls,
+        &fallback_urls,
         out,
         &expected,
-        &DownloadOptions::default(),
+        &dl_opts,
         cancel,
         on_event,
     )
@@ -505,6 +682,7 @@ pub async fn verify_local_iso_detailed(
     distro: Option<&str>,
     explicit_sha256: Option<&str>,
     always_compute_sha256: bool,
+    github_mirror: Option<&str>,
 ) -> Result<IsoVerificationSummary, EngineError> {
     let (analysis, _) = analyze(iso)?;
     check_layout(&analysis)?;
@@ -515,11 +693,12 @@ pub async fn verify_local_iso_detailed(
             let spec = cat.distro(d_id)?;
             let require_sig = should_require_checksum_signature(&spec.iso);
             Some(
-                resolve_expected_sha256_verified(
+                resolve_expected_sha256_verified_with_mirror(
                     client,
                     &spec.iso,
                     TRUSTED_CHECKSUM_PUBKEYS,
                     require_sig,
+                    github_mirror,
                 )
                 .await?,
             )
@@ -575,14 +754,21 @@ pub async fn inspect_local_iso(
     iso_path: &Path,
     distro_id: &str,
     verify_checksum: bool,
+    github_mirror: Option<&str>,
 ) -> Result<LocalIsoInspection, EngineError> {
     let expected_sha256 = match cat.distro(distro_id).ok() {
         Some(d) if verify_checksum => {
             let require_sig = should_require_checksum_signature(&d.iso);
-            resolve_expected_sha256_verified(client, &d.iso, TRUSTED_CHECKSUM_PUBKEYS, require_sig)
-                .await
-                .ok()
-                .or_else(|| d.iso.sha256.clone())
+            resolve_expected_sha256_verified_with_mirror(
+                client,
+                &d.iso,
+                TRUSTED_CHECKSUM_PUBKEYS,
+                require_sig,
+                github_mirror,
+            )
+            .await
+            .ok()
+            .or_else(|| d.iso.sha256.clone())
         }
         Some(d) => d.iso.sha256.clone(),
         None => None,
@@ -622,6 +808,140 @@ pub async fn inspect_local_iso(
         expected_sha256,
         checksum_matched,
     })
+}
+
+/// Non-failing inspection of a local `.raw.zst` / `.raw` (or `.part00..partNN` split)
+/// Linux To Go golden image for GUI pre-check and diagnostics.
+#[derive(Debug, Clone, Serialize)]
+pub struct LocalToGoInspection {
+    pub path: String,
+    pub display_name: String,
+    pub is_multipart: bool,
+    pub part_count: usize,
+    pub total_bytes: u64,
+    pub is_zstd: bool,
+    pub base_partition_count: usize,
+    pub layout_valid: bool,
+    pub layout_error: Option<String>,
+    pub sha256: Option<String>,
+    pub expected_sha256: Option<String>,
+    pub checksum_matched: Option<bool>,
+    pub checksum_error: Option<String>,
+}
+
+/// Inspect a local `.raw.zst` / `.raw` (or `.part00..partNN` split) Linux To Go image without
+/// modifying any files: checks contiguous part completeness, GPT + `/EFI/BOOT/BOOTX64.EFI` `MZ`
+/// preflight, and optional Minisign-verified SHA-256 match (supporting `github_mirror`).
+pub async fn inspect_local_togo_image(
+    client: &reqwest::Client,
+    cat: &RemoteCatalog,
+    image_path: &Path,
+    distro_id: &str,
+    verify_checksum: bool,
+    github_mirror: Option<&str>,
+) -> Result<LocalToGoInspection, EngineError> {
+    let mut expected_sha256 = None;
+    let mut checksum_error = None;
+    if verify_checksum
+        && let Ok(d) = cat.distro(distro_id)
+        && let Some(tg) = &d.togo
+    {
+        let dl_spec = togo_as_iso_spec(tg);
+        let require_sig = should_require_checksum_signature(&dl_spec);
+        match resolve_expected_sha256_verified_with_mirror(
+            client,
+            &dl_spec,
+            TRUSTED_CHECKSUM_PUBKEYS,
+            require_sig,
+            github_mirror,
+        )
+        .await
+        {
+            Ok(exp) => expected_sha256 = Some(exp),
+            Err(e) => checksum_error = Some(e.to_string()),
+        }
+    }
+
+    let p_clone = image_path.to_path_buf();
+    let check_res = tokio::task::spawn_blocking(move || {
+        let source = match resolve_local_togo_parts(&p_clone) {
+            Ok(s) => s,
+            Err(e) => {
+                return LocalToGoInspection {
+                    path: p_clone.to_string_lossy().into_owned(),
+                    display_name: p_clone
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    is_multipart: false,
+                    part_count: 0,
+                    total_bytes: 0,
+                    is_zstd: false,
+                    base_partition_count: 0,
+                    layout_valid: false,
+                    layout_error: Some(e.to_string()),
+                    sha256: None,
+                    expected_sha256: None,
+                    checksum_matched: None,
+                    checksum_error: None,
+                };
+            }
+        };
+        let primary = source.primary_path().to_path_buf();
+        let display_name = source.display_name().to_string();
+        let is_multipart = source.is_multipart();
+        let part_count = source.part_count();
+        let total_bytes = source.total_bytes();
+
+        let preflight = preflight_linux_togo_image(
+            &primary,
+            &[],
+            &ToGoWriteOptions {
+                min_target_bytes: 0,
+                ..ToGoWriteOptions::default()
+            },
+            None,
+            None,
+            &mut |_| {},
+        );
+        let (is_zstd, base_partition_count, layout_valid, layout_error) = match preflight {
+            Ok(rep) => (rep.is_zstd, rep.base_partition_count, true, None),
+            Err(e) => (false, 0, false, Some(e.to_string())),
+        };
+        let sha256 = if verify_checksum && layout_valid {
+            sha256_local_togo_source(&primary, None, &mut |_| {})
+                .ok()
+                .map(|(_, sha)| sha)
+        } else {
+            None
+        };
+        LocalToGoInspection {
+            path: primary.to_string_lossy().into_owned(),
+            display_name,
+            is_multipart,
+            part_count,
+            total_bytes,
+            is_zstd,
+            base_partition_count,
+            layout_valid,
+            layout_error,
+            sha256,
+            expected_sha256: None,
+            checksum_matched: None,
+            checksum_error: None,
+        }
+    })
+    .await
+    .map_err(|e| EngineError::Msg(e.to_string()))?;
+
+    let mut out = check_res;
+    out.expected_sha256 = expected_sha256;
+    out.checksum_error = checksum_error;
+    out.checksum_matched = match (&out.sha256, &out.expected_sha256) {
+        (Some(a), Some(e)) => Some(a.eq_ignore_ascii_case(e)),
+        _ => None,
+    };
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
