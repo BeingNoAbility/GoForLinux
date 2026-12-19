@@ -1,25 +1,24 @@
 import type { UiLang } from "../i18n/index.ts";
 import type { GflRecipe, ImePreset, RegionProfile } from "../types/gfl.ts";
 
+export interface FeaturedRecipeContext {
+  region: RegionProfile;
+  locale: string;
+  imePreset: ImePreset;
+  cjkFontTuning: boolean;
+  uiLang: UiLang;
+}
+
 export interface FeaturedRecipeTemplate {
   id: "cs_ai_dev" | "steam_gamer" | "everyday_study" | "lab_minimal";
   badge: Record<UiLang, string>;
   title: Record<UiLang, string>;
   subtitle: Record<UiLang, string>;
-  build: (region: RegionProfile, lang: UiLang) => GflRecipe;
+  build: (ctx: FeaturedRecipeContext) => GflRecipe;
 }
 
-function imeForRegion(region: RegionProfile): ImePreset {
-  switch (region) {
-    case "cn":
-      return "pinyin";
-    case "jp":
-      return "mozc";
-    case "kr":
-      return "hangul";
-    default:
-      return "none";
-  }
+function prefersCnDaily(ctx: Pick<FeaturedRecipeContext, "locale" | "region">): boolean {
+  return ctx.locale.toLowerCase().startsWith("zh_cn") || ctx.region === "cn";
 }
 
 export const FEATURED_RECIPE_TEMPLATES: FeaturedRecipeTemplate[] = [
@@ -46,42 +45,47 @@ export const FEATURED_RECIPE_TEMPLATES: FeaturedRecipeTemplate[] = [
       "ko-KR":
         "Secure Boot 서명 NVIDIA 드라이버, Git/C++/Python 툴체인, VS Code 및 필수 앱.",
     },
-    build: (region, lang) => ({
-      schema_version: 1,
-      name:
-        lang === "zh-CN"
-          ? "计科 / AI 开发双系统方案"
-          : lang === "ja-JP"
-            ? "CS・AI開発ワークステーション"
-            : lang === "ko-KR"
-              ? "CS / AI 개발자 워크스테이션"
-              : "CS & AI Developer Workstation",
-      description:
-        lang === "zh-CN"
-          ? "Ubuntu 26.04 LTS + 签名独显驱动 + 编译工具链 + VS Code"
-          : lang === "ja-JP"
-            ? "Ubuntu 26.04 LTS + 署名済みNVIDIA + 開発ツールチェーン + VS Code"
-            : lang === "ko-KR"
-              ? "Ubuntu 26.04 LTS + 서명된 NVIDIA + 개발 툴체인 + VS Code"
-              : "Ubuntu 26.04 LTS + Signed NVIDIA + Dev Toolchain + VS Code",
-      distro_id: "ubuntu-26.04-lts-desktop",
-      include_live_entry: true,
-      region_profile: region,
-      experience: {
-        ime_preset: imeForRegion(region),
-        cjk_font_tuning: region !== "global",
-        auto_gpu_driver: true,
-        multimedia_codecs: true,
-        gaming_ready: false,
-        windows_like_desktop: true,
-        dev_toolchain: true,
-      },
-      software: {
-        preset_ids: region === "cn" ? ["everyday", "cn_daily"] : ["everyday"],
-        curated_ids: ["vscode"],
-        flatpak_ids: ["com.getpostman.Postman"],
-      },
-    }),
+    build: (ctx) => {
+      const { region, uiLang: lang, imePreset, cjkFontTuning } = ctx;
+      return {
+        schema_version: 1,
+        name:
+          lang === "zh-CN"
+            ? "计科 / AI 开发双系统方案"
+            : lang === "ja-JP"
+              ? "CS・AI開発ワークステーション"
+              : lang === "ko-KR"
+                ? "CS / AI 개발자 워크스테이션"
+                : "CS & AI Developer Workstation",
+        description:
+          lang === "zh-CN"
+            ? "Ubuntu 26.04 LTS + 签名独显驱动 + 编译工具链 + VS Code"
+            : lang === "ja-JP"
+              ? "Ubuntu 26.04 LTS + 署名済みNVIDIA + 開発ツールチェーン + VS Code"
+              : lang === "ko-KR"
+                ? "Ubuntu 26.04 LTS + 서명된 NVIDIA + 개발 툴체인 + VS Code"
+                : "Ubuntu 26.04 LTS + Signed NVIDIA + Dev Toolchain + VS Code",
+        distro_id: "ubuntu-26.04-lts-desktop",
+        include_live_entry: true,
+        region_profile: region,
+        experience: {
+          ime_preset: imePreset,
+          cjk_font_tuning: cjkFontTuning,
+          auto_gpu_driver: true,
+          multimedia_codecs: true,
+          gaming_ready: false,
+          windows_like_desktop: true,
+          dev_toolchain: true,
+        },
+        software: {
+          preset_ids: prefersCnDaily(ctx)
+            ? ["everyday", "cn_daily"]
+            : ["everyday"],
+          curated_ids: ["vscode"],
+          flatpak_ids: ["com.getpostman.Postman"],
+        },
+      };
+    },
   },
   {
     id: "steam_gamer",
@@ -106,42 +110,45 @@ export const FEATURED_RECIPE_TEMPLATES: FeaturedRecipeTemplate[] = [
       "ko-KR":
         "Steam, Proton, Wayland VRR, GameMode, MangoHud, ProtonUp-Qt 및 Discord 기본 탑재.",
     },
-    build: (region, lang) => ({
-      schema_version: 1,
-      name:
-        lang === "zh-CN"
-          ? "Bazzite KDE 高刷 Steam 游戏方案"
-          : lang === "ja-JP"
-            ? "Bazzite KDE Steamゲーミング構成"
-            : lang === "ko-KR"
-              ? "Bazzite KDE Steam & Proton 게이밍 구성"
-              : "Bazzite KDE Steam & Proton Rig",
-      description:
-        lang === "zh-CN"
-          ? "Bazzite KDE (Atomic) + 预装 Steam / Wayland VRR + ProtonUp-Qt"
-          : lang === "ja-JP"
-            ? "Bazzite KDE (Atomic) + Steam / Wayland VRR + ProtonUp-Qt"
-            : lang === "ko-KR"
+    build: (ctx) => {
+      const { region, uiLang: lang, imePreset, cjkFontTuning } = ctx;
+      return {
+        schema_version: 1,
+        name:
+          lang === "zh-CN"
+            ? "Bazzite KDE 高刷 Steam 游戏方案"
+            : lang === "ja-JP"
+              ? "Bazzite KDE Steamゲーミング構成"
+              : lang === "ko-KR"
+                ? "Bazzite KDE Steam & Proton 게이밍 구성"
+                : "Bazzite KDE Steam & Proton Rig",
+        description:
+          lang === "zh-CN"
+            ? "Bazzite KDE (Atomic) + 预装 Steam / Wayland VRR + ProtonUp-Qt"
+            : lang === "ja-JP"
               ? "Bazzite KDE (Atomic) + Steam / Wayland VRR + ProtonUp-Qt"
-              : "Bazzite KDE (Atomic) + Pre-baked Steam / Wayland VRR + ProtonUp-Qt",
-      distro_id: "bazzite-kde",
-      include_live_entry: true,
-      region_profile: region,
-      experience: {
-        ime_preset: imeForRegion(region),
-        cjk_font_tuning: region !== "global",
-        auto_gpu_driver: true,
-        multimedia_codecs: true,
-        gaming_ready: true,
-        windows_like_desktop: true,
-        dev_toolchain: false,
-      },
-      software: {
-        preset_ids: ["everyday", "gaming"],
-        curated_ids: ["steam"],
-        flatpak_ids: ["net.davidotek.pupgui2", "com.obsproject.Studio"],
-      },
-    }),
+              : lang === "ko-KR"
+                ? "Bazzite KDE (Atomic) + Steam / Wayland VRR + ProtonUp-Qt"
+                : "Bazzite KDE (Atomic) + Pre-baked Steam / Wayland VRR + ProtonUp-Qt",
+        distro_id: "bazzite-kde",
+        include_live_entry: true,
+        region_profile: region,
+        experience: {
+          ime_preset: imePreset,
+          cjk_font_tuning: cjkFontTuning,
+          auto_gpu_driver: true,
+          multimedia_codecs: true,
+          gaming_ready: true,
+          windows_like_desktop: true,
+          dev_toolchain: false,
+        },
+        software: {
+          preset_ids: ["everyday", "gaming"],
+          curated_ids: ["steam"],
+          flatpak_ids: ["net.davidotek.pupgui2", "com.obsproject.Studio"],
+        },
+      };
+    },
   },
   {
     id: "everyday_study",
@@ -166,42 +173,47 @@ export const FEATURED_RECIPE_TEMPLATES: FeaturedRecipeTemplate[] = [
       "ko-KR":
         "하단 작업 표시줄, Chrome, 오피스 제품군, MP4/HEVC 코덱 및 선명한 한글 글꼴.",
     },
-    build: (region, lang) => ({
-      schema_version: 1,
-      name:
-        lang === "zh-CN"
-          ? "轻薄本日常办公与网课方案"
-          : lang === "ja-JP"
-            ? "普段使い・学習・オフィスPC構成"
-            : lang === "ko-KR"
-              ? "일상 학습 및 오피스 노트북 구성"
-              : "Everyday Study & Office Laptop",
-      description:
-        lang === "zh-CN"
-          ? "Ubuntu 26.04 LTS + 类 Windows 任务栏 + 常用办公影音套装"
-          : lang === "ja-JP"
-            ? "Ubuntu 26.04 LTS + Windows風タスクバー + オフィス＆メディア定番"
-            : lang === "ko-KR"
-              ? "Ubuntu 26.04 LTS + Windows 스타일 독 + 일상 오피스 및 미디어"
-              : "Ubuntu 26.04 LTS + Windows-like Dock + Everyday Office & Media",
-      distro_id: "ubuntu-26.04-lts-desktop",
-      include_live_entry: true,
-      region_profile: region,
-      experience: {
-        ime_preset: imeForRegion(region),
-        cjk_font_tuning: true,
-        auto_gpu_driver: true,
-        multimedia_codecs: true,
-        gaming_ready: false,
-        windows_like_desktop: true,
-        dev_toolchain: false,
-      },
-      software: {
-        preset_ids: region === "cn" ? ["everyday", "cn_daily"] : ["everyday"],
-        curated_ids: ["chrome"],
-        flatpak_ids: ["org.onlyoffice.desktopeditors"],
-      },
-    }),
+    build: (ctx) => {
+      const { region, uiLang: lang, imePreset } = ctx;
+      return {
+        schema_version: 1,
+        name:
+          lang === "zh-CN"
+            ? "轻薄本日常办公与网课方案"
+            : lang === "ja-JP"
+              ? "普段使い・学習・オフィスPC構成"
+              : lang === "ko-KR"
+                ? "일상 학습 및 오피스 노트북 구성"
+                : "Everyday Study & Office Laptop",
+        description:
+          lang === "zh-CN"
+            ? "Ubuntu 26.04 LTS + 类 Windows 任务栏 + 常用办公影音套装"
+            : lang === "ja-JP"
+              ? "Ubuntu 26.04 LTS + Windows風タスクバー + オフィス＆メディア定番"
+              : lang === "ko-KR"
+                ? "Ubuntu 26.04 LTS + Windows 스타일 독 + 일상 오피스 및 미디어"
+                : "Ubuntu 26.04 LTS + Windows-like Dock + Everyday Office & Media",
+        distro_id: "ubuntu-26.04-lts-desktop",
+        include_live_entry: true,
+        region_profile: region,
+        experience: {
+          ime_preset: imePreset,
+          cjk_font_tuning: true,
+          auto_gpu_driver: true,
+          multimedia_codecs: true,
+          gaming_ready: false,
+          windows_like_desktop: true,
+          dev_toolchain: false,
+        },
+        software: {
+          preset_ids: prefersCnDaily(ctx)
+            ? ["everyday", "cn_daily"]
+            : ["everyday"],
+          curated_ids: ["chrome"],
+          flatpak_ids: ["org.onlyoffice.desktopeditors"],
+        },
+      };
+    },
   },
   {
     id: "lab_minimal",
@@ -226,41 +238,44 @@ export const FEATURED_RECIPE_TEMPLATES: FeaturedRecipeTemplate[] = [
       "ko-KR":
         "불필요한 타사 앱 없이 컴파일러, Git, Python venv, tmux 및 JetBrains Mono만 구성.",
     },
-    build: (region, lang) => ({
-      schema_version: 1,
-      name:
-        lang === "zh-CN"
-          ? "高校机房 / 纯净实验基线方案"
-          : lang === "ja-JP"
-            ? "研究室・クリーンCLIベース構成"
-            : lang === "ko-KR"
-              ? "대학 실습실 / 클린 CLI 기본 구성"
-              : "Clean Lab & Minimal CLI Base",
-      description:
-        lang === "zh-CN"
-          ? "Ubuntu 26.04 LTS 纯净桌面 + 基础编译链与终端套件"
-          : lang === "ja-JP"
-            ? "Ubuntu 26.04 LTS クリーンデスクトップ + コンパイラ＆ターミナル環境"
-            : lang === "ko-KR"
-              ? "Ubuntu 26.04 LTS 클린 데스크톱 + 핵심 컴파일러 및 터미널 도구"
-              : "Ubuntu 26.04 LTS clean desktop + core compiler & terminal toolchain",
-      distro_id: "ubuntu-26.04-lts-desktop",
-      include_live_entry: true,
-      region_profile: region,
-      experience: {
-        ime_preset: imeForRegion(region),
-        cjk_font_tuning: region !== "global",
-        auto_gpu_driver: true,
-        multimedia_codecs: false,
-        gaming_ready: false,
-        windows_like_desktop: true,
-        dev_toolchain: true,
-      },
-      software: {
-        preset_ids: [],
-        curated_ids: [],
-        flatpak_ids: [],
-      },
-    }),
+    build: (ctx) => {
+      const { region, uiLang: lang, imePreset, cjkFontTuning } = ctx;
+      return {
+        schema_version: 1,
+        name:
+          lang === "zh-CN"
+            ? "高校机房 / 纯净实验基线方案"
+            : lang === "ja-JP"
+              ? "研究室・クリーンCLIベース構成"
+              : lang === "ko-KR"
+                ? "대학 실습실 / 클린 CLI 기본 구성"
+                : "Clean Lab & Minimal CLI Base",
+        description:
+          lang === "zh-CN"
+            ? "Ubuntu 26.04 LTS 纯净桌面 + 基础编译链与终端套件"
+            : lang === "ja-JP"
+              ? "Ubuntu 26.04 LTS クリーンデスクトップ + コンパイラ＆ターミナル環境"
+              : lang === "ko-KR"
+                ? "Ubuntu 26.04 LTS 클린 데스크톱 + 핵심 컴파일러 및 터미널 도구"
+                : "Ubuntu 26.04 LTS clean desktop + core compiler & terminal toolchain",
+        distro_id: "ubuntu-26.04-lts-desktop",
+        include_live_entry: true,
+        region_profile: region,
+        experience: {
+          ime_preset: imePreset,
+          cjk_font_tuning: cjkFontTuning,
+          auto_gpu_driver: true,
+          multimedia_codecs: false,
+          gaming_ready: false,
+          windows_like_desktop: true,
+          dev_toolchain: true,
+        },
+        software: {
+          preset_ids: [],
+          curated_ids: [],
+          flatpak_ids: [],
+        },
+      };
+    },
   },
 ];

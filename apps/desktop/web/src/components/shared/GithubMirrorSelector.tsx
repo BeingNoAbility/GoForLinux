@@ -45,10 +45,10 @@ export function GithubMirrorSelector({
         <button
           type="button"
           onClick={() => onChange(null)}
-          className={`gfl-touch-target px-2.5 py-1 rounded-md border text-[11.5px] font-medium transition cursor-pointer ${
+          className={`gfl-touch-target px-2.5 py-1 rounded-md border text-[11.5px] font-medium transition cursor-pointer disabled:cursor-not-allowed ${
             !githubMirror?.trim()
               ? "bg-accent-soft border-accent-solid text-accent-fg"
-              : "bg-surface-2 hover:bg-surface-hover border-border-subtle text-fg-secondary"
+              : "bg-surface-2 enabled:hover:bg-surface-hover border-border-subtle text-fg-secondary"
           }`}
         >
           {t.accountExtras.githubMirrorDirectPreset}
@@ -61,10 +61,10 @@ export function GithubMirrorSelector({
               key={preset}
               type="button"
               onClick={() => onChange(preset)}
-              className={`gfl-touch-target px-2.5 py-1 rounded-md border font-mono text-[11px] transition cursor-pointer ${
+              className={`gfl-touch-target px-2.5 py-1 rounded-md border font-mono text-[11px] transition cursor-pointer disabled:cursor-not-allowed ${
                 active
                   ? "bg-accent-soft border-accent-solid text-accent-fg"
-                  : "bg-surface-2 hover:bg-surface-hover border-border-subtle text-fg-secondary"
+                  : "bg-surface-2 enabled:hover:bg-surface-hover border-border-subtle text-fg-secondary"
               }`}
             >
               {preset}

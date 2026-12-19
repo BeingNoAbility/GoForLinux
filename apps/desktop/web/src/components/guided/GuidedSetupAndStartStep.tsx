@@ -1,20 +1,16 @@
 import { useEffect, useState } from "react";
 import {
-  Check,
   ChevronDown,
   ChevronUp,
+  Disc,
   Gauge,
-  Globe2,
   HardDrive,
   Lock,
   Rocket,
   ShieldAlert,
   ShieldCheck,
 } from "lucide-react";
-import {
-  COMMON_LOCALES,
-  getShortLocaleLabel,
-} from "../../data/localizationPresets";
+import { getShortLocaleLabel } from "../../data/localizationPresets";
 import { useDualBootPreflight } from "../../hooks/useDualBootPreflight";
 import { useFlashBuildController } from "../../hooks/useFlashBuildController";
 import { formatDiskVolumesSummary } from "../../lib/validation";
@@ -24,18 +20,14 @@ import {
   useEnvironment,
   useIntentConfig,
 } from "../../state/wizardStore";
-import type { RegionProfile } from "../../types/gfl";
 import { FileOutputCard } from "../flash/FileOutputCard";
 import { IsoSourceCard } from "../flash/IsoSourceCard";
 import { formatSize } from "../flash/PartitionBlueprints";
 import { UsbTargetCard } from "../flash/UsbTargetCard";
 import { DotfilesTrustBanner } from "../shared/DotfilesTrustBanner";
 import { DualBootChecklist } from "../shared/DualBootChecklist";
-import { GithubMirrorSelector } from "../shared/GithubMirrorSelector";
-import { TimezoneSelectField } from "../shared/TimezoneSelectField";
 import { UsbEraseConfirmModal } from "../shared/UsbEraseConfirmModal";
 import { Button } from "../ui/Button";
-import { Field, SelectInput, TextInput } from "../ui/Field";
 import { StatusIndicator } from "../ui/StatusIndicator";
 import { GuidedAccountWifiCards } from "./GuidedAccountWifiCards";
 import {
@@ -43,17 +35,8 @@ import {
   GuidedProgressView,
 } from "./GuidedBuildStatusViews";
 
-const NETWORK_DRAWER_FOCUS_IDS = new Set([
-  "gfl-input-github-mirror",
-  "gfl-input-local-iso",
-  "gfl-input-proxy-http",
-  "gfl-input-proxy-https",
-  "gfl-input-no-proxy",
-  "gfl-input-timezone",
-]);
-
 export function GuidedSetupAndStartStep() {
-  const { uiLang, t, hostPreflight } = useEnvironment();
+  const { uiLang, t, hostPreflight, openEnvModal } = useEnvironment();
   const {
     distroId,
     safetyMode,
@@ -62,14 +45,7 @@ export function GuidedSetupAndStartStep() {
     hostname,
     autoLogin,
     localization,
-    setLocalization,
-    switchRegion,
-    proxy,
-    setProxy,
-    useMirrors,
-    setUseMirrors,
     githubMirror,
-    setGithubMirror,
     pendingRecipeDotfilesRepo,
     allowPendingRecipeDotfiles,
     setAllowPendingRecipeDotfiles,
@@ -85,8 +61,6 @@ export function GuidedSetupAndStartStep() {
     replaceVentoyTemplates,
     setReplaceVentoyTemplates,
     pendingFocusDomId,
-    markFieldTouched,
-    visibleFieldError,
     readiness,
     jumpToField,
   } = useIntentConfig();
@@ -135,28 +109,25 @@ export function GuidedSetupAndStartStep() {
   const flash = useFlashBuildController(t.guided.setupStep.doneTitle);
   const preflight = useDualBootPreflight({ includeHardwareExtras: true });
 
-  const [networkDrawerOpen, setNetworkDrawerOpen] = useState(
-    () =>
-      output.iso_source.kind === "local" ||
-      Boolean(githubMirror?.trim()) ||
-      proxy.mode === "manual",
+  const [isoBarOpen, setIsoBarOpen] = useState(
+    () => output.iso_source.kind === "local" || Boolean(flash.cachedImageEntry),
   );
 
-  const hasNetworkDrawerError = Boolean(
-    visibleFieldError("network.github_mirror") ||
-      visibleFieldError("network.proxy") ||
-      visibleFieldError("network.proxy.no_proxy") ||
-      visibleFieldError("localization.timezone") ||
-      readiness.issues.some((i) => i.field === "output.local_iso"),
+  const hasLocalIsoError = readiness.issues.some(
+    (i) => i.field === "output.local_iso",
   );
 
   useEffect(() => {
-    if (pendingFocusDomId && NETWORK_DRAWER_FOCUS_IDS.has(pendingFocusDomId)) {
-      setNetworkDrawerOpen(true);
+    if (
+      pendingFocusDomId === "gfl-input-local-iso" ||
+      output.iso_source.kind === "local" ||
+      Boolean(flash.cachedImageEntry)
+    ) {
+      setIsoBarOpen(true);
     }
-  }, [pendingFocusDomId]);
+  }, [flash.cachedImageEntry, output.iso_source.kind, pendingFocusDomId]);
 
-  const effectiveNetworkOpen = networkDrawerOpen || hasNetworkDrawerError;
+  const effectiveIsoBarOpen = isoBarOpen || hasLocalIsoError;
   const distroName = flash.currentDistro?.name ?? distroId;
   const goalLabel = flash.isToGo
     ? t.guided.goalStep.togoTitle
@@ -220,8 +191,7 @@ export function GuidedSetupAndStartStep() {
           onQuickGithubMirrorRetry={flash.handleQuickGithubMirrorRetry}
           onCustomGithubMirror={() => {
             clearBuildFeedback();
-            setNetworkDrawerOpen(true);
-            jumpToField("account", "gfl-input-github-mirror");
+            openEnvModal("gfl-input-github-mirror");
           }}
           uiLang={uiLang}
           t={t}
@@ -296,265 +266,106 @@ export function GuidedSetupAndStartStep() {
       >
         <GuidedAccountWifiCards />
 
-        {/* 3. Compact Region, Download Speed & Local Image Drawer */}
-        <section className="rounded-2xl bg-surface-2 border border-border-subtle shadow-card p-4 sm:p-5 space-y-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="min-w-0 space-y-1">
-              <div className="flex items-center gap-2 text-sm font-bold text-fg-primary">
-                <Globe2 className="w-4 h-4 text-accent-fg shrink-0" />
-                <h2>{t.guided.setupStep.regionSummaryTitle}</h2>
-              </div>
-              <div className="flex flex-wrap items-center gap-1.5 text-xs text-fg-secondary pl-6">
-                <span>{getShortLocaleLabel(localization.locale)}</span>
-                <span aria-hidden="true">·</span>
-                <span>{localization.timezone}</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {useMirrors
-                    ? t.guided.setupStep.regionMirrorsOn
-                    : t.guided.setupStep.regionMirrorsOff}
+        {/* Compact Image Source Bar (only when mode needs an ISO or To-Go image) */}
+        {(flash.isToGo || flash.needsIso) && (
+          <section
+            data-testid="guided-iso-source-bar"
+            className="rounded-2xl bg-surface-2 border border-border-subtle shadow-card p-3.5 sm:p-4 space-y-3"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0 text-xs text-fg-secondary">
+                <Disc className="w-4 h-4 text-accent-fg shrink-0" aria-hidden="true" />
+                <span className="font-medium text-fg-primary truncate">
+                  {output.iso_source.kind === "local"
+                    ? t.envBar.guidedImageBarLocal
+                    : flash.cachedImageEntry && !flash.cachedImageEntry.is_partial
+                      ? t.flashExtras.isoCacheHit
+                      : t.envBar.guidedImageBarAuto}
                 </span>
                 {githubMirror?.trim() && (
-                  <span className="px-2 py-0.5 rounded-full bg-accent-soft text-accent-fg border border-accent-border text-[11px] font-medium">
+                  <span className="px-2 py-0.5 rounded-full bg-accent-soft text-accent-fg border border-accent-border text-[11px] font-medium shrink-0">
                     {t.guided.setupStep.regionGithubMirrorTag}
                   </span>
                 )}
-                {output.iso_source.kind === "local" && (
-                  <span className="px-2 py-0.5 rounded-full bg-accent-soft text-accent-fg border border-accent-border text-[11px] font-medium">
-                    {t.guided.setupStep.regionLocalImageTag}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            <Button
-              variant="secondary"
-              size="sm"
-              data-testid="guided-edit-network-btn"
-              aria-expanded={effectiveNetworkOpen}
-              onClick={() => setNetworkDrawerOpen((v) => !v)}
-              rightIcon={
-                effectiveNetworkOpen ? (
-                  <ChevronUp className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                )
-              }
-            >
-              {effectiveNetworkOpen
-                ? t.guided.setupStep.regionDoneBtn
-                : t.guided.setupStep.regionEditBtn}
-            </Button>
-          </div>
-
-          {effectiveNetworkOpen && (
-            <div className="pt-3.5 border-t border-border-subtle space-y-4">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <Field htmlFor="gfl-guided-select-region" label={t.regionLabel}>
-                  {({ inputId }) => (
-                    <SelectInput
-                      id={inputId}
-                      value={localization.region_profile}
-                      onChange={(e) =>
-                        switchRegion(e.target.value as RegionProfile)
-                      }
-                    >
-                      <option value="global">{t.regions.global}</option>
-                      <option value="cn">{t.regions.cn}</option>
-                      <option value="jp">{t.regions.jp}</option>
-                      <option value="kr">{t.regions.kr}</option>
-                    </SelectInput>
-                  )}
-                </Field>
-
-                <Field htmlFor="gfl-guided-select-locale" label={t.step2.locale}>
-                  {({ inputId }) => (
-                    <SelectInput
-                      id={inputId}
-                      value={
-                        COMMON_LOCALES.some(
-                          (l) => l.value === localization.locale,
-                        )
-                          ? localization.locale
-                          : "__custom__"
-                      }
-                      onChange={(e) => {
-                        if (e.target.value !== "__custom__") {
-                          setLocalization({ locale: e.target.value });
-                        }
-                      }}
-                    >
-                      {COMMON_LOCALES.map((l) => (
-                        <option key={l.value} value={l.value}>
-                          {l.label}
-                        </option>
-                      ))}
-                      {!COMMON_LOCALES.some(
-                        (l) => l.value === localization.locale,
-                      ) && (
-                        <option value="__custom__">
-                          {localization.locale}
-                        </option>
-                      )}
-                    </SelectInput>
-                  )}
-                </Field>
               </div>
 
-              <TimezoneSelectField
-                timezone={localization.timezone}
-                onChange={(tz) => setLocalization({ timezone: tz })}
-                onBlur={() => markFieldTouched("localization.timezone")}
-                error={visibleFieldError("localization.timezone")}
-                t={t}
-              />
-
-              <div className="rounded-xl bg-surface-well border border-border-subtle p-3">
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={useMirrors}
-                  onClick={() => setUseMirrors(!useMirrors)}
-                  className="gfl-touch-target w-full text-left inline-flex items-start gap-2.5 text-xs cursor-pointer select-none"
-                >
-                  <span
-                    className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
-                      useMirrors
-                        ? "bg-accent-solid border-accent-solid text-accent-on"
-                        : "bg-surface-2 border-border-control text-transparent"
-                    }`}
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {flash.isToGo && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    data-testid="guided-togo-github-mirror-btn"
+                    onClick={() => openEnvModal("gfl-input-github-mirror")}
+                    leftIcon={<Rocket className="w-3.5 h-3.5 text-accent-fg" />}
                   >
-                    <Check className="w-3 h-3 stroke-[2.75]" />
-                  </span>
-                  <span className="space-y-0.5 min-w-0">
-                    <span className="block font-semibold text-fg-primary">
-                      {t.accountExtras.useMirrorsToggle}
-                    </span>
-                    <span className="block text-fg-muted leading-relaxed">
-                      {t.accountExtras.useMirrorsDesc}
-                    </span>
-                  </span>
-                </button>
-              </div>
-
-              <GithubMirrorSelector
-                githubMirror={githubMirror}
-                onChange={setGithubMirror}
-                onBlur={() => markFieldTouched("network.github_mirror")}
-                error={visibleFieldError("network.github_mirror")}
-                t={t}
-                className="rounded-xl bg-surface-well border border-border-subtle p-3.5"
-              />
-
-              <div className="space-y-2.5">
-                <button
-                  type="button"
-                  role="checkbox"
-                  aria-checked={proxy.mode === "manual"}
-                  onClick={() =>
-                    setProxy({
-                      mode: proxy.mode === "manual" ? "none" : "manual",
-                    })
+                    {t.flashExtras.linuxToGo.configureGithubMirrorBtn}
+                  </Button>
+                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="guided-iso-source-toggle"
+                  aria-expanded={effectiveIsoBarOpen}
+                  onClick={() => setIsoBarOpen((v) => !v)}
+                  rightIcon={
+                    effectiveIsoBarOpen ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )
                   }
-                  className="gfl-touch-target inline-flex items-center gap-2 text-xs font-medium text-fg-primary cursor-pointer select-none"
                 >
-                  <span
-                    className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
-                      proxy.mode === "manual"
-                        ? "bg-accent-solid border-accent-solid text-accent-on"
-                        : "bg-surface-well border-border-control text-transparent"
-                    }`}
-                  >
-                    <Check className="w-3 h-3 stroke-[2.75]" />
-                  </span>
-                  <span>{t.step2.proxyToggle}</span>
-                </button>
-                {proxy.mode === "manual" && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <Field
-                      htmlFor="gfl-input-proxy-http"
-                      label={t.step2.proxyHttp}
-                      error={visibleFieldError("network.proxy")}
-                    >
-                      {({ inputId, describedBy, invalid }) => (
-                        <TextInput
-                          id={inputId}
-                          type="text"
-                          invalid={invalid}
-                          aria-describedby={describedBy}
-                          value={proxy.http_url ?? ""}
-                          placeholder="http://192.168.1.2:7890"
-                          onChange={(e) =>
-                            setProxy({ http_url: e.target.value || null })
-                          }
-                          onBlur={() => markFieldTouched("network.proxy")}
-                          className="font-mono text-xs"
-                        />
-                      )}
-                    </Field>
-                    <Field
-                      htmlFor="gfl-input-proxy-https"
-                      label={t.step2.proxyHttps}
-                    >
-                      {({ inputId }) => (
-                        <TextInput
-                          id={inputId}
-                          type="text"
-                          value={proxy.https_url ?? ""}
-                          placeholder="http://192.168.1.2:7890"
-                          onChange={(e) =>
-                            setProxy({ https_url: e.target.value || null })
-                          }
-                          onBlur={() => markFieldTouched("network.proxy")}
-                          className="font-mono text-xs"
-                        />
-                      )}
-                    </Field>
-                  </div>
-                )}
+                  {effectiveIsoBarOpen
+                    ? t.guided.setupStep.regionDoneBtn
+                    : t.envBar.guidedImageBarToggle}
+                </Button>
               </div>
-
-              <IsoSourceCard
-                isToGo={flash.isToGo}
-                needsIso={flash.needsIso}
-                currentToGoSpec={flash.currentToGoSpec}
-                output={output}
-                setOutput={setOutput}
-                cachedImageEntry={flash.cachedImageEntry}
-                deleteCachedIsoFile={deleteCachedIsoFile}
-                localIsoPlaceholder={
-                  flash.isToGo
-                    ? `${flash.hostFlashCaps.localIsoPlaceholder} (.part00)`
-                    : flash.hostFlashCaps.localIsoPlaceholder
-                }
-                handleBrowseToGoImage={flash.handleBrowseToGoImage}
-                handleBrowseIso={flash.handleBrowseIso}
-                handleInspectIso={flash.handleInspectIso}
-                inspectingIso={inspectingIso}
-                isoInspectError={isoInspectError}
-                isoInspection={isoInspection}
-                invalidateIsoInspection={invalidateIsoInspection}
-                handleInspectToGoImage={flash.handleInspectToGoImage}
-                inspectingToGo={inspectingToGo}
-                togoInspectError={togoInspectError}
-                togoInspection={togoInspection}
-                invalidateToGoInspection={invalidateToGoInspection}
-                githubMirror={githubMirror}
-                onConfigureGithubMirror={() =>
-                  jumpToField("account", "gfl-input-github-mirror")
-                }
-                hideGithubMirrorRow
-                effectiveUsbLayout={flash.effectiveUsbLayout}
-                skipLocalChecksum={skipLocalChecksum}
-                setSkipLocalChecksum={setSkipLocalChecksum}
-                uiLang={uiLang}
-                t={t}
-              />
             </div>
-          )}
-        </section>
 
-        {/* 4. Target Device Selection */}
+            {effectiveIsoBarOpen && (
+              <div className="pt-3 border-t border-border-subtle">
+                <IsoSourceCard
+                  isToGo={flash.isToGo}
+                  needsIso={flash.needsIso}
+                  currentToGoSpec={flash.currentToGoSpec}
+                  output={output}
+                  setOutput={setOutput}
+                  cachedImageEntry={flash.cachedImageEntry}
+                  deleteCachedIsoFile={deleteCachedIsoFile}
+                  localIsoPlaceholder={
+                    flash.isToGo
+                      ? `${flash.hostFlashCaps.localIsoPlaceholder} (.part00)`
+                      : flash.hostFlashCaps.localIsoPlaceholder
+                  }
+                  handleBrowseToGoImage={flash.handleBrowseToGoImage}
+                  handleBrowseIso={flash.handleBrowseIso}
+                  handleInspectIso={flash.handleInspectIso}
+                  inspectingIso={inspectingIso}
+                  isoInspectError={isoInspectError}
+                  isoInspection={isoInspection}
+                  invalidateIsoInspection={invalidateIsoInspection}
+                  handleInspectToGoImage={flash.handleInspectToGoImage}
+                  inspectingToGo={inspectingToGo}
+                  togoInspectError={togoInspectError}
+                  togoInspection={togoInspection}
+                  invalidateToGoInspection={invalidateToGoInspection}
+                  githubMirror={githubMirror}
+                  onConfigureGithubMirror={() =>
+                    openEnvModal("gfl-input-github-mirror")
+                  }
+                  hideGithubMirrorRow={flash.isToGo}
+                  effectiveUsbLayout={flash.effectiveUsbLayout}
+                  skipLocalChecksum={skipLocalChecksum}
+                  setSkipLocalChecksum={setSkipLocalChecksum}
+                  uiLang={uiLang}
+                  t={t}
+                />
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* 3. Target Device Selection */}
         <div className="space-y-2">
           <div className="flex items-center gap-2 text-sm font-bold text-fg-primary px-1">
             <HardDrive className="w-4 h-4 text-accent-fg shrink-0" />

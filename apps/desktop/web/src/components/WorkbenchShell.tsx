@@ -27,6 +27,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { getShortLocaleLabel } from "../data/localizationPresets";
 import { UI_LANG_LABELS, type UiLang } from "../i18n";
 import { encodeRecipeShareHash } from "../lib/recipe";
 import type { WorkbenchSection } from "../lib/validation";
@@ -40,6 +41,7 @@ import { summarizePipelineProgress } from "../stores/pipelineProgress";
 import { PayloadPreviewModal } from "./PayloadPreviewModal";
 import { RecipeModal, copyTextToClipboard } from "./RecipeModal";
 import { AppUpdateBanner } from "./shared/AppUpdateBanner";
+import { EnvironmentBar } from "./shared/EnvironmentBar";
 import { ToolsModal } from "./ToolsModal";
 import { Button } from "./ui/Button";
 import { announceStatus } from "./ui/LiveRegion";
@@ -322,7 +324,9 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         ? t.workbench.sections.system
         : t.studio.webSteps.system,
       title: `1. ${isTauri ? t.workbench.sections.system : t.studio.webSteps.system}`,
-      subtitle: `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${enabledTweaksCount} ${t.workbench.subtitles.tweaksSuffix}`,
+      subtitle: isTauri
+        ? `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${getShortLocaleLabel(localization.locale)} · ${t.envBar.imeShort[experience.ime_preset]}`
+        : `${currentDistro?.name.replace(" Plasma Desktop", "") ?? distroId} · ${enabledTweaksCount} ${t.workbench.subtitles.tweaksSuffix}`,
       icon: <MonitorCog className="w-4 h-4 shrink-0" aria-hidden="true" />,
       status: readiness.sectionStatus.system,
       railStatus:
@@ -336,10 +340,15 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
       id: "apps",
       shortTitle: isTauri ? t.workbench.sections.apps : t.studio.webSteps.apps,
       title: `2. ${isTauri ? t.workbench.sections.apps : t.studio.webSteps.apps}`,
-      subtitle:
+      subtitle: `${
         selectedAppCount > 0
           ? `${t.workbench.subtitles.appsSelected} ${selectedAppCount} ${t.workbench.subtitles.appsUnit}`
-          : t.workbench.subtitles.appsClean,
+          : t.workbench.subtitles.appsClean
+      }${
+        isTauri && output.mode !== "vm_seed" && output.bundle_offline_packages
+          ? ` · ${t.envBar.offlineSidebarOn}`
+          : ""
+      }`,
       icon: <Boxes className="w-4 h-4 shrink-0" aria-hidden="true" />,
       status: "ready",
       railStatus: selectedAppCount > 0 ? "success" : undefined,
@@ -1019,7 +1028,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
         )}
 
         <main className="flex-1 overflow-y-auto px-3.5 sm:px-6 py-4 sm:py-5">
-          <div className="@container max-w-[880px] mx-auto w-full">
+          <div className="@container max-w-[880px] mx-auto w-full space-y-4">
+            <EnvironmentBar mode="expert" />
             {children}
           </div>
         </main>

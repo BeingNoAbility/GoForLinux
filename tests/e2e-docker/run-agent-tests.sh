@@ -13,15 +13,20 @@
 #      and RPM 6.0 strict GPG signature enforcement (`LC_ALL=C`).
 #   6. Optional `--deep-desktop` mode: real `fedora:45` `kcm-fcitx5` + `ldd -r` ABI symbol audit
 #      and `vulkan-loader` `.x86_64`/`.i686` multilib version-sync check.
+#   7. Optional `--offline-flatpak` mode: real `gfl prefetch-packages` + `--network=none`
+#      `gfl-agent apply --stage install` verifying offline `org.fcitx.Fcitx5` + `ChineseAddons`
+#      + `GL.default` sideload and `FlathubRemoteRestoreGuard` HTTPS URL restoration.
 
 set -euo pipefail
 
 DEEP_DESKTOP=0
+OFFLINE_FLATPAK=0
 for arg in "$@"; do
     case "$arg" in
         --deep-desktop) DEEP_DESKTOP=1 ;;
+        --offline-flatpak) OFFLINE_FLATPAK=1 ;;
         -h|--help)
-            echo "Usage: $0 [--deep-desktop]"
+            echo "Usage: $0 [--deep-desktop] [--offline-flatpak]"
             exit 0
             ;;
         *)
@@ -811,4 +816,159 @@ test "${V64}" = "${V32}"
 '
 fi
 
-echo "ALL Docker L1 (${UBUNTU_IMAGE} + ${FEDORA_IMAGE}, deep_desktop=${DEEP_DESKTOP}) E2E tests PASSED!"
+if [[ "${OFFLINE_FLATPAK}" == "1" ]]; then
+    echo "==> [--offline-flatpak] Running real gfl prefetch-packages + --network=none gfl-agent Flatpak sideload test..."
+    GFL_CLI_BIN="${GFL_CLI_BIN:-}"
+    if [[ -z "${GFL_CLI_BIN}" ]]; then
+        echo "Building fresh gfl CLI binary..."
+        (cd "${REPO_ROOT}" && cargo build --locked -p gfl-cli)
+        GFL_CLI_BIN="${REPO_ROOT}/target/debug/gfl"
+    fi
+
+    FP_INTENT="${TMP_HOST_DIR}/bazzite-pinyin-intent.json"
+    FP_STAGE_DIR="${TMP_HOST_DIR}/gflcache-stage"
+    cat > "${FP_INTENT}" << 'EOF'
+{
+  "schema_version": 1,
+  "target": {
+    "distro_id": "bazzite-kde",
+    "safety_mode": "interactive_storage",
+    "include_live_entry": true
+  },
+  "identity": {
+    "display_name": "Bazzite Offline Test",
+    "username": "bazzuser",
+    "password_sha512": "$6$GoForLinuxSalt1$rOSFkZBTX7k4.ssVoQE3FW2fg58Pfc.QY7fbcwIoUOQ35p3vDkb1PnByix4kGGmax3oj7EtbCZ1QKHnlo/oeC0",
+    "hostname": "bazzite-offline",
+    "auto_login": false
+  },
+  "localization": {
+    "locale": "zh_CN.UTF-8",
+    "timezone": "Asia/Shanghai",
+    "keyboard_layout": "us",
+    "keyboard_variant": null,
+    "region_profile": "cn"
+  },
+  "network": {},
+  "mirrors": {
+    "use_mirrors": false
+  },
+  "experience": {
+    "ime_preset": "pinyin",
+    "cjk_font_tuning": true,
+    "auto_gpu_driver": false,
+    "multimedia_codecs": false,
+    "gaming_ready": false,
+    "windows_like_desktop": false
+  },
+  "software": {
+    "preset_ids": [],
+    "curated_ids": [],
+    "flatpak_ids": []
+  },
+  "output": {
+    "mode": "usb_uefi",
+    "bundle_offline_packages": true
+  }
+}
+EOF
+
+    echo "   Prefetching Bazzite Fcitx5 + ChineseAddons static deltas via real gfl prefetch-packages..."
+    "${GFL_CLI_BIN}" prefetch-packages --intent "${FP_INTENT}" --out "${FP_STAGE_DIR}" --no-mirrors
+
+    # Verify manifest resolved runtime/ addon without dragging redundant org.freedesktop.Platform
+    python3 - "${FP_STAGE_DIR}/gfl-cache-manifest.json" << 'PY'
+import json, sys
+mf = json.load(open(sys.argv[1], encoding="utf-8"))
+refs = mf.get("ostree_refs") or []
+assert any(r.startswith("app/org.fcitx.Fcitx5/") for r in refs), f"missing Fcitx5 app ref: {refs}"
+assert any(r.startswith("runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/") for r in refs), f"missing ChineseAddons runtime ref: {refs}"
+assert any(r.startswith("runtime/org.freedesktop.Platform.GL.default/") for r in refs), f"missing GL.default ref: {refs}"
+assert not any(r.startswith("runtime/org.freedesktop.Platform/x86_64/") for r in refs), f"redundant org.freedesktop.Platform dragged in: {refs}"
+print(f"   [OK] Prefetched {len(refs)} clean OSTree refs ({mf.get('total_bytes', 0) / (1024*1024):.1f} MiB): {refs}")
+PY
+
+    FLATPAK_IMAGE_TAG="gfl-e2e-flatpak:${FEDORA_IMAGE//[:\/]/-}"
+    if ! docker image inspect "${FLATPAK_IMAGE_TAG}" >/dev/null 2>&1; then
+        echo "   Building cached local Flatpak test image ${FLATPAK_IMAGE_TAG} from ${FEDORA_IMAGE}..."
+        docker build -t "${FLATPAK_IMAGE_TAG}" - << DOCKERFILE
+FROM ${FEDORA_IMAGE}
+RUN dnf5 -y install --setopt=install_weak_deps=False flatpak && dnf5 clean all
+DOCKERFILE
+    fi
+
+    echo "   Running gfl-agent apply --stage install inside --network=none ${FLATPAK_IMAGE_TAG}..."
+    docker run --rm --network=none \
+        -v "${AGENT_BIN}:/mnt/gfl-agent:ro" \
+        -v "${FP_STAGE_DIR}:/run/gfl-offline-cache:ro" \
+        "${FLATPAK_IMAGE_TAG}" \
+        bash -euo pipefail -c '
+install -m 0755 /mnt/gfl-agent /usr/local/bin/gfl-agent
+useradd -m -s /bin/bash bazzuser
+mkdir -p /usr/local/lib/goforlinux /var/lib/goforlinux /var/lib/flatpak
+cat > /usr/local/lib/goforlinux/plan-meta.json << "EOF"
+{
+  "schema_version": 1,
+  "gfl_version": "1.0.0-rc.4",
+  "distro_id": "bazzite-kde",
+  "family": "fedora",
+  "is_atomic": true,
+  "is_togo": false,
+  "dualboot_safe": false,
+  "fedora_version": "45",
+  "region": "cn",
+  "username": "bazzuser",
+  "display_name": "Bazzite Offline Test",
+  "hostname": "bazzite-offline",
+  "locale": "zh_CN.UTF-8",
+  "timezone": "Asia/Shanghai",
+  "keyboard_layout": "us",
+  "ime_preset": "pinyin",
+  "cjk_font_tuning": true,
+  "multimedia_codecs": false,
+  "auto_gpu_driver": false,
+  "gaming_ready": false,
+  "windows_like_desktop": false,
+  "dev_toolchain": false,
+  "use_mirrors": false,
+  "container_runtime": "none",
+  "recipe_share_url": "https://beingnoability.github.io/GoForLinux/",
+  "auto_login": false,
+  "enable_ssh_server": false,
+  "dnf_override": false,
+  "pkg_mirrors": [],
+  "rpmfusion_mirrors": [],
+  "flathub_mirrors": ["https://dl.flathub.org/repo"],
+  "apt_packages": [],
+  "dnf_packages": [],
+  "needs_rpmfusion": false,
+  "direct_packages": [],
+  "flatpak_ids": []
+}
+EOF
+chmod 0644 /usr/local/lib/goforlinux/plan-meta.json
+
+/usr/local/bin/gfl-agent apply --stage install
+
+flatpak info --system org.fcitx.Fcitx5 >/dev/null
+flatpak info --system org.fcitx.Fcitx5.Addon.ChineseAddons >/dev/null
+echo "   [OK] Installed org.fcitx.Fcitx5 and org.fcitx.Fcitx5.Addon.ChineseAddons 100% offline!"
+
+GL_BRANCHES="$(grep -oE "runtime/org\.freedesktop\.Platform\.GL\.default/x86_64/[A-Za-z0-9._-]+" /run/gfl-offline-cache/gfl-cache-manifest.json | awk -F/ "{print \$NF}" | sort -u)"
+test -n "${GL_BRANCHES}"
+for br in ${GL_BRANCHES}; do
+    flatpak info --system "org.freedesktop.Platform.GL.default//${br}" >/dev/null
+    echo "   [OK] Installed org.freedesktop.Platform.GL.default//${br} 100% offline!"
+done
+
+REMOTE_URL="$(flatpak remotes --system --columns=name,url | awk "\$1==\"flathub\"{print \$2}")"
+echo "   Restored flathub remote URL: ${REMOTE_URL}"
+if [[ "${REMOTE_URL}" != https://* || "${REMOTE_URL}" == *"127.0.0.1"* ]]; then
+    echo "FAIL: flathub remote URL was not restored to HTTPS: ${REMOTE_URL}" >&2
+    exit 1
+fi
+echo "   [OK] FlathubRemoteRestoreGuard verified (HTTPS restored, zero loopback residue)."
+'
+fi
+
+echo "ALL Docker L1 (${UBUNTU_IMAGE} + ${FEDORA_IMAGE}, deep_desktop=${DEEP_DESKTOP}, offline_flatpak=${OFFLINE_FLATPAK}) E2E tests PASSED!"

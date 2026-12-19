@@ -64,6 +64,9 @@ export function useUnifiedAppCatalog() {
   } = useDiagnostics();
 
   const region = localization.region_profile;
+  const locale = localization.locale;
+  const preferCnAffinity =
+    locale.toLowerCase().startsWith("zh_cn") || region === "cn";
 
   const currentDistro = useMemo(
     () =>
@@ -71,21 +74,41 @@ export function useUnifiedAppCatalog() {
     [catalog, distroId],
   );
 
-  const visiblePresets = useMemo(
-    () =>
-      (catalog?.curated_presets ?? []).filter((p) =>
-        isRegionAllowed(p.regions, region),
-      ),
-    [catalog, region],
-  );
+  // Catalog presets and curated apps are globally selectable regardless of download mirror region.
+  // `regions` acts solely as recommendation/sorting affinity so switching mirrors never hides apps.
+  const visiblePresets = useMemo(() => {
+    const all = [...(catalog?.curated_presets ?? [])];
+    return all.sort((a, b) => {
+      const aMatch =
+        isRegionAllowed(a.regions, region) ||
+        (preferCnAffinity && a.regions.includes("cn"))
+          ? 0
+          : 1;
+      const bMatch =
+        isRegionAllowed(b.regions, region) ||
+        (preferCnAffinity && b.regions.includes("cn"))
+          ? 0
+          : 1;
+      return aMatch - bMatch;
+    });
+  }, [catalog, preferCnAffinity, region]);
 
-  const curatedApps = useMemo(
-    () =>
-      (catalog?.curated_apps ?? []).filter((a) =>
-        isRegionAllowed(a.regions, region),
-      ),
-    [catalog, region],
-  );
+  const curatedApps = useMemo(() => {
+    const all = [...(catalog?.curated_apps ?? [])];
+    return all.sort((a, b) => {
+      const aMatch =
+        isRegionAllowed(a.regions, region) ||
+        (preferCnAffinity && a.regions.includes("cn"))
+          ? 0
+          : 1;
+      const bMatch =
+        isRegionAllowed(b.regions, region) ||
+        (preferCnAffinity && b.regions.includes("cn"))
+          ? 0
+          : 1;
+      return aMatch - bMatch;
+    });
+  }, [catalog, preferCnAffinity, region]);
 
   const getAppLabel = useCallback(
     (kind: "curated" | "flatpak", id: string): string => {
@@ -168,13 +191,6 @@ export function useUnifiedAppCatalog() {
     const candidateFlatpaks: FlathubAppCard[] = [...flathubResults];
 
     for (const seed of Object.values(PRESET_FLATPAK_SEEDS)) {
-      if (
-        seed.cnScoped &&
-        region !== "cn" &&
-        !software.flatpak_ids.includes(seed.app_id)
-      ) {
-        continue;
-      }
       if (!candidateFlatpaks.some((c) => c.app_id === seed.app_id)) {
         const hydrated = knownFlatpaks[seed.app_id];
         candidateFlatpaks.push(
@@ -192,6 +208,18 @@ export function useUnifiedAppCatalog() {
           },
         );
       }
+    }
+
+    // Apply gentle regional/locale affinity sorting ONLY when not actively searching
+    // so live Flathub search relevance order is never distorted.
+    if (!q) {
+      candidateFlatpaks.sort((a, b) => {
+        const aCn = Boolean(PRESET_FLATPAK_SEEDS[a.app_id]?.cnScoped);
+        const bCn = Boolean(PRESET_FLATPAK_SEEDS[b.app_id]?.cnScoped);
+        const aDemote = aCn && !preferCnAffinity ? 1 : 0;
+        const bDemote = bCn && !preferCnAffinity ? 1 : 0;
+        return aDemote - bDemote;
+      });
     }
 
     for (const card of candidateFlatpaks) {
@@ -242,6 +270,7 @@ export function useUnifiedAppCatalog() {
     flathubQuery,
     flathubResults,
     knownFlatpaks,
+    preferCnAffinity,
     region,
     software.curated_ids,
     software.flatpak_ids,

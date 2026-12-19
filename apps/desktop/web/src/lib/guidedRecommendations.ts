@@ -1,7 +1,6 @@
 import type {
   ExperienceConfig,
   HostPreflightReport,
-  ImePreset,
   RegionProfile,
   RemoteCatalog,
 } from "../types/gfl.ts";
@@ -18,6 +17,7 @@ export type RecommendationReasonKey =
 
 export interface RecommendationContext {
   region: RegionProfile;
+  locale?: string;
   hostPreflight: HostPreflightReport | null;
   catalog: RemoteCatalog | null;
   currentDistroId?: string;
@@ -32,19 +32,6 @@ export interface PurposeRecommendation {
   extraCuratedIds: string[];
   hardwareDetectedNvidia: boolean;
   hardwareDetectedSecureBoot: boolean;
-}
-
-function imeForRegion(region: RegionProfile): ImePreset {
-  switch (region) {
-    case "cn":
-      return "pinyin";
-    case "jp":
-      return "mozc";
-    case "kr":
-      return "hangul";
-    default:
-      return "none";
-  }
 }
 
 function pickAvailableDistro(
@@ -66,7 +53,7 @@ export function recommendConfigForPurpose(
   purpose: GuidedPurposeId,
   ctx: RecommendationContext,
 ): PurposeRecommendation {
-  const { region, hostPreflight, catalog, currentDistroId } = ctx;
+  const { region, locale, hostPreflight, catalog, currentDistroId } = ctx;
   const hasNvidia = Boolean(
     hostPreflight?.gpus.some((g) => g.vendor === "nvidia"),
   );
@@ -74,14 +61,16 @@ export function recommendConfigForPurpose(
     hostPreflight?.advisories.some((a) => a.code === "nvidia_secure_boot") ||
       (hostPreflight?.secure_boot && hasNvidia),
   );
+  // Purpose selection intentionally leaves `ime_preset` and `cjk_font_tuning` untouched:
+  // language & input method are managed independently from download mirror region and usage scenario.
   const commonExperience: Partial<ExperienceConfig> = {
     windows_like_desktop: true,
-    cjk_font_tuning: region !== "global",
-    ime_preset: imeForRegion(region),
     multimedia_codecs: true,
     auto_gpu_driver: true,
   };
-  const basePresets = region === "cn" ? ["everyday", "cn_daily"] : ["everyday"];
+  const preferCnDaily =
+    Boolean(locale?.toLowerCase().startsWith("zh_cn")) || region === "cn";
+  const basePresets = preferCnDaily ? ["everyday", "cn_daily"] : ["everyday"];
 
   switch (purpose) {
     case "everyday":
@@ -115,10 +104,9 @@ export function recommendConfigForPurpose(
           gaming_ready: true,
           dev_toolchain: false,
         },
-        presetIds:
-          region === "cn"
-            ? ["everyday", "gaming", "cn_daily"]
-            : ["everyday", "gaming"],
+        presetIds: preferCnDaily
+          ? ["everyday", "gaming", "cn_daily"]
+          : ["everyday", "gaming"],
         extraCuratedIds: [],
         hardwareDetectedNvidia: hasNvidia,
         hardwareDetectedSecureBoot: hasNvidiaSecureBoot,

@@ -1,7 +1,7 @@
 import type { Dictionary } from "./en.ts";
 
 export const zhCN: Dictionary = {
-  regionLabel: "网络与软件区域",
+  regionLabel: "下载镜像区域",
   regions: {
     global: "全球通用 (Global)",
     cn: "中国大陆优化 (CN)",
@@ -14,9 +14,9 @@ export const zhCN: Dictionary = {
   },
   workbench: {
     sections: {
-      system: "系统与场景",
-      apps: "挑常用软件",
-      account: "账号与联网",
+      system: "系统与本地化",
+      apps: "软件与离线包",
+      account: "账号与网络",
       flash: "核对与制作",
     },
     subtitles: {
@@ -54,17 +54,16 @@ export const zhCN: Dictionary = {
     },
   },
   accountExtras: {
-    sectionTitle: "本机账号、语言与联网",
+    sectionTitle: "本机账号与网络连接",
     sectionSubtitle:
-      "设置新系统的管理员账号、城市时区，并可一键导入 Wi-Fi 方便开机自动装好驱动与软件。",
+      "设置新系统的管理员账号，并可一键导入 Wi-Fi、选择下载镜像源或配置代理。",
     webPrivacyNotice:
-      "网页端用于挑选系统、区域与软件方案；个人用户名、登录密码与 SSH 公钥可在桌面客户端制作启动盘时填写。",
-    derivedSummaryLabel: "系统标识与键盘",
+      "网页端用于挑选系统、输入法、下载镜像区域与软件方案；个人用户名、登录密码与 SSH 公钥可在桌面客户端制作启动盘时填写。",
+    derivedSummaryLabel: "系统标识",
     passwordHint: "新系统登录与 sudo 提权必填（至少 4 位字符）",
-    regionCardTitle: "网络与软件区域、系统语言及时区",
+    regionCardTitle: "下载镜像源与网络路线",
     regionSwitchDesc:
-      "切换区域将同步优选对应镜像源池、默认系统语言与中日韩输入法预设。",
-    regionPrunedNotice: "已随区域切换自动移除仅限原区域提供的软件：",
+      "仅影响下载镜像与软件源，不会改动系统语言、输入法、键盘布局或已选软件。",
     sshKeysLabel: "预置 SSH 登录公钥（可选）",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation（每行一条公钥）",
@@ -1015,7 +1014,7 @@ export const zhCN: Dictionary = {
       webRegionTitle: "你所在的地区",
       webRegionHint: "用于自动匹配更顺手的常用软件（如微信/QQ/WPS）与更快的本地下载源。",
       bazziteCnMirrorHint:
-        "提示：Bazzite 游戏镜像体积约 8 GB（需使用 16 GB 及以上 U 盘）。中国大陆网络可在第 4 步开启 HTTPS GitHub 镜像加速，同时仍强制校验 Ed25519 签名与 SHA-256。",
+        "提示：Bazzite 游戏镜像体积约 8 GB（需使用 16 GB 及以上 U 盘）。中国大陆网络可在页面顶部「环境与下载」开启 HTTPS GitHub 镜像加速，同时仍强制校验 Ed25519 签名与 SHA-256。",
     },
     appsStep: {
       title: "这些常用软件要顺手装好吗？",
@@ -1052,7 +1051,7 @@ export const zhCN: Dictionary = {
       regionMirrorsOff: "仅使用官方源",
       regionLocalImageTag: "已选本地镜像",
       regionGithubMirrorTag: "已开启 GitHub 加速",
-      driveTitle: "4. 选择目标设备",
+      driveTitle: "3. 选择目标设备",
       confirmTitle: "制作前最后核对",
       confirmRowGoal: "制作目标",
       confirmRowSystem: "系统与软件",
@@ -1078,5 +1077,45 @@ export const zhCN: Dictionary = {
       webHandoffSubtitle:
         "复制链接发给电脑、手机扫码带走，或直接在电脑上打开桌面版一键制作——全程不包含任何密码等隐私信息。",
     },
+  },
+  envBar: {
+    ariaLabel: "系统环境与下载镜像",
+    localizationCardTitle: "系统语言、输入法与键盘布局",
+    localizationWebHint:
+      "目标系统语言、时区与键盘布局将在打开桌面客户端时按本机自动识别。",
+    keyboardUsHint: "中国大陆与常见英文键盘默认均为标准美式英语 (US QWERTY)。",
+    timezoneAndVariantTitle: "时区与键盘变体",
+    regionShort: {
+      global: "全球源",
+      cn: "中国镜像",
+      jp: "日本镜像",
+      kr: "韩国镜像",
+    },
+    officialOnlyShort: "仅官方源",
+    imeShort: {
+      none: "无输入法",
+      pinyin: "拼音",
+      mozc: "日语 Mozc",
+      hangul: "韩语 Hangul",
+    },
+    modifiedFromHostBadge: "与本机默认不同",
+    resetToHostBtn: "恢复本机默认",
+    adjustBtn: "调整",
+    jumpLocalizationBtn: "语言与输入",
+    jumpNetworkBtn: "下载源与代理",
+    modalTitle: "系统环境与下载镜像设置",
+    modalSubtitle:
+      "系统语言、输入法、键盘布局与下载镜像区域完全独立，切换测速区域不会篡改你的语言或键盘。",
+    resetAllPrefsBtn: "重置全部偏好…",
+    offlineSummaryOn: "已开启离线软件预打包 (GFLCACHE)",
+    offlineSummaryOff: "未开启离线预打包（首次开机自动联网安装所选软件）",
+    offlineChangeInAppsBtn: "去软件页修改",
+    offlineSidebarOn: "含离线包",
+    guidedImageBarAuto: "自动下载官方校验镜像",
+    guidedImageBarLocal: "已选用本地镜像",
+    guidedImageBarToggle: "改用本地镜像 / GitHub 加速",
+    summaryKeyboardLabel: "键盘布局",
+    summaryRouteLabel: "下载路线",
+    webRegionInlineLabel: "下载镜像",
   },
 };

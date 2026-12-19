@@ -9,7 +9,6 @@ import {
 } from "../lib/recipe";
 import {
   computePresetStatus,
-  isRegionAllowed,
   materializeSoftwareSelection,
   type PresetStatusSummary,
 } from "../lib/softwareModel";
@@ -35,7 +34,8 @@ import { useHardwareStore } from "../stores/hardwareStore";
 import {
   DEFAULT_PROXY,
   PREVIEW_UNSET_PASSWORD_SENTINEL,
-  defaultImeForRegion,
+  defaultImeForLocale,
+  isCjkLocale,
   schedulePreferencesPersistence,
   useIntentStore,
   type ActiveRecipeBanner,
@@ -53,15 +53,20 @@ export { PREVIEW_UNSET_PASSWORD_SENTINEL, type ActiveRecipeBanner };
 /**
  * Pure helper computing the host-default localization & IME patch to apply on startup.
  *
- * Critically checks ONLY `regionTouched` / `localeTouched` (NEVER `distroTouched` or
- * `outputModeTouched`) so clicking Bazzite or Linux To Go before `getHostDefaults()` resolves
- * NEVER leaves a Chinese/Japanese/Korean user silently stuck on `en_US.UTF-8`!
+ * Evaluates each of the 5 environment domains (`region_profile`, `locale`, `ime_preset`,
+ * `timezone`, `keyboard`) independently against its own touched flag (and NEVER checks
+ * `distroTouched` / `outputModeTouched`), so switching mirrors before startup completes
+ * never breaks host locale/IME/keyboard detection, and customizing one field never lets
+ * host detection clobber it on relaunch.
  */
 export function computeHostDefaultsPatch(
   hostRes: HostInfoResponse,
   state: {
     regionTouched: boolean;
     localeTouched: boolean;
+    imeTouched?: boolean;
+    timezoneTouched?: boolean;
+    keyboardTouched?: boolean;
     localization: LocalizationConfig;
     experience: {
       ime_preset: "none" | "pinyin" | "mozc" | "hangul";
@@ -73,19 +78,67 @@ export function computeHostDefaultsPatch(
   ime_preset: "none" | "pinyin" | "mozc" | "hangul";
   cjk_font_tuning: boolean;
 } | null {
-  if (state.regionTouched || state.localeTouched) {
+  const imeTouched = state.imeTouched ?? false;
+  const timezoneTouched = state.timezoneTouched ?? false;
+  const keyboardTouched = state.keyboardTouched ?? false;
+
+  if (
+    state.regionTouched &&
+    state.localeTouched &&
+    imeTouched &&
+    timezoneTouched &&
+    keyboardTouched
+  ) {
     return null;
   }
+
+  const nextLocale = state.localeTouched
+    ? state.localization.locale
+    : hostRes.posix_locale;
+  const nextTimezone = timezoneTouched
+    ? state.localization.timezone
+    : hostRes.timezone;
+  const nextKeyboardLayout = keyboardTouched
+    ? state.localization.keyboard_layout
+    : hostRes.keyboard_layout;
+  const nextKeyboardVariant = keyboardTouched
+    ? state.localization.keyboard_variant
+    : hostRes.keyboard_variant;
+  const nextRegion = state.regionTouched
+    ? state.localization.region_profile
+    : hostRes.region_profile;
+
+  const nextIme = imeTouched
+    ? state.experience.ime_preset
+    : defaultImeForLocale(nextLocale);
+  const nextCjk = imeTouched
+    ? state.experience.cjk_font_tuning || isCjkLocale(nextLocale)
+    : isCjkLocale(nextLocale) || nextIme !== "none";
+
+  const locChanged =
+    nextLocale !== state.localization.locale ||
+    nextTimezone !== state.localization.timezone ||
+    nextKeyboardLayout !== state.localization.keyboard_layout ||
+    nextKeyboardVariant !== state.localization.keyboard_variant ||
+    nextRegion !== state.localization.region_profile;
+  const expChanged =
+    nextIme !== state.experience.ime_preset ||
+    nextCjk !== state.experience.cjk_font_tuning;
+
+  if (!locChanged && !expChanged) {
+    return null;
+  }
+
   return {
     localization: {
-      locale: hostRes.posix_locale,
-      timezone: hostRes.timezone,
-      keyboard_layout: hostRes.keyboard_layout,
-      keyboard_variant: hostRes.keyboard_variant,
-      region_profile: hostRes.region_profile,
+      locale: nextLocale,
+      timezone: nextTimezone,
+      keyboard_layout: nextKeyboardLayout,
+      keyboard_variant: nextKeyboardVariant,
+      region_profile: nextRegion,
     },
-    ime_preset: defaultImeForRegion(hostRes.region_profile),
-    cjk_font_tuning: hostRes.region_profile !== "global",
+    ime_preset: nextIme,
+    cjk_font_tuning: nextCjk,
   };
 }
 
@@ -125,6 +178,11 @@ export function useEnvironment() {
       availableUpdate: s.availableUpdate,
       updateBannerDismissed: s.updateBannerDismissed,
       dismissUpdateBanner: s.dismissUpdateBanner,
+      envModalOpen: s.envModalOpen,
+      envModalFocusDomId: s.envModalFocusDomId,
+      openEnvModal: s.openEnvModal,
+      closeEnvModal: s.closeEnvModal,
+      clearEnvModalFocusDomId: s.clearEnvModalFocusDomId,
     })),
   );
   const activeRecipeBanner = useIntentStore((s) => s.activeRecipeBanner);
@@ -224,8 +282,10 @@ function evaluateCurrentReadinessSnapshot(): {
   if (env.isTauri) {
     return { readiness: rawSummary, outputPath };
   }
+  // Web Recipe Studio only exports `GflRecipe` fields — Desktop-only system fields
+  // (`localization.timezone`, `localization.keyboard_variant`, account, proxy) must NEVER block Web export.
   const webIssues = rawSummary.issues.filter(
-    (iss) => iss.section === "system" || iss.section === "apps",
+    (iss) => iss.field === "experience.dotfiles_repo",
   );
   const webStatus: Record<WorkbenchSection, "ready" | "incomplete" | "error"> = {
     system: "ready",
@@ -314,8 +374,7 @@ export function useIntentConfig() {
       localization: s.localization,
       setLocalization: s.setLocalization,
       switchRegion: s.switchRegion,
-      regionPrunedNotice: s.regionPrunedNotice,
-      dismissRegionPrunedNotice: s.dismissRegionPrunedNotice,
+      resetEnvironmentToHostDefaults: s.resetEnvironmentToHostDefaults,
       wifi: s.wifi,
       setWifi: s.setWifi,
       proxy: s.proxy,
@@ -380,11 +439,8 @@ export function useIntentConfig() {
       : intent.outputPaths[intent.output.mode];
 
   const visiblePresets = useMemo(
-    () =>
-      (catalog?.curated_presets ?? []).filter((p) =>
-        isRegionAllowed(p.regions, intent.localization.region_profile),
-      ),
-    [catalog, intent.localization.region_profile],
+    () => catalog?.curated_presets ?? [],
+    [catalog],
   );
 
   const presetStatuses = useMemo(() => {
@@ -473,8 +529,10 @@ export function useIntentConfig() {
     if (isTauri) {
       return rawSummary;
     }
+    // Web Recipe Studio only exports `GflRecipe` fields — Desktop-only system fields
+    // (`localization.timezone`, `localization.keyboard_variant`, account, proxy) must NEVER block Web export.
     const webIssues = rawSummary.issues.filter(
-      (iss) => iss.section === "system" || iss.section === "apps",
+      (iss) => iss.field === "experience.dotfiles_repo",
     );
     const webStatus: Record<
       WorkbenchSection,
@@ -598,8 +656,7 @@ export function useIntentConfig() {
     localization: intent.localization,
     setLocalization: intent.setLocalization,
     switchRegion: intent.switchRegion,
-    regionPrunedNotice: intent.regionPrunedNotice,
-    dismissRegionPrunedNotice: intent.dismissRegionPrunedNotice,
+    resetEnvironmentToHostDefaults: intent.resetEnvironmentToHostDefaults,
     wifi: intent.wifi,
     setWifi: intent.setWifi,
     proxy: intent.proxy,
@@ -1250,9 +1307,11 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         const patch = computeHostDefaultsPatch(hostRes, intentNow);
         if (patch) {
           const catNow = useEnvStore.getState().catalog;
+          const preferCnStarter =
+            patch.localization.locale.toLowerCase().startsWith("zh_cn") ||
+            patch.localization.region_profile === "cn";
           const cnStarterSw =
-            !intentNow.softwareTouched &&
-            patch.localization.region_profile === "cn"
+            !intentNow.softwareTouched && preferCnStarter
               ? materializeSoftwareSelection(
                   {
                     preset_ids: ["everyday", "cn_daily"],
@@ -1260,7 +1319,7 @@ export function WizardProvider({ children }: { children: ReactNode }) {
                     flatpak_ids: [],
                   },
                   intentNow.experience.gaming_ready,
-                  "cn",
+                  patch.localization.region_profile,
                   catNow,
                 )
               : null;
@@ -1341,23 +1400,13 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         }
       }
 
-      const hostRes = await hostDefaultsPromise;
+      await hostDefaultsPromise;
       if (!active) return;
 
       if (startupRecipe) {
         useEnvStore.getState().setHasStartupRecipeLink(true);
         if (cameFromTauriStartupArg) {
           void gflApi.ackStartupRecipe().catch(() => {});
-        }
-        if (hostRes) {
-          useIntentStore.setState((prev) => ({
-            localization: {
-              ...prev.localization,
-              timezone: hostRes.timezone,
-              keyboard_layout: hostRes.keyboard_layout,
-              keyboard_variant: hostRes.keyboard_variant,
-            },
-          }));
         }
         useIntentStore.getState().applyRecipe(startupRecipe, activeCatalog);
       }

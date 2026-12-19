@@ -18,8 +18,6 @@ import { hasRecipeParamInLocation, validateRecipe } from "../lib/recipe";
 import {
   applyPresetMasterToggle,
   applySingleAppToggle,
-  cleanSoftwareOnRegionSwitch,
-  isRegionAllowed,
   materializeSoftwareSelection,
   type SoftwareAttribution,
 } from "../lib/softwareModel";
@@ -68,35 +66,35 @@ export const DEFAULT_PROXY: ProxyConfig = {
 export const PREVIEW_UNSET_PASSWORD_SENTINEL =
   "$6$rounds=5000$PASSWORD.NOT.SET$" + "0".repeat(86);
 
-export function defaultImeForRegion(region: RegionProfile): ImePreset {
-  switch (region) {
-    case "cn":
-      return "pinyin";
-    case "jp":
-      return "mozc";
-    case "kr":
-      return "hangul";
-    default:
-      return "none";
-  }
+/** Mirrors Rust `gfl_schema::is_cjk_locale` (`zh_*`, `ja_*`, `ko_*`). */
+export function isCjkLocale(posixLocale: string): boolean {
+  const lower = posixLocale.trim().toLowerCase();
+  return (
+    lower.startsWith("zh_") ||
+    lower.startsWith("zh-") ||
+    lower.startsWith("ja_") ||
+    lower.startsWith("ja-") ||
+    lower.startsWith("ko_") ||
+    lower.startsWith("ko-")
+  );
 }
 
-export function defaultLocaleForRegion(
-  region: RegionProfile,
-  hostPosixLocale?: string,
-): string {
-  switch (region) {
-    case "cn":
-      return "zh_CN.UTF-8";
-    case "jp":
-      return "ja_JP.UTF-8";
-    case "kr":
-      return "ko_KR.UTF-8";
-    default:
-      return hostPosixLocale && hostPosixLocale.startsWith("en_")
-        ? hostPosixLocale
-        : "en_US.UTF-8";
+/**
+ * Mirrors Rust `gfl_schema::ImePreset::default_for_locale`:
+ * derives the default input method purely from target system locale, never from download mirrors.
+ */
+export function defaultImeForLocale(posixLocale: string): ImePreset {
+  const lower = posixLocale.trim().toLowerCase();
+  if (lower.startsWith("zh_") || lower.startsWith("zh-")) {
+    return "pinyin";
   }
+  if (lower.startsWith("ja_") || lower.startsWith("ja-")) {
+    return "mozc";
+  }
+  if (lower.startsWith("ko_") || lower.startsWith("ko-")) {
+    return "hangul";
+  }
+  return "none";
 }
 
 export function defaultOutputPathsForDistro(
@@ -217,7 +215,9 @@ export interface IntentState {
 
   localization: LocalizationConfig;
   localeTouched: boolean;
-  regionPrunedNotice: string[];
+  imeTouched: boolean;
+  timezoneTouched: boolean;
+  keyboardTouched: boolean;
 
   wifi: WifiConfig | null;
   proxy: ProxyConfig;
@@ -265,7 +265,7 @@ export interface IntentState {
   setEnableSshServer: (v: boolean) => void;
   setLocalization: (patch: Partial<LocalizationConfig>) => void;
   switchRegion: (region: RegionProfile) => void;
-  dismissRegionPrunedNotice: () => void;
+  resetEnvironmentToHostDefaults: () => void;
   setWifi: (w: WifiConfig | null) => void;
   setProxy: (patch: Partial<ProxyConfig>) => void;
   setUseMirrors: (v: boolean) => void;
@@ -316,7 +316,7 @@ export interface IntentState {
 export const useIntentStore = create<IntentState>((set, get) => ({
   section: "system",
   pendingFocusDomId: null,
-  regionTouched: Boolean(INITIAL_SAVED?.localization),
+  regionTouched: INITIAL_SAVED?.regionTouched ?? false,
   distroTouched: Boolean(INITIAL_SAVED?.distroId),
   outputModeTouched: false,
 
@@ -342,8 +342,10 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     keyboard_variant: null,
     region_profile: "global",
   },
-  localeTouched: Boolean(INITIAL_SAVED?.localization),
-  regionPrunedNotice: [],
+  localeTouched: INITIAL_SAVED?.localeTouched ?? false,
+  imeTouched: INITIAL_SAVED?.imeTouched ?? false,
+  timezoneTouched: INITIAL_SAVED?.timezoneTouched ?? false,
+  keyboardTouched: INITIAL_SAVED?.keyboardTouched ?? false,
 
   wifi: null,
   proxy: INITIAL_SAVED?.proxy ?? DEFAULT_PROXY,
@@ -480,6 +482,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     const rec = recommendConfigForPurpose(purpose, {
       region: prev.localization.region_profile,
+      locale: prev.localization.locale,
       hostPreflight: env.hostPreflight,
       catalog: env.catalog,
       currentDistroId: prev.distroId,
@@ -641,9 +644,33 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       delete nextErrors["localization.keyboard_variant"];
     }
     const nextLoc = { ...prev.localization, ...patch };
+    const localeChanged =
+      patch.locale !== undefined && patch.locale !== prev.localization.locale;
+    let nextExperience = prev.experience;
+    if (localeChanged && !prev.imeTouched) {
+      const derivedIme = defaultImeForLocale(nextLoc.locale);
+      nextExperience = {
+        ...prev.experience,
+        ime_preset: derivedIme,
+        cjk_font_tuning: isCjkLocale(nextLoc.locale) || derivedIme !== "none",
+      };
+    } else if (localeChanged && isCjkLocale(nextLoc.locale)) {
+      nextExperience = {
+        ...prev.experience,
+        cjk_font_tuning: true,
+      };
+    }
     set({
       localization: nextLoc,
+      experience: nextExperience,
       localeTouched: patch.locale !== undefined ? true : prev.localeTouched,
+      timezoneTouched:
+        patch.timezone !== undefined ? true : prev.timezoneTouched,
+      keyboardTouched:
+        patch.keyboard_layout !== undefined ||
+        patch.keyboard_variant !== undefined
+          ? true
+          : prev.keyboardTouched,
       regionTouched:
         patch.region_profile !== undefined ? true : prev.regionTouched,
       backendErrors: nextErrors,
@@ -670,50 +697,70 @@ export const useIntentStore = create<IntentState>((set, get) => ({
   switchRegion: (region) => {
     if (isAnyBusy()) return;
     const prev = get();
-    const { catalog, hostInfo } = useEnvStore.getState();
-
-    useHardwareStore.getState().clearMirrorsAndSpeedtest();
-
-    const cleaned = cleanSoftwareOnRegionSwitch({
-      software: prev.software,
-      attribution: prev.softwareAttribution,
-      nextRegion: region,
-      catalog,
-    });
-
+    // Download mirror region is strictly decoupled from system language, IME, keyboard, and software!
     set({
       regionTouched: true,
       localization: {
         ...prev.localization,
         region_profile: region,
-        locale: prev.localeTouched
-          ? prev.localization.locale
-          : defaultLocaleForRegion(region, hostInfo?.posix_locale),
+      },
+    });
+    if (prev.useMirrors) {
+      useHardwareStore.getState().clearMirrorsAndSpeedtest();
+      void useHardwareStore
+        .getState()
+        .runSpeedtestFor(
+          prev.distroId,
+          region,
+          prev.localization.timezone,
+          prev.proxy,
+          true,
+        );
+    }
+  },
+
+  resetEnvironmentToHostDefaults: () => {
+    if (isAnyBusy()) return;
+    const prev = get();
+    const { hostInfo } = useEnvStore.getState();
+    if (!hostInfo) return;
+    const nextLocale = hostInfo.posix_locale;
+    const nextRegion = hostInfo.region_profile;
+    const nextTz = hostInfo.timezone;
+    const nextIme = defaultImeForLocale(nextLocale);
+    const nextCjk = isCjkLocale(nextLocale) || nextIme !== "none";
+    const nextErrors = { ...prev.backendErrors };
+    delete nextErrors["localization.timezone"];
+    delete nextErrors["localization.keyboard_variant"];
+
+    set({
+      localization: {
+        locale: nextLocale,
+        timezone: nextTz,
+        keyboard_layout: hostInfo.keyboard_layout,
+        keyboard_variant: hostInfo.keyboard_variant,
+        region_profile: nextRegion,
       },
       experience: {
         ...prev.experience,
-        ime_preset: defaultImeForRegion(region),
-        cjk_font_tuning: region !== "global",
+        ime_preset: nextIme,
+        cjk_font_tuning: nextCjk,
       },
-      software: cleaned.software,
-      softwareAttribution: cleaned.attribution,
-      regionPrunedNotice: cleaned.removedAppIds.map((id) =>
-        resolveAppDisplayName(id),
-      ),
+      regionTouched: false,
+      localeTouched: false,
+      imeTouched: false,
+      timezoneTouched: false,
+      keyboardTouched: false,
+      backendErrors: nextErrors,
     });
 
-    void useHardwareStore
-      .getState()
-      .runSpeedtestFor(
-        prev.distroId,
-        region,
-        prev.localization.timezone,
-        prev.proxy,
-        prev.useMirrors,
-      );
+    if (prev.useMirrors) {
+      useHardwareStore.getState().clearMirrorsAndSpeedtest();
+      void useHardwareStore
+        .getState()
+        .runSpeedtestFor(prev.distroId, nextRegion, nextTz, prev.proxy, true);
+    }
   },
-
-  dismissRegionPrunedNotice: () => set({ regionPrunedNotice: [] }),
 
   setWifi: (wifi) => {
     if (isAnyBusy()) return;
@@ -775,8 +822,17 @@ export const useIntentStore = create<IntentState>((set, get) => ({
         nextAllowPending = false;
       }
     }
+    const nextExp: ExperienceConfig = { ...prev.experience, ...patch };
+    if (
+      patch.ime_preset !== undefined &&
+      patch.cjk_font_tuning === undefined &&
+      (patch.ime_preset !== "none" || isCjkLocale(prev.localization.locale))
+    ) {
+      nextExp.cjk_font_tuning = true;
+    }
     set({
-      experience: { ...prev.experience, ...patch },
+      experience: nextExp,
+      imeTouched: patch.ime_preset !== undefined ? true : prev.imeTouched,
       gamingReadyTouchedManually:
         patch.gaming_ready !== undefined
           ? true
@@ -821,9 +877,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     if (isAnyBusy()) return;
     const prev = get();
     const catalog = useEnvStore.getState().catalog;
-    const visiblePresets = (catalog?.curated_presets ?? []).filter((p) =>
-      isRegionAllowed(p.regions, prev.localization.region_profile),
-    );
+    const visiblePresets = catalog?.curated_presets ?? [];
     const preset = visiblePresets.find((p) => p.id === presetId);
     if (!preset) return;
 
@@ -1044,7 +1098,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
   applyRecipe: (recipe, catalogOverride) => {
     if (isAnyBusy()) return;
     const prev = get();
-    const { catalog: storeCatalog, hostInfo, isTauri } = useEnvStore.getState();
+    const { catalog: storeCatalog, isTauri } = useEnvStore.getState();
     const activeCatalog = catalogOverride ?? storeCatalog;
     const distroChanged = recipe.distro_id !== prev.distroId;
 
@@ -1060,7 +1114,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     const materialized = materializeSoftwareSelection(
       recipe.software,
       recipe.experience.gaming_ready,
-      recipe.region_profile,
+      prev.localization.region_profile,
       activeCatalog,
     );
 
@@ -1074,9 +1128,11 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     useEnvStore.getState().setGuidedPurpose(null);
 
+    // Preserve the recipient's local download mirror region (`region_profile`) and system locale
+    // so importing a recipe created elsewhere never hijacks mirrors, language, or keyboard.
     set({
       distroTouched: true,
-      regionTouched: true,
+      imeTouched: true,
       distroId: recipe.distro_id,
       includeLiveEntry: recipe.include_live_entry,
       // Security invariant: imported recipes ALWAYS enforce Safe Mode.
@@ -1092,13 +1148,6 @@ export const useIntentStore = create<IntentState>((set, get) => ({
           ? prev.outputPaths.ventoy_bundle
           : defaults.ventoy_bundle,
       },
-      localization: {
-        ...prev.localization,
-        region_profile: recipe.region_profile,
-        locale: prev.localeTouched
-          ? prev.localization.locale
-          : defaultLocaleForRegion(recipe.region_profile, hostInfo?.posix_locale),
-      },
       pendingRecipeDotfilesRepo: extDotfiles,
       allowPendingRecipeDotfiles: false,
       experience: safeExp,
@@ -1107,7 +1156,6 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       softwareAttribution: materialized.attribution,
       softwareTouched: true,
       preservedAppsNotice: [],
-      regionPrunedNotice: [],
       activeRecipeBanner: buildRecipeBanner(
         recipe,
         materialized.software,
@@ -1125,7 +1173,7 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       .getState()
       .runSpeedtestFor(
         recipe.distro_id,
-        recipe.region_profile,
+        prev.localization.region_profile,
         prev.localization.timezone,
         prev.proxy,
         prev.useMirrors,
@@ -1282,11 +1330,14 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     });
     useEnvStore.setState({ guidedStep: 0, guidedPurpose: null });
     const nextRegion = hostInfo?.region_profile ?? "global";
+    const nextLocale = hostInfo?.posix_locale ?? "en_US.UTF-8";
     const nextTz = hostInfo?.timezone ?? "America/Los_Angeles";
+    const nextIme = defaultImeForLocale(nextLocale);
+    const preferCnDaily =
+      nextLocale.toLowerCase().startsWith("zh_cn") || nextRegion === "cn";
     const freshSw = materializeSoftwareSelection(
       {
-        preset_ids:
-          nextRegion === "cn" ? ["everyday", "cn_daily"] : ["everyday"],
+        preset_ids: preferCnDaily ? ["everyday", "cn_daily"] : ["everyday"],
         curated_ids: [],
         flatpak_ids: [],
       },
@@ -1301,6 +1352,8 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     set((prev) => ({
       distroId: "ubuntu-26.04-lts-desktop",
+      distroTouched: false,
+      outputModeTouched: false,
       safetyMode: "interactive_storage",
       includeLiveEntry: true,
       output: { ...prev.output, bundle_offline_packages: false },
@@ -1317,20 +1370,24 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       sshKeysInput: "",
       enableSshServer: false,
       localization: {
-        locale: hostInfo?.posix_locale ?? "en_US.UTF-8",
+        locale: nextLocale,
         timezone: nextTz,
         keyboard_layout: hostInfo?.keyboard_layout ?? "us",
         keyboard_variant: hostInfo?.keyboard_variant ?? null,
         region_profile: nextRegion,
       },
+      regionTouched: false,
       localeTouched: false,
+      imeTouched: false,
+      timezoneTouched: false,
+      keyboardTouched: false,
       wifi: null,
       proxy: DEFAULT_PROXY,
       useMirrors: true,
       githubMirror: null,
       experience: {
-        ime_preset: defaultImeForRegion(nextRegion),
-        cjk_font_tuning: nextRegion !== "global",
+        ime_preset: nextIme,
+        cjk_font_tuning: isCjkLocale(nextLocale) || nextIme !== "none",
         auto_gpu_driver: true,
         multimedia_codecs: true,
         gaming_ready: freshSw.gamingReady,
@@ -1344,7 +1401,6 @@ export const useIntentStore = create<IntentState>((set, get) => ({
       softwareTouched: false,
       activeRecipeBanner: null,
       preservedAppsNotice: [],
-      regionPrunedNotice: [],
       touchedFields: {},
       submitAttempted: false,
       backendErrors: {},
@@ -1390,6 +1446,11 @@ export function schedulePreferencesPersistence(): void {
       hostnameTouched: s.hostnameTouched,
       preferredAutoLogin: s.preferredAutoLogin,
       localization: s.localization,
+      regionTouched: s.regionTouched,
+      localeTouched: s.localeTouched,
+      imeTouched: s.imeTouched,
+      timezoneTouched: s.timezoneTouched,
+      keyboardTouched: s.keyboardTouched,
       experience: s.experience,
       software: s.software,
       proxy: s.proxy,

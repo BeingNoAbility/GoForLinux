@@ -48,7 +48,7 @@ export function Disclosure({
         aria-expanded={isOpen}
         aria-controls={contentId}
         onClick={toggle}
-        className="gfl-touch-target w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left rounded-xl hover:bg-surface-hover-soft transition cursor-pointer select-none"
+        className="gfl-touch-target w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-left rounded-xl enabled:hover:bg-surface-hover-soft transition cursor-pointer select-none disabled:cursor-not-allowed"
       >
         <div className="min-w-0 flex items-center gap-2">
           {isOpen ? (

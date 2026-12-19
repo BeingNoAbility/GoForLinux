@@ -20,6 +20,7 @@ import {
 } from "../../state/wizardStore";
 import { RecipeModal } from "../RecipeModal";
 import { AppUpdateBanner } from "../shared/AppUpdateBanner";
+import { EnvironmentBar } from "../shared/EnvironmentBar";
 import { ToolsModal } from "../ToolsModal";
 import { Button } from "../ui/Button";
 import { announceStatus } from "../ui/LiveRegion";
@@ -44,12 +45,24 @@ const GuidedWebHandoffStep = lazy(() =>
 
 const UI_LANG_ORDER: UiLang[] = ["en", "zh-CN", "ja-JP", "ko-KR"];
 
+/** Environment & download controls hosted inside the Guided `EnvironmentBar` modal. */
+const ENV_MODAL_FOCUS_IDS = new Set([
+  "gfl-input-locale",
+  "gfl-select-ime",
+  "gfl-input-keyboard-layout",
+  "gfl-input-timezone",
+  "gfl-input-keyboard-variant",
+  "gfl-select-region",
+  "gfl-input-github-mirror",
+  "gfl-input-proxy-http",
+  "gfl-input-proxy-https",
+  "gfl-input-no-proxy",
+]);
+
 /** Validation targets that exist only in Expert Workbench (not exposed in simplified Guided steps). */
 const EXPERT_ONLY_FOCUS_IDS = new Set([
   "gfl-input-dotfiles-repo",
   "gfl-input-ssh-keys",
-  "gfl-input-keyboard-variant",
-  "gfl-input-no-proxy",
 ]);
 
 export function GuidedShell() {
@@ -60,6 +73,7 @@ export function GuidedShell() {
     setUiMode,
     guidedStep,
     setGuidedStep,
+    openEnvModal,
     t,
   } = useEnvironment();
   const {
@@ -83,10 +97,17 @@ export function GuidedShell() {
   const effectiveStep = Math.max(0, Math.min(maxStep, guidedStep));
 
   // Sync guided step when jumpToField targets a field on a specific section.
-  // If the failing field is Expert-only (e.g. SSH keys, dotfiles repo, keyboard variant),
-  // seamlessly switch to Expert Workbench with pendingFocusDomId preserved so the user is never stranded.
+  // 1. Environment/network fields open the in-place `EnvironmentBar` modal without kicking the user
+  //    back to an earlier step.
+  // 2. Expert-only fields (SSH keys, dotfiles repo) seamlessly switch to Expert Workbench with
+  //    `pendingFocusDomId` preserved so the user is never stranded.
   useEffect(() => {
     if (!pendingFocusDomId) return;
+    if (ENV_MODAL_FOCUS_IDS.has(pendingFocusDomId)) {
+      openEnvModal(pendingFocusDomId);
+      clearPendingFocus();
+      return;
+    }
     if (EXPERT_ONLY_FOCUS_IDS.has(pendingFocusDomId)) {
       setUiMode("expert");
       return;
@@ -138,6 +159,7 @@ export function GuidedShell() {
     clearPendingFocus,
     effectiveStep,
     isTauri,
+    openEnvModal,
     pendingFocusDomId,
     section,
     setGuidedStep,
@@ -426,9 +448,10 @@ export function GuidedShell() {
       {/* Focused Single-Question Card Stage */}
       <main
         ref={mainRef}
-        className="flex-1 overflow-y-auto px-4 sm:px-6 py-6 sm:py-8"
+        className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 sm:py-7"
       >
-        <div className="@container max-w-3xl mx-auto w-full">
+        <div className="@container max-w-3xl mx-auto w-full space-y-5">
+          {!hideFooterNav && <EnvironmentBar mode="guided" />}
           {renderStepContent()}
         </div>
       </main>

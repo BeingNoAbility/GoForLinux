@@ -323,6 +323,12 @@ pub struct SummaryRefEntry {
     /// Required runtime ref from `[Application]`/`[Runtime]` `runtime=...` in `xa.data`/`xa.cache`
     /// (e.g. `org.kde.Platform/x86_64/6.8`), normalized without `runtime/` prefix.
     pub required_runtime: Option<String>,
+    /// Host ref from `[ExtensionOf] ref=...` (e.g. `app/org.fcitx.Fcitx5/x86_64/stable`),
+    /// validated as a 4-segment OSTree ref.
+    pub extension_of_ref: Option<String>,
+    /// Host runtime ref from `[ExtensionOf] runtime=...` (e.g. `org.kde.Platform/x86_64/6.11`),
+    /// normalized without `runtime/` prefix (matching `required_runtime`).
+    pub extension_of_runtime: Option<String>,
     /// Raw INI metadata from `xa.data` / `xa.cache` (`(tts)`).
     pub flatpak_metadata_ini: Option<String>,
     /// True when the Flatpak requires online vendor payload download (`[Extra Data]` / `eds`)
@@ -395,6 +401,8 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
         let rmeta = parse_asv(info[2])?;
         let mut flatpak_metadata_ini = None;
         let mut required_runtime = None;
+        let mut extension_of_ref = None;
+        let mut extension_of_runtime = None;
         let mut has_extra_data = rmeta.contains_key("eds");
 
         if let Some(&(xa_bytes, xa_ty)) = rmeta.get("xa.data")
@@ -406,10 +414,12 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
             && let Ok(ini_str) = decode_str(xa_fields[2])
         {
             required_runtime = extract_ini_runtime(ini_str)?;
+            (extension_of_ref, extension_of_runtime) = extract_ini_extension_of(ini_str)?;
             has_extra_data |= ini_has_extra_data(ini_str);
             flatpak_metadata_ini = Some(ini_str.to_string());
         } else if let Some(ini_str) = xa_cache.get(&ref_name) {
             required_runtime = extract_ini_runtime(ini_str)?;
+            (extension_of_ref, extension_of_runtime) = extract_ini_extension_of(ini_str)?;
             has_extra_data |= ini_has_extra_data(ini_str);
             flatpak_metadata_ini = Some(ini_str.clone());
         }
@@ -421,6 +431,8 @@ pub fn parse_arch_summary(buf: &[u8]) -> Result<BTreeMap<String, SummaryRefEntry
                 commit_sha256,
                 commit_bytes,
                 required_runtime,
+                extension_of_ref,
+                extension_of_runtime,
                 flatpak_metadata_ini,
                 has_extra_data,
             },
@@ -456,6 +468,65 @@ fn extract_ini_runtime(ini: &str) -> Result<Option<String>, String> {
         }
     }
     Ok(None)
+}
+
+/// Extract `[ExtensionOf] ref=...` and `[ExtensionOf] runtime=...` from `xa.data`/`xa.cache` INI.
+///
+/// Flathub `[ExtensionOf]` uses asymmetric prefixes in the wild:
+/// - `ref = app/org.fcitx.Fcitx5/x86_64/stable` (4-segment ref with `app/` or `runtime/` prefix)
+/// - `runtime = org.kde.Platform/x86_64/6.11` (3-segment ref without `runtime/` prefix)
+///
+/// Blast-radius control across the full ~19k-ref summary: fail closed immediately on hostile
+/// traversal/control-char payloads (`is_hostile_ref_name`), while safely ignoring benign
+/// non-4-segment third-party values so an unrelated upstream package cannot break every build.
+fn extract_ini_extension_of(ini: &str) -> Result<(Option<String>, Option<String>), String> {
+    let mut in_ext_of = false;
+    let mut ext_ref: Option<String> = None;
+    let mut ext_runtime: Option<String> = None;
+    for raw_line in ini.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_ext_of = line == "[ExtensionOf]";
+            continue;
+        }
+        if !in_ext_of {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let clean = val.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        match key {
+            "ref" => {
+                if is_hostile_ref_name(clean) {
+                    return Err(format!(
+                        "unsafe OSTree ExtensionOf ref `{clean}` in xa.data metadata"
+                    ));
+                }
+                if is_safe_ostree_ref(clean) {
+                    ext_ref = Some(clean.to_string());
+                }
+            }
+            "runtime" => {
+                let short = clean.strip_prefix("runtime/").unwrap_or(clean);
+                if is_hostile_ref_name(clean) || is_hostile_ref_name(short) {
+                    return Err(format!(
+                        "unsafe OSTree ExtensionOf runtime `{clean}` in xa.data metadata"
+                    ));
+                }
+                let full_ref = format!("runtime/{short}");
+                if is_safe_ostree_ref(&full_ref) {
+                    ext_runtime = Some(short.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((ext_ref, ext_runtime))
 }
 
 /// Encode a 32-byte OSTree SHA-256 digest into OSTree's modified Base64 delta directory key
@@ -877,6 +948,47 @@ mod tests {
         assert!(!vlc.has_extra_data);
         let chrome = &parsed["app/com.google.Chrome/x86_64/stable"];
         assert!(chrome.has_extra_data);
+    }
+
+    #[test]
+    fn parse_arch_summary_extracts_asymmetric_extension_of_and_isolates_blast_radius() {
+        let buf = build_synthetic_arch_summary(&[
+            (
+                "runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/x86_64/stable",
+                [0x61; 32],
+                Some(
+                    "[Runtime]\nname=org.fcitx.Fcitx5.Addon.ChineseAddons\n\
+                     [ExtensionOf]\nref = app/org.fcitx.Fcitx5/x86_64/stable\n\
+                     runtime = org.kde.Platform/x86_64/6.11\n",
+                ),
+            ),
+            (
+                "runtime/org.example.LegacyAddon/x86_64/stable",
+                [0x62; 32],
+                Some("[ExtensionOf]\nref=legacy-non-4-seg\nruntime=also-short\n"),
+            ),
+        ]);
+        let parsed = parse_arch_summary(&buf).unwrap();
+        let addon = &parsed["runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/x86_64/stable"];
+        assert_eq!(
+            addon.extension_of_ref.as_deref(),
+            Some("app/org.fcitx.Fcitx5/x86_64/stable")
+        );
+        assert_eq!(
+            addon.extension_of_runtime.as_deref(),
+            Some("org.kde.Platform/x86_64/6.11")
+        );
+        let legacy = &parsed["runtime/org.example.LegacyAddon/x86_64/stable"];
+        assert_eq!(legacy.extension_of_ref, None);
+        assert_eq!(legacy.extension_of_runtime, None);
+
+        let hostile_buf = build_synthetic_arch_summary(&[(
+            "runtime/org.evil.Addon/x86_64/stable",
+            [0x63; 32],
+            Some("[ExtensionOf]\nref=app/org.evil/x86_64/../../../etc/passwd\n"),
+        )]);
+        let err = parse_arch_summary(&hostile_buf).unwrap_err();
+        assert!(err.contains("unsafe"), "{err}");
     }
 
     #[test]

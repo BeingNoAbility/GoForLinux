@@ -1,12 +1,5 @@
 import { useEffect, useState } from "react";
-import {
-  Check,
-  HardDriveDownload,
-  Loader2,
-  Search,
-  Trash2,
-  X,
-} from "lucide-react";
+import { Check, Loader2, Search, Trash2, X } from "lucide-react";
 import type { UnifiedAppCategory } from "../../data/presetFlatpakSeeds";
 import {
   UNIFIED_APP_CATEGORIES,
@@ -17,6 +10,7 @@ import {
   useEnvironment,
   useIntentConfig,
 } from "../../state/wizardStore";
+import { OfflineBundleToggleCard } from "../shared/OfflineBundleToggleCard";
 import { Button } from "../ui/Button";
 import { TextInput } from "../ui/Field";
 import { Tabs } from "../ui/Tabs";
@@ -68,7 +62,7 @@ function GuidedAppIcon({
 }
 
 export function GuidedAppsStep() {
-  const { isTauri, t } = useEnvironment();
+  const { t } = useEnvironment();
   const {
     isBusy,
     software,
@@ -76,8 +70,6 @@ export function GuidedAppsStep() {
     toggleCuratedApp,
     toggleFlatpakApp,
     clearAllSelectedApps,
-    output,
-    setOutput,
   } = useIntentConfig();
   const {
     flathubQuery,
@@ -286,51 +278,7 @@ export function GuidedAppsStep() {
       </section>
 
       {/* Desktop-Only Friendly Offline App Pre-Bundling Card */}
-      {isTauri && output.mode !== "vm_seed" && (
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={Boolean(output.bundle_offline_packages)}
-          onClick={() =>
-            setOutput({
-              bundle_offline_packages: !Boolean(output.bundle_offline_packages),
-            })
-          }
-          className={`gfl-touch-target w-full text-left rounded-2xl p-4 border-2 shadow-card flex items-start gap-3.5 transition cursor-pointer select-none ${
-            output.bundle_offline_packages
-              ? "bg-accent-soft border-accent-solid"
-              : "bg-surface-2 hover:bg-surface-hover-soft border-border-subtle"
-          }`}
-        >
-          <div
-            className={`w-10 h-10 rounded-xl flex items-center justify-center border shrink-0 transition ${
-              output.bundle_offline_packages
-                ? "bg-accent-solid border-accent-solid text-accent-on"
-                : "bg-surface-well border-border-subtle text-accent-fg"
-            }`}
-          >
-            <HardDriveDownload className="w-5 h-5" aria-hidden="true" />
-          </div>
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="text-sm font-bold text-fg-primary leading-snug">
-              {t.guided.appsStep.offlineTitle}
-            </div>
-            <p className="text-xs text-fg-secondary leading-relaxed">
-              {t.guided.appsStep.offlineDesc}
-            </p>
-          </div>
-          <span
-            aria-hidden="true"
-            className={`mt-1 w-5 h-5 rounded-md flex items-center justify-center border shrink-0 transition ${
-              output.bundle_offline_packages
-                ? "bg-accent-solid border-accent-solid text-accent-on"
-                : "bg-surface-well border-border-control text-transparent"
-            }`}
-          >
-            <Check className="w-3 h-3 stroke-[3]" />
-          </span>
-        </button>
-      )}
+      <OfflineBundleToggleCard variant="guided" />
     </fieldset>
   );
 }

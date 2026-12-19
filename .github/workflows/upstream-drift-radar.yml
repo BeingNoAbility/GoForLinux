@@ -7,6 +7,8 @@ on:
   pull_request:
     paths:
       - "catalog/**"
+      - "crates/gfl-download/**"
+      - "crates/gfl-engine/**"
       - "scripts/verify-upstream-contracts.py"
       - "tests/e2e-docker/run-agent-tests.sh"
   workflow_dispatch:
@@ -21,7 +23,7 @@ concurrency:
 
 jobs:
   drift-radar:
-    name: Probe Upstream ISOs, OCI Digests, Flathub IME & Fedora Deep Desktop ABI
+    name: Probe Upstream ISOs, Flathub OSTree Deltas, OCI Digests & Fedora Deep Desktop ABI
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -44,7 +46,7 @@ jobs:
           cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
           cargo build --locked --release -p gfl-cli
 
-      - name: Run upstream drift checks (Catalog live, L0 generated, L0 OCI + Flathub, Ventoy release, L1 --deep-desktop)
+      - name: Run upstream drift checks (Catalog + Flathub OSTree live, L0 generated, L0 OCI, Ventoy release, L1 --deep-desktop)
         id: radar
         continue-on-error: true
         run: |
@@ -84,11 +86,11 @@ jobs:
             fi
           }
 
-          run_probe "Live Catalog & ISO Checksums" \
+          run_probe "Live Catalog, ISO Checksums & Flathub OSTree Static Deltas" \
             ./target/release/gfl verify-catalog --catalog catalog/catalog.v1.json --live
           run_probe "L0 Generated Contracts" \
             python3 scripts/verify-upstream-contracts.py --json-out "${RUNNER_TEMP}/l0-generated.json" generated --gfl ./target/release/gfl
-          run_probe "L0 Live OCI Manifests & Flathub Fcitx5 API" \
+          run_probe "L0 Live OCI Manifests" \
             python3 scripts/verify-upstream-contracts.py --json-out "${RUNNER_TEMP}/l0-oci.json" oci
           run_probe "L1 Target-Matched Containers + Fedora Deep Desktop ABI (--deep-desktop)" \
             ./tests/e2e-docker/run-agent-tests.sh --deep-desktop

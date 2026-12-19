@@ -1,9 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use gfl_schema::{TargetPlanMeta, TargetPlanSecrets};
+use serde::Deserialize;
 
 use super::apps::setup_flatpak_base;
 use super::ime::effective_flatpak_ids;
@@ -43,8 +45,35 @@ fn ensure_flathub_flatpakrepo(paths: &AgentPaths) -> PathBuf {
     p
 }
 
-fn installed_freedesktop_branches() -> BTreeSet<String> {
+pub(super) fn parse_freedesktop_branches_from_list(stdout: &str) -> BTreeSet<String> {
     let mut set = BTreeSet::new();
+    for line in stdout.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(app) = cols.next() else {
+            continue;
+        };
+        let Some(br) = cols.next() else {
+            continue;
+        };
+        if br.is_empty() {
+            continue;
+        }
+        if app == "org.freedesktop.Platform" {
+            set.insert(br.to_string());
+        } else if app == "org.freedesktop.Platform.GL.default" {
+            let normalized = br
+                .strip_suffix("-extra")
+                .or_else(|| br.strip_suffix("extra"))
+                .unwrap_or(br);
+            if !normalized.is_empty() {
+                set.insert(normalized.to_string());
+            }
+        }
+    }
+    set
+}
+
+fn installed_freedesktop_branches() -> BTreeSet<String> {
     if let Ok(out) = Command::new("flatpak")
         .args([
             "list",
@@ -55,17 +84,163 @@ fn installed_freedesktop_branches() -> BTreeSet<String> {
         .output()
         && out.status.success()
     {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let mut cols = line.split_whitespace();
-            if cols.next() == Some("org.freedesktop.Platform")
-                && let Some(br) = cols.next()
-                && !br.is_empty()
-            {
-                set.insert(br.to_string());
+        return parse_freedesktop_branches_from_list(&String::from_utf8_lossy(&out.stdout));
+    }
+    BTreeSet::new()
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OfflineCacheManifestSubset {
+    #[serde(default)]
+    ostree_refs: Vec<String>,
+    #[serde(default)]
+    online_only_apps: Vec<String>,
+}
+
+fn collect_staged_refs_from_heads(repo_dir: &Path) -> Vec<String> {
+    let heads_dir = repo_dir.join("refs").join("heads");
+    let mut out = Vec::new();
+    for kind in ["app", "runtime"] {
+        let kind_dir = heads_dir.join(kind);
+        let Ok(ids) = fs::read_dir(&kind_dir) else {
+            continue;
+        };
+        for id_ent in ids.flatten() {
+            if !id_ent.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let id_name = id_ent.file_name().to_string_lossy().into_owned();
+            let Ok(arches) = fs::read_dir(id_ent.path()) else {
+                continue;
+            };
+            for arch_ent in arches.flatten() {
+                if !arch_ent.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let arch_name = arch_ent.file_name().to_string_lossy().into_owned();
+                let Ok(branches) = fs::read_dir(arch_ent.path()) else {
+                    continue;
+                };
+                for br_ent in branches.flatten() {
+                    if !br_ent.file_type().is_ok_and(|t| t.is_file()) {
+                        continue;
+                    }
+                    let br_name = br_ent.file_name().to_string_lossy().into_owned();
+                    out.push(format!("{kind}/{id_name}/{arch_name}/{br_name}"));
+                }
             }
         }
     }
-    set
+    out.sort();
+    out
+}
+
+pub(super) fn load_staged_flatpak_manifest(
+    cache_dir: &Path,
+    repo_dir: &Path,
+) -> (Vec<String>, BTreeSet<String>) {
+    let manifest_path = cache_dir.join("gfl-cache-manifest.json");
+    let parsed = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<OfflineCacheManifestSubset>(&raw).ok())
+        .unwrap_or_default();
+    let ostree_refs = if parsed.ostree_refs.is_empty() {
+        collect_staged_refs_from_heads(repo_dir)
+    } else {
+        parsed.ostree_refs
+    };
+    let online_only: BTreeSet<String> = parsed.online_only_apps.into_iter().collect();
+    (ostree_refs, online_only)
+}
+
+fn ostree_ref_id(full_ref: &str) -> Option<&str> {
+    let mut parts = full_ref.split('/');
+    let _kind = parts.next()?;
+    let id = parts.next()?;
+    let _arch = parts.next()?;
+    let _branch = parts.next()?;
+    if parts.next().is_some() || id.is_empty() {
+        return None;
+    }
+    Some(id)
+}
+
+fn is_runtime_extension_id(id: &str) -> bool {
+    id.contains(".GL.")
+        || id.contains(".VulkanLayer.")
+        || id.contains(".Addon.")
+        || id.contains(".Locale")
+        || id.contains(".VAAPI.")
+        || id.contains(".ffmpeg")
+        || id.contains(".openh264")
+}
+
+/// Plan the deterministic offline `--no-related` Flatpak install sequence:
+/// 1. Staged base platform runtimes (`org.kde.Platform`, `org.gnome.Platform`, `org.freedesktop.Platform`)
+/// 2. Staged non-requested runtime extensions (`GL.default`, `VulkanLayer.MangoHud`, etc.)
+/// 3. Requested `app/` targets from `ids` (excluding `online_only_apps`)
+/// 4. Requested `runtime/` targets from `ids` (e.g. `org.fcitx.Fcitx5.Addon.*`, excluding `online_only_apps`)
+pub(super) fn plan_offline_sideload_targets(
+    ids: &[String],
+    staged_refs: &[String],
+    online_only: &BTreeSet<String>,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let requested_set: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut staged_by_id: BTreeMap<&str, &str> = BTreeMap::new();
+    for r in staged_refs {
+        if let Some(id) = ostree_ref_id(r) {
+            staged_by_id.entry(id).or_insert(r.as_str());
+        }
+    }
+
+    let mut base_platforms = Vec::new();
+    let mut runtime_extensions = Vec::new();
+    let mut dep_app_targets: Vec<(String, String)> = Vec::new();
+    for r in staged_refs {
+        let Some(id) = ostree_ref_id(r) else {
+            continue;
+        };
+        if requested_set.contains(id) {
+            continue;
+        }
+        if r.starts_with("app/") {
+            if !online_only.contains(id) && !dep_app_targets.iter().any(|(k, _)| k == id) {
+                dep_app_targets.push((id.to_string(), r.clone()));
+            }
+            continue;
+        }
+        if !r.starts_with("runtime/") {
+            continue;
+        }
+        if is_runtime_extension_id(id) {
+            if !runtime_extensions.contains(r) {
+                runtime_extensions.push(r.clone());
+            }
+        } else if !base_platforms.contains(r) {
+            base_platforms.push(r.clone());
+        }
+    }
+    let mut pre_runtime_refs = base_platforms;
+    pre_runtime_refs.extend(runtime_extensions);
+
+    let mut app_targets: Vec<(String, String)> = dep_app_targets;
+    let mut addon_targets: Vec<(String, String)> = Vec::new();
+    for id in ids {
+        if online_only.contains(id) {
+            continue;
+        }
+        let install_ref = staged_by_id
+            .get(id.as_str())
+            .map(|r| (*r).to_string())
+            .unwrap_or_else(|| id.clone());
+        if install_ref.starts_with("runtime/") {
+            addon_targets.push((id.clone(), install_ref));
+        } else {
+            app_targets.push((id.clone(), install_ref));
+        }
+    }
+    app_targets.extend(addon_targets);
+    (pre_runtime_refs, app_targets)
 }
 
 fn apply_flatpak_gaming_overrides(
@@ -251,13 +426,53 @@ pub(super) fn flatpak_offline_sideload(
         .unwrap_or("https://dl.flathub.org/repo");
     let _restore_guard = FlathubRemoteRestoreGuard { paths, restore_url };
 
+    let (staged_refs, online_only_apps) = load_staged_flatpak_manifest(cache_dir, &repo_dir);
+    let (pre_runtime_refs, requested_targets) =
+        plan_offline_sideload_targets(&ids, &staged_refs, &online_only_apps);
+
+    for skipped in ids.iter().filter(|id| online_only_apps.contains(*id)) {
+        paths.log(&format!(
+            "deferring Extra Data Flatpak `{skipped}` to online stage (not eligible for offline install)"
+        ));
+    }
+
     paths.log(&format!(
-        "sideloading {} Flatpak app(s) offline via loopback static-delta mirror {} ({})",
-        ids.len(),
+        "sideloading {} staged runtime/extension ref(s) and {} target Flatpak(s) offline via loopback static-delta mirror {} ({})",
+        pre_runtime_refs.len(),
+        requested_targets.len(),
         loopback_url,
         repo_dir.display()
     ));
-    for id in &ids {
+
+    // Install staged base platforms & runtime extensions first with `--no-related` so Flatpak
+    // never attempts 404 requests for unbundled 185 MiB `.Locale` or host-specific `GL.nvidia-*`
+    // auto-extensions against the offline loopback server.
+    for rt_ref in &pre_runtime_refs {
+        if flatpak_installed(rt_ref) {
+            continue;
+        }
+        paths.progress(&format!(
+            "Installing pre-downloaded Flatpak runtime offline: {rt_ref}"
+        ));
+        if run_logged(
+            paths,
+            "flatpak",
+            &[
+                "install",
+                "--system",
+                "-y",
+                "--noninteractive",
+                "--no-related",
+                "flathub",
+                rt_ref,
+            ],
+            no_proxy_env,
+        ) {
+            paths.mark_done("offline-cache-used");
+        }
+    }
+
+    for (id, install_ref) in &requested_targets {
         if flatpak_installed(id) {
             paths.clear_failure(&format!("flatpak:{id}"));
             continue;
@@ -271,8 +486,9 @@ pub(super) fn flatpak_offline_sideload(
                 "--system",
                 "-y",
                 "--noninteractive",
+                "--no-related",
                 "flathub",
-                id,
+                install_ref,
             ],
             no_proxy_env,
         ) {
@@ -280,8 +496,13 @@ pub(super) fn flatpak_offline_sideload(
             paths.mark_done("offline-cache-used");
         }
     }
+
     if meta.gaming_ready {
         for br in installed_freedesktop_branches() {
+            let mh_ref = format!("org.freedesktop.Platform.VulkanLayer.MangoHud//{br}");
+            if flatpak_installed(&mh_ref) {
+                continue;
+            }
             let _ = run_logged(
                 paths,
                 "flatpak",
@@ -290,8 +511,9 @@ pub(super) fn flatpak_offline_sideload(
                     "--system",
                     "-y",
                     "--noninteractive",
+                    "--no-related",
                     "flathub",
-                    &format!("org.freedesktop.Platform.VulkanLayer.MangoHud//{br}"),
+                    &mh_ref,
                 ],
                 no_proxy_env,
             );

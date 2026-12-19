@@ -237,6 +237,37 @@ export function translateBackendError(
     };
   }
 
+  const isOstreeResolutionErr =
+    lower.includes("flatpak ostree metadata resolution failed") ||
+    lower.includes("flatpak ostree resolution failed") ||
+    lower.includes("not found in flathub summary") ||
+    lower.includes("no from-scratch delta") ||
+    lower.includes("no from-scratch static delta") ||
+    lower.includes("missing required runtime") ||
+    lower.includes("ostree summary") ||
+    lower.includes("ostree ref") ||
+    (lower.includes("summary.idx") && lower.includes("missing"));
+
+  if (isOstreeResolutionErr) {
+    return {
+      headline: isZh
+        ? "离线软件索引解析失败（Flathub 仓库元信息不匹配）"
+        : isJa
+          ? "オフライン Flatpak メタデータの解決に失敗しました"
+          : isKo
+            ? "오프라인 Flatpak 메타데이터 해석에 실패했습니다"
+            : "Could not resolve offline Flatpak metadata from Flathub",
+      suggestion: isZh
+        ? "部分所选应用或其运行库扩展在当前镜像索引中缺失静态增量包。可尝试关闭离线预打包（改在首次开机后联网安装），或切换下载镜像源后重试；展开下方技术详情可查看具体缺失的 Flatpak 名称。"
+        : isJa
+          ? "選択したアプリまたはランタイム拡張のオフライン差分がミラー索引に見つかりませんでした。オフライン同梱をオフにして初回起動後にオンライン導入するか、ダウンロードミラーを切り替えて再試行してください。"
+          : isKo
+            ? "선택한 앱 또는 런타임 확장의 오프라인 델타를 미러 색인에서 찾지 못했습니다. 오프라인 번들을 끄고 첫 부팅 후 온라인으로 설치하거나 다운로드 미러를 변경해 다시 시도하세요."
+            : "A selected app or runtime extension could not be resolved to an offline static delta on the current Flathub mirror. Try turning off offline pre-bundling (apps will install online on first boot) or switch mirrors and retry.",
+      rawDetail: raw,
+    };
+  }
+
   if (lower.includes("timed out") || lower.includes("timeout") || lower.includes("network") || lower.includes("connect")) {
     return {
       headline: isZh
@@ -249,16 +280,16 @@ export function translateBackendError(
       suggestion:
         uiMode === "guided"
           ? isZh
-            ? "请检查网络连接，或在当前页「语言、下载速度与本地镜像」中点击「修改」切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
+            ? "请检查网络连接，或在页面顶部「环境与下载」中点击「调整」切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
             : isJa
-              ? "ネットワークを確認するか、この画面の「言語・ダウンロード速度」の「編集」からミラーやプロキシを切り替えて再試行してください（途中から再開されます）。"
+              ? "ネットワークを確認するか、画面上部の環境バーから「調整」を開いてミラーやプロキシを切り替えて再試行してください（途中から再開されます）。"
               : isKo
-                ? "네트워크를 확인하거나 현재 화면의 '언어·다운로드 속도'에서 '편집'을 눌러 미러/프록시를 변경한 뒤 다시 시도하세요(이어받기 지원)."
-                : "Check your internet connection or click Edit under Language & Download Speed on this page to switch mirrors or configure a proxy (downloads resume automatically)."
+                ? "네트워크를 확인하거나 화면 상단 환경 표시줄의 '조정'에서 미러/프록시를 변경한 뒤 다시 시도하세요(이어받기 지원)."
+                : "Check your internet connection or click Adjust in the top Environment Bar to switch mirrors or configure a proxy (downloads resume automatically)."
           : isZh
-            ? "请检查网络连接，或在「账号与联网」中切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
+            ? "请检查网络连接，或在「账号与网络」中切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
             : isJa
-              ? "ネットワークを確認し、必要であれば「アカウントと地域」からプロキシや地域ミラーを切り替えて再試行してください（途中から再開されます）。"
+              ? "ネットワークを確認し、必要であれば「アカウントとネットワーク」からプロキシや地域ミラーを切り替えて再試行してください（途中から再開されます）。"
               : isKo
                 ? "네트워크 연결을 확인하거나 '계정 및 네트워크'에서 지역 미러/프록시를 변경한 뒤 다시 시도하세요(이어받기 지원)."
                 : "Check your internet connection or switch mirrors / proxy in Account & Network and retry (downloads resume automatically).",

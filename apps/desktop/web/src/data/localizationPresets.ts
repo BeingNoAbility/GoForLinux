@@ -126,3 +126,21 @@ export function getShortLocaleLabel(locale: string): string {
   if (!found) return locale;
   return found.label.split(" — ")[0] ?? locale;
 }
+
+const COMPACT_LOCALE_LABELS: Record<string, string> = {
+  "en_US.UTF-8": "English (US)",
+  "en_GB.UTF-8": "English (UK)",
+  "de_DE.UTF-8": "Deutsch",
+  "fr_FR.UTF-8": "Français",
+  "es_ES.UTF-8": "Español",
+  "pt_BR.UTF-8": "Português",
+  "zh_CN.UTF-8": "简体中文",
+  "zh_TW.UTF-8": "繁體中文",
+  "ja_JP.UTF-8": "日本語",
+  "ko_KR.UTF-8": "한국어",
+};
+
+/** Concise capsule label for `EnvironmentBar` (full label goes in `title` tooltip). */
+export function getCompactLocaleLabel(locale: string): string {
+  return COMPACT_LOCALE_LABELS[locale] ?? getShortLocaleLabel(locale);
+}

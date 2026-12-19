@@ -706,11 +706,11 @@ export const FIELD_SECTION_MAP: Record<
     domId: "gfl-input-ssh-keys",
   },
   "localization.timezone": {
-    section: "account",
+    section: "system",
     domId: "gfl-input-timezone",
   },
   "localization.keyboard_variant": {
-    section: "account",
+    section: "system",
     domId: "gfl-input-keyboard-variant",
   },
   "network.wifi.ssid": {

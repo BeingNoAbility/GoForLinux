@@ -79,6 +79,13 @@ pub fn build_initialized_intent(
         "{}-pc",
         clean_user.trim_start_matches('_').replace('_', "-")
     );
+    let effective_locale = params
+        .locale
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&host.posix_locale)
+        .to_string();
+    let effective_region = params.region.unwrap_or(host.region_profile);
     let mut intent = UserIntent {
         schema_version: gfl_schema::SCHEMA_VERSION,
         target: TargetConfig {
@@ -106,17 +113,17 @@ pub fn build_initialized_intent(
             enable_ssh_server: params.enable_ssh_server,
         },
         localization: LocalizationConfig {
-            locale: host.posix_locale,
+            locale: effective_locale.clone(),
             timezone: host.timezone,
             keyboard_layout: host.keyboard_layout,
             keyboard_variant: host.keyboard_variant,
-            region_profile: host.region_profile,
+            region_profile: effective_region,
         },
         network: Default::default(),
         mirrors: Default::default(),
         experience: ExperienceConfig {
             windows_like_desktop: true,
-            ..ExperienceConfig::for_region(host.region_profile)
+            ..ExperienceConfig::for_locale(&effective_locale)
         },
         software: SoftwareSelection {
             preset_ids: vec!["everyday".to_string()],
@@ -139,16 +146,6 @@ pub fn build_initialized_intent(
     }
     if let Some(rp) = params.region {
         intent.localization.region_profile = rp;
-        if params.recipe_arg.is_none() {
-            let keep_dev = intent.experience.dev_toolchain;
-            let keep_ct = intent.experience.container_runtime;
-            intent.experience = ExperienceConfig {
-                dev_toolchain: keep_dev,
-                container_runtime: keep_ct,
-                windows_like_desktop: true,
-                ..ExperienceConfig::for_region(rp)
-            };
-        }
     }
     if let Some(ct) = params.container_runtime {
         intent.experience.container_runtime = ct;
@@ -287,5 +284,38 @@ mod tests {
             ContainerRuntime::Docker
         );
         assert_eq!(intent.mirrors, MirrorSelection::default());
+    }
+
+    #[test]
+    fn init_intent_decouples_region_from_locale_ime_and_cjk_fonts() {
+        let cat = bundled_catalog();
+        let intent = build_initialized_intent(
+            &cat,
+            InitIntentParams {
+                recipe_arg: None,
+                allow_recipe_dotfiles: false,
+                distro_override: Some("bazzite-kde"),
+                user: "alex",
+                display_name: None,
+                hostname: None,
+                plain_password: "correct-horse-battery",
+                ssh_authorized_keys: vec![],
+                enable_ssh_server: false,
+                dev_toolchain: false,
+                container_runtime: None,
+                dotfiles_repo: None,
+                region: Some(RegionProfile::Jp),
+                locale: Some("zh_CN.UTF-8"),
+                timezone: Some("Asia/Shanghai"),
+                keyboard: Some("us"),
+                use_mirrors: true,
+                github_mirror: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(intent.localization.region_profile, RegionProfile::Jp);
+        assert_eq!(intent.localization.locale, "zh_CN.UTF-8");
+        assert_eq!(intent.experience.ime_preset, gfl_schema::ImePreset::Pinyin);
+        assert!(intent.experience.cjk_font_tuning);
     }
 }

@@ -84,7 +84,7 @@ export function Field({
 }
 
 const BASE_CONTROL_CLASSES =
-  "w-full rounded-lg bg-surface-well text-[13px] text-fg-primary placeholder:text-fg-muted/80 border transition select-text";
+  "w-full rounded-lg bg-surface-well text-[13px] text-fg-primary placeholder:text-fg-muted/80 border transition select-text disabled:cursor-not-allowed";
 
 function controlBorder(invalid?: boolean): string {
   return invalid

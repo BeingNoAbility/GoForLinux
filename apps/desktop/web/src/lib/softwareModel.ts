@@ -24,10 +24,8 @@ export interface PresetStatusSummary {
 }
 
 /**
- * Tracks how each selected app entered the selection so that:
- * 1. Deselecting one preset never wipes out an app also required by another active preset or manually selected.
- * 2. Switching regions (`cn` -> `global`) automatically cascades cleanup to region-scoped preset Flatpaks
- *    (`com.qq.QQ`, `com.wps.Office`) unless the user explicitly searched & selected them manually.
+ * Tracks how each selected app entered the selection so that deselecting one preset
+ * never wipes out an app also required by another active preset or manually selected.
  */
 export interface SoftwareAttribution {
   /** appId -> list of sources (`"manual"` or `preset:${presetId}`) */
@@ -101,7 +99,7 @@ function clearAllSources(
 export function materializeSoftwareSelection(
   raw: SoftwareSelection,
   baseGamingReady: boolean,
-  region: RegionProfile,
+  _region: RegionProfile,
   catalog: RemoteCatalog | null,
 ): MaterializedSoftwareResult {
   let curated: string[] = [];
@@ -111,17 +109,13 @@ export function materializeSoftwareSelection(
   let gamingReady = baseGamingReady;
 
   const presets = catalog?.curated_presets ?? [];
-  const allowedAppIds = catalog
-    ? new Set(
-        catalog.curated_apps
-          .filter((a) => isRegionAllowed(a.regions, region))
-          .map((a) => a.id),
-      )
+  const validAppIds = catalog
+    ? new Set(catalog.curated_apps.map((a) => a.id))
     : null;
 
   for (const pid of raw.preset_ids) {
     const preset = presets.find((p) => p.id === pid);
-    if (!preset || !isRegionAllowed(preset.regions, region)) {
+    if (!preset) {
       continue;
     }
     const tag = `preset:${preset.id}`;
@@ -129,7 +123,7 @@ export function materializeSoftwareSelection(
       gamingReady = true;
     }
     for (const cid of preset.curated_ids) {
-      if (!allowedAppIds || allowedAppIds.has(cid)) {
+      if (!validAppIds || validAppIds.has(cid)) {
         curated = pushUnique(curated, cid);
         curatedSources = addSource(curatedSources, cid, tag);
       }
@@ -141,7 +135,7 @@ export function materializeSoftwareSelection(
   }
 
   for (const cid of raw.curated_ids) {
-    if (!allowedAppIds || allowedAppIds.has(cid)) {
+    if (!validAppIds || validAppIds.has(cid)) {
       curated = pushUnique(curated, cid);
       if (!curatedSources[cid]?.length) {
         curatedSources = addSource(curatedSources, cid, "manual");
@@ -159,7 +153,6 @@ export function materializeSoftwareSelection(
   // Reconcile implicit full-preset matches when importing flat recipes (e.g. a recipe exported
   // with `preset_ids: []` that actually contains every member of `cn_daily` or `everyday`).
   for (const preset of presets) {
-    if (!isRegionAllowed(preset.regions, region)) continue;
     const allCuratedPresent = preset.curated_ids.every((id) =>
       curated.includes(id),
     );
@@ -455,102 +448,6 @@ export function applySingleAppToggle(params: {
       ...attribution,
       flatpakSources: addSource(attribution.flatpakSources, appId, sourceTag),
     },
-  };
-}
-
-/**
- * Cascades region filtering across BOTH `curated_ids` and preset-attributed `flatpak_ids`
- * so switching `cn` -> `global` never leaves behind ghost `com.qq.QQ` / `com.wps.Office`
- * entries from `cn_daily`, while preserving any Flatpak the user manually searched & added.
- */
-export function cleanSoftwareOnRegionSwitch(params: {
-  software: SoftwareSelection;
-  attribution: SoftwareAttribution;
-  nextRegion: RegionProfile;
-  catalog: RemoteCatalog | null;
-}): {
-  software: SoftwareSelection;
-  attribution: SoftwareAttribution;
-  removedAppIds: string[];
-} {
-  const { software, attribution, nextRegion, catalog } = params;
-  if (!catalog) {
-    return { software, attribution, removedAppIds: [] };
-  }
-
-  const allowedPresets = new Set(
-    catalog.curated_presets
-      .filter((p) => isRegionAllowed(p.regions, nextRegion))
-      .map((p) => p.id),
-  );
-  const disallowedPresetTags = new Set(
-    catalog.curated_presets
-      .filter((p) => !allowedPresets.has(p.id))
-      .map((p) => `preset:${p.id}`),
-  );
-  const disallowedPresetFlatpakIds = new Set(
-    catalog.curated_presets
-      .filter((p) => !allowedPresets.has(p.id))
-      .flatMap((p) => p.flatpak_ids),
-  );
-
-  const allowedCuratedApps = new Set(
-    catalog.curated_apps
-      .filter((a) => isRegionAllowed(a.regions, nextRegion))
-      .map((a) => a.id),
-  );
-
-  const removedAppIds: string[] = [];
-  const nextCurated: string[] = [];
-  const nextCuratedSources: Record<string, string[]> = {};
-
-  for (const cid of software.curated_ids) {
-    if (!allowedCuratedApps.has(cid)) {
-      removedAppIds.push(cid);
-      continue;
-    }
-    nextCurated.push(cid);
-    const cleanedSources = (attribution.curatedSources[cid] ?? ["manual"]).filter(
-      (s) => !disallowedPresetTags.has(s),
-    );
-    nextCuratedSources[cid] =
-      cleanedSources.length > 0 ? cleanedSources : ["manual"];
-  }
-
-  const nextFlatpaks: string[] = [];
-  const nextFlatpakSources: Record<string, string[]> = {};
-
-  for (const fid of software.flatpak_ids) {
-    const rawSources = attribution.flatpakSources[fid] ?? [];
-    const remainingSources = rawSources.filter(
-      (s) => !disallowedPresetTags.has(s),
-    );
-    const wasExclusivelyFromDisallowedPreset =
-      disallowedPresetFlatpakIds.has(fid) &&
-      (rawSources.length === 0 ||
-        (rawSources.some((s) => disallowedPresetTags.has(s)) &&
-          remainingSources.length === 0));
-
-    if (wasExclusivelyFromDisallowedPreset) {
-      removedAppIds.push(fid);
-      continue;
-    }
-    nextFlatpaks.push(fid);
-    nextFlatpakSources[fid] =
-      remainingSources.length > 0 ? remainingSources : ["manual"];
-  }
-
-  return {
-    software: {
-      preset_ids: [],
-      curated_ids: nextCurated,
-      flatpak_ids: nextFlatpaks,
-    },
-    attribution: {
-      curatedSources: nextCuratedSources,
-      flatpakSources: nextFlatpakSources,
-    },
-    removedAppIds,
   };
 }
 

@@ -1,33 +1,23 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   AlertTriangle,
   Check,
   Eye,
   EyeOff,
-  Gauge,
-  Globe2,
-  Info,
-  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   TerminalSquare,
   UserCheck,
   Wifi,
-  X,
 } from "lucide-react";
-import {
-  COMMON_LAYOUT_CODES,
-  COMMON_LOCALES,
-} from "../data/localizationPresets";
 import { parseSshAuthorizedKeysInput } from "../lib/validation";
 import {
   useDiagnostics,
   useEnvironment,
   useIntentConfig,
 } from "../state/wizardStore";
-import type { RegionProfile, WifiSecurity } from "../types/gfl";
-import { GithubMirrorSelector } from "./shared/GithubMirrorSelector";
-import { TimezoneSelectField } from "./shared/TimezoneSelectField";
+import type { WifiSecurity } from "../types/gfl";
+import { DownloadNetworkCard } from "./shared/DownloadNetworkCard";
 import { Button } from "./ui/Button";
 import { Disclosure } from "./ui/Disclosure";
 import { Field, SelectInput, TextArea, TextInput } from "./ui/Field";
@@ -36,7 +26,6 @@ export function PanelAccount() {
   const { isTauri, uiLang, t, hostInfo, hostPreflight } = useEnvironment();
   const {
     isBusy,
-    pendingFocusDomId,
     safetyMode,
     output,
     displayName,
@@ -57,27 +46,12 @@ export function PanelAccount() {
     setSshKeysInput,
     enableSshServer,
     setEnableSshServer,
-    localization,
-    setLocalization,
-    switchRegion,
-    regionPrunedNotice,
-    dismissRegionPrunedNotice,
     wifi,
     setWifi,
-    proxy,
-    setProxy,
-    useMirrors,
-    setUseMirrors,
-    githubMirror,
-    setGithubMirror,
     markFieldTouched,
     visibleFieldError,
   } = useIntentConfig();
   const {
-    speedtest,
-    speedtesting,
-    speedtestError,
-    triggerSpeedtest,
     wifiImporting,
     wifiNote,
     setWifiNote,
@@ -87,53 +61,22 @@ export function PanelAccount() {
   const hasAdvancedError = Boolean(
     visibleFieldError("identity.username") ||
       visibleFieldError("identity.hostname") ||
-      visibleFieldError("identity.ssh_authorized_keys") ||
-      visibleFieldError("localization.keyboard_variant"),
+      visibleFieldError("identity.ssh_authorized_keys"),
   );
-  const hasProxyError = Boolean(
-    visibleFieldError("network.proxy") ||
-      visibleFieldError("network.proxy.no_proxy"),
-  );
-  const hasGithubMirrorError = Boolean(
-    visibleFieldError("network.github_mirror"),
-  );
-  const pendingMirrorFocus =
-    pendingFocusDomId === "gfl-input-github-mirror" ||
-    pendingFocusDomId === "gfl-input-proxy-http" ||
-    pendingFocusDomId === "gfl-input-no-proxy";
 
   const [showAdvanced, setShowAdvanced] = useState(
     () =>
       usernameTouched ||
       hostnameTouched ||
-      Boolean(localization.keyboard_variant) ||
       Boolean(sshKeysInput.trim()) ||
       enableSshServer,
   );
-  const [mirrorDrawerOpen, setMirrorDrawerOpen] = useState(
-    () =>
-      proxy.mode === "manual" ||
-      Boolean(githubMirror?.trim()) ||
-      pendingMirrorFocus,
-  );
-
-  useEffect(() => {
-    if (pendingMirrorFocus) {
-      setMirrorDrawerOpen(true);
-    }
-  }, [pendingMirrorFocus]);
   const [showPassword, setShowPassword] = useState(false);
   const [showWifiPass, setShowWifiPass] = useState(false);
   const [draftWifiSecurity, setDraftWifiSecurity] =
     useState<WifiSecurity>("wpa_psk");
 
   const effectiveAdvancedOpen = showAdvanced || hasAdvancedError;
-  const effectiveMirrorOpen =
-    mirrorDrawerOpen ||
-    hasProxyError ||
-    hasGithubMirrorError ||
-    pendingMirrorFocus ||
-    Boolean(speedtestError);
   const showNonAsciiUsernameAlert =
     /[^\x20-\x7e]/.test(displayName.trim()) &&
     username === "linuxuser" &&
@@ -152,7 +95,6 @@ export function PanelAccount() {
   const wifiHardwareAdvisory = hostPreflight?.advisories.find(
     (a) => a.code === "unsupported_wifi_chipset",
   );
-  const topIsoMirror = speedtest?.iso.results.find((r) => r.reachable);
 
   const handleImportWifi = async () => {
     const detected = await importWindowsWifi();
@@ -348,11 +290,7 @@ export function PanelAccount() {
           summary={
             <span className="font-mono">
               {username || t.v05.account.usernamePlaceholder}@
-              {hostname || t.v05.account.hostnamePlaceholder} ·{" "}
-              {localization.keyboard_layout.toUpperCase()}
-              {localization.keyboard_variant
-                ? ` (${localization.keyboard_variant})`
-                : ""}
+              {hostname || t.v05.account.hostnamePlaceholder}
             </span>
           }
           badge={
@@ -401,66 +339,6 @@ export function PanelAccount() {
                   placeholder={t.v05.account.hostnamePlaceholder}
                   onChange={(e) => setHostname(e.target.value)}
                   onBlur={() => markFieldTouched("identity.hostname")}
-                  className="font-mono text-xs"
-                />
-              )}
-            </Field>
-
-            <Field htmlFor="gfl-select-keyboard" label={t.step2.keyboard}>
-              {({ inputId }) => (
-                <SelectInput
-                  id={inputId}
-                  value={
-                    COMMON_LAYOUT_CODES.includes(
-                      localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
-                    )
-                      ? localization.keyboard_layout
-                      : "__custom__"
-                  }
-                  onChange={(e) => {
-                    if (e.target.value !== "__custom__") {
-                      setLocalization({ keyboard_layout: e.target.value });
-                    }
-                  }}
-                  className="text-xs"
-                >
-                  {COMMON_LAYOUT_CODES.map((code) => (
-                    <option key={code} value={code}>
-                      {t.accountExtras.keyboardLayouts[code]}
-                    </option>
-                  ))}
-                  {!COMMON_LAYOUT_CODES.includes(
-                    localization.keyboard_layout as (typeof COMMON_LAYOUT_CODES)[number],
-                  ) && (
-                    <option value="__custom__">
-                      {localization.keyboard_layout}
-                    </option>
-                  )}
-                </SelectInput>
-              )}
-            </Field>
-
-            <Field
-              htmlFor="gfl-input-keyboard-variant"
-              label={t.step2.keyboardVariant}
-              error={visibleFieldError("localization.keyboard_variant")}
-            >
-              {({ inputId, describedBy, invalid }) => (
-                <TextInput
-                  id={inputId}
-                  type="text"
-                  invalid={invalid}
-                  aria-describedby={describedBy}
-                  value={localization.keyboard_variant ?? ""}
-                  placeholder="intl / nodeadkeys"
-                  onChange={(e) =>
-                    setLocalization({
-                      keyboard_variant: e.target.value || null,
-                    })
-                  }
-                  onBlur={() =>
-                    markFieldTouched("localization.keyboard_variant")
-                  }
                   className="font-mono text-xs"
                 />
               )}
@@ -749,343 +627,8 @@ export function PanelAccount() {
         </section>
       )}
 
-      {/* Region, Language, Searchable City/Timezone & Compact Inline Mirror Summary */}
-      <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-4 space-y-3.5">
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-2 text-[13.5px] font-semibold text-fg-primary">
-            <Globe2 className="w-4 h-4 text-accent-fg shrink-0" />
-            <h2>{t.accountExtras.regionCardTitle}</h2>
-          </div>
-          <p className="text-xs text-fg-muted">
-            {t.accountExtras.regionSwitchDesc}
-          </p>
-        </div>
-
-        {regionPrunedNotice.length > 0 && (
-          <div className="rounded-lg bg-warning-soft border border-warning-border px-3 py-2 flex items-center justify-between gap-2 text-xs text-warning-fg">
-            <span className="inline-flex items-start gap-1.5">
-              <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span>
-                {t.accountExtras.regionPrunedNotice}
-                <strong className="text-fg-primary">
-                  {regionPrunedNotice.join(", ")}
-                </strong>
-              </span>
-            </span>
-            <button
-              type="button"
-              onClick={dismissRegionPrunedNotice}
-              aria-label={t.recipes.bannerDismiss}
-              className="p-0.5 rounded text-fg-muted hover:text-fg-primary cursor-pointer shrink-0"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 @md:grid-cols-2 gap-3">
-          <Field htmlFor="gfl-select-region" label={t.regionLabel}>
-            {({ inputId }) => (
-              <SelectInput
-                id={inputId}
-                value={localization.region_profile}
-                onChange={(e) => switchRegion(e.target.value as RegionProfile)}
-              >
-                <option value="global">{t.regions.global}</option>
-                <option value="cn">{t.regions.cn}</option>
-                <option value="jp">{t.regions.jp}</option>
-                <option value="kr">{t.regions.kr}</option>
-              </SelectInput>
-            )}
-          </Field>
-
-          <Field htmlFor="gfl-select-locale" label={t.step2.locale}>
-            {({ inputId }) => (
-              <SelectInput
-                id={inputId}
-                value={
-                  COMMON_LOCALES.some((l) => l.value === localization.locale)
-                    ? localization.locale
-                    : "__custom__"
-                }
-                onChange={(e) => {
-                  if (e.target.value !== "__custom__") {
-                    setLocalization({ locale: e.target.value });
-                  }
-                }}
-              >
-                {COMMON_LOCALES.map((l) => (
-                  <option key={l.value} value={l.value}>
-                    {l.label}
-                  </option>
-                ))}
-                {!COMMON_LOCALES.some(
-                  (l) => l.value === localization.locale,
-                ) && <option value="__custom__">{localization.locale}</option>}
-              </SelectInput>
-            )}
-          </Field>
-        </div>
-
-        {/* Searchable City / Timezone Selector with Custom IANA Fallback */}
-        <TimezoneSelectField
-          timezone={localization.timezone}
-          onChange={(tz) => setLocalization({ timezone: tz })}
-          onBlur={() => markFieldTouched("localization.timezone")}
-          error={visibleFieldError("localization.timezone")}
-          allowCustomInput
-          t={t}
-        />
-
-        {/* Master Mirror Toggle — visible directly under Region / Language / Timezone */}
-        <div className="rounded-md bg-surface-well border border-border-subtle p-3 space-y-1.5">
-          <button
-            id="gfl-toggle-use-mirrors"
-            type="button"
-            role="checkbox"
-            aria-checked={useMirrors}
-            onClick={() => setUseMirrors(!useMirrors)}
-            className="gfl-touch-target w-full text-left inline-flex items-start gap-2.5 text-xs cursor-pointer select-none"
-          >
-            <span
-              className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
-                useMirrors
-                  ? "bg-accent-solid border-accent-solid text-accent-on"
-                  : "bg-surface-2 border-border-control text-transparent"
-              }`}
-            >
-              <Check className="w-3 h-3 stroke-[2.75]" />
-            </span>
-            <span className="space-y-0.5 min-w-0">
-              <span className="block font-semibold text-fg-primary leading-snug">
-                {t.accountExtras.useMirrorsToggle}
-              </span>
-              <span className="block text-fg-muted leading-relaxed">
-                {t.accountExtras.useMirrorsDesc}
-              </span>
-            </span>
-          </button>
-        </div>
-
-        {/* Compact 1-Line Mirror Auto-Rank Summary + Collapsible Mirror Pool, GitHub Mirror & Proxy */}
-        <Disclosure
-          open={effectiveMirrorOpen}
-          onOpenChange={setMirrorDrawerOpen}
-          title={
-            <span className="inline-flex items-center gap-2">
-              <Gauge className="w-3.5 h-3.5 text-accent-fg shrink-0" />
-              <span>{t.v05.account.mirrorProxyTitle}</span>
-            </span>
-          }
-          summary={
-            !useMirrors
-              ? t.accountExtras.useMirrorsOffSummary
-              : topIsoMirror
-                ? `${t.v05.account.mirrorSummaryPrefix} ${topIsoMirror.name}${typeof topIsoMirror.ttfb_ms === "number" ? ` (${topIsoMirror.ttfb_ms} ms)` : ""}`
-                : t.workbench.subtitles.mirrorDefault
-          }
-          className="bg-surface-well"
-        >
-          {!useMirrors ? (
-            <div className="rounded-lg bg-surface-2 border border-border-subtle px-3 py-2.5 flex items-start gap-2 text-xs text-fg-secondary leading-relaxed">
-              <Info className="w-4 h-4 text-accent-fg shrink-0 mt-0.5" />
-              <span>{t.accountExtras.useMirrorsOffNote}</span>
-            </div>
-          ) : (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-xs text-fg-muted">{t.step2.mirrorDesc}</p>
-                {isTauri && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    loading={speedtesting}
-                    onClick={() => void triggerSpeedtest()}
-                    leftIcon={
-                      !speedtesting ? (
-                        <RefreshCw className="w-3.5 h-3.5 text-accent-fg" />
-                      ) : undefined
-                    }
-                  >
-                    {speedtesting
-                      ? t.step2.testingMirrors
-                      : t.step2.runSpeedtest}
-                  </Button>
-                )}
-              </div>
-
-              {speedtestError && (
-                <p className="text-xs text-danger-fg bg-danger-soft border border-danger-border rounded-lg px-3 py-2">
-                  {speedtestError}
-                </p>
-              )}
-
-              {speedtest && (
-                <div className="rounded-md bg-surface-2 border border-border-subtle divide-y divide-border-subtle text-xs">
-                  {(
-                    [
-                      [t.step2.poolIso, speedtest.iso],
-                      [t.step2.poolPkg, speedtest.pkg],
-                      [t.step2.poolFlathub, speedtest.flathub],
-                      ...(speedtest.rpmfusion
-                        ? [[t.step2.poolRpmfusion, speedtest.rpmfusion] as const]
-                        : []),
-                    ] as const
-                  ).map(([label, report]) => {
-                    const top = report.results.find((r) => r.reachable);
-                    const hasRealTelemetry =
-                      typeof top?.ttfb_ms === "number" ||
-                      typeof top?.throughput_kbps === "number";
-                    const mbps = top?.throughput_kbps
-                      ? `${(top.throughput_kbps / 1024).toFixed(1)} MB/s`
-                      : null;
-                    return (
-                      <div
-                        key={report.pool_id}
-                        className="px-3 py-2 flex flex-col @md:flex-row @md:items-center justify-between gap-1.5"
-                      >
-                        <span className="text-fg-muted font-medium shrink-0">
-                          {label}
-                        </span>
-                        {top ? (
-                          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                            <span className="text-accent-fg font-medium shrink-0">
-                              {hasRealTelemetry
-                                ? t.step2.fastestMirror
-                                : t.networkExtras.mirrorPoolPreviewBadge}
-                            </span>
-                            <span className="text-fg-primary font-medium break-words">
-                              {top.name}
-                            </span>
-                            {hasRealTelemetry && (
-                              <span className="font-mono tabular-nums text-[11px] text-fg-muted bg-surface-well px-1.5 py-0.5 rounded border border-border-subtle shrink-0">
-                                {top.ttfb_ms ?? "-"} ms
-                                {mbps ? ` · ${mbps}` : ""}
-                              </span>
-                            )}
-                          </div>
-                        ) : (
-                          <span className="text-warning-fg font-mono text-[11px]">
-                            {t.step2.officialFallback}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </>
-          )}
-
-          {isTauri && (
-            <GithubMirrorSelector
-              githubMirror={githubMirror}
-              onChange={setGithubMirror}
-              onBlur={() => markFieldTouched("network.github_mirror")}
-              error={visibleFieldError("network.github_mirror")}
-              showDescription
-              t={t}
-              className="pt-2.5 border-t border-border-subtle"
-            />
-          )}
-
-          {isTauri && (
-            <div className="pt-2 border-t border-border-subtle space-y-3">
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={proxy.mode === "manual"}
-                onClick={() =>
-                  setProxy({
-                    mode: proxy.mode === "manual" ? "none" : "manual",
-                  })
-                }
-                className="gfl-touch-target text-left inline-flex items-start gap-2 text-xs font-medium text-fg-primary cursor-pointer select-none"
-              >
-                <span
-                  className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
-                    proxy.mode === "manual"
-                      ? "bg-accent-solid border-accent-solid text-accent-on"
-                      : "bg-surface-2 border-border-control text-transparent"
-                  }`}
-                >
-                  <Check className="w-3 h-3 stroke-[2.75]" />
-                </span>
-                <span className="leading-snug">{t.step2.proxyToggle}</span>
-              </button>
-
-              {proxy.mode === "manual" && (
-                <div className="grid grid-cols-1 @lg:grid-cols-3 gap-3">
-                  <Field
-                    htmlFor="gfl-input-proxy-http"
-                    label={t.step2.proxyHttp}
-                    error={visibleFieldError("network.proxy")}
-                  >
-                    {({ inputId, describedBy, invalid }) => (
-                      <TextInput
-                        id={inputId}
-                        type="text"
-                        invalid={invalid}
-                        aria-describedby={describedBy}
-                        value={proxy.http_url ?? ""}
-                        placeholder="http://192.168.1.2:7890"
-                        onChange={(e) =>
-                          setProxy({ http_url: e.target.value || null })
-                        }
-                        onBlur={() => markFieldTouched("network.proxy")}
-                        className="font-mono text-xs"
-                      />
-                    )}
-                  </Field>
-
-                  <Field
-                    htmlFor="gfl-input-proxy-https"
-                    label={t.step2.proxyHttps}
-                  >
-                    {({ inputId }) => (
-                      <TextInput
-                        id={inputId}
-                        type="text"
-                        value={proxy.https_url ?? ""}
-                        placeholder="http://192.168.1.2:7890"
-                        onChange={(e) =>
-                          setProxy({ https_url: e.target.value || null })
-                        }
-                        onBlur={() => markFieldTouched("network.proxy")}
-                        className="font-mono text-xs"
-                      />
-                    )}
-                  </Field>
-
-                  <Field
-                    htmlFor="gfl-input-no-proxy"
-                    label={t.step2.noProxy}
-                    error={visibleFieldError("network.proxy.no_proxy")}
-                  >
-                    {({ inputId, describedBy, invalid }) => (
-                      <TextInput
-                        id={inputId}
-                        type="text"
-                        invalid={invalid}
-                        aria-describedby={describedBy}
-                        value={proxy.no_proxy}
-                        placeholder="localhost,127.0.0.1,::1"
-                        onChange={(e) =>
-                          setProxy({ no_proxy: e.target.value })
-                        }
-                        onBlur={() =>
-                          markFieldTouched("network.proxy.no_proxy")
-                        }
-                        className="font-mono text-xs"
-                      />
-                    )}
-                  </Field>
-                </div>
-              )}
-            </div>
-          )}
-        </Disclosure>
-      </section>
+      {/* Pure Download Mirrors, Speedtest, GitHub Mirror & Manual Proxy Card */}
+      <DownloadNetworkCard isTauri={isTauri} compact />
     </fieldset>
   );
 }

@@ -10,6 +10,7 @@ on:
       - "catalog/**"
       - "crates/gfl-catalog/**"
       - "crates/gfl-cli/**"
+      - "crates/gfl-download/**"
       - "crates/gfl-engine/**"
       - "crates/gfl-http/**"
       - "crates/gfl-mirror/**"
@@ -20,6 +21,7 @@ on:
       - "catalog/**"
       - "crates/gfl-catalog/**"
       - "crates/gfl-cli/**"
+      - "crates/gfl-download/**"
       - "crates/gfl-engine/**"
       - "crates/gfl-http/**"
       - "crates/gfl-mirror/**"
@@ -42,8 +44,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run schema, mirror, catalog & CLI verification unit tests
-        run: cargo test -p gfl-schema -p gfl-mirror -p gfl-catalog -p gfl-cli
+      - name: Run schema, mirror, catalog, download, engine & CLI verification unit tests
+        run: cargo test -p gfl-schema -p gfl-mirror -p gfl-catalog -p gfl-download -p gfl-engine -p gfl-cli
 
       - name: Verify signed catalog & probe live mirror/checksum/package URLs
         run: >-

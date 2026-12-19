@@ -82,8 +82,8 @@ pub struct LocalizationConfig {
     pub region_profile: RegionProfile,
 }
 
-/// Region-adaptive behaviour (mirror candidates, recommended apps, IME defaults).
-/// `Global` is the default and never pulls region-specific packages.
+/// Download mirror routing & regional software recommendation affinity.
+/// Orthogonal to system language (`locale`), input method (`ime_preset`), and keyboard layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionProfile {
@@ -103,21 +103,13 @@ impl RegionProfile {
             RegionProfile::Kr => "kr",
         }
     }
+}
 
-    /// The IME preset a user of this region most likely expects.
-    pub fn default_ime(&self) -> ImePreset {
-        match self {
-            RegionProfile::Global => ImePreset::None,
-            RegionProfile::Cn => ImePreset::Pinyin,
-            RegionProfile::Jp => ImePreset::Mozc,
-            RegionProfile::Kr => ImePreset::Hangul,
-        }
-    }
-
-    /// Whether CJK font tuning should be on by default.
-    pub fn default_cjk_fonts(&self) -> bool {
-        !matches!(self, RegionProfile::Global)
-    }
+/// Returns `true` when `locale` uses a CJK script (`zh_*`, `ja_*`, `ko_*`) and benefits from
+/// CJK font tuning even if the user disables an input method.
+pub fn is_cjk_locale(locale: &str) -> bool {
+    let lower = locale.trim().to_ascii_lowercase();
+    lower.starts_with("zh") || lower.starts_with("ja") || lower.starts_with("ko")
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -283,11 +275,12 @@ impl Default for ExperienceConfig {
 }
 
 impl ExperienceConfig {
-    /// Sensible defaults for a region (IME + CJK fonts), everything else untouched.
-    pub fn for_region(region: RegionProfile) -> Self {
+    /// Sensible defaults for a system locale (IME + CJK fonts), decoupled from download mirror region.
+    pub fn for_locale(locale: &str) -> Self {
+        let ime = ImePreset::default_for_locale(locale);
         Self {
-            ime_preset: region.default_ime(),
-            cjk_font_tuning: region.default_cjk_fonts(),
+            ime_preset: ime,
+            cjk_font_tuning: is_cjk_locale(locale) || ime != ImePreset::None,
             ..Self::default()
         }
     }
@@ -315,6 +308,21 @@ impl ImePreset {
             ImePreset::Pinyin => "pinyin",
             ImePreset::Mozc => "mozc",
             ImePreset::Hangul => "hangul",
+        }
+    }
+
+    /// Derive the default input method preset from a POSIX locale (`zh_*` -> Pinyin,
+    /// `ja_*` -> Mozc, `ko_*` -> Hangul, all others -> None).
+    pub fn default_for_locale(locale: &str) -> Self {
+        let lower = locale.trim().to_ascii_lowercase();
+        if lower.starts_with("zh") {
+            Self::Pinyin
+        } else if lower.starts_with("ja") {
+            Self::Mozc
+        } else if lower.starts_with("ko") {
+            Self::Hangul
+        } else {
+            Self::None
         }
     }
 }

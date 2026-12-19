@@ -18,6 +18,7 @@ import {
   isValidTimezone,
   isValidUsernameFormat,
 } from "../src/lib/validation";
+import { useIntentStore } from "../src/stores/intentStore";
 import type { RemoteCatalog } from "../src/types/gfl";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -53,6 +54,7 @@ interface CrossStackVectors {
     expected_flatpaks: string[];
   }[];
   recipe_roundtrip: Record<string, unknown>;
+  cross_region_recipe_roundtrip: Record<string, unknown>;
 }
 
 const vectors = JSON.parse(
@@ -133,5 +135,34 @@ describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)
     expect(shareHash.startsWith("#r=")).toBe(true);
     const decoded = decodeRecipeShareInput(shareHash, catalog);
     expect(decoded).toEqual(validated);
+  });
+
+  it("accepts cross-region recipes (e.g. jp mirror + cn_daily/wechat) and preserves recipient region/locale", () => {
+    const validated = validateRecipe(
+      vectors.cross_region_recipe_roundtrip,
+      catalog,
+    );
+    expect(validated.region_profile).toBe("jp");
+    expect(validated.software.preset_ids).toContain("cn_daily");
+    expect(validated.software.curated_ids).toContain("wechat");
+
+    const shareHash = encodeRecipeShareHash(validated);
+    expect(decodeRecipeShareInput(shareHash, catalog)).toEqual(validated);
+
+    // Applying a foreign-region recipe must preserve the recipient's local region_profile and locale.
+    useIntentStore.setState({
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+      },
+    });
+    useIntentStore.getState().applyRecipe(validated, catalog);
+    const after = useIntentStore.getState();
+    expect(after.localization.region_profile).toBe("cn");
+    expect(after.localization.locale).toBe("zh_CN.UTF-8");
+    expect(after.software.curated_ids).toContain("wechat");
   });
 });

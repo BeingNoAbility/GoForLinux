@@ -96,6 +96,8 @@ export interface EnvState {
   webDownloadOs: DesktopDownloadOs;
   availableUpdate: AppUpdateInfo | null;
   updateBannerDismissed: boolean;
+  envModalOpen: boolean;
+  envModalFocusDomId: string | null;
 
   setUiLang: (lang: UiLang, markTouched?: boolean) => void;
   setThemePreference: (pref: ThemePreference) => void;
@@ -111,6 +113,9 @@ export interface EnvState {
   refreshHostPreflight: () => Promise<void>;
   setAvailableUpdate: (update: AppUpdateInfo | null) => void;
   dismissUpdateBanner: () => void;
+  openEnvModal: (focusDomId?: string | null) => void;
+  closeEnvModal: () => void;
+  clearEnvModalFocusDomId: () => void;
   resetEnvForTest?: (overrides?: Partial<EnvState>) => void;
 }
 
@@ -134,6 +139,8 @@ export const useEnvStore = create<EnvState>((set) => ({
   webDownloadOs: detectBrowserDesktopOs(),
   availableUpdate: null,
   updateBannerDismissed: false,
+  envModalOpen: false,
+  envModalFocusDomId: null,
 
   setUiLang: (lang, markTouched = true) => {
     const seq = ++langLoadSeq;
@@ -190,5 +197,9 @@ export const useEnvStore = create<EnvState>((set) => ({
   },
   setAvailableUpdate: (availableUpdate) => set({ availableUpdate }),
   dismissUpdateBanner: () => set({ updateBannerDismissed: true }),
+  openEnvModal: (focusDomId = null) =>
+    set({ envModalOpen: true, envModalFocusDomId: focusDomId ?? null }),
+  closeEnvModal: () => set({ envModalOpen: false, envModalFocusDomId: null }),
+  clearEnvModalFocusDomId: () => set({ envModalFocusDomId: null }),
   resetEnvForTest: (overrides) => set((prev) => ({ ...prev, ...overrides })),
 }));

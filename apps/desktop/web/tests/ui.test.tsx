@@ -16,6 +16,9 @@ import { GuidedPurposeStep } from "../src/components/guided/GuidedPurposeStep";
 import { GuidedSetupAndStartStep } from "../src/components/guided/GuidedSetupAndStartStep";
 import { GuidedWebHandoffStep } from "../src/components/guided/GuidedWebHandoffStep";
 import { WelcomeChoiceScreen } from "../src/components/guided/WelcomeChoiceScreen";
+import { DownloadNetworkCard } from "../src/components/shared/DownloadNetworkCard";
+import { EnvironmentBar } from "../src/components/shared/EnvironmentBar";
+import { LocalizationInputCard } from "../src/components/shared/LocalizationInputCard";
 import { Field, TextInput } from "../src/components/ui/Field";
 import { Modal } from "../src/components/ui/Modal";
 import { RadioCards } from "../src/components/ui/RadioCards";
@@ -179,6 +182,7 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
     useHardwareStore.setState({
       usbDisks: [],
       usbBenchmarks: {},
+      benchmarkingDiskId: null,
       includeFixedUsb: false,
       flathubQuery: "",
       flathubCategory: "all",
@@ -918,6 +922,8 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       hasStartupRecipeLink: false,
       guidedStep: 0,
       guidedPurpose: null,
+      envModalOpen: false,
+      envModalFocusDomId: null,
       catalog: BUNDLED_CATALOG,
       hostInfo: {
         os_locale: "en-US",
@@ -933,9 +939,34 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       hostPreflight: null,
       refreshingPreflight: false,
     });
+    vi.mocked(gflApi.getHostDefaults).mockResolvedValue({
+      os_locale: "en-US",
+      posix_locale: "en_US.UTF-8",
+      timezone: "America/Los_Angeles",
+      keyboard_layout: "us",
+      keyboard_variant: null,
+      region_profile: "global",
+      host_os: "windows",
+      supports_usb_flashing: true,
+      supports_wifi_import: true,
+    });
     useIntentStore.setState({
       section: "system",
+      pendingFocusDomId: null,
       distroId: "ubuntu-26.04-lts-desktop",
+      distroTouched: false,
+      outputModeTouched: false,
+      regionTouched: false,
+      localeTouched: false,
+      imeTouched: false,
+      timezoneTouched: false,
+      keyboardTouched: false,
+      proxy: {
+        mode: "none",
+        http_url: null,
+        https_url: null,
+        no_proxy: "localhost,127.0.0.1,::1",
+      },
       displayName: "",
       username: "",
       usernameTouched: false,
@@ -943,6 +974,13 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       confirmPassword: "",
       hostname: "",
       hostnameTouched: false,
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "America/Los_Angeles",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
       safetyMode: "interactive_storage",
       useMirrors: true,
       githubMirror: null,
@@ -976,6 +1014,7 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
     useHardwareStore.setState({
       usbDisks: [],
       usbBenchmarks: {},
+      benchmarkingDiskId: null,
       includeFixedUsb: false,
       flathubQuery: "",
       flathubCategory: "all",
@@ -1118,21 +1157,36 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
     expect(useIntentStore.getState().output.bundle_offline_packages).toBe(true);
     await user.click(screen.getByRole("button", { name: en.guided.shell.nextBtn }));
 
-    // Step 4: Chinese display name triggers `linuxuser` notice; Edit network reveals GitHub mirror + local .part00
+    // Step 4: Chinese display name triggers `linuxuser` notice; top EnvironmentBar configures GitHub mirror;
+    // compact IsoSourceCard drawer supports local .part00 split To-Go path
     await waitFor(() => {
       expect(screen.getByText(en.guided.setupStep.title)).toBeInTheDocument();
     });
     await user.type(screen.getByLabelText(/Full Name/i), "测试用户");
     expect(screen.getByTestId("guided-non-ascii-notice")).toHaveTextContent("linuxuser");
 
-    await user.click(screen.getByTestId("guided-edit-network-btn"));
+    await user.click(screen.getByTestId("env-bar-adjust-btn"));
+    const envDialog = screen.getByRole("dialog", { name: en.envBar.modalTitle });
+    await user.click(
+      within(envDialog).getByRole("button", {
+        name: new RegExp(en.v05.account.mirrorProxyTitle.slice(0, 16), "i"),
+      }),
+    );
     expect(
-      screen.getByText(en.accountExtras.githubMirrorTrustBadge),
+      within(envDialog).getByText(en.accountExtras.githubMirrorTrustBadge),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "https://gh-proxy.org" }));
+    await user.click(
+      within(envDialog).getByRole("button", { name: "https://gh-proxy.org" }),
+    );
     expect(useIntentStore.getState().githubMirror).toBe("https://gh-proxy.org");
+    await user.click(
+      within(envDialog).getByRole("button", {
+        name: en.guided.setupStep.regionDoneBtn,
+      }),
+    );
 
-    // Local image radio supports .part00 split To-Go path
+    // Local image bar expands to support .part00 split To-Go path
+    await user.click(screen.getByTestId("guided-iso-source-toggle"));
     await user.click(
       screen.getByRole("radio", { name: en.flashExtras.linuxToGo.imageLocal }),
     );
@@ -1172,10 +1226,26 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
 
     render(<App />);
 
-    // Step 1: Purpose + Region selector, NO Desktop Goal step
+    // Step 1: Purpose + top EnvironmentBar (Web exposes ONLY IME & region, zero Desktop-only locale/keyboard)
     expect(screen.getByText(en.guided.purposeStep.title)).toBeInTheDocument();
-    expect(screen.getByLabelText(en.guided.purposeStep.webRegionTitle)).toBeInTheDocument();
+    expect(screen.getByTestId("environment-bar")).toBeInTheDocument();
     expect(screen.queryByText(en.guided.goalStep.title)).toBeNull();
+    await user.click(screen.getByTestId("env-bar-adjust-btn"));
+    const webEnvDlg = screen.getByRole("dialog", { name: en.envBar.modalTitle });
+    expect(within(webEnvDlg).getByLabelText(en.regionLabel)).toBeInTheDocument();
+    expect(
+      within(webEnvDlg).getByLabelText(
+        en.guided.purposeStep.summaryImePrefix.replace(/[:：]\s*$/, ""),
+      ),
+    ).toBeInTheDocument();
+    expect(webEnvDlg.textContent).not.toMatch(/Wayland|IBus|Fcitx/i);
+    expect(within(webEnvDlg).queryByLabelText(en.step2.locale)).toBeNull();
+    expect(within(webEnvDlg).queryByLabelText(en.step2.keyboard)).toBeNull();
+    await user.click(
+      within(webEnvDlg).getByRole("button", {
+        name: en.guided.setupStep.regionDoneBtn,
+      }),
+    );
 
     // Advance to Step 2: Apps (zero offline-USB toggle on Web)
     await user.click(screen.getByRole("button", { name: en.guided.shell.nextBtn }));
@@ -1497,13 +1567,15 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       en.guided.purposeStep.reasons.customChoice,
     );
 
-    // 2. Guided IME dropdown options strip IBus/Fcitx jargon while preserving "(Latin / European keyboards)"
-    const imeSelect = screen.getByLabelText(
+    // 2. Guided LocalizationInputCard IME dropdown strips IBus/Fcitx jargon while preserving "(Latin / European keyboards)"
+    const locRender = render(<LocalizationInputCard isTauri={true} guided compact />);
+    const imeSelect = within(locRender.container).getByLabelText(
       en.guided.purposeStep.summaryImePrefix.replace(/[:：]\s*$/, ""),
     );
     expect(imeSelect.textContent).not.toContain("IBus");
     expect(imeSelect.textContent).not.toContain("Fcitx");
     expect(imeSelect.textContent).toContain("Latin / European keyboards");
+    locRender.unmount();
 
     // 3. Pick Custom -> toggle button can actually collapse the fine-tune drawer (no dead button)
     await user.click(screen.getByTestId("guided-purpose-custom"));
@@ -1515,12 +1587,10 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       screen.getByRole("button", { name: en.guided.purposeStep.tuneToggleOpen }),
     ).toBeInTheDocument();
 
-    // 4. Web region switch to CN while softwareTouched is false auto-populates cn_daily apps (WeChat/QQ/WPS)
+    // 4. Switching region to CN keeps IME untouched, and picking Everyday populates cn_daily apps (WeChat/QQ)
+    useIntentStore.getState().switchRegion("cn");
+    expect(useIntentStore.getState().experience.ime_preset).toBe("none");
     await user.click(screen.getByTestId("guided-purpose-everyday"));
-    await user.selectOptions(
-      screen.getByLabelText(en.guided.purposeStep.webRegionTitle),
-      "cn",
-    );
     expect(useIntentStore.getState().software.curated_ids).toContain("wechat");
     expect(useIntentStore.getState().software.flatpak_ids).toContain("com.qq.QQ");
 
@@ -1834,8 +1904,9 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       screen.getAllByText(en.flashExtras.readinessMsgs.usbDiskTooSmall).length,
     ).toBeGreaterThan(0);
 
-    // Open network drawer & verify timezone search keeps selected timezone option
-    await user.click(screen.getByTestId("guided-edit-network-btn"));
+    // Verify timezone search inside LocalizationInputCard keeps selected timezone option
+    cleanup();
+    render(<LocalizationInputCard isTauri={true} compact={false} />);
     const tzSearch = screen.getByLabelText(en.v05.account.timezoneSearchPlaceholder);
     await user.type(tzSearch, "Tokyo");
     const tzSelect = document.getElementById("gfl-input-timezone") as HTMLSelectElement;
@@ -1903,5 +1974,469 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
         "/tmp/goforlinux-diagnostics.json",
       ),
     );
+  });
+
+  it("shows EnvironmentBar deviation warning + 1-click host restore, keeps Expert DOM IDs unique, opens in-place modal for env validation errors, and never blocks Web export on Desktop-only fields", async () => {
+    const user = userEvent.setup();
+
+    // 1. Desktop Guided: switching region to JP shows semantic deviation badge & restores PC defaults cleanly
+    useEnvStore.setState({
+      uiModePreference: "guided",
+      guidedStep: 0,
+      hostInfo: {
+        os_locale: "zh-CN",
+        posix_locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+        host_os: "windows",
+        supports_usb_flashing: true,
+        supports_wifi_import: true,
+      },
+    });
+    vi.mocked(gflApi.getHostDefaults).mockResolvedValue({
+      os_locale: "zh-CN",
+      posix_locale: "zh_CN.UTF-8",
+      timezone: "Asia/Shanghai",
+      keyboard_layout: "us",
+      keyboard_variant: null,
+      region_profile: "cn",
+      host_os: "windows",
+      supports_usb_flashing: true,
+      supports_wifi_import: true,
+    });
+    useIntentStore.setState({
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+      },
+      experience: {
+        ime_preset: "pinyin",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        windows_like_desktop: true,
+      },
+      useMirrors: false,
+    });
+    render(<App />);
+    expect(screen.queryByTestId("env-modified-badge")).toBeNull();
+
+    useIntentStore.getState().switchRegion("jp");
+    await waitFor(() => {
+      expect(screen.getByTestId("env-modified-badge")).toBeInTheDocument();
+    });
+    expect(useIntentStore.getState().localization.locale).toBe("zh_CN.UTF-8");
+    expect(useIntentStore.getState().experience.ime_preset).toBe("pinyin");
+    expect(useIntentStore.getState().localization.keyboard_layout).toBe("us");
+
+    await user.click(screen.getByTestId("env-reset-host-btn"));
+    expect(useIntentStore.getState().localization.region_profile).toBe("cn");
+    expect(screen.queryByTestId("env-modified-badge")).toBeNull();
+
+    // 2. Guided Step 4: invalid `no_proxy` while `proxy.mode === "none"` opens EnvironmentBar modal IN PLACE without kicking user off Step 4
+    useEnvStore.setState({ guidedStep: 3 });
+    useIntentStore.setState({
+      displayName: "Alex",
+      username: "alex",
+      plainPassword: "password123",
+      confirmPassword: "password123",
+      hostname: "alex-pc",
+      proxy: {
+        mode: "none",
+        http_url: null,
+        https_url: null,
+        no_proxy: "bad host with spaces",
+      },
+      submitAttempted: true,
+    });
+    await waitFor(() => {
+      expect(screen.getByText(en.guided.setupStep.title)).toBeInTheDocument();
+    });
+    const noProxyFixBtn = screen.getByRole("button", {
+      name: new RegExp(
+        `${en.step2.validation.noProxyInvalid.slice(0, 14)}.*${en.flashExtras.readinessFixAction}`,
+        "i",
+      ),
+    });
+    await user.click(noProxyFixBtn);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("dialog", { name: en.envBar.modalTitle }),
+      ).toBeInTheDocument();
+    });
+    expect(useEnvStore.getState().guidedStep).toBe(3);
+    expect(document.getElementById("gfl-input-no-proxy")).toBeInTheDocument();
+    // Close modal and verify Linux To Go collapsed image bar still exposes 1-click GitHub mirror shortcut
+    useEnvStore.getState().closeEnvModal();
+    useIntentStore.setState((s) => ({
+      output: { ...s.output, mode: "linux_to_go" },
+    }));
+    const togoGhBtn = await screen.findByTestId("guided-togo-github-mirror-btn");
+    await user.click(togoGhBtn);
+    await waitFor(() => {
+      expect(
+        screen.getByRole("dialog", { name: en.envBar.modalTitle }),
+      ).toBeInTheDocument();
+      expect(document.getElementById("gfl-input-github-mirror")).toBeInTheDocument();
+    });
+    cleanup();
+
+    // 3. Desktop Expert mode: zero duplicate DOM IDs across every tab and quick-jump buttons navigate cleanly
+    useEnvStore.setState({
+      uiModePreference: "expert",
+      envModalOpen: false,
+    });
+    useIntentStore.setState({
+      section: "system",
+      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost" },
+    });
+    render(<App />);
+    for (const sec of ["system", "apps", "account", "flash"] as const) {
+      useIntentStore.setState({ section: sec });
+      await waitFor(() => {
+        const ids = Array.from(document.querySelectorAll("[id]")).map(
+          (el) => el.id,
+        );
+        const dupes = ids.filter((id, i) => ids.indexOf(id) !== i);
+        expect(dupes, `duplicate DOM ids in section=${sec}`).toEqual([]);
+      });
+    }
+    await user.click(screen.getByTestId("env-bar-jump-network"));
+    expect(useIntentStore.getState().section).toBe("account");
+    expect(useIntentStore.getState().pendingFocusDomId).toBe("gfl-select-region");
+    cleanup();
+
+    // 4. Web Expert mode: Desktop-only invalid timezone/keyboard_variant MUST NOT block Web recipe readiness
+    useEnvStore.setState({
+      appMode: "web",
+      isTauri: false,
+      uiModePreference: "expert",
+    });
+    useIntentStore.setState({
+      section: "system",
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "NOT A VALID TZ",
+        keyboard_layout: "us",
+        keyboard_variant: "BAD VARIANT!!!",
+        region_profile: "global",
+      },
+      submitAttempted: true,
+    });
+    render(<App />);
+    expect(
+      screen.getByText(en.workbench.status.webWorkshopReady),
+    ).toBeInTheDocument();
+  });
+
+  it("uses non-nested inline reset confirmation in EnvironmentBar, restores modal trigger focus, and atomically locks EnvironmentBar + DownloadNetworkCard controls when isBusy", async () => {
+    const user = userEvent.setup();
+
+    // 1. Guided EnvironmentBar: inline two-step reset confirmation (strictly 1 Radix dialog, never nested)
+    useEnvStore.setState({
+      appMode: "desktop",
+      isTauri: true,
+      uiModePreference: "guided",
+      envModalOpen: false,
+      envModalFocusDomId: null,
+      hostInfo: {
+        os_locale: "zh-CN",
+        posix_locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+        host_os: "windows",
+        supports_usb_flashing: true,
+        supports_wifi_import: true,
+      },
+    });
+    useIntentStore.setState({
+      distroId: "bazzite-kde",
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "jp",
+      },
+    });
+
+    render(<EnvironmentBar mode="guided" />);
+    const adjustBtn = screen.getByTestId("env-bar-adjust-btn");
+    await user.click(adjustBtn);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+
+    // Entering reset confirmation stays inside the single dialog (zero nested Radix modals),
+    // links description via aria-describedby, and focuses Cancel
+    await user.click(screen.getByTestId("env-reset-all-btn"));
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    const confirmRegion = screen.getByTestId("env-reset-all-confirm");
+    expect(confirmRegion).toHaveAttribute(
+      "aria-describedby",
+      "gfl-env-reset-all-body",
+    );
+    expect(confirmRegion).toHaveTextContent(en.studio.resetModalTitle);
+    expect(confirmRegion).toHaveTextContent(en.studio.resetModalBody);
+    const cancelBtn = within(confirmRegion).getByRole("button", {
+      name: en.step4.cancel,
+    });
+    expect(cancelBtn).toHaveFocus();
+
+    // Cancelling keeps the Environment modal open, restores focus to trigger, and preserves preferences
+    await user.click(cancelBtn);
+    expect(screen.queryByTestId("env-reset-all-confirm")).toBeNull();
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(screen.getByTestId("env-reset-all-btn")).toHaveFocus();
+    expect(useIntentStore.getState().distroId).toBe("bazzite-kde");
+
+    // Pressing Escape while confirmation is open dismisses modal WITHOUT resetting, clears stale state,
+    // and restores keyboard focus back to the trigger button
+    await user.click(screen.getByTestId("env-reset-all-btn"));
+    expect(screen.getByTestId("env-reset-all-confirm")).toBeInTheDocument();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(useIntentStore.getState().distroId).toBe("bazzite-kde");
+    await waitFor(() => {
+      expect(adjustBtn).toHaveFocus();
+    });
+
+    // Closing via X while confirmation is open also clears stale state without resetting
+    await user.click(adjustBtn);
+    expect(screen.queryByTestId("env-reset-all-confirm")).toBeNull();
+    await user.click(screen.getByTestId("env-reset-all-btn"));
+    await user.click(screen.getByRole("button", { name: en.recipes.close }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(useIntentStore.getState().distroId).toBe("bazzite-kde");
+    await waitFor(() => {
+      expect(adjustBtn).toHaveFocus();
+    });
+
+    // While modal is open and isBusy becomes true (via restoringUsb), lockClose blocks Escape and modal controls lock
+    await user.click(adjustBtn);
+    expect(screen.queryByTestId("env-reset-all-confirm")).toBeNull();
+    useBuildStore.setState({ restoringUsb: true });
+    await waitFor(() => {
+      expect(screen.getByTestId("env-reset-all-btn")).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: en.recipes.close }),
+      ).toBeDisabled();
+      expect(
+        screen.getByRole("button", { name: en.guided.setupStep.regionDoneBtn }),
+      ).toBeDisabled();
+    });
+    await user.keyboard("{Escape}");
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    useBuildStore.setState({ restoringUsb: false });
+    await waitFor(() => {
+      expect(screen.getByTestId("env-reset-all-btn")).not.toBeDisabled();
+    });
+
+    // Confirming resets preferences, closes dialog, and restores focus to adjust trigger
+    await user.click(screen.getByTestId("env-reset-all-btn"));
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    await user.click(
+      within(screen.getByTestId("env-reset-all-confirm")).getByRole("button", {
+        name: en.studio.resetModalConfirm,
+      }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(useIntentStore.getState().distroId).toBe("ubuntu-26.04-lts-desktop");
+    expect(useIntentStore.getState().localization.region_profile).toBe("cn");
+    await waitFor(() => {
+      expect(adjustBtn).toHaveFocus();
+    });
+    cleanup();
+
+    // 1b. Web Guided EnvironmentBar: single-dialog inline reset confirmation works without Desktop hostInfo
+    useEnvStore.setState({
+      appMode: "web",
+      isTauri: false,
+      uiModePreference: "guided",
+      hostInfo: null,
+      envModalOpen: false,
+    });
+    useIntentStore.setState({
+      distroId: "bazzite-kde",
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "America/Los_Angeles",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "jp",
+      },
+    });
+    render(<EnvironmentBar mode="guided" />);
+    await user.click(screen.getByTestId("env-bar-adjust-btn"));
+    await user.click(screen.getByTestId("env-reset-all-btn"));
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    await user.click(
+      within(screen.getByTestId("env-reset-all-confirm")).getByRole("button", {
+        name: en.studio.resetModalConfirm,
+      }),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(useIntentStore.getState().distroId).toBe("ubuntu-26.04-lts-desktop");
+    expect(useIntentStore.getState().localization.region_profile).toBe("global");
+    cleanup();
+
+    // 2. Web Expert EnvironmentBar: inline region <select> locks when isBusy and ignores interaction
+    useEnvStore.setState({
+      appMode: "web",
+      isTauri: false,
+      uiModePreference: "expert",
+    });
+    useIntentStore.setState({
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "America/Los_Angeles",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
+    });
+    useBuildStore.setState({ building: false });
+    render(<EnvironmentBar mode="expert" />);
+    const webInlineRegion = document.getElementById(
+      "gfl-web-select-region",
+    ) as HTMLSelectElement;
+    expect(webInlineRegion).not.toBeDisabled();
+    useBuildStore.setState({ building: true });
+    await waitFor(() => {
+      expect(webInlineRegion).toBeDisabled();
+    });
+    await user.selectOptions(webInlineRegion, "jp");
+    expect(useIntentStore.getState().localization.region_profile).toBe("global");
+    cleanup();
+
+    // 3. DownloadNetworkCard Web mode: fieldset locks region <select> when isBusy (including benchmarkingDiskId)
+    render(<DownloadNetworkCard isTauri={false} />);
+    const webCardRegion = document.getElementById(
+      "gfl-select-region",
+    ) as HTMLSelectElement;
+    expect(screen.getByTestId("download-network-card")).toBeDisabled();
+    expect(webCardRegion).toBeDisabled();
+    await user.selectOptions(webCardRegion, "cn");
+    expect(useIntentStore.getState().localization.region_profile).toBe("global");
+    useBuildStore.setState({ building: false });
+    useHardwareStore.setState({ benchmarkingDiskId: "\\\\.\\PhysicalDrive1" });
+    await waitFor(() => {
+      expect(webCardRegion).toBeDisabled();
+    });
+    useHardwareStore.setState({ benchmarkingDiskId: null });
+    await waitFor(() => {
+      expect(webCardRegion).not.toBeDisabled();
+    });
+    cleanup();
+
+    // 4. DownloadNetworkCard Desktop mode: fieldset atomically locks region, speedtest, toggles,
+    // disclosure, GitHub mirror, and proxy inputs when isBusy with zero store mutations
+    useEnvStore.setState({ appMode: "desktop", isTauri: true });
+    useIntentStore.setState({
+      useMirrors: true,
+      githubMirror: null,
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "America/Los_Angeles",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
+      proxy: {
+        mode: "manual",
+        http_url: "http://127.0.0.1:7890",
+        https_url: "http://127.0.0.1:7890",
+        no_proxy: "localhost,127.0.0.1",
+      },
+    });
+    useBuildStore.setState({ building: true });
+    render(<DownloadNetworkCard isTauri={true} compact={false} />);
+    const regionSelect = document.getElementById(
+      "gfl-select-region",
+    ) as HTMLSelectElement;
+    const ghInput = document.getElementById(
+      "gfl-input-github-mirror",
+    ) as HTMLInputElement;
+    const ghPresetBtn = screen.getByRole("button", {
+      name: "https://gh-proxy.org",
+    });
+    const proxyHttp = document.getElementById(
+      "gfl-input-proxy-http",
+    ) as HTMLInputElement;
+    const proxyHttps = document.getElementById(
+      "gfl-input-proxy-https",
+    ) as HTMLInputElement;
+    const noProxy = document.getElementById(
+      "gfl-input-no-proxy",
+    ) as HTMLInputElement;
+    const useMirrorsToggle = screen.getByRole("checkbox", {
+      name: new RegExp(en.accountExtras.useMirrorsToggle.slice(0, 24), "i"),
+    });
+    const proxyToggle = screen.getByRole("checkbox", {
+      name: en.step2.proxyToggle,
+    });
+    const disclosureBtn = screen.getByRole("button", {
+      name: new RegExp(en.v05.account.mirrorProxyTitle.slice(0, 16), "i"),
+    });
+    const speedtestBtns = screen.getAllByRole("button", {
+      name: en.step2.runSpeedtest,
+    });
+
+    expect(screen.getByTestId("download-network-card")).toBeDisabled();
+    expect(regionSelect).toBeDisabled();
+    expect(useMirrorsToggle).toBeDisabled();
+    expect(disclosureBtn).toBeDisabled();
+    expect(speedtestBtns.length).toBeGreaterThanOrEqual(2);
+    for (const btn of speedtestBtns) {
+      expect(btn).toBeDisabled();
+    }
+    expect(ghInput).toBeDisabled();
+    expect(ghPresetBtn).toBeDisabled();
+    expect(
+      screen.getByRole("button", {
+        name: en.accountExtras.githubMirrorDirectPreset,
+      }),
+    ).toBeDisabled();
+    expect(proxyToggle).toBeDisabled();
+    expect(proxyHttp).toBeDisabled();
+    expect(proxyHttps).toBeDisabled();
+    expect(noProxy).toBeDisabled();
+
+    // Attempting interactions while busy must NOT mutate store state
+    await user.selectOptions(regionSelect, "cn");
+    await user.click(ghPresetBtn);
+    await user.click(useMirrorsToggle);
+    await user.click(proxyToggle);
+    await user.type(ghInput, "https://mirror.example");
+    await user.type(proxyHttp, "99");
+    await user.type(proxyHttps, "99");
+    await user.type(noProxy, ",evil");
+    expect(useIntentStore.getState().localization.region_profile).toBe("global");
+    expect(useIntentStore.getState().githubMirror).toBeNull();
+    expect(useIntentStore.getState().useMirrors).toBe(true);
+    expect(useIntentStore.getState().proxy).toEqual({
+      mode: "manual",
+      http_url: "http://127.0.0.1:7890",
+      https_url: "http://127.0.0.1:7890",
+      no_proxy: "localhost,127.0.0.1",
+    });
+
+    useBuildStore.setState({ building: false });
+    await waitFor(() => {
+      expect(regionSelect).not.toBeDisabled();
+      expect(useMirrorsToggle).not.toBeDisabled();
+      expect(disclosureBtn).not.toBeDisabled();
+      expect(ghInput).not.toBeDisabled();
+      expect(ghPresetBtn).not.toBeDisabled();
+      expect(proxyHttp).not.toBeDisabled();
+      expect(proxyHttps).not.toBeDisabled();
+      expect(noProxy).not.toBeDisabled();
+    });
   });
 });

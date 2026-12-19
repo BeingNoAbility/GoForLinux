@@ -1,7 +1,7 @@
 import type { Dictionary } from "./en.ts";
 
 export const jaJP: Dictionary = {
-  regionLabel: "ネットワーク地域",
+  regionLabel: "ダウンロードミラー地域",
   regions: {
     global: "グローバル (標準)",
     cn: "中国本土 (CN)",
@@ -14,9 +14,9 @@ export const jaJP: Dictionary = {
   },
   workbench: {
     sections: {
-      system: "OSと用途",
-      apps: "アプリ選択",
-      account: "アカウントと通信",
+      system: "OSと言語・入力",
+      apps: "アプリとオフライン",
+      account: "アカウントとネットワーク",
       flash: "確認と作成",
     },
     subtitles: {
@@ -54,18 +54,16 @@ export const jaJP: Dictionary = {
     },
   },
   accountExtras: {
-    sectionTitle: "管理者アカウント、ネットワーク地域、言語・タイムゾーン",
+    sectionTitle: "管理者アカウントとネットワーク",
     sectionSubtitle:
-      "管理者アカウント、システム言語、タイムゾーン、キーボード配列を設定します。",
+      "管理者アカウントを設定し、必要に応じて Wi-Fi 自動接続・ダウンロードミラー・プロキシを調整します。",
     webPrivacyNotice:
-      "Web工房ではOS、地域、アプリ構成をカスタマイズできます。ユーザー名、パスワード、SSH公開鍵はデスクトップアプリでメディアを作成する際に入力します。",
-    derivedSummaryLabel: "システム識別子とキーボード",
+      "Web工房ではOS、入力方式、ミラー地域、アプリ構成をカスタマイズできます。ユーザー名、パスワード、SSH公開鍵はデスクトップアプリでメディアを作成する際に入力します。",
+    derivedSummaryLabel: "システム識別子",
     passwordHint: "ログインと sudo 権限昇格に必須（4文字以上）",
-    regionCardTitle: "地域プロファイル、システム言語、タイムゾーン",
+    regionCardTitle: "ダウンロードミラーとネットワーク経路",
     regionSwitchDesc:
-      "地域を切り替えると、最適なミラーサーバー群、標準言語、日本語入力（Mozc）などが一括設定されます。",
-    regionPrunedNotice:
-      "選択した地域で提供されていないアプリを自動的に除外しました: ",
+      "ダウンロードミラーとパッケージ取得元のみを変更します。システム言語・入力方式・キーボード配列・選択済みアプリは変わりません。",
     sshKeysLabel: "SSH 公開鍵の事前登録（任意）",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation（1行に1鍵）",
@@ -1030,7 +1028,7 @@ export const jaJP: Dictionary = {
       webRegionTitle: "お住まいの地域",
       webRegionHint: "地域に合う定番アプリ・日本語入力・高速ミラーを自動で合わせます。",
       bazziteCnMirrorHint:
-        "注：Bazzite ゲーミングイメージは約 8 GB です（16 GB 以上の USB が必要）。中国本土ネットワークではステップ 4 で HTTPS GitHub ミラーを設定すると高速化できます。",
+        "注：Bazzite ゲーミングイメージは約 8 GB です（16 GB 以上の USB が必要）。中国本土ネットワークでは画面上部の環境バーから HTTPS GitHub ミラーを設定すると高速化できます。",
     },
     appsStep: {
       title: "これらの定番アプリも一緒に入れますか？",
@@ -1067,7 +1065,7 @@ export const jaJP: Dictionary = {
       regionMirrorsOff: "公式サーバーのみ",
       regionLocalImageTag: "ローカルイメージ",
       regionGithubMirrorTag: "GitHub 高速化 ON",
-      driveTitle: "4. 作成先のドライブを選択",
+      driveTitle: "3. 作成先のドライブを選択",
       confirmTitle: "作成前の最終確認",
       confirmRowGoal: "作成内容",
       confirmRowSystem: "OS とアプリ",
@@ -1094,5 +1092,47 @@ export const jaJP: Dictionary = {
       webHandoffSubtitle:
         "リンクをコピーするか QR コードで PC へ送り、デスクトップ版でそのまま作成できます（パスワード等の秘密情報は一切含まれません）。",
     },
+  },
+  envBar: {
+    ariaLabel: "システム環境とダウンロードミラー",
+    localizationCardTitle: "システム言語・入力方式・キーボード配列",
+    localizationWebHint:
+      "システム言語・タイムゾーン・キーボード配列はデスクトップアプリ起動時に自動検出されます。",
+    keyboardUsHint:
+      "一般的な US/英語配列キーボードは US (QWERTY)、日本語配列は JIS を選択してください。",
+    timezoneAndVariantTitle: "タイムゾーンとキーボード変種",
+    regionShort: {
+      global: "グローバル",
+      cn: "中国ミラー",
+      jp: "日本ミラー",
+      kr: "韓国ミラー",
+    },
+    officialOnlyShort: "公式のみ",
+    imeShort: {
+      none: "IMEなし",
+      pinyin: "ピンイン",
+      mozc: "Mozc",
+      hangul: "ハングル",
+    },
+    modifiedFromHostBadge: "PC の既定値と異なります",
+    resetToHostBtn: "PC の既定値に戻す",
+    adjustBtn: "調整",
+    jumpLocalizationBtn: "言語・入力",
+    jumpNetworkBtn: "ミラー・プロキシ",
+    modalTitle: "システム環境とダウンロード設定",
+    modalSubtitle:
+      "システム言語・入力方式・キーボード配列はダウンロードミラー地域と完全に独立しています。",
+    resetAllPrefsBtn: "すべての設定を初期化…",
+    offlineSummaryOn: "オフラインアプリ同梱 ON (GFLCACHE)",
+    offlineSummaryOff:
+      "オフライン同梱 OFF（選択アプリは初回起動時にオンライン導入）",
+    offlineChangeInAppsBtn: "アプリタブで変更",
+    offlineSidebarOn: "オフライン対応",
+    guidedImageBarAuto: "公式検証済みイメージを自動取得",
+    guidedImageBarLocal: "ローカルイメージを使用",
+    guidedImageBarToggle: "ローカルイメージ / GitHub ミラー",
+    summaryKeyboardLabel: "キーボード",
+    summaryRouteLabel: "ダウンロード経路",
+    webRegionInlineLabel: "ダウンロードミラー",
   },
 };

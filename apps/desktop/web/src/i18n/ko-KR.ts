@@ -1,7 +1,7 @@
 import type { Dictionary } from "./en.ts";
 
 export const koKR: Dictionary = {
-  regionLabel: "네트워크 지역",
+  regionLabel: "다운로드 미러 지역",
   regions: {
     global: "글로벌 (기본값)",
     cn: "중국 본토 (CN)",
@@ -14,8 +14,8 @@ export const koKR: Dictionary = {
   },
   workbench: {
     sections: {
-      system: "시스템 및 모드",
-      apps: "앱 선택",
+      system: "시스템 및 언어",
+      apps: "앱 및 오프라인",
       account: "계정 및 네트워크",
       flash: "확인 및 제작",
     },
@@ -54,18 +54,16 @@ export const koKR: Dictionary = {
     },
   },
   accountExtras: {
-    sectionTitle: "관리자 계정, 네트워크 지역 및 언어·시간대",
+    sectionTitle: "관리자 계정 및 네트워크",
     sectionSubtitle:
-      "관리자 계정, 시스템 언어, 시간대 및 키보드 레이아웃을 설정합니다.",
+      "관리자 계정을 설정하고 필요 시 Wi-Fi 자동 연결, 다운로드 미러 및 프록시를 조정합니다.",
     webPrivacyNotice:
-      "웹 공방에서는 배포판, 지역 및 앱 구성을 맞춤 설정할 수 있습니다. 계정 이름, 비밀번호 및 SSH 키는 데스크톱 앱에서 미디어를 제작할 때 입력합니다.",
-    derivedSummaryLabel: "시스템 식별자 및 키보드",
+      "웹 공방에서는 배포판, 입력기, 다운로드 미러 및 앱 구성을 맞춤 설정할 수 있습니다. 계정 이름, 비밀번호 및 SSH 키는 데스크톱 앱에서 미디어를 제작할 때 입력합니다.",
+    derivedSummaryLabel: "시스템 식별자",
     passwordHint: "로그인 및 sudo 권한 승격에 필수 (최소 4자)",
-    regionCardTitle: "지역 프로필, 시스템 언어 및 시간대",
+    regionCardTitle: "다운로드 미러 및 네트워크 경로",
     regionSwitchDesc:
-      "지역을 변경하면 미러 서버 풀, 기본 시스템 언어, 한국어(Hangul) 등 입력기 프리셋이 함께 최적화됩니다.",
-    regionPrunedNotice:
-      "새 지역에서 제공되지 않는 앱이 자동으로 제외되었습니다: ",
+      "다운로드 미러 및 패키지 저장소만 변경하며, 시스템 언어·입력기·키보드 배열·선택한 앱은 바뀌지 않습니다.",
     sshKeysLabel: "SSH 공개 키 사전 등록 (선택)",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (줄당 하나의 키)",
@@ -1024,7 +1022,7 @@ export const koKR: Dictionary = {
       webRegionTitle: "사용 지역",
       webRegionHint: "지역에 맞는 필수 앱, 입력기, 빠른 미러 서버를 자동으로 맞춰줍니다.",
       bazziteCnMirrorHint:
-        "안내: Bazzite 게이밍 이미지는 약 8 GB입니다 (16 GB 이상 USB 필요). 중국 본토 네트워크에서는 4단계에서 HTTPS GitHub 미러를 설정해 다운로드 속도를 높일 수 있습니다.",
+        "안내: Bazzite 게이밍 이미지는 약 8 GB입니다 (16 GB 이상 USB 필요). 중국 본토 네트워크에서는 화면 상단 환경 표시줄에서 HTTPS GitHub 미러를 설정해 다운로드 속도를 높일 수 있습니다.",
     },
     appsStep: {
       title: "자주 쓰는 앱도 함께 설치해 드릴까요?",
@@ -1061,7 +1059,7 @@ export const koKR: Dictionary = {
       regionMirrorsOff: "공식 서버만 사용",
       regionLocalImageTag: "로컬 이미지",
       regionGithubMirrorTag: "GitHub 가속 켜짐",
-      driveTitle: "4. 대상 드라이브 선택",
+      driveTitle: "3. 대상 드라이브 선택",
       confirmTitle: "제작 전 최종 확인",
       confirmRowGoal: "제작 대상",
       confirmRowSystem: "시스템 및 앱",
@@ -1088,5 +1086,47 @@ export const koKR: Dictionary = {
       webHandoffSubtitle:
         "링크를 복사하거나 QR 코드를 스캔해 PC의 데스크톱 앱으로 그대로 가져가세요 — 비밀번호 등 개인정보는 저장되지 않습니다.",
     },
+  },
+  envBar: {
+    ariaLabel: "시스템 환경 및 다운로드 미러",
+    localizationCardTitle: "시스템 언어, 입력기 및 키보드 배열",
+    localizationWebHint:
+      "대상 시스템 언어, 시간대 및 키보드 배열은 데스크톱 앱을 열 때 자동으로 감지됩니다.",
+    keyboardUsHint:
+      "표준 ANSI 키보드는 US (QWERTY), 한국어 전용 배열은 두벌식을 선택하세요.",
+    timezoneAndVariantTitle: "시간대 및 키보드 변형",
+    regionShort: {
+      global: "글로벌 미러",
+      cn: "중국 미러",
+      jp: "일본 미러",
+      kr: "한국 미러",
+    },
+    officialOnlyShort: "공식 원본만",
+    imeShort: {
+      none: "입력기 없음",
+      pinyin: "병음",
+      mozc: "Mozc",
+      hangul: "한글",
+    },
+    modifiedFromHostBadge: "이 PC 기본값과 다름",
+    resetToHostBtn: "PC 기본값 복원",
+    adjustBtn: "조정",
+    jumpLocalizationBtn: "언어 및 입력",
+    jumpNetworkBtn: "미러 및 프록시",
+    modalTitle: "시스템 환경 및 다운로드 미러 설정",
+    modalSubtitle:
+      "시스템 언어, 입력기, 키보드 배열은 다운로드 미러 지역과 완전히 독립되어 있습니다.",
+    resetAllPrefsBtn: "모든 환경설정 초기화…",
+    offlineSummaryOn: "오프라인 앱 번들 켜짐 (GFLCACHE)",
+    offlineSummaryOff:
+      "오프라인 번들 꺼짐 (선택한 앱은 첫 부팅 시 온라인 설치)",
+    offlineChangeInAppsBtn: "앱 탭에서 변경",
+    offlineSidebarOn: "오프라인 포함",
+    guidedImageBarAuto: "공식 검증 이미지 자동 다운로드",
+    guidedImageBarLocal: "로컬 이미지 사용",
+    guidedImageBarToggle: "로컬 이미지 / GitHub 미러",
+    summaryKeyboardLabel: "키보드",
+    summaryRouteLabel: "다운로드 경로",
+    webRegionInlineLabel: "다운로드 미러",
   },
 };

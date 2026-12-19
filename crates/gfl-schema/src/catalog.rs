@@ -182,7 +182,8 @@ pub struct CuratedPreset {
     pub name_i18n: BTreeMap<String, String>,
     #[serde(default)]
     pub description_i18n: BTreeMap<String, String>,
-    /// Region profiles this preset is offered for (`*` = everywhere).
+    /// Regional recommendation affinity tags (`*` = universal). Represents UI recommendation
+    /// priority only — presets remain selectable and valid across all download mirror regions.
     pub regions: Vec<String>,
     #[serde(default)]
     pub enables_gaming_ready: bool,
@@ -210,6 +211,8 @@ pub struct CuratedApp {
     pub id: String,
     pub name: String,
     pub category: String,
+    /// Regional recommendation affinity tags (`*` = universal). Represents UI recommendation
+    /// priority only — apps remain searchable, selectable, and valid across all mirror regions.
     pub regions: Vec<String>,
     #[serde(default)]
     pub description_i18n: BTreeMap<String, String>,
@@ -470,7 +473,7 @@ impl RemoteCatalog {
             .ok_or_else(|| CatalogLookupError::UnknownApp(id.to_string()))
     }
 
-    /// Presets offered to a region (for the wizard's "app store" page).
+    /// Presets with regional recommendation affinity for `region` (UI ordering / CLI display).
     pub fn presets_for_region(&self, region: RegionProfile) -> Vec<&CuratedPreset> {
         self.curated_presets
             .iter()
@@ -478,7 +481,7 @@ impl RemoteCatalog {
             .collect()
     }
 
-    /// Curated apps offered to a region.
+    /// Curated apps with regional recommendation affinity for `region` (UI ordering / CLI display).
     pub fn apps_for_region(&self, region: RegionProfile) -> Vec<&CuratedApp> {
         self.curated_apps
             .iter()
@@ -1161,7 +1164,7 @@ mod tests {
             },
             network: Default::default(),
             mirrors: Default::default(),
-            experience: crate::ExperienceConfig::for_region(RegionProfile::Cn),
+            experience: crate::ExperienceConfig::for_locale("zh_CN.UTF-8"),
             software: Default::default(),
             output: Default::default(),
         };

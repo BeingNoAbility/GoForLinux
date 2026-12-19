@@ -66,6 +66,7 @@ struct CrossStackVectors {
     validation_vectors: ValidationVectors,
     software_resolution_vectors: Vec<SoftwareResolutionVector>,
     recipe_roundtrip: serde_json::Value,
+    cross_region_recipe_roundtrip: serde_json::Value,
 }
 
 fn repo_root() -> PathBuf {
@@ -289,4 +290,56 @@ fn cross_stack_golden_equivalence_contract() {
         GflRecipe::from_share_code(&deep, Some(&cat)).unwrap(),
         parsed_recipe
     );
+
+    // 6. Cross-region recipe (`region_profile: "jp"` + `cn_daily` + `wechat`) is valid in both
+    //    Rust & TS, and `apply_to_intent` preserves recipient's local `region_profile` & `locale`.
+    let cross_json_str = serde_json::to_string(&vecs.cross_region_recipe_roundtrip).unwrap();
+    let cross_recipe =
+        GflRecipe::parse_json_or_redacted_intent(&cross_json_str, Some(&cat)).unwrap();
+    let cross_share = format!("#r={}", cross_recipe.to_share_code().unwrap());
+    assert_eq!(
+        GflRecipe::from_share_code(&cross_share, Some(&cat)).unwrap(),
+        cross_recipe
+    );
+    let mut recipient_intent = UserIntent {
+        schema_version: gfl_schema::SCHEMA_VERSION,
+        target: TargetConfig {
+            distro_id: "fedora-kde-45".into(),
+            safety_mode: SafetyMode::FullWipeUnattended,
+            include_live_entry: false,
+        },
+        identity: IdentityConfig {
+            display_name: "Test".into(),
+            username: "alex".into(),
+            password_sha512: "$6$saltstring$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1".into(),
+            hostname: "alex-pc".into(),
+            auto_login: false,
+            ssh_authorized_keys: Vec::new(),
+            enable_ssh_server: false,
+        },
+        localization: LocalizationConfig {
+            locale: "zh_CN.UTF-8".into(),
+            timezone: "Asia/Shanghai".into(),
+            keyboard_layout: "us".into(),
+            keyboard_variant: None,
+            region_profile: RegionProfile::Cn,
+        },
+        network: Default::default(),
+        mirrors: Default::default(),
+        experience: Default::default(),
+        software: Default::default(),
+        output: Default::default(),
+    };
+    cross_recipe.apply_to_intent(&mut recipient_intent);
+    assert_eq!(
+        recipient_intent.target.distro_id,
+        "ubuntu-26.04-lts-desktop"
+    );
+    assert_eq!(
+        recipient_intent.localization.region_profile,
+        RegionProfile::Cn
+    );
+    assert_eq!(recipient_intent.localization.locale, "zh_CN.UTF-8");
+    assert_eq!(recipient_intent.software.preset_ids, vec!["cn_daily"]);
+    assert_eq!(recipient_intent.software.curated_ids, vec!["wechat"]);
 }

@@ -447,27 +447,11 @@ export function validateRecipe(
       if (!preset) {
         throw new Error(`Unknown starter preset \`${p}\` in recipe.`);
       }
-      if (
-        !preset.regions.includes("*") &&
-        !preset.regions.includes(validRegion)
-      ) {
-        throw new Error(
-          `Starter preset \`${p}\` is not available in region \`${validRegion}\`.`,
-        );
-      }
     }
     for (const a of curatedIds) {
       const app = catalog.curated_apps.find((x) => x.id === a);
       if (!app) {
         throw new Error(`Unknown curated app \`${a}\` in recipe.`);
-      }
-      if (
-        !app.regions.includes("*") &&
-        !app.regions.includes(validRegion)
-      ) {
-        throw new Error(
-          `Curated app \`${a}\` is not available in region \`${validRegion}\`.`,
-        );
       }
       const hasInstaller =
         Boolean(app.installers[distro.family]) ||

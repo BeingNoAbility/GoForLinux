@@ -21,6 +21,10 @@ use serde::{Deserialize, Serialize};
 pub use crate::gvariant::is_safe_ostree_ref;
 #[cfg(test)]
 use flatpak_ostree::verify_archive_z2_filez;
+pub use flatpak_ostree::{
+    FlatpakLiveVerificationReport, FlatpakLiveVerifyRequest, FlatpakRefVerification,
+    ostree_arch_for_distro, verify_flatpak_ostree_refs_live,
+};
 
 use apt::collect_direct_deb_jobs;
 use direct::{is_internal_cache_file, stage_direct_packages};
@@ -384,7 +388,9 @@ mod tests {
         verify_cached_file_magic_noalloc,
     };
     use super::flatpak_ostree::{
-        extract_gl_extension_refs, read_bounded_meta_file, write_staged_ostree_ref,
+        compare_ostree_branches, extract_gl_extension_refs, extract_vulkan_layer_branches,
+        find_ostree_ref, read_bounded_meta_file, resolve_transitive_ostree_refs,
+        write_staged_ostree_ref,
     };
     use super::*;
     use crate::gvariant::test_helpers::{
@@ -1218,6 +1224,10 @@ version = 1.4
         .await
         .unwrap_err();
         assert!(
+            matches!(err0, DownloadError::OstreeResolution(_)),
+            "expected OstreeResolution, got {err0:?}"
+        );
+        assert!(
             err0.to_string().contains("not found in Flathub summary"),
             "{err0}"
         );
@@ -1257,6 +1267,10 @@ version = 1.4
         .await
         .unwrap_err();
         assert!(
+            matches!(err2, DownloadError::OstreeResolution(_)),
+            "expected OstreeResolution, got {err2:?}"
+        );
+        assert!(
             err2.to_string().contains("not found in Flathub summary"),
             "{err2}"
         );
@@ -1273,5 +1287,232 @@ version = 1.4
             })
             .expect("expected Flathub summary progress event");
         assert_eq!(summary_ev2, (3, 6));
+    }
+
+    #[tokio::test]
+    async fn resolves_fcitx5_runtime_addons_semantic_branches_without_dragging_redundant_fdo_platform()
+     {
+        use std::cmp::Ordering;
+
+        // 1. Semantic branch comparator: 6.11 > 6.9, 26.08 > 25.08, 26.08 > 26.08-extra, stable > all.
+        assert_eq!(compare_ostree_branches("6.11", "6.9"), Ordering::Greater);
+        assert_eq!(compare_ostree_branches("26.08", "25.08"), Ordering::Greater);
+        assert_eq!(
+            compare_ostree_branches("26.08", "26.08-extra"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_ostree_branches("stable", "26.08"),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_ostree_branches("25.08", "25.08-beta"),
+            Ordering::Greater
+        );
+
+        let c_fcitx: [u8; 32] = Sha256::digest(b"COMMIT_FCITX5_APP").into();
+        let c_zh: [u8; 32] = Sha256::digest(b"COMMIT_FCITX5_CHINESE_ADDONS").into();
+        let c_mozc: [u8; 32] = Sha256::digest(b"COMMIT_FCITX5_MOZC").into();
+        let c_hangul: [u8; 32] = Sha256::digest(b"COMMIT_FCITX5_HANGUL").into();
+        let c_kde_69: [u8; 32] = Sha256::digest(b"COMMIT_KDE_PLATFORM_69").into();
+        let c_kde_611: [u8; 32] = Sha256::digest(b"COMMIT_KDE_PLATFORM_611").into();
+        let c_gl: [u8; 32] = Sha256::digest(b"COMMIT_GL_DEFAULT_2508").into();
+        let c_fdo: [u8; 32] = Sha256::digest(b"COMMIT_FDO_PLATFORM_2508_REDUNDANT").into();
+        let c_mh: [u8; 32] = Sha256::digest(b"COMMIT_MANGOHUD_2508").into();
+
+        let raw_summary = build_synthetic_arch_summary(&[
+            (
+                "app/org.fcitx.Fcitx5/x86_64/stable",
+                c_fcitx,
+                Some("[Application]\nruntime = org.kde.Platform/x86_64/6.11\n"),
+            ),
+            (
+                "runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/x86_64/stable",
+                c_zh,
+                Some(
+                    "[Runtime]\nname=org.fcitx.Fcitx5.Addon.ChineseAddons\n\
+                     [ExtensionOf]\nref = app/org.fcitx.Fcitx5/x86_64/stable\n\
+                     runtime = org.kde.Platform/x86_64/6.11\n",
+                ),
+            ),
+            (
+                "runtime/org.fcitx.Fcitx5.Addon.Mozc/x86_64/stable",
+                c_mozc,
+                Some(
+                    "[Runtime]\n[ExtensionOf]\nref=app/org.fcitx.Fcitx5/x86_64/stable\n\
+                     runtime=org.kde.Platform/x86_64/6.11\n",
+                ),
+            ),
+            (
+                "runtime/org.fcitx.Fcitx5.Addon.Hangul/x86_64/stable",
+                c_hangul,
+                Some("[Runtime]\n[ExtensionOf]\nref=app/org.fcitx.Fcitx5/x86_64/stable\n"),
+            ),
+            (
+                "runtime/org.kde.Platform/x86_64/6.9",
+                c_kde_69,
+                Some("[Runtime]\nname=org.kde.Platform\n"),
+            ),
+            (
+                "runtime/org.kde.Platform/x86_64/6.11",
+                c_kde_611,
+                Some(
+                    "[Runtime]\nname=org.kde.Platform\n\
+                     [Extension org.freedesktop.Platform.GL]\nversions=25.08;1.4\n\
+                     [Extension org.freedesktop.Platform.VulkanLayer]\nversion=25.08\n",
+                ),
+            ),
+            // Real Flathub GL.default declares runtime=org.freedesktop.Platform/x86_64/25.08!
+            (
+                "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08",
+                c_gl,
+                Some(
+                    "[Runtime]\nruntime=org.freedesktop.Platform/x86_64/25.08\n\
+                     [ExtensionOf]\nref=runtime/org.freedesktop.Platform/x86_64/25.08\n",
+                ),
+            ),
+            (
+                "runtime/org.freedesktop.Platform/x86_64/25.08",
+                c_fdo,
+                Some("[Runtime]\nname=org.freedesktop.Platform\n"),
+            ),
+            (
+                "runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/x86_64/25.08",
+                c_mh,
+                Some("[Runtime]\nname=org.freedesktop.Platform.VulkanLayer.MangoHud\n"),
+            ),
+        ]);
+        let arch_refs = crate::gvariant::parse_arch_summary(&raw_summary).unwrap();
+
+        // 2. Semantic selection picks 6.11 over 6.9 (lexicographic .rfind() would wrongly pick 6.9!).
+        let picked_kde = find_ostree_ref(&arch_refs, "org.kde.Platform", "x86_64").unwrap();
+        assert_eq!(picked_kde.ref_name, "runtime/org.kde.Platform/x86_64/6.11");
+
+        // 3. VulkanLayer branch extraction works for pure KDE runtime.
+        let vl_branches = extract_vulkan_layer_branches(
+            arch_refs["runtime/org.kde.Platform/x86_64/6.11"]
+                .flatpak_metadata_ini
+                .as_deref()
+                .unwrap(),
+            "x86_64",
+        )
+        .unwrap();
+        assert_eq!(vl_branches, vec!["25.08".to_string()]);
+
+        // 4. Transitive resolution for Fcitx5 + all 3 addons + gaming_ready=true:
+        //    - resolves runtime/org.fcitx.Fcitx5.Addon.*
+        //    - resolves KDE Platform 6.11, GL.default/25.08, and MangoHud/25.08
+        //    - MUST NOT drag in redundant runtime/org.freedesktop.Platform/x86_64/25.08!
+        let requested = vec![
+            "org.fcitx.Fcitx5".to_string(),
+            "org.fcitx.Fcitx5.Addon.ChineseAddons".to_string(),
+            "org.fcitx.Fcitx5.Addon.Mozc".to_string(),
+            "org.fcitx.Fcitx5.Addon.Hangul".to_string(),
+        ];
+        let (resolved, online_only) =
+            resolve_transitive_ostree_refs(&arch_refs, &requested, "x86_64", true).unwrap();
+        let names: Vec<&str> = resolved.iter().map(|e| e.ref_name.as_str()).collect();
+        assert!(online_only.is_empty());
+        assert!(names.contains(&"app/org.fcitx.Fcitx5/x86_64/stable"));
+        assert!(names.contains(&"runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/x86_64/stable"));
+        assert!(names.contains(&"runtime/org.fcitx.Fcitx5.Addon.Mozc/x86_64/stable"));
+        assert!(names.contains(&"runtime/org.fcitx.Fcitx5.Addon.Hangul/x86_64/stable"));
+        assert!(names.contains(&"runtime/org.kde.Platform/x86_64/6.11"));
+        assert!(names.contains(&"runtime/org.freedesktop.Platform.GL.default/x86_64/25.08"));
+        assert!(
+            names.contains(&"runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/x86_64/25.08")
+        );
+        assert!(
+            !names.contains(&"runtime/org.freedesktop.Platform/x86_64/25.08"),
+            "GL.default must NOT drag in ~197 MiB redundant org.freedesktop.Platform: {names:?}"
+        );
+
+        // 5. Missing ref and missing required_runtime both fail with OstreeResolution.
+        let missing_err = resolve_transitive_ostree_refs(
+            &arch_refs,
+            &["org.nonexistent.App".to_string()],
+            "x86_64",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(missing_err, DownloadError::OstreeResolution(_)));
+
+        let broken_summary = build_synthetic_arch_summary(&[(
+            "app/org.broken.App/x86_64/stable",
+            [0x99; 32],
+            Some("[Application]\nruntime=org.missing.Platform/x86_64/99\n"),
+        )]);
+        let broken_refs = crate::gvariant::parse_arch_summary(&broken_summary).unwrap();
+        let rt_err = resolve_transitive_ostree_refs(
+            &broken_refs,
+            &["org.broken.App".to_string()],
+            "x86_64",
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(rt_err, DownloadError::OstreeResolution(_)));
+
+        // 6. Live verifier dry-run against MockServer verifies summary, .commitmeta, .index, superblock.
+        let arch_gz = gzip_bytes(&raw_summary);
+        let arch_raw_arr: [u8; 32] = Sha256::digest(&raw_summary).into();
+        let arch_raw_sha = hex::encode(arch_raw_arr);
+        let summary_idx = build_summary_idx_for_x86_64(&arch_raw_arr);
+        let part0_sha: [u8; 32] = Sha256::digest(b"PART0").into();
+
+        let mut routes: Vec<(String, Route)> = vec![
+            ("/flathub/summary.idx".into(), Route::ok(summary_idx)),
+            (
+                "/flathub/summary.idx.sig".into(),
+                Route::ok(b"FAKE_SIG".to_vec()),
+            ),
+            (
+                format!("/flathub/summaries/{arch_raw_sha}.gz"),
+                Route::ok(arch_gz),
+            ),
+        ];
+        for entry in &resolved {
+            let c_hex = &entry.commit_sha256;
+            let (d0, d1) = ostree_delta_key(&entry.commit_bytes);
+            let sb = build_superblock(&entry.commit_bytes, b"COMMIT", &part0_sha, 5, None);
+            let sb_sha: [u8; 32] = Sha256::digest(&sb).into();
+            let didx = build_delta_index(c_hex, &sb_sha);
+            routes.push((
+                format!(
+                    "/flathub/objects/{}/{}.commitmeta",
+                    &c_hex[..2],
+                    &c_hex[2..]
+                ),
+                Route::ok(b"CMETA".to_vec()),
+            ));
+            routes.push((
+                format!("/flathub/delta-indexes/{d0}/{d1}.index"),
+                Route::ok(didx),
+            ));
+            routes.push((
+                format!("/flathub/deltas/{d0}/{d1}/superblock"),
+                Route::ok(sb),
+            ));
+        }
+        let leaked: Vec<(&'static str, Route)> = routes
+            .into_iter()
+            .map(|(k, v)| (&*Box::leak(k.into_boxed_str()), v))
+            .collect();
+        let srv = MockServer::start(leaked).await;
+
+        let report = verify_flatpak_ostree_refs_live(
+            &reqwest::Client::new(),
+            &FlatpakLiveVerifyRequest {
+                repo_base_url: &srv.url("/flathub"),
+                arch: "amd64",
+                app_ids: &requested,
+                include_mangohud: true,
+                max_concurrency: 4,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.arch, "x86_64");
+        assert_eq!(report.resolved_refs.len(), resolved.len());
+        assert!(report.online_only_apps.is_empty());
     }
 }

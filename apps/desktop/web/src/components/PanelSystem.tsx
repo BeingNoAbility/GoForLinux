@@ -4,9 +4,7 @@ import type {
   AdvisoryCode,
   ContainerRuntime,
   DistroFamily,
-  ImePreset,
   OutputMode,
-  RegionProfile,
 } from "../types/gfl";
 import {
   AlertTriangle,
@@ -17,10 +15,8 @@ import {
   Film,
   Gamepad2,
   GitBranch,
-  Globe2,
   HardDrive,
   Info,
-  Keyboard,
   LayoutPanelTop,
   ShieldCheck,
   Sparkles,
@@ -33,6 +29,7 @@ import { pickI18n } from "../i18n";
 import { validateRecipe } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
 import { DotfilesTrustBanner } from "./shared/DotfilesTrustBanner";
+import { LocalizationInputCard } from "./shared/LocalizationInputCard";
 import { Button } from "./ui/Button";
 import { Disclosure } from "./ui/Disclosure";
 import { Field, SelectInput, TextInput } from "./ui/Field";
@@ -134,7 +131,6 @@ export function PanelSystem() {
     output,
     setOutput,
     localization,
-    switchRegion,
     experience,
     setExperience,
     pendingRecipeDotfilesRepo,
@@ -194,10 +190,18 @@ export function PanelSystem() {
   const effectiveDevDrawerOpen =
     devDrawerOpen || Boolean(dotfilesError) || Boolean(pendingRecipeDotfilesRepo);
 
+  const buildFeaturedCtx = () => ({
+    region: localization.region_profile,
+    locale: localization.locale,
+    imePreset: experience.ime_preset,
+    cjkFontTuning: experience.cjk_font_tuning,
+    uiLang,
+  });
+
   const handleSelectFeaturedRecipe = (
     tpl: (typeof FEATURED_RECIPE_TEMPLATES)[number],
   ) => {
-    const built = tpl.build(localization.region_profile, uiLang);
+    const built = tpl.build(buildFeaturedCtx());
     const validated = validateRecipe(built, catalog);
     applyRecipe(validated);
     const msg = `${t.v05.modes.recipeAppliedToast} ${tpl.title[uiLang]}`;
@@ -324,29 +328,6 @@ export function PanelSystem() {
         </section>
       )}
 
-      {/* Web Recipe Studio: Inline Region & Mirror Strategy Picker */}
-      {!isTauri && (
-        <section className="rounded-xl bg-surface-2 border border-border-subtle shadow-card p-3.5 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
-          <div className="flex items-center gap-2 text-[13px] font-semibold text-fg-primary">
-            <Globe2 className="w-4 h-4 text-accent-fg shrink-0" />
-            <label htmlFor="gfl-web-select-region">
-              {t.studio.webRegionLabel}
-            </label>
-          </div>
-          <SelectInput
-            id="gfl-web-select-region"
-            value={localization.region_profile}
-            onChange={(e) => switchRegion(e.target.value as RegionProfile)}
-            className="w-full @md:w-80 text-xs"
-          >
-            <option value="global">{t.regions.global}</option>
-            <option value="cn">{t.regions.cn}</option>
-            <option value="jp">{t.regions.jp}</option>
-            <option value="kr">{t.regions.kr}</option>
-          </SelectInput>
-        </section>
-      )}
-
       {/* Linux To Go Active Mode Clarification Banner */}
       {isToGoMode && (
         <div className="rounded-xl p-3 border bg-accent-soft border-accent-border text-xs flex items-start gap-2.5">
@@ -384,10 +365,7 @@ export function PanelSystem() {
 
         <div className="grid grid-cols-1 @md:grid-cols-2 gap-2.5">
           {FEATURED_RECIPE_TEMPLATES.map((tpl) => {
-            const candidateName = tpl.build(
-              localization.region_profile,
-              uiLang,
-            ).name;
+            const candidateName = tpl.build(buildFeaturedCtx()).name;
             const isActive =
               Boolean(activeRecipeBanner?.title) &&
               activeRecipeBanner?.title === candidateName;
@@ -683,24 +661,8 @@ export function PanelSystem() {
             onChange={(v) => setExperience({ cjk_font_tuning: v })}
           />
 
-          <div className="@lg:col-span-2 rounded-md bg-surface-well border border-border-subtle p-3 flex flex-col @md:flex-row @md:items-center justify-between gap-2.5">
-            <div className="flex items-center gap-2 text-[13px] font-medium text-fg-secondary">
-              <Keyboard className="w-4 h-4 text-fg-muted shrink-0" />
-              <label htmlFor="gfl-select-ime">{t.step1.imeLabel}</label>
-            </div>
-            <SelectInput
-              id="gfl-select-ime"
-              value={experience.ime_preset}
-              onChange={(e) =>
-                setExperience({ ime_preset: e.target.value as ImePreset })
-              }
-              className="w-full @md:w-80 text-xs"
-            >
-              <option value="none">{t.step1.imes.none}</option>
-              <option value="pinyin">{t.step1.imes.pinyin}</option>
-              <option value="mozc">{t.step1.imes.mozc}</option>
-              <option value="hangul">{t.step1.imes.hangul}</option>
-            </SelectInput>
+          <div className="@lg:col-span-2">
+            <LocalizationInputCard isTauri={isTauri} compact />
           </div>
 
           <div className="@lg:col-span-2">

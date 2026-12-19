@@ -10,9 +10,11 @@ pub mod offline_cache;
 
 pub use gvariant::is_safe_ostree_ref;
 pub use offline_cache::{
+    FlatpakLiveVerificationReport, FlatpakLiveVerifyRequest, FlatpakRefVerification,
     MAX_OSTREE_META_BYTES, OfflineCacheDirectEntry, OfflineCacheEvent, OfflineCacheManifest,
     OfflineCacheStatus, StagedDirectPackage, clear_offline_cache_dir, inspect_offline_cache_dir,
-    intent_has_offline_bundle_targets, prefetch_offline_bundle,
+    intent_has_offline_bundle_targets, ostree_arch_for_distro, prefetch_offline_bundle,
+    verify_flatpak_ostree_refs_live,
 };
 
 use std::collections::BTreeMap;
@@ -40,6 +42,8 @@ const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(150);
 pub enum DownloadError {
     #[error("no mirror could deliver the file: {0}")]
     AllMirrorsFailed(String),
+    #[error("Flatpak OSTree metadata resolution failed: {0}")]
+    OstreeResolution(String),
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("could not obtain the official checksum: {0}")]

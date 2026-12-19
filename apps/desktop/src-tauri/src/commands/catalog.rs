@@ -665,7 +665,7 @@ mod tests {
             distro_id: "ubuntu-26.04-lts-desktop".into(),
             include_live_entry: true,
             region_profile: RegionProfile::Global,
-            experience: ExperienceConfig::for_region(RegionProfile::Global),
+            experience: ExperienceConfig::for_locale("en_US.UTF-8"),
             software: SoftwareSelection {
                 preset_ids: vec!["everyday".into()],
                 curated_ids: Vec::new(),

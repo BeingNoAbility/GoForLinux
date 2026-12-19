@@ -4,7 +4,6 @@ import {
   Check,
   Code2,
   Gamepad2,
-  Globe2,
   Laptop,
   LayoutGrid,
   SlidersHorizontal,
@@ -17,15 +16,11 @@ import {
   type GuidedPurposeId,
 } from "../../lib/guidedRecommendations";
 import { useEnvironment, useIntentConfig } from "../../state/wizardStore";
-import type { ImePreset, RegionProfile } from "../../types/gfl";
+import { stripImeTechnicalJargon } from "../shared/LocalizationInputCard";
 import { SelectInput } from "../ui/Field";
 
-function stripImeEngineJargon(label: string): string {
-  return label.replace(/\s*[（(][^）)]*(?:IBus|Fcitx)[^）)]*[）)]\s*$/i, "");
-}
-
 export function GuidedPurposeStep() {
-  const { isTauri, uiLang, t, catalog, hostPreflight, guidedPurpose } =
+  const { uiLang, t, catalog, hostPreflight, guidedPurpose, openEnvModal } =
     useEnvironment();
   const {
     isBusy,
@@ -33,10 +28,8 @@ export function GuidedPurposeStep() {
     setDistroId,
     applyGuidedPurpose,
     localization,
-    switchRegion,
     experience,
     setExperience,
-    softwareTouched,
   } = useIntentConfig();
 
   const activePurpose: GuidedPurposeId =
@@ -52,11 +45,19 @@ export function GuidedPurposeStep() {
     () =>
       recommendConfigForPurpose(activePurpose, {
         region: localization.region_profile,
+        locale: localization.locale,
         hostPreflight,
         catalog,
         currentDistroId: distroId,
       }),
-    [activePurpose, catalog, distroId, hostPreflight, localization.region_profile],
+    [
+      activePurpose,
+      catalog,
+      distroId,
+      hostPreflight,
+      localization.locale,
+      localization.region_profile,
+    ],
   );
 
   const isManuallyOverridden =
@@ -70,12 +71,8 @@ export function GuidedPurposeStep() {
   const showCnBazziteMirrorHint =
     localization.region_profile === "cn" && distroId.startsWith("bazzite");
 
-  const imeDisplayName = stripImeEngineJargon(
+  const imeDisplayName = stripImeTechnicalJargon(
     t.step1.imes[experience.ime_preset],
-  );
-  const guidedImeLabel = t.guided.purposeStep.summaryImePrefix.replace(
-    /[:：]\s*$/,
-    "",
   );
 
   return (
@@ -244,12 +241,16 @@ export function GuidedPurposeStep() {
             </span>
           )}
           {experience.ime_preset !== "none" && (
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-well text-fg-secondary border border-border-subtle">
+            <button
+              type="button"
+              onClick={() => openEnvModal("gfl-select-ime")}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-surface-well hover:bg-surface-hover text-fg-secondary hover:text-fg-primary border border-border-subtle transition cursor-pointer"
+            >
               <Check className="w-3 h-3 text-accent-fg stroke-[2.5]" aria-hidden="true" />
               <span>
                 {t.guided.purposeStep.summaryImePrefix} {imeDisplayName}
               </span>
-            </span>
+            </button>
           )}
         </div>
 
@@ -316,109 +317,36 @@ export function GuidedPurposeStep() {
               </RadioGroup.Root>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {!isFedoraFamily && (
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="gfl-guided-desktop-style"
-                    className="block text-xs font-medium text-fg-secondary"
-                  >
-                    {t.guided.purposeStep.desktopStyleLabel}
-                  </label>
-                  <SelectInput
-                    id="gfl-guided-desktop-style"
-                    value={experience.windows_like_desktop ? "bottom" : "default"}
-                    onChange={(e) =>
-                      setExperience({
-                        windows_like_desktop: e.target.value === "bottom",
-                      })
-                    }
-                    className="text-xs"
-                  >
-                    <option value="bottom">
-                      {t.guided.purposeStep.desktopStyleBottom}
-                    </option>
-                    <option value="default">
-                      {t.guided.purposeStep.desktopStyleDefault}
-                    </option>
-                  </SelectInput>
-                </div>
-              )}
-
-              <div className="space-y-1.5">
+            {!isFedoraFamily && (
+              <div className="space-y-1.5 max-w-sm">
                 <label
-                  htmlFor="gfl-guided-ime"
+                  htmlFor="gfl-guided-desktop-style"
                   className="block text-xs font-medium text-fg-secondary"
                 >
-                  {guidedImeLabel}
+                  {t.guided.purposeStep.desktopStyleLabel}
                 </label>
                 <SelectInput
-                  id="gfl-guided-ime"
-                  value={experience.ime_preset}
+                  id="gfl-guided-desktop-style"
+                  value={experience.windows_like_desktop ? "bottom" : "default"}
                   onChange={(e) =>
                     setExperience({
-                      ime_preset: e.target.value as ImePreset,
-                      cjk_font_tuning: e.target.value !== "none",
+                      windows_like_desktop: e.target.value === "bottom",
                     })
                   }
                   className="text-xs"
                 >
-                  <option value="none">
-                    {stripImeEngineJargon(t.step1.imes.none)}
+                  <option value="bottom">
+                    {t.guided.purposeStep.desktopStyleBottom}
                   </option>
-                  <option value="pinyin">
-                    {stripImeEngineJargon(t.step1.imes.pinyin)}
-                  </option>
-                  <option value="mozc">
-                    {stripImeEngineJargon(t.step1.imes.mozc)}
-                  </option>
-                  <option value="hangul">
-                    {stripImeEngineJargon(t.step1.imes.hangul)}
+                  <option value="default">
+                    {t.guided.purposeStep.desktopStyleDefault}
                   </option>
                 </SelectInput>
               </div>
-            </div>
+            )}
           </div>
         )}
       </section>
-
-      {/* Web-Only Clean Single-Row Region Picker */}
-      {!isTauri && (
-        <section className="rounded-2xl bg-surface-2 border border-border-subtle shadow-card p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="space-y-0.5 min-w-0">
-            <label
-              htmlFor="gfl-guided-web-region"
-              className="flex items-center gap-2 text-sm font-semibold text-fg-primary"
-            >
-              <Globe2
-                className="w-4 h-4 text-accent-fg shrink-0"
-                aria-hidden="true"
-              />
-              <span>{t.guided.purposeStep.webRegionTitle}</span>
-            </label>
-            <p className="text-xs text-fg-muted leading-relaxed pl-6">
-              {t.guided.purposeStep.webRegionHint}
-            </p>
-          </div>
-          <SelectInput
-            id="gfl-guided-web-region"
-            value={localization.region_profile}
-            onChange={(e) => {
-              const nextRegion = e.target.value as RegionProfile;
-              switchRegion(nextRegion);
-              if (!softwareTouched && activePurpose !== "custom") {
-                applyGuidedPurpose(activePurpose);
-              }
-            }}
-            className="w-full sm:w-64 text-xs shrink-0"
-          >
-            <option value="global">{t.regions.global}</option>
-            <option value="cn">{t.regions.cn}</option>
-            <option value="jp">{t.regions.jp}</option>
-            <option value="kr">{t.regions.kr}</option>
-          </SelectInput>
-        </section>
-      )}
     </fieldset>
   );
 }

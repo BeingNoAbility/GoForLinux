@@ -49,6 +49,7 @@ export function PanelFlash() {
     username,
     hostname,
     localization,
+    useMirrors,
     experience,
     software,
     selectedAppCount,
@@ -583,7 +584,7 @@ export function PanelFlash() {
           )}
         </div>
 
-        <div className="grid grid-cols-2 @lg:grid-cols-4 gap-2 text-xs">
+        <div className="grid grid-cols-2 @md:grid-cols-3 gap-2 text-xs">
           <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
             <div className="text-[11px] text-fg-muted">
               {t.v05.flash.summaryDistro}
@@ -620,6 +621,27 @@ export function PanelFlash() {
               {selectedAppCount} {t.workbench.subtitles.appsUnit}
             </div>
           </div>
+          <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
+            <div className="text-[11px] text-fg-muted">
+              {t.envBar.summaryKeyboardLabel}
+            </div>
+            <div className="font-mono font-semibold text-fg-primary truncate mt-0.5">
+              {localization.keyboard_layout.toUpperCase()}
+              {localization.keyboard_variant
+                ? ` (${localization.keyboard_variant})`
+                : ""}
+            </div>
+          </div>
+          <div className="rounded-md bg-surface-well border border-border-subtle p-2.5">
+            <div className="text-[11px] text-fg-muted">
+              {t.envBar.summaryRouteLabel}
+            </div>
+            <div className="font-semibold text-fg-primary truncate mt-0.5">
+              {useMirrors
+                ? t.envBar.regionShort[localization.region_profile]
+                : t.envBar.officialOnlyShort}
+            </div>
+          </div>
         </div>
 
         {!readiness.canBuild && (
@@ -646,44 +668,34 @@ export function PanelFlash() {
         )}
 
         {output.mode !== "vm_seed" && (
-          <button
-            type="button"
-            role="checkbox"
-            aria-checked={Boolean(output.bundle_offline_packages)}
-            onClick={() =>
-              setOutput({
-                bundle_offline_packages: !Boolean(
-                  output.bundle_offline_packages,
-                ),
-              })
-            }
-            className={`gfl-touch-target w-full text-left rounded-lg p-3 border flex items-start gap-2.5 transition cursor-pointer select-none ${
-              output.bundle_offline_packages
-                ? "bg-accent-soft border-accent-border"
-                : "bg-surface-well hover:bg-surface-hover-soft border-border-subtle"
-            }`}
+          <div
+            data-testid="panel-flash-offline-summary"
+            className="rounded-lg bg-surface-well border border-border-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
           >
-            <span
-              className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
-                output.bundle_offline_packages
-                  ? "bg-accent-solid border-accent-solid text-accent-on"
-                  : "bg-surface-2 border-border-control text-transparent"
-              }`}
-            >
-              <Check className="w-3 h-3 stroke-[2.75]" />
+            <span className="inline-flex items-center gap-2 text-fg-secondary min-w-0">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  output.bundle_offline_packages
+                    ? "bg-accent-solid"
+                    : "bg-border-control"
+                }`}
+                aria-hidden="true"
+              />
+              <span className="truncate font-medium text-fg-primary">
+                {output.bundle_offline_packages
+                  ? t.envBar.offlineSummaryOn
+                  : t.envBar.offlineSummaryOff}
+              </span>
             </span>
-            <div className="space-y-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-fg-primary leading-snug">
-                <span>{t.flashExtras.bundleOfflineTitle}</span>
-                <span className="text-[10.5px] font-mono px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
-                  {t.flashExtras.bundleOfflineBadge}
-                </span>
-              </div>
-              <p className="text-xs text-fg-muted leading-relaxed">
-                {t.flashExtras.bundleOfflineDesc}
-              </p>
-            </div>
-          </button>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={isBusy}
+              onClick={() => jumpToField("apps")}
+            >
+              {t.envBar.offlineChangeInAppsBtn}
+            </Button>
+          </div>
         )}
       </section>
 

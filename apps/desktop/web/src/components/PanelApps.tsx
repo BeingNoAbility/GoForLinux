@@ -24,6 +24,7 @@ import {
   useEnvironment,
   useIntentConfig,
 } from "../state/wizardStore";
+import { OfflineBundleToggleCard } from "./shared/OfflineBundleToggleCard";
 import { Button } from "./ui/Button";
 import { TextInput } from "./ui/Field";
 import { announceStatus } from "./ui/LiveRegion";
@@ -225,6 +226,9 @@ export function PanelApps() {
           )}
         </div>
       </div>
+
+      {/* Desktop-Only Offline App & Flatpak Pre-Bundling Card (GFLCACHE) */}
+      <OfflineBundleToggleCard variant="expert" />
 
       {/* Transparent, Customizable Tri-State Scenario Bundles */}
       <section className="space-y-2.5">

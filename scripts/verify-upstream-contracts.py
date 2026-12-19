@@ -11,7 +11,8 @@ Zero-boot, second-scale static verification of:
   - togo      : Built Linux To Go `.raw` / `.raw.zst` golden images via read-only loop mount,
                 verifying UEFI Secure Boot, GRUB syntax, systemd presets, masked firstboot,
                 SELinux `init_exec_t` xattrs, `pam_systemd.so`, and Bazzite `bootuuid.cfg` + MOK.
-  - oci       : Live OCI manifest & Flathub Flatpak IME contract probes for L3 drift radar.
+  - oci       : Live OCI manifest contract probes for L3 drift radar
+                (Flathub OSTree static-delta resolution is verified by `gfl verify-catalog --live`).
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -1026,24 +1026,6 @@ def cmd_oci(args: argparse.Namespace, rec: ContractRecorder) -> None:
     else:
         rec.check("B-02", "docker-cli", False, "docker binary not installed")
 
-    # Verify Flathub v2 public API for Bazzite Atomic Fcitx5 Flatpak IME + language addons!
-    flathub_ids = [
-        "org.fcitx.Fcitx5",
-        "org.fcitx.Fcitx5.Addon.ChineseAddons",
-        "org.fcitx.Fcitx5.Addon.Mozc",
-        "org.fcitx.Fcitx5.Addon.Hangul",
-    ]
-    for fid in flathub_ids:
-        url = f"https://flathub.org/api/v2/appstream/{fid}"
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "GoForLinux-ContractCheck/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-                ok = resp.status == 200 and body.get("id") == fid
-                rec.check("B-02", f"flathub:{fid}", ok, f"name={body.get('name', '?')}")
-        except Exception as exc:
-            rec.check("B-02", f"flathub:{fid}", False, f"Flathub API error: {exc}")
-
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="GoForLinux L0 Static Upstream Contract Introspector")
@@ -1064,7 +1046,7 @@ def main() -> int:
     p_togo.add_argument("--distro", help="Catalog distro id")
     p_togo.add_argument("--cache-dir", help="Directory containing cached catalog To-Go images")
 
-    sub.add_parser("oci", help="Probe live OCI manifests and Flathub Fcitx5 API contracts")
+    sub.add_parser("oci", help="Probe live OCI manifests for L3 drift radar")
 
     args = parser.parse_args()
     rec = ContractRecorder()

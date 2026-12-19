@@ -1,11 +1,15 @@
 //! Pure-Rust Flathub OSTree (`archive-z2` + `indexed-deltas`) host-side offline prefetcher.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
+use futures::stream::{self, StreamExt};
+use gfl_http::{is_captive_html, response_content_type};
 use gfl_schema::{DistroSpec, RemoteCatalog, UserIntent, region_tags};
 use sha2::{Digest, Sha256};
 
@@ -211,7 +215,9 @@ pub(super) fn write_staged_ostree_ref(
     Ok(())
 }
 
-fn ostree_arch_for_distro(distro_arch: &str) -> &str {
+/// Normalize a distro catalog architecture (`amd64` / `x86_64`, `arm64` / `aarch64`)
+/// into its canonical OSTree / Flathub architecture key.
+pub fn ostree_arch_for_distro(distro_arch: &str) -> &str {
     match distro_arch {
         "amd64" | "x86_64" => "x86_64",
         "arm64" | "aarch64" => "aarch64",
@@ -219,25 +225,114 @@ fn ostree_arch_for_distro(distro_arch: &str) -> &str {
     }
 }
 
-fn find_app_ref<'a>(
+/// Extract the branch segment (4th `/`-separated segment) from a canonical 4-segment OSTree ref.
+fn ostree_ref_branch(ref_name: &str) -> &str {
+    ref_name.rsplit('/').next().unwrap_or("")
+}
+
+/// Numeric-aware semantic ordering for Flathub OSTree branches:
+/// - `"stable"` always ranks highest;
+/// - pure dotted numeric mainline branches (`6.11`, `26.08`, `51`) outrank suffixed branches
+///   (`26.08-extra`, `26.08extra`) and prerelease/dev branches (`beta`, `master`, `26.08-beta`);
+/// - within the same tier, numeric segments are compared numerically (`6.11 > 6.9`, `26.08 > 25.08`).
+pub(super) fn compare_ostree_branches(a: &str, b: &str) -> Ordering {
+    fn branch_tier(br: &str) -> u8 {
+        if br == "stable" {
+            return 3;
+        }
+        let lower = br.to_ascii_lowercase();
+        let is_prerelease = ["beta", "alpha", "master", "nightly", "devel", "test"]
+            .iter()
+            .any(|tok| lower.contains(tok))
+            || lower.contains("-rc")
+            || lower.contains(".rc");
+        let is_pure_dotted_numeric = !br.is_empty()
+            && br
+                .split('.')
+                .all(|seg| !seg.is_empty() && seg.bytes().all(|c| c.is_ascii_digit()));
+        if is_pure_dotted_numeric {
+            2
+        } else if !is_prerelease && br.bytes().next().is_some_and(|c| c.is_ascii_digit()) {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn numeric_tuple(br: &str) -> Vec<u64> {
+        let mut nums = Vec::new();
+        let mut cur: Option<u64> = None;
+        for b in br.bytes() {
+            if b.is_ascii_digit() {
+                let d = u64::from(b - b'0');
+                cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            } else if let Some(val) = cur.take() {
+                nums.push(val);
+            }
+        }
+        if let Some(val) = cur {
+            nums.push(val);
+        }
+        nums
+    }
+
+    branch_tier(a)
+        .cmp(&branch_tier(b))
+        .then_with(|| numeric_tuple(a).cmp(&numeric_tuple(b)))
+        .then_with(|| a.cmp(b))
+}
+
+/// Find a Flathub OSTree ref for `id` on `arch`, supporting both `app/` and `runtime/` refs
+/// (such as Fcitx5 language addons `runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/<arch>/stable`).
+///
+/// Precedence:
+/// 1. Exact `app/{id}/{arch}/stable`
+/// 2. Exact `runtime/{id}/{arch}/stable`
+/// 3. Highest semantic branch under `app/{id}/{arch}/`
+/// 4. Highest semantic branch under `runtime/{id}/{arch}/`
+pub(super) fn find_ostree_ref<'a>(
     refs: &'a BTreeMap<String, SummaryRefEntry>,
-    app_id: &str,
+    id: &str,
     arch: &str,
 ) -> Option<&'a SummaryRefEntry> {
-    let stable = format!("app/{app_id}/{arch}/stable");
-    if let Some(e) = refs.get(&stable) {
+    let stable_app = format!("app/{id}/{arch}/stable");
+    if let Some(e) = refs.get(&stable_app) {
         return Some(e);
     }
-    let prefix = format!("app/{app_id}/{arch}/");
-    refs.iter()
-        .filter(|(k, _)| k.starts_with(&prefix))
-        .map(|(_, v)| v)
-        .next_back()
+    let stable_rt = format!("runtime/{id}/{arch}/stable");
+    if let Some(e) = refs.get(&stable_rt) {
+        return Some(e);
+    }
+    for kind in ["app", "runtime"] {
+        let prefix = format!("{kind}/{id}/{arch}/");
+        let best = refs
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .max_by(|(ka, _), (kb, _)| {
+                compare_ostree_branches(ostree_ref_branch(ka), ostree_ref_branch(kb))
+            })
+            .map(|(_, v)| v);
+        if best.is_some() {
+            return best;
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefRole {
+    /// Explicitly requested top-level Flatpak ID (app or runtime extension such as Fcitx5 addons).
+    RootRequested,
+    /// Transitive runtime or ExtensionOf host required by a selected node.
+    RuntimeDependency,
+    /// Auto-selected runtime extension (e.g. `GL.default`); MUST NOT pull its base `org.freedesktop.Platform`.
+    TransitiveExtension,
 }
 
 /// Extract matching GL & MangoHud runtime extension refs from the arch summary for all selected
-/// runtimes so Wayland/Mesa hardware acceleration and Vulkan overlays work 100% offline.
-fn resolve_transitive_ostree_refs(
+/// apps/addons/runtimes so Wayland/Mesa hardware acceleration, Fcitx5 addons, and Vulkan overlays
+/// work 100% offline without dragging in redundant base platforms.
+pub(super) fn resolve_transitive_ostree_refs(
     arch_refs: &BTreeMap<String, SummaryRefEntry>,
     app_ids: &[String],
     arch: &str,
@@ -245,13 +340,13 @@ fn resolve_transitive_ostree_refs(
 ) -> Result<(Vec<SummaryRefEntry>, Vec<String>), DownloadError> {
     let mut visited = BTreeSet::new();
     let mut ordered = Vec::new();
-    let mut queue = VecDeque::new();
+    let mut queue: VecDeque<(SummaryRefEntry, RefRole)> = VecDeque::new();
     let mut fdo_branches = BTreeSet::new();
     let mut online_only_apps = Vec::new();
 
     for app_id in app_ids {
-        let entry = find_app_ref(arch_refs, app_id, arch).ok_or_else(|| {
-            DownloadError::AllMirrorsFailed(format!(
+        let entry = find_ostree_ref(arch_refs, app_id, arch).ok_or_else(|| {
+            DownloadError::OstreeResolution(format!(
                 "Flatpak `{app_id}` ({arch}) not found in Flathub summary"
             ))
         })?;
@@ -265,37 +360,88 @@ fn resolve_transitive_ostree_refs(
             online_only_apps.push(app_id.clone());
         }
         if visited.insert(entry.ref_name.clone()) {
-            queue.push_back(entry.clone());
+            queue.push_back((entry.clone(), RefRole::RootRequested));
         }
     }
 
-    while let Some(cur) = queue.pop_front() {
+    while let Some((cur, role)) = queue.pop_front() {
         if !is_safe_ostree_ref(&cur.ref_name) {
             return Err(DownloadError::Checksum(format!(
                 "unsafe OSTree ref `{}` in dependency graph",
                 cur.ref_name
             )));
         }
-        if let Some(rt_short) = &cur.required_runtime {
-            let rt_ref = format!("runtime/{rt_short}");
-            if !is_safe_ostree_ref(&rt_ref) {
-                return Err(DownloadError::Checksum(format!(
-                    "unsafe OSTree runtime ref `{rt_ref}` in xa.data"
-                )));
+
+        // Only expand `required_runtime` and GL/VulkanLayer extensions for RootRequested &
+        // RuntimeDependency nodes — NEVER for TransitiveExtension (e.g. `GL.default`), which
+        // otherwise drags in ~197 MiB of redundant `org.freedesktop.Platform`.
+        if !matches!(role, RefRole::TransitiveExtension) {
+            if let Some(rt_short) = &cur.required_runtime {
+                let rt_ref = format!("runtime/{rt_short}");
+                if !is_safe_ostree_ref(&rt_ref) {
+                    return Err(DownloadError::Checksum(format!(
+                        "unsafe OSTree runtime ref `{rt_ref}` in xa.data"
+                    )));
+                }
+                let rt_entry = arch_refs.get(&rt_ref).ok_or_else(|| {
+                    DownloadError::OstreeResolution(format!(
+                        "required runtime `{rt_ref}` for `{}` not found in Flathub summary",
+                        cur.ref_name
+                    ))
+                })?;
+                if visited.insert(rt_entry.ref_name.clone()) {
+                    queue.push_back((rt_entry.clone(), RefRole::RuntimeDependency));
+                }
             }
-            if let Some(rt_entry) = arch_refs.get(&rt_ref)
-                && visited.insert(rt_entry.ref_name.clone())
-            {
-                queue.push_back(rt_entry.clone());
+
+            if let Some(ini) = &cur.flatpak_metadata_ini {
+                for ext_ref in extract_gl_extension_refs(ini, arch)? {
+                    if let Some(ext_entry) = arch_refs.get(&ext_ref)
+                        && visited.insert(ext_entry.ref_name.clone())
+                    {
+                        queue.push_back((ext_entry.clone(), RefRole::TransitiveExtension));
+                    }
+                }
+                for vl_br in extract_vulkan_layer_branches(ini, arch)? {
+                    fdo_branches.insert(vl_br);
+                }
             }
         }
 
-        if let Some(ini) = &cur.flatpak_metadata_ini {
-            for ext_ref in extract_gl_extension_refs(ini, arch)? {
-                if let Some(ext_entry) = arch_refs.get(&ext_ref)
-                    && visited.insert(ext_entry.ref_name.clone())
-                {
-                    queue.push_back(ext_entry.clone());
+        // Only expand `[ExtensionOf]` targets for explicitly requested root extensions
+        // (e.g. `runtime/org.fcitx.Fcitx5.Addon.ChineseAddons`), never for transitive extensions.
+        if matches!(role, RefRole::RootRequested) {
+            if let Some(host_ref) = &cur.extension_of_ref {
+                if !is_safe_ostree_ref(host_ref) {
+                    return Err(DownloadError::Checksum(format!(
+                        "unsafe OSTree ExtensionOf ref `{host_ref}` in xa.data"
+                    )));
+                }
+                let host_entry = arch_refs.get(host_ref).ok_or_else(|| {
+                    DownloadError::OstreeResolution(format!(
+                        "ExtensionOf ref `{host_ref}` for `{}` not found in Flathub summary",
+                        cur.ref_name
+                    ))
+                })?;
+                if visited.insert(host_entry.ref_name.clone()) {
+                    queue.push_back((host_entry.clone(), RefRole::RuntimeDependency));
+                }
+            }
+            if let Some(host_rt_short) = &cur.extension_of_runtime {
+                let host_rt_ref = format!("runtime/{host_rt_short}");
+                if !is_safe_ostree_ref(&host_rt_ref) {
+                    return Err(DownloadError::Checksum(format!(
+                        "unsafe OSTree ExtensionOf runtime `{host_rt_ref}` in xa.data"
+                    )));
+                }
+                let host_rt_entry = arch_refs.get(&host_rt_ref).ok_or_else(|| {
+                    DownloadError::OstreeResolution(format!(
+                        "ExtensionOf runtime `{host_rt_ref}` for `{}` not found in Flathub summary",
+                        cur.ref_name
+                    ))
+                })?;
+                if visited.insert(host_rt_entry.ref_name.clone()) {
+                    queue.push_back((host_rt_entry.clone(), RefRole::RuntimeDependency));
                 }
             }
         }
@@ -314,7 +460,12 @@ fn resolve_transitive_ostree_refs(
         if fdo_branches.is_empty() {
             let mh_prefix =
                 format!("runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/{arch}/");
-            if let Some((_, mh_entry)) = arch_refs.iter().rfind(|(k, _)| k.starts_with(&mh_prefix))
+            if let Some((_, mh_entry)) = arch_refs
+                .iter()
+                .filter(|(k, _)| k.starts_with(&mh_prefix))
+                .max_by(|(ka, _), (kb, _)| {
+                    compare_ostree_branches(ostree_ref_branch(ka), ostree_ref_branch(kb))
+                })
             {
                 if !is_safe_ostree_ref(&mh_entry.ref_name) {
                     return Err(DownloadError::Checksum(format!(
@@ -345,6 +496,42 @@ fn resolve_transitive_ostree_refs(
     }
 
     Ok((ordered, online_only_apps))
+}
+
+/// Extract `org.freedesktop.Platform.VulkanLayer` version branches declared by a runtime INI
+/// (e.g. `org.kde.Platform/6.11` declares `version=25.08`; `org.gnome.Platform/51` declares `26.08`)
+/// so KDE/GNOME-only bundles still resolve matching MangoHud branches without pulling `org.freedesktop.Platform`.
+pub(super) fn extract_vulkan_layer_branches(
+    ini: &str,
+    arch: &str,
+) -> Result<Vec<String>, DownloadError> {
+    let mut out = Vec::new();
+    let mut in_vl = false;
+    for raw in ini.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_vl = line == "[Extension org.freedesktop.Platform.VulkanLayer]";
+            continue;
+        }
+        if in_vl
+            && let Some((k, v)) = line.split_once('=')
+            && matches!(k.trim(), "version" | "versions")
+        {
+            for tok in v.trim().split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let probe_ref =
+                    format!("runtime/org.freedesktop.Platform.VulkanLayer.MangoHud/{arch}/{tok}");
+                if !is_safe_ostree_ref(&probe_ref) {
+                    return Err(DownloadError::Checksum(format!(
+                        "unsafe OSTree VulkanLayer branch `{tok}` in xa.data"
+                    )));
+                }
+                if !out.iter().any(|b| b == tok) {
+                    out.push(tok.to_string());
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn extract_gl_extension_refs(
@@ -586,16 +773,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
     let stage_sub_gz = stage_repo.join("summaries").join(format!("{sub_sha}.gz"));
     total_bytes = total_bytes.saturating_add(link_or_copy(&cache_sub_gz, &stage_sub_gz)?);
 
-    let sub_raw =
-        tokio::task::spawn_blocking(move || gunzip_bounded(&sub_gz_bytes, MAX_ARCH_SUMMARY_BYTES))
-            .await
-            .map_err(|e| std::io::Error::other(e.to_string()))?
-            .map_err(|e| {
-                DownloadError::Checksum(format!("corrupt Flathub `{sub_sha}.gz` sub-summary: {e}"))
-            })?;
-    let arch_refs = parse_arch_summary(&sub_raw).map_err(|e| {
-        DownloadError::Checksum(format!("failed to parse Flathub `{arch}` summary: {e}"))
-    })?;
+    let arch_refs = decode_and_parse_arch_summary_gz(sub_gz_bytes, &sub_sha, arch).await?;
 
     let (resolved_refs, online_only_apps) =
         resolve_transitive_ostree_refs(&arch_refs, flatpak_ids, arch, gaming_ready)?;
@@ -667,7 +845,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         let sb_expected_sha = parse_delta_index_from_scratch(&didx_bytes, commit_hex)
             .map_err(|e| DownloadError::Checksum(format!("bad delta index `{didx_rel}`: {e}")))?
             .ok_or_else(|| {
-                DownloadError::AllMirrorsFailed(format!(
+                DownloadError::OstreeResolution(format!(
                     "Flathub delta index `{didx_rel}` has no from-scratch delta for `{}`",
                     ref_entry.ref_name
                 ))
@@ -849,4 +1027,296 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
     }
 
     Ok((staged_refs, online_only_apps, total_bytes))
+}
+
+/// Request payload for [`verify_flatpak_ostree_refs_live`].
+#[derive(Debug, Clone)]
+pub struct FlatpakLiveVerifyRequest<'a> {
+    pub repo_base_url: &'a str,
+    pub arch: &'a str,
+    pub app_ids: &'a [String],
+    pub include_mangohud: bool,
+    /// Maximum concurrent per-ref metadata probes (clamped to `1..=8`; `0` defaults to `8`).
+    pub max_concurrency: usize,
+}
+
+/// Verified upstream Flathub OSTree ref & from-scratch static-delta metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatpakRefVerification {
+    pub ref_name: String,
+    pub commit_sha256: String,
+    pub has_extra_data: bool,
+    pub superblock_sha256: String,
+}
+
+/// Summary report returned by [`verify_flatpak_ostree_refs_live`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatpakLiveVerificationReport {
+    pub arch: String,
+    pub summary_sha256: String,
+    pub total_summary_refs: usize,
+    pub resolved_refs: Vec<FlatpakRefVerification>,
+    pub online_only_apps: Vec<String>,
+}
+
+const LIVE_VERIFY_TIMEOUT: Duration = Duration::from_secs(15);
+const LIVE_VERIFY_MAX_RETRIES: usize = 2;
+
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Shared pure-memory gunzip + SHA-256 verification + GVariant parse for `summaries/<sub_sha>.gz`,
+/// consumed identically by both [`prefetch_flatpak_ostree_repo`] and [`fetch_and_verify_arch_summary`].
+async fn decode_and_parse_arch_summary_gz(
+    sub_gz_bytes: Vec<u8>,
+    expected_raw_sha: &str,
+    arch: &str,
+) -> Result<BTreeMap<String, SummaryRefEntry>, DownloadError> {
+    let expected = expected_raw_sha.to_string();
+    let sub_raw = tokio::task::spawn_blocking(move || {
+        let raw = gunzip_bounded(&sub_gz_bytes, MAX_ARCH_SUMMARY_BYTES)?;
+        let actual = hex::encode(Sha256::digest(&raw));
+        if !actual.eq_ignore_ascii_case(&expected) {
+            return Err(format!(
+                "decompressed summary checksum mismatch (expected {expected}, got {actual})"
+            ));
+        }
+        Ok::<Vec<u8>, String>(raw)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?
+    .map_err(|e| {
+        DownloadError::Checksum(format!(
+            "corrupt Flathub `{expected_raw_sha}.gz` sub-summary: {e}"
+        ))
+    })?;
+
+    parse_arch_summary(&sub_raw).map_err(|e| {
+        DownloadError::Checksum(format!("failed to parse Flathub `{arch}` summary: {e}"))
+    })
+}
+
+async fn fetch_live_bytes_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DownloadError> {
+    let mut last_err = String::new();
+    for attempt in 0..=LIVE_VERIFY_MAX_RETRIES {
+        if attempt > 0 {
+            let backoff = Duration::from_millis(500 * (1u64 << (attempt - 1)));
+            tokio::time::sleep(backoff).await;
+        }
+        let resp = match client.get(url).timeout(LIVE_VERIFY_TIMEOUT).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("{url}: {e}");
+                continue;
+            }
+        };
+        let status = resp.status();
+        if is_retryable_status(status) {
+            last_err = format!("{url}: HTTP {}", status.as_u16());
+            continue;
+        }
+        if !status.is_success() {
+            return Err(DownloadError::OstreeResolution(format!(
+                "{url}: HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let content_type = response_content_type(&resp).map(str::to_string);
+        if is_captive_html(content_type.as_deref(), &[]) {
+            return Err(DownloadError::AllMirrorsFailed(format!(
+                "{url}: intercepted by HTML response"
+            )));
+        }
+        if let Some(cl) = resp.content_length()
+            && cl > max_bytes as u64
+        {
+            return Err(DownloadError::Checksum(format!(
+                "{url}: content-length {cl} exceeds {max_bytes}-byte safety cap"
+            )));
+        }
+        let mut buf = Vec::new();
+        let mut stream = resp.bytes_stream();
+        let mut stream_failed = None;
+        loop {
+            match tokio::time::timeout(LIVE_VERIFY_TIMEOUT, stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    if buf.len() + chunk.len() > max_bytes {
+                        return Err(DownloadError::Checksum(format!(
+                            "{url}: response exceeded {max_bytes}-byte safety cap"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(Some(Err(e))) => {
+                    stream_failed = Some(format!("{url}: {e}"));
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    stream_failed = Some(format!("{url}: stream timed out"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = stream_failed {
+            last_err = err;
+            continue;
+        }
+        if is_captive_html(content_type.as_deref(), &buf[..buf.len().min(64)]) {
+            return Err(DownloadError::AllMirrorsFailed(format!(
+                "{url}: intercepted by HTML response"
+            )));
+        }
+        return Ok(buf);
+    }
+    Err(DownloadError::AllMirrorsFailed(last_err))
+}
+
+async fn head_ok_with_retry(client: &reqwest::Client, url: &str) -> Result<(), DownloadError> {
+    let mut last_err = String::new();
+    for attempt in 0..=LIVE_VERIFY_MAX_RETRIES {
+        if attempt > 0 {
+            let backoff = Duration::from_millis(500 * (1u64 << (attempt - 1)));
+            tokio::time::sleep(backoff).await;
+        }
+        match client.head(url).timeout(LIVE_VERIFY_TIMEOUT).send().await {
+            Ok(resp) if resp.status() == reqwest::StatusCode::OK => return Ok(()),
+            Ok(resp) if is_retryable_status(resp.status()) => {
+                last_err = format!("{url}: HEAD HTTP {}", resp.status().as_u16());
+            }
+            Ok(resp) => {
+                return Err(DownloadError::OstreeResolution(format!(
+                    "{url}: HEAD HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+            Err(e) => {
+                last_err = format!("{url}: HEAD {e}");
+            }
+        }
+    }
+    Err(DownloadError::AllMirrorsFailed(last_err))
+}
+
+/// Fetch and verify `summary.idx` + `summary.idx.sig` + `summaries/<sub_sha>.gz` in memory
+/// against `repo_base_url` for `arch`, returning `(sub_sha, parsed_arch_refs)`.
+pub async fn fetch_and_verify_arch_summary(
+    client: &reqwest::Client,
+    repo_base_url: &str,
+    arch: &str,
+) -> Result<(String, BTreeMap<String, SummaryRefEntry>), DownloadError> {
+    let base = repo_base_url.trim_end_matches('/');
+    let idx_url = format!("{base}/summary.idx");
+    let sig_url = format!("{base}/summary.idx.sig");
+
+    let idx_bytes = fetch_live_bytes_with_retry(client, &idx_url, MAX_OSTREE_META_BYTES).await?;
+    let _sig_bytes = fetch_live_bytes_with_retry(client, &sig_url, MAX_OSTREE_META_BYTES).await?;
+    let arch_map = parse_summary_idx(&idx_bytes)
+        .map_err(|e| DownloadError::Checksum(format!("invalid summary.idx from {base}: {e}")))?;
+    let sub_sha = arch_map.get(arch).cloned().ok_or_else(|| {
+        DownloadError::OstreeResolution(format!("arch `{arch}` missing from {base}/summary.idx"))
+    })?;
+
+    let sub_url = format!("{base}/summaries/{sub_sha}.gz");
+    let sub_gz = fetch_live_bytes_with_retry(client, &sub_url, MAX_ARCH_SUMMARY_BYTES).await?;
+    let arch_refs = decode_and_parse_arch_summary_gz(sub_gz, &sub_sha, arch).await?;
+    Ok((sub_sha, arch_refs))
+}
+
+/// Production-identical dry-run live verifier for Flathub OSTree refs & from-scratch static deltas.
+///
+/// Reuses the exact `summary.idx` -> `summaries/<sub_sha>.gz` verification and
+/// `resolve_transitive_ostree_refs()` graph solver used by [`prefetch_flatpak_ostree_repo`], then
+/// probes every resolved ref concurrently (up to `max_concurrency`, capped at 8) to confirm:
+/// 1. `objects/<c0>/<c1>.commitmeta` returns HTTP 200;
+/// 2. `delta-indexes/<d0>/<d1>.index` declares a valid from-scratch static delta for the commit;
+/// 3. `deltas/<d0>/<d1>/superblock` returns HTTP 200.
+pub async fn verify_flatpak_ostree_refs_live(
+    client: &reqwest::Client,
+    req: &FlatpakLiveVerifyRequest<'_>,
+) -> Result<FlatpakLiveVerificationReport, DownloadError> {
+    let base = req.repo_base_url.trim_end_matches('/').to_string();
+    let arch = ostree_arch_for_distro(req.arch);
+    let (sub_sha, arch_refs) = fetch_and_verify_arch_summary(client, &base, arch).await?;
+    let total_summary_refs = arch_refs.len();
+
+    let (resolved_refs, online_only_apps) =
+        resolve_transitive_ostree_refs(&arch_refs, req.app_ids, arch, req.include_mangohud)?;
+
+    let concurrency = if req.max_concurrency == 0 {
+        8
+    } else {
+        req.max_concurrency.clamp(1, 8)
+    };
+
+    let probe_results = stream::iter(resolved_refs)
+        .map(|ref_entry| {
+            let base = base.clone();
+            async move {
+                if !is_safe_ostree_ref(&ref_entry.ref_name) {
+                    return Err(format!("refused unsafe OSTree ref `{}`", ref_entry.ref_name));
+                }
+                let commit_hex = &ref_entry.commit_sha256;
+                let (c0, c1) = (&commit_hex[..2], &commit_hex[2..]);
+                let cmeta_url = format!("{base}/objects/{c0}/{c1}.commitmeta");
+                head_ok_with_retry(client, &cmeta_url)
+                    .await
+                    .map_err(|e| format!("`{}` commitmeta: {e}", ref_entry.ref_name))?;
+
+                let (d0, d1) = ostree_delta_key(&ref_entry.commit_bytes);
+                let didx_url = format!("{base}/delta-indexes/{d0}/{d1}.index");
+                let didx_bytes =
+                    fetch_live_bytes_with_retry(client, &didx_url, MAX_OSTREE_META_BYTES)
+                        .await
+                        .map_err(|e| format!("`{}` delta-index: {e}", ref_entry.ref_name))?;
+                let sb_sha = parse_delta_index_from_scratch(&didx_bytes, commit_hex)
+                    .map_err(|e| format!("`{}` bad delta-index: {e}", ref_entry.ref_name))?
+                    .ok_or_else(|| {
+                        format!(
+                            "`{}` delta-index has no from-scratch static delta for commit {commit_hex}",
+                            ref_entry.ref_name
+                        )
+                    })?;
+
+                let sb_url = format!("{base}/deltas/{d0}/{d1}/superblock");
+                head_ok_with_retry(client, &sb_url)
+                    .await
+                    .map_err(|e| format!("`{}` superblock: {e}", ref_entry.ref_name))?;
+
+                Ok(FlatpakRefVerification {
+                    ref_name: ref_entry.ref_name,
+                    commit_sha256: ref_entry.commit_sha256,
+                    has_extra_data: ref_entry.has_extra_data,
+                    superblock_sha256: sb_sha,
+                })
+            }
+        })
+        .buffered(concurrency)
+        .collect::<Vec<_>>()
+        .await;
+
+    let mut verified = Vec::with_capacity(probe_results.len());
+    let mut errors = Vec::new();
+    for res in probe_results {
+        match res {
+            Ok(item) => verified.push(item),
+            Err(err) => errors.push(err),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(DownloadError::OstreeResolution(errors.join("; ")));
+    }
+
+    Ok(FlatpakLiveVerificationReport {
+        arch: arch.to_string(),
+        summary_sha256: sub_sha,
+        total_summary_refs,
+        resolved_refs: verified,
+        online_only_apps,
+    })
 }

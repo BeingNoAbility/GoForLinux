@@ -27,10 +27,10 @@ cargo build --locked --release -p gfl-cli
 
 | 层级 | 当前工具 / 入口 | 典型耗时 | 验证边界（能测什么 / 不能测什么） |
 | :--- | :--- | :--- | :--- |
-| **L0 静态契约检查** | `python3 scripts/verify-upstream-contracts.py {generated,iso,togo,oci}` | 5–25 s | **能测**：GRUB 语法（`grub-script-check`）、UEFI PE 签名（`sbverify`）、静态 musl ELF（无 `PT_INTERP`）、脱敏与凭据隔离、initrd cpio/软链结构、Dracut 钩子路径、To-Go 离线镜像分区/preset/SELinux xattr/文件完整性、上游 OCI digest 与 Flathub API。<br>**不能测**：内核运行时行为、PID 1 事务、真实硬件/固件交互。 |
-| **L1 目标版本容器仿真** | `./tests/e2e-docker/run-agent-tests.sh [--deep-desktop]` | 25–45 s | **能测**：在真实目标版本容器（按 catalog 解析）下断网（`--network=none`）验证 `gfl-agent` 安装/配置子命令、离线 `GFLCACHE`（直装包校验、回环 OSTree HTTP）、代理零泄露、systemd preset、`--deep-desktop` 动态库符号解析（`ldd -r`）与多架构包版本同步。<br>**不能测**：独立内核、UEFI 固件、Secure Boot 验签、真实安装器 UI 与块设备分区。 |
+| **L0 静态契约检查** | `python3 scripts/verify-upstream-contracts.py {generated,iso,togo,oci}`<br>`gfl verify-catalog --live` | 5–30 s | **能测**：GRUB 语法（`grub-script-check`）、UEFI PE 签名（`sbverify`）、静态 musl ELF（无 `PT_INTERP`）、脱敏与凭据隔离、initrd cpio/软链结构、Dracut 钩子路径、To-Go 离线镜像分区/preset/SELinux xattr/文件完整性、上游 OCI digest、以及通过生产级 `gfl-download` OSTree 解析器验证全组合 Flathub `app/`+`runtime/` ref 与 from-scratch static delta。<br>**不能测**：内核运行时行为、PID 1 事务、真实硬件/固件交互。 |
+| **L1 目标版本容器仿真** | `./tests/e2e-docker/run-agent-tests.sh [--deep-desktop] [--offline-flatpak]` | 25–120 s | **能测**：在真实目标版本容器（按 catalog 解析）下断网（`--network=none`）验证 `gfl-agent` 安装/配置子命令、离线 `GFLCACHE`（直装包校验、回环 OSTree HTTP）、代理零泄露、systemd preset、`--deep-desktop` 动态库符号解析（`ldd -r`）与多架构包版本同步，以及 `--offline-flatpak` 真实 `gfl prefetch-packages` + `gfl-agent` 断网安装 `org.fcitx.Fcitx5` 与 `ChineseAddons` 闭环。<br>**不能测**：独立内核、UEFI 固件、Secure Boot 验签、真实安装器 UI 与块设备分区。 |
 | **L2 无头遥测微 KVM** | `python3 scripts/verify-fast-kvm.py {direct-initrd,togo-gate}` | 5–230 s | **能测**：`direct-initrd` 直接用 `-kernel`/`-initrd` 启动真实目标内核与多段 initrd，验证 Dracut pre-pivot 合并与 `storage-guard`；`togo-gate` 先跑 L0，再在 OVMF Microsoft Secure Boot 下完成 Boot #1 → Boot #2，采集结构化 JSON 遥测（`SecureBoot`、`getenforce`、`systemctl --failed`、`coredumpctl`、AVC、`gfl-doctor`）。<br>**不能测**：图形桌面渲染细节与完整交互式 GUI 安装流程。 |
-| **L3 完整 KVM 与上游漂移雷达** | `scripts/verify-full-matrix-kvm.py`<br>`.github/workflows/upstream-drift-radar.yml` | 数分钟至数十分钟 / 定时调度 | **能测**：完整无人值守与安全模式安装、多模式介质（U 盘 / To-Go / Ventoy / 种子 ISO / 虚拟磁盘）、周期性巡检上游 ISO 校验和、Ventoy 版本、OCI digest、Flathub API 与 `--deep-desktop` ABI 漂移。 |
+| **L3 完整 KVM 与上游漂移雷达** | `scripts/verify-full-matrix-kvm.py`<br>`.github/workflows/upstream-drift-radar.yml` | 数分钟至数十分钟 / 定时调度 | **能测**：完整无人值守与安全模式安装、多模式介质（U 盘 / To-Go / Ventoy / 种子 ISO / 虚拟磁盘）、周期性巡检上游 ISO 校验和、Ventoy 版本、OCI digest、全组合 Flathub OSTree static delta 与 `--deep-desktop` ABI 漂移。 |
 
 ---
 
@@ -46,11 +46,14 @@ python3 scripts/verify-upstream-contracts.py iso
 # L0：离线审计单个 To-Go 镜像（.raw 或 .raw.zst）
 python3 scripts/verify-upstream-contracts.py togo --image <path> --distro <distro-id>
 
-# L0：在线检查上游 OCI 镜像与 Flathub API 契约
+# L0：在线检查上游 OCI 镜像契约
 python3 scripts/verify-upstream-contracts.py oci
 
-# L1：在目标版本容器内断网测试 gfl-agent（附加 --deep-desktop 检查桌面库 ABI）
-./tests/e2e-docker/run-agent-tests.sh --deep-desktop
+# L0：在线验证已签名目录、镜像池、直链安装包及全组合 Flathub OSTree Static-Delta 解析
+cargo run -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig --live
+
+# L1：在目标版本容器内断网测试 gfl-agent（附加 --deep-desktop 检查桌面库 ABI，--offline-flatpak 实测真实离线 Flatpak 闭环）
+./tests/e2e-docker/run-agent-tests.sh --deep-desktop --offline-flatpak
 
 # L2：真实内核多 Initrd 快速验证（约 5–10 秒）
 python3 scripts/verify-fast-kvm.py direct-initrd
@@ -102,4 +105,4 @@ python3 scripts/verify-fast-kvm.py togo-gate --image <path> --distro <distro-id>
 - [ci.yml](../.github/workflows/ci.yml)：PR 与主分支门禁，运行三端编译/测试、L0 `generated`、L1 目标容器测试与 QEMU Secure Boot 启动测试。
 - [build-togo-images.yml](../.github/workflows/build-togo-images.yml)：构建 To-Go 镜像时在 [build-togo-image.sh](../scripts/build-togo-image.sh) 压缩前执行强制 L0 检查，并在发布前执行 L2 `togo-gate`。
 - [nightly-real-kvm.yml](../.github/workflows/nightly-real-kvm.yml)：定时真实 KVM 回归，包含 `direct-initrd` 与完整安装审计。
-- [upstream-drift-radar.yml](../.github/workflows/upstream-drift-radar.yml)：周期性检查上游 ISO、Ventoy、OCI 镜像、Flathub ID 与桌面 ABI 漂移。
+- [upstream-drift-radar.yml](../.github/workflows/upstream-drift-radar.yml)：周期性检查上游 ISO、Ventoy、OCI 镜像、全组合 Flathub OSTree Static Delta 与桌面 ABI 漂移。

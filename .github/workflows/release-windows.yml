@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      skip_live_probe:
+        description: "Emergency bypass: skip live catalog/Flathub OSTree upstream probe during major third-party CDN outages"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -125,10 +131,39 @@ jobs:
           path: target/x86_64-unknown-linux-musl/release-agent/gfl-agent
           if-no-files-found: error
 
+  verify-catalog-live:
+    name: Verify Signed Catalog & Live Flathub OSTree Static-Delta Gate
+    needs: check-release-needed
+    if: >-
+      needs.check-release-needed.outputs.should_release == 'true' &&
+      !(github.event_name == 'workflow_dispatch' && inputs.skip_live_probe == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify signed catalog, live mirrors, direct installers & full-matrix Flathub OSTree static deltas
+        run: >-
+          cargo run --locked -p gfl-cli -- verify-catalog
+          --catalog catalog/catalog.v1.json
+          --sig catalog/catalog.v1.json.minisig
+          --live
+
   build-windows-x64:
     name: Build Windows x64 (NSIS, MSI, Portable & CLI)
-    needs: [check-release-needed, build-gfl-agent]
-    if: needs.check-release-needed.outputs.should_release == 'true'
+    needs: [check-release-needed, build-gfl-agent, verify-catalog-live]
+    if: >-
+      !cancelled() &&
+      needs.check-release-needed.result == 'success' &&
+      needs.check-release-needed.outputs.should_release == 'true' &&
+      needs.build-gfl-agent.result == 'success' &&
+      (needs.verify-catalog-live.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && inputs.skip_live_probe == true && needs.verify-catalog-live.result == 'skipped'))
     runs-on: windows-latest
     permissions:
       contents: read
@@ -363,8 +398,14 @@ jobs:
 
   build-linux-x64:
     name: Build Linux x86_64 (.deb, .rpm, Portable & CLI)
-    needs: [check-release-needed, build-gfl-agent]
-    if: needs.check-release-needed.outputs.should_release == 'true'
+    needs: [check-release-needed, build-gfl-agent, verify-catalog-live]
+    if: >-
+      !cancelled() &&
+      needs.check-release-needed.result == 'success' &&
+      needs.check-release-needed.outputs.should_release == 'true' &&
+      needs.build-gfl-agent.result == 'success' &&
+      (needs.verify-catalog-live.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && inputs.skip_live_probe == true && needs.verify-catalog-live.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -473,8 +514,14 @@ jobs:
 
   build-macos-arm64:
     name: Build macOS Apple Silicon (.dmg, .app.tar.gz & CLI)
-    needs: [check-release-needed, build-gfl-agent]
-    if: needs.check-release-needed.outputs.should_release == 'true'
+    needs: [check-release-needed, build-gfl-agent, verify-catalog-live]
+    if: >-
+      !cancelled() &&
+      needs.check-release-needed.result == 'success' &&
+      needs.check-release-needed.outputs.should_release == 'true' &&
+      needs.build-gfl-agent.result == 'success' &&
+      (needs.verify-catalog-live.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && inputs.skip_live_probe == true && needs.verify-catalog-live.result == 'skipped'))
     runs-on: macos-latest
     permissions:
       contents: read

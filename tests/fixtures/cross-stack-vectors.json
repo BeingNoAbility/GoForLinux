@@ -470,5 +470,29 @@
         "org.localsend.localsend_app"
       ]
     }
+  },
+  "cross_region_recipe_roundtrip": {
+    "schema_version": 1,
+    "name": "JP Mirror with CN Daily Apps",
+    "distro_id": "ubuntu-26.04-lts-desktop",
+    "include_live_entry": true,
+    "region_profile": "jp",
+    "experience": {
+      "ime_preset": "pinyin",
+      "cjk_font_tuning": true,
+      "auto_gpu_driver": true,
+      "multimedia_codecs": true,
+      "gaming_ready": false,
+      "windows_like_desktop": true
+    },
+    "software": {
+      "preset_ids": [
+        "cn_daily"
+      ],
+      "curated_ids": [
+        "wechat"
+      ],
+      "flatpak_ids": []
+    }
   }
 }

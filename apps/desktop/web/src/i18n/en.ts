@@ -1,5 +1,5 @@
 export const en = {
-  regionLabel: "Network Region",
+  regionLabel: "Download Mirror Region",
   regions: {
     global: "Global (Default)",
     cn: "Mainland China",
@@ -12,8 +12,8 @@ export const en = {
   },
   workbench: {
     sections: {
-      system: "System & Mode",
-      apps: "Apps & Bundles",
+      system: "System & Language",
+      apps: "Apps & Offline",
       account: "Account & Network",
       flash: "Review & Create",
     },
@@ -52,18 +52,16 @@ export const en = {
     },
   },
   accountExtras: {
-    sectionTitle: "Admin Account, Region & Network",
+    sectionTitle: "Admin Account & Network",
     sectionSubtitle:
-      "Create your Linux login, pick your city timezone, and optionally pre-configure Wi-Fi or mirror preferences.",
+      "Create your Linux login, optionally pre-configure Wi-Fi, and adjust download mirrors or proxy settings.",
     webPrivacyNotice:
-      "Customize your Linux edition, region, and software list here in the Web Workshop; enter your username, password, and SSH keys in the Desktop App when creating your drive.",
-    derivedSummaryLabel: "System Identity & Keyboard",
+      "Customize your Linux edition, input method, mirror region, and software list here in the Web Workshop; enter your username, password, and SSH keys in the Desktop App when creating your drive.",
+    derivedSummaryLabel: "System Identity",
     passwordHint: "Required for login & sudo elevation (min 4 characters)",
-    regionCardTitle: "Region Profile, System Language & Timezone",
+    regionCardTitle: "Download Mirrors & Network Route",
     regionSwitchDesc:
-      "Switching region optimizes mirror pools, default system language, and CJK input method preset together.",
-    regionPrunedNotice:
-      "Automatically removed apps unavailable in the new region: ",
+      "Only changes download mirrors and package repositories — never alters your system language, input method, keyboard layout, or selected apps.",
     sshKeysLabel: "SSH Authorized Public Keys (Optional)",
     sshKeysPlaceholder:
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... user@workstation (one key per line)",
@@ -1038,7 +1036,7 @@ export const en = {
       webRegionHint:
         "Tailors recommended everyday apps, input method, and fast local mirrors.",
       bazziteCnMirrorHint:
-        "Note: Bazzite gaming image is ~8 GB (requires a 16 GB+ USB drive). In Mainland China, configuring an HTTPS GitHub mirror in Step 4 accelerates downloads while keeping SHA-256 & Ed25519 verification enforced.",
+        "Note: Bazzite gaming image is ~8 GB (requires a 16 GB+ USB drive). In Mainland China, configuring an HTTPS GitHub mirror in the top Environment Bar accelerates downloads while keeping SHA-256 & Ed25519 verification enforced.",
     },
     appsStep: {
       title: "Would you like these everyday apps pre-installed?",
@@ -1079,7 +1077,7 @@ export const en = {
       regionMirrorsOff: "Official servers only",
       regionLocalImageTag: "Local image",
       regionGithubMirrorTag: "GitHub acceleration active",
-      driveTitle: "4. Pick Your Target Drive",
+      driveTitle: "3. Pick Your Target Drive",
       confirmTitle: "Final Check Before Starting",
       confirmRowGoal: "What we're creating",
       confirmRowSystem: "System & apps",
@@ -1113,6 +1111,48 @@ export const en = {
       webHandoffSubtitle:
         "Copy the link, scan the QR code, or download GoForLinux on your computer to build your drive with these exact settings — zero passwords stored online.",
     },
+  },
+  envBar: {
+    ariaLabel: "System environment and download mirrors",
+    localizationCardTitle: "System Language, Input Method & Keyboard",
+    localizationWebHint:
+      "Target system language, timezone, and keyboard layout are detected automatically when you open the Desktop App.",
+    keyboardUsHint:
+      "Most Mainland China and US keyboards use the standard US (QWERTY) layout.",
+    timezoneAndVariantTitle: "Timezone & keyboard variant",
+    regionShort: {
+      global: "Global Mirrors",
+      cn: "CN Mirrors",
+      jp: "JP Mirrors",
+      kr: "KR Mirrors",
+    },
+    officialOnlyShort: "Official Only",
+    imeShort: {
+      none: "No IME",
+      pinyin: "Pinyin",
+      mozc: "Mozc",
+      hangul: "Hangul",
+    },
+    modifiedFromHostBadge: "Differs from this PC",
+    resetToHostBtn: "Restore PC Defaults",
+    adjustBtn: "Adjust",
+    jumpLocalizationBtn: "Language & Input",
+    jumpNetworkBtn: "Mirrors & Proxy",
+    modalTitle: "System Environment & Download Mirrors",
+    modalSubtitle:
+      "System language, input method, and keyboard layout stay completely independent from your download mirror region.",
+    resetAllPrefsBtn: "Reset all preferences…",
+    offlineSummaryOn: "Offline app bundling enabled (GFLCACHE)",
+    offlineSummaryOff:
+      "Offline app bundling off (selected apps install online on first boot)",
+    offlineChangeInAppsBtn: "Change in Apps",
+    offlineSidebarOn: "Offline ready",
+    guidedImageBarAuto: "Auto-downloading official verified image",
+    guidedImageBarLocal: "Using local image",
+    guidedImageBarToggle: "Local image / GitHub mirror",
+    summaryKeyboardLabel: "Keyboard",
+    summaryRouteLabel: "Download Route",
+    webRegionInlineLabel: "Download Mirror",
   },
 };
 

@@ -549,7 +549,10 @@ mod tests {
 
     use super::*;
     use crate::apply::dev::next_free_subid_start;
-    use crate::apply::flatpak::FLATHUB_FLATPAKREPO;
+    use crate::apply::flatpak::{
+        FLATHUB_FLATPAKREPO, load_staged_flatpak_manifest, parse_freedesktop_branches_from_list,
+        plan_offline_sideload_targets,
+    };
     use crate::apply::hardware::select_ubuntu_signed_nvidia_pkgs;
     use crate::apply::ime::atomic_ime_flatpak_ids;
     use crate::apply::mirrors::{
@@ -836,5 +839,94 @@ nvidia-driver-570, (kernel modules provided by linux-modules-nvidia-570-generic)
             select_ubuntu_signed_nvidia_pkgs(list_out, "6.14.0-15-generic", &[]),
             None
         );
+    }
+
+    #[test]
+    fn offline_flatpak_sideload_plan_orders_runtimes_apps_addons_skips_extra_data_and_extracts_gl_branches()
+     {
+        use std::collections::BTreeSet;
+
+        // 1. `installed_freedesktop_branches` parses both org.freedesktop.Platform and GL.default (-extra stripped).
+        let branches = parse_freedesktop_branches_from_list(
+            "org.kde.Platform\t6.11\n\
+             org.freedesktop.Platform.GL.default\t25.08\n\
+             org.freedesktop.Platform.GL.default\t25.08-extra\n\
+             org.freedesktop.Platform.GL.default\t24.08extra\n\
+             org.freedesktop.Platform\t26.08\n",
+        );
+        assert_eq!(
+            branches.into_iter().collect::<Vec<_>>(),
+            vec!["24.08", "25.08", "26.08"]
+        );
+
+        // 2. Manifest loading + fallback scanning refs/heads/.
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_dir = tmp.path().join(".ostree/repo");
+        let head = repo_dir.join("refs/heads/runtime/org.kde.Platform/x86_64/6.11");
+        fs::create_dir_all(head.parent().unwrap()).unwrap();
+        fs::write(&head, "abc\n").unwrap();
+        let (fallback_refs, fallback_online) = load_staged_flatpak_manifest(tmp.path(), &repo_dir);
+        assert_eq!(
+            fallback_refs,
+            vec!["runtime/org.kde.Platform/x86_64/6.11".to_string()]
+        );
+        assert!(fallback_online.is_empty());
+
+        fs::write(
+            tmp.path().join("gfl-cache-manifest.json"),
+            r#"{
+                "ostree_refs": [
+                    "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08",
+                    "runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/x86_64/stable",
+                    "runtime/org.kde.Platform/x86_64/6.11",
+                    "app/org.fcitx.Fcitx5/x86_64/stable",
+                    "app/com.google.Chrome/x86_64/stable"
+                ],
+                "online_only_apps": ["com.google.Chrome"]
+            }"#,
+        )
+        .unwrap();
+        let (refs, online_only) = load_staged_flatpak_manifest(tmp.path(), &repo_dir);
+        assert_eq!(
+            online_only,
+            BTreeSet::from(["com.google.Chrome".to_string()])
+        );
+
+        // Even if the addon is listed before the host app in `ids`, plan installs:
+        // base platform -> runtime extensions -> host app -> addon, and skips Extra Data Chrome.
+        let ids = vec![
+            "com.google.Chrome".to_string(),
+            "org.fcitx.Fcitx5.Addon.ChineseAddons".to_string(),
+            "org.fcitx.Fcitx5".to_string(),
+        ];
+        let (pre_rt, targets) = plan_offline_sideload_targets(&ids, &refs, &online_only);
+        assert_eq!(
+            pre_rt,
+            vec![
+                "runtime/org.kde.Platform/x86_64/6.11".to_string(),
+                "runtime/org.freedesktop.Platform.GL.default/x86_64/25.08".to_string(),
+            ]
+        );
+        assert_eq!(
+            targets,
+            vec![
+                (
+                    "org.fcitx.Fcitx5".to_string(),
+                    "app/org.fcitx.Fcitx5/x86_64/stable".to_string()
+                ),
+                (
+                    "org.fcitx.Fcitx5.Addon.ChineseAddons".to_string(),
+                    "runtime/org.fcitx.Fcitx5.Addon.ChineseAddons/x86_64/stable".to_string()
+                ),
+            ]
+        );
+
+        // Standalone runtime addon request (without host app explicitly in `ids`) still installs
+        // the staged host `app/` dependency before the addon while skipping Extra Data Chrome.
+        let addon_only_ids = vec!["org.fcitx.Fcitx5.Addon.ChineseAddons".to_string()];
+        let (pre_rt2, targets2) =
+            plan_offline_sideload_targets(&addon_only_ids, &refs, &online_only);
+        assert_eq!(pre_rt2, pre_rt);
+        assert_eq!(targets2, targets);
     }
 }

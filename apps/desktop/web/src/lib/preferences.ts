@@ -11,10 +11,11 @@ import {
   isValidGithubMirrorUrl,
 } from "./validation.ts";
 
-export const PREFS_STORAGE_KEY = "gfl.workbench.prefs.v1";
+export const PREFS_STORAGE_KEY = "gfl.workbench.prefs.v2";
+export const LEGACY_V1_PREFS_STORAGE_KEY = "gfl.workbench.prefs.v1";
 
 export interface SavedWorkbenchPreferences {
-  schema_version: 1;
+  schema_version: 2;
   uiLang?: UiLang;
   theme?: ThemePreference;
   uiMode?: UiModePreference;
@@ -28,6 +29,11 @@ export interface SavedWorkbenchPreferences {
   hostnameTouched?: boolean;
   preferredAutoLogin?: boolean;
   localization?: LocalizationConfig;
+  regionTouched?: boolean;
+  localeTouched?: boolean;
+  imeTouched?: boolean;
+  timezoneTouched?: boolean;
+  keyboardTouched?: boolean;
   experience?: ExperienceConfig;
   software?: SoftwareSelection;
   proxy?: ProxyConfig;
@@ -106,7 +112,7 @@ export function serializeWorkbenchPreferences(
   prefs: Omit<SavedWorkbenchPreferences, "schema_version">,
 ): string {
   const payload: SavedWorkbenchPreferences = {
-    schema_version: 1,
+    schema_version: 2,
     uiLang: prefs.uiLang,
     theme: prefs.theme,
     uiMode: prefs.uiMode,
@@ -120,6 +126,11 @@ export function serializeWorkbenchPreferences(
     hostnameTouched: prefs.hostnameTouched,
     preferredAutoLogin: prefs.preferredAutoLogin,
     localization: prefs.localization,
+    regionTouched: prefs.regionTouched,
+    localeTouched: prefs.localeTouched,
+    imeTouched: prefs.imeTouched,
+    timezoneTouched: prefs.timezoneTouched,
+    keyboardTouched: prefs.keyboardTouched,
     experience: sanitizeExperienceForStorage(prefs.experience),
     software: prefs.software
       ? {
@@ -139,13 +150,53 @@ const VALID_UI_LANGS = new Set<string>(["en", "zh-CN", "ja-JP", "ko-KR"]);
 const VALID_THEMES = new Set<string>(["system", "light", "dark"]);
 const VALID_UI_MODES = new Set<string>(["guided", "expert"]);
 
-export function parseWorkbenchPreferences(
+/**
+ * Clean one-way migration from `gfl.workbench.prefs.v1`: retain ONLY UI shell preferences
+ * (`uiLang`, `theme`, `uiMode`) and intentionally discard any legacy region-coupled
+ * `localization` / `experience` / `software` cache so host defaults re-seed cleanly.
+ */
+export function parseLegacyV1UiPreferences(
   raw: string | null | undefined,
 ): SavedWorkbenchPreferences | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (!parsed || typeof parsed !== "object" || parsed.schema_version !== 1) {
+      return null;
+    }
+    const uiLang =
+      typeof parsed.uiLang === "string" && VALID_UI_LANGS.has(parsed.uiLang)
+        ? (parsed.uiLang as UiLang)
+        : undefined;
+    const theme =
+      typeof parsed.theme === "string" && VALID_THEMES.has(parsed.theme)
+        ? (parsed.theme as ThemePreference)
+        : undefined;
+    const uiMode =
+      typeof parsed.uiMode === "string" && VALID_UI_MODES.has(parsed.uiMode)
+        ? (parsed.uiMode as UiModePreference)
+        : undefined;
+    if (uiLang === undefined && theme === undefined && uiMode === undefined) {
+      return null;
+    }
+    return {
+      schema_version: 2,
+      uiLang,
+      theme,
+      uiMode,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function parseWorkbenchPreferences(
+  raw: string | null | undefined,
+): SavedWorkbenchPreferences | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || parsed.schema_version !== 2) {
       return null;
     }
     const uiLang =
@@ -202,7 +253,7 @@ export function parseWorkbenchPreferences(
         : undefined;
 
     return {
-      schema_version: 1,
+      schema_version: 2,
       uiLang,
       theme,
       uiMode,
@@ -234,6 +285,24 @@ export function parseWorkbenchPreferences(
         parsed.localization && typeof parsed.localization === "object"
           ? (parsed.localization as LocalizationConfig)
           : undefined,
+      regionTouched:
+        typeof parsed.regionTouched === "boolean"
+          ? parsed.regionTouched
+          : undefined,
+      localeTouched:
+        typeof parsed.localeTouched === "boolean"
+          ? parsed.localeTouched
+          : undefined,
+      imeTouched:
+        typeof parsed.imeTouched === "boolean" ? parsed.imeTouched : undefined,
+      timezoneTouched:
+        typeof parsed.timezoneTouched === "boolean"
+          ? parsed.timezoneTouched
+          : undefined,
+      keyboardTouched:
+        typeof parsed.keyboardTouched === "boolean"
+          ? parsed.keyboardTouched
+          : undefined,
       experience:
         parsed.experience && typeof parsed.experience === "object"
           ? sanitizeExperienceForStorage(parsed.experience as ExperienceConfig)
@@ -257,8 +326,15 @@ export function parseWorkbenchPreferences(
 export function loadSavedPreferences(): SavedWorkbenchPreferences | null {
   if (typeof window === "undefined" || !window.localStorage) return null;
   try {
-    return parseWorkbenchPreferences(
+    const v2 = parseWorkbenchPreferences(
       window.localStorage.getItem(PREFS_STORAGE_KEY),
+    );
+    if (v2) return v2;
+    // Read-only fallback to legacy v1 UI preferences (`uiLang`/`theme`/`uiMode` only) without
+    // mutating storage during module initialization so both `envStore` and `intentStore` see the
+    // exact same migration snapshot. Legacy v1 is removed on the next `savePreferences()`.
+    return parseLegacyV1UiPreferences(
+      window.localStorage.getItem(LEGACY_V1_PREFS_STORAGE_KEY),
     );
   } catch {
     return null;
@@ -274,6 +350,7 @@ export function savePreferences(
       PREFS_STORAGE_KEY,
       serializeWorkbenchPreferences(prefs),
     );
+    window.localStorage.removeItem(LEGACY_V1_PREFS_STORAGE_KEY);
   } catch {
     // Ignore storage quota / private-mode errors silently.
   }
@@ -283,6 +360,7 @@ export function clearSavedPreferences(): void {
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
     window.localStorage.removeItem(PREFS_STORAGE_KEY);
+    window.localStorage.removeItem(LEGACY_V1_PREFS_STORAGE_KEY);
   } catch {
     // Ignore storage errors silently.
   }

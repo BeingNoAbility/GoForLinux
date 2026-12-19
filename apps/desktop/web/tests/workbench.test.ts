@@ -13,8 +13,14 @@ import {
 } from "../src/lib/guidedRecommendations";
 import { gflApi as webBridge } from "../src/lib/ipcBridge.web";
 import {
+  LEGACY_V1_PREFS_STORAGE_KEY,
+  PREFS_STORAGE_KEY,
+  clearSavedPreferences,
+  loadSavedPreferences,
+  parseLegacyV1UiPreferences,
   parseWorkbenchPreferences,
   sanitizeProxyForStorage,
+  savePreferences,
   serializeWorkbenchPreferences,
 } from "../src/lib/preferences";
 import { resolveTheme } from "../src/lib/theme";
@@ -35,7 +41,6 @@ import {
 import {
   applyPresetMasterToggle,
   applySingleAppToggle,
-  cleanSoftwareOnRegionSwitch,
   computePresetStatus,
   materializeSoftwareSelection,
   resolveAppInstallBadge,
@@ -49,7 +54,8 @@ import {
   isValidOfficialReleaseUrl,
 } from "../src/lib/validation";
 import { computeHostDefaultsPatch } from "../src/state/wizardStore";
-import { BUNDLED_CATALOG } from "../src/stores/envStore";
+import { BUNDLED_CATALOG, useEnvStore } from "../src/stores/envStore";
+import { useIntentStore } from "../src/stores/intentStore";
 import {
   computeOfflinePackageRatio,
   computeRawEventProgress,
@@ -102,7 +108,7 @@ describe("GoForLinux Workbench Core Logic", () => {
     );
   });
 
-  it("handles tri-state preset materialization, partial toggle, completion, and region switch cleanup", () => {
+  it("handles tri-state preset materialization, partial toggle, completion, and cross-region software preservation", () => {
     const everyday = BUNDLED_CATALOG.curated_presets.find(
       (p) => p.id === "everyday",
     )!;
@@ -134,21 +140,15 @@ describe("GoForLinux Workbench Core Logic", () => {
     });
     expect(computePresetStatus(everyday, completed.software).state).toBe("all");
 
-    // CN preset apps cascade-clean when switching cn -> global
-    const cnMat = materializeSoftwareSelection(
+    // CN preset apps remain available regardless of download mirror region (`jp` / `global`)
+    const cnInJp = materializeSoftwareSelection(
       { preset_ids: ["cn_daily"], curated_ids: [], flatpak_ids: [] },
       false,
-      "cn",
+      "jp",
       BUNDLED_CATALOG,
     );
-    const switched = cleanSoftwareOnRegionSwitch({
-      software: cnMat.software,
-      attribution: cnMat.attribution,
-      nextRegion: "global",
-      catalog: BUNDLED_CATALOG,
-    });
-    expect(switched.software.curated_ids).not.toContain("wechat");
-    expect(switched.software.flatpak_ids).not.toContain("com.qq.QQ");
+    expect(cnInJp.software.curated_ids).toContain("wechat");
+    expect(cnInJp.software.flatpak_ids).toContain("com.qq.QQ");
   });
 
   it("resolves accurate installer badges (DEB, RPM, Flatpak, Pre-baked) per distro", () => {
@@ -516,11 +516,40 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(patch?.ime_preset).toBe("pinyin");
     expect(patch?.cjk_font_tuning).toBe(true);
 
-    // Explicit user region/locale selection is never overwritten by delayed host defaults
+    // Switching download mirror region before host defaults resolve keeps `jp` mirrors
+    // while STILL filling untouched host locale, IME, keyboard, and timezone!
+    const partialPatch = computeHostDefaultsPatch(cnHost, {
+      regionTouched: true,
+      localeTouched: false,
+      imeTouched: false,
+      timezoneTouched: false,
+      keyboardTouched: false,
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "UTC",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "jp",
+      },
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+      },
+    });
+    expect(partialPatch).not.toBeNull();
+    expect(partialPatch?.localization.region_profile).toBe("jp");
+    expect(partialPatch?.localization.locale).toBe("zh_CN.UTF-8");
+    expect(partialPatch?.localization.timezone).toBe("Asia/Shanghai");
+    expect(partialPatch?.ime_preset).toBe("pinyin");
+
+    // Explicit user customization of all 5 environment domains is never overwritten
     expect(
       computeHostDefaultsPatch(cnHost, {
         regionTouched: true,
-        localeTouched: false,
+        localeTouched: true,
+        imeTouched: true,
+        timezoneTouched: true,
+        keyboardTouched: true,
         localization: {
           locale: "ja_JP.UTF-8",
           timezone: "Asia/Tokyo",
@@ -810,40 +839,36 @@ describe("GoForLinux Workbench Core Logic", () => {
       gpus: [{ name: "NVIDIA GeForce RTX 4070", vendor: "nvidia" as const, pnp_id: null }],
     };
 
-    // Everyday + CN -> Ubuntu + Pinyin + CJK fonts + cn_daily
+    // Everyday + CN -> Ubuntu + cn_daily without overwriting IME / CJK font settings
     const everydayCn = recommendConfigForPurpose("everyday", {
       region: "cn",
+      locale: "zh_CN.UTF-8",
       hostPreflight: basePreflight,
       catalog: BUNDLED_CATALOG,
     });
     expect(everydayCn.distroId).toBe("ubuntu-26.04-lts-desktop");
-    expect(everydayCn.experiencePatch.ime_preset).toBe("pinyin");
-    expect(everydayCn.experiencePatch.cjk_font_tuning).toBe(true);
+    expect(everydayCn.experiencePatch.ime_preset).toBeUndefined();
+    expect(everydayCn.experiencePatch.cjk_font_tuning).toBeUndefined();
     expect(everydayCn.experiencePatch.windows_like_desktop).toBe(true);
     expect(everydayCn.presetIds).toEqual(["everyday", "cn_daily"]);
 
-    // Everyday + JP/KR/Global IME alignment
-    expect(
-      recommendConfigForPurpose("everyday", {
-        region: "jp",
-        hostPreflight: null,
-        catalog: BUNDLED_CATALOG,
-      }).experiencePatch.ime_preset,
-    ).toBe("mozc");
-    expect(
-      recommendConfigForPurpose("everyday", {
-        region: "kr",
-        hostPreflight: null,
-        catalog: BUNDLED_CATALOG,
-      }).experiencePatch.ime_preset,
-    ).toBe("hangul");
-    const everydayGlobal = recommendConfigForPurpose("everyday", {
-      region: "global",
+    // Chinese locale with JP download mirrors STILL recommends cn_daily without forcing Mozc
+    const zhInJp = recommendConfigForPurpose("everyday", {
+      region: "jp",
+      locale: "zh_CN.UTF-8",
       hostPreflight: null,
       catalog: BUNDLED_CATALOG,
     });
-    expect(everydayGlobal.experiencePatch.ime_preset).toBe("none");
-    expect(everydayGlobal.experiencePatch.cjk_font_tuning).toBe(false);
+    expect(zhInJp.experiencePatch.ime_preset).toBeUndefined();
+    expect(zhInJp.presetIds).toEqual(["everyday", "cn_daily"]);
+
+    const everydayGlobal = recommendConfigForPurpose("everyday", {
+      region: "global",
+      locale: "en_US.UTF-8",
+      hostPreflight: null,
+      catalog: BUNDLED_CATALOG,
+    });
+    expect(everydayGlobal.experiencePatch.ime_preset).toBeUndefined();
     expect(everydayGlobal.presetIds).toEqual(["everyday"]);
 
     // Gaming + AMD/Intel -> bazzite-kde; Gaming + NVIDIA -> bazzite-nvidia
@@ -932,20 +957,54 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(parsed?.theme).toBe("dark");
     expect(parsed?.uiMode).toBe("guided");
 
-    // Legacy v1 localStorage payload without theme/uiMode still parses cleanly
-    const legacy = JSON.stringify({
+    // Clean v1 -> v2 migration keeps ONLY uiLang/theme/uiMode and discards legacy region-coupled fields
+    const legacyV1 = JSON.stringify({
       schema_version: 1,
-      uiLang: "en",
+      uiLang: "zh-CN",
+      theme: "dark",
+      uiMode: "guided",
       distroId: "fedora-kde-45",
+      localization: {
+        locale: "ja_JP.UTF-8",
+        timezone: "Asia/Tokyo",
+        keyboard_layout: "jp",
+        keyboard_variant: null,
+        region_profile: "jp",
+      },
+      experience: {
+        ime_preset: "mozc",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        windows_like_desktop: true,
+      },
     });
-    const parsedLegacy = parseWorkbenchPreferences(legacy);
-    expect(parsedLegacy?.distroId).toBe("fedora-kde-45");
-    expect(parsedLegacy?.theme).toBeUndefined();
-    expect(parsedLegacy?.uiMode).toBeUndefined();
+    expect(parseWorkbenchPreferences(legacyV1)).toBeNull();
+    const migrated = parseLegacyV1UiPreferences(legacyV1);
+    expect(migrated).toEqual({
+      schema_version: 2,
+      uiLang: "zh-CN",
+      theme: "dark",
+      uiMode: "guided",
+    });
+
+    // Storage round-trip: loadSavedPreferences reads v1 non-destructively, savePreferences cleans v1
+    clearSavedPreferences();
+    window.localStorage.setItem(LEGACY_V1_PREFS_STORAGE_KEY, legacyV1);
+    const firstRead = loadSavedPreferences();
+    const secondRead = loadSavedPreferences();
+    expect(firstRead).toEqual(migrated);
+    expect(secondRead).toEqual(migrated);
+    expect(window.localStorage.getItem(LEGACY_V1_PREFS_STORAGE_KEY)).not.toBeNull();
+    savePreferences({ uiLang: "zh-CN", theme: "dark", uiMode: "guided" });
+    expect(window.localStorage.getItem(LEGACY_V1_PREFS_STORAGE_KEY)).toBeNull();
+    expect(window.localStorage.getItem(PREFS_STORAGE_KEY)).not.toBeNull();
+    clearSavedPreferences();
 
     // Tampered theme/uiMode values are safely dropped
     const tampered = JSON.stringify({
-      schema_version: 1,
+      schema_version: 2,
       theme: "neon-hacker",
       uiMode: "root",
     });
@@ -1056,12 +1115,118 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(usbSmall.headline).toContain("USB");
 
     const guidedNet = translateBackendError("connection timed out", "zh-CN", "guided");
-    expect(guidedNet.suggestion).not.toContain("账号与联网");
+    expect(guidedNet.suggestion).not.toContain("账号与网络");
+    expect(guidedNet.suggestion).toContain("环境与下载");
     const expertNet = translateBackendError("connection timed out", "zh-CN", "expert");
-    expect(expertNet.suggestion).toContain("账号与联网");
+    expect(expertNet.suggestion).toContain("账号与网络");
 
     const gamerTpl = FEATURED_RECIPE_TEMPLATES.find((r) => r.id === "steam_gamer");
-    expect(gamerTpl?.build("global", "en").distro_id).toBe("bazzite-kde");
+    expect(
+      gamerTpl?.build({
+        region: "global",
+        locale: "en_US.UTF-8",
+        imePreset: "none",
+        cjkFontTuning: false,
+        uiLang: "en",
+      }).distro_id,
+    ).toBe("bazzite-kde");
+  });
+
+  it("decouples switchRegion from locale/IME/keyboard/software and translates OstreeResolution in all 4 languages", () => {
+    const cnHost = {
+      os_locale: "zh-CN",
+      posix_locale: "zh_CN.UTF-8",
+      timezone: "Asia/Shanghai",
+      keyboard_layout: "us",
+      keyboard_variant: null,
+      region_profile: "cn" as const,
+      host_os: "windows",
+      supports_usb_flashing: true,
+      supports_wifi_import: true,
+    };
+    useEnvStore.setState({ catalog: BUNDLED_CATALOG, hostInfo: cnHost });
+    const mat = materializeSoftwareSelection(
+      { preset_ids: ["everyday", "cn_daily"], curated_ids: [], flatpak_ids: [] },
+      false,
+      "cn",
+      BUNDLED_CATALOG,
+    );
+    useIntentStore.setState({
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+      },
+      experience: {
+        ime_preset: "pinyin",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        windows_like_desktop: true,
+      },
+      software: mat.software,
+      softwareAttribution: mat.attribution,
+      useMirrors: false,
+    });
+
+    // Switching mirror region to JP MUST NOT alter locale, IME, keyboard, or WeChat/QQ selection!
+    useIntentStore.getState().switchRegion("jp");
+    const afterSwitch = useIntentStore.getState();
+    expect(afterSwitch.localization.region_profile).toBe("jp");
+    expect(afterSwitch.localization.locale).toBe("zh_CN.UTF-8");
+    expect(afterSwitch.localization.keyboard_layout).toBe("us");
+    expect(afterSwitch.experience.ime_preset).toBe("pinyin");
+    expect(afterSwitch.experience.cjk_font_tuning).toBe(true);
+    expect(afterSwitch.software.curated_ids).toContain("wechat");
+    expect(afterSwitch.software.flatpak_ids).toContain("com.qq.QQ");
+
+    // Restoring host defaults resets the 6 env fields while preserving selected software
+    useIntentStore.getState().resetEnvironmentToHostDefaults();
+    const afterRestore = useIntentStore.getState();
+    expect(afterRestore.localization.region_profile).toBe("cn");
+    expect(afterRestore.localization.locale).toBe("zh_CN.UTF-8");
+    expect(afterRestore.experience.ime_preset).toBe("pinyin");
+    expect(afterRestore.software.curated_ids).toContain("wechat");
+
+    // Real Rust `DownloadError::OstreeResolution` strings (all variants, including missing delta
+    // and missing arch in summary.idx) translate cleanly in all 4 languages (never USB fallback)
+    const realRustOstreeErrors = [
+      "Flatpak OSTree metadata resolution failed: Flatpak `org.fcitx.Fcitx5.Addon.ChineseAddons` (x86_64) not found in Flathub summary",
+      "Flatpak OSTree metadata resolution failed: Flathub delta index `delta-indexes/aa/bb.index` has no from-scratch delta for `app/org.fcitx.Fcitx5/x86_64/stable`",
+      "Flatpak OSTree metadata resolution failed: arch `aarch64` missing from https://dl.flathub.org/repo/summary.idx",
+    ];
+    for (const rawOstree of realRustOstreeErrors) {
+      for (const lang of ["en", "zh-CN", "ja-JP", "ko-KR"] as UiLang[]) {
+        const msg = translateBackendError(rawOstree, lang);
+        expect(msg.headline, `lang=${lang}, raw=${rawOstree}`).toMatch(/Flatpak|Flathub/i);
+        expect(msg.headline, `lang=${lang}, raw=${rawOstree}`).not.toMatch(
+          /creating boot media|制作过程中遇到错误|メディア作成中にエラー|미디어 생성 중 오류/i,
+        );
+      }
+    }
+
+    // Host default CJK locale preserves CJK font tuning even when `imeTouched: true` with `ime_preset: "none"`
+    const cjkPatch = computeHostDefaultsPatch(cnHost, {
+      regionTouched: false,
+      localeTouched: false,
+      imeTouched: true,
+      timezoneTouched: false,
+      keyboardTouched: false,
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "UTC",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
+      experience: { ime_preset: "none", cjk_font_tuning: false },
+    });
+    expect(cjkPatch?.localization.locale).toBe("zh_CN.UTF-8");
+    expect(cjkPatch?.ime_preset).toBe("none");
+    expect(cjkPatch?.cjk_font_tuning).toBe(true);
   });
 
   it("narrows captive-portal HTML detection without misdiagnosing unrelated errors containing html", () => {

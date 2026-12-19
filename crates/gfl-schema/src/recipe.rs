@@ -164,7 +164,8 @@ impl GflRecipe {
     }
 
     /// Apply this recipe onto `base` while preserving local identity, Wi-Fi/proxy, output target,
-    /// and host locale/timezone/keyboard settings, and clearing stale mirror overrides.
+    /// and host localization (including locale, timezone, keyboard, and mirror `region_profile`),
+    /// and clearing stale distro-specific mirror overrides.
     pub fn apply_to_intent(&self, base: &mut UserIntent) {
         self.apply_to_intent_with_options(base, false);
     }
@@ -175,7 +176,6 @@ impl GflRecipe {
         base.target.distro_id = self.distro_id.clone();
         base.target.include_live_entry = self.include_live_entry;
         base.target.safety_mode = SafetyMode::InteractiveStorage;
-        base.localization.region_profile = self.region_profile;
         base.mirrors = crate::intent::MirrorSelection {
             use_mirrors: base.mirrors.use_mirrors,
             ..Default::default()
@@ -291,32 +291,13 @@ impl GflRecipe {
                 .distro(&self.distro_id)
                 .map_err(|e| field_err("distro_id", e.to_string()))?;
             for pid in &self.software.preset_ids {
-                let preset = cat
-                    .preset(pid)
+                cat.preset(pid)
                     .map_err(|e| field_err("software.preset_ids", e.to_string()))?;
-                if !crate::catalog::region_matches(&preset.regions, self.region_profile) {
-                    return Err(field_err(
-                        "software.preset_ids",
-                        format!(
-                            "preset `{pid}` is not offered in region `{}`",
-                            self.region_profile.as_str()
-                        ),
-                    ));
-                }
             }
             for cid in &self.software.curated_ids {
                 let app = cat
                     .app(cid)
                     .map_err(|e| field_err("software.curated_ids", e.to_string()))?;
-                if !crate::catalog::region_matches(&app.regions, self.region_profile) {
-                    return Err(field_err(
-                        "software.curated_ids",
-                        format!(
-                            "curated app `{cid}` is not offered in region `{}`",
-                            self.region_profile.as_str()
-                        ),
-                    ));
-                }
                 let has_installer = app.installers.contains_key(&distro.family)
                     || (distro.adapter == "fedora-atomic-v1" && app.immutable_installer.is_some());
                 if !has_installer {
@@ -724,10 +705,34 @@ mod tests {
 
         assert_eq!(base.target.safety_mode, SafetyMode::InteractiveStorage);
         assert_eq!(base.target.distro_id, "ubuntu-26.04-lts-desktop");
+        assert_eq!(base.localization.region_profile, RegionProfile::Cn);
+        assert_eq!(base.localization.locale, "zh_CN.UTF-8");
         assert_eq!(base.mirrors, MirrorSelection::default());
         assert_eq!(base.identity, original_identity);
         assert_eq!(base.network, original_network);
         assert_eq!(base.output, original_output);
+    }
+
+    #[test]
+    fn cross_region_recipe_with_cn_preset_and_app_validates_in_jp_region() {
+        let cat = bundled_test_catalog();
+        let recipe = GflRecipe {
+            schema_version: SCHEMA_VERSION,
+            name: Some("JP Mirror + CN Daily".to_string()),
+            description: None,
+            distro_id: "ubuntu-26.04-lts-desktop".to_string(),
+            include_live_entry: true,
+            region_profile: RegionProfile::Jp,
+            experience: ExperienceConfig::for_locale("zh_CN.UTF-8"),
+            software: SoftwareSelection {
+                preset_ids: vec!["cn_daily".to_string()],
+                curated_ids: vec!["wechat".to_string()],
+                flatpak_ids: Vec::new(),
+            },
+        };
+        recipe
+            .validate(Some(&cat))
+            .expect("cross-region recipe must be valid when catalog apps exist");
     }
 
     #[test]
