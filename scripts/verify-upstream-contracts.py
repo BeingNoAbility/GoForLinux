@@ -351,7 +351,9 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
             ver.stdout.strip() or ver.stderr.strip(),
         )
 
-    # G-05: Linux To Go early unit MUST NOT pull systemd-udev-settle (udev storm / boot deadlock).
+    # G-05: Linux To Go early unit MUST order after systemd-udevd & systemd-tmpfiles-setup
+    # (materializing OSTree /var/usrlocal & /var/home before gfl-agent writes under /usr/local)
+    # and MUST NOT pull systemd-udev-settle (udev storm / boot deadlock).
     togo_unit_p = REPO_ROOT / "crates" / "gfl-adapter" / "assets" / "gfl-togo-early.service"
     togo_unit_txt = togo_unit_p.read_text(encoding="utf-8") if togo_unit_p.is_file() else ""
     rec.check(
@@ -359,8 +361,9 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
         "gfl-togo-early.service",
         "After=" in togo_unit_txt
         and "systemd-udevd.service" in togo_unit_txt
+        and "systemd-tmpfiles-setup.service" in togo_unit_txt
         and "systemd-udev-settle.service" not in togo_unit_txt,
-        "gfl-togo-early.service orders after systemd-udevd.service without systemd-udev-settle.service",
+        "gfl-togo-early.service orders after systemd-udevd & systemd-tmpfiles-setup without systemd-udev-settle",
     )
 
     # G-06: To-Go image builder ships Ubuntu CJK gettext language packs & masks Bazzite plasma-setup.

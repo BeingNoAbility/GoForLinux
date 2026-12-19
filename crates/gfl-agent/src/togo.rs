@@ -1265,6 +1265,19 @@ fn enable_togo_ssh_server(paths: &AgentPaths) -> Option<&'static str> {
     Some(unit)
 }
 
+/// On OSTree/bootc systems (Bazzite), `/usr/local -> ../var/usrlocal` and `/home -> var/home`
+/// are symlinks whose `/var/*` targets are materialized by `systemd-tmpfiles-setup.service`.
+/// Materialize any missing `/var/*` target before writing under `/usr/local` or `/home` so
+/// `std::fs::create_dir_all` can never fail with `EEXIST (os error 17)` on a dangling symlink.
+fn ensure_ostree_var_symlinks(paths: &AgentPaths) {
+    for (link_rel, var_rel) in [("/usr/local", "/var/usrlocal"), ("/home", "/var/home")] {
+        let link = paths.root_path(link_rel);
+        if fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) && !link.is_dir() {
+            let _ = fs::create_dir_all(paths.root_path(var_rel));
+        }
+    }
+}
+
 fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result<(), String> {
     if paths.is_done("togo-seeded") {
         paths.log("Linux To Go first-boot seed already completed; skipping");
@@ -1272,6 +1285,7 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     }
 
     paths.log("starting Linux To Go pre-display-manager grow-and-seed");
+    ensure_ostree_var_symlinks(paths);
     expand_rootfs(paths);
     apply_wear_protection(paths);
     // Write roaming/host-isolation config files ONLY; defer `udevadm trigger` until AFTER GFLSEED
@@ -1928,5 +1942,49 @@ mod tests {
                 .exists()
         );
         assert!(!root.join("home/alex/.config/pip/pip.conf").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn togo_materializes_dangling_ostree_usr_local_and_home_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(root.join("usr")).unwrap();
+        fs::create_dir_all(root.join("var")).unwrap();
+        // Exact fresh bootc/OSTree Bazzite layout before `systemd-tmpfiles-setup.service`:
+        // `/usr/local -> ../var/usrlocal` and `/home -> var/home` exist as DANGLING symlinks!
+        std::os::unix::fs::symlink("../var/usrlocal", root.join("usr/local")).unwrap();
+        std::os::unix::fs::symlink("var/home", root.join("home")).unwrap();
+        assert!(!root.join("usr/local").is_dir());
+        assert!(!root.join("home").is_dir());
+
+        let togo_dir = seed.join("gfl/togo");
+        fs::create_dir_all(&togo_dir).unwrap();
+        let mut meta = sample_meta();
+        meta.is_atomic = true;
+        meta.distro_id = "bazzite-kde".into();
+        fs::write(
+            togo_dir.join(PLAN_META_FILENAME),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            togo_dir.join(PLAN_SECRETS_FILENAME),
+            br#"{"password_sha512":"$6$rounds=5000$salt$hash"}"#,
+        )
+        .unwrap();
+        fs::write(togo_dir.join("gfl-agent"), b"\x7fELFdummy").unwrap();
+
+        let paths = AgentPaths::resolve(Some(root.clone()), None, None);
+        run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).unwrap();
+
+        assert!(
+            root.join("var/usrlocal/lib/goforlinux/plan-meta.json")
+                .is_file()
+        );
+        assert!(root.join("var/usrlocal/bin/gfl-agent").is_file());
+        assert!(root.join("var/home/alex/.ssh/authorized_keys").is_file());
     }
 }
