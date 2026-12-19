@@ -316,6 +316,15 @@ jobs:
             }
           }
 
+      - name: Verify static MSVC CRT linkage (zero VCRUNTIME140/MSVCP140 DLL imports)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/check-windows-pe-imports.py `
+            "target/release/gfl.exe" `
+            "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe"
+
       - name: Stage Windows release assets & stable aliases
         shell: pwsh
         run: |

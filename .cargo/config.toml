@@ -5,3 +5,9 @@
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
 rustflags = ["-C", "link-self-contained=yes", "-C", "target-feature=+crt-static"]
+
+# Statically link the MSVC C runtime (`/MT`) into all Windows x86_64 binaries (`gfl.exe` and
+# `goforlinux-desktop.exe`) so they launch out of the box on clean Windows 10/11 PCs without
+# requiring users to pre-install the Visual C++ Redistributable (`VCRUNTIME140.dll`).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
