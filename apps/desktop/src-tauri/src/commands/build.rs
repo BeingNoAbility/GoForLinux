@@ -945,7 +945,7 @@ pub async fn execute_build(
             let job = FlashUsbJob {
                 disk_id: disk_id.clone(),
                 iso_path,
-                payload,
+                payload: payload.for_usb_flash(),
                 allow_fixed_usb: allow_fixed,
                 expected_size: pinned_size,
                 expected_serial: pinned_serial,

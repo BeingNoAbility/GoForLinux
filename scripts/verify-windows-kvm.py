@@ -174,8 +174,45 @@ class QmpClient:
             if "return" in msg or "error" in msg:
                 return msg
 
-    def send_key(self, qcode: str) -> None:
-        self.cmd("send-key", {"keys": [{"type": "qcode", "data": qcode}]})
+    def send_key(self, qcode: str) -> dict[str, Any]:
+        return self.cmd("send-key", {"keys": [{"type": "qcode", "data": qcode}]})
+
+    def send_keys(self, qcodes: list[str], hold_time: int = 120) -> dict[str, Any]:
+        return self.cmd(
+            "send-key",
+            {
+                "keys": [{"type": "qcode", "data": qc} for qc in qcodes],
+                "hold-time": hold_time,
+            },
+        )
+
+    def click_abs(self, x: int, y: int, screen_w: int = 1280, screen_h: int = 800) -> dict[str, Any]:
+        """Move QEMU usb-tablet absolute pointer to (x, y) and perform a hardware left click."""
+        abs_x = max(0, min(32767, int(round(x * 32767 / max(1, screen_w - 1)))))
+        abs_y = max(0, min(32767, int(round(y * 32767 / max(1, screen_h - 1)))))
+        r1 = self.cmd(
+            "input-send-event",
+            {
+                "events": [
+                    {"type": "abs", "data": {"axis": "x", "value": abs_x}},
+                    {"type": "abs", "data": {"axis": "y", "value": abs_y}},
+                ]
+            },
+        )
+        time.sleep(0.18)
+        r2 = self.cmd(
+            "input-send-event",
+            {"events": [{"type": "btn", "data": {"down": True, "button": "left"}}]},
+        )
+        time.sleep(0.12)
+        r3 = self.cmd(
+            "input-send-event",
+            {"events": [{"type": "btn", "data": {"down": False, "button": "left"}}]},
+        )
+        for r in (r1, r2, r3):
+            if isinstance(r, dict) and "error" in r:
+                return r
+        return r3
 
     def screendump_png(self, png_path: Path) -> bool:
         ppm_path = png_path.with_suffix(".ppm")
@@ -701,6 +738,8 @@ class WindowsVmSession:
             "-drive", f"id=sysdisk,file={self.disk_qcow2},format=qcow2,if=none,discard=unmap,cache={'unsafe' if self.ephemeral_cache else 'writeback'}",
             "-device", "ide-hd,drive=sysdisk,bus=ide.0,bootindex=1",
             "-device", "qemu-xhci,id=xhci,p2=8,p3=8",
+            "-device", "usb-tablet,bus=xhci.0",
+            "-device", "usb-kbd,bus=xhci.0",
         ]
         if self.win_iso:
             cmd += [
@@ -1073,7 +1112,7 @@ def verify_w6_linux_togo_boot(
         if not enrolled_mok:
             shutil.copy2(OVMF_SB_VARS, ovmf_vars)
         dummy_host = tmp / "host-nvme.raw"
-        decoy_sha_before = vfk.create_decoy_host_disk(dummy_host, tmp, with_decoy_gflseed=True)
+        decoy_sha_before = vfk.create_decoy_host_disk(dummy_host, tmp)
         ssh_port = pick_free_port()
         serial_log = tmp / "serial.log"
         qmp_sock = tmp / "w6.qmp.sock"
@@ -1339,7 +1378,7 @@ def cmd_test(args: argparse.Namespace) -> int:
                 "cargo build --locked --release -p gfl-cli --target x86_64-pc-windows-gnu",
             ),
         ]
-        if "w2" in suites and not args.installer:
+        if ("w2" in suites or "w8" in suites) and not args.installer:
             checks.append(
                 (
                     "goforlinux-desktop.exe",
@@ -1407,9 +1446,9 @@ def cmd_test(args: argparse.Namespace) -> int:
     if "w4" in suites and bazzite_iso.is_file() and bazzite_iso_size > (bazzite_head_len + bazzite_tail_len):
         routes["/iso/bazzite.head"] = (bazzite_iso, 0, bazzite_head_len)
         routes["/iso/bazzite.tail"] = (bazzite_iso, bazzite_iso_size - bazzite_tail_len, bazzite_tail_len)
-    if "w5" in suites and fedora_iso.is_file():
+    if ("w5" in suites or "w8" in suites) and fedora_iso.is_file():
         routes["/iso/fedora.iso"] = (fedora_iso, 0, fedora_iso.stat().st_size)
-    if "w6" in suites and bazzite_togo.is_file():
+    if ("w6" in suites or "w8" in suites) and bazzite_togo.is_file():
         total = bazzite_togo.stat().st_size
         half = (total // 2) & ~4095
         routes["/togo/bazzite.part00"] = (bazzite_togo, 0, half)
@@ -2117,6 +2156,28 @@ exit $LASTEXITCODE
                 }
                 log(f"[{'OK' if w6_did_flash else 'FAIL'}] W6 Win10 CJK split-part flash ({results['cases']['w6']['win_flash_secs']}s, cancel_ok={cancel_ok})")
 
+            # === W8 (Part 1): Real Medium-IL Desktop GUI + Real UAC -> Fedora USB & Bazzite To-Go ===
+            w8_win: dict[str, Any] | None = None
+            if "w8" in suites and d_16g is not None and d_ssd is not None:
+                import win_gui_uac_e2e as w8mod
+
+                w8_win = w8mod.run_w8_windows_side(
+                    ssh_port=ssh_port,
+                    key_path=key_path,
+                    tunnel_port=TUNNEL_REMOTE_PORT,
+                    qmp=qmp,
+                    d_16g=d_16g,
+                    d_ssd=d_ssd,
+                    togo_pw=togo_pw,
+                    togo_ssh_pub=togo_ssh_pub,
+                    out_dir=out_dir,
+                    win_ps=win_ps,
+                    ssh_base_args=ssh_base_args,
+                    pick_free_port=pick_free_port,
+                    log=log,
+                )
+                results["cases"]["w8"] = {"win_side": w8_win, "ok": False}
+
             # === Shutdown Windows 10 before booting Linux Secure Boot VM (memory discipline!) ===
             log("Shutting down Windows 10 VM cleanly before launching 2nd Linux OVMF Secure Boot VM (memory discipline)...")
             if tunnel and tunnel.poll() is None:
@@ -2147,6 +2208,50 @@ exit $LASTEXITCODE
                 results["cases"]["w6"].update(w6_linux)
                 results["cases"]["w6"]["ok"] = bool(w6_did_flash and w6_linux["ok"])
                 log(f"[{'PASS' if results['cases']['w6']['ok'] else 'FAIL'}] W6: ok={results['cases']['w6']['ok']}, sb={w6_linux.get('secure_boot_enabled')}, selinux={w6_linux.get('selinux')}, root_gib={w6_linux.get('root_gib')}, locale={w6_linux.get('locale_conf')}")
+
+            # === W8 (Part 2): Boot BOTH Windows-GUI-flashed drives in 2nd Linux OVMF Secure Boot VM ===
+            if "w8" in suites and w8_win is not None:
+                import win_gui_uac_e2e as w8mod
+
+                w8_case = results["cases"]["w8"]
+                w8_usb_ok = False
+                w8_togo_ok = False
+                if w8_win.get("usb_flash", {}).get("ok"):
+                    log("=== Running W8 (Linux Secure Boot VM): Inspect & Boot Windows-GUI-flashed Fedora KDE 45 USB ===")
+                    fed_overlays = w8mod.inspect_flashed_fedora_usb_overlays(usb_16g)
+                    fed_boot = verify_w5_linux_secure_boot(usb_16g, out_dir / "win10-w8-fedora-grub.png")
+                    w8_case["fedora_usb_overlays"] = fed_overlays
+                    w8_case["fedora_usb_boot"] = fed_boot
+                    w8_usb_ok = bool(fed_overlays.get("ok") and fed_boot.get("ok"))
+                    log(f"[{'PASS' if w8_usb_ok else 'FAIL'}] W8-Fedora-USB: overlays_ok={fed_overlays.get('ok')}, boot_ok={fed_boot.get('ok')}")
+                if w8_win.get("togo_flash", {}).get("ok"):
+                    log("=== Running W8 (Linux Secure Boot VM): Boot #1 -> #2 Windows-GUI-flashed Bazzite To-Go ===")
+                    vfk = _load_verify_fast_kvm()
+                    baz_boot = w8mod.verify_w8_bazzite_gui_expectations(
+                        togo_img=usb_ssd,
+                        ssh_key=togo_ssh_key,
+                        pw_plain=togo_pw,
+                        shot_boot1=out_dir / "win10-w8-bazzite-boot1.png",
+                        shot_boot2=out_dir / "win10-w8-bazzite-boot2.png",
+                        vfk=vfk,
+                        find_host_gfl=find_host_gfl,
+                        pick_free_port=pick_free_port,
+                        ovmf_sb_code=OVMF_SB_CODE,
+                        ovmf_sb_vars=OVMF_SB_VARS,
+                        qmp_cls=QmpClient,
+                        log=log,
+                    )
+                    w8_case["bazzite_togo_boot"] = baz_boot
+                    w8_togo_ok = bool(baz_boot.get("ok"))
+                    log(
+                        f"[{'PASS' if w8_togo_ok else 'FAIL'}] W8-Bazzite-ToGo: ok={w8_togo_ok}, "
+                        f"hostname={baz_boot.get('hostname')}, locale={baz_boot.get('locale_conf')}, "
+                        f"proxy_clean={baz_boot.get('plan_secrets_proxy_clean')}, env_absent={baz_boot.get('env_proxy_file_absent')}, "
+                        f"kwinrc={baz_boot.get('kwinrc_fcitx5_ok')}, fcitx={baz_boot.get('fcitx5_profile_pinyin_ok')}, "
+                        f"ann_seen={baz_boot.get('bazzite_announcement_seen_ok')}"
+                    )
+                w8_case["ok"] = bool(w8_win.get("ok") and w8_usb_ok and w8_togo_ok)
+                log(f"[{'PASS' if w8_case['ok'] else 'FAIL'}] W8 OVERALL")
 
             # === W7: USB Restore (incl. NTFS & Multi-Partition Transitions), Diagnostics Bundle Export & Log Redaction ===
             if "w7" in suites:
@@ -2399,7 +2504,7 @@ def main() -> int:
     p_prov.add_argument("--force", action="store_true", help="Overwrite existing clean base image")
 
     p_test = sub.add_parser("test", help="Run W1-W7 verification matrix on ephemeral offline Windows 10 overlay")
-    p_test.add_argument("--suite", default="all", help="Comma-separated cases (w1,w2,w3,w4,w5,w6,w7) or 'all'")
+    p_test.add_argument("--suite", default="all", help="Comma-separated cases (w1,w2,w3,w4,w5,w6,w7,w8) or 'all'")
     p_test.add_argument("--installer", help="Optional official NSIS setup .exe for W2")
     p_test.add_argument("--desktop-exe", help="Optional standalone goforlinux-desktop.exe for W2 (auto-detected if built)")
     p_test.add_argument("--webview2-installer", help="Optional offline Evergreen WebView2 x64 standalone installer for W2")

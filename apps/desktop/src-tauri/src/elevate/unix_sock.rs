@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use crate::elevate::protocol::{
     AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, HelperProgress,
     MAX_CLIENT_HELLO_BYTES, MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
-    parse_validated_stream_line, verify_client_hello_line,
+    format_flash_cap_error, parse_validated_stream_line, verify_client_hello_line,
 };
 
 fn send_unix_cancel_and_shutdown(stream: &mut UnixStream, token: &str) {
@@ -398,7 +398,7 @@ where
                 .map_err(|e| e.to_string())?;
                 req_bytes.push(b'\n');
                 if req_bytes.len() as u64 > MAX_FLASH_REQUEST_BYTES {
-                    return Err("USB flash payload exceeded 8 MiB IPC safety cap.".into());
+                    return Err(format_flash_cap_error(req_bytes.len()));
                 }
                 stream
                     .write_all(&req_bytes)

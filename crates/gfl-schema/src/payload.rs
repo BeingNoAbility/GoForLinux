@@ -2,11 +2,28 @@
 
 use serde::{Deserialize, Serialize};
 
+mod base64_bytes {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(d)?;
+        STANDARD.decode(encoded).map_err(D::Error::custom)
+    }
+}
+
 /// A file that GoForLinux adds on top of the extracted official ISO.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OverlayFile {
     /// Path relative to the medium root, forward slashes, no leading slash (e.g. `gfl/seed/user-data`).
     pub path: String,
+    #[serde(with = "base64_bytes")]
     pub contents: Vec<u8>,
     /// Hint for the Linux side (FAT32 has no permission bits; scripts are `chmod`ed on install).
     pub executable: bool,
@@ -155,5 +172,80 @@ pub struct GeneratedPayload {
 impl GeneratedPayload {
     pub fn overlay(&self, path: &str) -> Option<&OverlayFile> {
         self.overlay_files.iter().find(|f| f.path == path)
+    }
+
+    /// Return a slim payload containing only the fields consumed by UEFI USB flashing
+    /// (`overlay_files`, `boot_menu`, and metadata), omitting `vm_seed_files` and `ventoy_files`
+    /// so duplicate multi-MiB embedded binaries are never sent across elevation IPC.
+    pub fn for_usb_flash(&self) -> Self {
+        Self {
+            adapter_id: self.adapter_id.clone(),
+            distro_id: self.distro_id.clone(),
+            volume_label: self.volume_label.clone(),
+            overlay_files: self.overlay_files.clone(),
+            boot_menu: self.boot_menu.clone(),
+            vm_seed_label: self.vm_seed_label.clone(),
+            vm_seed_files: Vec::new(),
+            vm_seed_kernel_args: Vec::new(),
+            ventoy_json: String::new(),
+            ventoy_files: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlay_file_serializes_as_compact_base64_and_roundtrips() {
+        let bin: Vec<u8> = (0u8..=255).cycle().take(3 * 1024 * 1024).collect();
+        let file = OverlayFile::binary("gfl-togo/gfl-agent", bin.clone());
+        let json = serde_json::to_vec(&file).expect("serialize OverlayFile");
+        // Base64 expands 3 MiB to ~4.0 MiB (vs ~10.6 MiB for JSON integer arrays).
+        assert!(
+            json.len() < 4_300_000,
+            "expected compact base64 JSON (<4.3 MB), got {} bytes",
+            json.len()
+        );
+        let decoded: OverlayFile = serde_json::from_slice(&json).expect("deserialize OverlayFile");
+        assert_eq!(decoded.path, "gfl-togo/gfl-agent");
+        assert_eq!(decoded.contents, bin);
+        assert!(!decoded.executable);
+    }
+
+    #[test]
+    fn generated_payload_for_usb_flash_strips_ventoy_and_vm_seed_duplicates() {
+        let full = GeneratedPayload {
+            adapter_id: "ubuntu-autoinstall".into(),
+            distro_id: "ubuntu-26.04-lts-desktop".into(),
+            volume_label: "GFLBOOT".into(),
+            overlay_files: vec![OverlayFile::binary(
+                "gfl/staged/00-gfl-agent",
+                vec![1, 2, 3],
+            )],
+            boot_menu: BootMenu {
+                grub_cfg_paths: vec!["boot/grub/grub.cfg".into()],
+                timeout_secs: 5,
+                default_kernel: "/casper/vmlinuz".into(),
+                default_initrd: "/casper/initrd".into(),
+                default_base_args: vec![],
+                default_post_args: vec![],
+                uses_triple_dash: true,
+                entries: vec![],
+            },
+            vm_seed_label: "CIDATA".into(),
+            vm_seed_files: vec![OverlayFile::binary("gfl-agent", vec![9; 1024])],
+            vm_seed_kernel_args: vec!["autoinstall".into()],
+            ventoy_json: "{\"auto_install\":[]}".into(),
+            ventoy_files: vec![OverlayFile::binary("bridge.tar.gz", vec![8; 1024])],
+        };
+        let slim = full.for_usb_flash();
+        assert_eq!(slim.overlay_files, full.overlay_files);
+        assert_eq!(slim.boot_menu, full.boot_menu);
+        assert!(slim.vm_seed_files.is_empty());
+        assert!(slim.vm_seed_kernel_args.is_empty());
+        assert!(slim.ventoy_json.is_empty());
+        assert!(slim.ventoy_files.is_empty());
     }
 }

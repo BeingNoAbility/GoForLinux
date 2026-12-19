@@ -538,7 +538,8 @@ fn read_authenticated_stream_job<R: Read, W: Write, J: DeserializeOwned, O: Seri
             writer,
             token,
             Err(format!(
-                "{job_label} request exceeded 8 MiB safety cap or was truncated"
+                "{job_label} request exceeded {} MiB safety cap or was truncated",
+                MAX_FLASH_REQUEST_BYTES / (1024 * 1024),
             )),
         ));
     }

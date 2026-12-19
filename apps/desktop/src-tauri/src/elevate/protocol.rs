@@ -8,12 +8,23 @@ use gfl_usb::{LinuxToGoWriteReport, UsbLayout, WriteProgress};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Maximum JSON request size (8 MiB) accepted by `--gfl-helper flash-usb-raw` / `flash-togo-raw`.
-pub const MAX_FLASH_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum JSON request size (32 MiB) accepted by `--gfl-helper flash-usb-raw` / `flash-togo-raw`.
+///
+/// With base64-encoded `OverlayFile.contents` and slim `GeneratedPayload::for_usb_flash()`, real
+/// distro payloads sit around 3.2–4.2 MiB, leaving ~8x headroom while keeping a strict anti-DoS cap.
+pub const MAX_FLASH_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum byte length of the initial `ClientHello` authentication line (`<= 4096` bytes).
 pub const MAX_CLIENT_HELLO_BYTES: usize = 4096;
 /// Maximum byte length of a single NDJSON progress/outcome line (`256 KiB`) from `--gfl-helper`.
 pub const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
+
+pub fn format_flash_cap_error(actual_bytes: usize) -> String {
+    format!(
+        "USB flash payload ({:.1} MiB) exceeded {} MiB IPC safety cap.",
+        actual_bytes as f64 / (1024.0 * 1024.0),
+        MAX_FLASH_REQUEST_BYTES / (1024 * 1024),
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

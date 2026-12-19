@@ -41,14 +41,16 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken, TerminateProcess,
     WaitForSingleObject,
 };
-use windows_sys::Win32::UI::Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
 use crate::elevate::protocol::{
     AuthenticatedStreamRequest, HelperControlCmd, HelperEnvelope, HelperProgress,
     MAX_CLIENT_HELLO_BYTES, MAX_FLASH_REQUEST_BYTES, MAX_STREAM_LINE_BYTES, ValidatedStreamEvent,
-    parse_validated_stream_line, quote_windows_arg, verify_cancel_control_line,
-    verify_client_hello_line,
+    format_flash_cap_error, parse_validated_stream_line, quote_windows_arg,
+    verify_cancel_control_line, verify_client_hello_line,
 };
 
 /// Restrictive SDDL DACL allowing ONLY Owner (`OW`), LocalSystem (`SY`), and Built-in Admins (`BA`),
@@ -451,7 +453,7 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     sei.lpVerb = verb_w.as_ptr();
     sei.lpFile = file_w.as_ptr();
     sei.lpParameters = params_w.as_ptr();
@@ -575,7 +577,7 @@ where
         serde_json::to_vec(&auth_req).map_err(|e| format!("serialize flash request: {e}"))?;
     req_bytes.push(b'\n');
     if req_bytes.len() as u64 > MAX_FLASH_REQUEST_BYTES {
-        return Err("USB flash payload exceeded 8 MiB IPC safety cap.".into());
+        return Err(format_flash_cap_error(req_bytes.len()));
     }
 
     let raw_pipe = unsafe {
@@ -849,7 +851,7 @@ where
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
     sei.lpVerb = verb_w.as_ptr();
     sei.lpFile = file_w.as_ptr();
     sei.lpParameters = params_w.as_ptr();
@@ -1275,5 +1277,83 @@ mod tests {
         assert_eq!(exit_code, 2);
         assert!(closed_at.elapsed() < Duration::from_millis(500));
         client_handle.join().expect("client thread join");
+    }
+
+    #[test]
+    fn multi_mib_togo_payload_roundtrips_over_windows_duplex_named_pipe() {
+        use crate::elevate::protocol::FlashToGoJob;
+        use gfl_schema::OverlayFile;
+
+        let (pipe_name, server_pipe) = create_test_duplex_pipe();
+        let token = "11223344556677889900aabbccddeeff";
+        let big_agent: Vec<u8> = (0u8..=255).cycle().take(3 * 1024 * 1024).collect();
+        let expected_len = big_agent.len();
+        let job = FlashToGoJob {
+            disk_id: r"\\.\PhysicalDrive9".into(),
+            image_path: PathBuf::from(r"C:\test\bazzite.raw.zst"),
+            seed_files: vec![
+                OverlayFile::binary("gfl-togo/gfl-agent", big_agent),
+                OverlayFile::text("gfl-togo/plan-meta.json", "{}\n"),
+            ],
+            allow_fixed_usb: true,
+            expected_size: Some(36 * 1024 * 1024 * 1024),
+            expected_serial: Some("GFL-WIN-PIPE-TEST".into()),
+            expected_compressed_sha256: None,
+            offline_cache_dir: None,
+            expected_offline_direct_sha256: Default::default(),
+        };
+
+        let mut req_bytes = serde_json::to_vec(&AuthenticatedStreamRequest {
+            token: token.to_string(),
+            job,
+        })
+        .expect("serialize multi-MiB FlashToGoJob");
+        req_bytes.push(b'\n');
+        assert!(
+            (req_bytes.len() as u64) < MAX_FLASH_REQUEST_BYTES / 4,
+            "base64 FlashToGoJob should stay well under IPC cap, got {} bytes",
+            req_bytes.len()
+        );
+
+        let client_pipe_name = pipe_name.clone();
+        let client_handle = std::thread::spawn(move || {
+            let client_file = open_pipe_client_duplex_anonymous(Path::new(&client_pipe_name))
+                .expect("client connect duplex pipe");
+            run_authenticated_helper_stream_win::<FlashToGoJob, usize, _>(
+                client_file,
+                token,
+                "win_pipe_large_togo",
+                |received_job, _cancel, _on_progress| {
+                    let agent = received_job
+                        .seed_files
+                        .iter()
+                        .find(|f| f.path == "gfl-togo/gfl-agent")
+                        .ok_or_else(|| "missing gfl-agent".to_string())?;
+                    Ok(agent.contents.len())
+                },
+            )
+        });
+
+        let h = server_pipe.0 as HANDLE;
+        let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+        if conn_ok == 0 {
+            let err = unsafe { GetLastError() };
+            assert_eq!(err, ERROR_PIPE_CONNECTED);
+        }
+        let mut pending = Vec::new();
+        let hello = read_server_line(h, &mut pending).expect("hello");
+        assert!(verify_client_hello_line(hello.as_bytes(), token));
+        write_server_all(h, &req_bytes);
+
+        let done_line = read_server_line(h, &mut pending).expect("done line");
+        match parse_validated_stream_line::<usize>(&done_line, token).expect("valid done") {
+            ValidatedStreamEvent::Outcome(Ok(len)) => assert_eq!(len, expected_len),
+            other => panic!("unexpected stream event: {other:?}"),
+        }
+        assert_eq!(client_handle.join().expect("client join"), 0);
+        unsafe {
+            DisconnectNamedPipe(h);
+        }
+        drop(server_pipe);
     }
 }

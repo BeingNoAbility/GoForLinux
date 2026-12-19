@@ -250,10 +250,11 @@ pub fn benchmark_usb_privileged(
 }
 
 pub fn flash_usb_raw_privileged(
-    req: FlashUsbJob,
+    mut req: FlashUsbJob,
     cancel: Option<Arc<AtomicBool>>,
     on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashUsbOutcome, String> {
+    req.payload = req.payload.for_usb_flash();
     #[cfg(windows)]
     {
         if win_pipe::is_current_process_elevated() {
@@ -681,5 +682,146 @@ mod tests {
             "helper must self-terminate when parent disconnects (EOF)"
         );
         assert_ne!(code2, 0);
+    }
+
+    #[test]
+    fn all_real_catalog_distros_usb_and_togo_ipc_requests_stay_well_under_safety_cap() {
+        use gfl_schema::{
+            ExperienceConfig, IdentityConfig, ImePreset, IsoSource, LocalizationConfig,
+            MirrorSelection, NetworkConfig, OutputConfig, OutputMode, ProxyConfig, RegionProfile,
+            SafetyMode, SoftwareSelection, TargetConfig, UserIntent, hash_password_sha512,
+        };
+        use std::collections::BTreeMap;
+        use std::path::PathBuf;
+
+        let catalog = gfl_catalog::bundled_catalog();
+        let pw_hash = hash_password_sha512("GflIpcRegression2026!").expect("hash password");
+        let token = "0123456789abcdef0123456789abcdef".to_string();
+
+        for distro in &catalog.distros {
+            let mut intent = UserIntent {
+                schema_version: 1,
+                target: TargetConfig {
+                    distro_id: distro.id.clone(),
+                    safety_mode: SafetyMode::FullWipeUnattended,
+                    include_live_entry: true,
+                },
+                identity: IdentityConfig {
+                    display_name: "Test User".into(),
+                    username: "testuser".into(),
+                    password_sha512: pw_hash.clone(),
+                    hostname: "test-pc".into(),
+                    auto_login: false,
+                    ssh_authorized_keys: vec![],
+                    enable_ssh_server: true,
+                },
+                localization: LocalizationConfig {
+                    locale: "zh_CN.UTF-8".into(),
+                    timezone: "Asia/Shanghai".into(),
+                    keyboard_layout: "us".into(),
+                    keyboard_variant: None,
+                    region_profile: RegionProfile::Cn,
+                },
+                network: NetworkConfig {
+                    wifi: None,
+                    proxy: ProxyConfig::default(),
+                    github_mirror: None,
+                },
+                mirrors: MirrorSelection::default(),
+                experience: ExperienceConfig {
+                    ime_preset: ImePreset::Pinyin,
+                    cjk_font_tuning: true,
+                    auto_gpu_driver: true,
+                    multimedia_codecs: true,
+                    gaming_ready: true,
+                    windows_like_desktop: true,
+                    dev_toolchain: true,
+                    container_runtime: gfl_schema::ContainerRuntime::Docker,
+                    dotfiles_repo: None,
+                },
+                software: SoftwareSelection::default(),
+                output: OutputConfig {
+                    mode: OutputMode::UsbUefi,
+                    target_disk_id: Some("/dev/sdb".into()),
+                    iso_source: IsoSource::default(),
+                    bundle_offline_packages: true,
+                },
+            };
+
+            // 1. Real UEFI USB payload (worst-case FullWipeUnattended -> BOTH safe + wipe overlays!)
+            let full_payload =
+                gfl_adapter::generate_payload(&intent, &catalog).expect("generate USB payload");
+            let slim_payload = full_payload.for_usb_flash();
+            assert!(slim_payload.ventoy_files.is_empty());
+            assert!(slim_payload.vm_seed_files.is_empty());
+            let usb_req = AuthenticatedStreamRequest {
+                token: token.clone(),
+                job: FlashUsbJob {
+                    disk_id: "/dev/sdb".into(),
+                    iso_path: PathBuf::from("/tmp/distro.iso"),
+                    payload: slim_payload,
+                    allow_fixed_usb: false,
+                    expected_size: Some(16 * 1024 * 1024 * 1024),
+                    expected_serial: Some("SERIAL-USB".into()),
+                    max_single_fat32_bytes: None,
+                    offline_cache_dir: None,
+                    expected_iso_sha256: None,
+                    expected_offline_direct_sha256: Default::default(),
+                },
+            };
+            let usb_bytes = serde_json::to_vec(&usb_req).expect("serialize real FlashUsbJob");
+            assert!(
+                (usb_bytes.len() as u64) < MAX_FLASH_REQUEST_BYTES / 2,
+                "distro `{}` real FlashUsbJob ({} bytes) exceeded half of {} MiB IPC cap",
+                distro.id,
+                usb_bytes.len(),
+                MAX_FLASH_REQUEST_BYTES / (1024 * 1024)
+            );
+            let usb_decoded: AuthenticatedStreamRequest<FlashUsbJob> =
+                serde_json::from_slice(&usb_bytes).expect("roundtrip real FlashUsbJob");
+            assert_eq!(
+                usb_decoded.job.payload.overlay_files,
+                full_payload.overlay_files
+            );
+
+            // 2. Real Linux To Go seed files (embeds full static musl gfl-agent binary!)
+            intent.output.mode = OutputMode::LinuxToGo;
+            intent.target.safety_mode = SafetyMode::InteractiveStorage;
+            let seed_files =
+                gfl_adapter::generate_togo_seed_files(&intent, distro, &catalog, &BTreeMap::new())
+                    .expect("generate real To-Go seed files");
+            assert!(
+                seed_files
+                    .iter()
+                    .any(|f| f.path.ends_with("gfl-agent") && f.contents.starts_with(b"\x7fELF")),
+                "To-Go seed files for `{}` must contain real static ELF gfl-agent",
+                distro.id
+            );
+            let togo_req = AuthenticatedStreamRequest {
+                token: token.clone(),
+                job: FlashToGoJob {
+                    disk_id: "/dev/sdc".into(),
+                    image_path: PathBuf::from("/tmp/togo.raw.zst"),
+                    seed_files: seed_files.clone(),
+                    allow_fixed_usb: true,
+                    expected_size: Some(36 * 1024 * 1024 * 1024),
+                    expected_serial: Some("SERIAL-TOGO".into()),
+                    expected_compressed_sha256: None,
+                    offline_cache_dir: None,
+                    expected_offline_direct_sha256: Default::default(),
+                },
+            };
+            let togo_bytes = serde_json::to_vec(&togo_req).expect("serialize real FlashToGoJob");
+            assert!(
+                (togo_bytes.len() as u64) < MAX_FLASH_REQUEST_BYTES / 2,
+                "distro `{}` real FlashToGoJob ({} bytes) exceeded half of {} MiB IPC cap",
+                distro.id,
+                togo_bytes.len(),
+                MAX_FLASH_REQUEST_BYTES / (1024 * 1024)
+            );
+            let togo_decoded: AuthenticatedStreamRequest<FlashToGoJob> =
+                serde_json::from_slice(&togo_bytes).expect("roundtrip real FlashToGoJob");
+            assert_eq!(togo_decoded.job.seed_files, seed_files);
+        }
     }
 }
