@@ -1223,6 +1223,44 @@ fn remove_wiped_gflseed_partition(paths: &AgentPaths, parent_disk: &str, partnum
     }
 }
 
+/// Locate the installed OpenSSH systemd unit name and canonical unit path (supports both
+/// Fedora/Bazzite `sshd.service` and Debian/Ubuntu `ssh.service`).
+fn detect_ssh_service_unit(paths: &AgentPaths) -> Option<(&'static str, &'static str)> {
+    for (unit, unit_path) in [
+        ("sshd.service", "/usr/lib/systemd/system/sshd.service"),
+        ("sshd.service", "/lib/systemd/system/sshd.service"),
+        ("ssh.service", "/usr/lib/systemd/system/ssh.service"),
+        ("ssh.service", "/lib/systemd/system/ssh.service"),
+    ] {
+        if paths.root_path(unit_path).is_file() {
+            return Some((unit, unit_path));
+        }
+    }
+    None
+}
+
+/// Enable OpenSSH directly during `gfl-togo-early` (before `multi-user.target`) so Bazzite and
+/// other images where `sshd.service` ships disabled bring SSH online immediately with
+/// `network.target`, without waiting behind `NetworkManager-wait-online` or `gfl-firstboot`.
+fn enable_togo_ssh_server(paths: &AgentPaths) -> Option<&'static str> {
+    let (unit, unit_path) = detect_ssh_service_unit(paths)?;
+    if !paths.is_sandboxed()
+        && command_exists("systemctl")
+        && run_logged(paths, "systemctl", &["enable", unit], &[])
+    {
+        return Some(unit);
+    }
+    let wants = paths.root_path("/etc/systemd/system/multi-user.target.wants");
+    let _ = fs::create_dir_all(&wants);
+    let link = wants.join(unit);
+    let _ = fs::remove_file(&link);
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(unit_path, &link);
+    }
+    Some(unit)
+}
+
 fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result<(), String> {
     if paths.is_done("togo-seeded") {
         paths.log("Linux To Go first-boot seed already completed; skipping");
@@ -1457,6 +1495,11 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     if !meta.ssh_authorized_keys.is_empty() || meta.enable_ssh_server {
         let _ = setup_ssh_keys(paths, &meta);
     }
+    let enabled_ssh_unit = if meta.enable_ssh_server {
+        enable_togo_ssh_server(paths)
+    } else {
+        None
+    };
     if meta.gaming_ready {
         let _ = apply_gaming_offline_tuning(paths, &meta);
         install_ntfs_steam_shortcut(paths, &meta);
@@ -1550,9 +1593,13 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     // Apply udev host-disk isolation rules cleanly AFTER GFLSEED wipe/deletion.
     reload_host_isolation_udev_rules(paths);
 
-    // P0 Fix: Start `gfl-firstboot.service` non-blockingly on Boot #1!
+    // P0 Fix: Start `gfl-firstboot.service` (and `sshd.service` when enabled, since PID 1 already
+    // computed the Boot #1 transaction before `gfl-togo-early` enabled it) non-blockingly on Boot #1!
     if !paths.is_sandboxed() && command_exists("systemctl") {
         let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
+        if let Some(ssh_unit) = enabled_ssh_unit {
+            let _ = run_logged(paths, "systemctl", &["start", "--no-block", ssh_unit], &[]);
+        }
         let _ = run_logged(
             paths,
             "systemctl",
@@ -1836,7 +1883,13 @@ mod tests {
         let issue = fs::read_to_string(root.join("etc/issue.d/99-gfl-error.issue")).unwrap();
         assert!(issue.contains("First-Boot Seeding Failed"));
 
-        // Now populate valid atomic Bazzite seed with `use_mirrors: false`.
+        // Now populate valid atomic Bazzite seed with `use_mirrors: false` and stock `sshd.service`.
+        fs::create_dir_all(root.join("usr/lib/systemd/system")).unwrap();
+        fs::write(
+            root.join("usr/lib/systemd/system/sshd.service"),
+            "[Unit]\nDescription=OpenSSH\n",
+        )
+        .unwrap();
         let togo_dir = seed.join("gfl/togo");
         fs::create_dir_all(&togo_dir).unwrap();
         let mut meta = sample_meta();
@@ -1857,6 +1910,13 @@ mod tests {
         run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).unwrap();
         assert!(!root.join("etc/issue.d/99-gfl-error.issue").exists());
         assert!(root.join("etc/plasma-setup-done").is_file());
+        assert!(
+            fs::symlink_metadata(
+                root.join("etc/systemd/system/multi-user.target.wants/sshd.service")
+            )
+            .is_ok_and(|m| m.file_type().is_symlink()),
+            "enable_ssh_server must enable sshd.service directly during gfl-togo-early"
+        );
         assert!(
             !root
                 .join("etc/environment.d/60-goforlinux-cn-dev.conf")

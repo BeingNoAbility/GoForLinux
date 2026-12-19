@@ -202,6 +202,7 @@ EOF
     cat > "$etc_root/etc/systemd/system-preset/00-goforlinux-togo.preset" << 'EOF'
 enable gfl-togo-early.service
 disable systemd-firstboot.service
+disable plasma-setup.service
 EOF
     install -d -m 0755 "$etc_root/etc/dracut.conf.d" \
                        "$etc_root/etc/udev/rules.d" "$etc_root/etc/systemd/sleep.conf.d"

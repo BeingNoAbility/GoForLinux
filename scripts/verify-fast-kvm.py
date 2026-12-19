@@ -471,6 +471,82 @@ def create_decoy_host_disk(path: Path, tmp_dir: Path, *, with_decoy_gflseed: boo
     return sha256_file(path)
 
 
+def dump_togo_timeout_diagnostics(togo_disk: Path) -> None:
+    """
+    Mount the guest Btrfs root partition read-only after killing a timed-out QEMU VM so CI logs
+    immediately expose `/var/log/goforlinux.log`, partition state, and critical `journalctl` lines
+    (never failing blindly on distributions whose kernel cmdline omits `console=ttyS0`).
+    """
+    su = [] if os.geteuid() == 0 else ["sudo", "-n"]
+    if su and subprocess.run([*su, "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0:
+        print("[diag] Skipping offline disk forensics (no root/passwordless sudo)")
+        return
+    loop_res = subprocess.run(
+        [*su, "losetup", "--find", "--partscan", "--read-only", "--show", str(togo_disk)],
+        text=True,
+        capture_output=True,
+    )
+    if loop_res.returncode != 0:
+        print(f"[diag] losetup failed: {loop_res.stderr.strip()}")
+        return
+    loop_dev = loop_res.stdout.strip()
+    mnt = Path(tempfile.mkdtemp(prefix="gfl-l2-diag-"))
+    try:
+        subprocess.run([*su, "udevadm", "settle"], check=False)
+        lsblk = subprocess.run(
+            [*su, "lsblk", "-o", "NAME,SIZE,FSTYPE,LABEL", loop_dev],
+            text=True,
+            capture_output=True,
+        )
+        print(f"[diag] Guest partitions:\n{lsblk.stdout.strip()}")
+        root_part = None
+        for p in sorted(Path("/dev").glob(f"{Path(loop_dev).name}p*")):
+            blk = subprocess.run([*su, "blkid", "-s", "TYPE", "-o", "value", str(p)], text=True, capture_output=True)
+            if blk.stdout.strip() == "btrfs":
+                root_part = p
+                break
+        if not root_part:
+            print("[diag] No btrfs root partition found on guest disk")
+            return
+        if subprocess.run([*su, "mount", "-o", "ro,norecovery", str(root_part), str(mnt)], stderr=subprocess.DEVNULL).returncode != 0:
+            if subprocess.run([*su, "mount", "-o", "ro", str(root_part), str(mnt)]).returncode != 0:
+                print(f"[diag] Failed to mount {root_part} read-only")
+                return
+        log_cands = [mnt / "var" / "log" / "goforlinux.log", *sorted(mnt.glob("ostree/deploy/*/var/log/goforlinux.log"))]
+        found_log = False
+        for glog in log_cands:
+            if glog.is_file():
+                found_log = True
+                txt = subprocess.run([*su, "cat", str(glog)], text=True, capture_output=True).stdout
+                print(f"[diag] {glog.relative_to(mnt)} (tail):\n{txt[-3000:]}")
+                break
+        if not found_log:
+            print("[diag] /var/log/goforlinux.log does NOT exist on guest disk")
+        j_cands = [mnt / "var" / "log" / "journal", *sorted(mnt.glob("ostree/deploy/*/var/log/journal"))]
+        for jdir in j_cands:
+            if jdir.is_dir():
+                jout = subprocess.run(
+                    [*su, "journalctl", "-D", str(jdir), "--no-pager"],
+                    text=True,
+                    capture_output=True,
+                ).stdout
+                hits = [
+                    ln for ln in jout.splitlines()
+                    if any(k in ln.lower() for k in (
+                        "gfl-togo", "gfl-firstboot", "sshd", "gflgate", "ordering cycle",
+                        "failed", "error", "emergency", "avc", "denied", "gflseed", "security block",
+                    ))
+                ]
+                print(f"[diag] journalctl ({len(jout.splitlines())} total lines, {len(hits)} interesting; showing last 50):")
+                for ln in hits[-50:]:
+                    print(f"  {ln}")
+                break
+    finally:
+        subprocess.run([*su, "umount", "-R", str(mnt)], check=False, stderr=subprocess.DEVNULL)
+        subprocess.run([*su, "losetup", "-d", loop_dev], check=False, stderr=subprocess.DEVNULL)
+        shutil.rmtree(mnt, ignore_errors=True)
+
+
 def cmd_togo_gate(args: argparse.Namespace) -> int:
     t0 = time.monotonic()
     img_path = Path(args.image)
@@ -620,7 +696,7 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
                 "-machine", "q35,smm=on",
                 "-global", "driver=cfi.pflash01,property=secure,value=on",
                 "-m", "2048",
-                "-smp", "1",
+                "-smp", "2",
                 "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF_SB_CODE}",
                 "-drive", f"if=pflash,format=raw,unit=1,file={ovmf_vars}",
                 "-display", "none",
@@ -638,11 +714,13 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
         # Boot #1: First-boot seeding + GFLSEED wipe + P3 deletion
         print(f"[L2 togo-gate] Boot #1 under OVMF Microsoft Secure Boot (mok={enrolled_mok})...")
         vm = launch_vm()
+        boot1_timed_out = False
         try:
             if not wait_for_ssh(ssh_port, ssh_key, "gflgate", args.boot_timeout):
                 tail = serial_log.read_text(errors="replace")[-1200:] if serial_log.is_file() else ""
                 err_tail = qemu_stderr.read_text(errors="replace")[-800:] if qemu_stderr.is_file() else ""
                 print(f"[FAIL] Boot #1 did not reach SSH before timeout (rc={vm.poll()}).\nQEMU stderr:\n{err_tail}\nSerial tail:\n{tail}")
+                boot1_timed_out = True
                 return 1
             print("[L2 togo-gate] Boot #1 SSH online; waiting for togo-seeded.done & capturing Boot #1 locale telemetry...")
             for _ in range(30):
@@ -690,13 +768,17 @@ print(json.dumps({"locale_conf": lc, "systemd_env": se, "dm_env": dm_env}))
             if vm.poll() is None:
                 vm.kill()
                 vm.wait()
+            if boot1_timed_out:
+                dump_togo_timeout_diagnostics(togo_disk)
 
         # Boot #2: Strict steady-state telemetry audit
         print("[L2 togo-gate] Boot #2 under strict Secure Boot & SELinux Enforcing...")
         vm2 = launch_vm()
+        boot2_timed_out = False
         try:
             if not wait_for_ssh(ssh_port, ssh_key, "gflgate", args.boot_timeout):
                 print("[FAIL] Boot #2 did not reach SSH before timeout")
+                boot2_timed_out = True
                 return 1
             telemetry_py = r"""
 import ctypes, glob, json, subprocess, sys
@@ -834,6 +916,8 @@ print(json.dumps({
             if vm2.poll() is None:
                 vm2.kill()
                 vm2.wait()
+            if boot2_timed_out:
+                dump_togo_timeout_diagnostics(togo_disk)
 
         decoy_sha_after = sha256_file(dummy_host)
         elapsed = time.monotonic() - t0
@@ -889,6 +973,8 @@ print(json.dumps({
 
 
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     parser = argparse.ArgumentParser(description="GoForLinux L2 Headless Telemetry Micro-KVM Harness")
     parser.add_argument("--json-out", help="Write structured JSON telemetry output to file")
     sub = parser.add_subparsers(dest="cmd", required=True)
