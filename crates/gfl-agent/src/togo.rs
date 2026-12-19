@@ -1258,6 +1258,10 @@ fn enable_togo_ssh_server(paths: &AgentPaths) -> Option<&'static str> {
     {
         let _ = std::os::unix::fs::symlink(unit_path, &link);
     }
+    #[cfg(not(unix))]
+    {
+        let _ = unit_path;
+    }
     Some(unit)
 }
 
@@ -1910,6 +1914,7 @@ mod tests {
         run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).unwrap();
         assert!(!root.join("etc/issue.d/99-gfl-error.issue").exists());
         assert!(root.join("etc/plasma-setup-done").is_file());
+        #[cfg(unix)]
         assert!(
             fs::symlink_metadata(
                 root.join("etc/systemd/system/multi-user.target.wants/sshd.service")
