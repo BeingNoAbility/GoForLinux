@@ -1,7 +1,7 @@
 {
   "name": "goforlinux-desktop-root",
   "private": true,
-  "version": "1.0.0-rc.5",
+  "version": "1.0.0-rc.6",
   "scripts": {
     "dev": "npm --prefix web run dev",
     "build": "npm --prefix web run build",
