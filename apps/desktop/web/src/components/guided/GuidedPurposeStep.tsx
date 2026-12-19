@@ -66,6 +66,10 @@ export function GuidedPurposeStep() {
     : t.guided.purposeStep.reasons[recommendation.reasonKey];
   const isManualExpanded = tuneOpen;
 
+  const isFedoraFamily = currentDistro?.family === "fedora";
+  const showCnBazziteMirrorHint =
+    localization.region_profile === "cn" && distroId.startsWith("bazzite");
+
   const imeDisplayName = stripImeEngineJargon(
     t.step1.imes[experience.ime_preset],
   );
@@ -249,6 +253,15 @@ export function GuidedPurposeStep() {
           )}
         </div>
 
+        {showCnBazziteMirrorHint && (
+          <p
+            data-testid="guided-bazzite-cn-hint"
+            className="rounded-xl bg-accent-soft/70 border border-accent-border px-3 py-2 text-xs text-fg-secondary leading-relaxed"
+          >
+            {t.guided.purposeStep.bazziteCnMirrorHint}
+          </p>
+        )}
+
         {/* Optional Inline Fine-Tuning (4 Clean Distro Cards + Desktop Style + IME) */}
         {isManualExpanded && (
           <div className="pt-3.5 border-t border-border-subtle space-y-4">
@@ -304,31 +317,33 @@ export function GuidedPurposeStep() {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <label
-                  htmlFor="gfl-guided-desktop-style"
-                  className="block text-xs font-medium text-fg-secondary"
-                >
-                  {t.guided.purposeStep.desktopStyleLabel}
-                </label>
-                <SelectInput
-                  id="gfl-guided-desktop-style"
-                  value={experience.windows_like_desktop ? "bottom" : "default"}
-                  onChange={(e) =>
-                    setExperience({
-                      windows_like_desktop: e.target.value === "bottom",
-                    })
-                  }
-                  className="text-xs"
-                >
-                  <option value="bottom">
-                    {t.guided.purposeStep.desktopStyleBottom}
-                  </option>
-                  <option value="default">
-                    {t.guided.purposeStep.desktopStyleDefault}
-                  </option>
-                </SelectInput>
-              </div>
+              {!isFedoraFamily && (
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="gfl-guided-desktop-style"
+                    className="block text-xs font-medium text-fg-secondary"
+                  >
+                    {t.guided.purposeStep.desktopStyleLabel}
+                  </label>
+                  <SelectInput
+                    id="gfl-guided-desktop-style"
+                    value={experience.windows_like_desktop ? "bottom" : "default"}
+                    onChange={(e) =>
+                      setExperience({
+                        windows_like_desktop: e.target.value === "bottom",
+                      })
+                    }
+                    className="text-xs"
+                  >
+                    <option value="bottom">
+                      {t.guided.purposeStep.desktopStyleBottom}
+                    </option>
+                    <option value="default">
+                      {t.guided.purposeStep.desktopStyleDefault}
+                    </option>
+                  </SelectInput>
+                </div>
+              )}
 
               <div className="space-y-1.5">
                 <label

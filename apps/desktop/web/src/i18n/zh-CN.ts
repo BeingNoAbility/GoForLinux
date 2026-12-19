@@ -1,8 +1,6 @@
 import type { Dictionary } from "./en.ts";
 
 export const zhCN: Dictionary = {
-  brandSub: "预配置 Linux 启动盘与随身固态系统工作台",
-  demoBadge: "在线配方工坊",
   regionLabel: "网络与软件区域",
   regions: {
     global: "全球通用 (Global)",
@@ -11,7 +9,6 @@ export const zhCN: Dictionary = {
     kr: "韩国 (KR)",
   },
   nav: {
-    back: "上一步",
     next: "下一步",
     previewConfig: "查看配置",
   },
@@ -27,9 +24,7 @@ export const zhCN: Dictionary = {
       passwordPending: "待设密码",
       webLocalOnly: "在客户端本地设密",
       accountReady: "账号已就绪",
-      mirrorReady: "镜像已优选",
       mirrorDefault: "官方源兜底",
-      wifiConfigured: "Wi-Fi 已配",
       appsSelected: "已选",
       appsUnit: "款应用",
       appsClean: "纯净原版桌面",
@@ -45,14 +40,12 @@ export const zhCN: Dictionary = {
       pendingItems: "项待补充",
       errorItems: "项需修正",
       buildingLocked: "正在制作启动介质 — 配置面板已临时设为只读保护",
-      goToBuild: "前往制作启动盘",
       webGoToExport: "带走配方去电脑刷盘",
       prevSection: "上一项",
       nextSection: "继续下一项",
       hardwareOk: "本机 UEFI 预检通过",
       hardwareIssues: "项硬件提示",
       webWorkshopSidebarBadge: "在线配方工坊",
-      resetPrefs: "重置",
       resetPrefsTitle: "重置本地保存的装机偏好设置",
       collapseSidebar: "收起侧边栏 (Ctrl+\\)",
       expandSidebar: "展开侧边栏 (Ctrl+\\)",
@@ -67,8 +60,6 @@ export const zhCN: Dictionary = {
     webPrivacyNotice:
       "网页端用于挑选系统、区域与软件方案；个人用户名、登录密码与 SSH 公钥可在桌面客户端制作启动盘时填写。",
     derivedSummaryLabel: "系统标识与键盘",
-    editAdvanced: "修改高级项",
-    collapseAdvanced: "收起高级项",
     passwordHint: "新系统登录与 sudo 提权必填（至少 4 位字符）",
     regionCardTitle: "网络与软件区域、系统语言及时区",
     regionSwitchDesc:
@@ -120,8 +111,6 @@ export const zhCN: Dictionary = {
     sectionTitle: "预置 Wi-Fi 自动联网、多源测速与代理",
     sectionSubtitle:
       "本页均为可选项。预置 Wi-Fi 可让新系统在安装阶段与首次进桌面前自动连网装齐显卡驱动和软件。",
-    webMirrorNotice:
-      "下方展示所选区域的推荐镜像源池；桌面客户端会在制作启动盘前自动并发测速优选，并支持预置 Wi-Fi。",
     mirrorPoolPreviewBadge: "区域优选源池",
   },
   bundleExtras: {
@@ -151,7 +140,6 @@ export const zhCN: Dictionary = {
     },
   },
   flashExtras: {
-    readinessTitle: "刷写前就绪状态检查",
     readinessFixAction: "点击前往补充 →",
     readinessPass: "全部必填配置与目标输出介质均已就绪",
     readinessMsgs: {
@@ -163,6 +151,8 @@ export const zhCN: Dictionary = {
       localIsoMissing: "尚未选择本地官方 Linux ISO 镜像文件",
       localIsoLayoutInvalid: "本地 ISO 未通过 UEFI x86_64 引导结构校验",
       localIsoChecksumMismatch: "本地 ISO 的 SHA-256 哈希与官方发布版本不一致",
+      usbDiskTooSmall:
+        "所选 U 盘容量不足以写入当前系统镜像（请使用 16 GB 及以上的 U 盘）",
       togoDiskTooSmall:
         "Linux To Go 随身工作站要求容量 >= 32 GB 的 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘",
       togoSpeedTooSlow:
@@ -192,8 +182,8 @@ export const zhCN: Dictionary = {
     bundleOfflineTitle:
       "预下载所选软件与 Flatpak 离线包至 U 盘（GFLCACHE 零等待秒装）",
     bundleOfflineDesc:
-      "可选（推荐 16 GB 以上 U 盘开启）：制盘时提前拉取并校验 Flatpak 与官方 DEB/RPM 离线包写入 U 盘，安装时 100% 离线直装；8 GB U 盘建议保持关闭（系统安装或首次启动时自动联网安装）。",
-    bundleOfflineBadge: "可选 · 推荐 16 GB+ U 盘",
+      "可选（推荐 32 GB 以上 U 盘开启）：制盘时提前拉取并校验 Flatpak 与官方 DEB/RPM 离线包写入 U 盘，安装时 100% 离线直装；16 GB U 盘建议保持关闭（系统安装或首次启动时自动联网安装）。",
+    bundleOfflineBadge: "可选 · 推荐 32 GB+ U 盘",
     stages: {
       payload: "生成载荷",
       download: "镜像与离线包",
@@ -232,8 +222,6 @@ export const zhCN: Dictionary = {
     rawWriteLockHint: "正在写入底层分区扇区 — 请勿拔出 U 盘",
     openDiskMgmtBtn: "打开 Windows 磁盘管理 (diskmgmt.msc)",
     openPowerCfgBtn: "打开电源选项 (powercfg.cpl) 关快速启动",
-    unallocatedBadgePrefix: "内置未分配空间:",
-    bootHotkeyBadgePrefix: "启动菜单热键:",
     antiFormatTitle:
       "重要提醒：若 Windows 弹出“使用驱动器中的光盘之前需要将其格式化”，请务必点击【取消】！",
     antiFormatBody:
@@ -248,12 +236,9 @@ export const zhCN: Dictionary = {
     cheatSheetBootKeyLabel: "本机启动菜单键",
     cheatSheetEntryLabel: "GRUB 首选菜单项",
     cheatSheetDiskTipLabel: "双系统选盘原词提示",
-    cheatSheetDiskTipSafe: "在磁盘页选中留好的空闲空间 / 与 Windows 共存",
-    cheatSheetDiskTipWipe: "已启用单内置硬盘全自动清盘",
     webHandoffTitle: "你的专属装机配方已配齐 — 一键带到电脑制作启动盘",
     webHandoffBody:
       "选择以下任意方式，将当前配好的系统与软件方案导入桌面客户端或命令行制作启动介质：",
-    webCopyAndDownloadBtn: "复制配方并下载 Windows 客户端",
     webCopiedAndDownloading: "配方已复制！正在开始下载…",
     webMobileCopyLinkBtn: "一键复制装机配方链接（发到电脑打开）",
     webMobileCopiedLink: "已复制链接！请发送到电脑浏览器打开",
@@ -265,9 +250,8 @@ export const zhCN: Dictionary = {
       "勾选自动拷入官方 ISO 时，默认归档至 Ventoy U 盘标准的 /ISO/ 目录保持根目录整洁。",
     nativeSteamRecommendedBadge: "共享 NTFS 游戏盘推荐",
     webDownloadGuideNote:
-      "打开 GoForLinux 桌面客户端后，点击左下角「装机配方 -> 从剪贴板粘贴配方」（或直接点上方“已装客户端？直接唤起”）即可一秒导入当前配置。",
+      "打开 GoForLinux 桌面客户端后，直接在欢迎页底部或顶栏点击「导入配方」（或直接点上方“已装客户端？直接唤起”）即可一秒导入当前配置。",
     linuxToGo: {
-      modeBadge: "免改本机分区 · 插上即进完整持久化桌面",
       panelTitle: "Linux To Go 随身固态工作站",
       panelSubtitle:
         "将完整的持久化 Linux 桌面直接写入高速 USB 3.2 固态 U 盘或 NVMe 移动固态硬盘（PSSD），插上任意 x86_64 电脑即可从 UEFI 启动菜单开机使用，日常文件与软件随盘保存。",
@@ -367,7 +351,6 @@ export const zhCN: Dictionary = {
       isoSection: "已缓存系统镜像",
       isoEmpty: "本地暂无已缓存的 ISO 或 Linux To Go 镜像文件。",
       offlineSection: "GFLCACHE 离线直装包与 Flatpak OSTree 仓库",
-      offlineSummary: "个直装包 · Flatpak OSTree 对象已缓存",
       offlineDirectUnit: "个直装包",
       offlineOstreeUnit: "个 Flatpak OSTree 对象",
       offlineEmpty: "本地暂无已缓存的离线软件包。",
@@ -384,8 +367,6 @@ export const zhCN: Dictionary = {
     galleryTitle: "一键套用精选装机方案（套用后仍可自由增删）",
     gallerySubtitle:
       "针对双系统开发、高刷 Steam 游戏、轻薄本办公与高校机房预调了最佳组合，点选即可实时预览。",
-    bannerPrefix: "当前配方：",
-    bannerMeta: "安全选盘模式 · 请按需补充本机账号与网络设置",
     bannerAppsSuffix: "款应用",
     bannerDismiss: "关闭提示",
     modalTitle: "装机配方 — 分享或导入一键装机方案",
@@ -417,8 +398,6 @@ export const zhCN: Dictionary = {
     importSuccess:
       "装机配方已成功应用！已自动强制启用安全选盘模式，你可随时在侧边栏核对账号、网络与软件清单。",
     jumpToPasswordBtn: "前往设置登录密码 →",
-    clipboardDetectedPrefix: "检测到剪贴板中有装机配方：",
-    clipboardImportBtn: "一键导入此配方",
     copyRawCode: "仅复制 #r= 码",
     copiedRawCode: "已复制 #r= 码！",
     copyDeepLink: "复制客户端唤起链接 (goforlinux://)",
@@ -429,20 +408,14 @@ export const zhCN: Dictionary = {
     webHubSubtitle:
       "在浏览器中挑选发行版、桌面偏好与常用软件，一键导入桌面客户端制作启动盘。",
     openInDesktopBtn: "已装客户端？直接唤起",
-    downloadWindowsBtn: "复制配方并下载客户端",
     close: "关闭",
   },
   preflight: {
-    step1Title: "本机硬件兼容性预检",
-    step4Title: "本机固件与双系统安全提示",
-    step4Subtitle:
-      "基于当前电脑硬件检测结果——如果你打算在本机安装 Linux 或与 Windows 组成双系统，请留意以下提示：",
     firmwareUefi: "UEFI 固件",
     firmwareLegacy: "传统 Legacy BIOS",
     firmwareUnknown: "固件模式未知",
     secureBootOn: "Secure Boot: 已开启",
     secureBootOff: "Secure Boot: 已关闭",
-    wifiReady: "无线网卡驱动就绪",
     allClear: "当前电脑未检测到双系统冲突或固件阻碍项。",
     severity: {
       info: "建议",
@@ -502,8 +475,6 @@ export const zhCN: Dictionary = {
     button: "恢复完整容量",
     restoring: "正在恢复 U 盘...",
     modalTitle: "确认将 U 盘恢复为完整容量普通移动盘？",
-    modalBody:
-      "所选 U 盘上的全部 Linux 引导分区与双分区镜像将被清空，并重新格式化为单一完整容量分区（>32 GiB 自动采用 exFAT，<=32 GiB 采用 FAT32），恢复为日常可用的普通 U 盘。",
     labelInput: "新卷标名称（仅限字母/数字/_/-，最多 11 位）",
     confirmBtn: "确认清空并恢复完整容量",
     cancelBtn: "取消",
@@ -575,7 +546,6 @@ export const zhCN: Dictionary = {
     passwordConfirm: "确认登录密码",
     hostname: "电脑名称（Hostname）",
     autoLogin: "开机自动登录桌面（全自动清盘模式下为安全自动禁用）",
-    localeCard: "系统语言、时区与键盘布局",
     locale: "系统界面语言",
     timezone: "时区（IANA 标准）",
     keyboard: "键盘布局（XKB）",
@@ -598,7 +568,6 @@ export const zhCN: Dictionary = {
     wifiHidden: "这是隐藏网络（不广播 SSID）",
     wifiUsbNote:
       "安全提示：预置 Wi-Fi 后，密码会保存在 U 盘无人值守配置中（安装后权限为 0600）。若将 U 盘借给他人，请先恢复格式化或删除 gfl/ 目录。",
-    mirrorCard: "多源并发测速与代理设置",
     mirrorDesc:
       "同时对 ISO 镜像、系统软件源、RPM Fusion 与 Flathub 镜像测速排序，并始终保留官方源兜底。",
     runSpeedtest: "并发测速优选镜像",
@@ -638,8 +607,6 @@ export const zhCN: Dictionary = {
     subtitle:
       "点击场景套装可一键勾选整组应用，也可直接在套装卡片内取消不需要的单个软件。开启 GFLCACHE 离线预打包后，所选 Flatpak 与直装包将在安装系统阶段 100% 离线秒装到位。",
     presetsTitle: "一键场景套装（支持按需取消单品）",
-    curatedTitle: "精选原生官方包",
-    flathubTitle: "搜索 Flathub 海量应用（2500+ 款桌面软件）",
     searchPlaceholder:
       "搜索软件名称或关键词（如 Firefox、Telegram、OBS、Krita、Spotify）...",
     searching: "搜索中...",
@@ -651,16 +618,10 @@ export const zhCN: Dictionary = {
     title: "磁盘安全策略与启动盘制作",
     subtitle:
       "可制作用于装机或双系统的 UEFI 安装 U 盘（默认停在磁盘确认页），或选择「Linux To Go 随身固态工作站」将完整系统写入外置移动固态硬盘即插即用。",
-    safetyTitle: "目标电脑硬盘安全模式",
     safeModeTitle: "安全预配置安装（强烈推荐 · 仅需确认目标硬盘）",
-    safeModeDesc:
-      "语言、账号、Wi-Fi、国内/全球最快镜像、显卡驱动、输入法与软件全部自动配好，仅停在磁盘选择页由你确认。",
     wipeModeTitle:
       "全自动零接触清盘安装（高危 · 自动清空目标电脑整块硬盘）",
-    wipeModeDesc:
-      "额外增加醒目的 ERASES ENTIRE DISK 选项，专供单硬盘旧电脑或虚拟机全自动重装（检测到多块内置硬盘时自动退回手动选盘保护数据），自动禁用免密登录。",
     includeLive: "在启动菜单保留“试用 Live 桌面（不改动电脑硬盘）”选项",
-    outputTitle: "输出目标介质",
     modes: {
       usb_uefi:
         "写入 UEFI 启动 U 盘（自适应 FAT32 / >=4 GiB 双分区，兼容 Secure Boot）",
@@ -676,7 +637,6 @@ export const zhCN: Dictionary = {
     browseIso: "选择本地 ISO...",
     inspectIso: "校验 SHA-256",
     inspectingIso: "校验中...",
-    layoutReady: "通过（UEFI x64 · 自适应单分区 FAT32 / 双分区）",
     layoutSingleFat32: "单分区 UEFI FAT32（全部文件 < 4 GiB）",
     layoutDualEsp:
       "自适应双分区（FAT32 引导分区 + ISO 9660 数据分区 >= 4 GiB）",
@@ -747,9 +707,6 @@ export const zhCN: Dictionary = {
       "不含任何密码或 Wi-Fi 密钥 — 手机扫码转发或在电脑端 GoForLinux 桌面客户端一键导入。",
     webRecipeQrTooLarge:
       "当前配方包含的应用较多，超出单张二维码容量限制。请点击「复制配方链接」或下载 .gfl.json 文件转发。",
-    modeSelectorTitle: "今天想制作哪种 Linux 介质？",
-    modeSelectorSubtitle:
-      "先确定使用方式，GoForLinux 会自动适配安全策略、镜像来源与分区指引。",
     modeCards: {
       usb_uefi: {
         title: "UEFI 装机启动 U 盘",
@@ -796,8 +753,6 @@ export const zhCN: Dictionary = {
     toolsBtn: "磁盘与缓存工具",
     clipboardBanner: {
       detected: "检测到剪贴板中有 GoForLinux 装机配方：",
-      importBtn: "一键导入配方",
-      dismissBtn: "忽略",
     },
     preflightModal: {
       title: "本机硬件与固件预检详情",
@@ -836,7 +791,6 @@ export const zhCN: Dictionary = {
       showPassword: "显示密码",
       hidePassword: "隐藏密码",
       mirrorSummaryPrefix: "已自动优选：",
-      mirrorAdjustBtn: "调整镜像与代理",
       mirrorProxyTitle: "镜像源测速详情与手动代理（可选）",
     },
     flash: {
@@ -862,9 +816,6 @@ export const zhCN: Dictionary = {
       summaryMode: "制作模式",
       summaryAccount: "管理员账号",
       summaryApps: "预装软件",
-      summaryOffline: "离线预打包",
-      summaryOfflineOn: "已开启 (GFLCACHE)",
-      summaryOfflineOff: "安装时联网下载",
       ctaMissingPrefix: "请先完成：",
       showExternalSsdBtn: "显示外置移动固态硬盘",
       benchStepPrompt:
@@ -907,15 +858,30 @@ export const zhCN: Dictionary = {
       completionEntryWipe: "全自动清空整盘安装 (ERASES ENTIRE DISK)",
     },
     tools: {
-      title: "磁盘与缓存工具",
+      title: "工具与诊断日志",
       subtitle:
-        "将做过启动盘的 U 盘一键恢复为正常完整容量，或清理本机已缓存的系统镜像与离线软件包。",
+        "恢复做过启动盘的 U 盘完整容量、管理本地镜像缓存，或一键导出已自动脱敏的诊断日志报告。",
       restoreTab: "恢复 U 盘容量",
       cacheTab: "本地镜像与缓存",
+      diagnosticsTab: "诊断与日志",
       selectDriveLabel: "选择要恢复完整容量的 U 盘",
       noDrivesFound: "未检测到可移动 U 盘。请插入 U 盘后点击刷新。",
       restoreWarningHint:
         "所选 U 盘上的全部现有分区与文件将被清空，并重新格式化为单个完整容量的日常分区。",
+      diagLogPathLabel: "滚动日志文件路径",
+      diagPrivacyNote:
+        "所有登录密码、Wi-Fi 密钥、代理凭据与令牌在写入日志和导出诊断包前均会自动脱敏抹除。",
+      diagExportBtn: "一键导出脱敏诊断报告 (.json)",
+      diagExporting: "正在导出…",
+      diagExportSuccess: "诊断报告已保存至：",
+      diagRefreshBtn: "刷新日志",
+      diagEmptyLog: "当前暂无日志记录。",
+      diagCopyPathBtn: "复制路径",
+    },
+    updateBanner: {
+      availablePrefix: "发现 GoForLinux 新版本：",
+      viewReleaseBtn: "前往下载",
+      dismissLabel: "关闭更新提示",
     },
     webHandoff: {
       summaryTitle: "当前装机配方成果总览",
@@ -971,6 +937,7 @@ export const zhCN: Dictionary = {
       ],
       expertCta: "进入专业工作台",
       footerNote: "两种模式共用同一份配置，随时来回切换都不会丢失已填内容。",
+      importRecipeBtn: "已在网页版配好方案？直接导入配方",
       blockerWarningTitle: "检测到当前电脑有一项重要提示",
     },
     shell: {
@@ -993,7 +960,8 @@ export const zhCN: Dictionary = {
       usbTitle: "装到电脑里（与 Windows 共存或替换）",
       usbDesc:
         "制作一个通用 Linux 启动安装 U 盘：重启后可选择与 Windows 双系统共存，或安装到指定硬盘，每一步磁盘选择都会等你确认。",
-      usbTip: "准备一个 8 GB 及以上的空闲 U 盘即可",
+      usbTip: "准备一个 16 GB 及以上的空闲 U 盘即可",
+      betaBadge: "Beta",
       advancedToggle: "需要 Ventoy 多系统、虚拟机镜像或无人值守清盘？",
       advancedSummary: "Ventoy 多系统盘、虚拟机种子、虚拟磁盘镜像或切换专业模式",
       advancedSwitchExpert: "切换到专业工作台以使用进阶与清盘选项",
@@ -1046,6 +1014,8 @@ export const zhCN: Dictionary = {
       desktopStyleDefault: "系统原版默认布局",
       webRegionTitle: "你所在的地区",
       webRegionHint: "用于自动匹配更顺手的常用软件（如微信/QQ/WPS）与更快的本地下载源。",
+      bazziteCnMirrorHint:
+        "提示：Bazzite 游戏镜像体积约 8 GB（需使用 16 GB 及以上 U 盘）。中国大陆网络可在第 4 步开启 HTTPS GitHub 镜像加速，同时仍强制校验 Ed25519 签名与 SHA-256。",
     },
     appsStep: {
       title: "这些常用软件要顺手装好吗？",

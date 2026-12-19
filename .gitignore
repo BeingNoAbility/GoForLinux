@@ -24,3 +24,7 @@ dist
 /tests/e2e-qemu/work/
 /out/
 .env
+
+# Python bytecode cache
+__pycache__/
+*.pyc

@@ -1,6 +1,7 @@
 import { Monitor, Moon, Sun } from "lucide-react";
+import { useShallow } from "zustand/react/shallow";
 import type { ThemePreference } from "../../lib/theme";
-import { useEnvironment } from "../../state/wizardStore";
+import { useEnvStore } from "../../stores/envStore";
 
 const THEME_CYCLE: ThemePreference[] = ["system", "light", "dark"];
 
@@ -11,13 +12,20 @@ export function ThemeToggle({
   compact?: boolean;
   className?: string;
 }) {
-  const { themePreference, resolvedTheme, setThemePreference, t } =
-    useEnvironment();
+  const { themePreference, resolvedTheme, setThemePreference, themeCopy } =
+    useEnvStore(
+      useShallow((s) => ({
+        themePreference: s.themePreference,
+        resolvedTheme: s.resolvedTheme,
+        setThemePreference: s.setThemePreference,
+        themeCopy: s.t.guided.theme,
+      })),
+    );
 
   const labels: Record<ThemePreference, string> = {
-    system: t.guided.theme.system,
-    light: t.guided.theme.light,
-    dark: t.guided.theme.dark,
+    system: themeCopy.system,
+    light: themeCopy.light,
+    dark: themeCopy.dark,
   };
 
   if (compact) {
@@ -30,7 +38,7 @@ export function ThemeToggle({
         type="button"
         onClick={() => setThemePreference(nextPref)}
         title={`${labels[themePreference]} → ${labels[nextPref]}`}
-        aria-label={`${t.guided.theme.cycleLabel}: ${labels[themePreference]}`}
+        aria-label={`${themeCopy.cycleLabel}: ${labels[themePreference]}`}
         className={`gfl-touch-target h-8 w-8 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-subtle inline-flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer shrink-0 ${className}`}
       >
         {themePreference === "system" ? (
@@ -47,7 +55,7 @@ export function ThemeToggle({
   return (
     <div
       role="radiogroup"
-      aria-label={t.guided.theme.groupLabel}
+      aria-label={themeCopy.groupLabel}
       className={`inline-flex items-center rounded-lg bg-surface-well p-0.5 border border-border-subtle shrink-0 ${className}`}
     >
       {(

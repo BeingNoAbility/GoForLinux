@@ -14,6 +14,7 @@ export interface FriendlyErrorMessage {
 export function translateBackendError(
   raw: string,
   uiLang: UiLang,
+  uiMode: "guided" | "expert" = "expert",
 ): FriendlyErrorMessage {
   const lower = raw.toLowerCase();
   const isZh = uiLang === "zh-CN";
@@ -127,7 +128,18 @@ export function translateBackendError(
     };
   }
 
-  if (lower.includes("captive portal") || lower.includes("html")) {
+  const isCaptivePortalErr =
+    lower.includes("captive portal") ||
+    lower.includes("text/html") ||
+    lower.includes("application/xhtml+xml") ||
+    lower.includes("<!doctype html") ||
+    lower.includes("<html") ||
+    lower.includes("unexpected html") ||
+    lower.includes("returned html") ||
+    lower.includes("html response") ||
+    lower.includes("html login");
+
+  if (isCaptivePortalErr) {
     return {
       headline: isZh
         ? "当前网络被认证页面拦截"
@@ -147,22 +159,60 @@ export function translateBackendError(
     };
   }
 
-  if (lower.includes("too small") || lower.includes("space") || lower.includes("32 gb")) {
+  const isHostDiskFull =
+    lower.includes("no space left on device") ||
+    lower.includes("os error 28") ||
+    lower.includes("os error 112") ||
+    lower.includes("not enough space on the disk") ||
+    lower.includes("disk full") ||
+    ((lower.includes("cache") || lower.includes("download") || lower.includes("temp")) &&
+      lower.includes("space") &&
+      !lower.includes("target drive") &&
+      !lower.includes("usb") &&
+      !lower.includes("32 gb"));
+
+  if (isHostDiskFull) {
     return {
       headline: isZh
-        ? "目标磁盘容量不足"
+        ? "本机电脑硬盘剩余空间不足"
         : isJa
-          ? "ターゲットドライブの容量が不足しています"
+          ? "この PC の空きディスク容量が不足しています"
           : isKo
-            ? "대상 드라이브의 용량이 부족합니다"
-            : "Target drive does not have enough capacity",
+            ? "현재 PC의 저장 공간이 부족합니다"
+            : "Not enough free disk space on this computer",
       suggestion: isZh
-        ? "标准安装 U 盘建议 >= 8 GB（含离线软件建议 >= 16 GB）；Linux To Go 随身固态系统要求 >= 32 GB 移动固态硬盘。"
+        ? "下载或缓存系统镜像需要 5–10 GB 本机临时空间。请清理电脑系统盘空间，或在「磁盘与缓存工具」中删除旧的本地镜像缓存后重试。"
         : isJa
-          ? "標準インストーラー USB は 8 GB 以上、Linux To Go は 32 GB 以上の外付け SSD が必要です。"
+          ? "イメージのダウンロードとキャッシュには 5〜10 GB の空き容量が必要です。PC の空き容量を確保するか、「ツール」から古いキャッシュを削除して再試行してください。"
           : isKo
-            ? "표준 설치 USB는 8 GB 이상, Linux To Go는 32 GB 이상의 외장 SSD가 필요합니다."
-            : "Use at least an 8 GB USB stick for standard installers (16 GB+ with offline apps) or a 32 GB+ portable SSD for Linux To Go.",
+            ? "이미지 다운로드 및 캐시에 5~10 GB의 여유 공간이 필요합니다. PC 용량을 확보하거나 '도구'에서 오래된 캐시를 삭제한 뒤 다시 시도하세요."
+            : "Downloading and caching OS images requires 5–10 GB of temporary space on this PC. Free up host disk space or clear old image caches in Disk & Cache Tools and retry.",
+      rawDetail: raw,
+    };
+  }
+
+  if (
+    lower.includes("too small") ||
+    lower.includes("32 gb") ||
+    lower.includes("insufficient capacity") ||
+    ((lower.includes("usb") || lower.includes("target") || lower.includes("partition")) &&
+      lower.includes("space"))
+  ) {
+    return {
+      headline: isZh
+        ? "目标 U 盘 / 移动硬盘容量不足"
+        : isJa
+          ? "ターゲット USB / SSD の容量が不足しています"
+          : isKo
+            ? "대상 USB / 외장 SSD의 용량이 부족합니다"
+            : "Target USB drive does not have enough capacity",
+      suggestion: isZh
+        ? "标准安装 U 盘建议使用 >= 16 GB U 盘（含离线软件包建议 >= 32 GB）；Linux To Go 随身固态系统要求 >= 32 GB 移动固态硬盘。"
+        : isJa
+          ? "標準インストーラー USB は 16 GB 以上（オフラインアプリ同梱は 32 GB 以上）、Linux To Go は 32 GB 以上の外付け SSD が必要です。"
+          : isKo
+            ? "표준 설치 USB는 16 GB 이상(오프라인 앱 포함 시 32 GB 이상), Linux To Go는 32 GB 이상의 외장 SSD가 필요합니다."
+            : "Use a 16 GB+ USB drive for standard installers (32 GB+ with offline apps) or a 32 GB+ portable SSD for Linux To Go.",
       rawDetail: raw,
     };
   }
@@ -196,13 +246,22 @@ export function translateBackendError(
           : isKo
             ? "네트워크 연결 시간이 초과되었습니다"
             : "Network request timed out",
-      suggestion: isZh
-        ? "请检查网络连接，或在「账号与联网」中切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
-        : isJa
-          ? "ネットワークを確認し、必要であればプロキシや地域ミラーを切り替えて再試行してください（途中から再開されます）。"
-          : isKo
-            ? "네트워크 연결을 확인하거나 지역 미러/프록시를 변경한 뒤 다시 시도하세요(이어받기 지원)."
-            : "Check your internet connection or switch mirrors / proxy in Account & Network and retry (downloads resume automatically).",
+      suggestion:
+        uiMode === "guided"
+          ? isZh
+            ? "请检查网络连接，或在当前页「语言、下载速度与本地镜像」中点击「修改」切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
+            : isJa
+              ? "ネットワークを確認するか、この画面の「言語・ダウンロード速度」の「編集」からミラーやプロキシを切り替えて再試行してください（途中から再開されます）。"
+              : isKo
+                ? "네트워크를 확인하거나 현재 화면의 '언어·다운로드 속도'에서 '편집'을 눌러 미러/프록시를 변경한 뒤 다시 시도하세요(이어받기 지원)."
+                : "Check your internet connection or click Edit under Language & Download Speed on this page to switch mirrors or configure a proxy (downloads resume automatically)."
+          : isZh
+            ? "请检查网络连接，或在「账号与联网」中切换区域镜像 / 配置代理后重试（已下载进度会自动断点续传）。"
+            : isJa
+              ? "ネットワークを確認し、必要であれば「アカウントと地域」からプロキシや地域ミラーを切り替えて再試行してください（途中から再開されます）。"
+              : isKo
+                ? "네트워크 연결을 확인하거나 '계정 및 네트워크'에서 지역 미러/프록시를 변경한 뒤 다시 시도하세요(이어받기 지원)."
+                : "Check your internet connection or switch mirrors / proxy in Account & Network and retry (downloads resume automatically).",
       rawDetail: raw,
     };
   }

@@ -7,10 +7,7 @@
 //! - [`flathub`]: a small client for Flathub's public API (search / popular apps), so the
 //!   wizard can offer the whole Flathub store without GoForLinux hosting any software.
 
-pub mod builtins;
 pub mod flathub;
-
-pub use builtins::{LEGACY_CATALOG_CUTOFF, augment_v03_builtins, augment_v04_builtins};
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -71,11 +68,8 @@ pub enum CatalogError {
 
 /// Parse and sanity-check the bundled catalog.
 pub fn bundled_catalog() -> RemoteCatalog {
-    let mut cat: RemoteCatalog =
+    let cat: RemoteCatalog =
         serde_json::from_str(BUNDLED_CATALOG_JSON).expect("bundled catalog is valid JSON");
-    if cat.generated_at.as_str() <= LEGACY_CATALOG_CUTOFF {
-        augment_v04_builtins(&mut cat);
-    }
     cat.validate().expect("bundled catalog is consistent");
     cat
 }
@@ -119,17 +113,12 @@ pub fn verify_and_parse_any(
         return Err(CatalogError::Signature(last_err));
     }
 
-    let mut cat: RemoteCatalog = serde_json::from_slice(json)?;
+    let cat: RemoteCatalog = serde_json::from_slice(json)?;
     if cat.schema_version != SCHEMA_VERSION {
         return Err(CatalogError::Rejected(format!(
             "schema_version {} unsupported (expected {SCHEMA_VERSION})",
             cat.schema_version
         )));
-    }
-    // Only enrich legacy baseline catalogs; newer signed remote catalogs have full authority
-    // to add, modify, or revoke distros, mirror entries, and curated apps.
-    if cat.generated_at.as_str() <= LEGACY_CATALOG_CUTOFF {
-        augment_v04_builtins(&mut cat);
     }
     cat.validate()
         .map_err(|e| CatalogError::Rejected(e.to_string()))?;

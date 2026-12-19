@@ -244,8 +244,9 @@ pub fn poll_pipe_cancelled_or_broken(file: &std::fs::File, expected_token: &str)
         return err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED;
     }
     if bytes_read > 0 {
-        // Consume the peeked bytes so server writes never stall on a full pipe buffer.
-        let to_read = (total_avail as usize).min(peek_buf.len()) as u32;
+        // Consume only the bytes already proven buffered by `PeekNamedPipe` on this single
+        // reader thread so synchronous `ReadFile` never blocks waiting for more data.
+        let to_read = (bytes_read.min(total_avail) as usize).min(peek_buf.len()) as u32;
         let mut got = 0u32;
         if to_read > 0 {
             let _ = unsafe {
@@ -1002,5 +1003,277 @@ where
         None => Err(format!(
             "Elevated helper exited without completion response (code {exit_code})"
         )),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::elevate::protocol::{AuthenticatedStreamRequest, HelperControlCmd, HelperStreamMsg};
+    use crate::elevate::worker::run_authenticated_helper_stream_win;
+    use gfl_usb::WriteProgress;
+    use serde::{Deserialize, Serialize};
+    use std::sync::mpsc;
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct DummyJob {
+        label: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct DummyOut {
+        ok: bool,
+    }
+
+    fn create_test_duplex_pipe() -> (String, SendPipeHandle) {
+        let mut rand_bytes = [0u8; 16];
+        getrandom::fill(&mut rand_bytes).expect("rng");
+        let pipe_name = format!(r"\\.\pipe\gfl-test-{}", hex::encode(rand_bytes));
+        let pipe_w = encode_wide_nul(&pipe_name);
+        let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL).expect("sddl");
+        let sa = sd.as_security_attributes();
+        let raw_pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                5_000,
+                &raw const sa,
+            )
+        };
+        assert!(
+            raw_pipe != INVALID_HANDLE_VALUE && !raw_pipe.is_null(),
+            "CreateNamedPipeW failed: {}",
+            unsafe { GetLastError() }
+        );
+        (pipe_name, SendPipeHandle(raw_pipe as isize))
+    }
+
+    fn read_server_line(h: HANDLE, buf: &mut Vec<u8>) -> Result<String, u32> {
+        loop {
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                return Ok(String::from_utf8_lossy(&line).to_string());
+            }
+            let mut chunk = [0u8; 4096];
+            let mut got = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    h,
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as u32,
+                    &raw mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            if got == 0 {
+                return Err(ERROR_BROKEN_PIPE);
+            }
+            buf.extend_from_slice(&chunk[..got as usize]);
+        }
+    }
+
+    fn write_server_all(h: HANDLE, data: &[u8]) {
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let mut wrote = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    h,
+                    data[offset..].as_ptr().cast(),
+                    (data.len() - offset) as u32,
+                    &raw mut wrote,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(ok != 0, "WriteFile failed: {}", unsafe { GetLastError() });
+            offset += wrote as usize;
+        }
+    }
+
+    #[test]
+    fn high_frequency_progress_with_concurrent_cancel_never_deadlocks() {
+        let (pipe_name, server_pipe) = create_test_duplex_pipe();
+        let token = "0123456789abcdef0123456789abcdef";
+        let (done_tx, done_rx) = mpsc::channel::<(i32, Duration)>();
+
+        let client_pipe_name = pipe_name.clone();
+        let client_handle = std::thread::spawn(move || {
+            let client_file = open_pipe_client_duplex_anonymous(Path::new(&client_pipe_name))
+                .expect("client connect duplex pipe");
+            let start = Instant::now();
+            let code = run_authenticated_helper_stream_win::<DummyJob, DummyOut, _>(
+                client_file,
+                token,
+                "win_pipe_cancel_stress",
+                |_job, cancel, on_progress| {
+                    let mut done = 0u64;
+                    while !cancel.load(Ordering::SeqCst) {
+                        done += 4096;
+                        on_progress(HelperProgress {
+                            progress: WriteProgress {
+                                current: "streaming".into(),
+                                bytes_done: done,
+                                bytes_total: 100 * 1024 * 1024,
+                            },
+                            is_verify: false,
+                        });
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err("Build cancelled.".into())
+                },
+            );
+            let _ = done_tx.send((code, start.elapsed()));
+        });
+
+        let h = server_pipe.0 as HANDLE;
+        let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+        if conn_ok == 0 {
+            let err = unsafe { GetLastError() };
+            assert_eq!(err, ERROR_PIPE_CONNECTED, "ConnectNamedPipe failed: {err}");
+        }
+
+        let mut pending = Vec::new();
+        let hello = read_server_line(h, &mut pending).expect("read client hello");
+        assert!(verify_client_hello_line(hello.as_bytes(), token));
+
+        let mut req_bytes = serde_json::to_vec(&AuthenticatedStreamRequest {
+            token: token.to_string(),
+            job: DummyJob {
+                label: "stress".into(),
+            },
+        })
+        .expect("serialize job");
+        req_bytes.push(b'\n');
+        write_server_all(h, &req_bytes);
+
+        // Wait until at least one progress frame arrives while worker emits rapidly.
+        let mut saw_progress = false;
+        for _ in 0..20 {
+            let line = read_server_line(h, &mut pending).expect("read progress frame");
+            if let Ok(HelperStreamMsg::<DummyOut>::Progress { .. }) = serde_json::from_str(&line) {
+                saw_progress = true;
+                break;
+            }
+        }
+        assert!(
+            saw_progress,
+            "expected at least one progress frame before cancel"
+        );
+
+        // Send cancel control frame mid-stream and time how fast the worker terminates.
+        let cancel_sent = Instant::now();
+        let mut cancel_bytes = serde_json::to_vec(&HelperControlCmd::Cancel {
+            token: token.to_string(),
+        })
+        .expect("serialize cancel");
+        cancel_bytes.push(b'\n');
+        write_server_all(h, &cancel_bytes);
+
+        // Drain final Done/Err frame so server pipe doesn't block worker writes.
+        let mut saw_cancel_err = false;
+        while let Ok(line) = read_server_line(h, &mut pending) {
+            if let Ok(HelperStreamMsg::<DummyOut>::Done(HelperEnvelope::Err { message, .. })) =
+                serde_json::from_str(&line)
+            {
+                assert!(
+                    message.contains("cancelled"),
+                    "unexpected message: {message}"
+                );
+                saw_cancel_err = true;
+                break;
+            }
+        }
+        assert!(saw_cancel_err, "worker must emit Err(Build cancelled.)");
+
+        let (exit_code, _total_elapsed) = done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("worker deadlocked after cancel frame");
+        let cancel_latency = cancel_sent.elapsed();
+        assert_eq!(exit_code, 1);
+        assert!(
+            cancel_latency < Duration::from_millis(500),
+            "cancel took too long: {cancel_latency:?}"
+        );
+        client_handle.join().expect("client thread join");
+        unsafe {
+            DisconnectNamedPipe(h);
+        }
+        drop(server_pipe);
+    }
+
+    #[test]
+    fn broken_parent_pipe_triggers_clean_exit_under_500ms() {
+        let (pipe_name, server_pipe) = create_test_duplex_pipe();
+        let token = "fedcba9876543210fedcba9876543210";
+        let (done_tx, done_rx) = mpsc::channel::<i32>();
+
+        let client_pipe_name = pipe_name.clone();
+        let client_handle = std::thread::spawn(move || {
+            let client_file = open_pipe_client_duplex_anonymous(Path::new(&client_pipe_name))
+                .expect("client connect duplex pipe");
+            let code = run_authenticated_helper_stream_win::<DummyJob, DummyOut, _>(
+                client_file,
+                token,
+                "win_pipe_broken_test",
+                |_job, cancel, on_progress| {
+                    while !cancel.load(Ordering::SeqCst) {
+                        on_progress(HelperProgress {
+                            progress: WriteProgress {
+                                current: "streaming".into(),
+                                bytes_done: 1024,
+                                bytes_total: 10 * 1024 * 1024,
+                            },
+                            is_verify: false,
+                        });
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err("Build cancelled.".into())
+                },
+            );
+            let _ = done_tx.send(code);
+        });
+
+        let h = server_pipe.0 as HANDLE;
+        let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+        if conn_ok == 0 {
+            let err = unsafe { GetLastError() };
+            assert_eq!(err, ERROR_PIPE_CONNECTED);
+        }
+        let mut pending = Vec::new();
+        let hello = read_server_line(h, &mut pending).expect("hello");
+        assert!(verify_client_hello_line(hello.as_bytes(), token));
+        let mut req_bytes = serde_json::to_vec(&AuthenticatedStreamRequest {
+            token: token.to_string(),
+            job: DummyJob {
+                label: "broken".into(),
+            },
+        })
+        .expect("serialize job");
+        req_bytes.push(b'\n');
+        write_server_all(h, &req_bytes);
+        let _ = read_server_line(h, &mut pending).expect("first progress");
+
+        // Abruptly disconnect & close server handle to simulate parent crash.
+        let closed_at = Instant::now();
+        unsafe {
+            DisconnectNamedPipe(h);
+        }
+        drop(server_pipe);
+
+        let exit_code = done_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("worker deadlocked on broken pipe");
+        // Server disconnected & dropped `server_pipe` before `send_stream_done`, so writing the
+        // terminal `Done` frame fails with broken pipe and `send_stream_done` returns exit code 2.
+        assert_eq!(exit_code, 2);
+        assert!(closed_at.elapsed() < Duration::from_millis(500));
+        client_handle.join().expect("client thread join");
     }
 }

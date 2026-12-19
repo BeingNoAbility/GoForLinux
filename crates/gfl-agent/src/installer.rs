@@ -118,36 +118,46 @@ pub struct KsPreOptions {
     pub guard_cfg: StorageGuardConfig,
 }
 
+/// Optional CLI/environment path overrides for [`KsPreOptions::from_args`].
+#[derive(Debug, Clone, Default)]
+pub struct KsPrePathOverrides {
+    pub ks_tmp_dir: Option<PathBuf>,
+    pub rootfsbase: Option<PathBuf>,
+    pub orig_ks: Option<PathBuf>,
+    pub install_repo: Option<PathBuf>,
+    pub post_scripts_dir: Option<PathBuf>,
+}
+
 impl KsPreOptions {
-    #[allow(clippy::too_many_arguments)]
     pub fn from_args(
         mode: KsPreMode,
         wipe: bool,
-        ks_tmp_dir: Option<PathBuf>,
-        rootfsbase: Option<PathBuf>,
-        orig_ks: Option<PathBuf>,
-        install_repo: Option<PathBuf>,
-        post_scripts_dir: Option<PathBuf>,
+        overrides: KsPrePathOverrides,
         guard_cfg: StorageGuardConfig,
     ) -> Self {
         Self {
             mode,
             wipe,
-            ks_tmp_dir: ks_tmp_dir
+            ks_tmp_dir: overrides
+                .ks_tmp_dir
                 .or_else(|| env::var_os("GFL_KS_TMP_DIR").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/tmp")),
-            rootfsbase: rootfsbase
+            rootfsbase: overrides
+                .rootfsbase
                 .or_else(|| env::var_os("GFL_ROOTFSBASE").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/run/rootfsbase")),
-            orig_ks: orig_ks
+            orig_ks: overrides
+                .orig_ks
                 .or_else(|| env::var_os("GFL_ORIG_KS").map(PathBuf::from))
                 .unwrap_or_else(|| {
                     PathBuf::from("/usr/share/anaconda/gfl-orig-interactive-defaults.ks")
                 }),
-            install_repo: install_repo
+            install_repo: overrides
+                .install_repo
                 .or_else(|| env::var_os("GFL_INSTALL_REPO").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/run/install/repo")),
-            post_scripts_dir: post_scripts_dir
+            post_scripts_dir: overrides
+                .post_scripts_dir
                 .or_else(|| env::var_os("GFL_ANACONDA_POST_SCRIPTS").map(PathBuf::from))
                 .unwrap_or_else(|| PathBuf::from("/usr/share/anaconda/post-scripts")),
             guard_cfg,

@@ -18,10 +18,10 @@ use sha2::{Digest, Sha256};
 
 use crate::gpt::LBA;
 use crate::{
-    AlignedReadDevice, AlignedSectorDevice, OFFLINE_CACHE_LABEL, ReadOnlyFatSlice, UsbError,
-    WriteProgress, check_rel_path, collect_offline_cache_entries, fat32, gpt,
-    offline_cache_partition_bytes, open_regular_file_nofollow, populate_offline_cache_partition,
-    sanity_walk_fat_root,
+    AlignedReadDevice, AlignedSectorDevice, OFFLINE_CACHE_LABEL, OfflineCachePartitionSpec,
+    ReadOnlyFatSlice, UsbError, WriteProgress, check_rel_path, collect_offline_cache_entries,
+    fat32, gpt, offline_cache_partition_bytes, open_regular_file_nofollow,
+    populate_offline_cache_partition, sanity_walk_fat_root,
 };
 
 /// Default minimum target USB SSD capacity (`32 GB` decimal) for `Linux To Go`.
@@ -46,6 +46,13 @@ const GPT_ENTRY_ARRAY_BYTES: usize = GPT_NUM_ENTRIES * GPT_ENTRY_SIZE; // 16 KiB
 const GPT_ENTRY_LBAS: u64 = (GPT_ENTRY_ARRAY_BYTES as u64) / LBA; // 32 LBAs
 const GPT_TAIL_RESERVED_LBAS: u64 = GPT_ENTRY_LBAS + 1; // 33 LBAs at end of disk
 
+/// Physical capacity and sector alignment of a `Linux To Go` target block device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToGoDeviceGeometry {
+    pub disk_bytes: u64,
+    pub sector_align: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct ToGoWriteOptions {
     /// Minimum required target disk capacity in bytes (defaults to [`MIN_TOGO_DISK_BYTES`]).
@@ -58,6 +65,8 @@ pub struct ToGoWriteOptions {
     pub offline_cache_dir: Option<PathBuf>,
     /// Byte size of Partition 3 (`GFLSEED`, 1 MiB-aligned; defaults to [`TOGO_SEED_BYTES`] = `32 MiB`).
     pub seed_partition_bytes: u64,
+    /// Optional source compressed byte length hint for smoother streaming progress percentages.
+    pub source_size_hint: Option<u64>,
 }
 
 impl Default for ToGoWriteOptions {
@@ -68,6 +77,7 @@ impl Default for ToGoWriteOptions {
             expected_raw_sha256: None,
             offline_cache_dir: None,
             seed_partition_bytes: TOGO_SEED_BYTES,
+            source_size_hint: None,
         }
     }
 }
@@ -115,20 +125,24 @@ fn validate_optional_sha256(label: &str, digest: Option<&str>) -> Result<(), Usb
     Ok(())
 }
 
-/// Reader wrapper that hashes every byte consumed from the compressed/source stream.
+/// Reader wrapper that optionally hashes every byte consumed from the compressed/source stream.
 struct HashingSource<R> {
     inner: R,
-    hasher: Sha256,
+    hasher: Option<Sha256>,
     bytes_read: u64,
 }
 
 impl<R: Read> HashingSource<R> {
-    fn new(inner: R) -> Self {
+    fn new(inner: R, enable_hash: bool) -> Self {
         Self {
             inner,
-            hasher: Sha256::new(),
+            hasher: enable_hash.then(Sha256::new),
             bytes_read: 0,
         }
+    }
+
+    fn finalize_hex(self) -> Option<String> {
+        self.hasher.map(|h| hex::encode(h.finalize()))
     }
 }
 
@@ -136,7 +150,9 @@ impl<R: Read> Read for HashingSource<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.inner.read(buf)?;
         if n > 0 {
-            self.hasher.update(&buf[..n]);
+            if let Some(ref mut h) = self.hasher {
+                h.update(&buf[..n]);
+            }
             self.bytes_read = self.bytes_read.saturating_add(n as u64);
         }
         Ok(n)
@@ -149,18 +165,18 @@ fn is_zstd_or_skippable_magic(magic_le: u32) -> bool {
 }
 
 /// Aligned 1 MiB streaming accumulator writing decompressed raw image bytes to `LBA 0..` while
-/// enforcing `max_raw_bytes` and computing the raw SHA-256 digest.
+/// enforcing `max_raw_bytes` and optionally computing the raw SHA-256 digest only when requested.
 struct RawImageSink<'a, W: Write + Seek> {
     dev: &'a mut W,
     buf: Vec<u8>,
     filled: usize,
     written_total: u64,
     max_raw_bytes: u64,
-    raw_hasher: Sha256,
+    raw_hasher: Option<Sha256>,
 }
 
 impl<'a, W: Write + Seek> RawImageSink<'a, W> {
-    fn new(dev: &'a mut W, max_raw_bytes: u64) -> io::Result<Self> {
+    fn new(dev: &'a mut W, max_raw_bytes: u64, compute_raw_hash: bool) -> io::Result<Self> {
         dev.seek(SeekFrom::Start(0))?;
         Ok(Self {
             dev,
@@ -168,7 +184,7 @@ impl<'a, W: Write + Seek> RawImageSink<'a, W> {
             filled: 0,
             written_total: 0,
             max_raw_bytes,
-            raw_hasher: Sha256::new(),
+            raw_hasher: compute_raw_hash.then(Sha256::new),
         })
     }
 
@@ -183,7 +199,9 @@ impl<'a, W: Write + Seek> RawImageSink<'a, W> {
                 self.max_raw_bytes
             )));
         }
-        self.raw_hasher.update(data);
+        if let Some(ref mut h) = self.raw_hasher {
+            h.update(data);
+        }
         self.written_total = next_total;
 
         while !data.is_empty() {
@@ -200,7 +218,7 @@ impl<'a, W: Write + Seek> RawImageSink<'a, W> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(u64, String), UsbError> {
+    fn finish(mut self) -> Result<(u64, Option<String>), UsbError> {
         if self.written_total == 0 {
             return Err(UsbError::Layout(
                 "Linux To Go source image decompressed to 0 bytes".into(),
@@ -216,7 +234,8 @@ impl<'a, W: Write + Seek> RawImageSink<'a, W> {
             self.dev.write_all(&self.buf[..self.filled])?;
             self.filled = 0;
         }
-        Ok((self.written_total, hex::encode(self.raw_hasher.finalize())))
+        let digest = self.raw_hasher.map(|h| hex::encode(h.finalize()));
+        Ok((self.written_total, digest))
     }
 }
 
@@ -231,57 +250,6 @@ fn derived_part_guid(disk_guid: &[u8; 16], tag: &str) -> [u8; 16] {
     b[7] = (b[7] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     b
-}
-
-fn encode_gpt_entry(
-    slot: &mut [u8],
-    type_guid: &[u8; 16],
-    unique_guid: &[u8; 16],
-    first_lba: u64,
-    last_lba: u64,
-    name: &str,
-) {
-    slot.fill(0);
-    slot[0..16].copy_from_slice(type_guid);
-    slot[16..32].copy_from_slice(unique_guid);
-    slot[32..40].copy_from_slice(&first_lba.to_le_bytes());
-    slot[40..48].copy_from_slice(&last_lba.to_le_bytes());
-    for (j, u) in name.encode_utf16().take(36).enumerate() {
-        slot[56 + j * 2..58 + j * 2].copy_from_slice(&u.to_le_bytes());
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_gpt_header_sector(
-    template: &[u8; 512],
-    hdr_size: usize,
-    current_lba: u64,
-    alternate_lba: u64,
-    first_usable_lba: u64,
-    last_usable_lba: u64,
-    disk_guid: &[u8; 16],
-    entries_lba: u64,
-    entries_crc: u32,
-) -> [u8; 512] {
-    let mut h = [0u8; 512];
-    h[..hdr_size].copy_from_slice(&template[..hdr_size]);
-    h[0..8].copy_from_slice(b"EFI PART");
-    h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-    h[12..16].copy_from_slice(&(hdr_size as u32).to_le_bytes());
-    h[16..20].fill(0);
-    h[20..24].fill(0);
-    h[24..32].copy_from_slice(&current_lba.to_le_bytes());
-    h[32..40].copy_from_slice(&alternate_lba.to_le_bytes());
-    h[40..48].copy_from_slice(&first_usable_lba.to_le_bytes());
-    h[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
-    h[56..72].copy_from_slice(disk_guid);
-    h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
-    h[80..84].copy_from_slice(&(GPT_NUM_ENTRIES as u32).to_le_bytes());
-    h[84..88].copy_from_slice(&(GPT_ENTRY_SIZE as u32).to_le_bytes());
-    h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-    let crc = crc32fast::hash(&h[..hdr_size]);
-    h[16..20].copy_from_slice(&crc.to_le_bytes());
-    h
 }
 
 /// Resolved local Linux To Go image input: either a single `.raw.zst`/`.raw`/`.img` file or a
@@ -597,26 +565,22 @@ pub fn sha256_local_togo_source(
 /// Stream-flash a `.raw.zst` (or uncompressed `.raw`, including contiguous `.part00..partNN` split
 /// releases) Golden Portable Linux GPT image from `image_path` onto `dev`, relocate Backup GPT,
 /// expand `GFLROOT`, and append `GFLSEED` (+ optional `GFLCACHE`).
-#[allow(clippy::too_many_arguments)]
 pub fn write_linux_togo_device<D: Read + Write + Seek>(
     dev: D,
-    target_disk_bytes: u64,
-    sector_align: usize,
+    geom: ToGoDeviceGeometry,
     image_path: &Path,
     seed_files: &[OverlayFile],
-    options: ToGoWriteOptions,
+    mut options: ToGoWriteOptions,
     cancel_flag: Option<&AtomicBool>,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<LinuxToGoWriteReport, UsbError> {
     let source = resolve_local_togo_parts(image_path)?;
     let reader = MultiPartFileReader::open_source(&source)?;
-    let source_len = reader.total_len();
+    options.source_size_hint = Some(reader.total_len());
     write_linux_togo_from_reader(
         dev,
-        target_disk_bytes,
-        sector_align,
+        geom,
         reader,
-        source_len,
         seed_files,
         options,
         cancel_flag,
@@ -625,20 +589,20 @@ pub fn write_linux_togo_device<D: Read + Write + Seek>(
 }
 
 /// Same as [`write_linux_togo_device`], streaming from any `Read` source (with optional known
-/// `source_size_hint` for progress reporting).
-#[allow(clippy::too_many_arguments)]
+/// `options.source_size_hint` for progress reporting).
 pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     dev: D,
-    target_disk_bytes: u64,
-    sector_align: usize,
+    geom: ToGoDeviceGeometry,
     source: R,
-    source_size_hint: u64,
     seed_files: &[OverlayFile],
     options: ToGoWriteOptions,
     cancel_flag: Option<&AtomicBool>,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<LinuxToGoWriteReport, UsbError> {
     check_cancel(cancel_flag)?;
+    let target_disk_bytes = geom.disk_bytes;
+    let sector_align = geom.sector_align;
+    let source_size_hint = options.source_size_hint.unwrap_or(0);
 
     let align = sector_align.max(512);
     if !align.is_power_of_two() {
@@ -727,7 +691,9 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     // -------------------------------------------------------------------------
     // Step 1: Stream-decompress `.raw.zst` (or stream `.raw`) to `LBA 0..`
     // -------------------------------------------------------------------------
-    let mut hashing_source = HashingSource::new(source);
+    let compute_compressed_hash = options.expected_compressed_sha256.is_some();
+    let compute_raw_hash = options.expected_raw_sha256.is_some();
+    let mut hashing_source = HashingSource::new(source, compute_compressed_hash);
     let mut magic_bytes = [0u8; 4];
     let mut magic_filled = 0usize;
     while magic_filled < 4 {
@@ -745,7 +711,7 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     let mut reader = BufReader::with_capacity(256 * 1024, chained);
 
     let (raw_image_bytes, actual_raw_sha) = {
-        let mut sink = RawImageSink::new(&mut aligned, max_raw_image_bytes)?;
+        let mut sink = RawImageSink::new(&mut aligned, max_raw_image_bytes, compute_raw_hash)?;
         if is_zstd {
             // Static C99 `libzstd` streaming decoder: 4-5x faster than pure-Rust `ruzstd`,
             // natively supports concatenated multi-frame (`zstd -T0`) and RFC 8878 skippable frames.
@@ -810,23 +776,25 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
 
     let (_, hashing_src) = reader.into_inner().into_inner();
     let compressed_bytes_read = hashing_src.bytes_read;
-    let actual_compressed_sha = hex::encode(hashing_src.hasher.finalize());
+    let actual_compressed_sha = hashing_src.finalize_hex();
 
-    if let Some(ref exp_c) = options.expected_compressed_sha256
-        && !actual_compressed_sha.eq_ignore_ascii_case(exp_c)
-    {
-        return Err(UsbError::Layout(format!(
-            "compressed `.raw.zst` SHA-256 mismatch: expected {}, got {actual_compressed_sha}",
-            exp_c.to_ascii_lowercase()
-        )));
+    if let Some(ref exp_c) = options.expected_compressed_sha256 {
+        let actual_c = actual_compressed_sha.as_deref().unwrap_or("");
+        if !actual_c.eq_ignore_ascii_case(exp_c) {
+            return Err(UsbError::Layout(format!(
+                "compressed `.raw.zst` SHA-256 mismatch: expected {}, got {actual_c}",
+                exp_c.to_ascii_lowercase()
+            )));
+        }
     }
-    if let Some(ref exp_r) = options.expected_raw_sha256
-        && !actual_raw_sha.eq_ignore_ascii_case(exp_r)
-    {
-        return Err(UsbError::Layout(format!(
-            "decompressed `.raw` SHA-256 mismatch: expected {}, got {actual_raw_sha}",
-            exp_r.to_ascii_lowercase()
-        )));
+    if let Some(ref exp_r) = options.expected_raw_sha256 {
+        let actual_r = actual_raw_sha.as_deref().unwrap_or("");
+        if !actual_r.eq_ignore_ascii_case(exp_r) {
+            return Err(UsbError::Layout(format!(
+                "decompressed `.raw` SHA-256 mismatch: expected {}, got {actual_r}",
+                exp_r.to_ascii_lowercase()
+            )));
+        }
     }
 
     let raw_image_lbas = raw_image_bytes / LBA;
@@ -934,18 +902,17 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
         check_cancel(cancel_flag)?;
         let base_done = compressed_bytes_read.saturating_add(seed_payload_bytes);
         let grand_total = base_done.saturating_add(cache_raw_bytes).max(1);
-        let _ = populate_offline_cache_partition(
-            &mut aligned,
-            c_start * LBA,
-            cache_part_bytes,
-            "linux-togo",
+        let spec = OfflineCachePartitionSpec {
+            part_offset: c_start * LBA,
+            part_len: cache_part_bytes,
+            distro_id: "linux-togo",
             cache_root,
-            c_entries,
+            entries: c_entries,
             cancel_flag,
-            progress,
             base_done,
             grand_total,
-        )?;
+        };
+        let _ = populate_offline_cache_partition(&mut aligned, &spec, None, progress)?;
         true
     } else {
         false
@@ -969,7 +936,7 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     let basic_data_guid = gpt::guid_bytes(gpt::BASIC_DATA);
     let seed_slot = base_part_count;
     let seed_guid = derived_part_guid(&disk_guid, "gflseed");
-    encode_gpt_entry(
+    gpt::encode_gpt_entry(
         &mut entries_raw[seed_slot * GPT_ENTRY_SIZE..(seed_slot + 1) * GPT_ENTRY_SIZE],
         &basic_data_guid,
         &seed_guid,
@@ -981,7 +948,7 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     if let Some((c_start, c_last)) = gflcache_range {
         let cache_slot = seed_slot + 1;
         let cache_guid = derived_part_guid(&disk_guid, "gflcache");
-        encode_gpt_entry(
+        gpt::encode_gpt_entry(
             &mut entries_raw[cache_slot * GPT_ENTRY_SIZE..(cache_slot + 1) * GPT_ENTRY_SIZE],
             &basic_data_guid,
             &cache_guid,
@@ -1009,28 +976,28 @@ pub fn write_linux_togo_from_reader<D: Read + Write + Seek, R: Read>(
     let backup_entries_lba = backup_hdr_lba - GPT_ENTRY_LBAS; // `total_lbas - 33`
     let final_last_usable_lba = backup_entries_lba - 1; // `total_lbas - 34`
 
-    let new_primary_hdr = build_gpt_header_sector(
-        &pri_hdr,
+    let new_primary_hdr = gpt::build_gpt_header_sector(&gpt::GptHeaderSpec {
+        template: Some(&pri_hdr),
         hdr_size,
-        1,
-        backup_hdr_lba,
-        base_first_usable,
-        final_last_usable_lba,
-        &disk_guid,
-        2,
+        current_lba: 1,
+        alternate_lba: backup_hdr_lba,
+        first_usable_lba: base_first_usable,
+        last_usable_lba: final_last_usable_lba,
+        disk_guid: &disk_guid,
+        entries_lba: 2,
         entries_crc,
-    );
-    let new_backup_hdr = build_gpt_header_sector(
-        &pri_hdr,
+    });
+    let new_backup_hdr = gpt::build_gpt_header_sector(&gpt::GptHeaderSpec {
+        template: Some(&pri_hdr),
         hdr_size,
-        backup_hdr_lba,
-        1,
-        base_first_usable,
-        final_last_usable_lba,
-        &disk_guid,
-        backup_entries_lba,
+        current_lba: backup_hdr_lba,
+        alternate_lba: 1,
+        first_usable_lba: base_first_usable,
+        last_usable_lba: final_last_usable_lba,
+        disk_guid: &disk_guid,
+        entries_lba: backup_entries_lba,
         entries_crc,
-    );
+    });
 
     aligned.seek(SeekFrom::Start(0))?;
     aligned.write_all(&mbr)?;
@@ -1511,24 +1478,20 @@ pub fn preflight_linux_togo_from_reader<R: Read + Seek>(
 
     let mut verified_compressed_sha256 = None;
     if let Some(ref exp_c) = options.expected_compressed_sha256 {
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut read_done = 0u64;
-        loop {
-            check_cancel(cancel_flag)?;
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
+        let actual_c = crate::sha256_reader_with_progress_cancellable(
+            file,
+            file_len,
+            "Verifying Linux To Go archive SHA-256",
+            cancel_flag,
+            progress,
+        )
+        .map_err(|e| {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                UsbError::Cancelled
+            } else {
+                UsbError::Io(e)
             }
-            hasher.update(&buf[..n]);
-            read_done += n as u64;
-            progress(WriteProgress {
-                bytes_done: read_done,
-                bytes_total: file_len.max(read_done).max(1),
-                current: "Verifying Linux To Go archive SHA-256".into(),
-            });
-        }
-        let actual_c = hex::encode(hasher.finalize());
+        })?;
         if !actual_c.eq_ignore_ascii_case(exp_c) {
             return Err(UsbError::Layout(format!(
                 "compressed `.raw.zst` SHA-256 mismatch: expected {}, got {actual_c}",
@@ -1575,17 +1538,20 @@ pub fn preflight_linux_togo_from_reader<R: Read + Seek>(
 
         if let Some(ref exp_r) = options.expected_raw_sha256 {
             file.seek(SeekFrom::Start(0))?;
-            let mut hasher = Sha256::new();
-            let mut buf = vec![0u8; 256 * 1024];
-            loop {
-                check_cancel(cancel_flag)?;
-                let n = file.read(&mut buf)?;
-                if n == 0 {
-                    break;
+            let actual_r = crate::sha256_reader_with_progress_cancellable(
+                file,
+                file_len,
+                "Verifying raw Linux To Go image SHA-256",
+                cancel_flag,
+                &mut |_| {},
+            )
+            .map_err(|e| {
+                if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    UsbError::Cancelled
+                } else {
+                    UsbError::Io(e)
                 }
-                hasher.update(&buf[..n]);
-            }
-            let actual_r = hex::encode(hasher.finalize());
+            })?;
             if !actual_r.eq_ignore_ascii_case(exp_r) {
                 return Err(UsbError::Layout(format!(
                     "decompressed `.raw` SHA-256 mismatch: expected {}, got {actual_r}",
@@ -2048,12 +2014,16 @@ mod tests {
         let mut small_disk = SparseMemDisk::new(16 * 1024 * 1024 * 1024); // 16 GiB < 32 GB
         let err = write_linux_togo_from_reader(
             &mut small_disk,
-            16 * 1024 * 1024 * 1024,
-            4096,
+            ToGoDeviceGeometry {
+                disk_bytes: 16 * 1024 * 1024 * 1024,
+                sector_align: 4096,
+            },
             &b"unused"[..],
-            6,
             &[],
-            ToGoWriteOptions::default(),
+            ToGoWriteOptions {
+                source_size_hint: Some(6),
+                ..ToGoWriteOptions::default()
+            },
             None,
             &mut |_| {},
         )
@@ -2111,8 +2081,10 @@ mod tests {
 
         let report = write_linux_togo_device(
             &mut ssd,
-            ssd_bytes,
-            4096,
+            ToGoDeviceGeometry {
+                disk_bytes: ssd_bytes,
+                sector_align: 4096,
+            },
             &zst_path,
             &seed_files,
             ToGoWriteOptions {
@@ -2121,6 +2093,7 @@ mod tests {
                 expected_raw_sha256: Some(expected_raw_sha),
                 offline_cache_dir: Some(cache_stage),
                 seed_partition_bytes: TOGO_SEED_BYTES,
+                source_size_hint: None,
             },
             None,
             &mut |_| {
@@ -2331,13 +2304,15 @@ mod tests {
 
         let report = write_linux_togo_from_reader(
             &mut ssd,
-            ssd_bytes,
-            4096,
+            ToGoDeviceGeometry {
+                disk_bytes: ssd_bytes,
+                sector_align: 4096,
+            },
             &zst_bytes[..],
-            zst_bytes.len() as u64,
             &[OverlayFile::text("gfl/togo/gfl.env", "GFL_TOGO='1'\n")],
             ToGoWriteOptions {
                 min_target_bytes: 256 * MIB,
+                source_size_hint: Some(zst_bytes.len() as u64),
                 ..ToGoWriteOptions::default()
             },
             None,
@@ -2433,8 +2408,10 @@ mod tests {
         let mut ssd = SparseMemDisk::new(odd_ssd_bytes);
         let rep = write_linux_togo_device(
             &mut ssd,
-            odd_ssd_bytes,
-            4096,
+            ToGoDeviceGeometry {
+                disk_bytes: odd_ssd_bytes,
+                sector_align: 4096,
+            },
             &zst_path,
             &seeds,
             good_opts,
@@ -2493,13 +2470,15 @@ mod tests {
         let mut ssd = SparseMemDisk::new(512 * MIB);
         let err = write_linux_togo_from_reader(
             &mut ssd,
-            512 * MIB,
-            4096,
+            ToGoDeviceGeometry {
+                disk_bytes: 512 * MIB,
+                sector_align: 4096,
+            },
             &bad_alt_raw[..],
-            bad_alt_raw.len() as u64,
             &[],
             ToGoWriteOptions {
                 min_target_bytes: 256 * MIB,
+                source_size_hint: Some(bad_alt_raw.len() as u64),
                 ..ToGoWriteOptions::default()
             },
             None,
@@ -2551,13 +2530,15 @@ mod tests {
         let mut ssd = SparseMemDisk::new(ssd_bytes);
         write_linux_togo_from_reader(
             &mut ssd,
-            ssd_bytes,
-            4096,
+            ToGoDeviceGeometry {
+                disk_bytes: ssd_bytes,
+                sector_align: 4096,
+            },
             &raw_img[..],
-            raw_img.len() as u64,
             &[OverlayFile::text("gfl/togo/plan-meta.json", "{}\n")],
             ToGoWriteOptions {
                 min_target_bytes: 256 * MIB,
+                source_size_hint: Some(raw_img.len() as u64),
                 ..ToGoWriteOptions::default()
             },
             None,
@@ -2713,8 +2694,10 @@ mod tests {
         let mut ssd = SparseMemDisk::new(ssd_bytes);
         write_linux_togo_device(
             &mut ssd,
-            ssd_bytes,
-            4096,
+            ToGoDeviceGeometry {
+                disk_bytes: ssd_bytes,
+                sector_align: 4096,
+            },
             &p0,
             &seeds,
             opts,

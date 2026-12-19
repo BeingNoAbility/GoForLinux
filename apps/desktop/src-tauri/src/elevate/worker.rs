@@ -215,11 +215,30 @@ pub fn execute_raw_flash_job(
     cancel: Option<Arc<AtomicBool>>,
     on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashUsbOutcome, String> {
+    execute_raw_flash_job_inner(req, cancel, false, on_progress)
+}
+
+/// Same-process fast path when no elevation IPC boundary was crossed (the caller already verified
+/// the ISO & offline cache hashes milliseconds ago in this same process).
+pub fn execute_raw_flash_job_in_process(
+    req: &FlashUsbJob,
+    cancel: Option<Arc<AtomicBool>>,
+    on_progress: &mut dyn FnMut(HelperProgress),
+) -> Result<FlashUsbOutcome, String> {
+    execute_raw_flash_job_inner(req, cancel, true, on_progress)
+}
+
+fn execute_raw_flash_job_inner(
+    req: &FlashUsbJob,
+    cancel: Option<Arc<AtomicBool>>,
+    same_process_already_verified: bool,
+    on_progress: &mut dyn FnMut(HelperProgress),
+) -> Result<FlashUsbOutcome, String> {
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(gfl_usb::UsbError::Cancelled.to_string());
     }
     let mut locked_iso = open_locked_source_file(&req.iso_path, "ISO")?;
-    if let Some(ref exp_sha) = req.expected_iso_sha256 {
+    if !same_process_already_verified && let Some(ref exp_sha) = req.expected_iso_sha256 {
         verify_stream_sha256(
             &mut locked_iso,
             exp_sha,
@@ -233,10 +252,14 @@ pub fn execute_raw_flash_job(
             },
         )?;
     }
-    let _locked_offline_files = verify_offline_cache_directory(
-        req.offline_cache_dir.as_deref(),
-        &req.expected_offline_direct_sha256,
-    )?;
+    let _locked_offline_files = if same_process_already_verified {
+        Vec::new()
+    } else {
+        verify_offline_cache_directory(
+            req.offline_cache_dir.as_deref(),
+            &req.expected_offline_direct_sha256,
+        )?
+    };
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(gfl_usb::UsbError::Cancelled.to_string());
     }
@@ -319,6 +342,25 @@ pub fn execute_raw_togo_job(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashToGoOutcome, String> {
+    execute_raw_togo_job_inner(req, cancel, false, on_progress)
+}
+
+/// Same-process fast path when no elevation IPC boundary was crossed (caller already verified the
+/// compressed `.raw.zst` SHA-256 in this same process).
+pub fn execute_raw_togo_job_in_process(
+    req: &FlashToGoJob,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(HelperProgress),
+) -> Result<FlashToGoOutcome, String> {
+    execute_raw_togo_job_inner(req, cancel, true, on_progress)
+}
+
+fn execute_raw_togo_job_inner(
+    req: &FlashToGoJob,
+    cancel: Option<&AtomicBool>,
+    same_process_already_verified: bool,
+    on_progress: &mut dyn FnMut(HelperProgress),
+) -> Result<FlashToGoOutcome, String> {
     // Resolve single-file or contiguous `.part00..partNN` sequence and lock EVERY file descriptor
     // up-front (`FILE_SHARE_READ` on Windows, `O_NOFOLLOW` on Unix) so zero TOCTOU swap is possible.
     let source = gfl_usb::resolve_local_togo_parts(&req.image_path).map_err(|e| {
@@ -335,13 +377,23 @@ pub fn execute_raw_togo_job(
         gfl_usb::MultiPartFileReader::from_open_files(locked_parts).map_err(|e| e.to_string())?;
     let total_source_len = reader.total_len();
 
-    let _locked_offline_files = verify_offline_cache_directory(
-        req.offline_cache_dir.as_deref(),
-        &req.expected_offline_direct_sha256,
-    )?;
+    let _locked_offline_files = if same_process_already_verified {
+        Vec::new()
+    } else {
+        verify_offline_cache_directory(
+            req.offline_cache_dir.as_deref(),
+            &req.expected_offline_direct_sha256,
+        )?
+    };
 
-    let togo_opts = ToGoWriteOptions {
-        expected_compressed_sha256: req.expected_compressed_sha256.clone(),
+    // Preflight validates GPT/ESP geometry (and across an elevation boundary, verifies the
+    // compressed SHA-256 once on the locked `MultiPartFileReader` FD before touching the USB SSD).
+    let preflight_opts = ToGoWriteOptions {
+        expected_compressed_sha256: if same_process_already_verified {
+            None
+        } else {
+            req.expected_compressed_sha256.clone()
+        },
         offline_cache_dir: req.offline_cache_dir.clone(),
         ..ToGoWriteOptions::default()
     };
@@ -349,7 +401,7 @@ pub fn execute_raw_togo_job(
         &mut reader,
         total_source_len,
         &req.seed_files,
-        &togo_opts,
+        &preflight_opts,
         req.expected_size,
         cancel,
         &mut |wp| {
@@ -364,6 +416,16 @@ pub fn execute_raw_togo_job(
         .seek(SeekFrom::Start(0))
         .map_err(|e| format!("failed to rewind Linux To Go image reader: {e}"))?;
 
+    // Since `reader` holds the exact same locked file descriptor(s) already verified in preflight
+    // above, skip redundant compressed/raw re-hashing during streaming decompression.
+    let write_opts = ToGoWriteOptions {
+        expected_compressed_sha256: None,
+        expected_raw_sha256: None,
+        offline_cache_dir: req.offline_cache_dir.clone(),
+        source_size_hint: Some(total_source_len),
+        ..ToGoWriteOptions::default()
+    };
+
     let mut raw = native_disk_service()
         .open_raw_usb_verified(
             &req.disk_id,
@@ -375,12 +437,13 @@ pub fn execute_raw_togo_job(
     let disk_id = raw.disk_id.clone();
     let report = gfl_usb::write_linux_togo_from_reader(
         &mut raw.file,
-        raw.size_bytes,
-        raw.sector_align,
+        gfl_usb::ToGoDeviceGeometry {
+            disk_bytes: raw.size_bytes,
+            sector_align: raw.sector_align,
+        },
         &mut reader,
-        total_source_len,
         &req.seed_files,
-        togo_opts,
+        write_opts,
         cancel,
         &mut |wp| {
             on_progress(HelperProgress {
@@ -497,6 +560,34 @@ fn read_authenticated_stream_job<R: Read, W: Write, J: DeserializeOwned, O: Seri
     Ok(auth_req.job)
 }
 
+fn emit_throttled_progress<W: Write, O: Serialize>(
+    writer: &mut W,
+    token: &str,
+    hp: HelperProgress,
+    last_emit: &mut Instant,
+    cancel: &AtomicBool,
+) {
+    let wp = hp.progress;
+    let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
+    if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
+        let pmsg = HelperStreamMsg::<O>::Progress {
+            token: token.to_string(),
+            current: wp.current,
+            bytes_done: wp.bytes_done,
+            bytes_total: wp.bytes_total,
+            is_verify: hp.is_verify,
+        };
+        if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
+            bytes.push(b'\n');
+            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                // Broken pipe/socket while emitting progress -> parent disappeared; stop immediately.
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
+        *last_emit = Instant::now();
+    }
+}
+
 #[cfg(unix)]
 pub fn run_authenticated_helper_stream_unix<J, O, F>(
     stream: std::os::unix::net::UnixStream,
@@ -575,25 +666,10 @@ where
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let cancel_for_prog = Arc::clone(&cancel);
     let res = runner(&job, Arc::clone(&cancel), &mut |hp| {
-        let wp = hp.progress;
-        let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
-        if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
-            let pmsg = HelperStreamMsg::<O>::Progress {
-                token: token.to_string(),
-                current: wp.current,
-                bytes_done: wp.bytes_done,
-                bytes_total: wp.bytes_total,
-                is_verify: hp.is_verify,
-            };
-            if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
-                bytes.push(b'\n');
-                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
-                    // Broken pipe while emitting progress -> parent disappeared; stop writing immediately.
-                    cancel_for_prog.store(true, Ordering::SeqCst);
-                }
-            }
-            last_emit = Instant::now();
+        if cancel_for_prog.load(Ordering::SeqCst) {
+            return;
         }
+        emit_throttled_progress::<_, O>(&mut writer, token, hp, &mut last_emit, &cancel_for_prog);
     });
 
     done.store(true, Ordering::SeqCst);
@@ -671,30 +747,13 @@ where
 
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let cancel_for_prog = Arc::clone(&cancel);
-    let pipe_for_prog = Arc::clone(&pipe_arc);
     let res = runner(&job, Arc::clone(&cancel), &mut |hp| {
-        if crate::elevate::win_pipe::poll_pipe_cancelled_or_broken(&pipe_for_prog, token) {
-            cancel_for_prog.store(true, Ordering::SeqCst);
+        // Only `ctrl_thread` reads from the synchronous Named Pipe handle; polling from both
+        // threads can race `PeekNamedPipe` + `ReadFile` and deadlock `FO_SYNCHRONOUS_IO`.
+        if cancel_for_prog.load(Ordering::SeqCst) {
             return;
         }
-        let wp = hp.progress;
-        let is_complete = wp.bytes_total > 0 && wp.bytes_done >= wp.bytes_total;
-        if is_complete || last_emit.elapsed() >= Duration::from_millis(120) {
-            let pmsg = HelperStreamMsg::<O>::Progress {
-                token: token.to_string(),
-                current: wp.current,
-                bytes_done: wp.bytes_done,
-                bytes_total: wp.bytes_total,
-                is_verify: hp.is_verify,
-            };
-            if let Ok(mut bytes) = serde_json::to_vec(&pmsg) {
-                bytes.push(b'\n');
-                if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
-                    cancel_for_prog.store(true, Ordering::SeqCst);
-                }
-            }
-            last_emit = Instant::now();
-        }
+        emit_throttled_progress::<_, O>(&mut writer, token, hp, &mut last_emit, &cancel_for_prog);
     });
 
     done.store(true, Ordering::SeqCst);

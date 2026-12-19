@@ -279,38 +279,45 @@ jobs:
           print((staged / "SHA256SUMS").read_text(encoding="utf-8"), end="")
           PY
 
-          if [ -n "${GFL_TOGO_MINISIGN_KEY:-}" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends minisign
-            KEY_FILE="$(mktemp)"
-            chmod 600 "$KEY_FILE"
-            printf '%s\n' "$GFL_TOGO_MINISIGN_KEY" > "$KEY_FILE"
-            trap 'rm -f "$KEY_FILE"' EXIT
-
-            sign_file() {
-              local target="$1"
-              local comment="$2"
-              if [ -n "${GFL_TOGO_MINISIGN_PASSWORD:-}" ]; then
-                printf '%s\n' "$GFL_TOGO_MINISIGN_PASSWORD" | minisign -S -s "$KEY_FILE" -m "$target" -t "$comment" -c "goforlinux-togo-ed25519"
-              else
-                minisign -S -s "$KEY_FILE" -m "$target" -t "$comment" -c "goforlinux-togo-ed25519" < /dev/null
-              fi
-            }
-
-            sign_file "./staged-togo/SHA256SUMS" "GoForLinux To-Go SHA256SUMS (${IMMUTABLE_TAG})"
-            cp "./publish-meta/SHA256SUMS.pointer" "./publish-meta/SHA256SUMS"
-            sign_file "./publish-meta/SHA256SUMS" "GoForLinux To-Go SHA256SUMS (togo-images-v1 -> ${IMMUTABLE_TAG})"
-
-            # Self-verify against the compile-time TOGO_RELEASE_PUBKEY so misconfigured secrets fail fast.
-            TOGO_PUB="RWQtjUE3n8gXkjEpamt477VhT8BEnxZU73/dTBfvtozJR2OJGZI/sGDa"
-            minisign -V -m "./staged-togo/SHA256SUMS" -P "$TOGO_PUB"
-            minisign -V -m "./publish-meta/SHA256SUMS" -P "$TOGO_PUB"
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            cp "./publish-meta/SHA256SUMS.pointer" "./publish-meta/SHA256SUMS"
-            echo "::warning title=Unsigned To-Go SHA256SUMS::secrets.GFL_TOGO_MINISIGN_KEY is not configured. Configure it so GoForLinux Desktop/CLI enforce SHA256SUMS.minisig verification without opt-out."
-            echo "signed=false" >> "$GITHUB_OUTPUT"
+          if [ -z "${GFL_TOGO_MINISIGN_KEY:-}" ]; then
+            echo "::error title=Missing To-Go Minisign Key::secrets.GFL_TOGO_MINISIGN_KEY is required before publishing togo-images-v1. Refusing to upload unsigned SHA256SUMS over signed client verification."
+            exit 1
           fi
+
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          KEY_FILE="$(mktemp)"
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$GFL_TOGO_MINISIGN_KEY" > "$KEY_FILE"
+          trap 'rm -f "$KEY_FILE"' EXIT
+
+          sign_file() {
+            local target="$1"
+            local comment="$2"
+            if [ -n "${GFL_TOGO_MINISIGN_PASSWORD:-}" ]; then
+              printf '%s\n' "$GFL_TOGO_MINISIGN_PASSWORD" | minisign -S -s "$KEY_FILE" -m "$target" -t "$comment" -c "goforlinux-togo-ed25519"
+            else
+              minisign -S -s "$KEY_FILE" -m "$target" -t "$comment" -c "goforlinux-togo-ed25519" < /dev/null
+            fi
+          }
+
+          sign_file "./staged-togo/SHA256SUMS" "GoForLinux To-Go SHA256SUMS (${IMMUTABLE_TAG})"
+          cp "./publish-meta/SHA256SUMS.pointer" "./publish-meta/SHA256SUMS"
+          sign_file "./publish-meta/SHA256SUMS" "GoForLinux To-Go SHA256SUMS (togo-images-v1 -> ${IMMUTABLE_TAG})"
+
+          # Single source of truth (Article IV): parse TOGO_RELEASE_PUBKEY from crates/gfl-catalog/src/lib.rs.
+          TOGO_PUB="$(python3 - << 'PY'
+          import pathlib, re, sys
+          src = pathlib.Path("crates/gfl-catalog/src/lib.rs").read_text(encoding="utf-8")
+          m = re.search(r'pub\s+const\s+TOGO_RELEASE_PUBKEY:\s*&str\s*=\s*"([^"]+)"', src)
+          if not m:
+              sys.exit("Could not parse TOGO_RELEASE_PUBKEY from crates/gfl-catalog/src/lib.rs")
+          print(m.group(1))
+          PY
+          )"
+          minisign -V -m "./staged-togo/SHA256SUMS" -P "$TOGO_PUB"
+          minisign -V -m "./publish-meta/SHA256SUMS" -P "$TOGO_PUB"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
 
       - name: Atomically publish immutable dated GitHub Release (`${{ steps.prepare.outputs.immutable_tag }}`)
         env:
@@ -367,16 +374,8 @@ jobs:
 
           shopt -s nullglob
           EXISTING_ASSETS="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' 2>/dev/null || true)"
-          for sidecar in ./staged-togo/*.raw.zst.sha256; do
-            ZST_BASE="$(basename "$sidecar" .sha256)"
-            while IFS= read -r asset; do
-              [ -n "$asset" ] || continue
-              if [[ "$asset" == "$ZST_BASE" || "$asset" == "${ZST_BASE}".part* ]]; then
-                gh release delete-asset "$TAG" "$asset" --repo "$REPO" --yes || true
-              fi
-            done <<< "$EXISTING_ASSETS"
-          done
 
+          # 1. Upload ALL new chunks/sidecars FIRST with `--clobber` so live clients never hit a 404 window.
           DATA_ASSETS=(./staged-togo/*.raw.zst ./staged-togo/*.raw.zst.part* ./staged-togo/*.raw.zst.sha256)
           for attempt in 1 2 3; do
             if gh release upload "$TAG" "${DATA_ASSETS[@]}" --repo "$REPO" --clobber; then
@@ -386,12 +385,28 @@ jobs:
             sleep 5
           done
 
-          # Upload unified SHA256SUMS (+ optional .minisig) LAST so it always matches uploaded chunks.
-          META_ASSETS=(./publish-meta/SHA256SUMS)
-          if [ -f ./publish-meta/SHA256SUMS.minisig ]; then
-            META_ASSETS+=(./publish-meta/SHA256SUMS.minisig)
+          # 2. Atomically publish unified SHA256SUMS + SHA256SUMS.minisig AFTER all chunks are uploaded.
+          if [ ! -f ./publish-meta/SHA256SUMS.minisig ]; then
+            echo "::error::Missing ./publish-meta/SHA256SUMS.minisig before pointer update"
+            exit 1
           fi
-          gh release upload "$TAG" "${META_ASSETS[@]}" --repo "$REPO" --clobber
+          gh release upload "$TAG" ./publish-meta/SHA256SUMS ./publish-meta/SHA256SUMS.minisig --repo "$REPO" --clobber
+
+          # 3. Clean up ONLY stale leftover `.partNN` / `.raw.zst` assets from previous batches
+          # that belong to rebuilt distros and are no longer present in the new upload set.
+          declare -A NEW_ASSET_SET=()
+          for f in "${DATA_ASSETS[@]}"; do
+            NEW_ASSET_SET["$(basename "$f")"]=1
+          done
+          for sidecar in ./staged-togo/*.raw.zst.sha256; do
+            ZST_BASE="$(basename "$sidecar" .sha256)"
+            while IFS= read -r asset; do
+              [ -n "$asset" ] || continue
+              if [[ "$asset" == "$ZST_BASE" || "$asset" == "${ZST_BASE}".part* ]] && [[ -z "${NEW_ASSET_SET[$asset]:-}" ]]; then
+                gh release delete-asset "$TAG" "$asset" --repo "$REPO" --yes || true
+              fi
+            done <<< "$EXISTING_ASSETS"
+          done
 
       - name: Optional Cloudflare R2 zero-egress mirror upload (when R2 vars/secrets configured)
         if: ${{ vars.R2_BUCKET != '' && vars.R2_ENDPOINT != '' }}

@@ -162,6 +162,7 @@ export function GuidedGoalStep() {
               value: "ventoy_bundle",
               title: t.studio.modeCards.ventoy_bundle.title,
               description: t.studio.modeCards.ventoy_bundle.desc,
+              badge: t.guided.goalStep.betaBadge,
               icon: (
                 <Sparkles
                   className="w-3.5 h-3.5 text-accent-fg shrink-0"
@@ -173,6 +174,7 @@ export function GuidedGoalStep() {
               value: "vm_seed",
               title: t.studio.modeCards.vm_seed.title,
               description: t.studio.modeCards.vm_seed.desc,
+              badge: t.guided.goalStep.betaBadge,
               icon: (
                 <Disc
                   className="w-3.5 h-3.5 text-accent-fg shrink-0"
@@ -184,6 +186,7 @@ export function GuidedGoalStep() {
               value: "virtual_usb_image",
               title: t.v05.modes.virtualUsbTitle,
               description: t.v05.modes.virtualUsbDesc,
+              badge: t.guided.goalStep.betaBadge,
               icon: (
                 <HardDrive
                   className="w-3.5 h-3.5 text-accent-fg shrink-0"

@@ -257,20 +257,30 @@ pub fn flash_usb_raw_privileged(
     #[cfg(windows)]
     {
         if win_pipe::is_current_process_elevated() {
-            return worker::execute_raw_flash_job(&req, cancel, on_progress);
+            return worker::execute_raw_flash_job_in_process(&req, cancel, on_progress);
         }
         win_pipe::invoke_elevated_stream_helper("flash-usb-raw", req, cancel, on_progress)
     }
     #[cfg(target_os = "macos")]
     {
         if unix_sock::is_unix_root() {
-            return worker::execute_raw_flash_job(&req, cancel, on_progress);
+            return worker::execute_raw_flash_job_in_process(&req, cancel, on_progress);
         }
         unix_sock::invoke_unix_elevated_stream_helper("flash-usb-raw", req, cancel, on_progress)
     }
     #[cfg(target_os = "linux")]
     {
-        match worker::execute_raw_flash_job(&req, cancel.clone(), on_progress) {
+        // Fast <5ms UDisks2 availability probe: jump straight to `pkexec` on headless/minimal
+        // hosts rather than wasting a multi-GiB in-process pass only to fall back.
+        if !unix_sock::is_unix_root() && !gfl_platform::linux_udisks2_available() {
+            return unix_sock::invoke_unix_elevated_stream_helper(
+                "flash-usb-raw",
+                req,
+                cancel,
+                on_progress,
+            );
+        }
+        match worker::execute_raw_flash_job_in_process(&req, cancel.clone(), on_progress) {
             Ok(res) => Ok(res),
             Err(err) if !unix_sock::is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
                 unix_sock::invoke_unix_elevated_stream_helper(
@@ -285,7 +295,7 @@ pub fn flash_usb_raw_privileged(
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        worker::execute_raw_flash_job(&req, cancel, on_progress)
+        worker::execute_raw_flash_job_in_process(&req, cancel, on_progress)
     }
 }
 
@@ -297,20 +307,28 @@ pub fn flash_togo_raw_privileged(
     #[cfg(windows)]
     {
         if win_pipe::is_current_process_elevated() {
-            return worker::execute_raw_togo_job(&req, cancel.as_deref(), on_progress);
+            return worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress);
         }
         win_pipe::invoke_elevated_stream_helper("flash-togo-raw", req, cancel, on_progress)
     }
     #[cfg(target_os = "macos")]
     {
         if unix_sock::is_unix_root() {
-            return worker::execute_raw_togo_job(&req, cancel.as_deref(), on_progress);
+            return worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress);
         }
         unix_sock::invoke_unix_elevated_stream_helper("flash-togo-raw", req, cancel, on_progress)
     }
     #[cfg(target_os = "linux")]
     {
-        match worker::execute_raw_togo_job(&req, cancel.as_deref(), on_progress) {
+        if !unix_sock::is_unix_root() && !gfl_platform::linux_udisks2_available() {
+            return unix_sock::invoke_unix_elevated_stream_helper(
+                "flash-togo-raw",
+                req,
+                cancel,
+                on_progress,
+            );
+        }
+        match worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress) {
             Ok(res) => Ok(res),
             Err(err) if !unix_sock::is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
                 unix_sock::invoke_unix_elevated_stream_helper(
@@ -325,7 +343,7 @@ pub fn flash_togo_raw_privileged(
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        worker::execute_raw_togo_job(&req, cancel.as_deref(), on_progress)
+        worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress)
     }
 }
 

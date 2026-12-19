@@ -1,8 +1,6 @@
 import type { Dictionary } from "./en.ts";
 
 export const jaJP: Dictionary = {
-  brandSub: "専門用語不要の事前設定済み Linux 起動USB＆VM作成ワークベンチ",
-  demoBadge: "オンラインレシピ工房",
   regionLabel: "ネットワーク地域",
   regions: {
     global: "グローバル (標準)",
@@ -11,7 +9,6 @@ export const jaJP: Dictionary = {
     kr: "韓国 (KR)",
   },
   nav: {
-    back: "戻る",
     next: "次へ",
     previewConfig: "設定確認",
   },
@@ -27,9 +24,7 @@ export const jaJP: Dictionary = {
       passwordPending: "パスワード未設定",
       webLocalOnly: "PCアプリでローカル設定",
       accountReady: "設定完了",
-      mirrorReady: "最速ミラー選択済",
       mirrorDefault: "公式ミラー",
-      wifiConfigured: "Wi-Fi設定済",
       appsSelected: "選択済",
       appsUnit: "個",
       appsClean: "クリーン構成",
@@ -45,14 +40,12 @@ export const jaJP: Dictionary = {
       pendingItems: "件の未入力",
       errorItems: "件の要修正",
       buildingLocked: "メディア作成中 — 設定は一時的に読み取り専用です",
-      goToBuild: "メディア作成へ進む",
       webGoToExport: "レシピを出力してPCで作成",
       prevSection: "前へ",
       nextSection: "次へ進む",
       hardwareOk: "UEFI事前チェックOK",
       hardwareIssues: "件のハードウェア通知",
       webWorkshopSidebarBadge: "オンラインレシピ工房",
-      resetPrefs: "リセット",
       resetPrefsTitle: "保存されたローカル設定を初期状態に戻す",
       collapseSidebar: "サイドバーを折りたたむ (Ctrl+\\)",
       expandSidebar: "サイドバーを展開する (Ctrl+\\)",
@@ -67,8 +60,6 @@ export const jaJP: Dictionary = {
     webPrivacyNotice:
       "Web工房ではOS、地域、アプリ構成をカスタマイズできます。ユーザー名、パスワード、SSH公開鍵はデスクトップアプリでメディアを作成する際に入力します。",
     derivedSummaryLabel: "システム識別子とキーボード",
-    editAdvanced: "詳細を編集",
-    collapseAdvanced: "折りたたむ",
     passwordHint: "ログインと sudo 権限昇格に必須（4文字以上）",
     regionCardTitle: "地域プロファイル、システム言語、タイムゾーン",
     regionSwitchDesc:
@@ -121,8 +112,6 @@ export const jaJP: Dictionary = {
     sectionTitle: "Wi-Fi 自動接続、ミラー速度テスト、プロキシ",
     sectionSubtitle:
       "すべて任意項目です。Wi-Fiを事前登録すると、インストール中および初回起動前にドライバとアプリを自動導入できます。",
-    webMirrorNotice:
-      "選択地域の推奨ミラーサーバー一覧です。デスクトップアプリではメディア作成前に自動で速度計測を行い、Wi-Fi事前設定も利用できます。",
     mirrorPoolPreviewBadge: "地域推奨ミラープール",
   },
   bundleExtras: {
@@ -152,7 +141,6 @@ export const jaJP: Dictionary = {
     },
   },
   flashExtras: {
-    readinessTitle: "作成前の準備チェックリスト",
     readinessFixAction: "今すぐ入力 →",
     readinessPass: "すべての必須設定と出力メディアの準備が整いました",
     readinessMsgs: {
@@ -167,6 +155,8 @@ export const jaJP: Dictionary = {
         "ローカル ISO が UEFI x86_64 構造検証に合格しませんでした",
       localIsoChecksumMismatch:
         "ローカル ISO の SHA-256 が公式リリースと一致しません",
+      usbDiskTooSmall:
+        "選択した USB メモリの容量がこのシステムイメージに対して不足しています（16 GB 以上の USB 推奨）",
       togoDiskTooSmall:
         "Linux To Go には 32 GB 以上の USB 3.2 SSD または NVMe ポータブル SSD が必要です",
       togoSpeedTooSlow:
@@ -196,8 +186,8 @@ export const jaJP: Dictionary = {
     bundleOfflineTitle:
       "選択アプリ＆FlatpakをUSBへ事前同梱（GFLCACHE 待ち時間ゼロ導入）",
     bundleOfflineDesc:
-      "任意（16 GB 以上の USB 推奨）：選択した Flatpak および公式 DEB/RPM パッケージを事前同梱し、オフライン導入します。8 GB USB ではオフのままを推奨します（初回起動時に自動オンライン導入）。",
-    bundleOfflineBadge: "任意 · 16 GB+ USB 推奨",
+      "任意（32 GB 以上の USB 推奨）：選択した Flatpak および公式 DEB/RPM パッケージを事前同梱し、オフライン導入します。16 GB USB ではオフのままを推奨します（初回起動時に自動オンライン導入）。",
+    bundleOfflineBadge: "任意 · 32 GB+ USB 推奨",
     stages: {
       payload: "設定生成",
       download: "ISOとオフライン包",
@@ -237,8 +227,6 @@ export const jaJP: Dictionary = {
     rawWriteLockHint: "USBセクタへ直接書き込み中 — 抜かないでください",
     openDiskMgmtBtn: "Windows ディスクの管理を開く (diskmgmt.msc)",
     openPowerCfgBtn: "電源オプションを開く (powercfg.cpl)",
-    unallocatedBadgePrefix: "内蔵の未割り当て領域:",
-    bootHotkeyBadgePrefix: "起動メニューキー:",
     antiFormatTitle:
       "重要：Windowsで「ディスクをフォーマットする必要があります」と表示されたら必ず【キャンセル】を押してください！",
     antiFormatBody:
@@ -253,12 +241,9 @@ export const jaJP: Dictionary = {
     cheatSheetBootKeyLabel: "UEFI 起動メニューキー",
     cheatSheetEntryLabel: "GRUB メニュー項目",
     cheatSheetDiskTipLabel: "デュアルブート選択手順",
-    cheatSheetDiskTipSafe: "対象ディスク／未割り当て空き領域を確認して選択",
-    cheatSheetDiskTipWipe: "単一内蔵ディスクの自動消去が有効",
     webHandoffTitle: "セットアップレシピが完成しました — PCでUSBを作成",
     webHandoffBody:
       "以下のいずれかの方法で、作成したレシピをデスクトップアプリまたはCLIへ引き継いで起動メディアを作成できます：",
-    webCopyAndDownloadBtn: "レシピをコピーして Windows 版をダウンロード",
     webCopiedAndDownloading: "コピー完了！ダウンロードを開始しています…",
     webMobileCopyLinkBtn: "レシピのリンクをコピー（PCへ送る）",
     webMobileCopiedLink: "リンクをコピーしました！PCのブラウザで開いてください",
@@ -271,9 +256,8 @@ export const jaJP: Dictionary = {
       "コピーされた公式ISOは Ventoy ドライブ内の /ISO/ フォルダに整理されます。",
     nativeSteamRecommendedBadge: "NTFS共有＆Proton推奨",
     webDownloadGuideNote:
-      "GoForLinux デスクトップアプリを起動後、「レシピ共有 -> クリップボードから貼り付け」（または上の「アプリ導入済み？直接開く」）をクリックすると設定が即座に読み込まれます。",
+      "GoForLinux デスクトップアプリを起動後、ようこそ画面または上部バーの「レシピをインポート」（または上の「アプリ導入済み？直接開く」）をクリックすると設定が即座に読み込まれます。",
     linuxToGo: {
-      modeBadge: "デュアルブート不要 · 挿すだけで使える完成OS",
       panelTitle: "Linux To Go ポータブルSSDワークステーション",
       panelSubtitle:
         "高速 USB 3.2 SSD や NVMe ポータブルSSDにフル機能の永続 Linux デスクトップを直接構築します。どの x86_64 PCでも UEFI ブートメニューから起動して自分の環境とファイルをそのまま持ち歩けます。",
@@ -376,7 +360,6 @@ export const jaJP: Dictionary = {
       isoSection: "キャッシュ済みシステムイメージ",
       isoEmpty: "ローカルにキャッシュされた ISO / To-Go イメージはありません。",
       offlineSection: "GFLCACHE オフラインパッケージ ＆ Flatpak OSTree",
-      offlineSummary: "個のパッケージ · Flatpak OSTree オブジェクト",
       offlineDirectUnit: "個の直装パッケージ",
       offlineOstreeUnit: "個の Flatpak OSTree オブジェクト",
       offlineEmpty: "キャッシュ済みのオフラインパッケージはありません。",
@@ -393,9 +376,6 @@ export const jaJP: Dictionary = {
     galleryTitle: "ワンクリック定番レシピ（後から自由に調整可能）",
     gallerySubtitle:
       "開発、高リフレッシュレートSteamゲーム、普段使いノートPC、研究室向けの最適構成をワンクリックで読み込めます。",
-    bannerPrefix: "適用中レシピ:",
-    bannerMeta:
-      "安全なディスク確認モード · アカウントとWi-Fiを必要に応じて設定してください",
     bannerAppsSuffix: "アプリ",
     bannerDismiss: "閉じる",
     modalTitle: "セットアップレシピ — 事前設定構成の共有・インポート",
@@ -427,8 +407,6 @@ export const jaJP: Dictionary = {
     importSuccess:
       "レシピを適用しました！安全モードが自動的に有効化されています。",
     jumpToPasswordBtn: "管理者パスワードを設定する →",
-    clipboardDetectedPrefix: "クリップボード内のレシピを検出:",
-    clipboardImportBtn: "このレシピを適用",
     copyRawCode: "#r= トークンのみコピー",
     copiedRawCode: "トークンをコピーしました！",
     copyDeepLink: "アプリ起動リンクをコピー (goforlinux://)",
@@ -439,20 +417,14 @@ export const jaJP: Dictionary = {
     webHubSubtitle:
       "ブラウザ上でOS、デスクトップ設定、定番アプリを選択し、デスクトップアプリへそのまま引き継げます。",
     openInDesktopBtn: "アプリ導入済み？直接開く",
-    downloadWindowsBtn: "レシピをコピー＆アプリ入手",
     close: "閉じる",
   },
   preflight: {
-    step1Title: "ホストPC ハードウェア互換性スキャン",
-    step4Title: "デュアルブート＆ファームウェア診断",
-    step4Subtitle:
-      "このPCで検出された項目です — このマシンにLinuxをインストールまたはデュアルブートする場合はご確認ください。",
     firmwareUefi: "UEFI ファームウェア",
     firmwareLegacy: "レガシー BIOS",
     firmwareUnknown: "ファームウェア不明",
     secureBootOn: "Secure Boot: 有効",
     secureBootOff: "Secure Boot: 無効",
-    wifiReady: "Wi-Fi ドライバ対応",
     allClear:
       "このPCではデュアルブートやファームウェアの阻害要因は検出されませんでした。",
     severity: {
@@ -513,8 +485,6 @@ export const jaJP: Dictionary = {
     button: "フル容量に復元",
     restoring: "USBを復元中...",
     modalTitle: "USBメモリを通常のフル容量ドライブに復元しますか？",
-    modalBody:
-      "選択したUSBメモリ内の Linux 起動パーティションをすべて消去し、日常利用できる単一のフル容量ドライブ（32 GiB超は exFAT、32 GiB以下は FAT32）に再フォーマットします。",
     labelInput: "ボリュームラベル (半角英数字, _, - · 最大11文字)",
     confirmBtn: "消去してフル容量に復元",
     cancelBtn: "キャンセル",
@@ -585,7 +555,6 @@ export const jaJP: Dictionary = {
     passwordConfirm: "パスワードの確認",
     hostname: "コンピュータ名（ホスト名）",
     autoLogin: "起動時に自動ログインする（全消去モード時は安全のため無効）",
-    localeCard: "システム言語、タイムゾーン、キーボード",
     locale: "システム表示言語",
     timezone: "タイムゾーン (IANA)",
     keyboard: "キーボード配列 (XKB)",
@@ -608,7 +577,6 @@ export const jaJP: Dictionary = {
     wifiHidden: "ステルスネットワーク（非公開SSID）",
     wifiUsbNote:
       "セキュリティ通知：Wi-Fiを事前登録するとパスフレーズがUSB内の設定ファイル（Linux上では0600権限）に保存されます。他人に貸す際はUSBを復元フォーマットしてください。",
-    mirrorCard: "ミラーサーバー並列速度テスト＆プロキシ",
     mirrorDesc:
       "ISO、システムパッケージ、RPM Fusion、Flathub ミラーを同時計測し、公式フォールバック付きで最適化します。",
     runSpeedtest: "最速ミラーを計測",
@@ -652,8 +620,6 @@ export const jaJP: Dictionary = {
     subtitle:
       "パックをクリックして一括選択したり、パック内の個別アプリだけをオフにできます。GFLCACHE オフライン同梱を有効にすると、OSインストール中にネット不要で一括導入されます。",
     presetsTitle: "ワンクリック・シナリオパック（個別調整可）",
-    curatedTitle: "検証済みネイティブパッケージ",
-    flathubTitle: "Flathub の 2,500 以上のアプリを検索",
     searchPlaceholder:
       "アプリを検索 (例: Firefox, Telegram, Krita, Spotify, OBS)...",
     searching: "検索中...",
@@ -665,17 +631,11 @@ export const jaJP: Dictionary = {
     title: "ディスク安全ポリシーと起動メディア作成",
     subtitle:
       "標準の安全モードでWindowsドライブを保護するか、「Linux To Go ポータブルSSD」を選んで内蔵ドライブに一切触れず外付けSSDから完成デスクトップを直接起動できます。",
-    safetyTitle: "ターゲットPC ディスク安全ポリシー",
     safeModeTitle: "安全な事前設定インストール（推奨）",
-    safeModeDesc:
-      "言語、アカウント、Wi-Fi、最速ミラー、ドライバ、アプリを自動設定し、インストール先ディスクの確認画面でのみ停止します。",
     wipeModeTitle:
       "完全無人ディスク全消去インストール（上級者向け・ディスク全体を消去）",
-    wipeModeDesc:
-      "単一内蔵ディスク搭載PCを無人初期化する ERASES ENTIRE DISK メニューを追加します（複数ディスク検出時は安全のため手動確認へ戻ります）。自動ログインは無効化されます。",
     includeLive:
       "「Live デスクトップを試す（PCに変更を加えない）」起動メニューを残す",
-    outputTitle: "出力メディア形式",
     modes: {
       usb_uefi: "起動可能な UEFI USB メモリ (自動 FAT32 / デュアル ESP + ISO 9660)",
       linux_to_go: "Linux To Go (ポータブルSSDワークステーション)",
@@ -689,7 +649,6 @@ export const jaJP: Dictionary = {
     browseIso: "ISOを選択...",
     inspectIso: "SHA-256 検証",
     inspectingIso: "検証中...",
-    layoutReady: "検証OK (UEFI x64 · 自動 FAT32 / デュアルパーティション)",
     layoutSingleFat32: "単一パーティション UEFI FAT32 (< 4 GiB)",
     layoutDualEsp:
       "アダプティブ 2 パーティション (FAT32 ESP + ISO 9660 >= 4 GiB)",
@@ -762,9 +721,6 @@ export const jaJP: Dictionary = {
       "機密情報は一切含まれません — 別端末へ送信するか、GoForLinux デスクトップアプリで直接開けます。",
     webRecipeQrTooLarge:
       "選択アプリが多いため単一の QR コード容量を超えています。「レシピリンクをコピー」または .gfl.json ダウンロードをご利用ください。",
-    modeSelectorTitle: "どの起動メディアを作成しますか？",
-    modeSelectorSubtitle:
-      "用途を先に選ぶことで、安全チェック・取得イメージ・ディスク案内が自動で最適化されます。",
     modeCards: {
       usb_uefi: {
         title: "UEFI USB インストーラ",
@@ -811,8 +767,6 @@ export const jaJP: Dictionary = {
     toolsBtn: "ディスク＆キャッシュツール",
     clipboardBanner: {
       detected: "クリップボードから GoForLinux レシピを検出しました:",
-      importBtn: "レシピを取り込む",
-      dismissBtn: "閉じる",
     },
     preflightModal: {
       title: "このPCのハードウェア＆ファームウェア診断",
@@ -851,7 +805,6 @@ export const jaJP: Dictionary = {
       showPassword: "パスワードを表示",
       hidePassword: "パスワードを隠す",
       mirrorSummaryPrefix: "最速ミラー:",
-      mirrorAdjustBtn: "ミラー＆プロキシ",
       mirrorProxyTitle: "ミラー速度テスト＆手動プロキシ（任意）",
     },
     flash: {
@@ -877,9 +830,6 @@ export const jaJP: Dictionary = {
       summaryMode: "作成モード",
       summaryAccount: "管理者アカウント",
       summaryApps: "選択アプリ",
-      summaryOffline: "オフライン事前同梱",
-      summaryOfflineOn: "有効 (GFLCACHE)",
-      summaryOfflineOff: "導入時にオンライン取得",
       ctaMissingPrefix: "先に完了してください:",
       showExternalSsdBtn: "外付けポータブル SSD を表示",
       benchStepPrompt:
@@ -922,15 +872,30 @@ export const jaJP: Dictionary = {
       completionEntryWipe: "完全無人ディスク消去 (ERASES DISK)",
     },
     tools: {
-      title: "ディスク＆キャッシュツール",
+      title: "ツールと診断ログ",
       subtitle:
-        "使用済み Linux USB を通常の全容量ドライブへ復元したり、ローカルキャッシュを削除できます。",
+        "使用済み Linux USB の全容量復元、ローカルキャッシュ管理、または秘匿情報除去済みの診断レポート出力を行います。",
       restoreTab: "USB 容量を復元",
       cacheTab: "ローカルキャッシュ",
+      diagnosticsTab: "診断とログ",
       selectDriveLabel: "復元する USB ドライブを選択",
       noDrivesFound: "リムーバブル USB が見つかりません。接続後に更新を押してください。",
       restoreWarningHint:
         "選択したドライブのパーティションとファイルはすべて消去され、単一パーティションとして再フォーマットされます。",
+      diagLogPathLabel: "ローリングログファイル",
+      diagPrivacyNote:
+        "パスワード、Wi-Fi キー、プロキシ認証情報、トークンはログ保存・エクスポート前に自動的にマスキングされます。",
+      diagExportBtn: "診断レポートをエクスポート (.json)",
+      diagExporting: "エクスポート中…",
+      diagExportSuccess: "診断レポートを保存しました：",
+      diagRefreshBtn: "ログを更新",
+      diagEmptyLog: "記録されたログはまだありません。",
+      diagCopyPathBtn: "パスをコピー",
+    },
+    updateBanner: {
+      availablePrefix: "新しいバージョンの GoForLinux が利用可能です：",
+      viewReleaseBtn: "リリースを見る",
+      dismissLabel: "更新通知を閉じる",
     },
     webHandoff: {
       summaryTitle: "現在のレシピ概要",
@@ -987,6 +952,7 @@ export const jaJP: Dictionary = {
       ],
       expertCta: "ワークベンチを開く",
       footerNote: "どちらのモードも同じ設定を共有するため、途中で切り替えても入力内容は消えません。",
+      importRecipeBtn: "Web で作成済みのレシピをお持ちですか？レシピをインポート",
       blockerWarningTitle: "この PC に関する重要なお知らせ",
     },
     shell: {
@@ -1009,7 +975,8 @@ export const jaJP: Dictionary = {
       usbTitle: "PC 本体にインストール（共存または入替）",
       usbDesc:
         "汎用の Linux インストール USB を作成します。再起動後、Windows とのデュアルブートや単独インストールを自分で確認して選べます。",
-      usbTip: "8 GB 以上の空き USB メモリがあれば OK",
+      usbTip: "16 GB 以上の空き USB メモリがあれば OK",
+      betaBadge: "Beta",
       advancedToggle: "Ventoy マルチブート・仮想マシン用・全自動消去が必要ですか？",
       advancedSummary: "Ventoy、VM シード ISO、仮想ディスク、またはエキスパートモード",
       advancedSwitchExpert: "エキスパートモードで高度なオプションを開く",
@@ -1062,6 +1029,8 @@ export const jaJP: Dictionary = {
       desktopStyleDefault: "ディストロ標準レイアウト",
       webRegionTitle: "お住まいの地域",
       webRegionHint: "地域に合う定番アプリ・日本語入力・高速ミラーを自動で合わせます。",
+      bazziteCnMirrorHint:
+        "注：Bazzite ゲーミングイメージは約 8 GB です（16 GB 以上の USB が必要）。中国本土ネットワークではステップ 4 で HTTPS GitHub ミラーを設定すると高速化できます。",
     },
     appsStep: {
       title: "これらの定番アプリも一緒に入れますか？",

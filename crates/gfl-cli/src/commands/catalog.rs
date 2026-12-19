@@ -2,9 +2,7 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use gfl_engine::catalog::{
-    export_enriched_catalog_file, verify_catalog_live, verify_catalog_offline,
-};
+use gfl_engine::catalog::{verify_catalog_live, verify_catalog_offline};
 use gfl_schema::{RegionProfile, RemoteCatalog};
 
 use crate::commands::CliError;
@@ -88,24 +86,6 @@ pub async fn cmd_verify_catalog(
     Ok(())
 }
 
-pub fn cmd_export_enriched_catalog(
-    catalog: Option<PathBuf>,
-    out: PathBuf,
-    set_generated_at: Option<String>,
-) -> Result<(), CliError> {
-    let enriched =
-        export_enriched_catalog_file(catalog.as_deref(), &out, set_generated_at.as_deref())?;
-    println!(
-        "OK exported enriched catalog -> `{}` ({} distros, {} pools, {} apps, generated {})",
-        out.display(),
-        enriched.distros.len(),
-        enriched.mirror_pools.len(),
-        enriched.curated_apps.len(),
-        enriched.generated_at
-    );
-    Ok(())
-}
-
 #[cfg(feature = "maintainer-tools")]
 pub fn generate_catalog_keypair_files(
     out_pub: &Path,
@@ -176,29 +156,38 @@ pub fn generate_catalog_keypair_files(
 }
 
 #[cfg(feature = "maintainer-tools")]
-#[allow(clippy::too_many_arguments)]
+pub struct SignCatalogRequest<'a> {
+    pub catalog_path: &'a Path,
+    pub secret_key_path: &'a Path,
+    pub out_sig: Option<PathBuf>,
+    pub set_generated_at: Option<&'a str>,
+    pub trusted_comment: Option<&'a str>,
+    pub untrusted_comment: Option<&'a str>,
+    pub password: Option<String>,
+    pub verify_trusted_ring: bool,
+}
+
+#[cfg(feature = "maintainer-tools")]
 pub fn sign_catalog_file(
-    catalog_path: &Path,
-    secret_key_path: &Path,
-    out_sig: Option<PathBuf>,
-    set_generated_at: Option<&str>,
-    enrich_builtins: bool,
-    trusted_comment: Option<&str>,
-    untrusted_comment: Option<&str>,
-    password: Option<String>,
-    verify_trusted_ring: bool,
+    req: SignCatalogRequest<'_>,
 ) -> Result<(PathBuf, String, RemoteCatalog), CliError> {
     use gfl_catalog::{TRUSTED_CATALOG_PUBKEYS, verify_and_parse_any};
     use gfl_engine::catalog::default_minisig_path;
 
-    if set_generated_at.is_some() || enrich_builtins {
+    let SignCatalogRequest {
+        catalog_path,
+        secret_key_path,
+        out_sig,
+        set_generated_at,
+        trusted_comment,
+        untrusted_comment,
+        password,
+        verify_trusted_ring,
+    } = req;
+
+    if let Some(ts) = set_generated_at {
         let mut parsed: RemoteCatalog = serde_json::from_slice(&std::fs::read(catalog_path)?)?;
-        if enrich_builtins {
-            gfl_catalog::augment_v04_builtins(&mut parsed);
-        }
-        if let Some(ts) = set_generated_at {
-            parsed.generated_at = ts.trim().to_string();
-        }
+        parsed.generated_at = ts.trim().to_string();
         parsed.validate()?;
         let mut pretty = serde_json::to_string_pretty(&parsed)?;
         pretty.push('\n');
@@ -282,13 +271,11 @@ pub fn cmd_keygen_catalog(
 }
 
 #[cfg(feature = "maintainer-tools")]
-#[allow(clippy::too_many_arguments)]
 pub fn cmd_sign_catalog(
     catalog: PathBuf,
     secret_key: PathBuf,
     out_sig: Option<PathBuf>,
     set_generated_at: Option<String>,
-    enrich_builtins: bool,
     trusted_comment: Option<String>,
     untrusted_comment: Option<String>,
     verify_trusted_ring: bool,
@@ -296,17 +283,16 @@ pub fn cmd_sign_catalog(
     let pw = std::env::var("GFL_MINISIGN_PASSWORD")
         .ok()
         .filter(|s| !s.is_empty());
-    let (sig_path, pk_b64, verified) = sign_catalog_file(
-        &catalog,
-        &secret_key,
+    let (sig_path, pk_b64, verified) = sign_catalog_file(SignCatalogRequest {
+        catalog_path: &catalog,
+        secret_key_path: &secret_key,
         out_sig,
-        set_generated_at.as_deref(),
-        enrich_builtins,
-        trusted_comment.as_deref(),
-        untrusted_comment.as_deref(),
-        pw,
+        set_generated_at: set_generated_at.as_deref(),
+        trusted_comment: trusted_comment.as_deref(),
+        untrusted_comment: untrusted_comment.as_deref(),
+        password: pw,
         verify_trusted_ring,
-    )?;
+    })?;
     println!(
         "OK signed & verified `{}` -> `{}` (pubkey `{}`, generated {})",
         catalog.display(),

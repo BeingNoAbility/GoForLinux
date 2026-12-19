@@ -57,7 +57,13 @@ export function makeSafeRecipeFilename(
   return `${base || "goforlinux-setup"}.gfl.json`;
 }
 
-export function RecipeModal({ onClose }: { onClose: () => void }) {
+export function RecipeModal({
+  onClose,
+  initialTab = "export",
+}: {
+  onClose: () => void;
+  initialTab?: "export" | "import";
+}) {
   const { isTauri, t, hostInfo, webDownloadOs } = useEnvironment();
   const {
     distroId,
@@ -81,7 +87,7 @@ export function RecipeModal({ onClose }: { onClose: () => void }) {
   const titleId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [tab, setTab] = useState<"export" | "import">("export");
+  const [tab, setTab] = useState<"export" | "import">(initialTab);
   const [recipeName, setRecipeName] = useState("");
   const [recipeDesc, setRecipeDesc] = useState("");
   const [exportData, setExportData] = useState<RecipeExportResponse | null>(

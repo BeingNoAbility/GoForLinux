@@ -67,7 +67,11 @@ impl Fat32Geometry {
         let mut spc = preferred;
         loop {
             let tmp2 = (256 * spc + NUM_FATS) / 2;
-            let fat = (total - RESERVED_SECTORS).div_ceil(tmp2);
+            // Round `fat_sectors` up to a multiple of 4 (2 * 4 * 512 = 4096 B) so `data_start()`
+            // and every FAT32 cluster are always 4 KiB physical-sector aligned on 512e/4Kn drives.
+            let fat = (total - RESERVED_SECTORS)
+                .div_ceil(tmp2)
+                .next_multiple_of(4);
             let data_sectors = total.saturating_sub(RESERVED_SECTORS + NUM_FATS * fat);
             let clusters = data_sectors / spc;
             if (65_525..0x0FFF_FFF5).contains(&clusters) {
@@ -463,13 +467,29 @@ impl<W: Write + Seek> TargetFs for Fat32Builder<W> {
             let (first, count) = self.alloc(len)?;
             let off = self.cluster_offset(first);
             self.dev.seek(SeekFrom::Start(off))?;
-            let n = io::copy(&mut data.take(len), &mut self.dev)?;
-            if n != len {
-                self.release_run(first, count);
-                return Err(UsbError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!("{path}: wrote {n} of {len} bytes"),
-                )));
+            // Stream in 256 KiB chunks instead of `io::copy`'s tiny 8 KiB buffer to cut OS
+            // ReadFile/pread syscall overhead by 32x on multi-GiB squashfs images.
+            let mut buf = vec![0u8; len.clamp(1, 256 * 1024) as usize];
+            let mut rem = len;
+            while rem > 0 {
+                let want = (buf.len() as u64).min(rem) as usize;
+                let got = match data.read(&mut buf[..want]) {
+                    Ok(0) => {
+                        self.release_run(first, count);
+                        return Err(UsbError::Io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!("{path}: wrote {} of {len} bytes", len - rem),
+                        )));
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        self.release_run(first, count);
+                        return Err(UsbError::Io(e));
+                    }
+                };
+                self.dev.write_all(&buf[..got])?;
+                rem -= got as u64;
             }
             let slack = (u64::from(count) * self.geo.cluster_bytes()).saturating_sub(len) as usize;
             if slack > 0 {
@@ -776,6 +796,18 @@ mod tests {
         let g = Fat32Geometry::for_size(7 * 1024 * 1024 * 1024).unwrap();
         assert_eq!(g.sectors_per_cluster, 8);
         assert!(Fat32Geometry::for_size(8 * 1024 * 1024).is_err());
+
+        // Regression ratchet: data cluster region must stay 4 KiB-aligned across standard USB sizes
+        // (including 16 GiB where unaligned `fat_sectors = 16382` previously misaligned every cluster by 2 KiB).
+        for gib in [1u64, 4, 8, 15, 16, 29, 32] {
+            let g = Fat32Geometry::for_size(gib * 1024 * 1024 * 1024 - 1024 * 1024).unwrap();
+            assert_eq!(
+                g.data_start() % 4096,
+                0,
+                "{gib} GiB FAT32 data_start ({:#x}) must be 4 KiB aligned",
+                g.data_start()
+            );
+        }
     }
 
     #[test]

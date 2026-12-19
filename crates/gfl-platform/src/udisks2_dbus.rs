@@ -50,6 +50,33 @@ mod client {
             Ok(Self { conn })
         }
 
+        /// Fast non-destructive check (<5 ms) verifying the system D-Bus daemon is reachable and
+        /// `org.freedesktop.UDisks2` is activatable or running, so callers can jump straight to
+        /// `pkexec` on headless/minimal Linux setups without wasting a multi-GiB pre-hash pass.
+        pub fn is_service_available() -> bool {
+            let Ok(conn) = Connection::system() else {
+                return false;
+            };
+            let Ok(dbus_proxy) = Proxy::new(
+                &conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            ) else {
+                return false;
+            };
+            if dbus_proxy
+                .call::<_, _, bool>("NameHasOwner", &(UDISKS2_DEST,))
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            dbus_proxy
+                .call::<_, _, Vec<String>>("ListActivatableNames", &())
+                .map(|names| names.iter().any(|n| n == UDISKS2_DEST))
+                .unwrap_or(false)
+        }
+
         /// Request `org.freedesktop.UDisks2.Filesystem.Unmount` on `/org/freedesktop/UDisks2/block_devices/<part_kname>`.
         /// Succeeds as a no-op if the partition is already unmounted or lacks a filesystem interface.
         pub fn unmount_block_partition(&self, part_kname: &str) -> Result<(), PlatformError> {

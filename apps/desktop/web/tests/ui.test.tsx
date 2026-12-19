@@ -10,10 +10,12 @@ import { PanelApps } from "../src/components/PanelApps";
 import { PanelFlash } from "../src/components/PanelFlash";
 import { PanelSystem } from "../src/components/PanelSystem";
 import { PayloadPreviewModal } from "../src/components/PayloadPreviewModal";
+import { ToolsModal } from "../src/components/ToolsModal";
 import { GuidedAppsStep } from "../src/components/guided/GuidedAppsStep";
 import { GuidedPurposeStep } from "../src/components/guided/GuidedPurposeStep";
 import { GuidedSetupAndStartStep } from "../src/components/guided/GuidedSetupAndStartStep";
 import { GuidedWebHandoffStep } from "../src/components/guided/GuidedWebHandoffStep";
+import { WelcomeChoiceScreen } from "../src/components/guided/WelcomeChoiceScreen";
 import { Field, TextInput } from "../src/components/ui/Field";
 import { Modal } from "../src/components/ui/Modal";
 import { RadioCards } from "../src/components/ui/RadioCards";
@@ -107,6 +109,23 @@ vi.mock("../src/lib/ipc", () => ({
       primary_manifest_preview: '{"schema_version": 1}',
     })),
     cancelBuild: vi.fn(async () => true),
+    openDiskManagement: vi.fn(async () => {}),
+    openPowerOptions: vi.fn(async () => {}),
+    openReleasePage: vi.fn(async () => {}),
+    pickSavePath: vi.fn(async () => "/tmp/goforlinux-diagnostics.json"),
+    getDiagnosticLogInfo: vi.fn(async () => ({
+      app_version: "1.0.0-rc.1",
+      host_os: "windows",
+      host_arch: "x86_64",
+      log_path: "C:\\Users\\Test\\AppData\\Local\\GoForLinux\\logs\\goforlinux.log",
+      log_tail: "INFO GoForLinux desktop application started\nINFO proxy=http://***:***@127.0.0.1:7890",
+    })),
+    exportDiagnosticBundle: vi.fn(async (destPath: string) => ({
+      dest_path: destPath,
+      bytes_written: 1024,
+      log_path: "C:\\Users\\Test\\AppData\\Local\\GoForLinux\\logs\\goforlinux.log",
+    })),
+    checkAppUpdate: vi.fn(async () => null),
   },
 }));
 
@@ -1686,5 +1705,203 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       ).toBeNull();
       cleanup();
     }
+  });
+
+  it("renders DualBootChecklist, DotfilesTrustBanner, Timezone fallback, 8GB Bazzite USB rejection, and Diagnostics tab", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({
+      isTauri: true,
+      uiLang: "en",
+      uiLangTouched: true,
+      t: en,
+      catalog: BUNDLED_CATALOG,
+      hostInfo: {
+        os_locale: "en-US",
+        posix_locale: "en_US.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+        host_os: "windows",
+        supports_usb_flashing: true,
+        supports_wifi_import: true,
+      },
+      hostPreflight: {
+        firmware: "uefi",
+        secure_boot: true,
+        gpus: [{ vendor_id: "0x10de", vendor: "nvidia", name: "RTX 4070" }],
+        intel_rst_vmd_active: true,
+        fast_startup_enabled: true,
+        bitlocker_active: true,
+        ram_bytes: 16 * 1024 * 1024 * 1024,
+        system_disk_free_bytes: 120 * 1024 * 1024 * 1024,
+        system_disk_unallocated_bytes: 10 * 1024 * 1024 * 1024,
+        advisories: [
+          {
+            code: "bit_locker_enabled",
+            severity: "warning",
+            title: "BitLocker Enabled",
+            detail: "Back up your recovery key.",
+            recommended_distro_id: null,
+          },
+          {
+            code: "intel_rst_vmd_active",
+            severity: "warning",
+            title: "Intel VMD Active",
+            detail: "Switch to AHCI.",
+            recommended_distro_id: null,
+          },
+          {
+            code: "fast_startup_enabled",
+            severity: "warning",
+            title: "Fast Startup Enabled",
+            detail: "Turn off fast startup.",
+            recommended_distro_id: null,
+          },
+          {
+            code: "low_unallocated_disk_space",
+            severity: "warning",
+            title: "Low Unallocated Space",
+            detail: "Shrink C: drive.",
+            recommended_distro_id: null,
+          },
+          {
+            code: "nvidia_secure_boot",
+            severity: "warning",
+            title: "Fedora NVIDIA Secure Boot MOK",
+            detail: "Enroll MOK after install.",
+            recommended_distro_id: "ubuntu-26.04-lts-desktop",
+          },
+        ],
+      },
+      availableUpdate: {
+        current_version: "1.0.0-rc.1",
+        latest_version: "1.0.0",
+        release_url: "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0",
+        published_at: "2026-12-20T00:00:00Z",
+        prerelease: false,
+      },
+      updateBannerDismissed: false,
+    });
+    useHardwareStore.setState({
+      usbDisks: [
+        {
+          disk_number: 1,
+          disk_id: "\\\\.\\PhysicalDrive1",
+          model: "Tiny 8GB USB",
+          serial: "USB8G",
+          size_bytes: 8_000_000_000,
+          bus: "usb",
+          removable: true,
+          is_system_disk: false,
+          is_ssd_like: false,
+        },
+      ],
+    });
+    useIntentStore.setState({
+      distroId: "bazzite-nvidia",
+      displayName: "Gamer",
+      username: "gamer",
+      plainPassword: "password123",
+      confirmPassword: "password123",
+      hostname: "gamer-pc",
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+      },
+      pendingRecipeDotfilesRepo: "https://github.com/example/dotfiles.git",
+      allowPendingRecipeDotfiles: false,
+      output: {
+        mode: "usb_uefi",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: "\\\\.\\PhysicalDrive1",
+        bundle_offline_packages: false,
+      },
+    });
+
+    // 1. Guided Step 4 shows DualBootChecklist, DotfilesTrustBanner, 8GB Bazzite block, & Timezone fallback
+    render(<GuidedSetupAndStartStep />);
+    expect(screen.getByTestId("dualboot-preflight-checklist")).toBeInTheDocument();
+    expect(screen.getByText("BitLocker Enabled")).toBeInTheDocument();
+    expect(screen.getByText("Intel VMD Active")).toBeInTheDocument();
+    expect(screen.getByText("Fedora NVIDIA Secure Boot MOK")).toBeInTheDocument();
+    expect(screen.getByTestId("dotfiles-trust-banner")).toBeInTheDocument();
+    expect(screen.getByText("https://github.com/example/dotfiles.git")).toBeInTheDocument();
+    expect(
+      screen.getAllByText(en.flashExtras.readinessMsgs.usbDiskTooSmall).length,
+    ).toBeGreaterThan(0);
+
+    // Open network drawer & verify timezone search keeps selected timezone option
+    await user.click(screen.getByTestId("guided-edit-network-btn"));
+    const tzSearch = screen.getByLabelText(en.v05.account.timezoneSearchPlaceholder);
+    await user.type(tzSearch, "Tokyo");
+    const tzSelect = document.getElementById("gfl-input-timezone") as HTMLSelectElement;
+    expect(tzSelect.value).toBe("Asia/Shanghai");
+    cleanup();
+
+    // 2. Guided Purpose hides taskbar toggle on Fedora/Bazzite and shows CN Bazzite mirror hint
+    render(<GuidedPurposeStep />);
+    expect(screen.getByTestId("guided-bazzite-cn-hint")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: en.guided.purposeStep.tuneToggleOpen }));
+    expect(document.getElementById("gfl-guided-desktop-style")).toBeNull();
+    cleanup();
+
+    // 3. WelcomeChoiceScreen shows prominent Import Recipe button and AppUpdateBanner
+    render(<WelcomeChoiceScreen />);
+    expect(screen.getByTestId("welcome-import-recipe")).toBeInTheDocument();
+    expect(screen.getByTestId("app-update-banner")).toHaveTextContent("v1.0.0");
+    await user.click(
+      screen.getByRole("link", { name: en.v05.updateBanner.viewReleaseBtn }),
+    );
+    expect(gflApi.openReleasePage).toHaveBeenCalledWith(
+      "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0",
+    );
+    await user.click(screen.getByRole("button", { name: en.v05.updateBanner.dismissLabel }));
+    expect(screen.queryByTestId("app-update-banner")).toBeNull();
+    cleanup();
+
+    // Untrusted release URLs (foreign host or percent-encoded traversal) hide AppUpdateBanner
+    for (const badUrl of [
+      "https://evil.example/releases/tag/v9.9.9",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/%2e%2e/%2e%2e/Attacker/Malware",
+    ]) {
+      useEnvStore.setState({
+        availableUpdate: {
+          current_version: "1.0.0-rc.1",
+          latest_version: "9.9.9",
+          release_url: badUrl,
+          published_at: null,
+          prerelease: false,
+        },
+        updateBannerDismissed: false,
+      });
+      render(<WelcomeChoiceScreen />);
+      expect(screen.queryByTestId("app-update-banner")).toBeNull();
+      cleanup();
+    }
+
+    // 4. WebWorkshopHandoffPanel renders OS trust tip (SmartScreen/xattr) outside collapsed Disclosure
+    useEnvStore.setState({ isTauri: false, webDownloadOs: "macos" });
+    render(<GuidedWebHandoffStep />);
+    expect(screen.getByTestId("web-os-trust-tip")).toHaveTextContent("xattr -cr");
+    cleanup();
+
+    // 5. ToolsModal Diagnostics & Logs tab displays redacted tail and exports bundle
+    useEnvStore.setState({ isTauri: true });
+    render(<ToolsModal open onClose={() => {}} initialTab="diagnostics" />);
+    await waitFor(() =>
+      expect(screen.getByTestId("diagnostics-log-tail")).toHaveTextContent(
+        "http://***:***@127.0.0.1:7890",
+      ),
+    );
+    await user.click(screen.getByTestId("export-diagnostics-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("diagnostics-export-success")).toHaveTextContent(
+        "/tmp/goforlinux-diagnostics.json",
+      ),
+    );
   });
 });

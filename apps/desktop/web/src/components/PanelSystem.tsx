@@ -22,7 +22,6 @@ import {
   Info,
   Keyboard,
   LayoutPanelTop,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Terminal,
@@ -33,6 +32,7 @@ import { FEATURED_RECIPE_TEMPLATES } from "../data/featuredRecipes";
 import { pickI18n } from "../i18n";
 import { validateRecipe } from "../lib/recipe";
 import { useEnvironment, useIntentConfig } from "../state/wizardStore";
+import { DotfilesTrustBanner } from "./shared/DotfilesTrustBanner";
 import { Button } from "./ui/Button";
 import { Disclosure } from "./ui/Disclosure";
 import { Field, SelectInput, TextInput } from "./ui/Field";
@@ -635,44 +635,12 @@ export function PanelSystem() {
           {t.step1.experienceTitle}
         </h2>
 
-        {pendingRecipeDotfilesRepo && (
-          <div className="rounded-lg bg-warning-soft border border-warning-border p-3 space-y-2 text-xs">
-            <div className="flex items-start gap-2">
-              <ShieldAlert className="w-4 h-4 text-warning-fg shrink-0 mt-0.5" />
-              <div className="space-y-1 min-w-0">
-                <div className="font-semibold text-fg-primary">
-                  {t.step1.pendingDotfilesTitle}
-                </div>
-                <p className="text-fg-secondary leading-relaxed">
-                  {t.step1.pendingDotfilesDetail}
-                </p>
-                <div className="font-mono text-[11px] text-warning-fg bg-surface-well border border-border-subtle rounded px-2 py-1 break-all">
-                  {pendingRecipeDotfilesRepo}
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              role="checkbox"
-              aria-checked={allowPendingRecipeDotfiles}
-              onClick={() =>
-                setAllowPendingRecipeDotfiles(!allowPendingRecipeDotfiles)
-              }
-              className="gfl-touch-target inline-flex items-center gap-2 text-xs font-medium text-fg-primary pl-6 cursor-pointer select-none"
-            >
-              <span
-                className={`w-4 h-4 rounded flex items-center justify-center border ${
-                  allowPendingRecipeDotfiles
-                    ? "bg-accent-solid border-accent-solid text-accent-on"
-                    : "bg-surface-well border-border-control text-transparent"
-                }`}
-              >
-                <Check className="w-3 h-3 stroke-[2.75]" />
-              </span>
-              <span>{t.step1.pendingDotfilesAllow}</span>
-            </button>
-          </div>
-        )}
+        <DotfilesTrustBanner
+          pendingRepo={pendingRecipeDotfilesRepo}
+          allowed={allowPendingRecipeDotfiles}
+          onToggleAllow={setAllowPendingRecipeDotfiles}
+          t={t}
+        />
 
         <div className="grid grid-cols-1 @lg:grid-cols-2 gap-2.5">
           <ExperienceToggleCard

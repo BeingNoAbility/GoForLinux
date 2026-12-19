@@ -64,8 +64,8 @@ pub use restore::{
 pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 pub use togo::{
     LinuxToGoWriteReport, LocalToGoSource, MIN_TOGO_DISK_BYTES, MultiPartFileReader,
-    TOGO_ROOT_LABEL, TOGO_SEED_BYTES, TOGO_SEED_LABEL, ToGoPreflightReport, ToGoVerifyReport,
-    ToGoWriteOptions, ZSTD_FRAME_MAGIC, preflight_linux_togo_from_reader,
+    TOGO_ROOT_LABEL, TOGO_SEED_BYTES, TOGO_SEED_LABEL, ToGoDeviceGeometry, ToGoPreflightReport,
+    ToGoVerifyReport, ToGoWriteOptions, ZSTD_FRAME_MAGIC, preflight_linux_togo_from_reader,
     preflight_linux_togo_image, resolve_local_togo_parts, sha256_local_togo_source,
     verify_linux_togo_device, verify_linux_togo_standalone, write_linux_togo_device,
     write_linux_togo_from_reader,
@@ -76,10 +76,12 @@ pub use verify::{
 };
 
 pub(crate) use offline_stage::{
-    collect_offline_cache_entries, open_regular_file_nofollow, populate_offline_cache_partition,
+    OfflineCachePartitionSpec, collect_offline_cache_entries, open_regular_file_nofollow,
+    populate_offline_cache_partition,
 };
 pub(crate) use verify::{
-    AlignedReadDevice, ReadOnlyFatSlice, compute_flash_digest_manifest, sanity_walk_fat_root,
+    AlignedReadDevice, FlashDigestManifestPlan, ReadOnlyFatSlice, Sha256TeeReader,
+    sanity_walk_fat_root,
 };
 
 /// Label of Partition 1 (`96 MiB` FAT32 UEFI boot volume) in [`UsbLayout::DualEspIso9660`].
@@ -739,6 +741,18 @@ pub fn populate<T: TargetFs>(
     payload: &GeneratedPayload,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<WriteReport, UsbError> {
+    populate_inner(target, iso_path, analysis, entries, payload, None, progress)
+}
+
+fn populate_inner<T: TargetFs>(
+    target: &mut T,
+    iso_path: &Path,
+    analysis: &IsoAnalysis,
+    entries: &[IsoEntry],
+    payload: &GeneratedPayload,
+    mut manifest_plan: Option<&mut FlashDigestManifestPlan>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<WriteReport, UsbError> {
     let layout = select_usb_layout(analysis)?;
     for e in entries {
         check_posix_rel_path(&e.path)?;
@@ -775,8 +789,17 @@ pub fn populate<T: TargetFs>(
             bytes_total: total.max(done),
             current: e.path.clone(),
         });
-        let mut r = iso::IsoFileReader::open(iso_path, e)?;
-        target.write_file(&e.path, &mut r, e.size)?;
+        let r = iso::IsoFileReader::open(iso_path, e)?;
+        if let Some(ref mut plan) = manifest_plan
+            && plan.should_hash_iso_entry(&e.path)
+        {
+            let mut tee = Sha256TeeReader::new(r);
+            target.write_file(&e.path, &mut tee, e.size)?;
+            plan.record_digest(&e.path, tee.finalize_hex());
+        } else {
+            let mut r = r;
+            target.write_file(&e.path, &mut r, e.size)?;
+        }
         done += e.size;
         files += 1;
     }
@@ -830,24 +853,34 @@ enum EspBootTier {
     Tier2BootOther,
 }
 
+struct DualEspSpec<'a> {
+    part_offset: u64,
+    part_len: u64,
+    iso_path: &'a Path,
+    analysis: &'a IsoAnalysis,
+    entries: &'a [IsoEntry],
+    payload: &'a GeneratedPayload,
+    best_grub_source: Option<&'a str>,
+    grub_plan: &'a [GrubTargetPlan],
+}
+
 /// Populate Partition 1 (`GFLBOOT`, `96 MiB` FAT32) in [`UsbLayout::DualEspIso9660`]:
 /// copies Tier 0 (`efi/**` — mandatory UEFI loaders, failing closed if oversized),
 /// Tier 1 (`boot/grub/**` and `boot/grub2/**`), and Tier 2 (`boot/**` opportunistic small files,
 /// skipping VFAT-prohibited names since Partition 2's Rock Ridge ISO 9660 volume holds the
 /// authoritative `/boot` tree), plus `gfl/README.txt` + `gfl/intent.redacted.json` and all
 /// regenerated GRUB configs (which start with `search --no-floppy --set=root --label GOFORLINUX`).
-#[allow(clippy::too_many_arguments)]
-fn populate_dual_esp<W: Write + Seek>(
-    dev: &mut W,
-    part_offset: u64,
-    part_len: u64,
-    iso_path: &Path,
-    analysis: &IsoAnalysis,
-    entries: &[IsoEntry],
-    payload: &GeneratedPayload,
-    best_grub_source: Option<&str>,
-    grub_plan: &[GrubTargetPlan],
-) -> Result<(), UsbError> {
+fn populate_dual_esp<W: Write + Seek>(dev: &mut W, spec: &DualEspSpec<'_>) -> Result<(), UsbError> {
+    let DualEspSpec {
+        part_offset,
+        part_len,
+        iso_path,
+        analysis,
+        entries,
+        payload,
+        best_grub_source,
+        grub_plan,
+    } = *spec;
     let mut esp = Fat32Builder::new(
         dev,
         part_offset,
@@ -1139,8 +1172,9 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
         None
     };
 
-    let flash_manifest = compute_flash_digest_manifest(
-        iso_path,
+    // Zero-I/O manifest planner: determines exact JSON size via 64-hex placeholders and
+    // collects real SHA-256 digests on the fly while streaming ISO & GFLCACHE files once.
+    let mut manifest_plan = FlashDigestManifestPlan::build(
         &analysis,
         &entries,
         payload,
@@ -1148,17 +1182,14 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
         best_grub_source.as_deref(),
         &grub_plan,
         cache_plan.as_ref().map(|(_, ce, _, _)| ce.as_slice()),
-        options.cancel.as_deref(),
     )?;
-    let flash_manifest_bytes = serde_json::to_vec_pretty(&flash_manifest)
-        .map_err(|e| UsbError::Layout(format!("failed to serialize flash manifest: {e}")))?;
 
     let overlay_bytes: u64 = payload
         .overlay_files
         .iter()
         .map(|f| f.contents.len() as u64)
         .sum::<u64>()
-        .saturating_add(flash_manifest_bytes.len() as u64);
+        .saturating_add(manifest_plan.expected_json_bytes());
 
     let mut aligned = AlignedSectorDevice::new(dev, usable_bytes, align)?;
     let total_lbas = usable_bytes / gpt::LBA;
@@ -1232,57 +1263,69 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
 
             let cache_raw_bytes = cache_plan.as_ref().map_or(0u64, |(_, _, _, raw)| *raw);
+            let iso_plus_overlay_total = analysis.total_file_bytes.saturating_add(overlay_bytes);
+            let grand_total = iso_plus_overlay_total.saturating_add(cache_raw_bytes);
+
+            // Write GFLCACHE first (when present) so its verified SHA-256 digests are collected
+            // on the fly before `gfl/flash-manifest.json` is written onto Partition 1.
+            let (cache_files_written, cache_bytes_written, cache_part_written) =
+                if let (Some((cache_root, c_entries, _, _)), Some((c_first_lba, c_len))) =
+                    (&cache_plan, cache_part_range)
+                {
+                    let spec = OfflineCachePartitionSpec {
+                        part_offset: c_first_lba * gpt::LBA,
+                        part_len: c_len,
+                        distro_id: &payload.distro_id,
+                        cache_root,
+                        entries: c_entries,
+                        cancel_flag: options.cancel.as_deref(),
+                        base_done: 0,
+                        grand_total,
+                    };
+                    let (cf, cb) = populate_offline_cache_partition(
+                        &mut aligned,
+                        &spec,
+                        Some(&mut manifest_plan.verified_files),
+                        progress,
+                    )?;
+                    (cf, cb, Some((c_first_lba, c_len)))
+                } else {
+                    (0, 0, None)
+                };
+
             let mut part1_progress = |mut p: WriteProgress| {
-                if cache_raw_bytes > 0 {
-                    p.bytes_total = p.bytes_total.saturating_add(cache_raw_bytes);
-                    if p.current.is_empty() && p.bytes_done < p.bytes_total {
-                        return;
-                    }
+                if cache_bytes_written > 0 {
+                    p.bytes_done = p.bytes_done.saturating_add(cache_bytes_written);
+                    p.bytes_total = p.bytes_total.saturating_add(cache_bytes_written);
                 }
                 progress(p);
             };
             let mut builder =
                 Fat32Builder::new(&mut aligned, start, len, VOLUME_LABEL, &payload.distro_id)?;
-            let mut r = populate(
+            let mut r = populate_inner(
                 &mut builder,
                 iso_path,
                 &analysis,
                 &entries,
                 payload,
+                Some(&mut manifest_plan),
                 &mut part1_progress,
             )?;
+            let flash_manifest = manifest_plan.finish()?;
+            let flash_manifest_bytes = serde_json::to_vec_pretty(&flash_manifest).map_err(|e| {
+                UsbError::Layout(format!("failed to serialize flash manifest: {e}"))
+            })?;
             builder.create_dir_all("gfl")?;
             builder.write_file(
                 FLASH_MANIFEST_PATH,
                 &mut flash_manifest_bytes.as_slice(),
                 flash_manifest_bytes.len() as u64,
             )?;
-            r.files_written += 1;
-            r.bytes_written += flash_manifest_bytes.len() as u64;
+            r.files_written += 1 + cache_files_written;
+            r.bytes_written += flash_manifest_bytes.len() as u64 + cache_bytes_written;
             r.layout = UsbLayout::SingleFat32;
+            r.offline_cache_partition = cache_part_written;
             builder.finish()?;
-
-            if let (Some((cache_root, c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
-                (&cache_plan, cache_part_range)
-            {
-                let base_done = r.bytes_written;
-                let grand_total = base_done.saturating_add(*c_raw);
-                let (cf, cb) = populate_offline_cache_partition(
-                    &mut aligned,
-                    c_first_lba * gpt::LBA,
-                    c_len,
-                    &payload.distro_id,
-                    cache_root,
-                    c_entries,
-                    options.cancel.as_deref(),
-                    progress,
-                    base_done,
-                    grand_total,
-                )?;
-                r.files_written += cf;
-                r.bytes_written += cb;
-                r.offline_cache_partition = Some((c_first_lba, c_len));
-            }
             r
         }
         UsbLayout::DualEspIso9660 => {
@@ -1339,18 +1382,51 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             aligned.write_all(&scrub_zero)?;
             gpt::write_gpt(&mut aligned, total_lbas, &parts_vec, &payload.distro_id)?;
 
+            let cache_raw_bytes = cache_plan.as_ref().map_or(0u64, |(_, _, _, raw)| *raw);
+            let iso_plus_overlay_total = analysis.total_file_bytes.saturating_add(overlay_bytes);
+            let grand_total = iso_plus_overlay_total.saturating_add(cache_raw_bytes);
+
+            // Write GFLCACHE first (when present) so its verified SHA-256 digests are collected
+            // on the fly before `gfl/flash-manifest.json` is written onto Partition 2.
+            let (cache_files_written, cache_bytes_written, cache_part_written) =
+                if let (Some((cache_root, c_entries, _, _)), Some((c_first_lba, c_len))) =
+                    (&cache_plan, cache_part_range)
+                {
+                    let spec = OfflineCachePartitionSpec {
+                        part_offset: c_first_lba * gpt::LBA,
+                        part_len: c_len,
+                        distro_id: &payload.distro_id,
+                        cache_root,
+                        entries: c_entries,
+                        cancel_flag: options.cancel.as_deref(),
+                        base_done: 0,
+                        grand_total,
+                    };
+                    let (cf, cb) = populate_offline_cache_partition(
+                        &mut aligned,
+                        &spec,
+                        Some(&mut manifest_plan.verified_files),
+                        progress,
+                    )?;
+                    (cf, cb, Some((c_first_lba, c_len)))
+                } else {
+                    (0, 0, None)
+                };
+
             let p1_start = parts_vec[0].first_lba * gpt::LBA;
             let p1_len = (parts_vec[0].last_lba - parts_vec[0].first_lba + 1) * gpt::LBA;
             populate_dual_esp(
                 &mut aligned,
-                p1_start,
-                p1_len,
-                iso_path,
-                &analysis,
-                &entries,
-                payload,
-                best_grub_source.as_deref(),
-                &grub_plan,
+                &DualEspSpec {
+                    part_offset: p1_start,
+                    part_len: p1_len,
+                    iso_path,
+                    analysis: &analysis,
+                    entries: &entries,
+                    payload,
+                    best_grub_source: best_grub_source.as_deref(),
+                    grub_plan: &grub_plan,
+                },
             )?;
 
             let p2_start = parts_vec[1].first_lba * gpt::LBA;
@@ -1360,56 +1436,37 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             if let Some(max_ext) = options.iso9660_max_extent_bytes {
                 iso_builder = iso_builder.with_max_extent_bytes(max_ext)?;
             }
-            let cache_raw_bytes = cache_plan.as_ref().map_or(0u64, |(_, _, _, raw)| *raw);
             let mut part2_progress = |mut p: WriteProgress| {
-                if cache_raw_bytes > 0 {
-                    p.bytes_total = p.bytes_total.saturating_add(cache_raw_bytes);
-                    if p.current.is_empty() && p.bytes_done < p.bytes_total {
-                        return;
-                    }
+                if cache_bytes_written > 0 {
+                    p.bytes_done = p.bytes_done.saturating_add(cache_bytes_written);
+                    p.bytes_total = p.bytes_total.saturating_add(cache_bytes_written);
                 }
                 progress(p);
             };
-            let mut r = populate(
+            let mut r = populate_inner(
                 &mut iso_builder,
                 iso_path,
                 &analysis,
                 &entries,
                 payload,
+                Some(&mut manifest_plan),
                 &mut part2_progress,
             )?;
+            let flash_manifest = manifest_plan.finish()?;
+            let flash_manifest_bytes = serde_json::to_vec_pretty(&flash_manifest).map_err(|e| {
+                UsbError::Layout(format!("failed to serialize flash manifest: {e}"))
+            })?;
             iso_builder.create_dir_all("gfl")?;
             iso_builder.write_file(
                 FLASH_MANIFEST_PATH,
                 &mut flash_manifest_bytes.as_slice(),
                 flash_manifest_bytes.len() as u64,
             )?;
-            r.files_written += 1;
-            r.bytes_written += flash_manifest_bytes.len() as u64;
+            r.files_written += 1 + cache_files_written;
+            r.bytes_written += flash_manifest_bytes.len() as u64 + cache_bytes_written;
             r.layout = UsbLayout::DualEspIso9660;
+            r.offline_cache_partition = cache_part_written;
             iso_builder.finish()?;
-
-            if let (Some((cache_root, c_entries, _, c_raw)), Some((c_first_lba, c_len))) =
-                (&cache_plan, cache_part_range)
-            {
-                let base_done = r.bytes_written;
-                let grand_total = base_done.saturating_add(*c_raw);
-                let (cf, cb) = populate_offline_cache_partition(
-                    &mut aligned,
-                    c_first_lba * gpt::LBA,
-                    c_len,
-                    &payload.distro_id,
-                    cache_root,
-                    c_entries,
-                    options.cancel.as_deref(),
-                    progress,
-                    base_done,
-                    grand_total,
-                )?;
-                r.files_written += cf;
-                r.bytes_written += cb;
-                r.offline_cache_partition = Some((c_first_lba, c_len));
-            }
             r
         }
     };
@@ -1698,18 +1755,17 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&host_secret, &pkg_path).unwrap();
 
         let mut disk = SparseMemDisk::new(128 * 1024 * 1024);
-        let res = populate_offline_cache_partition(
-            &mut disk,
-            0,
-            96 * 1024 * 1024,
-            "ubuntu",
-            &stage,
-            &collected,
-            None,
-            &mut |_| {},
-            0,
-            100,
-        );
+        let spec = OfflineCachePartitionSpec {
+            part_offset: 0,
+            part_len: 96 * 1024 * 1024,
+            distro_id: "ubuntu",
+            cache_root: &stage,
+            entries: &collected,
+            cancel_flag: None,
+            base_done: 0,
+            grand_total: 100,
+        };
+        let res = populate_offline_cache_partition(&mut disk, &spec, None, &mut |_| {});
         assert!(
             res.is_err(),
             "O_NOFOLLOW must reject TOCTOU-swapped symlink in staging directory"
@@ -1731,14 +1787,16 @@ pub(crate) mod tests {
         }];
         let err = populate_dual_esp(
             &mut dev,
-            0,
-            DUAL_ESP_BYTES,
-            Path::new("unused.iso"),
-            &analysis,
-            &single_oversized,
-            &payload,
-            None,
-            &[],
+            &DualEspSpec {
+                part_offset: 0,
+                part_len: DUAL_ESP_BYTES,
+                iso_path: Path::new("unused.iso"),
+                analysis: &analysis,
+                entries: &single_oversized,
+                payload: &payload,
+                best_grub_source: None,
+                grub_plan: &[],
+            },
         )
         .unwrap_err();
         assert!(matches!(err, UsbError::Layout(_)), "{err:?}");
@@ -1760,14 +1818,16 @@ pub(crate) mod tests {
         ];
         let err_sum = populate_dual_esp(
             &mut dev,
-            0,
-            DUAL_ESP_BYTES,
-            Path::new("unused.iso"),
-            &analysis,
-            &cumulative_oversized,
-            &payload,
-            None,
-            &[],
+            &DualEspSpec {
+                part_offset: 0,
+                part_len: DUAL_ESP_BYTES,
+                iso_path: Path::new("unused.iso"),
+                analysis: &analysis,
+                entries: &cumulative_oversized,
+                payload: &payload,
+                best_grub_source: None,
+                grub_plan: &[],
+            },
         )
         .unwrap_err();
         assert!(matches!(err_sum, UsbError::Layout(_)), "{err_sum:?}");
@@ -1824,14 +1884,16 @@ pub(crate) mod tests {
         let mut dev = Cursor::new(vec![0u8; DUAL_ESP_BYTES as usize]);
         populate_dual_esp(
             &mut dev,
-            0,
-            DUAL_ESP_BYTES,
-            &backing,
-            &analysis,
-            &entries,
-            &payload,
-            None,
-            &[],
+            &DualEspSpec {
+                part_offset: 0,
+                part_len: DUAL_ESP_BYTES,
+                iso_path: &backing,
+                analysis: &analysis,
+                entries: &entries,
+                payload: &payload,
+                best_grub_source: None,
+                grub_plan: &[],
+            },
         )
         .expect("opportunistic VFAT-incompatible /boot entries must be skipped cleanly");
 

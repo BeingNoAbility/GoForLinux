@@ -12,6 +12,61 @@ import type {
 export const MIN_LINUX_TO_GO_DISK_BYTES = 32_000_000_000;
 /** Minimum physical 4 KiB random-write throughput (`5.0 MB/s`) required for `Linux To Go`. */
 export const MIN_LINUX_TO_GO_RANDOM_4K_MBPS = 5.0;
+/** Reserved GPT + FAT32 ESP + alignment overhead (`512 MiB`) required above raw ISO size for `usb_uefi`. */
+export const USB_UEFI_ESP_OVERHEAD_BYTES = 512 * 1024 * 1024;
+/** Strictly allowlisted official GoForLinux GitHub Releases URL prefix. */
+export const OFFICIAL_RELEASES_URL_PREFIX =
+  "https://github.com/BeingNoAbility/GoForLinux/releases/";
+
+/**
+ * Mirror `apps/desktop/src-tauri/src/commands/catalog.rs::validate_official_release_url`:
+ * strictly permits canonical HTTPS URLs under the official GoForLinux GitHub Releases path,
+ * rejecting raw/percent-encoded traversal (`..`, `%2e`, `%2f`, `%5c`), queries, fragments,
+ * control/non-ASCII bytes, and shell metacharacters.
+ */
+export function isValidOfficialReleaseUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (
+    !trimmed.startsWith(OFFICIAL_RELEASES_URL_PREFIX) ||
+    trimmed.length > 256 ||
+    trimmed.includes("..") ||
+    trimmed.includes("\\")
+  ) {
+    return false;
+  }
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes("%2e") ||
+    lower.includes("%2f") ||
+    lower.includes("%5c")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x20 || code >= 0x7f || "\"'<>`?#&|;$()".includes(ch)) {
+      return false;
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  return (
+    parsed.protocol === "https:" &&
+    parsed.hostname === "github.com" &&
+    parsed.port === "" &&
+    parsed.username === "" &&
+    parsed.password === "" &&
+    parsed.search === "" &&
+    parsed.hash === "" &&
+    parsed.pathname.startsWith("/BeingNoAbility/GoForLinux/releases/") &&
+    parsed.pathname.length > "/BeingNoAbility/GoForLinux/releases/".length
+  );
+}
 
 export function isValidLocalToGoImagePath(rawPath: string): boolean {
   const lower = rawPath.trim().toLowerCase();
@@ -604,6 +659,7 @@ export interface ReadinessMessages extends ValidationMessages {
   localIsoMissing: string;
   localIsoLayoutInvalid: string;
   localIsoChecksumMismatch: string;
+  usbDiskTooSmall?: string;
   togoDiskTooSmall?: string;
   togoSpeedTooSlow?: string;
   localToGoImageMissing?: string;
@@ -710,6 +766,7 @@ export function evaluateWorkbenchReadiness(
     togoSpeedOverrideByDisk?: Record<string, boolean>;
     isoInspection: IsoInspectResult | null;
     togoInspection?: ToGoInspectResult | null;
+    expectedIsoBytes?: number | null;
     skipLocalChecksum: boolean;
     copyIsoToVentoy?: boolean;
     sshAuthorizedKeys?: string[];
@@ -852,10 +909,10 @@ export function evaluateWorkbenchReadiness(
   }
 
   if (input.output.mode === "usb_uefi") {
-    const hasSelectedDisk =
-      Boolean(input.output.target_disk_id) &&
-      input.usbDisks.some((d) => d.disk_id === input.output.target_disk_id);
-    if (!hasSelectedDisk) {
+    const selectedDisk = input.output.target_disk_id
+      ? input.usbDisks.find((d) => d.disk_id === input.output.target_disk_id)
+      : undefined;
+    if (!selectedDisk) {
       issues.push({
         field: "output.target_disk_id",
         section: "flash",
@@ -863,6 +920,25 @@ export function evaluateWorkbenchReadiness(
         kind: "incomplete",
         message: msg.usbTargetMissing,
       });
+    } else {
+      const effectiveIsoBytes =
+        input.isoInspection?.total_file_bytes ?? input.expectedIsoBytes ?? 0;
+      const requiredBytes =
+        effectiveIsoBytes > 0
+          ? effectiveIsoBytes + USB_UEFI_ESP_OVERHEAD_BYTES
+          : 0;
+      if (requiredBytes > 0 && selectedDisk.size_bytes < requiredBytes) {
+        const reqGib = (requiredBytes / (1024 * 1024 * 1024)).toFixed(1);
+        issues.push({
+          field: "output.target_disk_id",
+          section: "flash",
+          domId: "gfl-flash-target-section",
+          kind: "invalid",
+          message:
+            msg.usbDiskTooSmall ??
+            `Selected USB drive is too small for this system image (requires at least ${reqGib} GiB / 16 GB+ USB drive)`,
+        });
+      }
     }
   } else if (isToGo) {
     const selectedDisk = input.output.target_disk_id

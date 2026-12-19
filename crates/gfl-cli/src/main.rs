@@ -110,17 +110,6 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Materialize `catalog/builtins.v04.json` into a standalone `catalog.v1.json` ready for cold-key signing.
-    #[command(visible_alias = "merge-catalog-builtins")]
-    ExportEnrichedCatalog {
-        /// Base catalog JSON (defaults to the bundled `catalog/catalog.v1.json` when omitted).
-        #[arg(long)]
-        catalog: Option<PathBuf>,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long)]
-        set_generated_at: Option<String>,
-    },
     /// Validate and sign a `catalog.v1.json` file with a Minisign secret key, producing `<catalog>.minisig`.
     #[cfg(feature = "maintainer-tools")]
     SignCatalog {
@@ -132,9 +121,6 @@ enum Command {
         out_sig: Option<PathBuf>,
         #[arg(long)]
         set_generated_at: Option<String>,
-        /// Materialize `catalog/builtins.v04.json` (Bazzite, To-Go, 4-locale i18n) into `--catalog` before signing.
-        #[arg(long)]
-        enrich_builtins: bool,
         #[arg(long)]
         trusted_comment: Option<String>,
         #[arg(long)]
@@ -536,18 +522,12 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             comment,
             force,
         } => commands::catalog::cmd_keygen_catalog(out_pub, out_key, comment, force),
-        Command::ExportEnrichedCatalog {
-            catalog,
-            out,
-            set_generated_at,
-        } => commands::catalog::cmd_export_enriched_catalog(catalog, out, set_generated_at),
         #[cfg(feature = "maintainer-tools")]
         Command::SignCatalog {
             catalog,
             secret_key,
             out_sig,
             set_generated_at,
-            enrich_builtins,
             trusted_comment,
             untrusted_comment,
             verify_trusted_ring,
@@ -556,7 +536,6 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             secret_key,
             out_sig,
             set_generated_at,
-            enrich_builtins,
             trusted_comment,
             untrusted_comment,
             verify_trusted_ring,
@@ -623,25 +602,27 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             out,
         } => commands::recipe::cmd_init_intent(
             &cat,
-            recipe,
-            distro,
-            user,
-            display_name,
-            hostname,
-            password,
-            ssh_keys,
-            enable_ssh_server,
-            dev_toolchain,
-            container_runtime.map(Into::into),
-            dotfiles_repo,
-            allow_recipe_dotfiles,
-            region.map(Into::into),
-            locale,
-            timezone,
-            keyboard,
-            !no_mirrors,
-            github_mirror,
-            out,
+            commands::recipe::InitIntentCliArgs {
+                recipe,
+                distro,
+                user,
+                display_name,
+                hostname,
+                password,
+                ssh_keys,
+                enable_ssh_server,
+                dev_toolchain,
+                container_runtime: container_runtime.map(Into::into),
+                dotfiles_repo,
+                allow_recipe_dotfiles,
+                region: region.map(Into::into),
+                locale,
+                timezone,
+                keyboard,
+                use_mirrors: !no_mirrors,
+                github_mirror,
+                out,
+            },
         ),
         Command::Generate { intent, out } => commands::recipe::cmd_generate(&cat, intent, out),
         Command::RecipeExport {
@@ -671,16 +652,18 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             commands::ventoy::cmd_export_ventoy(
                 &cat,
-                intent,
-                out,
-                image_path,
-                copy_iso,
-                iso,
-                replace_templates,
-                bundle_packages,
-                offline_cache_dir,
-                !no_mirrors,
-                github_mirror.as_deref(),
+                commands::ventoy::ExportVentoyCliArgs {
+                    intent_path: intent,
+                    out,
+                    image_path,
+                    copy_iso,
+                    iso,
+                    replace_templates,
+                    bundle_packages,
+                    offline_cache_dir,
+                    use_mirrors: !no_mirrors,
+                    github_mirror: github_mirror.as_deref(),
+                },
             )
             .await
         }
@@ -775,13 +758,15 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             commands::togo::cmd_build_virtual_togo(
                 &cat,
-                intent,
-                image,
-                out,
-                size_gib,
-                bundle_packages,
-                offline_cache_dir,
-                !no_mirrors,
+                commands::togo::BuildVirtualTogoCliArgs {
+                    intent_path: intent,
+                    image,
+                    out,
+                    size_gib,
+                    bundle_packages,
+                    offline_cache_dir,
+                    use_mirrors: !no_mirrors,
+                },
             )
             .await
         }
@@ -802,17 +787,19 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             commands::usb::cmd_flash_usb(
                 &cat,
-                intent,
-                iso,
-                disk,
-                allow_fixed_usb,
-                expected_size,
-                expected_serial,
-                bundle_packages,
-                offline_cache_dir,
-                !no_mirrors,
-                github_mirror.as_deref(),
-                yes,
+                commands::usb::FlashUsbCliArgs {
+                    intent_path: intent,
+                    iso,
+                    disk,
+                    allow_fixed_usb,
+                    expected_size,
+                    expected_serial,
+                    bundle_packages,
+                    offline_cache_dir,
+                    use_mirrors: !no_mirrors,
+                    github_mirror: github_mirror.as_deref(),
+                    yes,
+                },
             )
             .await
         }
@@ -831,18 +818,20 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         } => {
             commands::togo::cmd_flash_togo(
                 &cat,
-                intent,
-                image,
-                disk,
-                allow_fixed_usb,
-                expected_size,
-                expected_serial,
-                bundle_packages,
-                offline_cache_dir,
-                skip_speed_gate,
-                !no_mirrors,
-                github_mirror.as_deref(),
-                yes,
+                commands::togo::FlashTogoCliArgs {
+                    intent_path: intent,
+                    image,
+                    disk,
+                    allow_fixed_usb,
+                    expected_size,
+                    expected_serial,
+                    bundle_packages,
+                    offline_cache_dir,
+                    skip_speed_gate,
+                    use_mirrors: !no_mirrors,
+                    github_mirror: github_mirror.as_deref(),
+                    yes,
+                },
             )
             .await
         }
@@ -1068,7 +1057,9 @@ mod tests {
     #[cfg(feature = "maintainer-tools")]
     #[test]
     fn keygen_sign_and_verify_catalog_roundtrip_and_atomic_0600_secret_key() {
-        use crate::commands::catalog::{generate_catalog_keypair_files, sign_catalog_file};
+        use crate::commands::catalog::{
+            SignCatalogRequest, generate_catalog_keypair_files, sign_catalog_file,
+        };
         use gfl_schema::RemoteCatalog;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1094,17 +1085,16 @@ mod tests {
         }
         assert!(generate_catalog_keypair_files(&pub_path, &key_path, None, None, false).is_err());
 
-        let (sig_path, signed_pk, verified) = sign_catalog_file(
-            &cat_path,
-            &key_path,
-            None,
-            Some("2027-01-15T12:00:00Z"),
-            true,
-            None,
-            None,
-            None,
-            false,
-        )
+        let (sig_path, signed_pk, verified) = sign_catalog_file(SignCatalogRequest {
+            catalog_path: &cat_path,
+            secret_key_path: &key_path,
+            out_sig: None,
+            set_generated_at: Some("2027-01-15T12:00:00Z"),
+            trusted_comment: None,
+            untrusted_comment: None,
+            password: None,
+            verify_trusted_ring: false,
+        })
         .unwrap();
         let on_disk_cat: RemoteCatalog =
             serde_json::from_slice(&std::fs::read(&cat_path).unwrap()).unwrap();

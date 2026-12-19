@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { detectBrowserUiLang, loadDictionary } from "../i18n";
-import { enrichBundledCatalog } from "../lib/catalogOverlay";
 import { gflApi, subscribeDeepLinkRecipe } from "../lib/ipc";
 import {
   decodeRecipeShareInput,
@@ -97,83 +97,276 @@ export function useIsBusy(): boolean {
 }
 
 export function useEnvironment() {
-  const appMode = useEnvStore((s) => s.appMode);
-  const isTauri = useEnvStore((s) => s.isTauri);
-  const uiLang = useEnvStore((s) => s.uiLang);
-  const setUiLang = useEnvStore((s) => s.setUiLang);
-  const t = useEnvStore((s) => s.t);
-  const themePreference = useEnvStore((s) => s.themePreference);
-  const resolvedTheme = useEnvStore((s) => s.resolvedTheme);
-  const setThemePreference = useEnvStore((s) => s.setThemePreference);
-  const uiModePreference = useEnvStore((s) => s.uiModePreference);
-  const hasStartupRecipeLink = useEnvStore((s) => s.hasStartupRecipeLink);
-  const setUiMode = useEnvStore((s) => s.setUiMode);
-  const guidedStep = useEnvStore((s) => s.guidedStep);
-  const setGuidedStep = useEnvStore((s) => s.setGuidedStep);
-  const guidedPurpose = useEnvStore((s) => s.guidedPurpose);
-  const setGuidedPurpose = useEnvStore((s) => s.setGuidedPurpose);
-  const catalog = useEnvStore((s) => s.catalog);
-  const catalogSource = useEnvStore((s) => s.catalogSource);
-  const hostInfo = useEnvStore((s) => s.hostInfo);
-  const hostPreflight = useEnvStore((s) => s.hostPreflight);
-  const refreshingPreflight = useEnvStore((s) => s.refreshingPreflight);
-  const refreshHostPreflight = useEnvStore((s) => s.refreshHostPreflight);
-  const webDownloadOs = useEnvStore((s) => s.webDownloadOs);
-  const setWebDownloadOs = useEnvStore((s) => s.setWebDownloadOs);
+  const env = useEnvStore(
+    useShallow((s) => ({
+      appMode: s.appMode,
+      isTauri: s.isTauri,
+      uiLang: s.uiLang,
+      setUiLang: s.setUiLang,
+      t: s.t,
+      themePreference: s.themePreference,
+      resolvedTheme: s.resolvedTheme,
+      setThemePreference: s.setThemePreference,
+      uiModePreference: s.uiModePreference,
+      hasStartupRecipeLink: s.hasStartupRecipeLink,
+      setUiMode: s.setUiMode,
+      guidedStep: s.guidedStep,
+      setGuidedStep: s.setGuidedStep,
+      guidedPurpose: s.guidedPurpose,
+      setGuidedPurpose: s.setGuidedPurpose,
+      catalog: s.catalog,
+      catalogSource: s.catalogSource,
+      hostInfo: s.hostInfo,
+      hostPreflight: s.hostPreflight,
+      refreshingPreflight: s.refreshingPreflight,
+      refreshHostPreflight: s.refreshHostPreflight,
+      webDownloadOs: s.webDownloadOs,
+      setWebDownloadOs: s.setWebDownloadOs,
+      availableUpdate: s.availableUpdate,
+      updateBannerDismissed: s.updateBannerDismissed,
+      dismissUpdateBanner: s.dismissUpdateBanner,
+    })),
+  );
   const activeRecipeBanner = useIntentStore((s) => s.activeRecipeBanner);
 
   const activeUiMode: ActiveUiMode =
-    uiModePreference !== null
-      ? uiModePreference
-      : hasStartupRecipeLink ||
+    env.uiModePreference !== null
+      ? env.uiModePreference
+      : env.hasStartupRecipeLink ||
           hasUrlRecipeInLocation() ||
           activeRecipeBanner !== null
         ? "guided"
         : "welcome";
 
   return {
-    appMode,
-    isTauri,
-    uiLang,
-    setUiLang,
-    t,
-    themePreference,
-    resolvedTheme,
-    setThemePreference,
-    uiModePreference,
+    ...env,
     activeUiMode,
-    setUiMode,
-    guidedStep,
-    setGuidedStep,
-    guidedPurpose,
-    setGuidedPurpose,
-    catalog,
-    catalogSource,
-    hostInfo,
-    hostPreflight,
-    refreshingPreflight,
-    refreshHostPreflight,
-    webDownloadOs,
-    setWebDownloadOs,
+  };
+}
+
+/** Pure snapshot readiness helper used by `useBuildPipeline` without subscribing to `useIntentStore`. */
+function evaluateCurrentReadinessSnapshot(): {
+  readiness: WorkbenchReadinessSummary;
+  outputPath: string;
+} {
+  const env = useEnvStore.getState();
+  const intent = useIntentStore.getState();
+  const hw = useHardwareStore.getState();
+  const outputPath =
+    intent.output.mode === "usb_uefi" || intent.output.mode === "linux_to_go"
+      ? ""
+      : intent.outputPaths[intent.output.mode];
+  const currentDistro =
+    env.catalog?.distros.find((d) => d.id === intent.distroId) ??
+    env.catalog?.distros[0];
+  const expectedIsoBytes =
+    hw.isoInspection?.total_file_bytes ?? currentDistro?.iso.size_bytes ?? null;
+  const parsedSshKeys = parseSshAuthorizedKeysInput(intent.sshKeysInput);
+  const v = env.t.step2.validation;
+  const rm = env.t.flashExtras.readinessMsgs;
+  const rawSummary = evaluateWorkbenchReadiness(
+    {
+      displayName: intent.displayName,
+      username: intent.username,
+      plainPassword: intent.plainPassword,
+      confirmPassword: env.isTauri ? intent.confirmPassword : undefined,
+      hostname: intent.hostname,
+      timezone: intent.localization.timezone,
+      keyboardVariant: intent.localization.keyboard_variant,
+      wifi: intent.wifi,
+      proxy: intent.proxy,
+      githubMirror: intent.githubMirror,
+      output: intent.output,
+      outputPath,
+      usbDisks: hw.usbDisks,
+      usbBenchmarks: hw.usbBenchmarks,
+      togoSpeedOverrideByDisk: hw.togoSpeedOverrideByDisk,
+      isoInspection: hw.isoInspection,
+      togoInspection: hw.togoInspection,
+      expectedIsoBytes,
+      skipLocalChecksum: hw.skipLocalChecksum,
+      copyIsoToVentoy: intent.copyIsoToVentoy,
+      sshAuthorizedKeys: parsedSshKeys,
+      dotfilesRepo: intent.experience.dotfiles_repo ?? null,
+    },
+    {
+      displayName: v.displayName,
+      usernameFormat: v.usernameFormat,
+      usernameReserved: (u) => `${v.usernameReserved}\`${u}\``,
+      passwordShort: v.passwordShort,
+      passwordMismatch: v.passwordMismatch,
+      hostname: v.hostname,
+      timezone: v.timezone,
+      keyboardVariant: v.keyboardVariant,
+      wifiSsid: v.wifiSsid,
+      wifiPsk: v.wifiPsk,
+      proxyEmpty: v.proxyEmpty,
+      proxyInvalidUrl: (u) => `${v.proxyInvalidUrl}\`${u}\``,
+      noProxyInvalid: v.noProxyInvalid,
+      githubMirrorInvalid: env.t.accountExtras.githubMirrorInvalid,
+      sshKeyInvalid: env.t.accountExtras.sshKeyInvalid,
+      dotfilesInvalid: env.t.step1.dotfilesInvalid,
+      displayNamePending: rm.displayNamePending,
+      passwordPending: rm.passwordPending,
+      passwordConfirmPending: rm.passwordConfirmPending,
+      usbTargetMissing: rm.usbTargetMissing,
+      usbDiskTooSmall: rm.usbDiskTooSmall,
+      outputPathMissing: rm.outputPathMissing,
+      localIsoMissing: rm.localIsoMissing,
+      localIsoLayoutInvalid: rm.localIsoLayoutInvalid,
+      localIsoChecksumMismatch: rm.localIsoChecksumMismatch,
+      togoDiskTooSmall: rm.togoDiskTooSmall,
+      togoSpeedTooSlow: rm.togoSpeedTooSlow,
+      localToGoImageMissing: rm.localToGoImageMissing,
+      localToGoImageInvalidExt: rm.localToGoImageInvalidExt,
+    },
+  );
+  if (env.isTauri) {
+    return { readiness: rawSummary, outputPath };
+  }
+  const webIssues = rawSummary.issues.filter(
+    (iss) => iss.section === "system" || iss.section === "apps",
+  );
+  const webStatus: Record<WorkbenchSection, "ready" | "incomplete" | "error"> = {
+    system: "ready",
+    apps: "ready",
+    account: "ready",
+    flash: "ready",
+  };
+  for (const iss of webIssues) {
+    if (iss.kind === "invalid") {
+      webStatus[iss.section] = "error";
+    } else if (webStatus[iss.section] === "ready") {
+      webStatus[iss.section] = "incomplete";
+    }
+  }
+  return {
+    readiness: {
+      ...rawSummary,
+      issues: webIssues,
+      sectionStatus: webStatus,
+      canBuild: webIssues.length === 0,
+    },
+    outputPath,
   };
 }
 
 export function useIntentConfig() {
   const isBusy = useIsBusy();
-  const isTauri = useEnvStore((s) => s.isTauri);
-  const t = useEnvStore((s) => s.t);
-  const catalog = useEnvStore((s) => s.catalog);
-
-  const usbDisks = useHardwareStore((s) => s.usbDisks);
-  const usbBenchmarks = useHardwareStore((s) => s.usbBenchmarks);
-  const togoSpeedOverrideByDisk = useHardwareStore(
-    (s) => s.togoSpeedOverrideByDisk,
+  const { isTauri, t, catalog } = useEnvStore(
+    useShallow((s) => ({
+      isTauri: s.isTauri,
+      t: s.t,
+      catalog: s.catalog,
+    })),
   );
-  const isoInspection = useHardwareStore((s) => s.isoInspection);
-  const togoInspection = useHardwareStore((s) => s.togoInspection);
-  const skipLocalChecksum = useHardwareStore((s) => s.skipLocalChecksum);
 
-  const intent = useIntentStore();
+  const {
+    usbDisks,
+    usbBenchmarks,
+    togoSpeedOverrideByDisk,
+    isoInspection,
+    togoInspection,
+    skipLocalChecksum,
+  } = useHardwareStore(
+    useShallow((s) => ({
+      usbDisks: s.usbDisks,
+      usbBenchmarks: s.usbBenchmarks,
+      togoSpeedOverrideByDisk: s.togoSpeedOverrideByDisk,
+      isoInspection: s.isoInspection,
+      togoInspection: s.togoInspection,
+      skipLocalChecksum: s.skipLocalChecksum,
+    })),
+  );
+
+  const intent = useIntentStore(
+    useShallow((s) => ({
+      section: s.section,
+      setSection: s.setSection,
+      pendingFocusDomId: s.pendingFocusDomId,
+      clearPendingFocus: s.clearPendingFocus,
+      jumpToField: s.jumpToField,
+      distroId: s.distroId,
+      setDistroId: s.setDistroId,
+      applyGuidedPurpose: s.applyGuidedPurpose,
+      safetyMode: s.safetyMode,
+      setSafetyMode: s.setSafetyMode,
+      includeLiveEntry: s.includeLiveEntry,
+      setIncludeLiveEntry: s.setIncludeLiveEntry,
+      displayName: s.displayName,
+      setDisplayName: s.setDisplayName,
+      username: s.username,
+      setUsername: s.setUsername,
+      usernameTouched: s.usernameTouched,
+      plainPassword: s.plainPassword,
+      setPlainPassword: s.setPlainPassword,
+      confirmPassword: s.confirmPassword,
+      setConfirmPassword: s.setConfirmPassword,
+      hostname: s.hostname,
+      setHostname: s.setHostname,
+      hostnameTouched: s.hostnameTouched,
+      preferredAutoLogin: s.preferredAutoLogin,
+      setAutoLogin: s.setAutoLogin,
+      sshKeysInput: s.sshKeysInput,
+      setSshKeysInput: s.setSshKeysInput,
+      enableSshServer: s.enableSshServer,
+      setEnableSshServer: s.setEnableSshServer,
+      localization: s.localization,
+      setLocalization: s.setLocalization,
+      switchRegion: s.switchRegion,
+      regionPrunedNotice: s.regionPrunedNotice,
+      dismissRegionPrunedNotice: s.dismissRegionPrunedNotice,
+      wifi: s.wifi,
+      setWifi: s.setWifi,
+      proxy: s.proxy,
+      setProxy: s.setProxy,
+      useMirrors: s.useMirrors,
+      setUseMirrors: s.setUseMirrors,
+      githubMirror: s.githubMirror,
+      setGithubMirror: s.setGithubMirror,
+      experience: s.experience,
+      setExperience: s.setExperience,
+      toggleGamingReadyExplicit: s.toggleGamingReadyExplicit,
+      pendingRecipeDotfilesRepo: s.pendingRecipeDotfilesRepo,
+      allowPendingRecipeDotfiles: s.allowPendingRecipeDotfiles,
+      setAllowPendingRecipeDotfiles: s.setAllowPendingRecipeDotfiles,
+      software: s.software,
+      softwareTouched: s.softwareTouched,
+      preservedAppsNotice: s.preservedAppsNotice,
+      dismissPreservedAppsNotice: s.dismissPreservedAppsNotice,
+      togglePreset: s.togglePreset,
+      toggleCuratedApp: s.toggleCuratedApp,
+      toggleFlatpakApp: s.toggleFlatpakApp,
+      clearAllSelectedApps: s.clearAllSelectedApps,
+      output: s.output,
+      setOutput: s.setOutput,
+      targetPcScope: s.targetPcScope,
+      setTargetPcScope: s.setTargetPcScope,
+      outputPaths: s.outputPaths,
+      setOutputPath: s.setOutputPath,
+      ventoyImagePath: s.ventoyImagePath,
+      setVentoyImagePath: s.setVentoyImagePath,
+      copyIsoToVentoy: s.copyIsoToVentoy,
+      setCopyIsoToVentoy: s.setCopyIsoToVentoy,
+      replaceVentoyTemplates: s.replaceVentoyTemplates,
+      setReplaceVentoyTemplates: s.setReplaceVentoyTemplates,
+      activeRecipeBanner: s.activeRecipeBanner,
+      dismissRecipeBanner: s.dismissRecipeBanner,
+      recipeToast: s.recipeToast,
+      setRecipeToast: s.setRecipeToast,
+      applyRecipe: s.applyRecipe,
+      exportCurrentRecipe: s.exportCurrentRecipe,
+      importRecipeFromInput: s.importRecipeFromInput,
+      resetSavedPreferences: s.resetSavedPreferences,
+      buildMaterializedIntent: s.buildMaterializedIntent,
+      buildPreviewIntent: s.buildPreviewIntent,
+      touchedFields: s.touchedFields,
+      markFieldTouched: s.markFieldTouched,
+      submitAttempted: s.submitAttempted,
+      markSubmitAttempted: s.markSubmitAttempted,
+      backendErrors: s.backendErrors,
+    })),
+  );
 
   const autoLogin =
     intent.safetyMode === "full_wipe_unattended" &&
@@ -210,6 +403,13 @@ export function useIntentConfig() {
     [intent.sshKeysInput],
   );
 
+  const currentDistroIsoBytes = useMemo(() => {
+    const d =
+      catalog?.distros.find((item) => item.id === intent.distroId) ??
+      catalog?.distros[0];
+    return isoInspection?.total_file_bytes ?? d?.iso.size_bytes ?? null;
+  }, [catalog, intent.distroId, isoInspection?.total_file_bytes]);
+
   const readiness: WorkbenchReadinessSummary = useMemo(() => {
     const v = t.step2.validation;
     const rm = t.flashExtras.readinessMsgs;
@@ -232,6 +432,7 @@ export function useIntentConfig() {
         togoSpeedOverrideByDisk,
         isoInspection,
         togoInspection,
+        expectedIsoBytes: currentDistroIsoBytes,
         skipLocalChecksum,
         copyIsoToVentoy: intent.copyIsoToVentoy,
         sshAuthorizedKeys: parsedSshKeys,
@@ -258,6 +459,7 @@ export function useIntentConfig() {
         passwordPending: rm.passwordPending,
         passwordConfirmPending: rm.passwordConfirmPending,
         usbTargetMissing: rm.usbTargetMissing,
+        usbDiskTooSmall: rm.usbDiskTooSmall,
         outputPathMissing: rm.outputPathMissing,
         localIsoMissing: rm.localIsoMissing,
         localIsoLayoutInvalid: rm.localIsoLayoutInvalid,
@@ -313,6 +515,7 @@ export function useIntentConfig() {
     isTauri,
     isoInspection,
     togoInspection,
+    currentDistroIsoBytes,
     outputPath,
     parsedSshKeys,
     skipLocalChecksum,
@@ -454,7 +657,51 @@ export function useIntentConfig() {
 
 export function useDiagnostics() {
   const isBusy = useIsBusy();
-  const hw = useHardwareStore();
+  const hw = useHardwareStore(
+    useShallow((s) => ({
+      mirrors: s.mirrors,
+      speedtest: s.speedtest,
+      speedtesting: s.speedtesting,
+      speedtestError: s.speedtestError,
+      includeFixedUsb: s.includeFixedUsb,
+      usbDisks: s.usbDisks,
+      usbBenchmarks: s.usbBenchmarks,
+      togoSpeedOverrideByDisk: s.togoSpeedOverrideByDisk,
+      setToGoSpeedOverride: s.setToGoSpeedOverride,
+      benchmarkingDiskId: s.benchmarkingDiskId,
+      benchmarkError: s.benchmarkError,
+      isoCache: s.isoCache,
+      refreshIsoCache: s.refreshIsoCache,
+      offlineCache: s.offlineCache,
+      clearingOfflineCache: s.clearingOfflineCache,
+      refreshOfflineCache: s.refreshOfflineCache,
+      ventoyTargets: s.ventoyTargets,
+      ventoyRecipes: s.ventoyRecipes,
+      loadingVentoyRecipes: s.loadingVentoyRecipes,
+      refreshVentoyRecipes: s.refreshVentoyRecipes,
+      isoInspection: s.isoInspection,
+      setIsoInspection: s.setIsoInspection,
+      inspectingIso: s.inspectingIso,
+      isoInspectError: s.isoInspectError,
+      invalidateIsoInspection: s.invalidateIsoInspection,
+      togoInspection: s.togoInspection,
+      inspectingToGo: s.inspectingToGo,
+      togoInspectError: s.togoInspectError,
+      invalidateToGoInspection: s.invalidateToGoInspection,
+      skipLocalChecksum: s.skipLocalChecksum,
+      knownFlatpaks: s.knownFlatpaks,
+      registerFlatpakCards: s.registerFlatpakCards,
+      flathubQuery: s.flathubQuery,
+      setFlathubQuery: s.setFlathubQuery,
+      flathubCategory: s.flathubCategory,
+      setFlathubCategory: s.setFlathubCategory,
+      flathubResults: s.flathubResults,
+      flathubSearching: s.flathubSearching,
+      wifiImporting: s.wifiImporting,
+      wifiNote: s.wifiNote,
+      setWifiNote: s.setWifiNote,
+    })),
+  );
 
   const triggerSpeedtest = useCallback(async () => {
     if (isBusy) return;
@@ -654,8 +901,22 @@ export function useDiagnostics() {
 
 export function useBuildPipeline() {
   const isBusy = useIsBusy();
-  const b = useBuildStore();
-  const { readiness, outputPath } = useIntentConfig();
+  const b = useBuildStore(
+    useShallow((s) => ({
+      building: s.building,
+      cancellingBuild: s.cancellingBuild,
+      restoringUsb: s.restoringUsb,
+      pipelineEvents: s.pipelineEvents,
+      maxProgressPct: s.maxProgressPct,
+      buildError: s.buildError,
+      buildResult: s.buildResult,
+      restoreUsbError: s.restoreUsbError,
+      restoreUsbResult: s.restoreUsbResult,
+      clearBuildFeedback: s.clearBuildFeedback,
+      clearRestoreUsbStatus: s.clearRestoreUsbStatus,
+      cancelActiveBuild: s.cancelActiveBuild,
+    })),
+  );
 
   const restoreSelectedUsb = useCallback(
     async (label?: string, overrideDiskId?: string): Promise<boolean> => {
@@ -685,6 +946,7 @@ export function useBuildPipeline() {
     if (isBusy) return;
     const intentState = useIntentStore.getState();
     intentState.markSubmitAttempted();
+    const { readiness, outputPath } = evaluateCurrentReadinessSnapshot();
     if (!readiness.canBuild) {
       const firstIssue = readiness.issues[0];
       if (firstIssue) {
@@ -755,7 +1017,7 @@ export function useBuildPipeline() {
         useBuildStore.setState({ buildError: msg });
       }
     }
-  }, [isBusy, outputPath, readiness.canBuild, readiness.issues]);
+  }, [isBusy]);
 
   return {
     building: b.building,
@@ -932,6 +1194,15 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         })
         .catch(() => {});
 
+      if (typeof gflApi.checkAppUpdate === "function") {
+        void gflApi
+          .checkAppUpdate(useIntentStore.getState().proxy)
+          .then((upd) => {
+            if (active && upd) useEnvStore.getState().setAvailableUpdate(upd);
+          })
+          .catch(() => {});
+      }
+
       void useHardwareStore
         .getState()
         .refreshUsbDisks(false)
@@ -1032,11 +1303,10 @@ export function WizardProvider({ children }: { children: ReactNode }) {
         const catRes = await gflApi.getCatalog(
           useIntentStore.getState().githubMirror,
         );
-        const enriched = enrichBundledCatalog(catRes.catalog);
         if (active) {
-          useEnvStore.getState().setCatalog(enriched, catRes.source);
+          useEnvStore.getState().setCatalog(catRes.catalog, catRes.source);
         }
-        activeCatalog = enriched;
+        activeCatalog = catRes.catalog;
       } catch {
         activeCatalog = BUNDLED_CATALOG;
       }

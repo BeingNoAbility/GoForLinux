@@ -19,6 +19,7 @@ import {
   useIntentConfig,
 } from "../../state/wizardStore";
 import { RecipeModal } from "../RecipeModal";
+import { AppUpdateBanner } from "../shared/AppUpdateBanner";
 import { ToolsModal } from "../ToolsModal";
 import { Button } from "../ui/Button";
 import { announceStatus } from "../ui/LiveRegion";
@@ -338,13 +339,15 @@ export function GuidedShell() {
 
             <button
               type="button"
+              data-testid="guided-import-recipe-btn"
               disabled={isBusy}
               onClick={() => setRecipeModalOpen(true)}
               title={t.recipes.button}
               aria-label={t.recipes.button}
-              className="gfl-touch-target h-8 w-8 rounded-lg bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-border-subtle inline-flex items-center justify-center text-fg-secondary hover:text-fg-primary transition cursor-pointer"
+              className="gfl-touch-target h-8 px-2.5 rounded-lg bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-border-subtle inline-flex items-center gap-1.5 text-xs font-medium text-fg-secondary hover:text-fg-primary transition cursor-pointer"
             >
-              <Share2 className="w-3.5 h-3.5" />
+              <Share2 className="w-3.5 h-3.5 text-accent-fg shrink-0" />
+              <span className="hidden md:inline">{t.recipes.button}</span>
             </button>
           </div>
         </div>
@@ -379,6 +382,8 @@ export function GuidedShell() {
           })}
         </nav>
       </header>
+
+      <AppUpdateBanner />
 
       {/* Imported Shared Recipe Banner */}
       {activeRecipeBanner && (

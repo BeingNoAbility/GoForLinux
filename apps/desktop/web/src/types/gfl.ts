@@ -554,3 +554,25 @@ export type PipelineEvent =
       eta_secs?: number | null;
     }
   | { phase: "completed"; result: BuildResult };
+
+export interface DiagnosticLogInfo {
+  app_version: string;
+  host_os: string;
+  host_arch: string;
+  log_path: string;
+  log_tail: string;
+}
+
+export interface DiagnosticBundleResult {
+  dest_path: string;
+  bytes_written: number;
+  log_path: string;
+}
+
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  release_url: string;
+  published_at: string | null;
+  prerelease: boolean;
+}

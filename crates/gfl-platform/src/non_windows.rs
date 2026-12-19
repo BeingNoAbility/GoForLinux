@@ -15,12 +15,14 @@ use crate::GpuVendor;
 use crate::is_valid_linux_whole_disk_kname;
 #[cfg(any(target_os = "macos", test))]
 use crate::macos_disks::parse_plist_xml;
+use crate::mapping::{
+    PreflightSignals, evaluate_preflight_advisories_from_signals, windows_locale_to_posix,
+};
 #[cfg(any(not(target_os = "macos"), test))]
 use crate::mapping::{
     classify_gpu_device, classify_wifi_device, compute_largest_unallocated_extent,
     infer_oem_boot_hotkey,
 };
-use crate::mapping::{evaluate_preflight_advisories_full, windows_locale_to_posix};
 use crate::{
     DetectedGpu, FirmwareMode, HostDefaults, HostInfoService, HostPreflightReport, PlatformError,
 };
@@ -934,18 +936,18 @@ impl HostInfoService for UnixHostInfoService {
             });
             let gpus = detect_macos_gpus();
             let wifi_adapters = Vec::new();
-            let advisories = evaluate_preflight_advisories_full(
+            let advisories = evaluate_preflight_advisories_from_signals(&PreflightSignals {
                 firmware,
                 secure_boot,
-                &gpus,
-                false,
-                None,
-                None,
-                &wifi_adapters,
-                None,
+                gpus: &gpus,
+                intel_rst_vmd_active: false,
+                fast_startup_enabled: None,
+                bitlocker_active: None,
+                wifi_adapters: &wifi_adapters,
+                max_internal_unallocated_bytes: None,
                 total_ram_bytes,
-                is_apple_silicon,
-            );
+                is_apple_silicon_mac: is_apple_silicon,
+            });
             HostPreflightReport {
                 firmware,
                 secure_boot,
@@ -977,18 +979,18 @@ impl HostInfoService for UnixHostInfoService {
                 .ok()
                 .and_then(|s| parse_proc_meminfo_total_bytes(&s));
             let max_internal_unallocated_bytes = scan_linux_max_internal_unallocated_at(sys_root);
-            let advisories = evaluate_preflight_advisories_full(
+            let advisories = evaluate_preflight_advisories_from_signals(&PreflightSignals {
                 firmware,
                 secure_boot,
-                &gpus,
+                gpus: &gpus,
                 intel_rst_vmd_active,
-                None,
-                None,
-                &wifi_adapters,
+                fast_startup_enabled: None,
+                bitlocker_active: None,
+                wifi_adapters: &wifi_adapters,
                 max_internal_unallocated_bytes,
                 total_ram_bytes,
-                false,
-            );
+                is_apple_silicon_mac: false,
+            });
             HostPreflightReport {
                 firmware,
                 secure_boot,
@@ -1245,18 +1247,18 @@ mod tests {
         assert_eq!(unalloc, expected_gap);
 
         // Verify LowSystemRam + UnsupportedWifiChipset + IntelRstVmdActive advisories wire together
-        let advs = evaluate_preflight_advisories_full(
-            FirmwareMode::Uefi,
-            Some(true),
-            &gpus,
-            true,
-            None,
-            None,
-            &wifi,
-            Some(unalloc),
-            Some(2 * 1024 * 1024 * 1024),
-            false,
-        );
+        let advs = evaluate_preflight_advisories_from_signals(&PreflightSignals {
+            firmware: FirmwareMode::Uefi,
+            secure_boot: Some(true),
+            gpus: &gpus,
+            intel_rst_vmd_active: true,
+            fast_startup_enabled: None,
+            bitlocker_active: None,
+            wifi_adapters: &wifi,
+            max_internal_unallocated_bytes: Some(unalloc),
+            total_ram_bytes: Some(2 * 1024 * 1024 * 1024),
+            is_apple_silicon_mac: false,
+        });
         assert!(
             advs.iter()
                 .any(|a| a.code == AdvisoryCode::IntelRstVmdActive)

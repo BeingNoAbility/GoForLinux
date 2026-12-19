@@ -159,29 +159,58 @@ pub fn dual_partitions(
     ])
 }
 
-fn header(
-    current: u64,
-    backup: u64,
-    first_usable: u64,
-    last_usable: u64,
-    disk_guid: &[u8; 16],
-    entries_lba: u64,
-    entries_crc: u32,
-) -> [u8; 512] {
+/// Parameters for constructing a CRC-32-signed 512-byte GPT header sector.
+pub(crate) struct GptHeaderSpec<'a> {
+    pub template: Option<&'a [u8; 512]>,
+    pub hdr_size: usize,
+    pub current_lba: u64,
+    pub alternate_lba: u64,
+    pub first_usable_lba: u64,
+    pub last_usable_lba: u64,
+    pub disk_guid: &'a [u8; 16],
+    pub entries_lba: u64,
+    pub entries_crc: u32,
+}
+
+pub(crate) fn encode_gpt_entry(
+    slot: &mut [u8],
+    type_guid: &[u8; 16],
+    unique_guid: &[u8; 16],
+    first_lba: u64,
+    last_lba: u64,
+    name: &str,
+) {
+    slot.fill(0);
+    slot[0..16].copy_from_slice(type_guid);
+    slot[16..32].copy_from_slice(unique_guid);
+    slot[32..40].copy_from_slice(&first_lba.to_le_bytes());
+    slot[40..48].copy_from_slice(&last_lba.to_le_bytes());
+    for (j, u) in name.encode_utf16().take(36).enumerate() {
+        slot[56 + j * 2..58 + j * 2].copy_from_slice(&u.to_le_bytes());
+    }
+}
+
+pub(crate) fn build_gpt_header_sector(spec: &GptHeaderSpec<'_>) -> [u8; 512] {
+    let hdr_size = spec.hdr_size.clamp(92, 512);
     let mut h = [0u8; 512];
+    if let Some(tpl) = spec.template {
+        h[..hdr_size].copy_from_slice(&tpl[..hdr_size]);
+    }
     h[0..8].copy_from_slice(b"EFI PART");
     h[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
-    h[12..16].copy_from_slice(&92u32.to_le_bytes());
-    h[24..32].copy_from_slice(&current.to_le_bytes());
-    h[32..40].copy_from_slice(&backup.to_le_bytes());
-    h[40..48].copy_from_slice(&first_usable.to_le_bytes());
-    h[48..56].copy_from_slice(&last_usable.to_le_bytes());
-    h[56..72].copy_from_slice(disk_guid);
-    h[72..80].copy_from_slice(&entries_lba.to_le_bytes());
+    h[12..16].copy_from_slice(&(hdr_size as u32).to_le_bytes());
+    h[16..20].fill(0);
+    h[20..24].fill(0);
+    h[24..32].copy_from_slice(&spec.current_lba.to_le_bytes());
+    h[32..40].copy_from_slice(&spec.alternate_lba.to_le_bytes());
+    h[40..48].copy_from_slice(&spec.first_usable_lba.to_le_bytes());
+    h[48..56].copy_from_slice(&spec.last_usable_lba.to_le_bytes());
+    h[56..72].copy_from_slice(spec.disk_guid);
+    h[72..80].copy_from_slice(&spec.entries_lba.to_le_bytes());
     h[80..84].copy_from_slice(&ENTRIES.to_le_bytes());
     h[84..88].copy_from_slice(&ENTRY_SIZE.to_le_bytes());
-    h[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-    let crc = crc32fast::hash(&h[0..92]);
+    h[88..92].copy_from_slice(&spec.entries_crc.to_le_bytes());
+    let crc = crc32fast::hash(&h[..hdr_size]);
     h[16..20].copy_from_slice(&crc.to_le_bytes());
     h
 }
@@ -255,35 +284,41 @@ pub fn write_gpt<W: Write + Seek>(
     let mut entries = vec![0u8; (ENTRIES * ENTRY_SIZE) as usize];
     for (i, p) in parts.iter().enumerate() {
         let e = &mut entries[i * ENTRY_SIZE as usize..(i + 1) * ENTRY_SIZE as usize];
-        e[0..16].copy_from_slice(&parsed_guids[i]);
-        e[16..32].copy_from_slice(&derived_guid(&format!("{seed}:part:{i}")));
-        e[32..40].copy_from_slice(&p.first_lba.to_le_bytes());
-        e[40..48].copy_from_slice(&p.last_lba.to_le_bytes());
-        for (j, u) in p.name.encode_utf16().take(36).enumerate() {
-            e[56 + j * 2..58 + j * 2].copy_from_slice(&u.to_le_bytes());
-        }
+        let unique = derived_guid(&format!("{seed}:part:{i}"));
+        encode_gpt_entry(
+            e,
+            &parsed_guids[i],
+            &unique,
+            p.first_lba,
+            p.last_lba,
+            &p.name,
+        );
     }
     let entries_crc = crc32fast::hash(&entries);
     let disk_guid = derived_guid(&format!("{seed}:disk"));
     let last = total_lbas - 1;
-    let primary = header(
-        1,
-        last,
-        first_usable,
-        last_usable,
-        &disk_guid,
-        2,
+    let primary = build_gpt_header_sector(&GptHeaderSpec {
+        template: None,
+        hdr_size: 92,
+        current_lba: 1,
+        alternate_lba: last,
+        first_usable_lba: first_usable,
+        last_usable_lba: last_usable,
+        disk_guid: &disk_guid,
+        entries_lba: 2,
         entries_crc,
-    );
-    let backup = header(
-        last,
-        1,
-        first_usable,
-        last_usable,
-        &disk_guid,
-        last - ENTRY_LBAS,
+    });
+    let backup = build_gpt_header_sector(&GptHeaderSpec {
+        template: None,
+        hdr_size: 92,
+        current_lba: last,
+        alternate_lba: 1,
+        first_usable_lba: first_usable,
+        last_usable_lba: last_usable,
+        disk_guid: &disk_guid,
+        entries_lba: last - ENTRY_LBAS,
         entries_crc,
-    );
+    });
 
     dev.seek(SeekFrom::Start(0))?;
     dev.write_all(&mbr)?;

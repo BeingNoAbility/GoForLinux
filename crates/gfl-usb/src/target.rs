@@ -238,6 +238,25 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
 
     fn flush_window(&mut self) -> io::Result<()> {
         if self.win_dirty && self.win_len > 0 {
+            let rem_in_blk = self.win_len % self.sector_align;
+            if rem_in_blk != 0 {
+                let tail_block_off = self.win_start + (self.win_len - rem_in_blk) as u64;
+                let tail_blk_len = self.block_io_len(tail_block_off);
+                if rem_in_blk < tail_blk_len {
+                    let mut tail_buf = vec![0u8; tail_blk_len];
+                    read_aligned_into(
+                        &mut self.inner,
+                        tail_block_off,
+                        &mut tail_buf,
+                        crate::gpt::LBA as usize,
+                        true,
+                    )?;
+                    let missing = tail_blk_len - rem_in_blk;
+                    self.buf[self.win_len..self.win_len + missing]
+                        .copy_from_slice(&tail_buf[rem_in_blk..tail_blk_len]);
+                    self.win_len += missing;
+                }
+            }
             write_aligned_all(
                 &mut self.inner,
                 self.win_start,
@@ -413,8 +432,10 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
                 continue;
             }
 
-            // Case B: `pos` extends the exact end of a dirty window (`pos == win_start + win_len`,
-            // which is guaranteed to be `sector_align`-aligned!).
+            // Case B: `pos` extends the exact end of a dirty window (`pos == win_start + win_len`).
+            // Defer any partial-tail read-modify-write until `flush_window()` so sequential streams
+            // (even starting at unaligned offsets with small `io::copy` chunks) coalesce into full
+            // 1 MiB bursts with zero intermediate disk reads.
             if self.win_dirty
                 && self.win_len > 0
                 && self.pos == self.win_start + self.win_len as u64
@@ -422,44 +443,23 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
             {
                 // If caller handed us a huge (>= 1 MiB) buffer at an aligned boundary,
                 // flush the dirty prefix and let Case C stream directly without copying.
-                if rem.len() >= self.buf.len() {
+                if self.win_len.is_multiple_of(self.sector_align) && rem.len() >= self.buf.len() {
                     self.flush_window()?;
                     self.win_len = 0;
                     continue;
                 }
 
                 let space = self.buf.len() - self.win_len;
-                if rem.len() >= self.sector_align {
-                    // Full sectors overwrite 100% of their bytes: zero read needed!
-                    let full = (rem.len() / self.sector_align) * self.sector_align;
-                    let take = full.min(space);
-                    self.buf[self.win_len..self.win_len + take].copy_from_slice(&rem[..take]);
-                    self.win_len += take;
-                    self.pos += take as u64;
-                    rem = &rem[take..];
-                    if self.win_len == self.buf.len() {
-                        self.flush_window()?;
-                        self.win_len = 0;
-                    }
-                    continue;
-                } else if self.win_len.is_multiple_of(self.sector_align) {
-                    // Trailing `< sector_align` tail: read the aligned block (or 512B-aligned
-                    // end-of-disk tail block) once to preserve untouched tail bytes, then patch.
-                    let blk_len = self.block_io_len(self.pos);
-                    read_aligned_into(
-                        &mut self.inner,
-                        self.pos,
-                        &mut self.buf[self.win_len..self.win_len + blk_len],
-                        crate::gpt::LBA as usize,
-                        true,
-                    )?;
-                    let n = rem.len().min(blk_len);
-                    self.buf[self.win_len..self.win_len + n].copy_from_slice(&rem[..n]);
-                    self.win_len += blk_len;
-                    self.pos += n as u64;
-                    rem = &rem[n..];
-                    continue;
+                let take = rem.len().min(space);
+                self.buf[self.win_len..self.win_len + take].copy_from_slice(&rem[..take]);
+                self.win_len += take;
+                self.pos += take as u64;
+                rem = &rem[take..];
+                if self.win_len == self.buf.len() {
+                    self.flush_window()?;
+                    self.win_len = 0;
                 }
+                continue;
             }
 
             // Case C: Starting a new write position (window empty, full, clean, or non-contiguous seek).
@@ -480,10 +480,10 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
                 continue;
             }
 
-            if in_block == 0 && rem.len() >= self.sector_align {
-                // Start coalescing full sectors in our 1 MiB window with zero disk reads.
-                let full = (rem.len() / self.sector_align) * self.sector_align;
-                let take = full.min(self.buf.len());
+            if in_block == 0 {
+                // Start coalescing in our 1 MiB window with zero disk reads (if flushed before a
+                // full sector completes, `flush_window()` merges the single untouched tail block).
+                let take = rem.len().min(self.buf.len());
                 self.win_start = self.pos;
                 self.buf[..take].copy_from_slice(&rem[..take]);
                 self.win_len = take;
@@ -918,5 +918,48 @@ mod tests {
             .expect("Backup GPT must sit at physical last 512B LBA and verify cleanly");
         assert_eq!(verified.len(), 1);
         assert_eq!(verified[0].name, "GOFORLINUX");
+    }
+
+    #[test]
+    fn sequential_unaligned_small_chunks_coalesce_without_per_chunk_rmw_reads() {
+        // Regression ratchet for the 4 KiB RMW storm discovered on real Windows 10 + 4K USB drives:
+        // writing 8 KiB sequential chunks starting at a half-page offset (0x800) must read at most
+        // the single leading and single trailing partial 4K blocks — never 1 read per 8 KiB chunk!
+        let mut raw = StrictAlignedStorage::new(8 * 1024 * 1024, 4096);
+        raw.data.fill(0xAA);
+        let mut dev = AlignedSectorDevice::new(raw, 8 * 1024 * 1024, 4096).unwrap();
+
+        let start = 0x10_0800u64; // 2048 bytes into a 4096-byte sector
+        dev.seek(SeekFrom::Start(start)).unwrap();
+        let chunk = vec![0x55u8; 8192];
+        let total_chunks = 512usize; // 4 MiB total
+        for _ in 0..total_chunks {
+            dev.write_all(&chunk).unwrap();
+        }
+        // Also append an unaligned 333-byte tail to verify trailing RMW preservation on flush.
+        let tail = vec![0x77u8; 333];
+        dev.write_all(&tail).unwrap();
+        let raw = dev.into_inner().unwrap();
+
+        assert!(
+            raw.reads <= 2,
+            "expected <= 2 partial-sector RMW reads for sequential stream, got {} reads",
+            raw.reads
+        );
+        assert!(
+            raw.writes <= 6,
+            "expected ~4-5 coalesced 1 MiB writes for 4 MiB stream, got {} writes",
+            raw.writes
+        );
+
+        let end = start as usize + total_chunks * 8192 + tail.len();
+        assert!(raw.data[..start as usize].iter().all(|&b| b == 0xAA));
+        assert!(
+            raw.data[start as usize..end - tail.len()]
+                .iter()
+                .all(|&b| b == 0x55)
+        );
+        assert!(raw.data[end - tail.len()..end].iter().all(|&b| b == 0x77));
+        assert!(raw.data[end..].iter().all(|&b| b == 0xAA));
     }
 }

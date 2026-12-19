@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use gfl_adapter::{generate_payload, generate_payload_with_pinned_hashes};
 use gfl_engine::default_cache_root;
-use gfl_engine::download::download_distro_iso;
+use gfl_engine::download::{CatalogDownloadRequest, download_distro_iso};
 use gfl_engine::usb::copy_file_cancellable;
 use gfl_engine::ventoy::{delete_ventoy_recipe, export_ventoy_bundle_full, list_ventoy_recipes};
 use gfl_mirror::build_client;
@@ -30,20 +30,35 @@ pub fn cmd_export_vm(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct ExportVentoyCliArgs<'a> {
+    pub intent_path: PathBuf,
+    pub out: PathBuf,
+    pub image_path: Option<String>,
+    pub copy_iso: bool,
+    pub iso: Option<PathBuf>,
+    pub replace_templates: bool,
+    pub bundle_packages: bool,
+    pub offline_cache_dir: Option<PathBuf>,
+    pub use_mirrors: bool,
+    pub github_mirror: Option<&'a str>,
+}
+
 pub async fn cmd_export_ventoy(
     cat: &RemoteCatalog,
-    intent_path: PathBuf,
-    out: PathBuf,
-    image_path: Option<String>,
-    copy_iso: bool,
-    iso: Option<PathBuf>,
-    replace_templates: bool,
-    bundle_packages: bool,
-    offline_cache_dir: Option<PathBuf>,
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
+    args: ExportVentoyCliArgs<'_>,
 ) -> Result<(), CliError> {
+    let ExportVentoyCliArgs {
+        intent_path,
+        out,
+        image_path,
+        copy_iso,
+        iso,
+        replace_templates,
+        bundle_packages,
+        offline_cache_dir,
+        use_mirrors,
+        github_mirror,
+    } = args;
     let mut intent = load_intent(&intent_path)?;
     if !use_mirrors {
         intent.mirrors.use_mirrors = false;
@@ -61,15 +76,17 @@ pub async fn cmd_export_ventoy(
                 let client = build_client();
                 let (dl_path, _sha) = download_distro_iso(
                     &client,
-                    cat,
-                    &spec.id,
-                    &cache_dest,
-                    intent.localization.region_profile,
-                    &intent.localization.timezone,
-                    &intent.mirrors.iso,
-                    intent.mirrors.use_mirrors,
-                    effective_gm,
-                    None,
+                    &CatalogDownloadRequest {
+                        cat,
+                        distro_id: &spec.id,
+                        out: &cache_dest,
+                        region: intent.localization.region_profile,
+                        timezone: &intent.localization.timezone,
+                        preferred_mirrors: &intent.mirrors.iso,
+                        use_mirrors: intent.mirrors.use_mirrors,
+                        github_mirror: effective_gm,
+                        cancel: None,
+                    },
                     make_cli_download_logger(),
                 )
                 .await?;

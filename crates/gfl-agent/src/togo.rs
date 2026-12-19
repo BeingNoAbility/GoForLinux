@@ -631,6 +631,7 @@ impl SeedMountGuard {
         Self { path, active: true }
     }
 
+    #[cfg(unix)]
     fn disarm(&mut self) {
         self.active = false;
     }

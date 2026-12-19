@@ -33,29 +33,50 @@ pub fn cmd_hash_password(password: Option<String>) -> Result<(), CliError> {
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn cmd_init_intent(
-    cat: &RemoteCatalog,
-    recipe: Option<String>,
-    distro: Option<String>,
-    user: String,
-    display_name: Option<String>,
-    hostname: Option<String>,
-    password: Option<String>,
-    ssh_keys: Vec<PathBuf>,
-    enable_ssh_server: bool,
-    dev_toolchain: bool,
-    container_runtime: Option<ContainerRuntime>,
-    dotfiles_repo: Option<String>,
-    allow_recipe_dotfiles: bool,
-    region: Option<RegionProfile>,
-    locale: Option<String>,
-    timezone: Option<String>,
-    keyboard: Option<String>,
-    use_mirrors: bool,
-    github_mirror: Option<String>,
-    out: PathBuf,
-) -> Result<(), CliError> {
+pub struct InitIntentCliArgs {
+    pub recipe: Option<String>,
+    pub distro: Option<String>,
+    pub user: String,
+    pub display_name: Option<String>,
+    pub hostname: Option<String>,
+    pub password: Option<String>,
+    pub ssh_keys: Vec<PathBuf>,
+    pub enable_ssh_server: bool,
+    pub dev_toolchain: bool,
+    pub container_runtime: Option<ContainerRuntime>,
+    pub dotfiles_repo: Option<String>,
+    pub allow_recipe_dotfiles: bool,
+    pub region: Option<RegionProfile>,
+    pub locale: Option<String>,
+    pub timezone: Option<String>,
+    pub keyboard: Option<String>,
+    pub use_mirrors: bool,
+    pub github_mirror: Option<String>,
+    pub out: PathBuf,
+}
+
+pub fn cmd_init_intent(cat: &RemoteCatalog, args: InitIntentCliArgs) -> Result<(), CliError> {
+    let InitIntentCliArgs {
+        recipe,
+        distro,
+        user,
+        display_name,
+        hostname,
+        password,
+        ssh_keys,
+        enable_ssh_server,
+        dev_toolchain,
+        container_runtime,
+        dotfiles_repo,
+        allow_recipe_dotfiles,
+        region,
+        locale,
+        timezone,
+        keyboard,
+        use_mirrors,
+        github_mirror,
+        out,
+    } = args;
     let plain = match password {
         Some(p) => p,
         None => {

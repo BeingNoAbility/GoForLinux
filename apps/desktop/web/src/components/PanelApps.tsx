@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BadgeCheck,
   Boxes,
@@ -13,56 +13,21 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import type { UnifiedAppCategory } from "../data/presetFlatpakSeeds";
 import {
-  CURATED_NATIVE_META,
-  PRESET_FLATPAK_SEEDS,
-  deriveMonogram,
-  localizeFlatpakCard,
-  mapCuratedCategoryToUnified,
-  mapFlathubCategoryToUnified,
-  resolveSeedText,
-  type UnifiedAppCategory,
-} from "../data/presetFlatpakSeeds";
+  UNIFIED_APP_CATEGORIES,
+  useUnifiedAppCatalog,
+} from "../hooks/useUnifiedAppCatalog";
 import { pickI18n } from "../i18n";
-import {
-  isRegionAllowed,
-  resolveAppInstallBadge,
-  type AppInstallBadgeKind,
-} from "../lib/softwareModel";
 import {
   useDiagnostics,
   useEnvironment,
   useIntentConfig,
 } from "../state/wizardStore";
-import type { FlathubAppCard } from "../types/gfl";
 import { Button } from "./ui/Button";
 import { TextInput } from "./ui/Field";
 import { announceStatus } from "./ui/LiveRegion";
 import { Tabs } from "./ui/Tabs";
-
-interface UnifiedCatalogEntry {
-  key: string;
-  kind: "curated" | "flatpak";
-  id: string;
-  name: string;
-  summary: string;
-  category: Exclude<UnifiedAppCategory, "all">;
-  iconUrl: string | null;
-  monogram: string;
-  verified: boolean;
-  selected: boolean;
-  badgeKind: AppInstallBadgeKind;
-  cardRef?: FlathubAppCard;
-}
-
-const CATEGORY_ORDER: UnifiedAppCategory[] = [
-  "all",
-  "browser",
-  "social_office",
-  "media",
-  "gaming",
-  "dev_creator",
-];
 
 export function AppIconBadge({
   iconUrl,
@@ -111,11 +76,9 @@ export function AppIconBadge({
 }
 
 export function PanelApps() {
-  const { uiLang, t, catalog } = useEnvironment();
+  const { uiLang, t } = useEnvironment();
   const {
     isBusy,
-    distroId,
-    localization,
     experience,
     toggleGamingReadyExplicit,
     software,
@@ -129,12 +92,10 @@ export function PanelApps() {
     clearAllSelectedApps,
   } = useIntentConfig();
   const {
-    knownFlatpaks,
     flathubQuery,
     setFlathubQuery,
     flathubCategory,
     setFlathubCategory,
-    flathubResults,
     flathubSearching,
   } = useDiagnostics();
 
@@ -142,184 +103,11 @@ export function PanelApps() {
   // Hide DEB/RPM/Flatpak format noise by default for novices; power users can toggle it on.
   const [showPkgFormats, setShowPkgFormats] = useState(false);
 
-  const region = localization.region_profile;
-  const currentDistro = useMemo(
-    () =>
-      catalog?.distros.find((d) => d.id === distroId) ?? catalog?.distros[0],
-    [catalog, distroId],
-  );
-
-  const visiblePresets = useMemo(
-    () =>
-      (catalog?.curated_presets ?? []).filter((p) =>
-        isRegionAllowed(p.regions, region),
-      ),
-    [catalog, region],
-  );
-
-  const curatedApps = useMemo(
-    () =>
-      (catalog?.curated_apps ?? []).filter((a) =>
-        isRegionAllowed(a.regions, region),
-      ),
-    [catalog, region],
-  );
-
-  const getMemberLabel = (kind: "curated" | "flatpak", id: string): string => {
-    if (kind === "curated") {
-      const meta = CURATED_NATIVE_META[id];
-      if (meta) return resolveSeedText(meta.shortName, uiLang);
-      return catalog?.curated_apps.find((a) => a.id === id)?.name ?? id;
-    }
-    const seed = PRESET_FLATPAK_SEEDS[id];
-    if (seed) return resolveSeedText(seed.shortName, uiLang, seed.name);
-    return knownFlatpaks[id]?.name ?? id;
-  };
-
-  // Build unified, deduplicated app catalog combining native packages, preset Flatpaks, and Flathub search results.
-  const unifiedEntries = useMemo<UnifiedCatalogEntry[]>(() => {
-    const q = flathubQuery.trim().toLowerCase();
-    const out: UnifiedCatalogEntry[] = [];
-    const seenFlatpaks = new Set<string>();
-
-    for (const app of curatedApps) {
-      const meta = CURATED_NATIVE_META[app.id];
-      const localizedName = meta
-        ? resolveSeedText(meta.shortName, uiLang, app.name)
-        : app.name;
-      const summary = pickI18n(app.description_i18n, uiLang, app.name);
-      const cat = mapCuratedCategoryToUnified(app.id, app.category);
-      const delegatedFlatpakId =
-        meta?.delegatedFlatpakId ??
-        (currentDistro &&
-        app.installers[currentDistro.family]?.kind === "flatpak"
-          ? (
-              app.installers[currentDistro.family] as {
-                kind: "flatpak";
-                app_id: string;
-              }
-            ).app_id
-          : app.immutable_installer?.kind === "flatpak"
-            ? app.immutable_installer.app_id
-            : undefined);
-      const delegatedIconUrl = delegatedFlatpakId
-        ? (knownFlatpaks[delegatedFlatpakId]?.icon_url ?? null)
-        : null;
-
-      if (
-        delegatedFlatpakId &&
-        !software.flatpak_ids.includes(delegatedFlatpakId)
-      ) {
-        seenFlatpaks.add(delegatedFlatpakId);
-      }
-
-      const matchesQuery =
-        !q ||
-        localizedName.toLowerCase().includes(q) ||
-        app.name.toLowerCase().includes(q) ||
-        app.id.toLowerCase().includes(q) ||
-        summary.toLowerCase().includes(q);
-      const matchesCat =
-        flathubCategory === "all" || flathubCategory === cat;
-
-      if (matchesQuery && matchesCat) {
-        out.push({
-          key: `curated:${app.id}`,
-          kind: "curated",
-          id: app.id,
-          name: localizedName,
-          summary,
-          category: cat,
-          iconUrl: delegatedIconUrl,
-          monogram: meta?.monogram ?? deriveMonogram(app.name, app.id),
-          verified: true,
-          selected: software.curated_ids.includes(app.id),
-          badgeKind: resolveAppInstallBadge(app, currentDistro),
-        });
-      }
-    }
-
-    const candidateFlatpaks: FlathubAppCard[] = [...flathubResults];
-
-    for (const seed of Object.values(PRESET_FLATPAK_SEEDS)) {
-      if (
-        seed.cnScoped &&
-        region !== "cn" &&
-        !software.flatpak_ids.includes(seed.app_id)
-      ) {
-        continue;
-      }
-      if (!candidateFlatpaks.some((c) => c.app_id === seed.app_id)) {
-        const hydrated = knownFlatpaks[seed.app_id];
-        candidateFlatpaks.push(
-          hydrated ?? {
-            app_id: seed.app_id,
-            name:
-              uiLang === "en"
-                ? seed.name
-                : resolveSeedText(seed.shortName, uiLang, seed.name),
-            summary: resolveSeedText(seed.summary, uiLang, seed.summary.en),
-            icon_url: null,
-            category: seed.flathubCategory,
-            developer: seed.developer,
-            verified: seed.verified,
-          },
-        );
-      }
-    }
-
-    for (const card of candidateFlatpaks) {
-      if (seenFlatpaks.has(card.app_id)) continue;
-      seenFlatpaks.add(card.app_id);
-
-      const localizedCard = localizeFlatpakCard(card, uiLang);
-      const seed = PRESET_FLATPAK_SEEDS[card.app_id];
-      const displayName = localizedCard.name;
-      const displaySummary = localizedCard.summary;
-      const cat = mapFlathubCategoryToUnified(card.app_id, card.category);
-      const matchesQuery =
-        !q ||
-        displayName.toLowerCase().includes(q) ||
-        card.name.toLowerCase().includes(q) ||
-        card.app_id.toLowerCase().includes(q) ||
-        displaySummary.toLowerCase().includes(q);
-      const matchesCat =
-        flathubCategory === "all" || flathubCategory === cat;
-
-      if (matchesQuery && matchesCat) {
-        out.push({
-          key: `flatpak:${card.app_id}`,
-          kind: "flatpak",
-          id: card.app_id,
-          name: displayName,
-          summary: displaySummary,
-          category: cat,
-          iconUrl:
-            localizedCard.icon_url ??
-            knownFlatpaks[card.app_id]?.icon_url ??
-            null,
-          monogram: seed?.monogram ?? deriveMonogram(displayName, card.app_id),
-          verified: card.verified,
-          selected: software.flatpak_ids.includes(card.app_id),
-          badgeKind: "flatpak",
-          cardRef: localizedCard,
-        });
-      }
-    }
-
-    return out;
-  }, [
-    curatedApps,
-    currentDistro,
-    flathubCategory,
-    flathubQuery,
-    flathubResults,
-    knownFlatpaks,
-    region,
-    software.curated_ids,
-    software.flatpak_ids,
-    uiLang,
-  ]);
+  const {
+    visiblePresets,
+    entries: unifiedEntries,
+    getAppLabel: getMemberLabel,
+  } = useUnifiedAppCatalog();
 
   useEffect(() => {
     if (!flathubQuery.trim()) return;
@@ -675,7 +463,7 @@ export function PanelApps() {
               onValueChange={(v) => setFlathubCategory(v as UnifiedAppCategory)}
               ariaLabel={t.bundleExtras.libraryTitle}
               listClassName="flex-nowrap whitespace-nowrap"
-              items={CATEGORY_ORDER.map((cat) => ({
+              items={UNIFIED_APP_CATEGORIES.map((cat) => ({
                 value: cat,
                 label: t.bundleExtras.categories[cat],
               }))}

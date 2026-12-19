@@ -83,7 +83,10 @@ jobs:
       - name: Lint shell & Python verification scripts
         run: |
           shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
-          python3 -m py_compile scripts/verify-upstream-contracts.py scripts/verify-fast-kvm.py scripts/verify-full-matrix-kvm.py
+          python3 -m py_compile scripts/verify-upstream-contracts.py scripts/verify-fast-kvm.py scripts/verify-full-matrix-kvm.py scripts/check-code-hygiene.py scripts/verify-windows-kvm.py
+
+      - name: Check production-only LOC & zero too_many_arguments hygiene gate
+        run: python3 scripts/check-code-hygiene.py
 
       - name: Clippy workspace (Linux all-targets & maintainer-tools)
         run: |
@@ -276,6 +279,9 @@ jobs:
       - name: Run Tauri v2 backend unit tests on macOS
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
+      - name: Run real Apple Silicon hdiutil virtual block-device write/restore integration test
+        run: cargo test --locked -p gfl-engine --test macos_hdiutil -- --ignored --nocapture
+
   desktop-windows-check:
     name: Tauri v2 Desktop & Win32 Engine (Windows MSVC)
     needs: [build-gfl-agent]
@@ -357,3 +363,9 @@ jobs:
 
       - name: Run Tauri v2 backend unit tests on Windows
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+      - name: Explicitly verify Win32 Named Pipe cancel stress & win_disks/win_host unit tests
+        run: |
+          cargo test --locked -p gfl-platform win_disks::tests -- --nocapture
+          cargo test --locked -p gfl-platform win_host::tests -- --nocapture
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml win_pipe::tests -- --nocapture

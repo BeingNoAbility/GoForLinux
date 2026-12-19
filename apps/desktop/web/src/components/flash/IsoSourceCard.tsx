@@ -45,6 +45,7 @@ export interface IsoSourceCardProps {
   invalidateToGoInspection: () => void;
   githubMirror: string | null;
   onConfigureGithubMirror: () => void;
+  hideGithubMirrorRow?: boolean;
   effectiveUsbLayout: UsbLayout;
   skipLocalChecksum: boolean;
   setSkipLocalChecksum: (v: boolean) => void;
@@ -75,6 +76,7 @@ export function IsoSourceCard({
   invalidateToGoInspection,
   githubMirror,
   onConfigureGithubMirror,
+  hideGithubMirrorRow = false,
   effectiveUsbLayout,
   skipLocalChecksum,
   setSkipLocalChecksum,
@@ -112,7 +114,7 @@ export function IsoSourceCard({
         </div>
       )}
 
-      {isToGo && (
+      {isToGo && !hideGithubMirrorRow && (
         <div className="rounded-lg bg-surface-well border border-border-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-1.5 min-w-0">
             <Rocket className="w-3.5 h-3.5 text-accent-fg shrink-0" />

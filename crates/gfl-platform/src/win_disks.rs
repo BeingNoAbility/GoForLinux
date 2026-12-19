@@ -18,7 +18,7 @@ use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_InLocalMachineContainer, DEVPROP_TYPE_BOOLEAN,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NOT_READY,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NOT_READY,
     ERROR_UNRECOGNIZED_VOLUME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
 };
@@ -26,21 +26,20 @@ use windows_sys::Win32::Storage::FileSystem::{
     BusTypeNvme, BusTypeSata, BusTypeScsi, BusTypeUsb, BusTypeVirtual, CreateFileW,
     FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetLogicalDrives,
-    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
-    OPEN_EXISTING, STORAGE_BUS_TYPE,
+    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW,
+    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, STORAGE_BUS_TYPE, SetVolumeMountPointW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    CREATE_DISK, DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX,
-    DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME,
-    FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION, GUID_DEVINTERFACE_DISK, IOCTL_DISK_CREATE_DISK,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO,
-    IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY,
-    PARTITION_INFORMATION_EX, PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR,
-    PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PARTITION_STYLE_RAW, PropertyStandardQuery,
-    STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
-    STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty, StorageDeviceProperty,
-    VOLUME_DISK_EXTENTS,
+    DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT,
+    FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION,
+    GUID_DEVINTERFACE_DISK, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_INFORMATION_GPT,
+    PARTITION_INFORMATION_MBR, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PARTITION_STYLE_RAW,
+    PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR,
+    STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty,
+    StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -794,19 +793,13 @@ fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Op
         (None, None) => format!("USB Drive #{num}"),
     };
     let serial = cstr_at(valid_buf, serial_off);
-    let model_hints_ssd = crate::model_hints_external_ssd(&model);
-    let is_ssd_like = if bus == StorageBus::Thunderbolt {
-        Some(true)
-    } else {
-        match query_incurs_seek_penalty(handle) {
-            Some(true) if !model_hints_ssd => Some(false),
-            Some(false) if !removable || model_hints_ssd || size_bytes >= 120_000_000_000 => {
-                Some(true)
-            }
-            _ if model_hints_ssd || !removable => Some(true),
-            _ => Some(false),
-        }
-    };
+    let is_ssd_like = classify_win_disk_is_ssd(
+        bus,
+        removable,
+        size_bytes,
+        &model,
+        query_incurs_seek_penalty(handle),
+    );
 
     Some(PhysicalDisk {
         disk_number: num,
@@ -904,6 +897,132 @@ fn find_mounted_volume(disk_number: u32, expected_label: &str) -> Option<PathBuf
         .find(|(_, lbl)| lbl.eq_ignore_ascii_case(expected_label))
         .or_else(|| mounts.first())
         .map(|(p, _)| p.clone())
+}
+
+/// Candidate unused Windows drive letters (`D`..=`Z`, never touching `A`/`B`/`C`) given the
+/// bitmask returned by `GetLogicalDrives()`.
+fn free_drive_letters_from_mask(logical_drives_mask: u32) -> Vec<char> {
+    (3..26u32)
+        .filter(|&bit| (logical_drives_mask & (1 << bit)) == 0)
+        .map(|bit| (b'A' + bit as u8) as char)
+        .collect()
+}
+
+/// Query the first existing drive mount path (e.g. `F:\`) for a volume GUID (`\\?\Volume{...}\`).
+fn first_mount_path_for_volume_guid(vol_guid_trailing_slash: &str) -> Option<PathBuf> {
+    let vol_w = wide_nul(vol_guid_trailing_slash);
+    let mut buf = vec![0u16; 512];
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetVolumePathNamesForVolumeNameW(
+            vol_w.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &raw mut ret_len,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if end == 0 {
+        return None;
+    }
+    let first = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+    (!first.is_empty()).then(|| PathBuf::from(first))
+}
+
+/// When Windows Mount Manager creates a newly restored GPT volume on a fixed external USB SSD
+/// (`removable == false`) without auto-assigning a drive letter (common after replacing a
+/// multi-partition GPT in-place), explicitly mount the letterless volume via `SetVolumeMountPointW`
+/// onto the first free drive letter (`D:\`..=`Z:\`) so File Explorer shows the restored drive.
+fn assign_drive_letter_to_restored_volume(
+    disk_number: u32,
+    expected_label: &str,
+) -> Option<PathBuf> {
+    let sys_disks = system_disk_numbers().ok()?;
+    let disk = probe_physical_disk(disk_number, &sys_disks)?;
+    // Strict Article II safety guard: never assign/mutate mount points on non-USB or system disks.
+    if disk.is_system_disk || !matches!(disk.bus, StorageBus::Usb | StorageBus::Thunderbolt) {
+        return None;
+    }
+
+    let mut preferred_guid: Option<String> = None;
+    let mut fallback_guid: Option<String> = None;
+
+    let mut vol_buf = [0u16; 260];
+    let find_h = unsafe { FindFirstVolumeW(vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
+    if find_h != INVALID_HANDLE_VALUE && !find_h.is_null() {
+        let _find_guard = VolumeFindGuard(find_h);
+        loop {
+            let end = vol_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(vol_buf.len());
+            let raw_vol = String::from_utf16_lossy(&vol_buf[..end]);
+            let vol_dev = raw_vol.trim_end_matches('\\').to_string();
+            if !vol_dev.is_empty() {
+                let backing = open_metadata_handle(&vol_dev)
+                    .map(|meta| volume_disk_numbers(&meta))
+                    .unwrap_or_default();
+                if backing == [disk_number] {
+                    if let Some(existing) = first_mount_path_for_volume_guid(&raw_vol) {
+                        return Some(existing);
+                    }
+                    let vol_w = wide_nul(&raw_vol);
+                    let mut label_buf = [0u16; 64];
+                    let mut fs_buf = [0u16; 32];
+                    let info_ok = unsafe {
+                        GetVolumeInformationW(
+                            vol_w.as_ptr(),
+                            label_buf.as_mut_ptr(),
+                            label_buf.len() as u32,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            fs_buf.as_mut_ptr(),
+                            fs_buf.len() as u32,
+                        )
+                    };
+                    if info_ok != 0 {
+                        let lbl_end = label_buf
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(label_buf.len());
+                        let lbl = String::from_utf16_lossy(&label_buf[..lbl_end])
+                            .trim()
+                            .to_string();
+                        if lbl.eq_ignore_ascii_case(expected_label) {
+                            preferred_guid = Some(raw_vol);
+                            break;
+                        }
+                        if fallback_guid.is_none() {
+                            fallback_guid = Some(raw_vol);
+                        }
+                    }
+                }
+            }
+            vol_buf.fill(0);
+            let next_ok =
+                unsafe { FindNextVolumeW(find_h, vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
+            if next_ok == 0 {
+                break;
+            }
+        }
+    }
+
+    let target_guid = preferred_guid.or(fallback_guid)?;
+    let target_w = wide_nul(&target_guid);
+    let mask = unsafe { GetLogicalDrives() };
+    for letter in free_drive_letters_from_mask(mask) {
+        let mount_point = format!(r"{letter}:\");
+        let mount_w = wide_nul(&mount_point);
+        let ok = unsafe { SetVolumeMountPointW(mount_w.as_ptr(), target_w.as_ptr()) };
+        if ok != 0 {
+            return Some(PathBuf::from(mount_point));
+        }
+    }
+    None
 }
 
 /// Ask Windows Partition Manager to re-enumerate partitions on an open `PhysicalDrive{N}` handle.
@@ -1048,9 +1167,7 @@ fn lock_and_dismount_usb_volumes(
         let vol_file = unsafe { std::fs::File::from_raw_handle(h as RawHandle) };
         let vol_handle = vol_file.as_raw_handle() as HANDLE;
 
-        let mut locked = false;
-        let mut last_code = 0u32;
-        for attempt in 0..12u32 {
+        let try_lock = || -> Result<(), u32> {
             let mut returned = 0u32;
             let ok = unsafe {
                 DeviceIoControl(
@@ -1065,50 +1182,39 @@ fn lock_and_dismount_usb_volumes(
                 )
             };
             if ok != 0 {
-                locked = true;
-                break;
+                Ok(())
+            } else {
+                Err(unsafe { GetLastError() })
             }
-            last_code = unsafe { GetLastError() };
-            if attempt + 1 < 12 {
-                std::thread::sleep(Duration::from_millis(150));
-            }
-        }
-        if !locked {
-            return Err(PlatformError::Command {
-                cmd: "FSCTL_LOCK_VOLUME",
-                detail: format!(
-                    "volume {display_name} on {disk_id} is busy (Win32 error {last_code}); close Explorer windows, terminals, or antivirus scans accessing {display_name} and try again"
-                ),
-            });
-        }
-
-        let mut returned = 0u32;
-        let dismount_ok = unsafe {
-            DeviceIoControl(
-                vol_handle,
-                FSCTL_DISMOUNT_VOLUME,
-                std::ptr::null(),
-                0,
-                std::ptr::null_mut(),
-                0,
-                &raw mut returned,
-                std::ptr::null_mut(),
-            )
         };
-        if dismount_ok == 0 {
-            let code = unsafe { GetLastError() };
-            // Letterless RAW / Linux (ext4/Btrfs) volumes on previously flashed USB sticks have no
-            // mounted Windows filesystem and return INVALID_FUNCTION / NOT_READY / UNRECOGNIZED_VOLUME.
-            if !matches!(
-                code,
-                ERROR_INVALID_FUNCTION | ERROR_NOT_READY | ERROR_UNRECOGNIZED_VOLUME
-            ) {
-                return Err(PlatformError::Win32 {
-                    api: "FSCTL_DISMOUNT_VOLUME",
-                    code,
-                });
+        let try_dismount = || -> Result<(), u32> {
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    vol_handle,
+                    FSCTL_DISMOUNT_VOLUME,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &raw mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(unsafe { GetLastError() })
             }
-        }
+        };
+
+        lock_and_dismount_volume_with_retries(
+            disk_id,
+            &display_name,
+            try_lock,
+            try_dismount,
+            std::thread::sleep,
+        )?;
 
         locked_volumes.push(vol_file);
     }
@@ -1454,8 +1560,16 @@ impl DiskService for WindowsDiskService {
     fn post_restore_mount(&self, disk_id: &str, expected_label: &str) -> PathBuf {
         let clean_label = sanitize_volume_label_or(expected_label, "USB_DRIVE");
         if let Ok(num) = parse_disk_number(disk_id) {
-            for _ in 0..30 {
+            for attempt in 0..30u32 {
                 if let Some(mount_root) = find_mounted_volume(num, &clean_label) {
+                    return mount_root;
+                }
+                // After giving Windows Mount Manager ~2s (and retrying at ~4s) to auto-assign a
+                // drive letter, explicitly mount any letterless restored volume on fixed USB SSDs.
+                if matches!(attempt, 8 | 16)
+                    && let Some(mount_root) =
+                        assign_drive_letter_to_restored_volume(num, &clean_label)
+                {
                     return mount_root;
                 }
                 std::thread::sleep(Duration::from_millis(250));
@@ -1509,8 +1623,8 @@ impl DiskService for WindowsDiskService {
         let phys_handle = phys_file.as_raw_handle() as HANDLE;
 
         // Re-verify bus, system-disk membership, removability, exact size, and serial DIRECTLY on
-        // the opened `phys_handle` AFTER locking/dismounting volumes and BEFORE calling
-        // `IOCTL_DISK_CREATE_DISK(RAW)` to eliminate hot-plug TOCTOU races.
+        // the opened `phys_handle` AFTER locking/dismounting volumes and BEFORE returning the
+        // writable handle to eliminate hot-plug TOCTOU races.
         let post_sys_disks = system_disk_numbers()?;
         let pinned_size = expected_size.unwrap_or(disk.size_bytes);
         let pinned_serial = expected_serial.or(disk.serial.as_deref());
@@ -1525,8 +1639,8 @@ impl DiskService for WindowsDiskService {
         check_disk_safety(&post_disk, allow_fixed_usb)?;
         verify_disk_identity(&post_disk, Some(pinned_size), pinned_serial)?;
 
-        // Verify 512-byte logical sector size on the opened handle BEFORE calling
-        // `IOCTL_DISK_CREATE_DISK(RAW)` so a 4Kn enclosure never has its partition table wiped!
+        // Verify 512-byte logical sector size on the opened handle BEFORE any raw sector write
+        // so a 4Kn enclosure never has its partition table touched.
         let (logical_bytes, sector_align) = query_sector_geometry(phys_handle);
         ensure_512b_logical_sector(&post_disk.disk_id, logical_bytes)?;
 
@@ -1544,30 +1658,13 @@ impl DiskService for WindowsDiskService {
             )
         };
 
-        // Reset Windows Partition Manager's partition table view to RAW so kernel write guards
-        // on previously mounted partition extents do not block raw sector writes.
-        let mut create_disk: CREATE_DISK = unsafe { std::mem::zeroed() };
-        create_disk.PartitionStyle = PARTITION_STYLE_RAW;
-        let create_ok = unsafe {
-            DeviceIoControl(
-                phys_handle,
-                IOCTL_DISK_CREATE_DISK,
-                (&raw const create_disk).cast(),
-                size_of::<CREATE_DISK>() as u32,
-                std::ptr::null_mut(),
-                0,
-                &raw mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if create_ok == 0 {
-            let code = unsafe { GetLastError() };
-            return Err(PlatformError::Win32 {
-                api: "IOCTL_DISK_CREATE_DISK",
-                code,
-            });
-        }
-        update_disk_properties(&phys_file)?;
+        // Do NOT issue `IOCTL_DISK_CREATE_DISK(PARTITION_STYLE_RAW)` here:
+        // On Windows 10 (19045+), switching an already-GPT removable USB disk to RAW while
+        // holding locked/dismounted volume handles causes `partmgr.sys` to deny EVERY subsequent
+        // `WriteFile` (including LBA 0) with `ERROR_ACCESS_DENIED (5)`. Keeping every volume on
+        // the disk locked and dismounted in `locked_volumes` already grants unrestricted raw
+        // sector writes across the whole disk, and `RawUsbDevice::finish()` refreshes the new
+        // partition table via `IOCTL_DISK_UPDATE_PROPERTIES` once all writes are flushed.
 
         Ok(RawUsbDevice::new(
             post_disk.disk_id,
@@ -1684,5 +1781,267 @@ impl DiskService for WindowsDiskService {
         // No mounted writable volume: return read-only hardware bus/SSD qualification without
         // modifying raw disk sectors.
         Ok(hardware_bus_togo_report(&disk))
+    }
+}
+
+/// Classify whether a Windows physical disk is SSD-like without misclassifying USB-SATA 5400 RPM
+/// portable HDDs whose bridges omit `StorageDeviceSeekPenaltyProperty`.
+fn classify_win_disk_is_ssd(
+    bus: StorageBus,
+    removable: bool,
+    size_bytes: u64,
+    model: &str,
+    incurs_seek_penalty: Option<bool>,
+) -> Option<bool> {
+    if bus == StorageBus::Thunderbolt {
+        return Some(true);
+    }
+    let model_hints_ssd = crate::model_hints_external_ssd(model);
+    match incurs_seek_penalty {
+        Some(true) if !model_hints_ssd => Some(false),
+        Some(false) if !removable || model_hints_ssd || size_bytes >= 120_000_000_000 => Some(true),
+        Some(false) => Some(false),
+        _ if model_hints_ssd => Some(true),
+        None => None,
+        _ => Some(false),
+    }
+}
+
+const VOLUME_LOCK_MAX_ATTEMPTS: u32 = 25;
+const VOLUME_LOCK_RETRY_SLEEP: Duration = Duration::from_millis(200);
+
+fn is_benign_dismount_error(code: u32) -> bool {
+    matches!(
+        code,
+        ERROR_INVALID_FUNCTION | ERROR_NOT_READY | ERROR_UNRECOGNIZED_VOLUME
+    )
+}
+
+/// Acquire `FSCTL_LOCK_VOLUME` (retrying up to 5s: 25×200ms) and dismount the volume.
+/// If Explorer/Defender holds a transient read handle (`ERROR_ACCESS_DENIED`), attempt a forced
+/// `FSCTL_DISMOUNT_VOLUME` and re-lock before returning an actionable error.
+fn lock_and_dismount_volume_with_retries(
+    disk_id: &str,
+    display_name: &str,
+    mut try_lock: impl FnMut() -> Result<(), u32>,
+    mut try_dismount: impl FnMut() -> Result<(), u32>,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<(), PlatformError> {
+    let mut locked = false;
+    let mut last_code = 0u32;
+    for attempt in 0..VOLUME_LOCK_MAX_ATTEMPTS {
+        match try_lock() {
+            Ok(()) => {
+                locked = true;
+                break;
+            }
+            Err(code) => {
+                last_code = code;
+                if attempt + 1 < VOLUME_LOCK_MAX_ATTEMPTS {
+                    sleep_fn(VOLUME_LOCK_RETRY_SLEEP);
+                }
+            }
+        }
+    }
+
+    if !locked {
+        // Forced dismount fallback when a light handle (Explorer thumbnailer / Defender scan)
+        // returned `ERROR_ACCESS_DENIED` on lock attempts.
+        if last_code == ERROR_ACCESS_DENIED {
+            let forced_ok = match try_dismount() {
+                Ok(()) => true,
+                Err(code) => is_benign_dismount_error(code),
+            };
+            if forced_ok {
+                sleep_fn(Duration::from_millis(150));
+                if try_lock().is_ok() {
+                    // Re-dismount while holding the lock in case Explorer triggered a transient
+                    // auto-remount during the 150ms sleep window.
+                    if let Err(code) = try_dismount()
+                        && !is_benign_dismount_error(code)
+                    {
+                        return Err(PlatformError::Win32 {
+                            api: "FSCTL_DISMOUNT_VOLUME",
+                            code,
+                        });
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        return Err(PlatformError::Command {
+            cmd: "FSCTL_LOCK_VOLUME",
+            detail: format!(
+                "volume {display_name} on {disk_id} is busy (Win32 error {last_code}); close Explorer windows, terminals, or antivirus scans accessing {display_name} and try again"
+            ),
+        });
+    }
+
+    if let Err(code) = try_dismount()
+        && !is_benign_dismount_error(code)
+    {
+        return Err(PlatformError::Win32 {
+            api: "FSCTL_DISMOUNT_VOLUME",
+            code,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_mechanical_hdd_with_unknown_seek_penalty_is_not_misclassified_as_ssd() {
+        // Fixed external 5400 RPM USB-SATA HDD whose bridge doesn't report seek penalty:
+        assert_eq!(
+            classify_win_disk_is_ssd(
+                StorageBus::Usb,
+                false,
+                1_000_000_000_000,
+                "WD Elements 2621",
+                None,
+            ),
+            None
+        );
+        // Spinning disk explicitly reporting seek penalty:
+        assert_eq!(
+            classify_win_disk_is_ssd(
+                StorageBus::Usb,
+                false,
+                1_000_000_000_000,
+                "Seagate Expansion HDD",
+                Some(true),
+            ),
+            Some(false)
+        );
+        // Known external SSD model even if bridge omits seek penalty:
+        assert_eq!(
+            classify_win_disk_is_ssd(
+                StorageBus::Usb,
+                false,
+                500_000_000_000,
+                "Samsung PSSD T7",
+                None,
+            ),
+            Some(true)
+        );
+        // External USB SSD reporting no seek penalty:
+        assert_eq!(
+            classify_win_disk_is_ssd(
+                StorageBus::Usb,
+                false,
+                500_000_000_000,
+                "Generic UASP Enclosure",
+                Some(false),
+            ),
+            Some(true)
+        );
+        // Small removable USB thumb drive reporting no seek penalty:
+        assert_eq!(
+            classify_win_disk_is_ssd(
+                StorageBus::Usb,
+                true,
+                32_000_000_000,
+                "SanDisk Ultra",
+                Some(false),
+            ),
+            Some(false)
+        );
+        // Thunderbolt external drive:
+        assert_eq!(
+            classify_win_disk_is_ssd(
+                StorageBus::Thunderbolt,
+                false,
+                512_000_000_000,
+                "External NVMe",
+                None,
+            ),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn volume_lock_retries_5s_and_recovers_via_forced_dismount_on_access_denied() {
+        let mut lock_calls = 0u32;
+        let mut dismount_calls = 0u32;
+        let mut slept = Duration::ZERO;
+
+        // Succeeds after 15 retries (beyond old 12-attempt window):
+        lock_and_dismount_volume_with_retries(
+            "PhysicalDrive2",
+            "E:\\",
+            || {
+                lock_calls += 1;
+                if lock_calls < 16 {
+                    Err(ERROR_ACCESS_DENIED)
+                } else {
+                    Ok(())
+                }
+            },
+            || {
+                dismount_calls += 1;
+                Ok(())
+            },
+            |d| slept += d,
+        )
+        .expect("should lock within 5s window");
+        assert_eq!(lock_calls, 16);
+        assert_eq!(dismount_calls, 1);
+        assert_eq!(slept, Duration::from_millis(15 * 200));
+
+        // Exhausts all 25 lock attempts with ERROR_ACCESS_DENIED, then forced dismount frees lock:
+        let mut lock_calls2 = 0u32;
+        let dismount_calls2 = std::cell::Cell::new(0u32);
+        lock_and_dismount_volume_with_retries(
+            "PhysicalDrive2",
+            "E:\\",
+            || {
+                lock_calls2 += 1;
+                if dismount_calls2.get() > 0 {
+                    Ok(())
+                } else {
+                    Err(ERROR_ACCESS_DENIED)
+                }
+            },
+            || {
+                dismount_calls2.set(dismount_calls2.get() + 1);
+                Ok(())
+            },
+            |_| {},
+        )
+        .expect("forced dismount should recover volume lock");
+        assert_eq!(lock_calls2, VOLUME_LOCK_MAX_ATTEMPTS + 1);
+        assert_eq!(dismount_calls2.get(), 2);
+
+        // Fails cleanly when even forced dismount + re-lock fails:
+        let err = lock_and_dismount_volume_with_retries(
+            "PhysicalDrive2",
+            "E:\\",
+            || Err(ERROR_ACCESS_DENIED),
+            || Err(ERROR_ACCESS_DENIED),
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("FSCTL_LOCK_VOLUME"));
+    }
+
+    #[test]
+    fn free_drive_letters_skips_abc_and_assigned_bits() {
+        // C: (bit 2), D: (bit 3), E: (bit 4) occupied -> first free letter must be F.
+        let mask = (1u32 << 2) | (1u32 << 3) | (1u32 << 4);
+        let free = free_drive_letters_from_mask(mask);
+        assert_eq!(free.first().copied(), Some('F'));
+        assert!(!free.contains(&'A'));
+        assert!(!free.contains(&'B'));
+        assert!(!free.contains(&'C'));
+        assert!(!free.contains(&'D'));
+        assert!(!free.contains(&'E'));
+        assert_eq!(free.last().copied(), Some('Z'));
+        // Even when A:/B:/C: are all zero, D is still the first candidate.
+        assert_eq!(free_drive_letters_from_mask(0).first().copied(), Some('D'));
+        // When D..=Z are all occupied, returns empty.
+        assert!(free_drive_letters_from_mask(0x03FF_FFF8).is_empty());
     }
 }

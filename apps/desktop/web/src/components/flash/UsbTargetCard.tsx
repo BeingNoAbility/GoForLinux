@@ -11,6 +11,7 @@ import {
 import type { Dictionary } from "../../i18n/en";
 import {
   MIN_LINUX_TO_GO_DISK_BYTES,
+  USB_UEFI_ESP_OVERHEAD_BYTES,
   formatDiskVolumesSummary,
 } from "../../lib/validation";
 import type {
@@ -121,6 +122,11 @@ export function UsbTargetCard({
             const selected = output.target_disk_id === d.disk_id;
             const tooSmallForToGo =
               isToGo && d.size_bytes < MIN_LINUX_TO_GO_DISK_BYTES;
+            const tooSmallForIso =
+              !isToGo &&
+              expectedIsoBytes > 0 &&
+              d.size_bytes < expectedIsoBytes + USB_UEFI_ESP_OVERHEAD_BYTES;
+            const tooSmallForMode = tooSmallForToGo || tooSmallForIso;
             const bench = usbBenchmarks[d.disk_id];
             const speedOverridden = Boolean(
               isToGo &&
@@ -153,7 +159,7 @@ export function UsbTargetCard({
               <div
                 key={d.disk_id}
                 className={`rounded-xl border transition ${
-                  tooSmallForToGo || benchFailed
+                  tooSmallForMode || benchFailed
                     ? "bg-danger-soft border-danger-border"
                     : selected
                       ? "bg-accent-soft border-accent-solid"
@@ -180,7 +186,7 @@ export function UsbTargetCard({
                     <span
                       aria-hidden="true"
                       className={`mt-0.5 w-4 h-4 rounded-full flex items-center justify-center border shrink-0 ${
-                        tooSmallForToGo || benchFailed
+                        tooSmallForMode || benchFailed
                           ? "border-danger-solid text-danger-fg"
                           : selected
                             ? "bg-accent-solid border-accent-solid text-accent-on"
@@ -201,6 +207,11 @@ export function UsbTargetCard({
                         {tooSmallForToGo && (
                           <span className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded bg-danger-soft text-danger-fg border border-danger-border shrink-0">
                             {t.flashExtras.linuxToGo.capacityBlockedBadge}
+                          </span>
+                        )}
+                        {tooSmallForIso && (
+                          <span className="text-[10.5px] font-mono font-semibold px-1.5 py-0.5 rounded bg-danger-soft text-danger-fg border border-danger-border shrink-0">
+                            {t.flashExtras.readinessMsgs.usbDiskTooSmall}
                           </span>
                         )}
                         {benchPassed && (

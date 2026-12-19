@@ -14,9 +14,10 @@ use gfl_schema::{ProxyConfig, ProxyMode};
 
 pub use build::{BuildRequest, BuildResult, PipelineEvent, cancel_build, execute_build};
 pub use catalog::{
-    CatalogResponse, FieldValidationError, PayloadPreview, RecipeExportResponse, SpeedtestBundle,
-    ack_startup_recipe, export_recipe, flathub_search, get_catalog, get_startup_recipe,
-    hash_password, import_recipe, preview_payload, run_speedtest, validate_intent,
+    AppUpdateInfo, CatalogResponse, FieldValidationError, PayloadPreview, RecipeExportResponse,
+    SpeedtestBundle, ack_startup_recipe, check_app_update, export_recipe, flathub_search,
+    get_catalog, get_startup_recipe, hash_password, import_recipe, preview_payload, run_speedtest,
+    validate_intent,
 };
 pub use disk::{
     BenchmarkUsbRequest, CachedIsoEntry, IsoCacheStatus, IsoInspectResult, RestoreUsbRequest,
@@ -24,8 +25,9 @@ pub use disk::{
     inspect_offline_cache, list_iso_cache, list_usb_disks, restore_usb_disk,
 };
 pub use host::{
-    HostInfoResponse, get_host_defaults, get_host_preflight, open_disk_management,
-    open_power_options, read_current_wifi, read_current_wifi_detailed,
+    DiagnosticBundleResult, DiagnosticLogInfo, HostInfoResponse, export_diagnostic_bundle,
+    get_diagnostic_log_info, get_host_defaults, get_host_preflight, open_disk_management,
+    open_power_options, open_release_page, read_current_wifi, read_current_wifi_detailed,
 };
 pub use ventoy::{
     VentoyTargetCandidate, list_ventoy_recipes, remove_ventoy_recipe, scan_ventoy_targets,

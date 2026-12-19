@@ -2,10 +2,13 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
+  AppUpdateInfo,
   BenchmarkUsbRequest,
   BuildRequest,
   BuildResult,
   CatalogResponse,
+  DiagnosticBundleResult,
+  DiagnosticLogInfo,
   FlathubAppCard,
   GflRecipe,
   HostInfoResponse,
@@ -161,6 +164,34 @@ export const gflApi = {
 
   async openPowerOptions(): Promise<void> {
     return invoke<void>("open_power_options");
+  },
+
+  async openReleasePage(url: string): Promise<void> {
+    return invoke<void>("open_release_page", { url });
+  },
+
+  async getDiagnosticLogInfo(): Promise<DiagnosticLogInfo> {
+    return invoke<DiagnosticLogInfo>("get_diagnostic_log_info");
+  },
+
+  async exportDiagnosticBundle(
+    destPath: string,
+    frontendContext?: Record<string, unknown> | null,
+  ): Promise<DiagnosticBundleResult> {
+    return invoke<DiagnosticBundleResult>("export_diagnostic_bundle", {
+      destPath,
+      frontendContext: frontendContext ?? null,
+    });
+  },
+
+  async checkAppUpdate(proxy?: ProxyConfig): Promise<AppUpdateInfo | null> {
+    try {
+      return await invoke<AppUpdateInfo | null>("check_app_update", {
+        proxy: proxy ?? null,
+      });
+    } catch {
+      return null;
+    }
   },
 
   async cancelBuild(): Promise<boolean> {

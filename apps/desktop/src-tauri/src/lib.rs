@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod elevate;
+pub mod logging;
 pub mod state;
 
 use state::AppState;
@@ -9,13 +10,13 @@ use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .try_init();
+    logging::init_logging();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        "GoForLinux desktop application started"
+    );
 
     if let Ok(exe) = std::env::current_exe() {
         let _ = gfl_platform::ensure_url_protocol_registered(&exe);
@@ -77,6 +78,10 @@ pub fn run() {
             commands::ventoy::remove_ventoy_recipe,
             commands::host::open_disk_management,
             commands::host::open_power_options,
+            commands::host::open_release_page,
+            commands::host::get_diagnostic_log_info,
+            commands::host::export_diagnostic_bundle,
+            commands::catalog::check_app_update,
             commands::build::cancel_build,
             commands::build::execute_build,
         ])

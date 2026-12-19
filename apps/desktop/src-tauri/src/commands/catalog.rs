@@ -14,7 +14,7 @@ use gfl_schema::{
     ValidationError, hash_password_sha512,
 };
 use gfl_usb::{TOGO_ROOT_LABEL, TOGO_SEED_LABEL};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::commands::client_for_proxy;
@@ -54,6 +54,244 @@ pub struct RecipeExportResponse {
     pub recipe: GflRecipe,
     pub json: String,
     pub share_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubReleaseSummary {
+    tag_name: String,
+    html_url: String,
+    draft: bool,
+    prerelease: bool,
+    published_at: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemver {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    prerelease: Vec<String>,
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver> {
+    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let without_build = trimmed.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, Some(p)),
+        Some(_) => return None,
+        None => (without_build, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next()?.parse::<u64>().ok()?;
+    let patch = nums.next()?.parse::<u64>().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let prerelease = pre
+        .map(|p| p.split('.').map(String::from).collect())
+        .unwrap_or_default();
+    Some(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+fn compare_semver(a: &ParsedSemver, b: &ParsedSemver) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch)) {
+        Ordering::Equal => {}
+        non_eq => return non_eq,
+    }
+    match (a.prerelease.is_empty(), b.prerelease.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            for (la, lb) in a.prerelease.iter().zip(b.prerelease.iter()) {
+                let ord = match (la.parse::<u64>(), lb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => la.cmp(lb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            a.prerelease.len().cmp(&b.prerelease.len())
+        }
+    }
+}
+
+pub const OFFICIAL_RELEASES_URL_PREFIX: &str =
+    "https://github.com/BeingNoAbility/GoForLinux/releases/";
+
+/// Validate that a release URL points strictly to the official GoForLinux GitHub Releases path.
+pub fn validate_official_release_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with(OFFICIAL_RELEASES_URL_PREFIX) {
+        return Err("Only official GoForLinux GitHub release URLs are permitted.".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.len() > 256
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || trimmed.bytes().any(|b| {
+            b <= 0x20
+                || b >= 0x7f
+                || matches!(
+                    b,
+                    b'"' | b'\''
+                        | b'<'
+                        | b'>'
+                        | b'`'
+                        | b'\0'
+                        | b'?'
+                        | b'#'
+                        | b'&'
+                        | b'|'
+                        | b';'
+                        | b'$'
+                        | b'('
+                        | b')'
+                )
+        })
+    {
+        return Err("Official release URL contains prohibited characters.".into());
+    }
+    let parsed =
+        reqwest::Url::parse(trimmed).map_err(|_| "Malformed official release URL.".to_string())?;
+    let suffix = parsed
+        .path()
+        .strip_prefix("/BeingNoAbility/GoForLinux/releases/")
+        .unwrap_or("");
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("github.com")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || suffix.is_empty()
+    {
+        return Err("Only official GoForLinux GitHub release URLs are permitted.".into());
+    }
+    Ok(parsed.as_str().to_string())
+}
+
+fn select_newer_release(
+    current_version: &str,
+    releases: &[GithubReleaseSummary],
+) -> Option<AppUpdateInfo> {
+    let cur = parse_semver(current_version)?;
+    let include_prereleases = !cur.prerelease.is_empty();
+    let mut best: Option<(ParsedSemver, &GithubReleaseSummary, String)> = None;
+
+    for rel in releases {
+        if rel.draft || (!include_prereleases && rel.prerelease) {
+            continue;
+        }
+        let Ok(validated_url) = validate_official_release_url(&rel.html_url) else {
+            continue;
+        };
+        let Some(ver) = parse_semver(&rel.tag_name) else {
+            continue;
+        };
+        if !include_prereleases && !ver.prerelease.is_empty() {
+            continue;
+        }
+        if compare_semver(&ver, &cur) != std::cmp::Ordering::Greater {
+            continue;
+        }
+        let is_better = best
+            .as_ref()
+            .is_none_or(|(b_ver, _, _)| compare_semver(&ver, b_ver) == std::cmp::Ordering::Greater);
+        if is_better {
+            best = Some((ver, rel, validated_url));
+        }
+    }
+
+    best.map(|(_, rel, release_url)| AppUpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version: rel
+            .tag_name
+            .trim()
+            .strip_prefix('v')
+            .unwrap_or(rel.tag_name.trim())
+            .to_string(),
+        release_url,
+        published_at: rel.published_at.clone(),
+        prerelease: rel.prerelease,
+    })
+}
+
+const APP_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/BeingNoAbility/GoForLinux/releases?per_page=10";
+
+/// Silent, non-blocking check for newer official GoForLinux releases.
+///
+/// Uses a strict 4-second timeout and honors any configured manual proxy.
+/// Offline hosts, DNS errors, timeouts, rate limits, or malformed responses ALWAYS return
+/// `Ok(None)` silently so the UI never displays intrusive update error popups.
+#[tauri::command]
+pub async fn check_app_update(
+    proxy: Option<ProxyConfig>,
+    state: State<'_, AppState>,
+) -> Result<Option<AppUpdateInfo>, String> {
+    let current = env!("CARGO_PKG_VERSION");
+    let client = match proxy {
+        Some(ref p) => match client_for_proxy(&state.client, p) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(error = %e, "Skipping silent app update check (proxy error)");
+                return Ok(None);
+            }
+        },
+        None => state.client.clone(),
+    };
+
+    let req = client
+        .get(APP_RELEASES_API_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::USER_AGENT, format!("GoForLinux/{current}"))
+        .timeout(std::time::Duration::from_secs(4));
+
+    let resp = match req.send().await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            tracing::debug!(status = %r.status(), "Silent app update check got non-200 status");
+            return Ok(None);
+        }
+        Err(e) => {
+            tracing::debug!(error = %e, "Silent app update check failed (offline/timeout)");
+            return Ok(None);
+        }
+    };
+
+    let releases = match resp.json::<Vec<GithubReleaseSummary>>().await {
+        Ok(list) => list,
+        Err(e) => {
+            tracing::debug!(error = %e, "Silent app update check failed to parse releases JSON");
+            return Ok(None);
+        }
+    };
+
+    Ok(select_newer_release(current, &releases))
 }
 
 fn parse_deep_link_uri_only(arg: &str, catalog: &RemoteCatalog) -> Option<GflRecipe> {
@@ -444,6 +682,162 @@ mod tests {
                 &cat
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn select_newer_release_handles_semver_prereleases_and_stable_channel() {
+        let releases = vec![
+            GithubReleaseSummary {
+                tag_name: "v1.0.1-rc.1".into(),
+                html_url: "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.1-rc.1"
+                    .into(),
+                draft: false,
+                prerelease: true,
+                published_at: Some("2026-12-20T00:00:00Z".into()),
+            },
+            GithubReleaseSummary {
+                tag_name: "v1.0.0".into(),
+                html_url: "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0".into(),
+                draft: false,
+                prerelease: false,
+                published_at: Some("2026-12-19T00:00:00Z".into()),
+            },
+            GithubReleaseSummary {
+                tag_name: "v1.0.0-rc.2".into(),
+                html_url: "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0-rc.2"
+                    .into(),
+                draft: false,
+                prerelease: true,
+                published_at: Some("2026-12-18T12:00:00Z".into()),
+            },
+            GithubReleaseSummary {
+                tag_name: "togo-images-latest".into(),
+                html_url:
+                    "https://github.com/BeingNoAbility/GoForLinux/releases/tag/togo-images-latest"
+                        .into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+        ];
+
+        // Running 1.0.0-rc.1 sees newer prerelease or stable -> picks highest valid tag (1.0.1-rc.1)
+        let rc_up = select_newer_release("1.0.0-rc.1", &releases).unwrap();
+        assert_eq!(rc_up.latest_version, "1.0.1-rc.1");
+
+        // Running 1.0.0 stable ignores v1.0.1-rc.1 prerelease and returns None
+        assert!(select_newer_release("1.0.0", &releases).is_none());
+
+        // Running 0.5.0-rc.3 sees newer release
+        let older_up = select_newer_release("0.5.0-rc.3", &releases).unwrap();
+        assert_eq!(older_up.latest_version, "1.0.1-rc.1");
+
+        // Running 0.9.0 stable ignores prereleases and picks 1.0.0 stable
+        let stable_up = select_newer_release("0.9.0", &releases).unwrap();
+        assert_eq!(stable_up.latest_version, "1.0.0");
+        assert!(!stable_up.prerelease);
+    }
+
+    #[test]
+    fn select_newer_release_rejects_untrusted_release_urls() {
+        let untrusted = vec![
+            GithubReleaseSummary {
+                tag_name: "v9.9.9".into(),
+                html_url: "https://evil.example/BeingNoAbility/GoForLinux/releases/tag/v9.9.9"
+                    .into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.8".into(),
+                html_url: "javascript:alert(1)".into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.7".into(),
+                html_url: "https://github.com/Attacker/GoForLinux/releases/tag/v9.9.7".into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.6".into(),
+                html_url: "https://github.com/BeingNoAbility/GoForLinux/releases/../../evil/repo"
+                    .into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.5".into(),
+                html_url: "http://github.com/BeingNoAbility/GoForLinux/releases/tag/v9.9.5".into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.4".into(),
+                html_url:
+                    "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v9.9.4\" --evil"
+                        .into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.3".into(),
+                html_url:
+                    "https://github.com/BeingNoAbility/GoForLinux/releases/%2e%2e/%2e%2e/Attacker/Evil"
+                        .into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.2".into(),
+                html_url:
+                    "https://github.com/BeingNoAbility/GoForLinux/releases/%2E%2E/evil"
+                        .into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.1".into(),
+                html_url: "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v9.9.1?x=1"
+                    .into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+            GithubReleaseSummary {
+                tag_name: "v9.9.0".into(),
+                html_url: "https://github.com/BeingNoAbility/GoForLinux/releases/".into(),
+                draft: false,
+                prerelease: false,
+                published_at: None,
+            },
+        ];
+        assert!(select_newer_release("1.0.0", &untrusted).is_none());
+
+        // When a legitimate release coexists with spoofed higher tags, only the trusted URL wins.
+        let mut mixed = untrusted;
+        mixed.push(GithubReleaseSummary {
+            tag_name: "v1.1.0".into(),
+            html_url: "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.1.0".into(),
+            draft: false,
+            prerelease: false,
+            published_at: Some("2026-12-25T00:00:00Z".into()),
+        });
+        let picked = select_newer_release("1.0.0", &mixed).unwrap();
+        assert_eq!(picked.latest_version, "1.1.0");
+        assert_eq!(
+            picked.release_url,
+            "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.1.0"
         );
     }
 }

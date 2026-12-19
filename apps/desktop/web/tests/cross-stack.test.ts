@@ -3,10 +3,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
-  BUNDLED_CATALOG_GENERATED_AT,
-  enrichBundledCatalog,
-} from "../src/lib/catalogOverlay";
-import {
   decodeRecipeShareInput,
   encodeRecipeShareHash,
   validateRecipe,
@@ -26,10 +22,9 @@ import type { RemoteCatalog } from "../src/types/gfl";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "../../../..");
-const rawCatalog = JSON.parse(
+const catalog = JSON.parse(
   fs.readFileSync(path.join(repoRoot, "catalog/catalog.v1.json"), "utf-8"),
 ) as RemoteCatalog;
-const catalog = enrichBundledCatalog(rawCatalog);
 
 interface CrossStackVectors {
   expected_distro_ids: string[];
@@ -68,7 +63,7 @@ const vectors = JSON.parse(
 ) as CrossStackVectors;
 
 describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)", () => {
-  it("matches expected distros, mirror pools, curated apps, and newer-signed-catalog bypass", () => {
+  it("matches expected distros, mirror pools, and curated apps", () => {
     expect(catalog.distros.map((d) => d.id)).toEqual(vectors.expected_distro_ids);
     expect(Object.keys(catalog.mirror_pools).sort()).toEqual(
       [...vectors.expected_mirror_pools].sort(),
@@ -76,17 +71,6 @@ describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)
     expect(catalog.curated_apps.map((a) => a.id)).toEqual(
       vectors.expected_curated_app_ids,
     );
-
-    // Newer signed remote catalogs hold full add/remove authority (skip legacy builtins overlay)
-    const newerCatalog: RemoteCatalog = {
-      ...rawCatalog,
-      generated_at: "2027-01-01T00:00:00Z",
-      distros: [rawCatalog.distros[0]],
-    };
-    expect(newerCatalog.generated_at > BUNDLED_CATALOG_GENERATED_AT).toBe(true);
-    const bypassed = enrichBundledCatalog(newerCatalog);
-    expect(bypassed.distros).toHaveLength(1);
-    expect(bypassed.distros[0].id).toBe(rawCatalog.distros[0].id);
   });
 
   it("matches every Rust validation vector 1:1", () => {

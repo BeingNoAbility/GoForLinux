@@ -316,18 +316,30 @@ async fn verify_existing_cache(
     .flatten()
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct VerifiedFileRequest<'a> {
+    pub urls: &'a [String],
+    pub cache_dest: &'a Path,
+    pub verify: VerifyMode<'a>,
+    pub freshness: CacheFreshness,
+    pub magic_ext: Option<&'a str>,
+    pub max_bytes: u64,
+    pub cancel_flag: Option<&'a AtomicBool>,
+}
+
 pub(super) async fn download_verified_file(
     client: &reqwest::Client,
-    urls: &[String],
-    cache_dest: &Path,
-    verify: VerifyMode<'_>,
-    freshness: CacheFreshness,
-    magic_ext: Option<&str>,
-    max_bytes: u64,
-    cancel_flag: Option<&AtomicBool>,
+    req: &VerifiedFileRequest<'_>,
     mut on_chunk: impl FnMut(u64, u64),
 ) -> Result<(String, u64), DownloadError> {
+    let VerifiedFileRequest {
+        urls,
+        cache_dest,
+        verify,
+        freshness,
+        magic_ext,
+        max_bytes,
+        cancel_flag,
+    } = *req;
     if is_cancelled(cancel_flag) {
         return Err(DownloadError::Cancelled);
     }
@@ -671,7 +683,6 @@ fn sanitized_app_id(id: &str) -> String {
 
 /// Download & verify all direct `.deb`/`.rpm` vendor installers into `cache_root/direct/`
 /// and hard-link/copy them into `stage_dir/direct/`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn stage_direct_packages(
     client: &reqwest::Client,
     direct_jobs: &[DirectPackageJob],
@@ -708,13 +719,15 @@ pub(super) async fn stage_direct_packages(
         let label = format!("direct:{filename}");
         let (verified_sha, _) = download_verified_file(
             client,
-            std::slice::from_ref(&job.url),
-            &cache_file,
-            verify,
-            freshness,
-            Some(job.ext),
-            MAX_ASSET_BYTES,
-            cancel_flag,
+            &VerifiedFileRequest {
+                urls: std::slice::from_ref(&job.url),
+                cache_dest: &cache_file,
+                verify,
+                freshness,
+                magic_ext: Some(job.ext),
+                max_bytes: MAX_ASSET_BYTES,
+                cancel_flag,
+            },
             |done, tot| {
                 on_event(OfflineCacheEvent::DownloadingAsset {
                     label: label.clone(),

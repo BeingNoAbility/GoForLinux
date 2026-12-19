@@ -7,7 +7,6 @@ import {
   type UiLang,
 } from "../i18n";
 import type { Dictionary } from "../i18n/en";
-import { enrichBundledCatalog } from "../lib/catalogOverlay";
 import type { GuidedPurposeId } from "../lib/guidedRecommendations";
 import {
   detectBrowserDesktopOs,
@@ -24,14 +23,13 @@ import {
   type UiModePreference,
 } from "../lib/theme";
 import type {
+  AppUpdateInfo,
   HostInfoResponse,
   HostPreflightReport,
   RemoteCatalog,
 } from "../types/gfl";
 
-export const BUNDLED_CATALOG = enrichBundledCatalog(
-  rawCatalog as unknown as RemoteCatalog,
-);
+export const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
 
 export function hasUrlRecipeInLocation(): boolean {
   if (typeof window === "undefined") return false;
@@ -96,6 +94,8 @@ export interface EnvState {
   hostPreflight: HostPreflightReport | null;
   refreshingPreflight: boolean;
   webDownloadOs: DesktopDownloadOs;
+  availableUpdate: AppUpdateInfo | null;
+  updateBannerDismissed: boolean;
 
   setUiLang: (lang: UiLang, markTouched?: boolean) => void;
   setThemePreference: (pref: ThemePreference) => void;
@@ -109,6 +109,8 @@ export interface EnvState {
   setHostInfo: (info: HostInfoResponse | null) => void;
   setHostPreflight: (pf: HostPreflightReport | null) => void;
   refreshHostPreflight: () => Promise<void>;
+  setAvailableUpdate: (update: AppUpdateInfo | null) => void;
+  dismissUpdateBanner: () => void;
   resetEnvForTest?: (overrides?: Partial<EnvState>) => void;
 }
 
@@ -130,6 +132,8 @@ export const useEnvStore = create<EnvState>((set) => ({
   hostPreflight: null,
   refreshingPreflight: false,
   webDownloadOs: detectBrowserDesktopOs(),
+  availableUpdate: null,
+  updateBannerDismissed: false,
 
   setUiLang: (lang, markTouched = true) => {
     const seq = ++langLoadSeq;
@@ -184,5 +188,7 @@ export const useEnvStore = create<EnvState>((set) => ({
       set({ refreshingPreflight: false });
     }
   },
+  setAvailableUpdate: (availableUpdate) => set({ availableUpdate }),
+  dismissUpdateBanner: () => set({ updateBannerDismissed: true }),
   resetEnvForTest: (overrides) => set((prev) => ({ ...prev, ...overrides })),
 }));

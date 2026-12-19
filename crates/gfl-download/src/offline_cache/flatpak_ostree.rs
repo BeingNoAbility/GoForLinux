@@ -10,7 +10,8 @@ use gfl_schema::{DistroSpec, RemoteCatalog, UserIntent, region_tags};
 use sha2::{Digest, Sha256};
 
 use super::direct::{
-    CacheFreshness, VerifyMode, download_verified_file, fetch_bounded_bytes, link_or_copy,
+    CacheFreshness, VerifiedFileRequest, VerifyMode, download_verified_file, fetch_bounded_bytes,
+    link_or_copy,
 };
 use super::{
     MAX_ARCH_SUMMARY_BYTES, MAX_ASSET_BYTES, MAX_FILEZ_HEADER_BYTES, MAX_OSTREE_META_BYTES,
@@ -406,22 +407,36 @@ pub(super) fn extract_gl_extension_refs(
     Ok(out)
 }
 
-/// Prefetch Flathub OSTree `indexed-deltas` and fallback objects for `flatpak_ids` into
+pub(super) struct OstreePrefetchRequest<'a> {
+    pub intent: &'a UserIntent,
+    pub catalog: &'a RemoteCatalog,
+    pub distro: &'a DistroSpec,
+    pub flatpak_ids: &'a [String],
+    pub gaming_ready: bool,
+    pub direct_job_count: usize,
+    pub cache_root: &'a Path,
+    pub stage_dir: &'a Path,
+    pub cancel_flag: Option<&'a AtomicBool>,
+}
+
+/// Prefetch Flathub OSTree `indexed-deltas` and fallback objects for `req.flatpak_ids` into
 /// `cache_root/ostree` and materialize a sideload-ready repo under `stage_dir/.ostree/repo`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn prefetch_flatpak_ostree_repo(
     client: &reqwest::Client,
-    intent: &UserIntent,
-    catalog: &RemoteCatalog,
-    distro: &DistroSpec,
-    flatpak_ids: &[String],
-    gaming_ready: bool,
-    direct_job_count: usize,
-    cache_root: &Path,
-    stage_dir: &Path,
-    cancel_flag: Option<&AtomicBool>,
+    req: &OstreePrefetchRequest<'_>,
     on_event: &mut impl FnMut(OfflineCacheEvent),
 ) -> Result<(Vec<String>, Vec<String>, u64), DownloadError> {
+    let OstreePrefetchRequest {
+        intent,
+        catalog,
+        distro,
+        flatpak_ids,
+        gaming_ready,
+        direct_job_count,
+        cache_root,
+        stage_dir,
+        cancel_flag,
+    } = *req;
     if flatpak_ids.is_empty() {
         return Ok((Vec::new(), Vec::new(), 0));
     }
@@ -544,16 +559,18 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
     };
     download_verified_file(
         client,
-        &sub_urls,
-        &cache_sub_gz,
-        VerifyMode::GzipDecompressedSha256 {
-            expected: &sub_sha,
-            max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+        &VerifiedFileRequest {
+            urls: &sub_urls,
+            cache_dest: &cache_sub_gz,
+            verify: VerifyMode::GzipDecompressedSha256 {
+                expected: &sub_sha,
+                max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+            },
+            freshness: CacheFreshness::ContentAddressed,
+            magic_ext: None,
+            max_bytes: MAX_ARCH_SUMMARY_BYTES as u64,
+            cancel_flag,
         },
-        CacheFreshness::ContentAddressed,
-        None,
-        MAX_ARCH_SUMMARY_BYTES as u64,
-        cancel_flag,
         |done, total| {
             on_event(OfflineCacheEvent::DownloadingAsset {
                 label: summary_label.clone(),
@@ -605,13 +622,15 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         let cache_cmeta = cache_repo.join(&cmeta_rel);
         download_verified_file(
             client,
-            &cmeta_urls,
-            &cache_cmeta,
-            VerifyMode::None,
-            CacheFreshness::ContentAddressed,
-            None,
-            MAX_OSTREE_META_BYTES as u64,
-            cancel_flag,
+            &VerifiedFileRequest {
+                urls: &cmeta_urls,
+                cache_dest: &cache_cmeta,
+                verify: VerifyMode::None,
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: None,
+                max_bytes: MAX_OSTREE_META_BYTES as u64,
+                cancel_flag,
+            },
             |_, _| {},
         )
         .await?;
@@ -629,13 +648,15 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         let cache_didx = cache_repo.join(&didx_rel);
         download_verified_file(
             client,
-            &didx_urls,
-            &cache_didx,
-            VerifyMode::None,
-            CacheFreshness::ContentAddressed,
-            None,
-            MAX_OSTREE_META_BYTES as u64,
-            cancel_flag,
+            &VerifiedFileRequest {
+                urls: &didx_urls,
+                cache_dest: &cache_didx,
+                verify: VerifyMode::None,
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: None,
+                max_bytes: MAX_OSTREE_META_BYTES as u64,
+                cancel_flag,
+            },
             |_, _| {},
         )
         .await?;
@@ -660,13 +681,15 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         let cache_sb = cache_repo.join(&sb_rel);
         download_verified_file(
             client,
-            &sb_urls,
-            &cache_sb,
-            VerifyMode::RawSha256(&sb_expected_sha),
-            CacheFreshness::ContentAddressed,
-            None,
-            MAX_OSTREE_META_BYTES as u64,
-            cancel_flag,
+            &VerifiedFileRequest {
+                urls: &sb_urls,
+                cache_dest: &cache_sb,
+                verify: VerifyMode::RawSha256(&sb_expected_sha),
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: None,
+                max_bytes: MAX_OSTREE_META_BYTES as u64,
+                cancel_flag,
+            },
             |_, _| {},
         )
         .await?;
@@ -701,13 +724,15 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
                 .collect();
             download_verified_file(
                 client,
-                &commit_urls,
-                &cache_commit,
-                VerifyMode::RawSha256(commit_hex),
-                CacheFreshness::ContentAddressed,
-                None,
-                MAX_OSTREE_META_BYTES as u64,
-                cancel_flag,
+                &VerifiedFileRequest {
+                    urls: &commit_urls,
+                    cache_dest: &cache_commit,
+                    verify: VerifyMode::RawSha256(commit_hex),
+                    freshness: CacheFreshness::ContentAddressed,
+                    magic_ext: None,
+                    max_bytes: MAX_OSTREE_META_BYTES as u64,
+                    cancel_flag,
+                },
                 |_, _| {},
             )
             .await?;
@@ -742,13 +767,15 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
             let lbl = ref_entry.ref_name.clone();
             let (_, part_sz) = download_verified_file(
                 client,
-                &part_urls,
-                &cache_part,
-                VerifyMode::RawSha256(&part.sha256),
-                CacheFreshness::ContentAddressed,
-                None,
-                MAX_ASSET_BYTES,
-                cancel_flag,
+                &VerifiedFileRequest {
+                    urls: &part_urls,
+                    cache_dest: &cache_part,
+                    verify: VerifyMode::RawSha256(&part.sha256),
+                    freshness: CacheFreshness::ContentAddressed,
+                    magic_ext: None,
+                    max_bytes: MAX_ASSET_BYTES,
+                    cancel_flag,
+                },
                 |done, _| {
                     on_event(OfflineCacheEvent::DownloadingAsset {
                         label: lbl.clone(),
@@ -784,13 +811,15 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
             };
             let (_, fb_sz) = download_verified_file(
                 client,
-                &fb_urls,
-                &cache_fb,
-                verify,
-                CacheFreshness::ContentAddressed,
-                None,
-                MAX_ASSET_BYTES,
-                cancel_flag,
+                &VerifiedFileRequest {
+                    urls: &fb_urls,
+                    cache_dest: &cache_fb,
+                    verify,
+                    freshness: CacheFreshness::ContentAddressed,
+                    magic_ext: None,
+                    max_bytes: MAX_ASSET_BYTES,
+                    cancel_flag,
+                },
                 |done, _| {
                     on_event(OfflineCacheEvent::DownloadingAsset {
                         label: lbl.clone(),

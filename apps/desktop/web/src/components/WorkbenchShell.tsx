@@ -39,6 +39,7 @@ import {
 import { summarizePipelineProgress } from "../stores/pipelineProgress";
 import { PayloadPreviewModal } from "./PayloadPreviewModal";
 import { RecipeModal, copyTextToClipboard } from "./RecipeModal";
+import { AppUpdateBanner } from "./shared/AppUpdateBanner";
 import { ToolsModal } from "./ToolsModal";
 import { Button } from "./ui/Button";
 import { announceStatus } from "./ui/LiveRegion";
@@ -950,6 +951,8 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             </select>
           </div>
         </header>
+
+        <AppUpdateBanner maxWidthClass="max-w-5xl" />
 
         {/* Slim Web Recipe Studio Banner (Download / OS Picker live cleanly in Step 3) */}
         {webLiveRecipe && (

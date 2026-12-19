@@ -92,39 +92,39 @@ export const FEATURED_RECIPE_TEMPLATES: FeaturedRecipeTemplate[] = [
       "ko-KR": "165Hz Steam 게이머",
     },
     title: {
-      en: "Fedora KDE 45 Gaming Rig",
-      "zh-CN": "Fedora KDE 45 高刷游戏主机",
-      "ja-JP": "Fedora KDE 45 ゲーミングPC",
-      "ko-KR": "Fedora KDE 45 고주사율 게이밍 PC",
+      en: "Bazzite KDE Gaming Rig",
+      "zh-CN": "Bazzite KDE 满血游戏主机",
+      "ja-JP": "Bazzite KDE ゲーミングPC",
+      "ko-KR": "Bazzite KDE 고주사율 게이밍 PC",
     },
     subtitle: {
-      en: "Wayland VRR, 32-bit Vulkan, GameMode, MangoHud, Steam, ProtonUp-Qt, Heroic & Discord.",
+      en: "Pre-baked Steam, Proton, Wayland VRR, GameMode, MangoHud, ProtonUp-Qt, Heroic & Discord.",
       "zh-CN":
-        "原生底部任务栏与 Wayland VRR 可变刷新率，配齐 Steam、ProtonUp-Qt、帧率监控与语音。",
+        "原生内置 Steam、Proton、Wayland VRR 可变刷新率与手柄驱动，开箱即玩 3A 大作。",
       "ja-JP":
-        "Wayland VRR、32-bit Vulkan、GameMode、MangoHud、Steam、ProtonUp-Qt、Discordを一括導入。",
+        "Steam・Proton・Wayland VRR・GameMode・MangoHud・ProtonUp-Qt・Discordを標準搭載。",
       "ko-KR":
-        "Wayland VRR, 32-bit Vulkan, GameMode, MangoHud, Steam, ProtonUp-Qt 및 Discord 완비.",
+        "Steam, Proton, Wayland VRR, GameMode, MangoHud, ProtonUp-Qt 및 Discord 기본 탑재.",
     },
     build: (region, lang) => ({
       schema_version: 1,
       name:
         lang === "zh-CN"
-          ? "Fedora KDE 高刷 Steam 游戏方案"
+          ? "Bazzite KDE 高刷 Steam 游戏方案"
           : lang === "ja-JP"
-            ? "Fedora KDE 45 Steamゲーミング構成"
+            ? "Bazzite KDE Steamゲーミング構成"
             : lang === "ko-KR"
-              ? "Fedora KDE 45 Steam & Proton 게이밍 구성"
-              : "Fedora KDE 45 Steam & Proton Rig",
+              ? "Bazzite KDE Steam & Proton 게이밍 구성"
+              : "Bazzite KDE Steam & Proton Rig",
       description:
         lang === "zh-CN"
-          ? "Fedora KDE 45 + Wayland VRR + Steam + ProtonUp-Qt + 游戏运行库"
+          ? "Bazzite KDE (Atomic) + 预装 Steam / Wayland VRR + ProtonUp-Qt"
           : lang === "ja-JP"
-            ? "Fedora KDE 45 + Wayland VRR + Steam + ProtonUp-Qt + ゲーミング基盤"
+            ? "Bazzite KDE (Atomic) + Steam / Wayland VRR + ProtonUp-Qt"
             : lang === "ko-KR"
-              ? "Fedora KDE 45 + Wayland VRR + Steam + ProtonUp-Qt + 게이밍 런타임"
-              : "Fedora KDE 45 + Wayland VRR + Steam + ProtonUp-Qt + Gaming Runtime",
-      distro_id: "fedora-kde-45",
+              ? "Bazzite KDE (Atomic) + Steam / Wayland VRR + ProtonUp-Qt"
+              : "Bazzite KDE (Atomic) + Pre-baked Steam / Wayland VRR + ProtonUp-Qt",
+      distro_id: "bazzite-kde",
       include_live_entry: true,
       region_profile: region,
       experience: {

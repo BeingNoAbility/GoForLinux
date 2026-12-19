@@ -3,15 +3,20 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Copy,
   Database,
+  Download,
+  FileText,
   HardDrive,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   Wrench,
   X,
 } from "lucide-react";
 import { translateBackendError } from "../lib/errorTranslator";
+import { gflApi } from "../lib/ipc";
 import { formatDiskVolumesSummary } from "../lib/validation";
 import {
   useBuildPipeline,
@@ -20,6 +25,8 @@ import {
   useIntentConfig,
 } from "../state/wizardStore";
 import { useBuildStore } from "../stores/buildStore";
+import type { DiagnosticLogInfo } from "../types/gfl";
+import { copyTextToClipboard } from "./RecipeModal";
 import { formatSize } from "./flash/PartitionBlueprints";
 import { Button } from "./ui/Button";
 import { Field, TextInput } from "./ui/Field";
@@ -34,10 +41,11 @@ export function ToolsModal({
 }: {
   open: boolean;
   onClose: () => void;
-  initialTab?: "restore" | "cache";
+  initialTab?: "restore" | "cache" | "diagnostics";
 }) {
-  const { uiLang, t } = useEnvironment();
-  const { output } = useIntentConfig();
+  const { uiLang, t, activeUiMode } = useEnvironment();
+  const { distroId, output, localization, useMirrors, githubMirror } =
+    useIntentConfig();
   const {
     usbDisks,
     includeFixedUsb,
@@ -54,6 +62,7 @@ export function ToolsModal({
   const {
     isBusy,
     restoringUsb,
+    buildError,
     restoreUsbError,
     restoreUsbResult,
     clearRestoreUsbStatus,
@@ -61,12 +70,63 @@ export function ToolsModal({
   } = useBuildPipeline();
 
   const titleId = useId();
-  const [activeTab, setActiveTab] = useState<"restore" | "cache">(initialTab);
+  const [activeTab, setActiveTab] = useState<"restore" | "cache" | "diagnostics">(
+    initialTab,
+  );
   const [selectedDiskId, setSelectedDiskId] = useState<string>(
     () => output.target_disk_id ?? usbDisks[0]?.disk_id ?? "",
   );
   const [restoreLabel, setRestoreLabel] = useState("USB_DRIVE");
   const [confirmStep, setConfirmStep] = useState(false);
+  const [diagInfo, setDiagInfo] = useState<DiagnosticLogInfo | null>(null);
+  const [loadingDiag, setLoadingDiag] = useState(false);
+  const [exportingDiag, setExportingDiag] = useState(false);
+  const [diagExportPath, setDiagExportPath] = useState<string | null>(null);
+  const [diagError, setDiagError] = useState<string | null>(null);
+  const [copiedLogPath, setCopiedLogPath] = useState(false);
+
+  const refreshDiagnostics = async () => {
+    setLoadingDiag(true);
+    setDiagError(null);
+    try {
+      const info = await gflApi.getDiagnosticLogInfo();
+      setDiagInfo(info);
+    } catch (err: unknown) {
+      setDiagError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingDiag(false);
+    }
+  };
+
+  const handleExportDiagnostics = async () => {
+    setExportingDiag(true);
+    setDiagError(null);
+    setDiagExportPath(null);
+    try {
+      const dest = await gflApi.pickSavePath(
+        "goforlinux-diagnostics.json",
+        "json",
+      );
+      if (!dest) return;
+      const res = await gflApi.exportDiagnosticBundle(dest, {
+        ui_mode: activeUiMode,
+        ui_lang: uiLang,
+        distro_id: distroId,
+        output_mode: output.mode,
+        region_profile: localization.region_profile,
+        use_mirrors: useMirrors,
+        github_mirror_configured: Boolean(githubMirror?.trim()),
+        last_build_error: buildError ?? null,
+        last_restore_error: restoreUsbError ?? null,
+      });
+      setDiagExportPath(res.dest_path);
+      announceStatus(t.v05.tools.diagExportSuccess, "polite");
+    } catch (err: unknown) {
+      setDiagError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setExportingDiag(false);
+    }
+  };
 
   useEffect(() => {
     if (!open) {
@@ -77,6 +137,7 @@ export function ToolsModal({
     void refreshUsbDisks();
     void refreshIsoCache();
     void refreshOfflineCache();
+    void refreshDiagnostics();
   }, [initialTab, open, refreshIsoCache, refreshOfflineCache, refreshUsbDisks]);
 
   useEffect(() => {
@@ -149,7 +210,7 @@ export function ToolsModal({
           <Tabs
             value={activeTab}
             onValueChange={(v) => {
-              setActiveTab(v as "restore" | "cache");
+              setActiveTab(v as "restore" | "cache" | "diagnostics");
               setConfirmStep(false);
             }}
             ariaLabel={t.v05.tools.title}
@@ -175,6 +236,15 @@ export function ToolsModal({
                   <span className="font-mono text-[10.5px] px-1.5 py-0.5 rounded bg-surface-2 text-fg-muted">
                     {formatSize(totalCacheBytes)}
                   </span>
+                ),
+              },
+              {
+                value: "diagnostics",
+                label: (
+                  <>
+                    <FileText className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span>{t.v05.tools.diagnosticsTab}</span>
+                  </>
                 ),
               },
             ]}
@@ -468,6 +538,104 @@ export function ToolsModal({
                     )}
                   </div>
                 )}
+              </div>
+            </TabPanel>
+
+            <TabPanel value="diagnostics" className="pt-4 space-y-4 text-xs">
+              <div className="rounded-lg bg-accent-soft border border-accent-border p-3 flex items-start gap-2 text-accent-fg leading-relaxed">
+                <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{t.v05.tools.diagPrivacyNote}</span>
+              </div>
+
+              <div className="rounded-lg bg-surface-well border border-border-subtle p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-fg-primary">
+                    {t.v05.tools.diagLogPathLabel}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {diagInfo?.log_path && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => {
+                          void copyTextToClipboard(diagInfo.log_path);
+                          setCopiedLogPath(true);
+                          window.setTimeout(() => setCopiedLogPath(false), 1800);
+                        }}
+                        leftIcon={
+                          copiedLogPath ? (
+                            <Check className="w-3 h-3 text-success-fg" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )
+                        }
+                      >
+                        {t.v05.tools.diagCopyPathBtn}
+                      </Button>
+                    )}
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={loadingDiag}
+                      onClick={() => void refreshDiagnostics()}
+                      leftIcon={
+                        !loadingDiag ? <RefreshCw className="w-3 h-3" /> : undefined
+                      }
+                    >
+                      {t.v05.tools.diagRefreshBtn}
+                    </Button>
+                  </div>
+                </div>
+                <div className="font-mono text-[11px] text-fg-muted break-all select-text">
+                  {diagInfo?.log_path || "—"}
+                  {diagInfo?.app_version
+                    ? ` · v${diagInfo.app_version} (${diagInfo.host_os}/${diagInfo.host_arch})`
+                    : ""}
+                </div>
+                <pre
+                  data-testid="diagnostics-log-tail"
+                  className="max-h-48 overflow-y-auto rounded-md bg-surface-0 border border-border-subtle p-2.5 font-mono text-[11px] text-fg-secondary whitespace-pre-wrap break-all select-text"
+                >
+                  {diagInfo?.log_tail?.trim() || t.v05.tools.diagEmptyLog}
+                </pre>
+              </div>
+
+              {diagExportPath && (
+                <div
+                  data-testid="diagnostics-export-success"
+                  className="rounded-lg bg-success-soft border border-success-border p-3 flex items-start gap-2 text-success-fg"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold">
+                      {t.v05.tools.diagExportSuccess}
+                    </div>
+                    <div className="font-mono text-[11px] break-all select-text">
+                      {diagExportPath}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {diagError && (
+                <div className="rounded-lg bg-danger-soft border border-danger-border p-3 text-danger-fg font-mono break-all">
+                  {diagError}
+                </div>
+              )}
+
+              <div className="flex justify-end">
+                <Button
+                  variant="primary"
+                  size="md"
+                  loading={exportingDiag}
+                  data-testid="export-diagnostics-btn"
+                  onClick={() => void handleExportDiagnostics()}
+                  leftIcon={<Download className="w-4 h-4" />}
+                >
+                  {exportingDiag
+                    ? t.v05.tools.diagExporting
+                    : t.v05.tools.diagExportBtn}
+                </Button>
               </div>
             </TabPanel>
           </Tabs>

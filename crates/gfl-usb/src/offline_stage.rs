@@ -1,6 +1,6 @@
 //! Staging & writing of `GFLCACHE` offline package and Flatpak OSTree sideload partitions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
@@ -218,31 +218,35 @@ pub fn offline_cache_partition_bytes(entries: &[(String, PathBuf, u64)]) -> Resu
     Ok(aligned)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct OfflineCachePartitionSpec<'a> {
+    pub part_offset: u64,
+    pub part_len: u64,
+    pub distro_id: &'a str,
+    pub cache_root: &'a Path,
+    pub entries: &'a [(String, PathBuf, u64)],
+    pub cancel_flag: Option<&'a AtomicBool>,
+    pub base_done: u64,
+    pub grand_total: u64,
+}
+
 pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
     dev: &mut W,
-    part_offset: u64,
-    part_len: u64,
-    distro_id: &str,
-    cache_root: &Path,
-    entries: &[(String, PathBuf, u64)],
-    cancel_flag: Option<&AtomicBool>,
+    spec: &OfflineCachePartitionSpec<'_>,
+    mut digest_collector: Option<&mut BTreeMap<String, String>>,
     progress: &mut dyn FnMut(WriteProgress),
-    base_done: u64,
-    grand_total: u64,
 ) -> Result<(usize, u64), UsbError> {
     let mut builder = Fat32Builder::new(
         dev,
-        part_offset,
-        part_len,
+        spec.part_offset,
+        spec.part_len,
         OFFLINE_CACHE_LABEL,
-        &format!("{distro_id}:gflcache"),
+        &format!("{}:gflcache", spec.distro_id),
     )?;
     let mut created_dirs = BTreeSet::new();
     let mut written_files = 0usize;
     let mut written_bytes = 0u64;
-    for (rel, full_path, sz) in entries {
-        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    for (rel, full_path, sz) in spec.entries {
+        if spec.cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(UsbError::Cancelled);
         }
         if let Some(parent) = parent_of(rel)
@@ -251,11 +255,13 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
             builder.create_dir_all(parent)?;
         }
         progress(WriteProgress {
-            bytes_done: base_done.saturating_add(written_bytes),
-            bytes_total: grand_total.max(base_done.saturating_add(written_bytes)),
+            bytes_done: spec.base_done.saturating_add(written_bytes),
+            bytes_total: spec
+                .grand_total
+                .max(spec.base_done.saturating_add(written_bytes)),
             current: format!("GFLCACHE/{rel}"),
         });
-        let (mut f, meta) = open_staged_file_under_root(cache_root, full_path)?;
+        let (mut f, meta) = open_staged_file_under_root(spec.cache_root, full_path)?;
         if meta.len() != *sz {
             return Err(UsbError::Io(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -266,14 +272,26 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
                 ),
             )));
         }
-        builder.write_file(rel, &mut f, *sz)?;
+        if let Some(ref mut digests) = digest_collector
+            && crate::verify::is_manifest_verified_cache_file(rel)
+        {
+            let mut tee = crate::verify::Sha256TeeReader::new(f);
+            builder.write_file(rel, &mut tee, *sz)?;
+            digests.insert(format!("GFLCACHE/{rel}"), tee.finalize_hex());
+        } else {
+            builder.write_file(rel, &mut f, *sz)?;
+        }
         written_files += 1;
         written_bytes = written_bytes.saturating_add(*sz);
     }
     builder.finish()?;
     progress(WriteProgress {
-        bytes_done: grand_total.max(base_done.saturating_add(written_bytes)),
-        bytes_total: grand_total.max(base_done.saturating_add(written_bytes)),
+        bytes_done: spec
+            .grand_total
+            .max(spec.base_done.saturating_add(written_bytes)),
+        bytes_total: spec
+            .grand_total
+            .max(spec.base_done.saturating_add(written_bytes)),
         current: String::new(),
     });
     Ok((written_files, written_bytes))

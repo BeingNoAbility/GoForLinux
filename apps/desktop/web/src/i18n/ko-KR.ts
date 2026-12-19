@@ -1,8 +1,6 @@
 import type { Dictionary } from "./en.ts";
 
 export const koKR: Dictionary = {
-  brandSub: "쉬운 설명으로 완성하는 사전 설정 Linux 부팅 USB & VM 워크벤치",
-  demoBadge: "온라인 레시피 공방",
   regionLabel: "네트워크 지역",
   regions: {
     global: "글로벌 (기본값)",
@@ -11,7 +9,6 @@ export const koKR: Dictionary = {
     kr: "대한민국 (KR)",
   },
   nav: {
-    back: "이전",
     next: "계속",
     previewConfig: "설정 미리보기",
   },
@@ -27,9 +24,7 @@ export const koKR: Dictionary = {
       passwordPending: "비밀번호 필요",
       webLocalOnly: "PC 앱에서 로컬 설정",
       accountReady: "계정 준비됨",
-      mirrorReady: "최적 미러 선택됨",
       mirrorDefault: "공식 미러",
-      wifiConfigured: "Wi-Fi 설정됨",
       appsSelected: "선택됨",
       appsUnit: "개 앱",
       appsClean: "클린 데스크톱",
@@ -45,14 +40,12 @@ export const koKR: Dictionary = {
       pendingItems: "개 입력 필요",
       errorItems: "개 수정 필요",
       buildingLocked: "미디어 제작 중 — 설정 패널이 읽기 전용으로 잠겼습니다",
-      goToBuild: "미디어 제작으로 이동",
       webGoToExport: "레시피 내보내기 및 PC 제작",
       prevSection: "이전",
       nextSection: "다음 단계",
       hardwareOk: "호스트 UEFI 준비 완료",
       hardwareIssues: "개 하드웨어 안내",
       webWorkshopSidebarBadge: "온라인 레시피 공방",
-      resetPrefs: "초기화",
       resetPrefsTitle: "저장된 로컬 환경설정을 기본값으로 초기화",
       collapseSidebar: "사이드바 접기 (Ctrl+\\)",
       expandSidebar: "사이드바 펼치기 (Ctrl+\\)",
@@ -67,8 +60,6 @@ export const koKR: Dictionary = {
     webPrivacyNotice:
       "웹 공방에서는 배포판, 지역 및 앱 구성을 맞춤 설정할 수 있습니다. 계정 이름, 비밀번호 및 SSH 키는 데스크톱 앱에서 미디어를 제작할 때 입력합니다.",
     derivedSummaryLabel: "시스템 식별자 및 키보드",
-    editAdvanced: "고급 설정",
-    collapseAdvanced: "접기",
     passwordHint: "로그인 및 sudo 권한 승격에 필수 (최소 4자)",
     regionCardTitle: "지역 프로필, 시스템 언어 및 시간대",
     regionSwitchDesc:
@@ -121,8 +112,6 @@ export const koKR: Dictionary = {
     sectionTitle: "사전 Wi-Fi 자동 연결, 미러 속도 테스트 및 프록시",
     sectionSubtitle:
       "모든 항목은 선택 사항입니다. Wi-Fi를 미리 설정하면 설치 및 첫 로그인 전에 그래픽 드라이버와 앱을 자동으로 구성합니다.",
-    webMirrorNotice:
-      "선택한 지역의 추천 미러 서버 목록입니다. 데스크톱 앱에서는 미디어 제작 전 자동으로 속도를 측정하며 Wi-Fi 사전 설정도 지원합니다.",
     mirrorPoolPreviewBadge: "지역 추천 미러 풀",
   },
   bundleExtras: {
@@ -152,7 +141,6 @@ export const koKR: Dictionary = {
     },
   },
   flashExtras: {
-    readinessTitle: "제작 전 준비 상태 점검",
     readinessFixAction: "지금 입력하기 →",
     readinessPass: "모든 필수 설정과 대상 미디어가 준비되었습니다",
     readinessMsgs: {
@@ -167,6 +155,8 @@ export const koKR: Dictionary = {
         "로컬 ISO가 UEFI x86_64 부팅 레이아웃 검증에 실패했습니다",
       localIsoChecksumMismatch:
         "로컬 ISO의 SHA-256 해시가 공식 릴리스와 일치하지 않습니다",
+      usbDiskTooSmall:
+        "선택한 USB 드라이브 용량이 이 Linux 이미지에 비해 부족합니다 (16 GB 이상 USB 권장)",
       togoDiskTooSmall:
         "Linux To Go는 32 GB 이상의 USB 3.2 SSD 또는 NVMe 포터블 SSD가 필요합니다",
       togoSpeedTooSlow:
@@ -196,8 +186,8 @@ export const koKR: Dictionary = {
     bundleOfflineTitle:
       "선택한 앱 및 Flatpak 오프라인 USB 사전 번들링 (GFLCACHE 대기 시간 제로)",
     bundleOfflineDesc:
-      "선택 사항(16 GB 이상 USB 권장): 선택한 Flatpak 및 공식 DEB/RPM 설치 파일을 미리 USB에 담아 오프라인으로 즉시 설치합니다. 8 GB USB는 꺼 둔 상태(온라인 자동 설치)를 권장합니다.",
-    bundleOfflineBadge: "선택 · 16 GB+ USB 권장",
+      "선택 사항(32 GB 이상 USB 권장): 선택한 Flatpak 및 공식 DEB/RPM 설치 파일을 미리 USB에 담아 오프라인으로 즉시 설치합니다. 16 GB USB는 꺼 둔 상태(온라인 자동 설치)를 권장합니다.",
+    bundleOfflineBadge: "선택 · 32 GB+ USB 권장",
     stages: {
       payload: "페이로드",
       download: "ISO 및 오프라인 앱",
@@ -237,8 +227,6 @@ export const koKR: Dictionary = {
     rawWriteLockHint: "USB 원시 섹터 기록 중 — 분리하지 마세요",
     openDiskMgmtBtn: "Windows 디스크 관리 열기 (diskmgmt.msc)",
     openPowerCfgBtn: "전원 옵션 열기 (powercfg.cpl)",
-    unallocatedBadgePrefix: "내장 할당되지 않은 공간:",
-    bootHotkeyBadgePrefix: "부팅 메뉴 키:",
     antiFormatTitle:
       "중요: Windows에서 '디스크를 포맷해야 합니다' 팝업이 뜨면 반드시 [취소]를 누르세요!",
     antiFormatBody:
@@ -253,12 +241,9 @@ export const koKR: Dictionary = {
     cheatSheetBootKeyLabel: "UEFI 부팅 메뉴 키",
     cheatSheetEntryLabel: "GRUB 메뉴 항목",
     cheatSheetDiskTipLabel: "듀얼 부팅 디스크 선택",
-    cheatSheetDiskTipSafe: "대상 디스크 / 할당되지 않은 빈 공간 확인",
-    cheatSheetDiskTipWipe: "단일 내장 디스크 자동 초기화 활성화됨",
     webHandoffTitle: "설치 레시피가 준비되었습니다 — PC에서 USB를 제작하세요",
     webHandoffBody:
       "아래 방법 중 하나를 선택해 현재 구성한 레시피를 데스크톱 앱이나 CLI로 가져와 부팅 미디어를 제작하세요:",
-    webCopyAndDownloadBtn: "레시피 복사 및 Windows 앱 다운로드",
     webCopiedAndDownloading: "레시피 복사됨! 다운로드 시작 중…",
     webMobileCopyLinkBtn: "레시피 링크 복사 (내 PC로 전송)",
     webMobileCopiedLink: "링크 복사됨! PC 브라우저에서 열어주세요",
@@ -271,9 +256,8 @@ export const koKR: Dictionary = {
       "복사된 공식 ISO는 Ventoy 드라이브의 /ISO/ 폴더에 깔끔하게 정리됩니다.",
     nativeSteamRecommendedBadge: "NTFS 공유 및 Proton 권장",
     webDownloadGuideNote:
-      "GoForLinux 데스크톱 앱 실행 후 '레시피 공유 -> 클립보드에서 붙여넣기'(또는 위의 '앱이 설치되어 있나요? 바로 열기')를 클릭하면 설정이 즉시 적용됩니다.",
+      "GoForLinux 데스크톱 앱 실행 후 시작 화면 또는 상단 바의 '레시피 가져오기'(또는 위의 '앱이 설치되어 있나요? 바로 열기')를 클릭하면 설정이 즉시 적용됩니다.",
     linuxToGo: {
-      modeBadge: "듀얼부팅 불필요 · 꽂으면 바로 쓰는 완성형 OS",
       panelTitle: "Linux To Go 포터블 SSD 워크스테이션",
       panelSubtitle:
         "고속 USB 3.2 SSD 또는 NVMe 포터블 SSD에 완전한 영구 저장 Linux 데스크톱을 직접 구축합니다. 어느 x86_64 PC에서나 UEFI 부팅 메뉴로 부팅해 파일과 앱을 그대로 이어서 사용할 수 있습니다.",
@@ -376,7 +360,6 @@ export const koKR: Dictionary = {
       isoSection: "캐시된 시스템 이미지",
       isoEmpty: "로컬에 캐시된 ISO 또는 Linux To Go 이미지가 없습니다.",
       offlineSection: "GFLCACHE 오프라인 패키지 & Flatpak OSTree",
-      offlineSummary: "개 직접 패키지 · Flatpak OSTree 객체",
       offlineDirectUnit: "개 직접 패키지",
       offlineOstreeUnit: "개 Flatpak OSTree 객체",
       offlineEmpty: "로컬에 캐시된 오프라인 패키지가 없습니다.",
@@ -393,8 +376,6 @@ export const koKR: Dictionary = {
     galleryTitle: "원클릭 추천 스타터 레시피 (자유롭게 수정 가능)",
     gallerySubtitle:
       "개발 워크스테이션, 고주사율 Steam 게이밍, 일상 노트북, 실습실 환경을 원클릭으로 불러온 뒤 원하는 대로 조정하세요.",
-    bannerPrefix: "적용된 레시피:",
-    bannerMeta: "안전 디스크 선택 모드 · 로컬 계정 및 Wi-Fi를 필요에 따라 설정하세요",
     bannerAppsSuffix: "개 앱",
     bannerDismiss: "닫기",
     modalTitle: "설치 레시피 — 사전 설정 빌드 공유 및 가져오기",
@@ -425,8 +406,6 @@ export const koKR: Dictionary = {
     importSuccess:
       "레시피가 적용되었습니다! 안전 모드가 강제 적용되었으며 로컬 계정과 네트워크를 확인하세요.",
     jumpToPasswordBtn: "관리자 비밀번호 설정하러 가기 →",
-    clipboardDetectedPrefix: "클립보드에서 레시피 감지됨:",
-    clipboardImportBtn: "클립보드 레시피 적용",
     copyRawCode: "#r= 토큰만 복사",
     copiedRawCode: "토큰 복사됨!",
     copyDeepLink: "앱 실행 링크 복사 (goforlinux://)",
@@ -437,20 +416,14 @@ export const koKR: Dictionary = {
     webHubSubtitle:
       "브라우저에서 배포판, 데스크톱 환경설정 및 필수 앱을 선택한 뒤 데스크톱 앱으로 바로 가져오세요.",
     openInDesktopBtn: "앱이 설치되어 있나요? 바로 열기",
-    downloadWindowsBtn: "레시피 복사 및 앱 다운로드",
     close: "닫기",
   },
   preflight: {
-    step1Title: "호스트 하드웨어 호환성 스캔",
-    step4Title: "호스트 듀얼 부팅 및 펌웨어 안내",
-    step4Subtitle:
-      "이 PC에서 감지된 항목입니다 — 현재 PC에 Linux를 설치하거나 듀얼 부팅할 계획이라면 아래 내용을 확인하세요.",
     firmwareUefi: "UEFI 펌웨어",
     firmwareLegacy: "레거시 BIOS",
     firmwareUnknown: "펌웨어 알 수 없음",
     secureBootOn: "Secure Boot: 켜짐",
     secureBootOff: "Secure Boot: 꺼짐",
-    wifiReady: "Wi-Fi 드라이버 준비됨",
     allClear: "이 호스트에서 듀얼 부팅이나 펌웨어 방해 요소가 감지되지 않았습니다.",
     severity: {
       info: "팁",
@@ -510,8 +483,6 @@ export const koKR: Dictionary = {
     button: "전체 용량 복원",
     restoring: "USB 복원 중...",
     modalTitle: "USB 드라이브를 전체 용량 일반 저장소로 복원하시겠습니까?",
-    modalBody:
-      "선택한 USB의 모든 Linux 부팅/ISO 파티션을 지우고 일상용 단일 전체 용량 드라이브(>32 GiB는 exFAT, <=32 GiB는 FAT32)로 다시 포맷합니다.",
     labelInput: "볼륨 레이블 (영문, 숫자, _, - · 최대 11자)",
     confirmBtn: "지우고 전체 용량 복원",
     cancelBtn: "취소",
@@ -584,7 +555,6 @@ export const koKR: Dictionary = {
     passwordConfirm: "비밀번호 확인",
     hostname: "컴퓨터 이름 (Hostname)",
     autoLogin: "시작 시 자동 로그인 (전체 초기화 모드에서는 안전상 비활성화)",
-    localeCard: "언어, 시간대 및 키보드",
     locale: "시스템 언어",
     timezone: "시간대 (IANA)",
     keyboard: "키보드 레이아웃 (XKB)",
@@ -607,7 +577,6 @@ export const koKR: Dictionary = {
     wifiHidden: "숨겨진 네트워크 (SSID 브로드캐스트 안 함)",
     wifiUsbNote:
       "보안 안내: Wi-Fi를 사전 등록하면 암호가 USB 설치 설정(Linux 권한 0600)에 저장됩니다. USB를 타인에게 빌려줄 때는 전체 용량 복원으로 초기화하세요.",
-    mirrorCard: "동시 미러 속도 측정 및 프록시",
     mirrorDesc:
       "ISO, 시스템 패키지, RPM Fusion 및 Flathub 미러를 동시에 측정하고 공식 폴백을 유지합니다.",
     runSpeedtest: "최고 속도 미러 측정",
@@ -646,8 +615,6 @@ export const koKR: Dictionary = {
     subtitle:
       "번들을 클릭해 전체 앱을 한 번에 선택하거나 번들 안에서 개별 항목만 해제할 수 있습니다. GFLCACHE 오프라인 번들링을 켜면 OS 설치 중 인터넷 없이 즉시 설치됩니다.",
     presetsTitle: "원클릭 시나리오 번들 (개별 조정 가능)",
-    curatedTitle: "검증된 공식 네이티브 패키지",
-    flathubTitle: "Flathub의 2,500개 이상 앱 검색",
     searchPlaceholder:
       "앱 검색 (예: Firefox, Telegram, Krita, Spotify, OBS)...",
     searching: "검색 중...",
@@ -659,17 +626,11 @@ export const koKR: Dictionary = {
     title: "디스크 안전 정책 및 부팅 미디어 제작",
     subtitle:
       "기본 안전 모드로 Windows 드라이브를 보호하거나, 'Linux To Go 포터블 SSD'를 선택해 내장 드라이브를 전혀 건드리지 않고 외장 SSD에서 완성된 Linux 데스크톱을 바로 실행하세요.",
-    safetyTitle: "대상 PC 디스크 안전 정책",
     safeModeTitle: "안전 사전 설정 설치 (권장)",
-    safeModeDesc:
-      "언어, 계정, Wi-Fi, 미러, 드라이버 및 앱을 자동 설정하며 설치할 디스크 확인 화면에서만 멈춥니다.",
     wipeModeTitle:
       "완전 무인 디스크 전체 초기화 (고급 — 디스크 전체 삭제)",
-    wipeModeDesc:
-      "내장 디스크가 1개인 PC를 무인으로 초기화하는 ERASES ENTIRE DISK 부팅 항목을 추가합니다(다중 디스크 PC는 보조 드라이브 보호를 위해 수동 확인으로 자동 전환). 자동 로그인은 비활성화됩니다.",
     includeLive:
       "'Live 데스크톱 체험 (PC 변경 없음)' 부팅 메뉴 항목 유지",
-    outputTitle: "출력 대상 미디어",
     modes: {
       usb_uefi:
         "부팅 가능한 UEFI USB 메모리 (적응형 FAT32 / 듀얼 ESP + ISO 9660)",
@@ -685,7 +646,6 @@ export const koKR: Dictionary = {
     browseIso: "ISO 선택...",
     inspectIso: "SHA-256 검증",
     inspectingIso: "확인 중...",
-    layoutReady: "준비됨 (UEFI x64 · 적응형 FAT32 / 듀얼 파티션)",
     layoutSingleFat32: "단일 파티션 UEFI FAT32 (< 4 GiB)",
     layoutDualEsp: "적응형 듀얼 파티션 (FAT32 ESP + ISO 9660 >= 4 GiB)",
     shaVerified: "공식 SHA-256 해시 일치",
@@ -755,9 +715,6 @@ export const koKR: Dictionary = {
       "민감한 비밀 정보는 전혀 포함되지 않습니다 — 다른 기기로 전달하거나 GoForLinux 데스크톱 앱에서 바로 여세요.",
     webRecipeQrTooLarge:
       "선택한 앱이 많아 단일 QR 코드 용량을 초과했습니다. 대신 '레시피 링크 복사' 또는 .gfl.json 다운로드를 사용해 주세요.",
-    modeSelectorTitle: "어떤 Linux 미디어를 제작할까요?",
-    modeSelectorSubtitle:
-      "목적을 먼저 선택하면 안전 검사, 이미지 형식 및 디스크 안내가 자동으로 맞춰집니다.",
     modeCards: {
       usb_uefi: {
         title: "UEFI USB 설치 디스크",
@@ -804,8 +761,6 @@ export const koKR: Dictionary = {
     toolsBtn: "디스크 및 캐시 도구",
     clipboardBanner: {
       detected: "클립보드에서 GoForLinux 레시피를 감지했습니다:",
-      importBtn: "레시피 가져오기",
-      dismissBtn: "닫기",
     },
     preflightModal: {
       title: "현재 PC 하드웨어 및 펌웨어 점검",
@@ -844,7 +799,6 @@ export const koKR: Dictionary = {
       showPassword: "비밀번호 표시",
       hidePassword: "비밀번호 숨기기",
       mirrorSummaryPrefix: "최적 미러:",
-      mirrorAdjustBtn: "미러 및 프록시",
       mirrorProxyTitle: "미러 속도 테스트 및 수동 프록시 (선택)",
     },
     flash: {
@@ -870,9 +824,6 @@ export const koKR: Dictionary = {
       summaryMode: "제작 모드",
       summaryAccount: "관리자 계정",
       summaryApps: "선택된 앱",
-      summaryOffline: "오프라인 사전 번들링",
-      summaryOfflineOn: "활성화됨 (GFLCACHE)",
-      summaryOfflineOff: "설치 시 온라인 다운로드",
       ctaMissingPrefix: "먼저 완료하세요:",
       showExternalSsdBtn: "외장 포터블 SSD 표시",
       benchStepPrompt:
@@ -915,15 +866,30 @@ export const koKR: Dictionary = {
       completionEntryWipe: "전체 디스크 무인 삭제 (ERASES DISK)",
     },
     tools: {
-      title: "디스크 및 캐시 도구",
+      title: "도구 및 진단 로그",
       subtitle:
-        "Linux 부팅 USB를 일반 전체 용량으로 복원하거나 로컬에 캐시된 이미지 및 오프라인 패키지를 정리합니다.",
+        "Linux 부팅 USB 전체 용량 복원, 로컬 캐시 관리, 또는 민감 정보가 제거된 진단 보고서를 내보낼 수 있습니다.",
       restoreTab: "USB 용량 복원",
       cacheTab: "로컬 캐시",
+      diagnosticsTab: "진단 및 로그",
       selectDriveLabel: "복원할 USB 드라이브 선택",
       noDrivesFound: "이동식 USB가 감지되지 않았습니다. 연결 후 새로 고침을 누르세요.",
       restoreWarningHint:
         "선택한 드라이브의 모든 파티션과 파일이 삭제되고 단일 전체 용량 파티션으로 재포맷됩니다.",
+      diagLogPathLabel: "롤링 로그 파일 경로",
+      diagPrivacyNote:
+        "비밀번호, Wi-Fi 키, 프록시 자격 증명 및 토큰은 로그 기록 및 내보내기 전에 자동으로 마스킹됩니다.",
+      diagExportBtn: "민감 정보 제거 진단 보고서 내보내기 (.json)",
+      diagExporting: "내보내는 중…",
+      diagExportSuccess: "진단 보고서가 저장되었습니다:",
+      diagRefreshBtn: "로그 새로 고침",
+      diagEmptyLog: "아직 기록된 로그가 없습니다.",
+      diagCopyPathBtn: "경로 복사",
+    },
+    updateBanner: {
+      availablePrefix: "새 GoForLinux 버전이 출시되었습니다:",
+      viewReleaseBtn: "릴리스 보기",
+      dismissLabel: "업데이트 알림 닫기",
     },
     webHandoff: {
       summaryTitle: "현재 레시피 요약",
@@ -980,6 +946,7 @@ export const koKR: Dictionary = {
       ],
       expertCta: "전문가 워크벤치 열기",
       footerNote: "두 모드는 동일한 설정을 공유하므로 언제든 전환해도 입력 내용이 사라지지 않습니다.",
+      importRecipeBtn: "웹에서 미리 구성하셨나요? 레시피 가져오기",
       blockerWarningTitle: "이 컴퓨터에 대한 중요 안내",
     },
     shell: {
@@ -1002,7 +969,8 @@ export const koKR: Dictionary = {
       usbTitle: "컴퓨터에 설치 (Windows와 듀얼 부팅 또는 교체)",
       usbDesc:
         "범용 Linux 설치 USB를 만듭니다. 재부팅 후 Windows 옆에 함께 설치하거나 원하는 디스크를 직접 확인해 설치할 수 있습니다.",
-      usbTip: "8 GB 이상의 빈 USB 메모리만 있으면 됩니다",
+      usbTip: "16 GB 이상의 빈 USB 메모리만 있으면 됩니다",
+      betaBadge: "Beta",
       advancedToggle: "Ventoy 멀티부팅, 가상 머신 시드 또는 전체 디스크 자동 삭제가 필요하신가요?",
       advancedSummary: "Ventoy 드라이브, VM 시드 ISO, 가상 디스크 또는 전문가 모드 전환",
       advancedSwitchExpert: "고급/초기화 옵션을 위해 전문가 모드로 전환",
@@ -1055,6 +1023,8 @@ export const koKR: Dictionary = {
       desktopStyleDefault: "배포판 기본 레이아웃",
       webRegionTitle: "사용 지역",
       webRegionHint: "지역에 맞는 필수 앱, 입력기, 빠른 미러 서버를 자동으로 맞춰줍니다.",
+      bazziteCnMirrorHint:
+        "안내: Bazzite 게이밍 이미지는 약 8 GB입니다 (16 GB 이상 USB 필요). 중국 본토 네트워크에서는 4단계에서 HTTPS GitHub 미러를 설정해 다운로드 속도를 높일 수 있습니다.",
     },
     appsStep: {
       title: "자주 쓰는 앱도 함께 설치해 드릴까요?",

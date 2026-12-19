@@ -5,7 +5,8 @@ use std::mem::size_of;
 
 use gfl_schema::WifiConfig;
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE,
+    ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, PROPERTYKEY,
+    RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::NetworkManagement::WiFi::{
@@ -13,6 +14,12 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
     WLAN_PROFILE_GET_PLAINTEXT_KEY, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
     WlanGetProfile, WlanOpenHandle, WlanQueryInterface, wlan_interface_state_connected,
     wlan_intf_opcode_current_connection,
+};
+use windows_sys::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PropVariantClear, PropVariantToInt32,
+};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
@@ -26,11 +33,15 @@ use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutNameW;
+use windows_sys::Win32::UI::Shell::PropertiesSystem::{
+    GPS_DEFAULT, PSGetPropertyKeyFromName, SHGetPropertyStoreFromParsingName,
+};
+use windows_sys::core::{GUID, HRESULT};
 
 use crate::mapping::{
-    WlanXmlClassification, classify_gpu_device, classify_wifi_device, classify_wlan_profile_xml,
-    evaluate_preflight_advisories_full, infer_oem_boot_hotkey, klid_to_xkb,
-    windows_locale_to_posix, windows_tz_to_iana,
+    PreflightSignals, WlanXmlClassification, classify_gpu_device, classify_wifi_device,
+    classify_wlan_profile_xml, evaluate_preflight_advisories_from_signals, infer_oem_boot_hotkey,
+    klid_to_xkb, windows_locale_to_posix, windows_tz_to_iana,
 };
 use crate::win_disks::{
     has_locked_bitlocker_fixed_volume, probe_max_internal_unallocated_bytes,
@@ -326,22 +337,170 @@ fn detect_fast_startup() -> Option<bool> {
     Some(hiberboot == 1 && hibernate.unwrap_or(1) == 1)
 }
 
-fn detect_bitlocker_active() -> Option<bool> {
-    let mut known = false;
-    if let Some(bl_key) = open_reg_subkey(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Control\BitLockerStatus",
-    ) && let Some(boot_status) = query_reg_dword(&bl_key, "BootStatus")
-    {
-        // `BootStatus == 1` indicates active BitLocker protection on the OS volume;
-        // `0` / `2` indicate unprotected or suspended states.
-        if boot_status == 1 {
-            return Some(true);
-        }
-        known = true;
+/// Classify Windows Shell `System.Volume.BitLockerProtection` integer status (unprivileged).
+///
+/// Documented Microsoft Shell values:
+/// - `1` = On (encrypted & protected)
+/// - `2` = Off (unencrypted)
+/// - `3` = Encrypting
+/// - `4` = Decrypting
+/// - `5` = Suspended (still BitLocker-encrypted on disk)
+/// - `6` = Locked
+/// - `7` = Waiting for activation (Windows 11 Home / OEM Device Encryption pre-encrypted)
+/// - `8` = Waiting for activation + suspended
+fn classify_shell_bitlocker_protection(status: i32) -> Option<bool> {
+    match status {
+        1 | 3 | 4 | 5 | 6 | 7 | 8 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Unprivileged read-only query of Windows Explorer's `System.Volume.BitLockerProtection`
+/// property on the OS drive (catches Windows 11 Home / OEM Device Encryption even when unlocked).
+fn query_shell_bitlocker_protection(volume_root: &str) -> Option<bool> {
+    use std::ffi::c_void;
+
+    // IID_IPropertyStore = {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+    static IID_IPROPERTYSTORE: GUID = GUID {
+        data1: 0x886d_8eeb,
+        data2: 0x8cf2,
+        data3: 0x4446,
+        data4: [0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99],
+    };
+    // Canonical fallback for `System.Volume.BitLockerProtection`:
+    // FMTID {2D15A9A1-A556-4189-91AD-027458F11A07}, pid 1717.
+    static FALLBACK_BITLOCKER_PKEY: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID {
+            data1: 0x2d15_a9a1,
+            data2: 0xa556,
+            data3: 0x4189,
+            data4: [0x91, 0xad, 0x02, 0x74, 0x58, 0xf1, 0x1a, 0x07],
+        },
+        pid: 1717,
+    };
+
+    #[repr(C)]
+    struct IPropertyStoreVtbl {
+        query_interface: *const c_void,
+        add_ref: *const c_void,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+        get_count: *const c_void,
+        get_at: *const c_void,
+        get_value:
+            unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut PROPVARIANT) -> HRESULT,
     }
 
-    // Check secondary fixed internal drives for locked BitLocker volumes (`ERROR_FVE_LOCKED_VOLUME`).
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    let co_hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let should_uninit = co_hr == S_OK || co_hr == S_FALSE;
+    if !should_uninit && co_hr != RPC_E_CHANGED_MODE {
+        return None;
+    }
+    let _com_guard = ComGuard(should_uninit);
+
+    let path_w = wide_nul(volume_root);
+    let mut store_ptr: *mut c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        SHGetPropertyStoreFromParsingName(
+            path_w.as_ptr(),
+            std::ptr::null_mut(),
+            GPS_DEFAULT,
+            &raw const IID_IPROPERTYSTORE,
+            &raw mut store_ptr,
+        )
+    };
+    if hr < 0 || store_ptr.is_null() {
+        return None;
+    }
+
+    // Prefer Windows's public canonical property-schema lookup (`PSGetPropertyKeyFromName`)
+    // over hardcoded internal GUIDs, falling back to the verified FMTID/PID if unavailable.
+    let prop_name_w = wide_nul("System.Volume.BitLockerProtection");
+    let mut pkey: PROPERTYKEY = FALLBACK_BITLOCKER_PKEY;
+    let _ = unsafe { PSGetPropertyKeyFromName(prop_name_w.as_ptr(), &raw mut pkey) };
+
+    let vtbl = unsafe { *(store_ptr as *const *const IPropertyStoreVtbl) };
+    let mut prop: PROPVARIANT = unsafe { std::mem::zeroed() };
+    let get_hr = unsafe { ((*vtbl).get_value)(store_ptr, &raw const pkey, &raw mut prop) };
+    let mut val = 0i32;
+    let conv_hr = if get_hr >= 0 {
+        unsafe { PropVariantToInt32(&raw const prop, &raw mut val) }
+    } else {
+        -1
+    };
+    unsafe {
+        let _ = PropVariantClear(&raw mut prop);
+        ((*vtbl).release)(store_ptr);
+    }
+    if get_hr >= 0 && conv_hr >= 0 {
+        classify_shell_bitlocker_protection(val)
+    } else {
+        None
+    }
+}
+
+fn system_drive_root() -> String {
+    let drive = std::env::var("SystemDrive")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            s.len() == 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':'
+        })
+        .unwrap_or_else(|| "C:".to_string());
+    format!(r"{drive}\")
+}
+
+fn detect_bitlocker_active() -> Option<bool> {
+    let mut known = false;
+
+    // 1. Check standard BitLockerStatus and Windows 11 Home / OEM Control\BitLocker\Status keys.
+    for subkey in [
+        r"SYSTEM\CurrentControlSet\Control\BitLockerStatus",
+        r"SYSTEM\CurrentControlSet\Control\BitLocker\Status",
+    ] {
+        if let Some(bl_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, subkey) {
+            if let Some(boot_status) = query_reg_dword(&bl_key, "BootStatus") {
+                if boot_status == 1 {
+                    return Some(true);
+                }
+                known = true;
+            }
+            if let Some(conv) = query_reg_dword(&bl_key, "ConversionStatus") {
+                // `ConversionStatus` > 0 indicates encrypting / encrypted / decrypting volume.
+                if conv > 0 {
+                    return Some(true);
+                }
+                known = true;
+            }
+        }
+    }
+
+    // 2. Query Windows Explorer's unprivileged `System.Volume.BitLockerProtection` on the OS drive.
+    // This catches Windows 11 Home / OEM Automatic Device Encryption ("Waiting for activation")
+    // and suspended encrypted drives without requiring Administrator elevation.
+    match query_shell_bitlocker_protection(&system_drive_root()) {
+        Some(true) => return Some(true),
+        Some(false) => known = true,
+        None => {}
+    }
+
+    // 3. Check secondary fixed internal drives for locked BitLocker volumes (`ERROR_FVE_LOCKED_VOLUME`).
     if has_locked_bitlocker_fixed_volume() {
         return Some(true);
     }
@@ -594,18 +753,18 @@ impl HostInfoService for WindowsHostInfoService {
         let total_ram_bytes = detect_total_ram_bytes();
         let cache_free_bytes = query_win_cache_free_bytes();
         let host_arch = Some(std::env::consts::ARCH.to_string());
-        let advisories = evaluate_preflight_advisories_full(
+        let advisories = evaluate_preflight_advisories_from_signals(&PreflightSignals {
             firmware,
             secure_boot,
-            &gpus,
+            gpus: &gpus,
             intel_rst_vmd_active,
             fast_startup_enabled,
             bitlocker_active,
-            &wifi_adapters,
+            wifi_adapters: &wifi_adapters,
             max_internal_unallocated_bytes,
             total_ram_bytes,
-            false,
-        );
+            is_apple_silicon_mac: false,
+        });
 
         HostPreflightReport {
             firmware,
@@ -688,4 +847,28 @@ pub(crate) fn register_hkcu_url_protocol(open_command: &str) -> Result<(), Platf
     let cmd_key = create_hkcu_subkey_writable(r"Software\Classes\goforlinux\shell\open\command")?;
     set_reg_sz_value(&cmd_key, None, open_command)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_bitlocker_protection_classification_catches_oem_device_encryption() {
+        assert_eq!(classify_shell_bitlocker_protection(1), Some(true)); // On
+        assert_eq!(classify_shell_bitlocker_protection(2), Some(false)); // Off
+        assert_eq!(classify_shell_bitlocker_protection(3), Some(true)); // Encrypting
+        assert_eq!(classify_shell_bitlocker_protection(5), Some(true)); // Suspended (still encrypted)
+        assert_eq!(classify_shell_bitlocker_protection(6), Some(true)); // Locked
+        assert_eq!(classify_shell_bitlocker_protection(7), Some(true)); // OEM Device Encryption waiting for activation
+        assert_eq!(classify_shell_bitlocker_protection(8), Some(true)); // Waiting + suspended
+        assert_eq!(classify_shell_bitlocker_protection(0), None); // Unknown
+    }
+
+    #[test]
+    fn bitlocker_and_preflight_probe_run_unprivileged_without_panicking() {
+        let _ = detect_bitlocker_active();
+        let report = WindowsHostInfoService.run_preflight_scan();
+        assert!(report.total_ram_bytes.unwrap_or(0) > 0);
+    }
 }

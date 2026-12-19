@@ -2,10 +2,10 @@ use std::path::PathBuf;
 
 use gfl_adapter::{generate_payload, generate_payload_with_pinned_hashes};
 use gfl_engine::default_cache_root;
-use gfl_engine::download::download_distro_iso;
+use gfl_engine::download::{CatalogDownloadRequest, download_distro_iso};
 use gfl_engine::usb::{
-    VerifiedMediaReport, build_virtual_usb_image, flash_usb_direct, restore_usb_full_capacity,
-    verify_media_path_or_device,
+    UsbFlashSpec, VerifiedMediaReport, build_virtual_usb_image, flash_usb_direct,
+    restore_usb_full_capacity, verify_media_path_or_device,
 };
 use gfl_mirror::build_client;
 use gfl_platform::native_disk_service;
@@ -77,21 +77,34 @@ pub fn cmd_write_dir(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn cmd_flash_usb(
-    cat: &RemoteCatalog,
-    intent_path: PathBuf,
-    iso: Option<PathBuf>,
-    disk: String,
-    allow_fixed_usb: bool,
-    expected_size: Option<u64>,
-    expected_serial: Option<String>,
-    bundle_packages: bool,
-    offline_cache_dir: Option<PathBuf>,
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
-    yes: bool,
-) -> Result<(), CliError> {
+pub struct FlashUsbCliArgs<'a> {
+    pub intent_path: PathBuf,
+    pub iso: Option<PathBuf>,
+    pub disk: String,
+    pub allow_fixed_usb: bool,
+    pub expected_size: Option<u64>,
+    pub expected_serial: Option<String>,
+    pub bundle_packages: bool,
+    pub offline_cache_dir: Option<PathBuf>,
+    pub use_mirrors: bool,
+    pub github_mirror: Option<&'a str>,
+    pub yes: bool,
+}
+
+pub async fn cmd_flash_usb(cat: &RemoteCatalog, args: FlashUsbCliArgs<'_>) -> Result<(), CliError> {
+    let FlashUsbCliArgs {
+        intent_path,
+        iso,
+        disk,
+        allow_fixed_usb,
+        expected_size,
+        expected_serial,
+        bundle_packages,
+        offline_cache_dir,
+        use_mirrors,
+        github_mirror,
+        yes,
+    } = args;
     if !yes {
         return Err(CliError::Msg(
             "refusing to wipe disk without `--yes` confirmation flag".into(),
@@ -110,15 +123,17 @@ pub async fn cmd_flash_usb(
             let client = build_client();
             let (dl_path, _sha) = download_distro_iso(
                 &client,
-                cat,
-                &spec.id,
-                &cache_dest,
-                intent.localization.region_profile,
-                &intent.localization.timezone,
-                &intent.mirrors.iso,
-                intent.mirrors.use_mirrors,
-                effective_gm,
-                None,
+                &CatalogDownloadRequest {
+                    cat,
+                    distro_id: &spec.id,
+                    out: &cache_dest,
+                    region: intent.localization.region_profile,
+                    timezone: &intent.localization.timezone,
+                    preferred_mirrors: &intent.mirrors.iso,
+                    use_mirrors: intent.mirrors.use_mirrors,
+                    github_mirror: effective_gm,
+                    cancel: None,
+                },
                 make_cli_download_logger(),
             )
             .await?;
@@ -136,13 +151,16 @@ pub async fn cmd_flash_usb(
     let mut last_pct = 101u64;
     let res = flash_usb_direct(
         svc.as_ref(),
-        &disk,
-        &iso_path,
-        &payload,
-        allow_fixed_usb,
-        expected_size,
-        expected_serial.as_deref(),
-        resolved.stage_dir.clone(),
+        UsbFlashSpec {
+            disk_id: &disk,
+            iso: &iso_path,
+            payload: &payload,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial: expected_serial.as_deref(),
+            offline_cache_dir: resolved.stage_dir.clone(),
+            cancel: None,
+        },
         &mut |p| {
             if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total)
                 && pct != last_pct

@@ -9,10 +9,13 @@ import rawCatalog from "../../../../../catalog/catalog.v1.json" with { type: "js
 import rawFlathubTop from "../../../../../catalog/flathub-top.json" with { type: "json" };
 import { PRESET_FLATPAK_SEEDS } from "../data/presetFlatpakSeeds.ts";
 import type {
+  AppUpdateInfo,
   BenchmarkUsbRequest,
   BuildRequest,
   BuildResult,
   CatalogResponse,
+  DiagnosticBundleResult,
+  DiagnosticLogInfo,
   FlathubAppCard,
   GflRecipe,
   HostInfoResponse,
@@ -40,7 +43,6 @@ import type {
   WifiConfig,
   WifiImportOutcome,
 } from "../types/gfl.ts";
-import { enrichBundledCatalog } from "./catalogOverlay.ts";
 import {
   encodeRecipeShareHash,
   importRecipeTextOrShare,
@@ -48,13 +50,11 @@ import {
   validateRecipe,
 } from "./recipe.ts";
 import { resolveSoftwareForDistro } from "./softwareModel.ts";
-import { isValidTimezone } from "./validation.ts";
+import { isValidOfficialReleaseUrl, isValidTimezone } from "./validation.ts";
 
 export const APP_MODE: "desktop" | "web" = "web";
 
-const BUNDLED_CATALOG = enrichBundledCatalog(
-  rawCatalog as unknown as RemoteCatalog,
-);
+const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
 
 const WEB_FLATHUB_CATALOG: FlathubAppCard[] = (() => {
   const byId = new Map<string, FlathubAppCard>();
@@ -298,6 +298,33 @@ export const gflApi = {
 
   async openPowerOptions(): Promise<void> {
     throw new Error("Power Options requires the Windows Desktop App.");
+  },
+
+  async openReleasePage(url: string): Promise<void> {
+    if (typeof window !== "undefined" && isValidOfficialReleaseUrl(url)) {
+      window.open(url.trim(), "_blank", "noopener,noreferrer");
+    }
+  },
+
+  async getDiagnosticLogInfo(): Promise<DiagnosticLogInfo> {
+    return {
+      app_version: "web",
+      host_os: "browser",
+      host_arch: "web",
+      log_path: "",
+      log_tail: "",
+    };
+  },
+
+  async exportDiagnosticBundle(
+    _destPath: string,
+    _frontendContext?: Record<string, unknown> | null,
+  ): Promise<DiagnosticBundleResult> {
+    throw new Error("Diagnostic bundle export requires the GoForLinux Desktop App.");
+  },
+
+  async checkAppUpdate(_proxy?: ProxyConfig): Promise<AppUpdateInfo | null> {
+    return null;
   },
 
   async cancelBuild(): Promise<boolean> {

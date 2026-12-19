@@ -119,23 +119,7 @@ async function checkNoHorizontalOverflow(page, label) {
 }
 
 function buildDesktopCatalogFixture() {
-  const base = JSON.parse(fs.readFileSync(path.join(repoRoot, "catalog/catalog.v1.json"), "utf8"));
-  const builtins = JSON.parse(fs.readFileSync(path.join(repoRoot, "catalog/builtins.v04.json"), "utf8"));
-  const catalog = structuredClone(base);
-  for (const [k, v] of Object.entries(builtins.mirror_pools || {})) {
-    if (!catalog.mirror_pools[k]) catalog.mirror_pools[k] = v;
-  }
-  for (const d of catalog.distros) {
-    const e = builtins.distro_enrichments?.[d.id];
-    if (e?.togo) d.togo = e.togo;
-  }
-  for (const d of builtins.extra_distros || []) {
-    if (!catalog.distros.some((x) => x.id === d.id)) catalog.distros.push(d);
-  }
-  for (const a of builtins.extra_curated_apps || []) {
-    if (!catalog.curated_apps.some((x) => x.id === a.id)) catalog.curated_apps.push(a);
-  }
-  return catalog;
+  return JSON.parse(fs.readFileSync(path.join(repoRoot, "catalog/catalog.v1.json"), "utf8"));
 }
 
 async function auditWebStudio(browser) {
@@ -349,6 +333,18 @@ async function auditDesktopWorkbench(browser) {
                 return null;
               case "scan_ventoy_targets":
                 return [];
+              case "check_app_update":
+                return null;
+              case "get_diagnostic_log_info":
+                return {
+                  log_path: "/tmp/goforlinux.log",
+                  log_tail: "INFO goforlinux_desktop: GoForLinux Desktop started",
+                  app_version: "1.0.0-rc.1",
+                  host_os: "windows",
+                  host_arch: "x86_64",
+                };
+              case "export_diagnostic_bundle":
+                return { path: "/tmp/goforlinux-diagnostics.json", size_bytes: 1024 };
               default:
                 return null;
             }

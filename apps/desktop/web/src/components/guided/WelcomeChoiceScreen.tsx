@@ -1,14 +1,18 @@
+import { useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
   Check,
   Compass,
+  FileUp,
   Languages,
   SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
 import { UI_LANG_LABELS, type UiLang } from "../../i18n";
 import { useEnvironment } from "../../state/wizardStore";
+import { RecipeModal } from "../RecipeModal";
+import { AppUpdateBanner } from "../shared/AppUpdateBanner";
 import { ThemeToggle } from "../ui/ThemeToggle";
 
 const UI_LANG_ORDER: UiLang[] = ["en", "zh-CN", "ja-JP", "ko-KR"];
@@ -16,6 +20,7 @@ const UI_LANG_ORDER: UiLang[] = ["en", "zh-CN", "ja-JP", "ko-KR"];
 export function WelcomeChoiceScreen() {
   const { isTauri, uiLang, setUiLang, setUiMode, setGuidedStep, t, hostPreflight } =
     useEnvironment();
+  const [importModalOpen, setImportModalOpen] = useState(false);
 
   const blockerAdvisories =
     isTauri
@@ -24,6 +29,7 @@ export function WelcomeChoiceScreen() {
 
   return (
     <div className="h-dvh w-full overflow-y-auto bg-surface-1 gfl-ambient-bg text-fg-primary flex flex-col">
+      <AppUpdateBanner maxWidthClass="max-w-4xl" />
       {/* Minimal Top Bar */}
       <header className="w-full max-w-4xl mx-auto px-4 sm:px-6 pt-4 sm:pt-6 pb-2 flex items-center justify-between gap-3 shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -178,9 +184,20 @@ export function WelcomeChoiceScreen() {
             </button>
           </div>
 
-          <p className="text-center text-xs text-fg-muted">
-            {t.guided.welcome.footerNote}
-          </p>
+          <div className="flex flex-col items-center gap-3 text-center">
+            <p className="text-xs text-fg-muted">
+              {t.guided.welcome.footerNote}
+            </p>
+            <button
+              type="button"
+              data-testid="welcome-import-recipe"
+              onClick={() => setImportModalOpen(true)}
+              className="gfl-touch-target inline-flex items-center gap-2 px-4 h-9 rounded-xl bg-surface-2 hover:bg-surface-hover border border-border-control text-xs font-semibold text-accent-fg shadow-card transition cursor-pointer"
+            >
+              <FileUp className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>{t.guided.welcome.importRecipeBtn}</span>
+            </button>
+          </div>
 
           {/* Gentle Desktop-Only Blocker Advisory (e.g. Legacy BIOS) */}
           {blockerAdvisories.length > 0 && (
@@ -216,6 +233,12 @@ export function WelcomeChoiceScreen() {
           )}
         </div>
       </main>
+      {importModalOpen && (
+        <RecipeModal
+          initialTab="import"
+          onClose={() => setImportModalOpen(false)}
+        />
+      )}
     </div>
   );
 }

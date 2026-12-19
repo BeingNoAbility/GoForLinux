@@ -2,8 +2,8 @@ use std::path::PathBuf;
 
 use gfl_adapter::generate_togo_seed_files;
 use gfl_engine::default_cache_root;
-use gfl_engine::download::download_togo_image;
-use gfl_engine::usb::{build_virtual_togo_image, flash_togo_direct};
+use gfl_engine::download::{CatalogDownloadRequest, download_togo_image};
+use gfl_engine::usb::{ToGoFlashSpec, build_virtual_togo_image, flash_togo_direct};
 use gfl_mirror::build_client;
 use gfl_platform::native_disk_service;
 use gfl_schema::RemoteCatalog;
@@ -13,17 +13,44 @@ use crate::commands::CliError;
 use crate::commands::download::{make_cli_download_logger, resolve_cli_offline_cache};
 use crate::commands::recipe::load_intent;
 
-#[allow(clippy::too_many_arguments)]
+pub struct BuildVirtualTogoCliArgs {
+    pub intent_path: PathBuf,
+    pub image: PathBuf,
+    pub out: PathBuf,
+    pub size_gib: u64,
+    pub bundle_packages: bool,
+    pub offline_cache_dir: Option<PathBuf>,
+    pub use_mirrors: bool,
+}
+
+pub struct FlashTogoCliArgs<'a> {
+    pub intent_path: PathBuf,
+    pub image: Option<PathBuf>,
+    pub disk: String,
+    pub allow_fixed_usb: bool,
+    pub expected_size: Option<u64>,
+    pub expected_serial: Option<String>,
+    pub bundle_packages: bool,
+    pub offline_cache_dir: Option<PathBuf>,
+    pub skip_speed_gate: bool,
+    pub use_mirrors: bool,
+    pub github_mirror: Option<&'a str>,
+    pub yes: bool,
+}
+
 pub async fn cmd_build_virtual_togo(
     cat: &RemoteCatalog,
-    intent_path: PathBuf,
-    image: PathBuf,
-    out: PathBuf,
-    size_gib: u64,
-    bundle_packages: bool,
-    offline_cache_dir: Option<PathBuf>,
-    use_mirrors: bool,
+    args: BuildVirtualTogoCliArgs,
 ) -> Result<(), CliError> {
+    let BuildVirtualTogoCliArgs {
+        intent_path,
+        image,
+        out,
+        size_gib,
+        bundle_packages,
+        offline_cache_dir,
+        use_mirrors,
+    } = args;
     let mut intent = load_intent(&intent_path)?;
     if !use_mirrors {
         intent.mirrors.use_mirrors = false;
@@ -60,22 +87,24 @@ pub async fn cmd_build_virtual_togo(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn cmd_flash_togo(
     cat: &RemoteCatalog,
-    intent_path: PathBuf,
-    image: Option<PathBuf>,
-    disk: String,
-    allow_fixed_usb: bool,
-    expected_size: Option<u64>,
-    expected_serial: Option<String>,
-    bundle_packages: bool,
-    offline_cache_dir: Option<PathBuf>,
-    skip_speed_gate: bool,
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
-    yes: bool,
+    args: FlashTogoCliArgs<'_>,
 ) -> Result<(), CliError> {
+    let FlashTogoCliArgs {
+        intent_path,
+        image,
+        disk,
+        allow_fixed_usb,
+        expected_size,
+        expected_serial,
+        bundle_packages,
+        offline_cache_dir,
+        skip_speed_gate,
+        use_mirrors,
+        github_mirror,
+        yes,
+    } = args;
     if !yes {
         return Err(CliError::Msg(
             "refusing to wipe USB SSD without `--yes` confirmation flag".into(),
@@ -117,14 +146,17 @@ pub async fn cmd_flash_togo(
             let client = build_client();
             let (dl_path, sha) = download_togo_image(
                 &client,
-                cat,
-                &spec.id,
-                &cache_dest,
-                intent.localization.region_profile,
-                &intent.localization.timezone,
-                intent.mirrors.use_mirrors,
-                effective_gm,
-                None,
+                &CatalogDownloadRequest {
+                    cat,
+                    distro_id: &spec.id,
+                    out: &cache_dest,
+                    region: intent.localization.region_profile,
+                    timezone: &intent.localization.timezone,
+                    preferred_mirrors: &[],
+                    use_mirrors: intent.mirrors.use_mirrors,
+                    github_mirror: effective_gm,
+                    cancel: None,
+                },
                 make_cli_download_logger(),
             )
             .await?;
@@ -140,16 +172,18 @@ pub async fn cmd_flash_togo(
     let mut last_pct = 101u64;
     let res = flash_togo_direct(
         svc.as_ref(),
-        &disk,
-        &image_path,
-        &seed_files,
-        expected_zst_sha,
-        allow_fixed_usb,
-        expected_size,
-        expected_serial.as_deref(),
-        resolved.stage_dir.clone(),
-        skip_speed_gate,
-        None,
+        ToGoFlashSpec {
+            disk_id: &disk,
+            image_path: &image_path,
+            seed_files: &seed_files,
+            expected_compressed_sha256: expected_zst_sha,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial: expected_serial.as_deref(),
+            offline_cache_dir: resolved.stage_dir.clone(),
+            skip_speed_gate,
+            cancel: None,
+        },
         &mut |p| {
             if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total)
                 && pct != last_pct

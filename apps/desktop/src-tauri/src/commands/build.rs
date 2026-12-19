@@ -12,9 +12,10 @@ use gfl_adapter::{
 };
 use gfl_download::{DownloadEvent, OfflineCacheEvent};
 use gfl_engine::download::{
-    MediaAcquireEvent, acquire_verified_iso_stream, acquire_verified_togo_image_stream,
+    MediaAcquireEvent, MediaAcquireRequest, acquire_verified_iso_stream,
+    acquire_verified_togo_image_stream,
 };
-use gfl_engine::offline::resolve_offline_cache;
+use gfl_engine::offline::{OfflineCacheRequest, resolve_offline_cache};
 use gfl_engine::usb::{
     build_virtual_usb_image_cancellable, copy_file_cancellable, resolve_and_verify_target_disk,
 };
@@ -400,17 +401,19 @@ pub async fn execute_build(
             let mut mirror = String::new();
             let (iso_src, sha) = acquire_verified_iso_stream(
                 &http_client,
-                &cat,
-                &spec,
-                &request.intent.output.iso_source,
-                request.skip_local_checksum,
-                &state.iso_cache_dir,
-                request.intent.localization.region_profile,
-                &request.intent.localization.timezone,
-                &request.intent.mirrors.iso,
-                request.intent.mirrors.use_mirrors,
-                request.intent.network.github_mirror.as_deref(),
-                Some(Arc::clone(&state.cancel_flag)),
+                &MediaAcquireRequest {
+                    cat: &cat,
+                    spec: &spec,
+                    iso_source: &request.intent.output.iso_source,
+                    skip_local_checksum: request.skip_local_checksum,
+                    iso_cache_dir: &state.iso_cache_dir,
+                    region: request.intent.localization.region_profile,
+                    timezone: &request.intent.localization.timezone,
+                    preferred_mirrors: &request.intent.mirrors.iso,
+                    use_mirrors: request.intent.mirrors.use_mirrors,
+                    github_mirror: request.intent.network.github_mirror.as_deref(),
+                    cancel: Some(Arc::clone(&state.cancel_flag)),
+                },
                 |ev| forward_media_event(&on_event, ev, spec.iso.size_bytes, &mut mirror),
             )
             .await
@@ -458,12 +461,14 @@ pub async fn execute_build(
 
         let resolved_cache = resolve_offline_cache(
             &http_client,
-            &request.intent,
-            &cat,
-            &state.offline_cache_dir,
-            false,
-            None,
-            Some(state.cancel_flag.as_ref()),
+            OfflineCacheRequest {
+                intent: &request.intent,
+                cat: &cat,
+                cache_root: &state.offline_cache_dir,
+                bundle_flag: false,
+                explicit_dir: None,
+                cancel: Some(state.cancel_flag.as_ref()),
+            },
             make_offline_event_forwarder(on_event.clone()),
         )
         .await
@@ -616,16 +621,19 @@ pub async fn execute_build(
         let mut mirror = String::new();
         let (togo_image_path, verified_sha) = acquire_verified_togo_image_stream(
             &http_client,
-            &cat,
-            &spec,
-            &request.intent.output.iso_source,
-            request.skip_local_checksum,
-            &state.iso_cache_dir,
-            request.intent.localization.region_profile,
-            &request.intent.localization.timezone,
-            request.intent.mirrors.use_mirrors,
-            request.intent.network.github_mirror.as_deref(),
-            Some(Arc::clone(&state.cancel_flag)),
+            &MediaAcquireRequest {
+                cat: &cat,
+                spec: &spec,
+                iso_source: &request.intent.output.iso_source,
+                skip_local_checksum: request.skip_local_checksum,
+                iso_cache_dir: &state.iso_cache_dir,
+                region: request.intent.localization.region_profile,
+                timezone: &request.intent.localization.timezone,
+                preferred_mirrors: &[],
+                use_mirrors: request.intent.mirrors.use_mirrors,
+                github_mirror: request.intent.network.github_mirror.as_deref(),
+                cancel: Some(Arc::clone(&state.cancel_flag)),
+            },
             |ev| forward_media_event(&on_event, ev, fallback_total, &mut mirror),
         )
         .await
@@ -634,12 +642,14 @@ pub async fn execute_build(
 
         let resolved_cache = resolve_offline_cache(
             &http_client,
-            &request.intent,
-            &cat,
-            &state.offline_cache_dir,
-            false,
-            None,
-            Some(state.cancel_flag.as_ref()),
+            OfflineCacheRequest {
+                intent: &request.intent,
+                cat: &cat,
+                cache_root: &state.offline_cache_dir,
+                bundle_flag: false,
+                explicit_dir: None,
+                cancel: Some(state.cancel_flag.as_ref()),
+            },
             make_offline_event_forwarder(on_event.clone()),
         )
         .await
@@ -765,17 +775,19 @@ pub async fn execute_build(
     let mut mirror = String::new();
     let (iso_path, verified_sha) = acquire_verified_iso_stream(
         &http_client,
-        &cat,
-        &spec,
-        &request.intent.output.iso_source,
-        request.skip_local_checksum,
-        &state.iso_cache_dir,
-        request.intent.localization.region_profile,
-        &request.intent.localization.timezone,
-        &request.intent.mirrors.iso,
-        request.intent.mirrors.use_mirrors,
-        request.intent.network.github_mirror.as_deref(),
-        Some(Arc::clone(&state.cancel_flag)),
+        &MediaAcquireRequest {
+            cat: &cat,
+            spec: &spec,
+            iso_source: &request.intent.output.iso_source,
+            skip_local_checksum: request.skip_local_checksum,
+            iso_cache_dir: &state.iso_cache_dir,
+            region: request.intent.localization.region_profile,
+            timezone: &request.intent.localization.timezone,
+            preferred_mirrors: &request.intent.mirrors.iso,
+            use_mirrors: request.intent.mirrors.use_mirrors,
+            github_mirror: request.intent.network.github_mirror.as_deref(),
+            cancel: Some(Arc::clone(&state.cancel_flag)),
+        },
         |ev| forward_media_event(&on_event, ev, spec.iso.size_bytes, &mut mirror),
     )
     .await
@@ -784,12 +796,14 @@ pub async fn execute_build(
 
     let resolved_cache = resolve_offline_cache(
         &http_client,
-        &request.intent,
-        &cat,
-        &state.offline_cache_dir,
-        false,
-        None,
-        Some(state.cancel_flag.as_ref()),
+        OfflineCacheRequest {
+            intent: &request.intent,
+            cat: &cat,
+            cache_root: &state.offline_cache_dir,
+            bundle_flag: false,
+            explicit_dir: None,
+            cancel: Some(state.cancel_flag.as_ref()),
+        },
         make_offline_event_forwarder(on_event.clone()),
     )
     .await

@@ -117,6 +117,19 @@ pub enum PlatformError {
     Io(#[from] std::io::Error),
 }
 
+/// Fast (<5 ms) probe indicating whether `org.freedesktop.UDisks2` is available on the Linux
+/// system D-Bus (always returns `false` on non-Linux hosts).
+pub fn linux_udisks2_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        udisks2_dbus::SystemDbusClient::is_service_available()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Bus type reported by OS storage subsystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -270,161 +283,59 @@ fn build_high_entropy_patterns() -> [AlignedBlock4K; 4] {
     patterns
 }
 
-/// Core 4 KiB random write benchmark engine operating on an isolated target (`temp_file` or a
-/// freshly wipe-authorized raw disk). Never reads/modifies live user filesystem sectors in place!
-///
-/// Calls `sync_fn` once every `batch_sync_every` writes (when `batch_sync_every > 0`) and
-/// `final_sync_fn` once at the end of the run *before* stopping the elapsed timer, so volatile
-/// write buffers are committed to media without charging per-4K hardware `NVMe FLUSH` latency.
-#[allow(clippy::too_many_arguments)]
-fn run_4k_random_write_probe_inner<T: Write + Seek>(
-    target: &mut T,
-    window_start: u64,
-    window_bytes: u64,
-    reported_disk_bytes: u64,
-    duration_budget: Duration,
-    disk_id: &str,
+/// Input specification for [`run_4k_random_write_probe`].
+#[derive(Debug, Clone, Copy)]
+pub struct Probe4KSpec<'a> {
+    pub window_start: u64,
+    pub window_bytes: u64,
+    pub reported_disk_bytes: u64,
+    pub duration_budget: Duration,
+    pub disk_id: &'a str,
+    pub is_usb_ssd_candidate: bool,
+    pub method: BenchmarkMethod,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BenchmarkSampleStats<'a> {
+    disk_id: &'a str,
+    size_bytes: u64,
+    random_4k_write_mbps: f64,
+    iops_4k: f64,
+    samples_written: u32,
+    elapsed_ms: u64,
     is_usb_ssd_candidate: bool,
     method: BenchmarkMethod,
-    batch_sync_every: u32,
-    mut batch_sync_fn: impl FnMut(&mut T) -> std::io::Result<()>,
-    mut final_sync_fn: impl FnMut(&mut T) -> std::io::Result<()>,
-) -> std::io::Result<UsbSpeedBenchmarkReport> {
-    const MAX_SLOTS: usize = 1024;
-    const MIN_WRITE_SAMPLES: u32 = 8;
-
-    let rel_offsets = select_scattered_4k_offsets(window_bytes, MAX_SLOTS)?;
-    let patterns = build_high_entropy_patterns();
-
-    // Untimed warmup to wake USB 3.x Selective Suspend / NVMe APST links.
-    let warmup_count = WARMUP_4K_WRITES.min(rel_offsets.len());
-    for (i, &rel) in rel_offsets.iter().take(warmup_count).enumerate() {
-        target.seek(SeekFrom::Start(window_start + rel))?;
-        target.write_all(&patterns[i & 3].0)?;
-    }
-
-    let min_samples = MIN_WRITE_SAMPLES.min(rel_offsets.len() as u32).max(1);
-    let mut samples_written = 0u32;
-    let start_ts = Instant::now();
-
-    while samples_written < MAX_BENCHMARK_4K_SAMPLES {
-        let slot_idx = ((samples_written as usize) + warmup_count) % rel_offsets.len();
-        let offset = window_start + rel_offsets[slot_idx];
-        let pat = &patterns[(samples_written as usize) & 3];
-
-        target.seek(SeekFrom::Start(offset))?;
-        target.write_all(&pat.0)?;
-        samples_written += 1;
-
-        if batch_sync_every > 0 && samples_written.is_multiple_of(batch_sync_every) {
-            batch_sync_fn(target)?;
-        }
-
-        if samples_written >= min_samples && start_ts.elapsed() >= duration_budget {
-            break;
-        }
-    }
-    // Force final media commit inside the timed window so drive write-back buffers cannot fake pass.
-    final_sync_fn(target)?;
-    let elapsed = start_ts.elapsed();
-
-    let secs = elapsed.as_secs_f64().max(1e-6);
-    let total_written_bytes = u64::from(samples_written) * 4096;
-    let random_4k_write_mbps = (total_written_bytes as f64) / secs / 1_000_000.0;
-    let iops_4k = f64::from(samples_written) / secs;
-    let elapsed_ms = elapsed.as_millis() as u64;
-
-    Ok(build_togo_benchmark_report(
-        disk_id,
-        reported_disk_bytes,
-        random_4k_write_mbps,
-        iops_4k,
-        samples_written,
-        elapsed_ms,
-        is_usb_ssd_candidate,
-        method,
-    ))
 }
 
 /// Core 4 KiB random write benchmark engine operating on an isolated target (`temp_file` or a
 /// freshly wipe-authorized raw disk). Never reads/modifies live user filesystem sectors in place!
-#[allow(clippy::too_many_arguments)]
 pub fn run_4k_random_write_probe<T: Write + Seek>(
     target: &mut T,
-    window_start: u64,
-    window_bytes: u64,
-    reported_disk_bytes: u64,
-    duration_budget: Duration,
-    disk_id: &str,
-    is_usb_ssd_candidate: bool,
-    method: BenchmarkMethod,
+    spec: &Probe4KSpec<'_>,
     mut sync_fn: impl FnMut(&mut T) -> std::io::Result<()>,
 ) -> std::io::Result<UsbSpeedBenchmarkReport> {
-    let batch = match method {
+    const MAX_SLOTS: usize = 1024;
+    const MIN_WRITE_SAMPLES: u32 = 8;
+
+    let batch_sync_every = match spec.method {
         BenchmarkMethod::TempFileBuffered => BUFFERED_SYNC_BATCH_WRITES,
         BenchmarkMethod::TempFileDirectIo
         | BenchmarkMethod::PostWipeRawDevice
         | BenchmarkMethod::HardwareBusProbe => 0,
     };
-    let mut final_sync = |t: &mut T| sync_fn(t);
-    if batch == 0 {
-        run_4k_random_write_probe_inner(
-            target,
-            window_start,
-            window_bytes,
-            reported_disk_bytes,
-            duration_budget,
-            disk_id,
-            is_usb_ssd_candidate,
-            method,
-            0,
-            |_| Ok(()),
-            &mut final_sync,
-        )
-    } else {
-        let mut batched_sync = |t: &mut T| final_sync(t);
-        // Share the single closure by wrapping through a no-op batch when `batch == 0`; for
-        // `batch > 0`, perform periodic flush inside a dedicated loop via `run_4k_random_write_probe_batched`.
-        run_4k_random_write_probe_batched(
-            target,
-            window_start,
-            window_bytes,
-            reported_disk_bytes,
-            duration_budget,
-            disk_id,
-            is_usb_ssd_candidate,
-            method,
-            batch,
-            &mut batched_sync,
-        )
-    }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn run_4k_random_write_probe_batched<T: Write + Seek>(
-    target: &mut T,
-    window_start: u64,
-    window_bytes: u64,
-    reported_disk_bytes: u64,
-    duration_budget: Duration,
-    disk_id: &str,
-    is_usb_ssd_candidate: bool,
-    method: BenchmarkMethod,
-    batch_sync_every: u32,
-    sync_fn: &mut dyn FnMut(&mut T) -> std::io::Result<()>,
-) -> std::io::Result<UsbSpeedBenchmarkReport> {
-    const MAX_SLOTS: usize = 1024;
-    const MIN_WRITE_SAMPLES: u32 = 8;
-
-    let rel_offsets = select_scattered_4k_offsets(window_bytes, MAX_SLOTS)?;
+    let rel_offsets = select_scattered_4k_offsets(spec.window_bytes, MAX_SLOTS)?;
     let patterns = build_high_entropy_patterns();
 
+    // Untimed warmup to wake USB 3.x Selective Suspend / NVMe APST links.
     let warmup_count = WARMUP_4K_WRITES.min(rel_offsets.len());
     for (i, &rel) in rel_offsets.iter().take(warmup_count).enumerate() {
-        target.seek(SeekFrom::Start(window_start + rel))?;
+        target.seek(SeekFrom::Start(spec.window_start + rel))?;
         target.write_all(&patterns[i & 3].0)?;
     }
-    sync_fn(target)?;
+    if batch_sync_every > 0 {
+        sync_fn(target)?;
+    }
 
     let min_samples = MIN_WRITE_SAMPLES.min(rel_offsets.len() as u32).max(1);
     let mut samples_written = 0u32;
@@ -432,7 +343,7 @@ fn run_4k_random_write_probe_batched<T: Write + Seek>(
 
     while samples_written < MAX_BENCHMARK_4K_SAMPLES {
         let slot_idx = ((samples_written as usize) + warmup_count) % rel_offsets.len();
-        let offset = window_start + rel_offsets[slot_idx];
+        let offset = spec.window_start + rel_offsets[slot_idx];
         let pat = &patterns[(samples_written as usize) & 3];
 
         target.seek(SeekFrom::Start(offset))?;
@@ -443,10 +354,11 @@ fn run_4k_random_write_probe_batched<T: Write + Seek>(
             sync_fn(target)?;
         }
 
-        if samples_written >= min_samples && start_ts.elapsed() >= duration_budget {
+        if samples_written >= min_samples && start_ts.elapsed() >= spec.duration_budget {
             break;
         }
     }
+    // Force final media commit inside the timed window so drive write-back buffers cannot fake pass.
     sync_fn(target)?;
     let elapsed = start_ts.elapsed();
 
@@ -456,29 +368,29 @@ fn run_4k_random_write_probe_batched<T: Write + Seek>(
     let iops_4k = f64::from(samples_written) / secs;
     let elapsed_ms = elapsed.as_millis() as u64;
 
-    Ok(build_togo_benchmark_report(
+    Ok(build_togo_benchmark_report(BenchmarkSampleStats {
+        disk_id: spec.disk_id,
+        size_bytes: spec.reported_disk_bytes,
+        random_4k_write_mbps,
+        iops_4k,
+        samples_written,
+        elapsed_ms,
+        is_usb_ssd_candidate: spec.is_usb_ssd_candidate,
+        method: spec.method,
+    }))
+}
+
+fn build_togo_benchmark_report(stats: BenchmarkSampleStats<'_>) -> UsbSpeedBenchmarkReport {
+    let BenchmarkSampleStats {
         disk_id,
-        reported_disk_bytes,
+        size_bytes,
         random_4k_write_mbps,
         iops_4k,
         samples_written,
         elapsed_ms,
         is_usb_ssd_candidate,
         method,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_togo_benchmark_report(
-    disk_id: &str,
-    size_bytes: u64,
-    random_4k_write_mbps: f64,
-    iops_4k: f64,
-    samples_written: u32,
-    elapsed_ms: u64,
-    is_usb_ssd_candidate: bool,
-    method: BenchmarkMethod,
-) -> UsbSpeedBenchmarkReport {
+    } = stats;
     let passes_capacity_gate = size_bytes >= MIN_LINUX_TO_GO_DISK_BYTES;
     let passes_speed_gate = match method {
         BenchmarkMethod::HardwareBusProbe => is_usb_ssd_candidate,
@@ -667,7 +579,7 @@ pub fn benchmark_4k_in_mounted_dir(
     let _cleanup = TempFileCleanup(probe_path.clone());
 
     let (mut primary_file, mut direct_io_active) = open_direct_io_temp_file(&probe_path)?;
-    let is_ssd = disk.is_ssd_like.unwrap_or(!disk.removable);
+    let is_ssd = disk.is_ssd_like.unwrap_or(false) || disk.bus == StorageBus::Thunderbolt;
 
     let max_slots = if file_bytes >= TEMP_BENCHMARK_FILE_BYTES {
         1024
@@ -699,18 +611,16 @@ pub fn benchmark_4k_in_mounted_dir(
     }
 
     if !direct_io_active {
-        let res = run_4k_random_write_probe_batched(
-            &mut primary_file,
-            0,
-            file_bytes,
-            disk.size_bytes,
+        let spec = Probe4KSpec {
+            window_start: 0,
+            window_bytes: file_bytes,
+            reported_disk_bytes: disk.size_bytes,
             duration_budget,
-            &disk.disk_id,
-            is_ssd,
-            BenchmarkMethod::TempFileBuffered,
-            BUFFERED_SYNC_BATCH_WRITES,
-            &mut |f| f.sync_data(),
-        );
+            disk_id: &disk.disk_id,
+            is_usb_ssd_candidate: is_ssd,
+            method: BenchmarkMethod::TempFileBuffered,
+        };
+        let res = run_4k_random_write_probe(&mut primary_file, &spec, |f| f.sync_data());
         // Ensure final media commit is also reflected (already synced at end of batched loop).
         drop(primary_file);
         return res;
@@ -805,16 +715,16 @@ pub fn benchmark_4k_in_mounted_dir(
     let iops_4k = f64::from(samples_written) / secs;
     let elapsed_ms = elapsed.as_millis() as u64;
 
-    Ok(build_togo_benchmark_report(
-        &disk.disk_id,
-        disk.size_bytes,
+    Ok(build_togo_benchmark_report(BenchmarkSampleStats {
+        disk_id: &disk.disk_id,
+        size_bytes: disk.size_bytes,
         random_4k_write_mbps,
         iops_4k,
         samples_written,
         elapsed_ms,
-        is_ssd,
-        BenchmarkMethod::TempFileDirectIo,
-    ))
+        is_usb_ssd_candidate: is_ssd,
+        method: BenchmarkMethod::TempFileDirectIo,
+    }))
 }
 
 fn verify_regular_benchmark_file(f: std::fs::File) -> std::io::Result<std::fs::File> {
@@ -917,17 +827,17 @@ fn open_direct_io_temp_file(path: &Path) -> std::io::Result<(std::fs::File, bool
 /// Read-only hardware qualification report used when a drive has no mounted writable partition
 /// (so we NEVER touch raw sectors on an unconfirmed user drive).
 pub fn hardware_bus_togo_report(disk: &PhysicalDisk) -> UsbSpeedBenchmarkReport {
-    let is_ssd = disk.is_ssd_like.unwrap_or(!disk.removable) || disk.bus == StorageBus::Thunderbolt;
-    build_togo_benchmark_report(
-        &disk.disk_id,
-        disk.size_bytes,
-        0.0,
-        0.0,
-        0,
-        0,
-        is_ssd,
-        BenchmarkMethod::HardwareBusProbe,
-    )
+    let is_ssd = disk.is_ssd_like.unwrap_or(false) || disk.bus == StorageBus::Thunderbolt;
+    build_togo_benchmark_report(BenchmarkSampleStats {
+        disk_id: &disk.disk_id,
+        size_bytes: disk.size_bytes,
+        random_4k_write_mbps: 0.0,
+        iops_4k: 0.0,
+        samples_written: 0,
+        elapsed_ms: 0,
+        is_usb_ssd_candidate: is_ssd,
+        method: BenchmarkMethod::HardwareBusProbe,
+    })
 }
 
 /// Result of restoring a USB stick back to a single full-capacity partition (`FAT32` or `exFAT`).
@@ -1039,49 +949,6 @@ impl RawUsbDevice {
             is_physical_disk,
             is_writable,
         }
-    }
-
-    /// Run a `< 1s` raw 4 KiB random write benchmark **ONLY AFTER** the user has explicitly
-    /// confirmed wiping the drive and right before streaming the `Linux To Go` image.
-    ///
-    /// Probes `[1 MiB, min(size_bytes, 4 GiB) - 1 MiB]` directly on the authorized raw handle.
-    pub fn benchmark_4k_after_wipe_consent(
-        &mut self,
-        duration_budget: Duration,
-        is_usb_ssd_candidate: bool,
-    ) -> std::io::Result<UsbSpeedBenchmarkReport> {
-        if !self.is_writable {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "cannot run post-wipe write benchmark on a read-only USB handle",
-            ));
-        }
-        const ONE_MIB: u64 = 1024 * 1024;
-        const FOUR_GIB: u64 = 4 * 1024 * ONE_MIB;
-        let window_start = if self.size_bytes >= 4 * ONE_MIB {
-            ONE_MIB
-        } else {
-            4096
-        };
-        let window_end = if self.size_bytes >= 4 * ONE_MIB {
-            (self.size_bytes.min(FOUR_GIB).saturating_sub(ONE_MIB) / 4096) * 4096
-        } else {
-            (self.size_bytes / 4096) * 4096
-        };
-        let window_bytes = window_end.saturating_sub(window_start);
-        let id = self.disk_id.clone();
-        let sz = self.size_bytes;
-        run_4k_random_write_probe(
-            &mut self.file,
-            window_start,
-            window_bytes,
-            sz,
-            duration_budget,
-            &id,
-            is_usb_ssd_candidate,
-            BenchmarkMethod::PostWipeRawDevice,
-            |f| sync_file_media(f),
-        )
     }
 
     /// Flush pending writes, ask the OS partition manager to re-read the newly written GPT table
@@ -1630,13 +1497,15 @@ mod tests {
         let mut sync_calls = 0u32;
         let rep = run_4k_random_write_probe(
             &mut buf,
-            0,
-            2 * 1024 * 1024,
-            64 * 1024 * 1024 * 1024,
-            Duration::from_millis(25),
-            "/dev/sdb",
-            true,
-            BenchmarkMethod::TempFileDirectIo,
+            &Probe4KSpec {
+                window_start: 0,
+                window_bytes: 2 * 1024 * 1024,
+                reported_disk_bytes: 64 * 1024 * 1024 * 1024,
+                duration_budget: Duration::from_millis(25),
+                disk_id: "/dev/sdb",
+                is_usb_ssd_candidate: true,
+                method: BenchmarkMethod::TempFileDirectIo,
+            },
             |_| {
                 sync_calls += 1;
                 Ok(())
@@ -1655,13 +1524,15 @@ mod tests {
         let mut buffered_syncs = 0u32;
         let rep2 = run_4k_random_write_probe(
             &mut buf2,
-            0,
-            2 * 1024 * 1024,
-            64 * 1024 * 1024 * 1024,
-            Duration::from_millis(15),
-            "/dev/sdb",
-            true,
-            BenchmarkMethod::TempFileBuffered,
+            &Probe4KSpec {
+                window_start: 0,
+                window_bytes: 2 * 1024 * 1024,
+                reported_disk_bytes: 64 * 1024 * 1024 * 1024,
+                duration_budget: Duration::from_millis(15),
+                disk_id: "/dev/sdb",
+                is_usb_ssd_candidate: true,
+                method: BenchmarkMethod::TempFileBuffered,
+            },
             |_| {
                 buffered_syncs += 1;
                 Ok(())
@@ -1703,6 +1574,14 @@ mod tests {
         assert!(rep_tb.passes_capacity_gate);
         assert!(rep_tb.passes_speed_gate);
         assert!(rep_tb.qualified_for_linux_to_go);
+
+        // Fixed external USB HDD with unknown seek-penalty (`is_ssd_like: None`) must NOT be
+        // misclassified as an SSD or allowed to bypass the 4K speed gate.
+        let mut usb_hdd = disk(7, StorageBus::Usb, false, false, 500);
+        usb_hdd.is_ssd_like = None;
+        let rep_hdd = hardware_bus_togo_report(&usb_hdd);
+        assert!(!rep_hdd.is_usb_ssd_candidate);
+        assert!(!rep_hdd.qualified_for_linux_to_go);
     }
 
     #[test]

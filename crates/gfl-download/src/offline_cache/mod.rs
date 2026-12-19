@@ -24,7 +24,7 @@ use flatpak_ostree::verify_archive_z2_filez;
 
 use apt::collect_direct_deb_jobs;
 use direct::{is_internal_cache_file, stage_direct_packages};
-use flatpak_ostree::prefetch_flatpak_ostree_repo;
+use flatpak_ostree::{OstreePrefetchRequest, prefetch_flatpak_ostree_repo};
 use rpm::collect_direct_rpm_jobs;
 
 use crate::{DownloadError, is_cancelled};
@@ -336,15 +336,17 @@ pub async fn prefetch_offline_bundle(
 
     let (staged_refs, online_only_apps, ostree_bytes) = prefetch_flatpak_ostree_repo(
         client,
-        intent,
-        catalog,
-        distro,
-        &resolved.flatpak_ids,
-        resolved.gaming_ready,
-        direct_jobs.len(),
-        cache_root,
-        stage_dir,
-        cancel_flag,
+        &OstreePrefetchRequest {
+            intent,
+            catalog,
+            distro,
+            flatpak_ids: &resolved.flatpak_ids,
+            gaming_ready: resolved.gaming_ready,
+            direct_job_count: direct_jobs.len(),
+            cache_root,
+            stage_dir,
+            cancel_flag,
+        },
         &mut on_event,
     )
     .await?;
@@ -378,7 +380,8 @@ mod tests {
     use gfl_testkit::{MockServer, Route};
 
     use super::direct::{
-        CacheFreshness, VerifyMode, download_verified_file, verify_cached_file_magic_noalloc,
+        CacheFreshness, VerifiedFileRequest, VerifyMode, download_verified_file,
+        verify_cached_file_magic_noalloc,
     };
     use super::flatpak_ostree::{
         extract_gl_extension_refs, read_bounded_meta_file, write_staged_ostree_ref,
@@ -796,15 +799,18 @@ version = 1.4
         .await;
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("obj.bin");
+        let urls = [srv.url("/bad/obj"), srv.url("/good/obj")];
         let (sha, len) = download_verified_file(
             &reqwest::Client::new(),
-            &[srv.url("/bad/obj"), srv.url("/good/obj")],
-            &dest,
-            VerifyMode::RawSha256(&good_sha),
-            CacheFreshness::ContentAddressed,
-            None,
-            MAX_ASSET_BYTES,
-            None,
+            &VerifiedFileRequest {
+                urls: &urls,
+                cache_dest: &dest,
+                verify: VerifyMode::RawSha256(&good_sha),
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: None,
+                max_bytes: MAX_ASSET_BYTES,
+                cancel_flag: None,
+            },
             |_, _| {},
         )
         .await
@@ -943,17 +949,20 @@ version = 1.4
         assert!(!verify_cached_file_magic_noalloc(&bad_cached_rpm, None));
 
         let srv = MockServer::start([("/pkg.rpm", Route::ok(valid_rpm.clone()))]).await;
+        let rpm_urls = [srv.url("/pkg.rpm")];
         let (sha, sz) = download_verified_file(
             &reqwest::Client::new(),
-            &[srv.url("/pkg.rpm")],
-            &bad_cached_rpm,
-            VerifyMode::None,
-            CacheFreshness::FloatingDirect {
-                ttl_secs: FLOATING_DIRECT_TTL_SECS,
+            &VerifiedFileRequest {
+                urls: &rpm_urls,
+                cache_dest: &bad_cached_rpm,
+                verify: VerifyMode::None,
+                freshness: CacheFreshness::FloatingDirect {
+                    ttl_secs: FLOATING_DIRECT_TTL_SECS,
+                },
+                magic_ext: None,
+                max_bytes: MAX_ASSET_BYTES,
+                cancel_flag: None,
             },
-            None,
-            MAX_ASSET_BYTES,
-            None,
             |_, _| {},
         )
         .await
@@ -964,13 +973,15 @@ version = 1.4
 
         let (sha2, _) = download_verified_file(
             &reqwest::Client::new(),
-            &[srv.url("/pkg.rpm")],
-            &bad_cached_rpm,
-            VerifyMode::RawSha256(&sha),
-            CacheFreshness::ContentAddressed,
-            Some("rpm"),
-            MAX_ASSET_BYTES,
-            None,
+            &VerifiedFileRequest {
+                urls: &rpm_urls,
+                cache_dest: &bad_cached_rpm,
+                verify: VerifyMode::RawSha256(&sha),
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: Some("rpm"),
+                max_bytes: MAX_ASSET_BYTES,
+                cancel_flag: None,
+            },
             |_, _| {},
         )
         .await
@@ -1032,22 +1043,25 @@ version = 1.4
 
         // 1. Falls back past corrupt + wrong-content mirrors and succeeds on valid `.gz`,
         //    preserving the compressed `.gz` bytes on disk while returning the decompressed SHA-256.
+        let gz_urls = [
+            srv.url("/bad/corrupt.gz"),
+            srv.url("/bad/wrong.gz"),
+            srv.url("/good/sub.gz"),
+        ];
         let (verified_sha, disk_len) = download_verified_file(
             &reqwest::Client::new(),
-            &[
-                srv.url("/bad/corrupt.gz"),
-                srv.url("/bad/wrong.gz"),
-                srv.url("/good/sub.gz"),
-            ],
-            &dest,
-            VerifyMode::GzipDecompressedSha256 {
-                expected: &raw_sha,
-                max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+            &VerifiedFileRequest {
+                urls: &gz_urls,
+                cache_dest: &dest,
+                verify: VerifyMode::GzipDecompressedSha256 {
+                    expected: &raw_sha,
+                    max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+                },
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: None,
+                max_bytes: MAX_ARCH_SUMMARY_BYTES as u64,
+                cancel_flag: None,
             },
-            CacheFreshness::ContentAddressed,
-            None,
-            MAX_ARCH_SUMMARY_BYTES as u64,
-            None,
             |_, _| {},
         )
         .await
@@ -1058,18 +1072,21 @@ version = 1.4
         assert_eq!(srv.hits("/good/sub.gz"), 1);
 
         // 2. Subsequent call hits content-addressed cache without another HTTP request.
+        let good_gz_urls = [srv.url("/good/sub.gz")];
         let (cached_sha, cached_len) = download_verified_file(
             &reqwest::Client::new(),
-            &[srv.url("/good/sub.gz")],
-            &dest,
-            VerifyMode::GzipDecompressedSha256 {
-                expected: &raw_sha,
-                max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+            &VerifiedFileRequest {
+                urls: &good_gz_urls,
+                cache_dest: &dest,
+                verify: VerifyMode::GzipDecompressedSha256 {
+                    expected: &raw_sha,
+                    max_uncompressed: MAX_ARCH_SUMMARY_BYTES,
+                },
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: None,
+                max_bytes: MAX_ARCH_SUMMARY_BYTES as u64,
+                cancel_flag: None,
             },
-            CacheFreshness::ContentAddressed,
-            None,
-            MAX_ARCH_SUMMARY_BYTES as u64,
-            None,
             |_, _| {},
         )
         .await
@@ -1081,18 +1098,21 @@ version = 1.4
         // 3. Rejects gzip bomb exceeding `max_uncompressed`.
         let bomb_dest = tmp.path().join("bomb.gz");
         let bomb_sha = hex::encode(Sha256::digest(vec![b'A'; 4096]));
+        let bomb_urls = [srv.url("/bomb/sub.gz")];
         let bomb_err = download_verified_file(
             &reqwest::Client::new(),
-            &[srv.url("/bomb/sub.gz")],
-            &bomb_dest,
-            VerifyMode::GzipDecompressedSha256 {
-                expected: &bomb_sha,
-                max_uncompressed: 1024,
+            &VerifiedFileRequest {
+                urls: &bomb_urls,
+                cache_dest: &bomb_dest,
+                verify: VerifyMode::GzipDecompressedSha256 {
+                    expected: &bomb_sha,
+                    max_uncompressed: 1024,
+                },
+                freshness: CacheFreshness::ContentAddressed,
+                magic_ext: None,
+                max_bytes: MAX_ARCH_SUMMARY_BYTES as u64,
+                cancel_flag: None,
             },
-            CacheFreshness::ContentAddressed,
-            None,
-            MAX_ARCH_SUMMARY_BYTES as u64,
-            None,
             |_, _| {},
         )
         .await
@@ -1182,15 +1202,17 @@ version = 1.4
         let mut events0 = Vec::new();
         let err0 = prefetch_flatpak_ostree_repo(
             &reqwest::Client::new(),
-            &intent,
-            &cat,
-            &distro,
-            &flatpak_ids,
-            false,
-            0,
-            &tmp0.path().join("cache"),
-            &tmp0.path().join("stage"),
-            None,
+            &OstreePrefetchRequest {
+                intent: &intent,
+                catalog: &cat,
+                distro: &distro,
+                flatpak_ids: &flatpak_ids,
+                gaming_ready: false,
+                direct_job_count: 0,
+                cache_root: &tmp0.path().join("cache"),
+                stage_dir: &tmp0.path().join("stage"),
+                cancel_flag: None,
+            },
             &mut |ev| events0.push(ev),
         )
         .await
@@ -1219,15 +1241,17 @@ version = 1.4
         let mut events2 = Vec::new();
         let err2 = prefetch_flatpak_ostree_repo(
             &reqwest::Client::new(),
-            &intent,
-            &cat,
-            &distro,
-            &flatpak_ids,
-            false,
-            2,
-            &tmp2.path().join("cache"),
-            &tmp2.path().join("stage"),
-            None,
+            &OstreePrefetchRequest {
+                intent: &intent,
+                catalog: &cat,
+                distro: &distro,
+                flatpak_ids: &flatpak_ids,
+                gaming_ready: false,
+                direct_job_count: 2,
+                cache_root: &tmp2.path().join("cache"),
+                stage_dir: &tmp2.path().join("stage"),
+                cancel_flag: None,
+            },
             &mut |ev| events2.push(ev),
         )
         .await

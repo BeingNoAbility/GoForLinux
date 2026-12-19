@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { FEATURED_RECIPE_TEMPLATES } from "../src/data/featuredRecipes";
 import {
   CURATED_NATIVE_META,
   PRESET_FLATPAK_SEEDS,
@@ -45,6 +46,7 @@ import {
   getHostFlashUiCapabilities,
   isValidGithubMirrorUrl,
   isValidLocalToGoImagePath,
+  isValidOfficialReleaseUrl,
 } from "../src/lib/validation";
 import { computeHostDefaultsPatch } from "../src/state/wizardStore";
 import { BUNDLED_CATALOG } from "../src/stores/envStore";
@@ -964,5 +966,167 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(hasRecipeParamInLocation("#other=1", "")).toBe(false);
     expect(hasRecipeParamInLocation("#r=", "")).toBe(false);
     expect(hasRecipeParamInLocation("", "?r=")).toBe(false);
+  });
+
+  it("blocks undersized 8 GB USB drives for 8.08 GB Bazzite usb_uefi and differentiates host vs USB space errors", () => {
+    const tiny8GbUsb: PhysicalDisk = {
+      disk_number: 1,
+      disk_id: "\\\\.\\PhysicalDrive1",
+      model: "Generic 8GB Stick",
+      serial: "8GB1",
+      size_bytes: 8_000_000_000,
+      bus: "usb",
+      removable: true,
+      is_system_disk: false,
+      is_ssd_like: false,
+    };
+    const ok16GbUsb: PhysicalDisk = {
+      ...tiny8GbUsb,
+      disk_id: "\\\\.\\PhysicalDrive2",
+      model: "Generic 16GB Stick",
+      size_bytes: 16_000_000_000,
+    };
+    const baseInput = {
+      displayName: "Alex",
+      username: "alex",
+      plainPassword: "password123",
+      confirmPassword: "password123",
+      hostname: "alex-pc",
+      timezone: "UTC",
+      keyboardVariant: null,
+      wifi: null,
+      proxy: { mode: "none" as const, http_url: null, https_url: null, no_proxy: "" },
+      output: {
+        mode: "usb_uefi" as const,
+        iso_source: { kind: "download" as const, local_path: null },
+        target_disk_id: tiny8GbUsb.disk_id,
+        bundle_offline_packages: false,
+      },
+      outputPath: "",
+      usbDisks: [tiny8GbUsb, ok16GbUsb],
+      isoInspection: null,
+      expectedIsoBytes: 8_080_000_000,
+      skipLocalChecksum: false,
+    };
+    const msgs = {
+      displayName: "name",
+      usernameFormat: "u",
+      usernameReserved: () => "r",
+      passwordShort: "p",
+      passwordMismatch: "pm",
+      hostname: "h",
+      timezone: "tz",
+      keyboardVariant: "kv",
+      wifiSsid: "ws",
+      wifiPsk: "wp",
+      proxyEmpty: "pe",
+      proxyInvalidUrl: () => "pi",
+      noProxyInvalid: "np",
+      passwordPending: "pp",
+      usbTargetMissing: "utm",
+      usbDiskTooSmall: "USB too small for ISO",
+      outputPathMissing: "opm",
+      localIsoMissing: "lim",
+      localIsoLayoutInvalid: "lil",
+      localIsoChecksumMismatch: "lic",
+    };
+
+    const blocked = evaluateWorkbenchReadiness(baseInput, msgs);
+    expect(blocked.canBuild).toBe(false);
+    expect(blocked.issues.some((i) => i.message === "USB too small for ISO")).toBe(true);
+
+    const allowed = evaluateWorkbenchReadiness(
+      {
+        ...baseInput,
+        output: { ...baseInput.output, target_disk_id: ok16GbUsb.disk_id },
+      },
+      msgs,
+    );
+    expect(allowed.canBuild).toBe(true);
+
+    const hostFull = translateBackendError(
+      "failed writing download cache: No space left on device (os error 28)",
+      "en",
+    );
+    expect(hostFull.headline).toContain("this computer");
+    const usbSmall = translateBackendError(
+      "Target USB drive is too small for image",
+      "en",
+    );
+    expect(usbSmall.headline).toContain("USB");
+
+    const guidedNet = translateBackendError("connection timed out", "zh-CN", "guided");
+    expect(guidedNet.suggestion).not.toContain("账号与联网");
+    const expertNet = translateBackendError("connection timed out", "zh-CN", "expert");
+    expect(expertNet.suggestion).toContain("账号与联网");
+
+    const gamerTpl = FEATURED_RECIPE_TEMPLATES.find((r) => r.id === "steam_gamer");
+    expect(gamerTpl?.build("global", "en").distro_id).toBe("bazzite-kde");
+  });
+
+  it("narrows captive-portal HTML detection without misdiagnosing unrelated errors containing html", () => {
+    for (const genuine of [
+      "unexpected HTML response (Content-Type: Some(\"text/html\"))",
+      "response intercepted by an HTML captive portal or soft 404",
+      "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb: invalid header or HTML response",
+      "mirror returned <!doctype html><html><body>Login</body></html>",
+      "proxy returned html login page",
+      "HTTP 200 Content-Type: text/html; charset=utf-8",
+      "HTTP 200 Content-Type: application/xhtml+xml",
+    ]) {
+      const msg = translateBackendError(genuine, "en");
+      expect(msg.headline, `expected captive portal for: ${genuine}`).toContain(
+        "Wi-Fi login portal",
+      );
+    }
+
+    const receiptIo = translateBackendError(
+      "failed to write /usr/share/goforlinux/setup-receipt.html: I/O error",
+      "en",
+    );
+    expect(receiptIo.headline).not.toContain("Wi-Fi login portal");
+
+    const receiptDiskFull = translateBackendError(
+      "failed writing setup-receipt.html: No space left on device (os error 28)",
+      "en",
+    );
+    expect(receiptDiskFull.headline).not.toContain("Wi-Fi login portal");
+    expect(receiptDiskFull.headline).toContain("this computer");
+
+    const htmlFilename = translateBackendError(
+      "local ISO path /tmp/html-export/ubuntu.iso does not exist",
+      "zh-CN",
+    );
+    expect(htmlFilename.headline).not.toContain("认证页面");
+  });
+
+  it("strictly allowlists official GitHub release URLs and blocks encoded traversal", () => {
+    expect(
+      isValidOfficialReleaseUrl(
+        "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0-rc.1",
+      ),
+    ).toBe(true);
+    expect(
+      isValidOfficialReleaseUrl(
+        "https://github.com/BeingNoAbility/GoForLinux/releases/latest",
+      ),
+    ).toBe(true);
+
+    for (const bad of [
+      "",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/",
+      "https://evil.example/BeingNoAbility/GoForLinux/releases/tag/v1.0.0",
+      "http://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/../../Attacker/Evil",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/%2e%2e/%2e%2e/Attacker/Evil",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/%2E%2E/evil",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0?next=https://evil.example",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0#frag",
+      "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0&calc",
+    ]) {
+      expect(isValidOfficialReleaseUrl(bad), `expected reject for: ${bad}`).toBe(
+        false,
+      );
+    }
   });
 });

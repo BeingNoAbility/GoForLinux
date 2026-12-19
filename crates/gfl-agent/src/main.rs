@@ -17,7 +17,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::apply::ApplyStage;
-use crate::installer::{KsPreMode, KsPreOptions, LiveBootOptions, StagePayloadOptions};
+use crate::installer::{
+    KsPreMode, KsPreOptions, KsPrePathOverrides, LiveBootOptions, StagePayloadOptions,
+};
 use crate::storage_guard::StorageGuardConfig;
 use crate::sys::AgentPaths;
 use crate::togo::ToGoAction;
@@ -407,11 +409,13 @@ fn main() -> ExitCode {
             let opts = KsPreOptions::from_args(
                 m,
                 wipe,
-                ks_tmp_dir,
-                rootfsbase,
-                orig_ks,
-                install_repo,
-                post_scripts_dir,
+                KsPrePathOverrides {
+                    ks_tmp_dir,
+                    rootfsbase,
+                    orig_ks,
+                    install_repo,
+                    post_scripts_dir,
+                },
                 guard_cfg,
             );
             installer::run_ks_pre(&opts)

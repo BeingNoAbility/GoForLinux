@@ -431,19 +431,50 @@ pub async fn resolve_expected_sha256_verified_with_mirror(
     .map(|r| r.sha256)
 }
 
-/// Stream a local file through SHA-256 (for user-supplied ISOs).
-pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+fn sha256_file_span_cancellable(
+    path: &Path,
+    start_offset: u64,
+    max_len: Option<u64>,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<String, DownloadError> {
+    if is_cancelled(cancel_flag) {
+        return Err(DownloadError::Cancelled);
+    }
     let mut f = std::fs::File::open(path)?;
+    if start_offset > 0 {
+        f.seek(SeekFrom::Start(start_offset))?;
+    }
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
+    let mut remaining = max_len;
     loop {
-        let n = f.read(&mut buf)?;
+        if is_cancelled(cancel_flag) {
+            return Err(DownloadError::Cancelled);
+        }
+        let want = match remaining {
+            Some(0) => break,
+            Some(r) => (r as usize).min(buf.len()),
+            None => buf.len(),
+        };
+        let n = f.read(&mut buf[..want])?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
+        if let Some(ref mut r) = remaining {
+            *r -= n as u64;
+        }
     }
     Ok(hex::encode(h.finalize()))
+}
+
+/// Stream a local file through SHA-256 (for user-supplied ISOs).
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    match sha256_file_span_cancellable(path, 0, None, None) {
+        Ok(hex) => Ok(hex),
+        Err(DownloadError::Io(e)) => Err(e),
+        Err(other) => Err(std::io::Error::other(other.to_string())),
+    }
 }
 
 /// Stream a local file through SHA-256 while checking `cancel_flag` every 1 MiB chunk.
@@ -451,23 +482,7 @@ pub fn sha256_file_cancellable(
     path: &Path,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<String, DownloadError> {
-    if is_cancelled(cancel_flag) {
-        return Err(DownloadError::Cancelled);
-    }
-    let mut f = std::fs::File::open(path)?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    loop {
-        if is_cancelled(cancel_flag) {
-            return Err(DownloadError::Cancelled);
-        }
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(hex::encode(h.finalize()))
+    sha256_file_span_cancellable(path, 0, None, cancel_flag)
 }
 
 /// Stream a byte range `[start_offset .. start_offset + len)` of a local file through SHA-256
@@ -478,27 +493,7 @@ fn sha256_file_range_cancellable(
     len: u64,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<String, DownloadError> {
-    if is_cancelled(cancel_flag) {
-        return Err(DownloadError::Cancelled);
-    }
-    let mut f = std::fs::File::open(path)?;
-    f.seek(SeekFrom::Start(start_offset))?;
-    let mut h = Sha256::new();
-    let mut buf = vec![0u8; 1 << 20];
-    let mut remaining = len;
-    while remaining > 0 {
-        if is_cancelled(cancel_flag) {
-            return Err(DownloadError::Cancelled);
-        }
-        let want = (remaining as usize).min(buf.len());
-        let n = f.read(&mut buf[..want])?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-        remaining -= n as u64;
-    }
-    Ok(hex::encode(h.finalize()))
+    sha256_file_span_cancellable(path, start_offset, Some(len), cancel_flag)
 }
 
 pub fn verify_local_iso(path: &Path, expected_sha256: &str) -> Result<(), DownloadError> {
@@ -578,6 +573,16 @@ where
     }
 }
 
+/// Request payload for [`download_iso_with_fallback_cancellable`].
+pub struct MirrorDownloadRequest<'a> {
+    pub iso: &'a IsoSpec,
+    pub mirror_bases: &'a [String],
+    pub dest: &'a Path,
+    pub expected_sha256: &'a str,
+    pub opts: &'a DownloadOptions,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+}
+
 /// Download `iso` to `dest`, trying `mirror_bases` in order (fastest first).
 ///
 /// If `dest` already exists on disk and matches `expected_sha256`, returns immediately
@@ -599,31 +604,33 @@ pub async fn download_iso_with_fallback(
 ) -> Result<PathBuf, DownloadError> {
     download_iso_with_fallback_cancellable(
         client,
-        iso,
-        mirror_bases,
-        dest,
-        expected_sha256,
-        opts,
-        None,
+        &MirrorDownloadRequest {
+            iso,
+            mirror_bases,
+            dest,
+            expected_sha256,
+            opts,
+            cancel_flag: None,
+        },
         on_event,
     )
     .await
 }
 
-/// Cancellable variant of [`download_iso_with_fallback`]. When `cancel_flag` becomes `true`,
+/// Cancellable variant of [`download_iso_with_fallback`]. When `req.cancel_flag` becomes `true`,
 /// the active HTTP stream or SHA-256 verification aborts cleanly while keeping `<dest>.part`
 /// intact on disk so the next build resumes without losing downloaded bytes.
-#[allow(clippy::too_many_arguments)]
 pub async fn download_iso_with_fallback_cancellable(
     client: &reqwest::Client,
-    iso: &IsoSpec,
-    mirror_bases: &[String],
-    dest: &Path,
-    expected_sha256: &str,
-    opts: &DownloadOptions,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    req: &MirrorDownloadRequest<'_>,
     mut on_event: impl FnMut(DownloadEvent),
 ) -> Result<PathBuf, DownloadError> {
+    let iso = req.iso;
+    let mirror_bases = req.mirror_bases;
+    let dest = req.dest;
+    let expected_sha256 = req.expected_sha256;
+    let opts = req.opts;
+    let cancel_flag = req.cancel_flag.clone();
     if !is_sha256_hex(expected_sha256) {
         return Err(DownloadError::Checksum(
             "expected hash is not SHA-256".into(),
@@ -686,14 +693,16 @@ pub async fn download_iso_with_fallback_cancellable(
         {
             match download_multipart_from_mirror(
                 client,
-                base,
-                parts,
-                dest,
-                &part,
-                iso.size_bytes,
-                expected_sha256,
-                opts,
-                cancel_flag.clone(),
+                &MultipartMirrorSpec {
+                    base,
+                    parts,
+                    dest,
+                    assembled_part: &part,
+                    expected_total_hint: iso.size_bytes,
+                    expected_full_sha256: expected_sha256,
+                    opts,
+                    cancel_flag: cancel_flag.clone(),
+                },
                 &mut on_event,
             )
             .await
@@ -721,12 +730,14 @@ pub async fn download_iso_with_fallback_cancellable(
                 }
                 match attempt_at_offset(
                     client,
-                    &url,
-                    &part,
-                    0,
-                    iso.size_bytes,
-                    opts,
-                    cancel_flag.as_deref(),
+                    &OffsetAttemptSpec {
+                        url: &url,
+                        part: &part,
+                        base_offset: 0,
+                        expected_size: iso.size_bytes,
+                        opts,
+                        cancel_flag: cancel_flag.as_deref(),
+                    },
                     None,
                     &mut on_event,
                 )
@@ -793,14 +804,16 @@ pub async fn download_iso_with_fallback_cancellable(
                                 switched_to_multipart = true;
                                 match download_multipart_from_mirror(
                                     client,
-                                    base,
-                                    parts,
-                                    dest,
-                                    &part,
-                                    iso.size_bytes,
-                                    expected_sha256,
-                                    opts,
-                                    cancel_flag.clone(),
+                                    &MultipartMirrorSpec {
+                                        base,
+                                        parts,
+                                        dest,
+                                        assembled_part: &part,
+                                        expected_total_hint: iso.size_bytes,
+                                        expected_full_sha256: expected_sha256,
+                                        opts,
+                                        cancel_flag: cancel_flag.clone(),
+                                    },
                                     &mut on_event,
                                 )
                                 .await
@@ -1022,19 +1035,30 @@ async fn truncate_assembled_to(path: &Path, len: u64) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct MultipartMirrorSpec<'a> {
+    base: &'a str,
+    parts: &'a [(String, String)],
+    dest: &'a Path,
+    assembled_part: &'a Path,
+    expected_total_hint: u64,
+    expected_full_sha256: &'a str,
+    opts: &'a DownloadOptions,
+    cancel_flag: Option<Arc<AtomicBool>>,
+}
+
 async fn download_multipart_from_mirror(
     client: &reqwest::Client,
-    base: &str,
-    parts: &[(String, String)],
-    dest: &Path,
-    assembled_part: &Path,
-    expected_total_hint: u64,
-    expected_full_sha256: &str,
-    opts: &DownloadOptions,
-    cancel_flag: Option<Arc<AtomicBool>>,
+    spec: &MultipartMirrorSpec<'_>,
     on_event: &mut impl FnMut(DownloadEvent),
 ) -> Result<PathBuf, DownloadError> {
+    let base = spec.base;
+    let parts = spec.parts;
+    let dest = spec.dest;
+    let assembled_part = spec.assembled_part;
+    let expected_total_hint = spec.expected_total_hint;
+    let expected_full_sha256 = spec.expected_full_sha256;
+    let opts = spec.opts;
+    let cancel_flag = spec.cancel_flag.clone();
     let dest_name = dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -1194,12 +1218,14 @@ async fn download_multipart_from_mirror(
                 // each chunk is cryptographically authenticated via Minisign-verified `part_expected_sha`.
                 match attempt_at_offset(
                     client,
-                    part_url,
-                    assembled_part,
-                    base_bytes,
-                    0,
-                    opts,
-                    cancel_flag.as_deref(),
+                    &OffsetAttemptSpec {
+                        url: part_url,
+                        part: assembled_part,
+                        base_offset: base_bytes,
+                        expected_size: 0,
+                        opts,
+                        cancel_flag: cancel_flag.as_deref(),
+                    },
                     cand_full_hasher.as_mut(),
                     &mut map_event,
                 )
@@ -1313,18 +1339,29 @@ async fn download_multipart_from_mirror(
     Ok(dest.to_path_buf())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn attempt_at_offset(
-    client: &reqwest::Client,
-    url: &str,
-    part: &Path,
+struct OffsetAttemptSpec<'a> {
+    url: &'a str,
+    part: &'a Path,
     base_offset: u64,
     expected_size: u64,
-    opts: &DownloadOptions,
-    cancel_flag: Option<&AtomicBool>,
+    opts: &'a DownloadOptions,
+    cancel_flag: Option<&'a AtomicBool>,
+}
+
+async fn attempt_at_offset(
+    client: &reqwest::Client,
+    spec: &OffsetAttemptSpec<'_>,
     mut extra_hasher: Option<&mut Sha256>,
     on_event: &mut impl FnMut(DownloadEvent),
 ) -> Result<(u64, Option<String>), AttemptError> {
+    let OffsetAttemptSpec {
+        url,
+        part,
+        base_offset,
+        expected_size,
+        opts,
+        cancel_flag,
+    } = *spec;
     if is_cancelled(cancel_flag) {
         return Err(AttemptError::Cancelled);
     }
@@ -2263,12 +2300,14 @@ mod tests {
         // of `part00`, and fails mid-chunk when the server drops the connection.
         let err = download_iso_with_fallback_cancellable(
             &client,
-            &iso,
-            std::slice::from_ref(&base),
-            &dest_stale,
-            &h_full,
-            &opts,
-            None,
+            &MirrorDownloadRequest {
+                iso: &iso,
+                mirror_bases: std::slice::from_ref(&base),
+                dest: &dest_stale,
+                expected_sha256: &h_full,
+                opts: &opts,
+                cancel_flag: None,
+            },
             |_| {},
         )
         .await
@@ -2289,12 +2328,14 @@ mod tests {
         // Re-invoking MUST preserve the partial `part00` bytes and send `Range: bytes=<partial_len>-`!
         let out = download_iso_with_fallback_cancellable(
             &client,
-            &iso,
-            std::slice::from_ref(&base),
-            &dest_stale,
-            &h_full,
-            &opts,
-            None,
+            &MirrorDownloadRequest {
+                iso: &iso,
+                mirror_bases: std::slice::from_ref(&base),
+                dest: &dest_stale,
+                expected_sha256: &h_full,
+                opts: &opts,
+                cancel_flag: None,
+            },
             |_| {},
         )
         .await
@@ -2322,12 +2363,14 @@ mod tests {
         part00_ranges.lock().unwrap().clear();
         let out_legacy = download_iso_with_fallback_cancellable(
             &client,
-            &iso,
-            std::slice::from_ref(&base),
-            &dest_legacy,
-            &h_full,
-            &opts,
-            None,
+            &MirrorDownloadRequest {
+                iso: &iso,
+                mirror_bases: std::slice::from_ref(&base),
+                dest: &dest_legacy,
+                expected_sha256: &h_full,
+                opts: &opts,
+                cancel_flag: None,
+            },
             |_| {},
         )
         .await
@@ -2564,12 +2607,14 @@ mod tests {
         let cancel_trigger = cancel.clone();
         let err = download_iso_with_fallback_cancellable(
             &client,
-            &iso,
-            std::slice::from_ref(&base),
-            &dest,
-            &h_full,
-            &opts,
-            Some(cancel),
+            &MirrorDownloadRequest {
+                iso: &iso,
+                mirror_bases: std::slice::from_ref(&base),
+                dest: &dest,
+                expected_sha256: &h_full,
+                opts: &opts,
+                cancel_flag: Some(cancel),
+            },
             move |ev| {
                 if let DownloadEvent::Progress { downloaded, .. } = ev
                     && downloaded > 0
@@ -2595,12 +2640,14 @@ mod tests {
         // Retry without cancellation -> MUST resume from `partial_len` via Range header!
         let out = download_iso_with_fallback_cancellable(
             &client,
-            &iso,
-            std::slice::from_ref(&base),
-            &dest,
-            &h_full,
-            &opts,
-            None,
+            &MirrorDownloadRequest {
+                iso: &iso,
+                mirror_bases: std::slice::from_ref(&base),
+                dest: &dest,
+                expected_sha256: &h_full,
+                opts: &opts,
+                cancel_flag: None,
+            },
             |_| {},
         )
         .await

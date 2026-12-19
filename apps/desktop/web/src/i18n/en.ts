@@ -1,6 +1,4 @@
 export const en = {
-  brandSub: "Pre-Configured Linux Boot USB & Portable SSD Workbench",
-  demoBadge: "Online Recipe Workshop",
   regionLabel: "Network Region",
   regions: {
     global: "Global (Default)",
@@ -9,7 +7,6 @@ export const en = {
     kr: "Korea (KR)",
   },
   nav: {
-    back: "Back",
     next: "Continue",
     previewConfig: "Configs",
   },
@@ -25,9 +22,7 @@ export const en = {
       passwordPending: "Password needed",
       webLocalOnly: "Set locally on PC",
       accountReady: "Account ready",
-      mirrorReady: "Mirrors ranked",
       mirrorDefault: "Official mirrors",
-      wifiConfigured: "Wi-Fi set",
       appsSelected: "Selected",
       appsUnit: "apps",
       appsClean: "Clean desktop",
@@ -43,14 +38,12 @@ export const en = {
       pendingItems: "pending",
       errorItems: "needs fix",
       buildingLocked: "Media build active — configuration locked read-only",
-      goToBuild: "Go to Build",
       webGoToExport: "Export & Flash on PC",
       prevSection: "Previous",
       nextSection: "Continue",
       hardwareOk: "Host UEFI Ready",
       hardwareIssues: "advisories",
       webWorkshopSidebarBadge: "Online Recipe Workshop",
-      resetPrefs: "Reset",
       resetPrefsTitle: "Reset local preferences to defaults",
       collapseSidebar: "Collapse sidebar (Ctrl+\\)",
       expandSidebar: "Expand sidebar (Ctrl+\\)",
@@ -65,8 +58,6 @@ export const en = {
     webPrivacyNotice:
       "Customize your Linux edition, region, and software list here in the Web Workshop; enter your username, password, and SSH keys in the Desktop App when creating your drive.",
     derivedSummaryLabel: "System Identity & Keyboard",
-    editAdvanced: "Customize",
-    collapseAdvanced: "Collapse",
     passwordHint: "Required for login & sudo elevation (min 4 characters)",
     regionCardTitle: "Region Profile, System Language & Timezone",
     regionSwitchDesc:
@@ -119,8 +110,6 @@ export const en = {
     sectionTitle: "Pre-Seeded Wi-Fi, Mirror Speedtest & Proxy",
     sectionSubtitle:
       "All fields here are optional. Pre-seeding Wi-Fi lets your new Linux PC pull GPU drivers and apps automatically before first login.",
-    webMirrorNotice:
-      "Showing the mirror pool for your selected region. The Desktop App automatically benchmarks mirror throughput before flashing and lets you pre-configure Wi-Fi.",
     mirrorPoolPreviewBadge: "Regional Mirror Pool",
   },
   bundleExtras: {
@@ -150,7 +139,6 @@ export const en = {
     },
   },
   flashExtras: {
-    readinessTitle: "Pre-Build Readiness Checklist",
     readinessFixAction: "Complete now →",
     readinessPass: "All required settings and output media are ready",
     readinessMsgs: {
@@ -163,6 +151,8 @@ export const en = {
       localIsoLayoutInvalid: "Local ISO failed UEFI x86_64 layout verification",
       localIsoChecksumMismatch:
         "Local ISO SHA-256 does not match official release",
+      usbDiskTooSmall:
+        "Selected USB drive is too small for this Linux image (use a 16 GB+ USB drive)",
       togoDiskTooSmall:
         "Linux To Go requires a >= 32 GB USB 3.2 SSD or NVMe Portable SSD",
       togoSpeedTooSlow:
@@ -192,8 +182,8 @@ export const en = {
     bundleOfflineTitle:
       "Zero-Wait Offline App & Flatpak Pre-Bundling (GFLCACHE)",
     bundleOfflineDesc:
-      "Optional (recommended for 16 GB+ USB drives): pre-downloads your selected Flatpaks and direct DEB/RPM installers onto the USB stick so everything installs 100% offline during OS setup. Keep off for 8 GB USB sticks (apps install online automatically).",
-    bundleOfflineBadge: "Optional · 16 GB+ USB",
+      "Optional (recommended for 32 GB+ USB drives): pre-downloads your selected Flatpaks and direct DEB/RPM installers onto the USB stick so everything installs 100% offline during OS setup. Keep off for 16 GB USB sticks (apps install online automatically).",
+    bundleOfflineBadge: "Optional · 32 GB+ USB",
     stages: {
       payload: "Payload",
       download: "ISO & Packages",
@@ -233,8 +223,6 @@ export const en = {
     rawWriteLockHint: "Writing raw USB sectors — do not unplug",
     openDiskMgmtBtn: "Open Windows Disk Management (diskmgmt.msc)",
     openPowerCfgBtn: "Open Power Options (powercfg.cpl)",
-    unallocatedBadgePrefix: "Internal Unallocated:",
-    bootHotkeyBadgePrefix: "Boot Menu:",
     antiFormatTitle:
       "Important: Dismiss any Windows 'You need to format the disk' popup!",
     antiFormatBody:
@@ -248,12 +236,9 @@ export const en = {
     cheatSheetBootKeyLabel: "UEFI Boot Menu Key",
     cheatSheetEntryLabel: "GRUB Menu Entry",
     cheatSheetDiskTipLabel: "Dual-Boot Disk Step",
-    cheatSheetDiskTipSafe: "Confirm target disk / free unallocated space",
-    cheatSheetDiskTipWipe: "Unattended single-disk wipe armed",
     webHandoffTitle: "Your Setup Recipe Is Ready — Flash It on Your PC",
     webHandoffBody:
       "Choose how you'd like to bring this system and app recipe into the Desktop App or CLI to build your media:",
-    webCopyAndDownloadBtn: "Copy Recipe & Download Windows App",
     webCopiedAndDownloading: "Recipe Copied! Starting Download…",
     webMobileCopyLinkBtn: "Copy Recipe Link (Send to Your PC)",
     webMobileCopiedLink: "Link Copied! Send It to Your PC Browser",
@@ -266,9 +251,8 @@ export const en = {
       "Copied ISOs are organized cleanly under /ISO/ on your Ventoy drive.",
     nativeSteamRecommendedBadge: "Recommended for NTFS & Proton",
     webDownloadGuideNote:
-      "After launching the GoForLinux Desktop App, click 'Recipes & Share -> Paste from Clipboard' (or click 'Already Installed? Open App' above) to load your setup instantly.",
+      "After launching the GoForLinux Desktop App, click 'Import Recipe' on the welcome screen or top bar (or click 'Already Installed? Open App' above) to load your setup instantly.",
     linuxToGo: {
-      modeBadge: "Portable Full OS · Plug & Boot Desktop",
       panelTitle: "Linux To Go — Portable SSD Workstation",
       panelSubtitle:
         "Write a complete, persistent Linux desktop directly onto a USB 3.2 SSD or NVMe Portable SSD. Boot on any x86_64 PC from the UEFI Boot Menu with your files, drivers, and apps saved on the external drive.",
@@ -371,7 +355,6 @@ export const en = {
       isoSection: "Cached System Images",
       isoEmpty: "No cached ISO or Linux To Go images on disk.",
       offlineSection: "GFLCACHE Offline Packages & Flatpak OSTree",
-      offlineSummary: "direct packages · Flatpak OSTree objects",
       offlineDirectUnit: "direct packages",
       offlineOstreeUnit: "Flatpak OSTree objects",
       offlineEmpty: "No cached offline packages on disk.",
@@ -388,8 +371,6 @@ export const en = {
     galleryTitle: "1-Click Starter Recipes (Customizable)",
     gallerySubtitle:
       "Pick a ready-made persona build to pre-select distro, desktop optimizations, and apps — then tweak anything below.",
-    bannerPrefix: "Recipe:",
-    bannerMeta: "Safe disk picker · Configure your local account & Wi-Fi below",
     bannerAppsSuffix: "apps",
     bannerDismiss: "Dismiss",
     modalTitle: "Setup Recipes — Share or Import Pre-Configured Builds",
@@ -421,8 +402,6 @@ export const en = {
     importSuccess:
       "Recipe applied! Safe Mode is enforced; review your local account & network details whenever ready.",
     jumpToPasswordBtn: "Set Admin Password Now →",
-    clipboardDetectedPrefix: "Detected recipe in clipboard:",
-    clipboardImportBtn: "Apply Clipboard Recipe",
     copyRawCode: "Copy #r= Token",
     copiedRawCode: "Token Copied!",
     copyDeepLink: "Copy App Link (goforlinux://)",
@@ -433,20 +412,14 @@ export const en = {
     webHubSubtitle:
       "Customize your Linux edition, desktop preferences, and apps online, then open in the Desktop App or export .gfl.json.",
     openInDesktopBtn: "Already Installed? Open App",
-    downloadWindowsBtn: "Copy Recipe & Download Windows App",
     close: "Close",
   },
   preflight: {
-    step1Title: "Host Hardware Readiness Scan",
-    step4Title: "Host Dual-Boot & Firmware Advisories",
-    step4Subtitle:
-      "Detected on this PC — review these items if you plan to install or dual-boot Linux on this machine.",
     firmwareUefi: "UEFI Firmware",
     firmwareLegacy: "Legacy BIOS",
     firmwareUnknown: "Firmware Unknown",
     secureBootOn: "Secure Boot: ON",
     secureBootOff: "Secure Boot: OFF",
-    wifiReady: "Wi-Fi Driver Ready",
     allClear: "No dual-boot or firmware blockers detected on this host.",
     severity: {
       info: "Tip",
@@ -506,8 +479,6 @@ export const en = {
     button: "Restore Full Capacity",
     restoring: "Restoring USB...",
     modalTitle: "Restore USB Drive to Full Capacity?",
-    modalBody:
-      "All Linux boot/ISO partitions on the selected USB stick will be erased and reformatted into a single full-capacity drive (exFAT for >32 GiB drives, FAT32 for <=32 GiB) for normal everyday use.",
     labelInput: "Volume Label (A–Z, 0–9, _, - · max 11)",
     confirmBtn: "Erase & Restore Full Capacity",
     cancelBtn: "Cancel",
@@ -579,7 +550,6 @@ export const en = {
     passwordConfirm: "Confirm Password",
     hostname: "Computer Name (Hostname)",
     autoLogin: "Log in automatically on startup (disabled in Full-Wipe mode)",
-    localeCard: "Language, Timezone & Keyboard",
     locale: "System Language",
     timezone: "Timezone (IANA)",
     keyboard: "Keyboard Layout (XKB)",
@@ -602,7 +572,6 @@ export const en = {
     wifiHidden: "Hidden network (non-broadcast SSID)",
     wifiUsbNote:
       "Security notice: When Wi-Fi is pre-seeded, the passphrase is stored inside the USB installer config (0600 on Linux). Wipe or keep your USB stick private.",
-    mirrorCard: "Concurrent Mirror Speed Test & Proxy",
     mirrorDesc:
       "Concurrently probes ISO, system package, RPM Fusion, and Flathub mirrors with automatic official fallback.",
     runSpeedtest: "Probe Fastest Mirrors",
@@ -642,8 +611,6 @@ export const en = {
     subtitle:
       "Click a bundle to check all its apps or uncheck individual items right inside the bundle. When GFLCACHE offline pre-bundling is enabled, Flatpaks and installers are pre-loaded onto the USB for zero-network installation.",
     presetsTitle: "One-Click Scenario Bundles (Customizable)",
-    curatedTitle: "Verified Native Packages",
-    flathubTitle: "Search 2,500+ Apps on Flathub",
     searchPlaceholder:
       "Search apps (e.g. Firefox, Telegram, Krita, Spotify, OBS)...",
     searching: "Searching...",
@@ -655,16 +622,10 @@ export const en = {
     title: "Disk Safety Policy & Boot Media Creation",
     subtitle:
       "Default Safe Mode automates everything except choosing which disk to install to — or pick Linux To Go to run a full workstation OS directly from a portable USB SSD without touching internal drives.",
-    safetyTitle: "Target PC Disk Safety Policy",
     safeModeTitle: "Safe Pre-Configured Install (Recommended)",
-    safeModeDesc:
-      "Automates language, account, Wi-Fi, mirrors, drivers, and apps — stops ONLY at the disk picker so you confirm where Linux goes.",
     wipeModeTitle:
       "Full Unattended Zero-Touch Wipe (Advanced — Erases Entire Disk)",
-    wipeModeDesc:
-      "Adds a clearly labeled boot entry that wipes a single-disk PC unattended (multi-disk PCs automatically fall back to interactive disk confirmation). Auto-login is disabled.",
     includeLive: "Keep a 'Try Live Desktop (No Changes to PC)' boot menu entry",
-    outputTitle: "Output Destination",
     modes: {
       usb_uefi:
         "Bootable UEFI USB Stick (Adaptive FAT32 / Dual ESP + ISO 9660)",
@@ -680,7 +641,6 @@ export const en = {
     browseIso: "Choose ISO...",
     inspectIso: "Verify SHA-256",
     inspectingIso: "Checking...",
-    layoutReady: "Ready (UEFI x64 · Adaptive FAT32 / Dual-Partition)",
     layoutSingleFat32: "Single-Partition UEFI FAT32 (< 4 GiB)",
     layoutDualEsp: "Adaptive Dual-Partition (FAT32 ESP + ISO 9660 >= 4 GiB)",
     shaVerified: "Official SHA-256 matched",
@@ -752,9 +712,6 @@ export const en = {
       "Zero secrets embedded — scan on another device or open directly in the GoForLinux Desktop App.",
     webRecipeQrTooLarge:
       "This recipe includes too many apps to fit in a single QR code. Use Copy Recipe Link or Download .gfl.json instead.",
-    modeSelectorTitle: "What are you building today?",
-    modeSelectorSubtitle:
-      "Choose your target workflow first so GoForLinux adapts safety checks, image format, and disk guidance.",
     modeCards: {
       usb_uefi: {
         title: "UEFI USB Installer",
@@ -801,8 +758,6 @@ export const en = {
     toolsBtn: "Disk & Cache Tools",
     clipboardBanner: {
       detected: "Found a GoForLinux recipe in your clipboard:",
-      importBtn: "Import Recipe",
-      dismissBtn: "Dismiss",
     },
     preflightModal: {
       title: "This PC Hardware & Firmware Check",
@@ -842,7 +797,6 @@ export const en = {
       showPassword: "Show password",
       hidePassword: "Hide password",
       mirrorSummaryPrefix: "Fastest mirror:",
-      mirrorAdjustBtn: "Mirrors & Proxy",
       mirrorProxyTitle: "Mirror Speedtest & Manual Proxy (Optional)",
     },
     flash: {
@@ -868,9 +822,6 @@ export const en = {
       summaryMode: "Media Mode",
       summaryAccount: "Admin Account",
       summaryApps: "Selected Apps",
-      summaryOffline: "Offline Pre-Bundling",
-      summaryOfflineOn: "Enabled (GFLCACHE)",
-      summaryOfflineOff: "Online during setup",
       ctaMissingPrefix: "Complete first:",
       showExternalSsdBtn: "Show External Portable SSDs",
       benchStepPrompt:
@@ -913,16 +864,31 @@ export const en = {
       completionEntryWipe: "Full Unattended Wipe (ERASES DISK)",
     },
     tools: {
-      title: "Disk & Cache Tools",
+      title: "Tools & Diagnostics",
       subtitle:
-        "Restore a used Linux USB drive back to full everyday capacity, or clear locally cached system images and offline packages.",
+        "Restore a used Linux USB drive back to full everyday capacity, manage local caches, or export redacted diagnostic logs.",
       restoreTab: "Restore USB Drive",
       cacheTab: "Local Cache",
+      diagnosticsTab: "Diagnostics & Logs",
       selectDriveLabel: "Select USB drive to restore",
       noDrivesFound:
         "No removable USB drives detected. Plug in your drive and click Refresh.",
       restoreWarningHint:
         "All partitions and files on the chosen drive will be erased and reformatted into a single full-capacity partition.",
+      diagLogPathLabel: "Rolling Log File",
+      diagPrivacyNote:
+        "Passwords, Wi-Fi keys, proxy credentials, and tokens are automatically stripped before logging or exporting.",
+      diagExportBtn: "Export Redacted Diagnostic Report (.json)",
+      diagExporting: "Exporting…",
+      diagExportSuccess: "Diagnostic report saved:",
+      diagRefreshBtn: "Refresh Log",
+      diagEmptyLog: "No log entries recorded yet.",
+      diagCopyPathBtn: "Copy Path",
+    },
+    updateBanner: {
+      availablePrefix: "New GoForLinux release available:",
+      viewReleaseBtn: "View Release",
+      dismissLabel: "Dismiss update notice",
     },
     webHandoff: {
       summaryTitle: "Your Recipe Summary",
@@ -980,6 +946,7 @@ export const en = {
       expertCta: "Open Expert Workbench",
       footerNote:
         "Both modes share the exact same configuration — switching back and forth never loses your progress.",
+      importRecipeBtn: "Already configured on the Web? Import Recipe",
       blockerWarningTitle: "Important note about this computer",
     },
     shell: {
@@ -1008,7 +975,8 @@ export const en = {
       usbTitle: "Install onto a Computer",
       usbDesc:
         "Create a ready-to-use Linux installer USB stick. Restart your PC to install alongside Windows (dual boot) or replace an old system — you always pick the drive yourself.",
-      usbTip: "Works with any spare 8 GB+ USB flash drive",
+      usbTip: "Works with any spare 16 GB+ USB flash drive",
+      betaBadge: "Beta",
       advancedToggle:
         "Need Ventoy multi-boot, a virtual machine seed, or unattended full-disk wipe?",
       advancedSummary:
@@ -1069,6 +1037,8 @@ export const en = {
       webRegionTitle: "Your region",
       webRegionHint:
         "Tailors recommended everyday apps, input method, and fast local mirrors.",
+      bazziteCnMirrorHint:
+        "Note: Bazzite gaming image is ~8 GB (requires a 16 GB+ USB drive). In Mainland China, configuring an HTTPS GitHub mirror in Step 4 accelerates downloads while keeping SHA-256 & Ed25519 verification enforced.",
     },
     appsStep: {
       title: "Would you like these everyday apps pre-installed?",

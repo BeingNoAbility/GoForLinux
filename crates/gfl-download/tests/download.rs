@@ -317,14 +317,19 @@ async fn cancellation_aborts_promptly_and_preserves_partial_file_for_resume() {
         ..DownloadOptions::default()
     };
     let started = std::time::Instant::now();
+    let iso_spec = spec(data.len(), String::new());
+    let mirror_bases = [stalling.base()];
+    let expected_sha = sha(&data);
     let err = gfl_download::download_iso_with_fallback_cancellable(
         &reqwest::Client::new(),
-        &spec(data.len(), String::new()),
-        &[stalling.base()],
-        &dest,
-        &sha(&data),
-        &slow_opts,
-        Some(cancel_flag),
+        &gfl_download::MirrorDownloadRequest {
+            iso: &iso_spec,
+            mirror_bases: &mirror_bases,
+            dest: &dest,
+            expected_sha256: &expected_sha,
+            opts: &slow_opts,
+            cancel_flag: Some(cancel_flag),
+        },
         |_| {},
     )
     .await

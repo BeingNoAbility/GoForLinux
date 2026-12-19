@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gfl_catalog::TRUSTED_CHECKSUM_PUBKEYS;
 use gfl_download::{
-    DownloadEvent, DownloadOptions, download_iso_with_fallback_cancellable,
+    DownloadEvent, DownloadOptions, MirrorDownloadRequest, download_iso_with_fallback_cancellable,
     resolve_expected_checksum_verified_with_mirror, resolve_expected_sha256_verified_with_mirror,
     sha256_file,
 };
@@ -207,27 +207,55 @@ async fn resolve_pool_fallback_urls(
     .ordered_fallback_urls
 }
 
+/// Request payload for [`acquire_verified_iso_stream`] and [`acquire_verified_togo_image_stream`].
+pub struct MediaAcquireRequest<'a> {
+    pub cat: &'a RemoteCatalog,
+    pub spec: &'a DistroSpec,
+    pub iso_source: &'a IsoSource,
+    pub skip_local_checksum: bool,
+    pub iso_cache_dir: &'a Path,
+    pub region: RegionProfile,
+    pub timezone: &'a str,
+    pub preferred_mirrors: &'a [String],
+    pub use_mirrors: bool,
+    pub github_mirror: Option<&'a str>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Request payload for [`download_distro_iso`] and [`download_togo_image`].
+pub struct CatalogDownloadRequest<'a> {
+    pub cat: &'a RemoteCatalog,
+    pub distro_id: &'a str,
+    pub out: &'a Path,
+    pub region: RegionProfile,
+    pub timezone: &'a str,
+    pub preferred_mirrors: &'a [String],
+    pub use_mirrors: bool,
+    pub github_mirror: Option<&'a str>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
 /// Acquire and SHA-256-verify either a local or downloaded distribution ISO with live streaming
 /// events, mirror ranking/fallback, first-party signature policy, and cooperative cancellation.
-#[allow(clippy::too_many_arguments)]
 pub async fn acquire_verified_iso_stream<F>(
     client: &reqwest::Client,
-    cat: &RemoteCatalog,
-    spec: &DistroSpec,
-    iso_source: &IsoSource,
-    skip_local_checksum: bool,
-    iso_cache_dir: &Path,
-    region: RegionProfile,
-    timezone: &str,
-    preferred_mirrors: &[String],
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
-    cancel: Option<Arc<AtomicBool>>,
+    req: &MediaAcquireRequest<'_>,
     mut on_event: F,
 ) -> Result<(PathBuf, Option<String>), EngineError>
 where
     F: FnMut(MediaAcquireEvent),
 {
+    let cat = req.cat;
+    let spec = req.spec;
+    let iso_source = req.iso_source;
+    let skip_local_checksum = req.skip_local_checksum;
+    let iso_cache_dir = req.iso_cache_dir;
+    let region = req.region;
+    let timezone = req.timezone;
+    let preferred_mirrors = req.preferred_mirrors;
+    let use_mirrors = req.use_mirrors;
+    let github_mirror = req.github_mirror;
+    let cancel = req.cancel.clone();
     check_cancelled(cancel.as_ref())?;
     let require_sig = should_require_checksum_signature(&spec.iso);
     match iso_source.kind {
@@ -343,12 +371,14 @@ where
             };
             let path = download_iso_with_fallback_cancellable(
                 client,
-                &spec.iso,
-                &mirrors,
-                &dest,
-                &expected,
-                &dl_opts,
-                cancel,
+                &MirrorDownloadRequest {
+                    iso: &spec.iso,
+                    mirror_bases: &mirrors,
+                    dest: &dest,
+                    expected_sha256: &expected,
+                    opts: &dl_opts,
+                    cancel_flag: cancel,
+                },
                 |ev| {
                     if let DownloadEvent::Verified { ref sha256 } = ev {
                         verified_digest = sha256.clone();
@@ -365,24 +395,24 @@ where
 /// Acquire and SHA-256-verify either a local (single-file or contiguous `.part00..partNN`) or
 /// downloaded Linux To Go `.raw.zst` golden image with live streaming events, mirror fallback,
 /// first-party Minisign enforcement, optional HTTPS GitHub mirror acceleration, and cancellation.
-#[allow(clippy::too_many_arguments)]
 pub async fn acquire_verified_togo_image_stream<F>(
     client: &reqwest::Client,
-    cat: &RemoteCatalog,
-    spec: &DistroSpec,
-    iso_source: &IsoSource,
-    skip_local_checksum: bool,
-    iso_cache_dir: &Path,
-    region: RegionProfile,
-    timezone: &str,
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
-    cancel: Option<Arc<AtomicBool>>,
+    req: &MediaAcquireRequest<'_>,
     mut on_event: F,
 ) -> Result<(PathBuf, Option<String>), EngineError>
 where
     F: FnMut(MediaAcquireEvent),
 {
+    let cat = req.cat;
+    let spec = req.spec;
+    let iso_source = req.iso_source;
+    let skip_local_checksum = req.skip_local_checksum;
+    let iso_cache_dir = req.iso_cache_dir;
+    let region = req.region;
+    let timezone = req.timezone;
+    let use_mirrors = req.use_mirrors;
+    let github_mirror = req.github_mirror;
+    let cancel = req.cancel.clone();
     check_cancelled(cancel.as_ref())?;
     match iso_source.kind {
         IsoSourceKind::Local => {
@@ -510,12 +540,14 @@ where
             };
             let path = download_iso_with_fallback_cancellable(
                 client,
-                &dl_spec,
-                &mirrors,
-                &dest,
-                &expected,
-                &dl_opts,
-                cancel,
+                &MirrorDownloadRequest {
+                    iso: &dl_spec,
+                    mirror_bases: &mirrors,
+                    dest: &dest,
+                    expected_sha256: &expected,
+                    opts: &dl_opts,
+                    cancel_flag: cancel,
+                },
                 |ev| {
                     if let DownloadEvent::Verified { ref sha256 } = ev {
                         verified_digest = sha256.clone();
@@ -531,23 +563,23 @@ where
 
 /// Download an official distribution ISO using fastest-mirror ranking, resumable fallback,
 /// detached `.minisig` checksum verification (enforced on first-party assets), and SHA-256 check.
-#[allow(clippy::too_many_arguments)]
 pub async fn download_distro_iso<F>(
     client: &reqwest::Client,
-    cat: &RemoteCatalog,
-    distro_id: &str,
-    out: &Path,
-    region: RegionProfile,
-    timezone: &str,
-    preferred_mirrors: &[String],
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
-    cancel: Option<Arc<AtomicBool>>,
+    req: &CatalogDownloadRequest<'_>,
     on_event: F,
 ) -> Result<(PathBuf, String), EngineError>
 where
     F: FnMut(DownloadEvent),
 {
+    let cat = req.cat;
+    let distro_id = req.distro_id;
+    let out = req.out;
+    let region = req.region;
+    let timezone = req.timezone;
+    let preferred_mirrors = req.preferred_mirrors;
+    let use_mirrors = req.use_mirrors;
+    let github_mirror = req.github_mirror;
+    let cancel = req.cancel.clone();
     let spec = cat.distro(distro_id)?;
     let iso_pool = cat.pool(spec, &spec.pools.iso)?;
     let fallback_urls = resolve_pool_fallback_urls(
@@ -581,12 +613,14 @@ where
     };
     let path = download_iso_with_fallback_cancellable(
         client,
-        &spec.iso,
-        &fallback_urls,
-        out,
-        &expected,
-        &dl_opts,
-        cancel,
+        &MirrorDownloadRequest {
+            iso: &spec.iso,
+            mirror_bases: &fallback_urls,
+            dest: out,
+            expected_sha256: &expected,
+            opts: &dl_opts,
+            cancel_flag: cancel,
+        },
         on_event,
     )
     .await?;
@@ -596,22 +630,22 @@ where
 /// Download an official `.raw.zst` Linux To Go golden portable SSD image with mirror fallback,
 /// enforced first-party `.minisig` checksum verification, pre-resolved multipart chunk streaming,
 /// optional HTTPS GitHub mirror acceleration, and SHA-256 verification.
-#[allow(clippy::too_many_arguments)]
 pub async fn download_togo_image<F>(
     client: &reqwest::Client,
-    cat: &RemoteCatalog,
-    distro_id: &str,
-    out: &Path,
-    region: RegionProfile,
-    timezone: &str,
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
-    cancel: Option<Arc<AtomicBool>>,
+    req: &CatalogDownloadRequest<'_>,
     on_event: F,
 ) -> Result<(PathBuf, String), EngineError>
 where
     F: FnMut(DownloadEvent),
 {
+    let cat = req.cat;
+    let distro_id = req.distro_id;
+    let out = req.out;
+    let region = req.region;
+    let timezone = req.timezone;
+    let use_mirrors = req.use_mirrors;
+    let github_mirror = req.github_mirror;
+    let cancel = req.cancel.clone();
     let spec = cat.distro(distro_id)?;
     let tg = spec.togo.as_ref().ok_or_else(|| {
         EngineError::Msg(format!(
@@ -650,12 +684,14 @@ where
     };
     let path = download_iso_with_fallback_cancellable(
         client,
-        &dl_spec,
-        &fallback_urls,
-        out,
-        &expected,
-        &dl_opts,
-        cancel,
+        &MirrorDownloadRequest {
+            iso: &dl_spec,
+            mirror_bases: &fallback_urls,
+            dest: out,
+            expected_sha256: &expected,
+            opts: &dl_opts,
+            cancel_flag: cancel,
+        },
         on_event,
     )
     .await?;

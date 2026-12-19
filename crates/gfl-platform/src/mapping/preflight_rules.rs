@@ -225,6 +225,21 @@ pub fn classify_wifi_device(desc: &str, pnp_id: &str) -> Option<DetectedWifiAdap
     })
 }
 
+/// Hardware & firmware signals consumed by [`evaluate_preflight_advisories_from_signals`].
+#[derive(Debug, Clone, Copy)]
+pub struct PreflightSignals<'a> {
+    pub firmware: FirmwareMode,
+    pub secure_boot: Option<bool>,
+    pub gpus: &'a [DetectedGpu],
+    pub intel_rst_vmd_active: bool,
+    pub fast_startup_enabled: Option<bool>,
+    pub bitlocker_active: Option<bool>,
+    pub wifi_adapters: &'a [DetectedWifiAdapter],
+    pub max_internal_unallocated_bytes: Option<u64>,
+    pub total_ram_bytes: Option<u64>,
+    pub is_apple_silicon_mac: bool,
+}
+
 pub fn evaluate_preflight_advisories(
     firmware: FirmwareMode,
     secure_boot: Option<bool>,
@@ -234,7 +249,7 @@ pub fn evaluate_preflight_advisories(
     bitlocker_active: Option<bool>,
     wifi_adapters: &[DetectedWifiAdapter],
 ) -> Vec<PreflightAdvisory> {
-    evaluate_preflight_advisories_with_storage(
+    evaluate_preflight_advisories_from_signals(&PreflightSignals {
         firmware,
         secure_boot,
         gpus,
@@ -242,22 +257,16 @@ pub fn evaluate_preflight_advisories(
         fast_startup_enabled,
         bitlocker_active,
         wifi_adapters,
-        None,
-    )
+        max_internal_unallocated_bytes: None,
+        total_ram_bytes: None,
+        is_apple_silicon_mac: false,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_preflight_advisories_with_storage(
-    firmware: FirmwareMode,
-    secure_boot: Option<bool>,
-    gpus: &[DetectedGpu],
-    intel_rst_vmd_active: bool,
-    fast_startup_enabled: Option<bool>,
-    bitlocker_active: Option<bool>,
-    wifi_adapters: &[DetectedWifiAdapter],
-    max_internal_unallocated_bytes: Option<u64>,
+pub fn evaluate_preflight_advisories_from_signals(
+    signals: &PreflightSignals<'_>,
 ) -> Vec<PreflightAdvisory> {
-    evaluate_preflight_advisories_full(
+    let PreflightSignals {
         firmware,
         secure_boot,
         gpus,
@@ -266,24 +275,9 @@ pub fn evaluate_preflight_advisories_with_storage(
         bitlocker_active,
         wifi_adapters,
         max_internal_unallocated_bytes,
-        None,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_preflight_advisories_full(
-    firmware: FirmwareMode,
-    secure_boot: Option<bool>,
-    gpus: &[DetectedGpu],
-    intel_rst_vmd_active: bool,
-    fast_startup_enabled: Option<bool>,
-    bitlocker_active: Option<bool>,
-    wifi_adapters: &[DetectedWifiAdapter],
-    max_internal_unallocated_bytes: Option<u64>,
-    total_ram_bytes: Option<u64>,
-    is_apple_silicon_mac: bool,
-) -> Vec<PreflightAdvisory> {
+        total_ram_bytes,
+        is_apple_silicon_mac,
+    } = *signals;
     let mut advisories = Vec::new();
 
     if firmware == FirmwareMode::LegacyBios {

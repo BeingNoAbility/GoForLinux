@@ -1,4 +1,4 @@
-//! Signed catalog offline verification, enrichment export, and live mirror/URL health checks.
+//! Signed catalog offline verification and live mirror/URL health checks.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -45,8 +45,7 @@ pub fn verify_catalog_offline(
         let parsed = verify_and_parse_any(&json_bytes, &sig_text, &key_refs)?;
         Ok((parsed, Some(sig_path)))
     } else if allow_unsigned {
-        let mut parsed: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
-        gfl_catalog::augment_v04_builtins(&mut parsed);
+        let parsed: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
         parsed.validate()?;
         Ok((parsed, None))
     } else {
@@ -55,30 +54,6 @@ pub fn verify_catalog_offline(
             default_minisig_path(catalog_path).display()
         )))
     }
-}
-
-/// Materialize `catalog/builtins.v04.json` into a standalone validated `catalog.v1.json` file.
-pub fn export_enriched_catalog_file(
-    base_catalog_path: Option<&Path>,
-    out_path: &Path,
-    set_generated_at: Option<&str>,
-) -> Result<RemoteCatalog, EngineError> {
-    let mut parsed: RemoteCatalog = match base_catalog_path {
-        Some(p) => serde_json::from_slice(&std::fs::read(p)?)?,
-        None => serde_json::from_str(gfl_catalog::BUNDLED_CATALOG_JSON)?,
-    };
-    gfl_catalog::augment_v04_builtins(&mut parsed);
-    if let Some(ts) = set_generated_at {
-        parsed.generated_at = ts.trim().to_string();
-    }
-    parsed.validate()?;
-    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut pretty = serde_json::to_string_pretty(&parsed)?;
-    pretty.push('\n');
-    std::fs::write(out_path, pretty.as_bytes())?;
-    Ok(parsed)
 }
 
 pub fn looks_like_html_payload(content_type: Option<&str>, prefix: &[u8]) -> bool {

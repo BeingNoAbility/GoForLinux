@@ -5,8 +5,10 @@ use gfl_adapter::generate_payload;
 use gfl_catalog::flathub::FlathubClient;
 use gfl_download::{DownloadEvent, OfflineCacheEvent, prefetch_offline_bundle};
 use gfl_engine::default_cache_root;
-use gfl_engine::download::{download_distro_iso, download_togo_image, verify_local_iso_detailed};
-use gfl_engine::offline::{ResolvedOfflineCache, resolve_offline_cache};
+use gfl_engine::download::{
+    CatalogDownloadRequest, download_distro_iso, download_togo_image, verify_local_iso_detailed,
+};
+use gfl_engine::offline::{OfflineCacheRequest, ResolvedOfflineCache, resolve_offline_cache};
 use gfl_engine::speedtest::run_distro_speedtest_with_options;
 use gfl_mirror::{ProbeConfig, build_client};
 use gfl_schema::{RegionProfile, RemoteCatalog, UserIntent};
@@ -63,12 +65,14 @@ pub async fn resolve_cli_offline_cache(
     let cache_root = default_cache_root().join("offline-packages");
     let resolved = resolve_offline_cache(
         &client,
-        intent,
-        cat,
-        &cache_root,
-        bundle_flag,
-        explicit_dir,
-        None,
+        OfflineCacheRequest {
+            intent,
+            cat,
+            cache_root: &cache_root,
+            bundle_flag,
+            explicit_dir,
+            cancel: None,
+        },
         |ev| match ev {
             OfflineCacheEvent::ResolvingFlathubIndex { mirror_url } => {
                 eprintln!("-> resolving Flathub OSTree index from {mirror_url}");
@@ -223,15 +227,17 @@ pub async fn cmd_download_iso(
     let client = build_client();
     let (path, _sha) = download_distro_iso(
         &client,
-        cat,
-        &distro,
-        &out,
-        region,
-        &timezone,
-        &[],
-        use_mirrors,
-        github_mirror,
-        None,
+        &CatalogDownloadRequest {
+            cat,
+            distro_id: &distro,
+            out: &out,
+            region,
+            timezone: &timezone,
+            preferred_mirrors: &[],
+            use_mirrors,
+            github_mirror,
+            cancel: None,
+        },
         make_cli_download_logger(),
     )
     .await?;
@@ -251,14 +257,17 @@ pub async fn cmd_download_togo(
     let client = build_client();
     let (path, sha) = download_togo_image(
         &client,
-        cat,
-        &distro,
-        &out,
-        region,
-        &timezone,
-        use_mirrors,
-        github_mirror,
-        None,
+        &CatalogDownloadRequest {
+            cat,
+            distro_id: &distro,
+            out: &out,
+            region,
+            timezone: &timezone,
+            preferred_mirrors: &[],
+            use_mirrors,
+            github_mirror,
+            cancel: None,
+        },
         make_cli_download_logger(),
     )
     .await?;

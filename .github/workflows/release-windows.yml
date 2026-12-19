@@ -132,6 +132,7 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@v7
 
@@ -161,7 +162,7 @@ jobs:
 
       - name: Install Tauri v2 CLI wrapper
         working-directory: apps/desktop
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Install frontend dependencies
         working-directory: apps/desktop/web
@@ -265,6 +266,13 @@ jobs:
         shell: pwsh
         env:
           GFL_VERSION: ${{ needs.check-release-needed.outputs.version }}
+          AZURE_CODESIGN_ENDPOINT: ${{ vars.AZURE_CODESIGN_ENDPOINT }}
+          AZURE_CODESIGN_ACCOUNT: ${{ vars.AZURE_CODESIGN_ACCOUNT }}
+          AZURE_CODESIGN_CERT_PROFILE: ${{ vars.AZURE_CODESIGN_CERT_PROFILE }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_ID: ${{ vars.SIGNPATH_ORG_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
@@ -272,14 +280,14 @@ jobs:
           # WiX MSI ProductVersion rejects non-numeric SemVer pre-release tags like `-rc.1`
           # ("optional pre-release identifier must be numeric-only and <= 65535").
           # Build NSIS with the exact SemVer string, then build MSI with a numeric pre-release
-          # suffix (e.g. `0.5.0-rc.1` -> `0.5.0-1`) when `GFL_VERSION` contains a non-numeric tag.
+          # suffix (e.g. `1.0.0-rc.1` -> `1.0.0-1`) when `GFL_VERSION` contains a non-numeric tag.
           if ($ver -match '^(\d+\.\d+\.\d+)-([A-Za-z]+)\.?(\d+)$') {
             $msiVer = "$($Matches[1])-$($Matches[3])"
             Write-Host "Pre-release SemVer '$ver' detected -> building NSIS with '$ver' and MSI with WiX-compliant '$msiVer'"
             if ($env:GFL_SIGN_OVERRIDE_PATH) {
-              npx --no-install tauri build --bundles nsis --config "$env:GFL_SIGN_OVERRIDE_PATH"
+              npx --no-install tauri build --bundles nsis --config "$env:GFL_SIGN_OVERRIDE_PATH" -- --locked
             } else {
-              npx --no-install tauri build --bundles nsis
+              npx --no-install tauri build --bundles nsis -- --locked
             }
             if ($LASTEXITCODE -ne 0) {
               throw "tauri NSIS build failed with exit code $LASTEXITCODE"
@@ -293,15 +301,15 @@ jobs:
             }
             $msiConfPath = Join-Path $env:RUNNER_TEMP "tauri.msi.version.conf.json"
             Set-Content -Path $msiConfPath -Value ($msiConf | ConvertTo-Json -Depth 6 -Compress) -Encoding UTF8
-            npx --no-install tauri build --bundles msi --config "$msiConfPath"
+            npx --no-install tauri build --bundles msi --config "$msiConfPath" -- --locked
             if ($LASTEXITCODE -ne 0) {
               throw "tauri MSI build failed with exit code $LASTEXITCODE"
             }
           } else {
             if ($env:GFL_SIGN_OVERRIDE_PATH) {
-              npx --no-install tauri build --bundles nsis,msi --config "$env:GFL_SIGN_OVERRIDE_PATH"
+              npx --no-install tauri build --bundles nsis,msi --config "$env:GFL_SIGN_OVERRIDE_PATH" -- --locked
             } else {
-              npx --no-install tauri build --bundles nsis,msi
+              npx --no-install tauri build --bundles nsis,msi -- --locked
             }
             if ($LASTEXITCODE -ne 0) {
               throw "tauri build failed with exit code $LASTEXITCODE"
@@ -386,7 +394,7 @@ jobs:
 
       - name: Install Tauri v2 CLI wrapper
         working-directory: apps/desktop
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Install frontend dependencies
         working-directory: apps/desktop/web
@@ -489,7 +497,7 @@ jobs:
 
       - name: Install Tauri v2 CLI wrapper
         working-directory: apps/desktop
-        run: npm install --no-audit --no-fund
+        run: npm ci --no-audit --no-fund
 
       - name: Install frontend dependencies
         working-directory: apps/desktop/web
@@ -506,10 +514,13 @@ jobs:
         working-directory: apps/desktop
         run: npx --no-install tauri build --bundles app -- --locked
 
-      - name: Sign .app bundle BEFORE packaging .dmg & .app.tar.gz release assets
+      - name: Sign & optionally notarize .app bundle BEFORE packaging .dmg & .app.tar.gz release assets
         env:
           VER: ${{ needs.check-release-needed.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           mkdir -p dist-release
@@ -520,11 +531,27 @@ jobs:
             exit 1
           fi
 
-          if [[ -z "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "target/release/gfl"
+            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+          else
             codesign --force --deep --sign - "$APP_BUNDLE"
             codesign --force --sign - "target/release/gfl"
           fi
           codesign --verify --deep --strict "$APP_BUNDLE"
+
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+            NOTARY_ZIP="$(mktemp /tmp/goforlinux-notary-XXXXXX.zip)"
+            ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
+            xcrun notarytool submit "$NOTARY_ZIP" \
+              --apple-id "$APPLE_ID" \
+              --password "$APPLE_PASSWORD" \
+              --team-id "$APPLE_TEAM_ID" \
+              --wait
+            rm -f "$NOTARY_ZIP"
+            xcrun stapler staple "$APP_BUNDLE"
+            xcrun stapler validate "$APP_BUNDLE"
+          fi
 
           tar -czf "dist-release/GoForLinux_${VER}_aarch64.app.tar.gz" \
             -C "apps/desktop/src-tauri/target/release/bundle/macos" "GoForLinux.app"
@@ -537,6 +564,17 @@ jobs:
           hdiutil create -volname "GoForLinux" -srcfolder "$DMG_STAGE" \
             -ov -format UDZO "dist-release/GoForLinux_${VER}_aarch64.dmg"
           rm -rf "$DMG_STAGE"
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist-release/GoForLinux_${VER}_aarch64.dmg"
+            if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+              xcrun notarytool submit "dist-release/GoForLinux_${VER}_aarch64.dmg" \
+                --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" \
+                --team-id "$APPLE_TEAM_ID" \
+                --wait
+              xcrun stapler staple "dist-release/GoForLinux_${VER}_aarch64.dmg"
+            fi
+          fi
           cp -f "dist-release/GoForLinux_${VER}_aarch64.dmg" \
             "dist-release/GoForLinux-macos-arm64.dmg"
 

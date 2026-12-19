@@ -12,11 +12,12 @@ use gfl_platform::{
 };
 use gfl_schema::{GeneratedPayload, OverlayFile};
 use gfl_usb::{
-    LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, ToGoVerifyReport, ToGoWriteOptions, UsbVerifyReport,
-    UsbWriteOptions, WriteProgress, WriteReport, build_virtual_usb_with_cache_cancellable,
-    preflight_iso_with_options, preflight_linux_togo_image, restore_usb_device,
-    verify_linux_togo_device, verify_linux_togo_standalone, verify_usb_image,
-    verify_usb_image_aligned, write_linux_togo_device, write_usb_device_with_options,
+    LinuxToGoWriteReport, MIN_TOGO_DISK_BYTES, ToGoDeviceGeometry, ToGoVerifyReport,
+    ToGoWriteOptions, UsbVerifyReport, UsbWriteOptions, WriteProgress, WriteReport,
+    build_virtual_usb_with_cache_cancellable, preflight_iso_with_options,
+    preflight_linux_togo_image, restore_usb_device, verify_linux_togo_device,
+    verify_linux_togo_standalone, verify_usb_image, verify_usb_image_aligned,
+    write_linux_togo_device, write_usb_device_with_options,
 };
 use serde::{Deserialize, Serialize};
 
@@ -263,24 +264,53 @@ pub struct FlashUsbReport {
     pub verified: UsbVerifyReport,
 }
 
+/// Request payload for [`flash_usb_direct`] / [`flash_usb_direct_cancellable`].
+pub struct UsbFlashSpec<'a> {
+    pub disk_id: &'a str,
+    pub iso: &'a Path,
+    pub payload: &'a GeneratedPayload,
+    pub allow_fixed_usb: bool,
+    pub expected_size: Option<u64>,
+    pub expected_serial: Option<&'a str>,
+    pub offline_cache_dir: Option<PathBuf>,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// Request payload for [`flash_togo_direct`].
+pub struct ToGoFlashSpec<'a> {
+    pub disk_id: &'a str,
+    pub image_path: &'a Path,
+    pub seed_files: &'a [OverlayFile],
+    pub expected_compressed_sha256: Option<String>,
+    pub allow_fixed_usb: bool,
+    pub expected_size: Option<u64>,
+    pub expected_serial: Option<&'a str>,
+    pub offline_cache_dir: Option<PathBuf>,
+    pub skip_speed_gate: bool,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
 /// Preflight, stream-flash, and post-flash verify a bootable UEFI installer USB drive.
-#[allow(clippy::too_many_arguments)]
 pub fn flash_usb_direct<F>(
     svc: &dyn DiskService,
-    disk_id: &str,
-    iso: &Path,
-    payload: &GeneratedPayload,
-    allow_fixed_usb: bool,
-    expected_size: Option<u64>,
-    expected_serial: Option<&str>,
-    offline_cache_dir: Option<PathBuf>,
+    spec: UsbFlashSpec<'_>,
     on_progress: &mut F,
 ) -> Result<FlashUsbReport, EngineError>
 where
     F: FnMut(WriteProgress),
 {
-    flash_usb_direct_cancellable(
-        svc,
+    flash_usb_direct_cancellable(svc, spec, on_progress)
+}
+
+pub fn flash_usb_direct_cancellable<F>(
+    svc: &dyn DiskService,
+    spec: UsbFlashSpec<'_>,
+    on_progress: &mut F,
+) -> Result<FlashUsbReport, EngineError>
+where
+    F: FnMut(WriteProgress),
+{
+    let UsbFlashSpec {
         disk_id,
         iso,
         payload,
@@ -288,27 +318,8 @@ where
         expected_size,
         expected_serial,
         offline_cache_dir,
-        None,
-        on_progress,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn flash_usb_direct_cancellable<F>(
-    svc: &dyn DiskService,
-    disk_id: &str,
-    iso: &Path,
-    payload: &GeneratedPayload,
-    allow_fixed_usb: bool,
-    expected_size: Option<u64>,
-    expected_serial: Option<&str>,
-    offline_cache_dir: Option<PathBuf>,
-    cancel: Option<Arc<AtomicBool>>,
-    on_progress: &mut F,
-) -> Result<FlashUsbReport, EngineError>
-where
-    F: FnMut(WriteProgress),
-{
+        cancel,
+    } = spec;
     let target = resolve_and_verify_target_disk(
         svc,
         disk_id,
@@ -359,24 +370,26 @@ pub struct FlashTogoReport {
 }
 
 /// Preflight, optionally benchmark, stream-flash, and verify a Linux To Go portable SSD.
-#[allow(clippy::too_many_arguments)]
 pub fn flash_togo_direct<F>(
     svc: &dyn DiskService,
-    disk_id: &str,
-    image_path: &Path,
-    seed_files: &[OverlayFile],
-    expected_compressed_sha256: Option<String>,
-    allow_fixed_usb: bool,
-    expected_size: Option<u64>,
-    expected_serial: Option<&str>,
-    offline_cache_dir: Option<PathBuf>,
-    skip_speed_gate: bool,
-    cancel: Option<&AtomicBool>,
+    spec: ToGoFlashSpec<'_>,
     on_progress: &mut F,
 ) -> Result<FlashTogoReport, EngineError>
 where
     F: FnMut(WriteProgress),
 {
+    let ToGoFlashSpec {
+        disk_id,
+        image_path,
+        seed_files,
+        expected_compressed_sha256,
+        allow_fixed_usb,
+        expected_size,
+        expected_serial,
+        offline_cache_dir,
+        skip_speed_gate,
+        cancel,
+    } = spec;
     let target = resolve_and_verify_target_disk(
         svc,
         disk_id,
@@ -405,19 +418,27 @@ where
         }
     }
 
-    let opts = ToGoWriteOptions {
+    let preflight_opts = ToGoWriteOptions {
         expected_compressed_sha256,
-        offline_cache_dir,
+        offline_cache_dir: offline_cache_dir.clone(),
         ..ToGoWriteOptions::default()
     };
     preflight_linux_togo_image(
         image_path,
         seed_files,
-        &opts,
+        &preflight_opts,
         Some(target.size_bytes),
         cancel,
         &mut |_| {},
     )?;
+
+    // Avoid redundant compressed SHA-256 rehash in same-process direct CLI write when preflight
+    // just verified the exact image bytes immediately above.
+    let write_opts = ToGoWriteOptions {
+        expected_compressed_sha256: None,
+        offline_cache_dir,
+        ..ToGoWriteOptions::default()
+    };
 
     let mut raw = svc.open_raw_usb_verified(
         &target.disk_id,
@@ -428,11 +449,13 @@ where
     let canon_id = raw.disk_id.clone();
     let write = write_linux_togo_device(
         &mut raw.file,
-        raw.size_bytes,
-        raw.sector_align,
+        ToGoDeviceGeometry {
+            disk_bytes: raw.size_bytes,
+            sector_align: raw.sector_align,
+        },
         image_path,
         seed_files,
-        opts,
+        write_opts,
         cancel,
         on_progress,
     )?;
@@ -511,8 +534,10 @@ pub fn build_virtual_togo_image(
     file.set_len(target_bytes)?;
     let report = write_linux_togo_device(
         &file,
-        target_bytes,
-        512,
+        ToGoDeviceGeometry {
+            disk_bytes: target_bytes,
+            sector_align: 512,
+        },
         image,
         seed_files,
         ToGoWriteOptions {

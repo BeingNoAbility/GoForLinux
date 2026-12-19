@@ -106,21 +106,33 @@ pub fn verify_offline_cache_manifest_hashes(
     Ok(manifest)
 }
 
+/// Request payload for [`resolve_offline_cache`].
+pub struct OfflineCacheRequest<'a> {
+    pub intent: &'a UserIntent,
+    pub cat: &'a RemoteCatalog,
+    pub cache_root: &'a Path,
+    pub bundle_flag: bool,
+    pub explicit_dir: Option<PathBuf>,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
 /// Resolve an offline package cache stage directory (either explicit or prefetched via `gfl-download`).
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_offline_cache<F>(
     client: &reqwest::Client,
-    intent: &UserIntent,
-    cat: &RemoteCatalog,
-    cache_root: &Path,
-    bundle_flag: bool,
-    explicit_dir: Option<PathBuf>,
-    cancel: Option<&AtomicBool>,
+    req: OfflineCacheRequest<'_>,
     on_event: F,
 ) -> Result<ResolvedOfflineCache, EngineError>
 where
     F: FnMut(OfflineCacheEvent),
 {
+    let OfflineCacheRequest {
+        intent,
+        cat,
+        cache_root,
+        bundle_flag,
+        explicit_dir,
+        cancel,
+    } = req;
     if let Some(dir) = explicit_dir {
         let pinned = collect_pinned_hashes_from_stage_dir(&dir, intent, cat)?;
         return Ok(ResolvedOfflineCache {

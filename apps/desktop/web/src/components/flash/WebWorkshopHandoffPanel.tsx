@@ -376,6 +376,19 @@ export function WebWorkshopHandoffPanel({
           {t.flashExtras.webDownloadGuideNote}
         </p>
 
+        {/* Visible First-Run Trust & Installation Tip (SmartScreen / macOS xattr -cr / Linux deb/rpm) */}
+        <div
+          data-testid="web-os-trust-tip"
+          className="rounded-lg bg-warning-soft/70 border border-warning-border p-3 space-y-1"
+        >
+          <div className="text-xs font-semibold text-warning-fg">
+            {t.flashExtras.webOsDownload.trustTipTitle[webDownloadOs]}
+          </div>
+          <p className="text-xs text-fg-primary leading-relaxed font-mono break-words">
+            {t.flashExtras.webOsDownload.trustTipBody[webDownloadOs]}
+          </p>
+        </div>
+
         <Disclosure
           title={t.v05.webHandoff.moreOptionsTitle}
           className="bg-surface-well"
@@ -501,15 +514,6 @@ export function WebWorkshopHandoffPanel({
                 {cliSnippet}
               </code>
             </div>
-          </div>
-
-          <div className="rounded-lg bg-surface-2 border border-border-subtle p-3 space-y-1">
-            <div className="text-xs font-semibold text-accent-fg">
-              {t.flashExtras.webOsDownload.trustTipTitle[webDownloadOs]}
-            </div>
-            <p className="text-xs text-fg-secondary leading-relaxed font-mono break-words">
-              {t.flashExtras.webOsDownload.trustTipBody[webDownloadOs]}
-            </p>
           </div>
         </Disclosure>
       </section>
