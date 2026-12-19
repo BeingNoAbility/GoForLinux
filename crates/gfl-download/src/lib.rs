@@ -1064,8 +1064,6 @@ async fn download_multipart_from_mirror(
         .and_then(|n| n.to_str())
         .unwrap_or("download.iso");
     let state_path = dest.with_file_name(format!("{dest_name}.parts.state"));
-    let legacy_chunk_tmp = dest.with_file_name(format!("{dest_name}.chunk.part"));
-    let _ = tokio::fs::remove_file(&legacy_chunk_tmp).await;
 
     // Validate existing assembled partial file against recorded verified chunks so resumes
     // never re-download already-verified 1.9 GiB parts, while preserving any partial bytes of the

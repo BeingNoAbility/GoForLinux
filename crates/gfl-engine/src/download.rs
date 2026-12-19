@@ -1013,15 +1013,12 @@ pub fn is_safe_cached_iso_filename(name: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     lower.ends_with(".iso")
         || lower.ends_with(".iso.part")
-        || lower.ends_with(".iso.chunk.part")
         || lower.ends_with(".iso.parts.state")
         || lower.ends_with(".raw.zst")
         || lower.ends_with(".raw.zst.part")
-        || lower.ends_with(".raw.zst.chunk.part")
         || lower.ends_with(".raw.zst.parts.state")
         || lower.ends_with(".img.zst")
         || lower.ends_with(".img.zst.part")
-        || lower.ends_with(".img.zst.chunk.part")
         || lower.ends_with(".img.zst.parts.state")
 }
 
@@ -1045,8 +1042,7 @@ pub fn inspect_iso_cache_dir(cache_dir: &Path, catalog: &RemoteCatalog) -> IsoCa
             let lower_name = filename.to_ascii_lowercase();
             let is_partial = lower_name.ends_with(".part") || lower_name.ends_with(".parts.state");
             let base_name = filename
-                .strip_suffix(".chunk.part")
-                .or_else(|| filename.strip_suffix(".parts.state"))
+                .strip_suffix(".parts.state")
                 .or_else(|| filename.strip_suffix(".part"))
                 .unwrap_or(&filename);
             let mut distro_id = None;

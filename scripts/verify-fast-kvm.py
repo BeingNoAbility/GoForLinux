@@ -409,17 +409,15 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def create_decoy_host_disk(path: Path, tmp_dir: Path, *, with_decoy_gflseed: bool = True) -> str:
+def create_decoy_host_disk(path: Path, tmp_dir: Path) -> str:
     """
-    Create a 64 MiB unprivileged GPT host disk. When `with_decoy_gflseed=True`, formats
-    partition 1 as a poisoned FAT32 `GFLSEED` volume with decoy `gfl/togo/plan-meta.json`;
-    otherwise formats a normal `HOSTDATA` FAT32 partition.
-    Returns the pre-boot SHA-256 digest of the whole disk image so Boot #2 proves zero
-    host-disk mutations.
+    Create a 64 MiB unprivileged GPT host disk with a poisoned FAT32 `GFLSEED` volume carrying
+    decoy `gfl/togo/plan-meta.json`. Returns the pre-boot SHA-256 digest of the whole disk image
+    so Boot #2 proves zero host-disk mutations.
     """
     part_start_lba = 2048
     part_size_mib = 34
-    label = "GFLSEED" if with_decoy_gflseed else "HOSTDATA"
+    label = "GFLSEED"
     with path.open("wb") as f:
         f.truncate(64 * 1024 * 1024)
     subprocess.run(
@@ -444,7 +442,7 @@ def create_decoy_host_disk(path: Path, tmp_dir: Path, *, with_decoy_gflseed: boo
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    if with_decoy_gflseed and shutil.which("mmd") and shutil.which("mcopy"):
+    if shutil.which("mmd") and shutil.which("mcopy"):
         decoy_meta = tmp_dir / "decoy-plan-meta.json"
         decoy_meta.write_text(
             json.dumps(
@@ -671,14 +669,10 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
             shutil.copy2(OVMF_SB_VARS, ovmf_vars)
 
         dummy_host = tmp / "host-nvme.raw"
-        decoy_sha_before = create_decoy_host_disk(
-            dummy_host,
-            tmp,
-            with_decoy_gflseed=not args.no_decoy_gflseed,
-        )
+        decoy_sha_before = create_decoy_host_disk(dummy_host, tmp)
         print(
-            f"[L2 togo-gate] Armed host disk "
-            f"(decoy_gflseed={not args.no_decoy_gflseed}, sha256={decoy_sha_before[:16]}...)"
+            f"[L2 togo-gate] Armed poisoned decoy host disk "
+            f"(decoy_gflseed=True, sha256={decoy_sha_before[:16]}...)"
         )
 
         ssh_port = pick_free_port()
@@ -997,7 +991,6 @@ def main() -> int:
     p_tg.add_argument("--offline-cache-dir", help="Optional GFLCACHE staging directory to bundle")
     p_tg.add_argument("--offline", action="store_true", help="Restrict QEMU guest networking (no internet)")
     p_tg.add_argument("--auto-login", action="store_true", help="Enable desktop auto_login and verify active seat0 graphical session")
-    p_tg.add_argument("--no-decoy-gflseed", action="store_true", help="Use normal HOSTDATA partition on dummy host disk (for legacy pre-built images)")
     p_tg.add_argument("--boot-timeout", type=int, default=240)
 
     args = parser.parse_args()

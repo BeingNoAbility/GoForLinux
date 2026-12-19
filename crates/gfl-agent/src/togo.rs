@@ -1378,9 +1378,8 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         ));
     }
 
-    // Install & immediately self-bootstrap (`exec`) the newer `gfl-agent` from `GFLSEED` if it
-    // differs from the running binary, ensuring even older golden To-Go images run the exact
-    // seeding logic shipped with the host app!
+    // Install & immediately self-bootstrap (`exec`) the `gfl-agent` bundled in `GFLSEED` when it
+    // differs from the running binary, decoupling host app updates from golden image rebuilds.
     let already_reexeced = std::env::var("GFL_TOGO_REEXECED").as_deref() == Ok("1");
     if !already_reexeced
         && let Ok(agent_bin) = fs::read(togo_dir.join("gfl-agent"))

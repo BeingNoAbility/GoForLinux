@@ -69,8 +69,6 @@ pub fn setup_ssh_keys(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
         // Use `10-*` lexical priority so GoForLinux beats `50-cloud-init.conf` and `50-redhat.conf`
         // under OpenSSH's first-match-wins semantics.
         let dropin = paths.root_path("/etc/ssh/sshd_config.d/10-goforlinux-keyonly.conf");
-        let _ =
-            fs::remove_file(paths.root_path("/etc/ssh/sshd_config.d/60-goforlinux-keyonly.conf"));
         let body = "# Managed by GoForLinux: SSH public keys pre-seeded; password login disabled.\n\
 PubkeyAuthentication yes\n\
 PasswordAuthentication no\n\

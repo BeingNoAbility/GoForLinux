@@ -53,7 +53,6 @@ use flatpak::{all_flatpaks_installed, flatpak_offline_sideload, flatpak_online_s
 use hardware::{setup_gaming, setup_gpu_drivers, sync_gamemode_group};
 use ime::{effective_flatpak_ids, setup_ime};
 use mirrors::setup_mirrors;
-use pkg::dnf_run;
 
 /// Closed 3-state model of every supported target OS class, replacing scattered
 /// `(meta.family, meta.is_atomic)` boolean checks across provisioning modules.
@@ -237,19 +236,6 @@ fn native_stage(
     paths.clear_failure("step:mirrors");
 
     let mut ok = true;
-    // Self-heal Fedora To-Go golden images built with `--setopt=install_weak_deps=False` that
-    // omitted `systemd-pam` (`/usr/lib64/security/pam_systemd.so`, required for Wayland logind sessions).
-    if TargetOsKind::from_meta(meta) == TargetOsKind::FedoraMutable
-        && !paths.is_sandboxed()
-        && !Path::new("/usr/lib64/security/pam_systemd.so").is_file()
-    {
-        ok &= run_step(
-            paths,
-            "fedora-systemd-pam",
-            "Restoring systemd-pam Wayland session support",
-            || dnf_run(paths, &["install", "systemd-pam"]),
-        );
-    }
     // Enable OpenSSH server FIRST when requested so remote access & live diagnostics work
     // immediately while heavier language/codec/gaming/dev packages finish installing.
     if meta.enable_ssh_server {

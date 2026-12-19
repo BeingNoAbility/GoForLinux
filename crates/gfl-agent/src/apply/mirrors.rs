@@ -134,19 +134,11 @@ pub(super) fn setup_mirrors(
             }
             let sources = paths.root_path("/etc/apt/sources.list.d/ubuntu.sources");
             // Store backup outside `/etc/apt/sources.list.d/` so APT never emits
-            // "Ignoring file 'ubuntu.sources.gfl-orig' ... invalid filename extension" warnings.
-            let legacy_orig = paths.root_path("/etc/apt/sources.list.d/ubuntu.sources.gfl-orig");
+            // invalid filename extension warnings.
             let orig = paths.state_dir.join("ubuntu.sources.gfl-orig");
             if sources.is_file() && !orig.exists() {
                 let _ = fs::create_dir_all(&paths.state_dir);
                 let _ = fs::copy(&sources, &orig);
-            }
-            if legacy_orig.is_file() {
-                if !orig.exists() {
-                    let _ = fs::create_dir_all(&paths.state_dir);
-                    let _ = fs::copy(&legacy_orig, &orig);
-                }
-                let _ = fs::remove_file(&legacy_orig);
             }
             let suite = meta.ubuntu_codename.as_deref().unwrap_or("resolute");
             if paths.is_sandboxed() {
