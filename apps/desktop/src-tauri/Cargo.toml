@@ -1,6 +1,6 @@
 [package]
 name = "goforlinux-desktop"
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 description = "GoForLinux — Pre-Configured Linux Installer & Portable SSD Studio"
 edition = "2024"
 license = "MIT"

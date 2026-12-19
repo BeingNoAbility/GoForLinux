@@ -4,7 +4,7 @@ members = ["crates/*"]
 exclude = ["apps/desktop/src-tauri"]
 
 [workspace.package]
-version = "1.0.0-rc.3"
+version = "1.0.0-rc.4"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BeingNoAbility/GoForLinux"
