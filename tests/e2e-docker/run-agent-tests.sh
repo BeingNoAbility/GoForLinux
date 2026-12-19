@@ -147,7 +147,7 @@ ln -sf /usr/local/bin/gfl-agent /usr/local/bin/gfl-doctor
 umask 077
 mkdir -p /tmp/cdrom/gfl/payload /tmp/stage-target
 printf "{\"ok\":true}\n" > /tmp/cdrom/gfl/payload/00-plan-meta.json
-printf "{\"proxy_http\":\"http://u:p@127.0.0.1:7890\"}\n" > /tmp/cdrom/gfl/payload/01-plan-secrets.json
+printf "{\"proxy_http\":\"http://u:p@10.0.0.2:7890\"}\n" > /tmp/cdrom/gfl/payload/01-plan-secrets.json
 cp /usr/local/bin/gfl-agent /tmp/cdrom/gfl/payload/02-gfl-agent
 cat > /tmp/cdrom/gfl/payload/manifest.json << "EOF"
 [
@@ -218,8 +218,8 @@ chmod 0644 /usr/local/lib/goforlinux/plan-meta.json
 
 cat > /usr/local/lib/goforlinux/plan-secrets.json << "EOF"
 {
-  "proxy_http": "http://alice:TOPSECRET_PROXY_PASS@127.0.0.1:7890",
-  "proxy_https": "http://alice:TOPSECRET_PROXY_PASS@127.0.0.1:7890",
+  "proxy_http": "http://alice:TOPSECRET_PROXY_PASS@10.0.0.2:7890",
+  "proxy_https": "http://alice:TOPSECRET_PROXY_PASS@10.0.0.2:7890",
   "no_proxy": "localhost,127.0.0.1"
 }
 EOF
@@ -311,9 +311,8 @@ test "$(stat -c "%u:%g:%a" /etc/gfl-symlink-canary)" = "0:0:600"
 echo "   [OK] Symlink privilege-escalation defense verified."
 
 # Verify 0600 APT proxy config & 0600 redacted log file + SSH drop-in priority
-if [[ -f /etc/apt/apt.conf.d/95goforlinux-proxy ]]; then
-    test "$(stat -c "%a" /etc/apt/apt.conf.d/95goforlinux-proxy)" = "600"
-fi
+test -f /etc/apt/apt.conf.d/95goforlinux-proxy
+test "$(stat -c "%a" /etc/apt/apt.conf.d/95goforlinux-proxy)" = "600"
 if [[ -f /var/log/goforlinux.log ]]; then
     test "$(stat -c "%a" /var/log/goforlinux.log)" = "600"
     if grep -q "TOPSECRET_PROXY_PASS" /var/log/goforlinux.log; then
@@ -473,7 +472,7 @@ cp /usr/local/bin/gfl-agent /tmp/togo-seed/gfl/togo/gfl-agent
 cp /usr/local/lib/goforlinux/plan-meta.json /tmp/togo-seed/gfl/togo/plan-meta.json
 cat > /tmp/togo-seed/gfl/togo/plan-secrets.json << "EOF"
 {
-  "proxy_http": "http://alice:TOPSECRET_PROXY_PASS@127.0.0.1:7890",
+  "proxy_http": "http://alice:TOPSECRET_PROXY_PASS@10.0.0.2:7890",
   "no_proxy": "localhost,127.0.0.1",
   "password_sha512": "$6$rounds=5000$testsalt$hashvalue"
 }
@@ -649,7 +648,7 @@ chmod 0644 /usr/local/lib/goforlinux/plan-meta.json
 
 cat > /usr/local/lib/goforlinux/plan-secrets.json << "EOF"
 {
-  "proxy_http": "http://bob:FEDORA_SECRET_PASS@127.0.0.1:7890",
+  "proxy_http": "http://bob:FEDORA_SECRET_PASS@10.0.0.2:7890",
   "no_proxy": "localhost"
 }
 EOF
@@ -725,7 +724,7 @@ cat > /tmp/bazzite-seed/gfl/togo/plan-meta.json << "EOF"
 EOF
 cat > /tmp/bazzite-seed/gfl/togo/plan-secrets.json << "EOF"
 {
-  "proxy_http": "http://bob:FEDORA_SECRET_PASS@127.0.0.1:7890",
+  "proxy_http": "http://bob:FEDORA_SECRET_PASS@10.0.0.2:7890",
   "no_proxy": "localhost",
   "password_sha512": "$6$rounds=5000$bazzsalt$bazzhash"
 }
@@ -743,6 +742,64 @@ test ! -e /tmp/bazzite-seed/gfl/togo/plan-secrets.json
 test -f /tmp/bazzite-root/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf
 test "$(stat -c "%a" /tmp/bazzite-root/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf)" = "600"
 echo "   [OK] Bazzite nss-altfiles To-Go seeding, plasma-setup-done, xorg keyboard, use_mirrors=false & Podman proxy verified."
+
+# 2a. Bazzite To-Go loopback proxy stripping + pre-DM Fcitx5 announcement seen marker & O(depth) lchown!
+mkdir -p /tmp/bazzloop-root/etc/systemd /tmp/bazzloop-root/usr/lib /tmp/bazzloop-root/usr/share/ublue-os/announcements /tmp/bazzloop-root/home/bazzloop/.local /tmp/bazzloop-seed/gfl/togo
+printf "root:x:0:\n" > /tmp/bazzloop-root/etc/group
+printf "wheel:x:10:\n" > /tmp/bazzloop-root/usr/lib/group
+printf "root-sentinel\n" > /tmp/bazzloop-root/home/bazzloop/.local/root-sentinel
+chown 0:0 /tmp/bazzloop-root/home/bazzloop/.local/root-sentinel
+cat > /tmp/bazzloop-root/usr/share/ublue-os/announcements/fcitx5-flatpak.msg.json << "EOF"
+{
+  "title": "Changes to Fcitx5 on Bazzite",
+  "body": "Install org.fcitx.Fcitx5"
+}
+EOF
+EXPECTED_ANN_SHA="$(tr -d "[:space:]" < /tmp/bazzloop-root/usr/share/ublue-os/announcements/fcitx5-flatpak.msg.json | sha256sum | cut -d " " -f 1)"
+cp /usr/local/bin/gfl-agent /tmp/bazzloop-seed/gfl/togo/gfl-agent
+sed "s/\"username\": \"bazzuser\"/\"username\": \"bazzloop\"/" /tmp/bazzite-seed/gfl/togo/plan-meta.json > /tmp/bazzloop-seed/gfl/togo/plan-meta.json
+cat > /tmp/bazzloop-seed/gfl/togo/plan-secrets.json << "EOF"
+{
+  "proxy_http": "http://127.0.0.1:7890",
+  "proxy_https": "http://127.0.0.1:7890",
+  "no_proxy": "localhost,127.0.0.1",
+  "password_sha512": "$6$rounds=5000$loopsalt$loophash"
+}
+EOF
+/usr/local/bin/gfl-agent togo-init \
+    --action grow-and-seed \
+    --root-prefix /tmp/bazzloop-root \
+    --seed-dir /tmp/bazzloop-seed
+test ! -e /tmp/bazzloop-root/etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf
+test ! -e /tmp/bazzloop-root/etc/environment.d/95-goforlinux-proxy.conf
+if grep -q "127.0.0.1:7890" /tmp/bazzloop-root/usr/local/lib/goforlinux/plan-secrets.json; then
+    echo "FAIL: loopback proxy was not stripped from Bazzite To-Go plan-secrets.json!" >&2
+    exit 1
+fi
+grep -q "org.fcitx.Fcitx5.desktop" /tmp/bazzloop-root/etc/xdg/kwinrc
+grep -q "DefaultIM=pinyin" /tmp/bazzloop-root/home/bazzloop/.var/app/org.fcitx.Fcitx5/config/fcitx5/profile
+SEEN_MARKER="/tmp/bazzloop-root/home/bazzloop/.local/share/bazzite/announcements_seen/${EXPECTED_ANN_SHA}"
+test -f "${SEEN_MARKER}"
+BAZZLOOP_UID="$(awk -F: "\$1==\"bazzloop\"{print \$3\":\"\$4}" /tmp/bazzloop-root/etc/passwd)"
+test -n "${BAZZLOOP_UID}"
+test "$(stat -c "%u:%g" "${SEEN_MARKER}")" = "${BAZZLOOP_UID}"
+test "$(stat -c "%u:%g" /tmp/bazzloop-root/home/bazzloop/.local/root-sentinel)" = "0:0"
+# Verify `gfl-agent doctor` reports Proxy Tip on legacy/dirty loopback `/etc/environment.d/95-goforlinux-proxy.conf`
+# without echoing raw credentials, and stays silent on clean roots.
+if /usr/local/bin/gfl-agent doctor --root-prefix /tmp/bazzloop-root | grep -q "Proxy Tip"; then
+    echo "FAIL: clean Bazzite root unexpectedly emitted Proxy Tip!" >&2
+    exit 1
+fi
+mkdir -p /tmp/bazzloop-root/etc/environment.d
+printf "HTTPS_PROXY=http://alice:DoctorSecret99@127.0.0.1:7890\n" > /tmp/bazzloop-root/etc/environment.d/95-goforlinux-proxy.conf
+DOCTOR_DIRTY="$(/usr/local/bin/gfl-agent doctor --root-prefix /tmp/bazzloop-root)"
+printf "%s\n" "${DOCTOR_DIRTY}" | grep -q "Proxy Tip"
+if printf "%s\n" "${DOCTOR_DIRTY}" | grep -q "DoctorSecret99"; then
+    echo "FAIL: doctor Proxy Tip leaked proxy credentials!" >&2
+    exit 1
+fi
+rm -f /tmp/bazzloop-root/etc/environment.d/95-goforlinux-proxy.conf
+echo "   [OK] Bazzite To-Go loopback proxy strip, pre-DM Fcitx5 announcement seen marker, doctor Proxy Tip & O(depth) lchown verified."
 
 # 2b. Non-sandbox /usr/lib/group materialization with REAL `usermod -aG` on Fedora 45!
 useradd -m -s /bin/bash altuser

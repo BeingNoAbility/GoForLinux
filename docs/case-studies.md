@@ -99,3 +99,21 @@
   - 认证、语言与磁盘隔离等用户面契约必须在真实目标环境下直接验证最终生效结果（真实 `pam_authenticate`、PID 1 `LANG` 环境、诱饵盘全盘哈希对比），而非只查配置文件是否写入；
   - 任何二进制协议解析器（GVariant/OSTree/FAT/GPT）都应直接用上游真实字节样本校验端序和边界，且多阶段流水线必须保持单一进度真源与零冗余磁盘拷贝。
 - **防过拟合边界**：不要把“总是回填宿主语言”或“写死特定 GitHub 加速域名”当成硬约束；显式用户选择必须始终优先，第三方镜像与 GitHub 加速通道必须可关闭且绝不放松 Minisign Ed25519 + SHA-256 密码学校验。
+
+---
+
+## 案例 7：宿主机本机回环代理透传至目标系统导致新装 Linux 在线阶段整体失败
+
+- **现象**：在 Windows 制作机配置本机代理（如 `http://127.0.0.1:<port>`）加速下载 Bazzite 随身盘镜像与 `GFLCACHE` 离线包后，实机启动目标系统：离线打包的 7 个 Flatpak（含 `org.fcitx.Fcitx5` + `ChineseAddons`）与 11 个运行时已成功安装，但随后联网补齐剩余 4 个 Extra Data 应用时，`gfl-agent apply --stage retry` 在约 2 秒内即把全部 11 个 Flatpak 标为 `FAILED`，同时开机仍弹出上游 Bazzite 的 Fcitx5 移除提示通知。
+- **真实原因**：
+  1. **宿主机与目标机网络作用域未隔离**：制作机上的 `127.0.0.1:<port>` 代理被无条件写入目标系统的 `plan-secrets.json` 与 `/etc/environment.d/95-goforlinux-proxy.conf`。新装 Linux 上并不存在该本机代理进程，所有桌面应用与 `curl`/`flatpak` 请求均在 `0 ms` 连接被拒；
+  2. **目标机缺少代理可达性回退、环境变量隔离与诊断日志**：`probe_url()` 丢弃了 `curl`/`wget` 退出码与 stderr 导致日志无报错细节，且代理不可达时未剥离继承的 `*_proxy` 环境变量回退直连；
+  3. **状态覆写与首启竞态**：`flatpak_online_stage()` 在镜像探测失败早退时未先过滤已安装的 Flatpak，直接把离线已装好的 7 个应用也写进了 `failed` 清单；上游 `/usr/share/ublue-os/announcements/fcitx5-flatpak.msg.json` 未设条件且 `togo.rs` 在 `display-manager.service` 启动前尚未写入 Flatpak Fcitx5 配置与公告已读标记。
+- **为何早期检查未捕获**：
+  - 早期单元测试与容器测试（`scenarios.rs`、`verify-upstream-contracts.py`、`run-agent-tests.sh`）本身直接用 `http://127.0.0.1:7890` 作为测试夹具来验证 `0600` 凭据隔离，并用始终返回成功的 mock `curl` 掩盖了目标机实际不可达该回环地址的事实；
+  - 对 Bazzite 公告弹窗的抑制之前只停留在安装好 Flatpak 本身，未检查上游 `/usr/libexec/bazzite-announcement` 的实际已读机制。
+- **可泛化的教训**：
+  - 任何运行在**制作宿主机**上的网络参数（代理、本地路径、宿主机环境变量）都不能默认等同于**目标系统**的运行时配置；跨机器边界必须默认隔离（opt-in），并对不可跨机路由的地址（回环、链路本地、本机别名）在 Schema、生成期与目标端执行三层 fail-closed 防护；
+  - 批处理阶段（如 Flatpak 在线补齐）发生前置早退时，只能将**尚未完成**的项标记为失败，绝不能覆写已完成的离线成果；
+  - 测试夹具应使用与真实拓扑语义一致的样本（例如用可路由局域网地址测目标代理传递、用回环地址专门测拦截负例），避免“自圆其说”的夹具掩盖真实边界缺陷。
+- **防过拟合边界**：不要把“彻底禁止目标系统配置代理”当成硬规则，也不要依赖特定代理客户端端口或硬编码某个 DNF/APT 版本的未实测参数（例如实测确认 `dnf5 5.4.6.0` 下 `--setopt=proxy=_none_` 无效，必须使用 `--setopt=proxy= --setopt=*.proxy=`）。局域网共享代理在用户显式勾选后仍应受支持，并在漫游不可达时通过标准直连回退保证可用性。

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { formatSafeHost } from "../src/components/shared/DownloadNetworkCard";
 import { FEATURED_RECIPE_TEMPLATES } from "../src/data/featuredRecipes";
 import {
   CURATED_NATIVE_META,
@@ -52,6 +53,7 @@ import {
   isValidGithubMirrorUrl,
   isValidLocalToGoImagePath,
   isValidOfficialReleaseUrl,
+  validateStep2Fields,
 } from "../src/lib/validation";
 import { computeHostDefaultsPatch } from "../src/state/wizardStore";
 import { BUNDLED_CATALOG, useEnvStore } from "../src/stores/envStore";
@@ -280,6 +282,7 @@ describe("GoForLinux Workbench Core Logic", () => {
         http_url: null,
         https_url: null,
         no_proxy: "localhost",
+        apply_to_target: false,
       },
       outputPath: "",
       isoInspection: null,
@@ -398,10 +401,12 @@ describe("GoForLinux Workbench Core Logic", () => {
       http_url: "http://alice:supersecret@proxy.corp:8080",
       https_url: "socks5://bob:pw@proxy.corp:1080",
       no_proxy: "localhost",
+      apply_to_target: true,
     });
     expect(sanitized.http_url).toBeNull();
     expect(sanitized.https_url).toBeNull();
     expect(sanitized.mode).toBe("none");
+    expect(sanitized.apply_to_target).toBe(false);
 
     const serialized = serializeWorkbenchPreferences({
       uiLang: "en",
@@ -608,7 +613,7 @@ describe("GoForLinux Workbench Core Logic", () => {
         windows_like_desktop: true,
       },
       software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
-      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost" },
+      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost", apply_to_target: false },
       useMirrors: true,
       githubMirror: "https://mirror.example.com/proxy?url={url}",
     });
@@ -650,7 +655,7 @@ describe("GoForLinux Workbench Core Logic", () => {
         windows_like_desktop: true,
       },
       software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
-      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost" },
+      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost", apply_to_target: false },
       useMirrors: false,
       githubMirror: "https://gh-proxy.org",
     });
@@ -1054,7 +1059,7 @@ describe("GoForLinux Workbench Core Logic", () => {
       timezone: "UTC",
       keyboardVariant: null,
       wifi: null,
-      proxy: { mode: "none" as const, http_url: null, https_url: null, no_proxy: "" },
+      proxy: { mode: "none" as const, http_url: null, https_url: null, no_proxy: "", apply_to_target: false },
       output: {
         mode: "usb_uefi" as const,
         iso_source: { kind: "download" as const, local_path: null },
@@ -1293,5 +1298,152 @@ describe("GoForLinux Workbench Core Logic", () => {
         false,
       );
     }
+  });
+
+  it("isolates host-only proxies from target OS, preserves apply_to_target mid-typing, and sanitizes legacy/tampered storage", () => {
+    useIntentStore.setState({
+      proxy: {
+        mode: "manual",
+        http_url: "http://192.168.1.2:7890",
+        https_url: null,
+        no_proxy: "localhost,127.0.0.1,::1",
+        apply_to_target: true,
+      },
+    });
+    // Mid-typing incomplete URL ("http://") MUST NOT clear user's apply_to_target toggle
+    useIntentStore.getState().setProxy({ http_url: "http://" });
+    expect(useIntentStore.getState().proxy.apply_to_target).toBe(true);
+
+    // Restoring routable LAN URL keeps apply_to_target=true and assembleIntentWithHash emits true
+    useIntentStore.getState().setProxy({ http_url: "http://192.168.1.2:7890" });
+    const intentOn = useIntentStore
+      .getState()
+      .assembleIntentWithHash("$6$salt$hash");
+    expect(intentOn.network.proxy.apply_to_target).toBe(true);
+
+    // Entering a loopback URL in https_url auto-resets apply_to_target to false
+    useIntentStore
+      .getState()
+      .setProxy({ https_url: "http://127.0.0.1:7890" });
+    expect(useIntentStore.getState().proxy.apply_to_target).toBe(false);
+    const intentOff = useIntentStore
+      .getState()
+      .assembleIntentWithHash("$6$salt$hash");
+    expect(intentOff.network.proxy.apply_to_target).toBe(false);
+
+    // Switching mode to "none" clears apply_to_target even when previously true
+    useIntentStore.setState({
+      proxy: {
+        mode: "manual",
+        http_url: "http://192.168.1.2:7890",
+        https_url: null,
+        no_proxy: "localhost",
+        apply_to_target: true,
+      },
+    });
+    useIntentStore.getState().setProxy({ mode: "none" });
+    expect(useIntentStore.getState().proxy.apply_to_target).toBe(false);
+
+    // Legacy localStorage entry missing `apply_to_target` normalizes safely to false
+    const legacyParsed = parseWorkbenchPreferences(
+      JSON.stringify({
+        schema_version: 2,
+        proxy: {
+          mode: "manual",
+          http_url: "http://192.168.1.2:7890",
+          https_url: null,
+          no_proxy: "localhost",
+        },
+      }),
+    );
+    expect(legacyParsed?.proxy?.apply_to_target).toBe(false);
+
+    // Tampered localStorage entry with apply_to_target=true + loopback or non-string URL is forced safe
+    const tamperedLoopback = parseWorkbenchPreferences(
+      JSON.stringify({
+        schema_version: 2,
+        proxy: {
+          mode: "manual",
+          http_url: "http://127.0.0.1:7890",
+          https_url: null,
+          no_proxy: "localhost",
+          apply_to_target: true,
+        },
+      }),
+    );
+    expect(tamperedLoopback?.proxy?.apply_to_target).toBe(false);
+    expect(tamperedLoopback?.proxy?.http_url).toBe("http://127.0.0.1:7890");
+
+    const tamperedTypes = parseWorkbenchPreferences(
+      JSON.stringify({
+        schema_version: 2,
+        proxy: {
+          mode: "manual",
+          http_url: 12345,
+          https_url: { bad: true },
+          no_proxy: "localhost",
+          apply_to_target: true,
+        },
+      }),
+    );
+    expect(tamperedTypes?.proxy?.mode).toBe("none");
+    expect(tamperedTypes?.proxy?.apply_to_target).toBe(false);
+
+    // Valid routable LAN proxy with apply_to_target=true round-trips cleanly
+    const cleanLan = sanitizeProxyForStorage({
+      mode: "manual",
+      http_url: "http://192.168.1.2:7890",
+      https_url: null,
+      no_proxy: "localhost",
+      apply_to_target: true,
+    });
+    expect(cleanLan.apply_to_target).toBe(true);
+
+    // Tampered malformed/incomplete URLs with apply_to_target=true MUST normalize apply_to_target to false
+    for (const badUrl of ["http://", "http://not-valid:", "ftp://10.0.0.2:21"]) {
+      const sanitized = sanitizeProxyForStorage({
+        mode: "manual",
+        http_url: badUrl,
+        https_url: null,
+        no_proxy: "localhost",
+        apply_to_target: true,
+      });
+      expect(sanitized.apply_to_target, `badUrl=${badUrl}`).toBe(false);
+    }
+
+    // formatSafeHost MUST never leak passwords containing `/`, `?`, `#`, or mid-typing `user:pass`
+    expect(
+      formatSafeHost("http://alice:SlashSecret/123@192.168.1.2:7890"),
+    ).toBe("192.168.1.2");
+    expect(
+      formatSafeHost("http://alice:QuerySecret?x=1@192.168.1.2:7890"),
+    ).toBe("192.168.1.2");
+    expect(
+      formatSafeHost("http://alice:MidTypingSecret"),
+    ).not.toContain("MidTypingSecret");
+
+    // validateStep2Fields MUST redact proxy credentials even on invalid proxy URLs
+    const badCredErrs = validateStep2Fields(
+      {
+        displayName: "Alex",
+        username: "alex",
+        plainPassword: "password123",
+        hostname: "linuxbox",
+        timezone: "UTC",
+        keyboardVariant: null,
+        wifi: null,
+        proxy: {
+          mode: "manual",
+          http_url: "http://alice:SuperSecretInvalid99@127.0.0.1:99999",
+          https_url: null,
+          no_proxy: "localhost",
+          apply_to_target: false,
+        },
+      },
+      READINESS_MSGS,
+    );
+    expect(badCredErrs["network.proxy"]).toBeDefined();
+    expect(badCredErrs["network.proxy"]).not.toContain("SuperSecretInvalid99");
+    expect(badCredErrs["network.proxy"]).toContain("***:***@127.0.0.1:99999");
   });
 });

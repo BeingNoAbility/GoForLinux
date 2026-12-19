@@ -224,17 +224,29 @@ pub fn render_user_data_with_mode(
         ai["interactive-sections"] = json!(["storage"]);
     }
 
-    // Never leak authenticated proxy URLs (`user:pass@host`) or `socks5://` / `socks5h://` URLs
-    // into `autoinstall.proxy` (Subiquity logs it world-readably; `gfl-agent` configures 0600 APT proxy).
+    // Never leak host-only proxies, authenticated proxy URLs (`user:pass@host`), or `socks5://` /
+    // `socks5h://` URLs into `autoinstall.proxy` (Subiquity logs it world-readably; `gfl-agent`
+    // configures 0600 APT proxy when `apply_to_target` is enabled).
     if i.network.proxy.mode == ProxyMode::Manual
+        && i.network.proxy.apply_to_target
         && let Some(p) = i
             .network
             .proxy
             .http_url
-            .as_ref()
-            .or(i.network.proxy.https_url.as_ref())
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                i.network
+                    .proxy
+                    .https_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
         && (p.starts_with("http://") || p.starts_with("https://"))
         && !url_has_credentials(p)
+        && gfl_schema::is_routable_target_proxy_url(p)
     {
         ai["proxy"] = json!(p);
     }

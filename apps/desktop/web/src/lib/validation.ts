@@ -402,74 +402,247 @@ export function isValidDotfilesRepoUrl(u: string): boolean {
   );
 }
 
+const HOST_ONLY_PROXY_DOMAINS = new Set<string>([
+  "localhost",
+  "localhost.localdomain",
+  "localhost4",
+  "localhost4.localdomain4",
+  "localhost6",
+  "localhost6.localdomain6",
+  "ip6-localhost",
+  "ip6-loopback",
+  "host.docker.internal",
+  "host.containers.internal",
+]);
+
+function parseProxyUrl(u: string): URL | null {
+  const trimmed = u.trim();
+  const sepIdx = trimmed.indexOf("://");
+  if (sepIdx <= 0) return null;
+  const schemeLower = trimmed.slice(0, sepIdx).toLowerCase();
+  if (
+    schemeLower !== "http" &&
+    schemeLower !== "https" &&
+    schemeLower !== "socks5" &&
+    schemeLower !== "socks5h"
+  ) {
+    return null;
+  }
+  const rest = trimmed.slice(sepIdx + 3);
+  const normalized =
+    schemeLower === "socks5" || schemeLower === "socks5h"
+      ? `http://${rest}`
+      : `${schemeLower}://${rest}`;
+  try {
+    return new URL(normalized);
+  } catch {
+    return null;
+  }
+}
+
+function isHostOnlyIpv4Octets(a: number, b: number): boolean {
+  return a === 127 || a === 0 || (a === 169 && b === 254);
+}
+
+/**
+ * Parse a canonical WHATWG-serialized IPv6 literal (without surrounding `[...]`) into 8 16-bit
+ * segments, supporting `::` compression and optional dotted-quad IPv4 suffix.
+ */
+function parseCanonicalIpv6Segments(inner: string): number[] | null {
+  if (!inner) return null;
+  let headStr = inner;
+  let tailStr: string | null = null;
+  const doubleColon = inner.indexOf("::");
+  if (doubleColon !== -1) {
+    if (inner.indexOf("::", doubleColon + 2) !== -1) return null;
+    headStr = inner.slice(0, doubleColon);
+    tailStr = inner.slice(doubleColon + 2);
+  }
+
+  const parseSide = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const segs: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (tok.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const octs = tok.split(".");
+        if (octs.length !== 4) return null;
+        const nums = octs.map((o) => Number(o));
+        if (
+          nums.some(
+            (n, idx) => !/^[0-9]{1,3}$/.test(octs[idx]) || n < 0 || n > 255,
+          )
+        ) {
+          return null;
+        }
+        segs.push((nums[0] << 8) | nums[1], (nums[2] << 8) | nums[3]);
+      } else {
+        if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
+        segs.push(parseInt(tok, 16));
+      }
+    }
+    return segs;
+  };
+
+  const head = parseSide(headStr);
+  if (!head) return null;
+  if (tailStr === null) {
+    return head.length === 8 ? head : null;
+  }
+  const tail = parseSide(tailStr);
+  if (!tail) return null;
+  const missing = 8 - head.length - tail.length;
+  if (missing < 1) return null;
+  return [...head, ...Array<number>(missing).fill(0), ...tail];
+}
+
+/**
+ * Positive detector mirroring `gfl_schema::is_host_only_proxy_url` 1:1.
+ * Empty, incomplete, or unparseable URLs return `false` so typing in the UI never false-alarms.
+ */
+export function isHostOnlyProxyUrl(u: string): boolean {
+  const parsed = parseProxyUrl(u);
+  if (!parsed) return false;
+  const host = parsed.hostname;
+  if (!host) return false;
+
+  if (host.startsWith("[") && host.endsWith("]")) {
+    const segs = parseCanonicalIpv6Segments(host.slice(1, -1));
+    if (!segs) return false;
+    const isAllZeroPrefix6 =
+      segs[0] === 0 &&
+      segs[1] === 0 &&
+      segs[2] === 0 &&
+      segs[3] === 0 &&
+      segs[4] === 0 &&
+      segs[5] === 0;
+    if (isAllZeroPrefix6 && segs[6] === 0 && (segs[7] === 0 || segs[7] === 1)) {
+      return true;
+    }
+    if ((segs[0] & 0xffc0) === 0xfe80) {
+      return true;
+    }
+    const isIpv4Mapped =
+      segs[0] === 0 &&
+      segs[1] === 0 &&
+      segs[2] === 0 &&
+      segs[3] === 0 &&
+      segs[4] === 0 &&
+      segs[5] === 0xffff;
+    if (isIpv4Mapped || isAllZeroPrefix6) {
+      const a = (segs[6] >> 8) & 0xff;
+      const b = segs[6] & 0xff;
+      if (isHostOnlyIpv4Octets(a, b)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  if (/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(host)) {
+    const octs = host.split(".").map((n) => Number(n));
+    if (octs.every((n) => n >= 0 && n <= 255)) {
+      return isHostOnlyIpv4Octets(octs[0], octs[1]);
+    }
+  }
+
+  const lower = host.replace(/\.+$/, "").toLowerCase();
+  return (
+    HOST_ONLY_PROXY_DOMAINS.has(lower) ||
+    lower.endsWith(".localhost") ||
+    lower.endsWith(".localhost.localdomain")
+  );
+}
+
+/** Fail-closed allowlist mirroring `gfl_schema::is_routable_target_proxy_url`. */
+export function isRoutableTargetProxyUrl(u: string): boolean {
+  return isValidProxyUrl(u) && !isHostOnlyProxyUrl(u);
+}
+
+export function redactProxyUrlForDisplay(u: string): string {
+  const trimmed = u.trim();
+  const sepIdx = trimmed.indexOf("://");
+  if (sepIdx !== -1) {
+    const scheme = trimmed.slice(0, sepIdx);
+    const rest = trimmed.slice(sepIdx + 3);
+    const atIdx = rest.lastIndexOf("@");
+    if (atIdx !== -1) {
+      return `${scheme}://***:***@${rest.slice(atIdx + 1)}`;
+    }
+    return trimmed;
+  }
+  const atIdx = trimmed.lastIndexOf("@");
+  if (atIdx !== -1) {
+    return `***:***@${trimmed.slice(atIdx + 1)}`;
+  }
+  return trimmed;
+}
+
 /** Mirror `gfl_schema::is_valid_proxy_url` (`http`, `https`, `socks5`, `socks5h`, port 1..65535). */
 export function isValidProxyUrl(u: string): boolean {
   if (!u || u.length > 1024) return false;
   for (let i = 0; i < u.length; i++) {
     const ch = u[i];
     const code = u.charCodeAt(i);
-    if (code <= 0x20 || code >= 0x7f || "\"'`$\\;|&<>(){}*!#".includes(ch)) {
+    if (code <= 0x20 || code >= 0x7f || "\"'`$\\;|&<>(){}*!#?".includes(ch)) {
       return false;
     }
   }
   const sepIdx = u.indexOf("://");
   if (sepIdx <= 0) return false;
   const scheme = u.slice(0, sepIdx);
-  if (!["http", "https", "socks5", "socks5h"].includes(scheme)) {
+  if (
+    scheme !== "http" &&
+    scheme !== "https" &&
+    scheme !== "socks5" &&
+    scheme !== "socks5h"
+  ) {
     return false;
   }
-  let rest = u.slice(sepIdx + 3);
-  if (rest.endsWith("/")) rest = rest.slice(0, -1);
-  if (!rest || rest.includes("/")) return false;
+  const rest = u.slice(sepIdx + 3);
+  const authority = rest.endsWith("/") ? rest.slice(0, -1) : rest;
+  if (!authority || authority.includes("/")) return false;
+  const firstAt = authority.indexOf("@");
+  if (firstAt === 0) return false;
+  if (firstAt !== -1 && authority.indexOf("@", firstAt + 1) !== -1) {
+    return false;
+  }
 
-  const atIdx = rest.lastIndexOf("@");
-  let hostPort = rest;
-  if (atIdx !== -1) {
-    const userinfo = rest.slice(0, atIdx);
-    hostPort = rest.slice(atIdx + 1);
+  const parsed = parseProxyUrl(u);
+  if (!parsed) return false;
+  if (
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    (parsed.pathname !== "" && parsed.pathname !== "/")
+  ) {
+    return false;
+  }
+  if (parsed.port === "0") return false;
+  const lastColon = authority.lastIndexOf(":");
+  if (lastColon !== -1) {
+    const tail = authority.slice(lastColon + 1);
     if (
-      !userinfo ||
-      userinfo.includes("@") ||
-      !/^[A-Za-z0-9._~%:+=-]+$/.test(userinfo)
+      !tail.includes("]") &&
+      !tail.includes("@") &&
+      (tail === "" || tail === "0")
     ) {
       return false;
     }
   }
-
-  let host = "";
-  let portStr: string | null = null;
-  if (hostPort.startsWith("[")) {
-    const closeIdx = hostPort.indexOf("]");
-    if (closeIdx <= 1) return false;
-    const ipv6 = hostPort.slice(1, closeIdx);
-    if (!/^[0-9a-fA-F:.]+$/.test(ipv6)) return false;
-    const tail = hostPort.slice(closeIdx + 1);
-    if (tail === "") {
-      host = ipv6;
-    } else if (tail.startsWith(":")) {
-      host = ipv6;
-      portStr = tail.slice(1);
-    } else {
-      return false;
-    }
-  } else {
-    const colonIdx = hostPort.indexOf(":");
-    if (colonIdx !== -1) {
-      host = hostPort.slice(0, colonIdx);
-      portStr = hostPort.slice(colonIdx + 1);
-      if (portStr.includes(":")) return false;
-    } else {
-      host = hostPort;
-    }
-    if (!host || !/^[A-Za-z0-9.-]+$/.test(host)) return false;
+  const host = parsed.hostname;
+  if (!host) return false;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    return true;
   }
-
-  if (portStr !== null) {
-    if (!/^[0-9]{1,5}$/.test(portStr)) return false;
-    const port = Number(portStr);
-    if (port < 1 || port > 65535) return false;
+  if (/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(host)) {
+    return true;
   }
-  return host.length > 0;
+  return host
+    .split(".")
+    .every((l) => l.length > 0 && HOSTNAME_LABEL_RE.test(l));
 }
 
 export function isValidNoProxy(noProxy: string): boolean {
@@ -492,6 +665,7 @@ export interface ValidationMessages {
   wifiPsk: string;
   proxyEmpty: string;
   proxyInvalidUrl: (u: string) => string;
+  proxyApplyTargetHostOnly?: string;
   noProxyInvalid: string;
   githubMirrorInvalid?: string;
   sshKeyInvalid?: string;
@@ -598,14 +772,25 @@ export function validateStep2Fields(
   if (input.proxy.mode === "manual") {
     const h1 = input.proxy.http_url?.trim() || "";
     const h2 = input.proxy.https_url?.trim() || "";
-    if (!h1 && !h2) {
+    const urls = [h1, h2].filter(Boolean);
+    if (urls.length === 0) {
       errs["network.proxy"] = msg.proxyEmpty;
     } else {
-      for (const uUrl of [h1, h2].filter(Boolean)) {
+      for (const uUrl of urls) {
         if (!isValidProxyUrl(uUrl)) {
-          errs["network.proxy"] = msg.proxyInvalidUrl(uUrl);
+          errs["network.proxy"] = msg.proxyInvalidUrl(
+            redactProxyUrlForDisplay(uUrl),
+          );
           break;
         }
+      }
+      if (
+        input.proxy.apply_to_target &&
+        urls.some((uUrl) => isValidProxyUrl(uUrl) && isHostOnlyProxyUrl(uUrl))
+      ) {
+        errs["network.proxy.apply_to_target"] =
+          msg.proxyApplyTargetHostOnly ??
+          "Host loopback or link-local proxy addresses cannot be applied to the target Linux OS";
       }
     }
   }
@@ -724,6 +909,10 @@ export const FIELD_SECTION_MAP: Record<
   "network.proxy": {
     section: "account",
     domId: "gfl-input-proxy-http",
+  },
+  "network.proxy.apply_to_target": {
+    section: "account",
+    domId: "gfl-input-proxy-apply-target",
   },
   "network.proxy.no_proxy": {
     section: "account",

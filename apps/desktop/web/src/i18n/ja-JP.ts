@@ -586,9 +586,21 @@ export const jaJP: Dictionary = {
     poolFlathub: "Flathub",
     poolRpmfusion: "RPM Fusion",
     proxyToggle: "手動 HTTP / SOCKS5 プロキシを使用する",
-    proxyHttp: "HTTP プロキシ URL (例: http://192.168.1.2:7890)",
+    proxyHttp: "HTTP プロキシ URL (例: http://127.0.0.1:7890)",
     proxyHttps: "HTTPS プロキシ URL（空欄時は HTTP プロキシを流用）",
+    proxyApplyToTargetToggle: "このプロキシをターゲット Linux OS にも書き込む",
+    proxyHostOnlyNotice:
+      "ローカルループバックアドレスは、この PC でのイメージ・オフラインパッケージ取得のみに使用され、ターゲット Linux OS には書き込まれません。",
+    proxyLanScopeNotice:
+      "既定ではこの PC のダウンロードのみに使用されます。上をオンにするとターゲット Linux OS にも反映されます（ローミング等で到達不可時は自動で直接接続にフォールバック）。",
+    proxyDefaultScopeHint:
+      "既定ではこの PC でのダウンロードのみに適用され、ターゲット Linux OS には書き込まれません。",
+    proxyScopeHostOnlyShort: "この PC のみ",
+    proxyScopeBothShort: "この PC + Linux",
+    proxySummaryPrefix: "プロキシ: ",
     noProxy: "プロキシ除外ホスト（カンマ区切り）",
+    noProxyHintHostOnly: "この PC のダウンロードのみに適用されます。",
+    noProxyHintBoth: "この PC のダウンロードとターゲット Linux OS の両方に適用されます。",
     validation: {
       displayName:
         ":、\"、\\、$、` を含まない 1〜64 文字で入力してください",
@@ -609,6 +621,8 @@ export const jaJP: Dictionary = {
         "手動プロキシ有効時は HTTP または HTTPS/SOCKS5 URL を入力してください",
       proxyInvalidUrl:
         "無効なプロキシ URL です (http/https/socks5://host:port): ",
+      proxyApplyTargetHostOnly:
+        "ループバックまたはリンクローカルのプロキシはターゲット Linux OS に適用できません。",
       noProxyInvalid:
         "カンマ区切りのホスト名のみ入力可能です（空白や引用符は不可）",
     },
@@ -1134,5 +1148,6 @@ export const jaJP: Dictionary = {
     summaryKeyboardLabel: "キーボード",
     summaryRouteLabel: "ダウンロード経路",
     webRegionInlineLabel: "ダウンロードミラー",
+    proxyBadge: "プロキシ",
   },
 };

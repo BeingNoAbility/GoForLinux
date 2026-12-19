@@ -549,6 +549,7 @@ mod tests {
                     http_url: Some("http://user:secret@127.0.0.1:7890".to_string()),
                     https_url: None,
                     no_proxy: "localhost,127.0.0.1".to_string(),
+                    apply_to_target: false,
                 },
                 github_mirror: Some("https://gh-proxy.com/".to_string()),
             },

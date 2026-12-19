@@ -25,8 +25,8 @@ use gfl_schema::{
 };
 
 use crate::sys::{
-    AgentPaths, OfflineCacheGuard, command_exists, restorecon_paths, run_logged, wait_network,
-    write_file_mode,
+    AgentPaths, OfflineCacheGuard, ProxyPolicy, command_exists, resolve_online_proxy_policy,
+    restorecon_paths, run_logged, wait_and_resolve_network, write_file_mode,
 };
 
 pub(crate) use desktop::apply_windows_like_offline;
@@ -36,6 +36,7 @@ pub use firstboot::{install_welcome_autostart, register_firstboot_unit, setup_ss
 pub use hardware::{
     apply_gaming_offline_tuning, install_ntfs_steam_shortcut, run_setup_nvidia_mok,
 };
+pub use ime::apply_atomic_ime_offline;
 pub use mirrors::apply_dev_cn_mirrors;
 
 use apps::{setup_flatpak_base, setup_native_apps, try_offline_direct_only};
@@ -88,21 +89,32 @@ pub enum ApplyStage {
     Retry,
 }
 
+fn initial_offline_policy(raw_secrets: &TargetPlanSecrets) -> (TargetPlanSecrets, ProxyPolicy) {
+    let mut sanitized = raw_secrets.clone();
+    let stripped = sanitized.strip_host_only_proxies();
+    let policy = if stripped > 0 {
+        ProxyPolicy::DirectOnly
+    } else {
+        ProxyPolicy::from_sanitized_secrets(&sanitized)
+    };
+    (sanitized, policy)
+}
+
 pub fn run_apply(paths: &AgentPaths, stage: ApplyStage) -> Result<(), String> {
     let meta = paths
         .load_meta()
         .map_err(|e| format!("failed to load plan-meta.json: {e}"))?;
-    let secrets = paths.load_secrets_optional().unwrap_or_default();
+    let raw_secrets = paths.load_secrets_optional().unwrap_or_default();
 
     match stage {
-        ApplyStage::Install => cmd_install(paths, &meta, &secrets),
+        ApplyStage::Install => cmd_install(paths, &meta, &raw_secrets),
         ApplyStage::RegisterFirstboot => cmd_register_firstboot(paths, &meta),
-        ApplyStage::Firstboot => cmd_firstboot(paths, &meta, &secrets),
+        ApplyStage::Firstboot => cmd_firstboot(paths, &meta, &raw_secrets),
         ApplyStage::FinalizeFirstboot => {
             cmd_finalize_firstboot(paths, &meta);
             Ok(())
         }
-        ApplyStage::Retry => cmd_retry(paths, &meta, &secrets),
+        ApplyStage::Retry => cmd_retry(paths, &meta, &raw_secrets),
     }
 }
 
@@ -141,7 +153,12 @@ pub fn systemd_env_escape(val: &str) -> String {
         .replace('%', "%%")
 }
 
-fn offline_stage(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlanSecrets) {
+fn offline_stage(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
+) {
     if meta.dualboot_safe {
         run_step(
             paths,
@@ -168,6 +185,7 @@ fn offline_stage(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlan
                         true,
                         "25-goforlinux-gaming",
                         "[org/gnome/mutter]\nexperimental-features=['variable-refresh-rate', 'scale-monitor-framebuffer', 'xwayland-native-scaling']",
+                        policy,
                     )
                 },
             );
@@ -195,7 +213,7 @@ fn offline_stage(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlan
     }
     if meta.enable_ssh_server && !paths.is_sandboxed() && sshd_is_installed(paths) {
         run_step(paths, "ssh-server", "Enabling OpenSSH server", || {
-            setup_ssh_server(paths, meta)
+            setup_ssh_server(paths, meta, policy)
         });
     }
     if meta.windows_like_desktop {
@@ -203,7 +221,7 @@ fn offline_stage(paths: &AgentPaths, meta: &TargetPlanMeta, secrets: &TargetPlan
             paths,
             "windows-like",
             "Applying a familiar Windows-like layout",
-            || apply_windows_like(paths, meta),
+            || apply_windows_like(paths, meta, policy),
         );
     }
     if meta.auto_login {
@@ -221,6 +239,7 @@ fn native_stage(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
     secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
     cache_dir: Option<&Path>,
 ) -> bool {
     if paths.is_done("native") {
@@ -228,7 +247,7 @@ fn native_stage(
         return true;
     }
     paths.progress("Selecting the fastest package mirror");
-    if !setup_mirrors(paths, meta, secrets) {
+    if !setup_mirrors(paths, meta, policy) {
         paths.record_failure("step:mirrors");
         paths.log("no package mirror reachable; deferring online steps");
         return false;
@@ -240,35 +259,35 @@ fn native_stage(
     // immediately while heavier language/codec/gaming/dev packages finish installing.
     if meta.enable_ssh_server {
         ok &= run_step(paths, "ssh-server", "Enabling OpenSSH server", || {
-            setup_ssh_server(paths, meta)
+            setup_ssh_server(paths, meta, policy)
         });
     }
     ok &= run_step(paths, "language", "Installing language support", || {
-        setup_language_support(paths, meta)
+        setup_language_support(paths, meta, policy)
     });
     if meta.ime_preset != ImePreset::None {
         ok &= run_step(paths, "ime", "Installing your input method", || {
-            setup_ime(paths, meta)
+            setup_ime(paths, meta, policy)
         });
     }
     if meta.cjk_font_tuning {
         ok &= run_step(paths, "cjk-fonts", "Installing CJK fonts", || {
-            setup_cjk_fonts(paths, meta)
+            setup_cjk_fonts(paths, meta, policy)
         });
     }
     if meta.multimedia_codecs {
         ok &= run_step(paths, "codecs", "Installing multimedia codecs", || {
-            setup_codecs(paths, meta, secrets)
+            setup_codecs(paths, meta, policy)
         });
     }
     if meta.auto_gpu_driver {
         ok &= run_step(paths, "gpu", "Checking graphics drivers", || {
-            setup_gpu_drivers(paths, meta, secrets)
+            setup_gpu_drivers(paths, meta, policy)
         });
     }
     if meta.gaming_ready {
         ok &= run_step(paths, "gaming", "Setting up gaming tools", || {
-            setup_gaming(paths, meta, secrets)
+            setup_gaming(paths, meta, policy)
         });
     }
     if meta.dev_toolchain {
@@ -276,7 +295,7 @@ fn native_stage(
             paths,
             "dev-toolchain",
             "Installing developer toolchain",
-            || setup_dev_toolchain(paths, meta),
+            || setup_dev_toolchain(paths, meta, policy),
         );
     }
     if meta.container_runtime != ContainerRuntime::None {
@@ -284,15 +303,15 @@ fn native_stage(
             paths,
             "container-runtime",
             "Installing container runtime",
-            || setup_container_runtime(paths, meta, secrets),
+            || setup_container_runtime(paths, meta, secrets, policy),
         );
     }
     ok &= run_step(paths, "native-apps", "Installing your apps", || {
-        setup_native_apps(paths, meta, secrets, cache_dir)
+        setup_native_apps(paths, meta, policy, cache_dir)
     });
     if !effective_flatpak_ids(paths, meta).is_empty() {
         ok &= run_step(paths, "flatpak-base", "Preparing Flatpak", || {
-            setup_flatpak_base(paths, meta)
+            setup_flatpak_base(paths, meta, policy)
         });
     }
     if ok {
@@ -308,17 +327,23 @@ fn native_stage(
 fn cmd_install(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    raw_secrets: &TargetPlanSecrets,
 ) -> Result<(), String> {
     paths.log(&format!(
         "=== GoForLinux install stage ({}) ===",
         meta.distro_id
     ));
+    let (sanitized_secrets, base_policy) = initial_offline_policy(raw_secrets);
     let cache = OfflineCacheGuard::locate_or_mount(paths);
     let cache_dir = cache.as_ref().map(|c| c.dir.as_path());
 
-    if TargetOsKind::from_meta(meta).is_atomic() || wait_network(paths, meta, secrets, 8) {
-        let _ = native_stage(paths, meta, secrets, cache_dir);
+    let is_atomic = TargetOsKind::from_meta(meta).is_atomic();
+    let mut online_policy: Option<ProxyPolicy> = None;
+    if is_atomic {
+        let _ = native_stage(paths, meta, &sanitized_secrets, &base_policy, cache_dir);
+    } else if let Some(policy) = wait_and_resolve_network(paths, meta, raw_secrets, 8) {
+        let _ = native_stage(paths, meta, &sanitized_secrets, &policy, cache_dir);
+        online_policy = Some(policy);
     } else {
         paths
             .log("offline or captive portal during OS install; checking GFLCACHE offline packages");
@@ -331,11 +356,15 @@ fn cmd_install(
         let _ = flatpak_offline_sideload(paths, meta, cdir);
     }
     if meta.dotfiles_repo.as_deref().is_some_and(|s| !s.is_empty())
-        && wait_network(paths, meta, secrets, 4)
+        && let Some(policy) = online_policy
+            .clone()
+            .or_else(|| wait_and_resolve_network(paths, meta, raw_secrets, 4))
     {
-        let _ = clone_dotfiles(paths, meta, secrets);
+        let _ = clone_dotfiles(paths, meta, &policy);
+        online_policy = Some(policy);
     }
-    offline_stage(paths, meta, secrets);
+    let effective_policy = online_policy.as_ref().unwrap_or(&base_policy);
+    offline_stage(paths, meta, &sanitized_secrets, effective_policy);
     // Unattended Fedora Live TUI installs (`anaconda --text`) leave target OS at `multi-user.target`;
     // restore `graphical.target` and mark KDE's onboarding `plasma-setup` wizard done since
     // GoForLinux has already provisioned user, locale, keyboard, timezone, and desktop settings.
@@ -407,15 +436,16 @@ fn cmd_register_firstboot(paths: &AgentPaths, meta: &TargetPlanMeta) -> Result<(
 fn cmd_firstboot(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    raw_secrets: &TargetPlanSecrets,
 ) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(FIRSTBOOT_BUDGET_SECS);
     paths.log("=== GoForLinux first boot (background non-blocking) ===");
+    let (sanitized_secrets, base_policy) = initial_offline_policy(raw_secrets);
     if meta.is_togo {
         crate::togo::sync_live_keymap(paths, meta);
     }
     apply_wifi_regdom(paths, meta);
-    offline_stage(paths, meta, secrets);
+    offline_stage(paths, meta, &sanitized_secrets, &base_policy);
 
     let cache = OfflineCacheGuard::locate_or_mount(paths);
     let cache_dir = cache.as_ref().map(|c| c.dir.as_path());
@@ -424,7 +454,7 @@ fn cmd_firstboot(
         let _ = flatpak_offline_sideload(paths, meta, cdir);
     }
     if TargetOsKind::from_meta(meta).is_atomic() {
-        let _ = native_stage(paths, meta, secrets, cache_dir);
+        let _ = native_stage(paths, meta, &sanitized_secrets, &base_policy, cache_dir);
     }
 
     let dotfiles_done =
@@ -440,7 +470,7 @@ fn cmd_firstboot(
         return Ok(());
     }
 
-    if !wait_network(paths, meta, secrets, 15) {
+    let Some(policy) = wait_and_resolve_network(paths, meta, raw_secrets, 15) else {
         paths.log(
             "offline or captive portal on first boot; deferring online setup to desktop shortcut",
         );
@@ -449,9 +479,9 @@ fn cmd_firstboot(
         paths.mark_done("firstboot");
         unregister_firstboot_unit(paths);
         return Ok(());
-    }
+    };
 
-    if native_stage(paths, meta, secrets, cache_dir) {
+    if native_stage(paths, meta, &sanitized_secrets, &policy, cache_dir) {
         paths.clear_failure("step:native-incomplete");
     }
     // P0 Fix (Ubuntu): `flatpak` is installed during `native_stage`, so re-run offline Flatpak
@@ -459,10 +489,10 @@ fn cmd_firstboot(
     if let Some(cdir) = cache_dir {
         let _ = flatpak_offline_sideload(paths, meta, cdir);
     }
-    offline_stage(paths, meta, secrets);
-    flatpak_online_stage(paths, meta, secrets, deadline);
+    offline_stage(paths, meta, &sanitized_secrets, &policy);
+    flatpak_online_stage(paths, meta, &policy, deadline);
     if meta.dotfiles_repo.as_deref().is_some_and(|s| !s.is_empty()) {
-        let _ = clone_dotfiles(paths, meta, secrets);
+        let _ = clone_dotfiles(paths, meta, &policy);
     }
 
     paths.mark_done("firstboot");
@@ -497,17 +527,19 @@ fn cmd_finalize_firstboot(paths: &AgentPaths, meta: &TargetPlanMeta) {
 fn cmd_retry(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    raw_secrets: &TargetPlanSecrets,
 ) -> Result<(), String> {
     let is_zh = meta.locale.starts_with("zh_");
     let deadline = Instant::now() + Duration::from_secs(3600);
+    let (sanitized_secrets, _) = initial_offline_policy(raw_secrets);
+    let policy = resolve_online_proxy_policy(paths, Some(meta), raw_secrets);
     apply_wifi_regdom(paths, meta);
     let cache = OfflineCacheGuard::locate_or_mount(paths);
     let cache_dir = cache.as_ref().map(|c| c.dir.as_path());
     if let Some(cdir) = cache_dir {
         try_offline_direct_only(paths, meta, cdir);
     }
-    if native_stage(paths, meta, secrets, cache_dir) {
+    if native_stage(paths, meta, &sanitized_secrets, &policy, cache_dir) {
         paths.clear_failure("step:native-incomplete");
     }
     // P0 Fix (Ubuntu): `flatpak` is installed during `native_stage`, so re-run offline Flatpak
@@ -515,18 +547,22 @@ fn cmd_retry(
     if let Some(cdir) = cache_dir {
         let _ = flatpak_offline_sideload(paths, meta, cdir);
     }
-    offline_stage(paths, meta, secrets);
-    flatpak_online_stage(paths, meta, secrets, deadline);
+    offline_stage(paths, meta, &sanitized_secrets, &policy);
+    flatpak_online_stage(paths, meta, &policy, deadline);
     if meta.dotfiles_repo.as_deref().is_some_and(|s| !s.is_empty()) {
-        let _ = clone_dotfiles(paths, meta, secrets);
+        let _ = clone_dotfiles(paths, meta, &policy);
     }
 
     if paths.has_failures() || !paths.is_done("native") {
-        paths.log("Still incomplete. Check your internet connection and try again.");
+        paths.log("Still incomplete. Check your internet connection and /var/log/goforlinux.log.");
         if is_zh {
-            println!("仍有部分项目未完成安装（请确认网络已连通，运行 gfl-doctor 查看详情）。");
+            println!(
+                "仍有部分项目未完成安装（请确认网络已连通，运行 gfl-doctor 或查看 /var/log/goforlinux.log 排障）。"
+            );
         } else {
-            println!("Some items still failed (check your internet and run gfl-doctor).");
+            println!(
+                "Some items still failed (check your internet, run gfl-doctor, or inspect /var/log/goforlinux.log)."
+            );
         }
         return Err("retry incomplete".into());
     }
@@ -551,10 +587,10 @@ mod tests {
     use crate::apply::dev::next_free_subid_start;
     use crate::apply::flatpak::{
         FLATHUB_FLATPAKREPO, load_staged_flatpak_manifest, parse_freedesktop_branches_from_list,
-        plan_offline_sideload_targets,
+        partition_pending_flatpaks, plan_offline_sideload_targets,
     };
     use crate::apply::hardware::select_ubuntu_signed_nvidia_pkgs;
-    use crate::apply::ime::atomic_ime_flatpak_ids;
+    use crate::apply::ime::{atomic_ime_flatpak_ids, bazzite_announcement_sha256};
     use crate::apply::mirrors::{
         RPMFUSION_FREE_GPG_KEY, RPMFUSION_NONFREE_GPG_KEY, rpmkeys_output_has_valid_signatures,
     };
@@ -777,7 +813,7 @@ mod tests {
                 "org.fcitx.Fcitx5.Addon.ChineseAddons"
             ]
         );
-        assert!(setup_ime(&paths, &meta));
+        assert!(setup_ime(&paths, &meta, &ProxyPolicy::DirectOnly));
         let kwin = fs::read_to_string(paths.root_path("/etc/xdg/kwinrc")).unwrap();
         assert!(kwin.contains(
             "InputMethod[$e]=/var/lib/flatpak/exports/share/applications/org.fcitx.Fcitx5.desktop"
@@ -793,7 +829,7 @@ mod tests {
             atomic_ime_flatpak_ids(&paths, &meta),
             vec!["org.fcitx.Fcitx5", "org.fcitx.Fcitx5.Addon.Mozc"]
         );
-        assert!(setup_ime(&paths, &meta));
+        assert!(setup_ime(&paths, &meta, &ProxyPolicy::DirectOnly));
         let kwin2 = fs::read_to_string(paths.root_path("/etc/xdg/kwinrc")).unwrap();
         assert_eq!(kwin2.matches("InputMethod").count(), 1);
         let fp_prof2 =
@@ -928,5 +964,152 @@ nvidia-driver-570, (kernel modules provided by linux-modules-nvidia-570-generic)
             plan_offline_sideload_targets(&addon_only_ids, &refs, &online_only);
         assert_eq!(pre_rt2, pre_rt);
         assert_eq!(targets2, targets);
+    }
+
+    #[test]
+    fn bazzite_announcement_sha256_matches_real_upstream_hash_and_strips_posix_space() {
+        // Exact upstream `ublue-os/bazzite` `/usr/share/ublue-os/announcements/fcitx5-flatpak.msg.json`
+        let upstream_json = concat!(
+            "{\n",
+            "  \"title\": \"Changes to Fcitx5 on Bazzite\",\n",
+            "  \"seeMoreUrl\": \"appstream://org.fcitx.Fcitx5\",\n",
+            "  \"seeMoreLabel\": \"Download fcitx5 flatpak\",\n",
+            "  \"body\": \"Fcitx5 has been removed from the Bazzite image due to packaging issues upstream.\\n\\nIf you use Fcitx5 for text input, install the Fcitx5 Flatpak instead.\",\n",
+            "  \"translations\": {\n",
+            "    \"zh\": {\n",
+            "      \"title\": \"Bazzite 上的 Fcitx5 变更\",\n",
+            "      \"body\": \"由于上游打包问题，Fcitx5 已从 Bazzite 系统镜像中移除。\\n\\n如果您使用 Fcitx5 输入文字，请改为安装 Fcitx5 Flatpak。请记得同时安装用于中文输入的 <b>Chinese addons</b> 附加组件。\",\n",
+            "      \"seeMoreLabel\": \"下载 Fcitx5 Flatpak\",\n",
+            "      \"dontShowAgainLabel\": \"不再显示此消息\"\n",
+            "    },\n",
+            "    \"ja\": {\n",
+            "      \"title\": \"Bazzite の Fcitx5 に関する変更\",\n",
+            "      \"body\": \"上流のパッケージングの問題により、Fcitx5 は Bazzite のシステムイメージから削除されました。\\n\\nFcitx5 で文字を入力している場合は、代わりに Fcitx5 の Flatpak をインストールしてください。日本語入力用の <b>Mozc</b> アドオンも忘れずにインストールしてください。\",\n",
+            "      \"seeMoreLabel\": \"Fcitx5 Flatpak をダウンロード\",\n",
+            "      \"dontShowAgainLabel\": \"今後このメッセージを表示しない\"\n",
+            "    },\n",
+            "    \"ko\": {\n",
+            "      \"title\": \"Bazzite의 Fcitx5 변경 사항\",\n",
+            "      \"body\": \"업스트림 패키징 문제로 인해 Bazzite 시스템 이미지에서 Fcitx5가 제거되었습니다.\\n\\nFcitx5로 텍스트를 입력하고 있다면 대신 Fcitx5 Flatpak을 설치해 주세요. 한국어 입력을 위한 <b>Hangul</b> 추가 기능도 함께 설치하는 것을 잊지 마세요.\",\n",
+            "      \"seeMoreLabel\": \"Fcitx5 Flatpak 다운로드\",\n",
+            "      \"dontShowAgainLabel\": \"이 메시지를 다시 표시하지 않기\"\n",
+            "    }\n",
+            "  }\n",
+            "}\n"
+        );
+        assert_eq!(
+            bazzite_announcement_sha256(upstream_json.as_bytes()),
+            "32e48a89050b53c442a96f61e21f921a7ea033a6dcf79cfd1c605e4e6a46bb9e"
+        );
+        // Must also strip vertical tab (`0x0b`) & form feed (`0x0c`), matching POSIX `tr -d '[:space:]'`.
+        assert_eq!(
+            bazzite_announcement_sha256(b"a \t\n\r\x0b\x0cb"),
+            bazzite_announcement_sha256(b"ab")
+        );
+    }
+
+    #[test]
+    fn partition_pending_flatpaks_preserves_installed_and_atomic_mirrors_never_leak_http_creds() {
+        let ids: Vec<String> = vec![
+            "org.fcitx.Fcitx5".into(),
+            "com.tencent.WeChat".into(),
+            "org.videolan.VLC".into(),
+            "com.visualstudio.code".into(),
+        ];
+        let (installed, pending) = partition_pending_flatpaks(&ids, |id| {
+            matches!(id, "org.fcitx.Fcitx5" | "org.videolan.VLC")
+        });
+        assert_eq!(installed, vec!["org.fcitx.Fcitx5", "org.videolan.VLC"]);
+        assert_eq!(pending, vec!["com.tencent.WeChat", "com.visualstudio.code"]);
+
+        // FedoraAtomic `setup_mirrors` MUST NOT write 0644 `/etc/environment.d/95-goforlinux-proxy.conf`
+        // when `proxy_http` has `@` credentials even if `proxy_https` has none!
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(tmp.path().to_path_buf()), None, None);
+        let meta = TargetPlanMeta {
+            schema_version: 1,
+            gfl_version: "1.0.0-rc.5".into(),
+            distro_id: "bazzite-kde".into(),
+            family: DistroFamily::Fedora,
+            is_atomic: true,
+            is_togo: true,
+            dualboot_safe: false,
+            ubuntu_codename: None,
+            fedora_version: "45".into(),
+            region: RegionProfile::Cn,
+            username: "gamer".into(),
+            display_name: "Gamer".into(),
+            hostname: "bazzite".into(),
+            locale: "zh_CN.UTF-8".into(),
+            timezone: "Asia/Shanghai".into(),
+            keyboard_layout: "us".into(),
+            keyboard_variant: None,
+            ime_preset: ImePreset::Pinyin,
+            cjk_font_tuning: true,
+            multimedia_codecs: true,
+            auto_gpu_driver: true,
+            gaming_ready: true,
+            windows_like_desktop: true,
+            dev_toolchain: false,
+            container_runtime: ContainerRuntime::None,
+            dotfiles_repo: None,
+            recipe_share_url: "https://beingnoability.github.io/GoForLinux/".into(),
+            auto_login: false,
+            enable_ssh_server: false,
+            ssh_authorized_keys: vec![],
+            use_mirrors: true,
+            dnf_override: false,
+            pkg_mirrors: vec![],
+            rpmfusion_mirrors: vec![],
+            flathub_mirrors: vec![],
+            apt_packages: vec![],
+            dnf_packages: vec![],
+            needs_rpmfusion: false,
+            direct_packages: vec![],
+            flatpak_ids: vec![],
+        };
+        let mixed_auth = TargetPlanSecrets {
+            proxy_http: Some("http://alice:SecretHttp@192.168.1.2:7890".into()),
+            proxy_https: Some("http://192.168.1.2:7890".into()),
+            no_proxy: "localhost".into(),
+            password_sha512: None,
+        };
+        assert!(setup_mirrors(
+            &paths,
+            &meta,
+            &ProxyPolicy::Explicit(mixed_auth)
+        ));
+        assert!(
+            !paths
+                .root_path("/etc/environment.d/95-goforlinux-proxy.conf")
+                .exists(),
+            "0644 environment.d proxy file must NEVER be written when proxy_http has credentials"
+        );
+
+        // DirectOnly must also never write 95-goforlinux-proxy.conf.
+        assert!(setup_mirrors(&paths, &meta, &ProxyPolicy::DirectOnly));
+        assert!(
+            !paths
+                .root_path("/etc/environment.d/95-goforlinux-proxy.conf")
+                .exists()
+        );
+
+        // Unauthenticated routable LAN proxy DOES write 95-goforlinux-proxy.conf.
+        let clean_lan = TargetPlanSecrets {
+            proxy_http: Some("http://192.168.1.2:7890".into()),
+            proxy_https: Some("http://192.168.1.2:7890".into()),
+            no_proxy: "localhost,127.0.0.1".into(),
+            password_sha512: None,
+        };
+        assert!(setup_mirrors(
+            &paths,
+            &meta,
+            &ProxyPolicy::Explicit(clean_lan)
+        ));
+        let conf =
+            fs::read_to_string(paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf"))
+                .unwrap();
+        assert!(conf.contains("HTTPS_PROXY=http://192.168.1.2:7890"));
+        assert!(conf.contains("HTTP_PROXY=http://192.168.1.2:7890"));
     }
 }

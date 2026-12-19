@@ -966,6 +966,7 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
         http_url: null,
         https_url: null,
         no_proxy: "localhost,127.0.0.1,::1",
+        apply_to_target: false,
       },
       displayName: "",
       username: "",
@@ -2052,6 +2053,7 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
         http_url: null,
         https_url: null,
         no_proxy: "bad host with spaces",
+        apply_to_target: false,
       },
       submitAttempted: true,
     });
@@ -2094,7 +2096,7 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
     });
     useIntentStore.setState({
       section: "system",
-      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost" },
+      proxy: { mode: "none", http_url: null, https_url: null, no_proxy: "localhost", apply_to_target: false },
     });
     render(<App />);
     for (const sec of ["system", "apps", "account", "flash"] as const) {
@@ -2353,6 +2355,7 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
         http_url: "http://127.0.0.1:7890",
         https_url: "http://127.0.0.1:7890",
         no_proxy: "localhost,127.0.0.1",
+        apply_to_target: false,
       },
     });
     useBuildStore.setState({ building: true });
@@ -2425,6 +2428,7 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       http_url: "http://127.0.0.1:7890",
       https_url: "http://127.0.0.1:7890",
       no_proxy: "localhost,127.0.0.1",
+      apply_to_target: false,
     });
 
     useBuildStore.setState({ building: false });
@@ -2437,6 +2441,91 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       expect(proxyHttp).not.toBeDisabled();
       expect(proxyHttps).not.toBeDisabled();
       expect(noProxy).not.toBeDisabled();
+    });
+  });
+
+  it("renders proxy scope controls, host-only notice, redacted summary, Guided EnvironmentBar badge, and apply_to_target focus jump", async () => {
+    const user = userEvent.setup();
+    useEnvStore.setState({
+      appMode: "desktop",
+      isTauri: true,
+      uiModePreference: "guided",
+      guidedStep: 0,
+      envModalOpen: false,
+      envModalFocusDomId: null,
+    });
+    useIntentStore.setState({
+      useMirrors: true,
+      githubMirror: "https://gh-proxy.org",
+      proxy: {
+        mode: "manual",
+        http_url: "http://alice:TopSecret99@127.0.0.1:7890",
+        https_url: null,
+        no_proxy: "localhost,127.0.0.1,::1",
+        apply_to_target: false,
+      },
+    });
+
+    // 1. DownloadNetworkCard (collapsed): summary combines GitHub + Proxy host without leaking credentials.
+    const { unmount } = render(
+      <DownloadNetworkCard isTauri={true} compact={true} />,
+    );
+    const collapsedText =
+      screen.getByTestId("download-network-card").textContent ?? "";
+    expect(collapsedText).toContain("GitHub: gh-proxy.org");
+    expect(collapsedText).toContain("127.0.0.1");
+    expect(collapsedText).toContain(en.step2.proxyScopeHostOnlyShort);
+    expect(collapsedText).not.toContain("TopSecret99");
+
+    // Expand details -> loopback proxy shows host-only notice and disables apply_to_target toggle
+    await user.click(
+      screen.getByRole("button", {
+        name: new RegExp(en.v05.account.mirrorProxyTitle.slice(0, 16), "i"),
+      }),
+    );
+    expect(screen.getByTestId("proxy-host-only-notice")).toBeInTheDocument();
+    const applyToggle = document.getElementById(
+      "gfl-input-proxy-apply-target",
+    ) as HTMLButtonElement;
+    expect(applyToggle).toBeDisabled();
+    expect(applyToggle).toHaveAttribute("aria-checked", "false");
+
+    // Switching to a routable LAN proxy enables the apply_to_target toggle and lets the user opt in
+    useIntentStore.getState().setProxy({ http_url: "http://192.168.1.2:7890" });
+    await waitFor(() => {
+      expect(screen.getByTestId("proxy-lan-scope-notice")).toBeInTheDocument();
+      expect(applyToggle).not.toBeDisabled();
+    });
+    await user.click(applyToggle);
+    expect(useIntentStore.getState().proxy.apply_to_target).toBe(true);
+    unmount();
+
+    // 2. GuidedShell + EnvironmentBar: shows non-sensitive Proxy badge and opens modal + focuses
+    //    `gfl-input-proxy-apply-target` on jumpToField("account", "gfl-input-proxy-apply-target").
+    useIntentStore.setState({
+      proxy: {
+        mode: "manual",
+        http_url: "http://alice:TopSecret99@127.0.0.1:7890",
+        https_url: null,
+        no_proxy: "localhost,127.0.0.1,::1",
+        apply_to_target: true, // simulate stale/invalid state to test focus jump & uncheck
+      },
+      submitAttempted: true,
+    });
+    render(<App />);
+    const proxyBadge = screen.getByTestId("env-proxy-badge");
+    expect(proxyBadge).toBeInTheDocument();
+    expect(proxyBadge.getAttribute("title")).toContain("127.0.0.1");
+    expect(proxyBadge.getAttribute("title")).not.toContain("TopSecret99");
+
+    useIntentStore
+      .getState()
+      .jumpToField("account", "gfl-input-proxy-apply-target");
+    await waitFor(() => {
+      const targetEl = document.getElementById("gfl-input-proxy-apply-target");
+      expect(targetEl).toBeInTheDocument();
+      // Even with a loopback URL, when apply_to_target is true it stays enabled so user can uncheck it!
+      expect(targetEl).not.toBeDisabled();
     });
   });
 });

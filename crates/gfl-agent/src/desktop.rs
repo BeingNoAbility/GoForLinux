@@ -520,6 +520,70 @@ pub fn build_doctor_report(
     }
 }
 
+fn value_is_host_only_proxy(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains("://") {
+        gfl_schema::is_host_only_proxy_url(trimmed)
+    } else {
+        gfl_schema::is_host_only_proxy_url(&format!("http://{trimmed}"))
+    }
+}
+
+fn detect_host_only_proxy_tip_with_env<F>(
+    paths: &AgentPaths,
+    provisioning_incomplete: bool,
+    mut get_env: F,
+) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    // 1. Check world-readable `0644 /etc/environment.d/95-goforlinux-proxy.conf` (never reads 0600 secrets).
+    let env_conf = paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf");
+    if let Ok(raw) = fs::read_to_string(&env_conf) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=')
+                && matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "http_proxy" | "https_proxy" | "all_proxy"
+                )
+                && value_is_host_only_proxy(v)
+            {
+                return Some(
+                    "Host-only loopback proxy detected in /etc/environment.d/95-goforlinux-proxy.conf; remove that file and re-login (or run `sudo gfl-agent apply --stage retry`).".to_string(),
+                );
+            }
+        }
+    }
+    // 2. Check active session proxy env vars ONLY when setup has pending/failed items so healthy
+    //    systems running a local proxy intentionally never receive a false warning.
+    if provisioning_incomplete {
+        for key in [
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+        ] {
+            if let Some(val) = get_env(key)
+                && value_is_host_only_proxy(&val)
+            {
+                return Some(format!(
+                    "Session environment variable `{key}` points to a host-only loopback address while setup is incomplete; verify your local proxy or run `sudo gfl-agent apply --stage retry`."
+                ));
+            }
+        }
+    }
+    None
+}
+
 pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_pci_dir: &Path) {
     let rep = build_doctor_report(paths, sys_efi_dir, sys_pci_dir);
     if json_mode {
@@ -586,6 +650,13 @@ pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_p
         println!(
             " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable NVIDIA driver."
         );
+    }
+    if let Some(proxy_tip) =
+        detect_host_only_proxy_tip_with_env(paths, rep.failed_count > 0 || !rep.native_done, |k| {
+            std::env::var(k).ok()
+        })
+    {
+        println!(" Proxy Tip         : {proxy_tip}");
     }
     if meta.as_ref().is_some_and(|m| m.gaming_ready) && rep.windows_boot_manager == "present" {
         println!(
@@ -689,5 +760,38 @@ mod tests {
 
         // `desktop-check` also must not panic or require `plan-secrets.json`.
         run_desktop_check(&paths);
+    }
+
+    #[test]
+    fn doctor_proxy_tip_detects_env_d_loopback_and_avoids_false_alarm_on_healthy_local_clash() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(d.path().to_path_buf()), None, None);
+
+        // Healthy system (`incomplete = false`) with local Clash env -> NO warning!
+        assert!(
+            detect_host_only_proxy_tip_with_env(&paths, false, |k| {
+                (k == "http_proxy").then(|| "127.0.0.1:7890".to_string())
+            })
+            .is_none()
+        );
+
+        // Incomplete/failed system with schemeless loopback env -> redacted warning (no value echoed)!
+        let env_tip = detect_host_only_proxy_tip_with_env(&paths, true, |k| {
+            (k == "HTTPS_PROXY").then(|| "http://u:SecretPass@127.0.0.1:7890".to_string())
+        })
+        .expect("expected proxy tip on failed setup with loopback env");
+        assert!(env_tip.contains("HTTPS_PROXY"));
+        assert!(!env_tip.contains("SecretPass"));
+
+        // `/etc/environment.d/95-goforlinux-proxy.conf` with loopback -> always warns even when healthy!
+        crate::sys::write_file_mode(
+            &paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf"),
+            b"# Managed by GoForLinux\nHTTPS_PROXY=http://127.0.0.1:7890\n",
+            0o644,
+        )
+        .unwrap();
+        let conf_tip = detect_host_only_proxy_tip_with_env(&paths, false, |_| None)
+            .expect("expected proxy tip for 95-goforlinux-proxy.conf loopback");
+        assert!(conf_tip.contains("95-goforlinux-proxy.conf"));
     }
 }

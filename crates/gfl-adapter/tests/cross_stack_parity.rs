@@ -11,9 +11,9 @@ use gfl_adapter::context::compute_ventoy_profile_slug;
 use gfl_catalog::bundled_catalog;
 use gfl_schema::{
     AppInstaller, GflRecipe, IdentityConfig, LocalizationConfig, RegionProfile, SafetyMode,
-    SoftwareSelection, TargetConfig, UserIntent, is_valid_dotfiles_repo_url,
-    is_valid_github_mirror_url, is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone,
-    validate_hostname, validate_username,
+    SoftwareSelection, TargetConfig, UserIntent, is_host_only_proxy_url,
+    is_valid_dotfiles_repo_url, is_valid_github_mirror_url, is_valid_proxy_url,
+    is_valid_ssh_public_key, is_valid_timezone, validate_hostname, validate_username,
 };
 use serde::Deserialize;
 
@@ -24,12 +24,19 @@ struct BoolVector {
 }
 
 #[derive(Debug, Deserialize)]
+struct HostOnlyProxyVector {
+    input: String,
+    host_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct ValidationVectors {
     usernames: Vec<BoolVector>,
     hostnames: Vec<BoolVector>,
     timezones: Vec<BoolVector>,
     ssh_keys: Vec<BoolVector>,
     proxy_urls: Vec<BoolVector>,
+    host_only_proxy_urls: Vec<HostOnlyProxyVector>,
     dotfiles_urls: Vec<BoolVector>,
     github_mirror_urls: Vec<BoolVector>,
 }
@@ -157,6 +164,14 @@ fn cross_stack_golden_equivalence_contract() {
             is_valid_proxy_url(&v.input),
             v.valid,
             "proxy_url vector mismatch: {}",
+            v.input
+        );
+    }
+    for v in &vecs.validation_vectors.host_only_proxy_urls {
+        assert_eq!(
+            is_host_only_proxy_url(&v.input),
+            v.host_only,
+            "host_only_proxy_url vector mismatch: {}",
             v.input
         );
     }

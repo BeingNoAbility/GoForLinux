@@ -219,13 +219,14 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
     assert!(doc["autoinstall"]["early-commands"].is_null());
     assert!(doc["autoinstall"]["storage"].is_null());
 
-    // 2. CN Wipe profile with authenticated HTTP proxy (must NOT leak into user-data or plan-meta.json!)
+    // 2. CN Wipe profile with authenticated routable LAN HTTP proxy (must NOT leak into user-data or plan-meta.json!)
     let mut cn_intent = load_fixture("ubuntu-cn-wipe.json");
     cn_intent.network.proxy = ProxyConfig {
         mode: ProxyMode::Manual,
-        http_url: Some("http://alice:super-secret-pass@127.0.0.1:7890".into()),
-        https_url: Some("http://alice:super-secret-pass@127.0.0.1:7890".into()),
+        http_url: Some("http://alice:super-secret-pass@10.0.0.2:7890".into()),
+        https_url: Some("http://alice:super-secret-pass@10.0.0.2:7890".into()),
         no_proxy: "localhost,127.0.0.1".into(),
+        apply_to_target: true,
     };
     let mut pinned = BTreeMap::new();
     pinned.insert("google-chrome".into(), "a".repeat(64));
@@ -277,7 +278,7 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
     let secrets: TargetPlanSecrets = serde_json::from_str(secrets_file.as_str().unwrap()).unwrap();
     assert_eq!(
         secrets.proxy_http.as_deref(),
-        Some("http://alice:super-secret-pass@127.0.0.1:7890")
+        Some("http://alice:super-secret-pass@10.0.0.2:7890")
     );
     assert!(secrets.password_sha512.is_none());
 
@@ -888,6 +889,7 @@ fn ubuntu_ventoy_isolates_secrets_out_of_yaml_and_use_mirrors_false_forces_offic
         http_url: Some("http://proxyuser:ProxySecret999@10.0.0.2:7890".into()),
         https_url: Some("http://proxyuser:ProxySecret999@10.0.0.2:7890".into()),
         no_proxy: "localhost,127.0.0.1".into(),
+        apply_to_target: true,
     };
 
     let payload = gfl_adapter::generate_payload(&intent, &cat).unwrap();
@@ -947,4 +949,84 @@ fn ubuntu_ventoy_isolates_secrets_out_of_yaml_and_use_mirrors_false_forces_offic
     let meta = ctx.build_plan_meta();
     assert!(!meta.use_mirrors);
     assert!(!meta.dnf_override);
+}
+
+#[test]
+fn host_only_and_apply_to_target_false_proxies_never_propagate_to_target_payloads() {
+    let cat = load_catalog();
+    let base = load_fixture("ubuntu-cn-wipe.json");
+
+    // 1. Default `apply_to_target: false` with routable LAN proxy -> never written to target OS.
+    let mut host_only_scope = base.clone();
+    host_only_scope.network.proxy = ProxyConfig {
+        mode: ProxyMode::Manual,
+        http_url: Some("http://192.168.1.2:7890".into()),
+        https_url: Some("http://192.168.1.2:7890".into()),
+        no_proxy: "localhost,127.0.0.1".into(),
+        apply_to_target: false,
+    };
+    host_only_scope
+        .validate()
+        .expect("host-only scope is valid");
+    let p_host = generate_payload(&host_only_scope, &cat).unwrap();
+    let ud_host: serde_yaml::Value = serde_yaml::from_str(
+        p_host
+            .overlay(&format!("{SEED_DIR}/user-data"))
+            .unwrap()
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        ud_host["autoinstall"]["proxy"].is_null(),
+        "apply_to_target=false must not emit autoinstall.proxy"
+    );
+    let sec_host: TargetPlanSecrets = serde_json::from_str(
+        find_staged_file(&p_host.overlay_files, "plan-secrets.json")
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(sec_host.proxy_http.is_none());
+    assert!(sec_host.proxy_https.is_none());
+    assert!(sec_host.no_proxy.is_empty());
+
+    // 2. `apply_to_target: true` + loopback `127.0.0.1:7890` -> rejected by validate() AND
+    //    defense-in-depth stripped by ProvisionContext / Ubuntu adapter even if validate() is bypassed.
+    let mut loopback_target = base.clone();
+    loopback_target.network.proxy = ProxyConfig {
+        mode: ProxyMode::Manual,
+        http_url: Some("http://127.0.0.1:7890".into()),
+        https_url: Some("http://127.0.0.1:7890".into()),
+        no_proxy: "localhost,127.0.0.1".into(),
+        apply_to_target: true,
+    };
+    assert!(loopback_target.validate().is_err());
+    assert!(generate_payload(&loopback_target, &cat).is_err());
+    let distro = cat.distro(&loopback_target.target.distro_id).unwrap();
+    let ctx =
+        gfl_adapter::context::ProvisionContext::build(&loopback_target, distro, &cat).unwrap();
+    let sec_loop = ctx.build_plan_secrets(false);
+    assert!(sec_loop.proxy_http.is_none());
+    assert!(sec_loop.proxy_https.is_none());
+    assert!(sec_loop.no_proxy.is_empty());
+
+    // 3. `apply_to_target: true` + empty `http_url: Some("")` + routable `https_url` -> propagates cleanly!
+    let mut https_only = base;
+    https_only.network.proxy = ProxyConfig {
+        mode: ProxyMode::Manual,
+        http_url: Some("".into()),
+        https_url: Some("http://192.168.1.2:7890".into()),
+        no_proxy: "localhost,127.0.0.1".into(),
+        apply_to_target: true,
+    };
+    let ctx_https =
+        gfl_adapter::context::ProvisionContext::build(&https_only, distro, &cat).unwrap();
+    let sec_https = ctx_https.build_plan_secrets(false);
+    assert!(sec_https.proxy_http.is_none());
+    assert_eq!(
+        sec_https.proxy_https.as_deref(),
+        Some("http://192.168.1.2:7890")
+    );
+    assert_eq!(sec_https.no_proxy, "localhost,127.0.0.1");
 }

@@ -6,6 +6,11 @@ import {
   useIntentConfig,
   useIsBusy,
 } from "../../state/wizardStore";
+import {
+  isHostOnlyProxyUrl,
+  isRoutableTargetProxyUrl,
+  isValidProxyUrl,
+} from "../../lib/validation";
 import type { MirrorSpeedReport, RegionProfile } from "../../types/gfl";
 import { GithubMirrorSelector } from "./GithubMirrorSelector";
 import { Button } from "../ui/Button";
@@ -26,15 +31,30 @@ const NETWORK_DETAIL_FOCUS_IDS = new Set([
   "gfl-input-github-mirror",
   "gfl-input-proxy-http",
   "gfl-input-proxy-https",
+  "gfl-input-proxy-apply-target",
   "gfl-input-no-proxy",
 ]);
 
-function formatHost(url: string | undefined): string {
+export function formatSafeHost(url: string | undefined): string {
   if (!url) return "";
+  const trimmed = url.trim();
+  if (!trimmed) return "";
   try {
-    return new URL(url).hostname;
+    const normalized = trimmed.replace(/^socks5h?:\/\//i, "http://");
+    return new URL(normalized).hostname;
   } catch {
-    return url;
+    const noScheme = trimmed.includes("://")
+      ? trimmed.slice(trimmed.indexOf("://") + 3)
+      : trimmed;
+    const atIdx = noScheme.lastIndexOf("@");
+    const afterAuth = atIdx !== -1 ? noScheme.slice(atIdx + 1) : noScheme;
+    const hostPort = afterAuth.split(/[/?#]/)[0] ?? "";
+    if (hostPort.startsWith("[")) {
+      const closeIdx = hostPort.indexOf("]");
+      return closeIdx !== -1 ? hostPort.slice(0, closeIdx + 1) : hostPort;
+    }
+    const colonIdx = hostPort.indexOf(":");
+    return colonIdx !== -1 ? hostPort.slice(0, colonIdx) : hostPort;
   }
 }
 
@@ -71,11 +91,13 @@ export function DownloadNetworkCard({
 
   const ghErr = visibleFieldError("network.github_mirror");
   const proxyErr = visibleFieldError("network.proxy");
+  const applyTargetErr = visibleFieldError("network.proxy.apply_to_target");
   const noProxyErr = visibleFieldError("network.proxy.no_proxy");
   const activeFocusId = focusDomId ?? pendingFocusDomId;
   const shouldForceDetailsOpen =
     Boolean(ghErr) ||
     Boolean(proxyErr) ||
+    Boolean(applyTargetErr) ||
     Boolean(noProxyErr) ||
     Boolean(activeFocusId && NETWORK_DETAIL_FOCUS_IDS.has(activeFocusId));
 
@@ -143,8 +165,8 @@ export function DownloadNetworkCard({
         <span className="font-mono text-fg-primary truncate">
           {best
             ? hasTelemetry
-              ? `${best.name || formatHost(best.base_url)} (${best.ttfb_ms ?? "-"} ms)`
-              : best.name || formatHost(best.base_url)
+              ? `${best.name || formatSafeHost(best.base_url)} (${best.ttfb_ms ?? "-"} ms)`
+              : best.name || formatSafeHost(best.base_url)
             : t.step2.officialFallback}
         </span>
       </div>
@@ -157,8 +179,45 @@ export function DownloadNetworkCard({
     : speedtesting
       ? t.step2.testingMirrors
       : fastestIso
-        ? `${t.v05.account.mirrorSummaryPrefix}${fastestIso.name || formatHost(fastestIso.base_url)}${typeof fastestIso.ttfb_ms === "number" ? ` (${fastestIso.ttfb_ms} ms)` : ""}`
+        ? `${t.v05.account.mirrorSummaryPrefix}${fastestIso.name || formatSafeHost(fastestIso.base_url)}${typeof fastestIso.ttfb_ms === "number" ? ` (${fastestIso.ttfb_ms} ms)` : ""}`
         : t.step2.officialFallback;
+
+  const trimmedProxyUrls = [
+    proxy.http_url?.trim() || "",
+    proxy.https_url?.trim() || "",
+  ].filter(Boolean);
+  const hasAnyValidUrl = trimmedProxyUrls.some((u) => isValidProxyUrl(u));
+  const hasHostOnlyProxy = trimmedProxyUrls.some(
+    (u) => isValidProxyUrl(u) && isHostOnlyProxyUrl(u),
+  );
+  const hasRoutableProxy = trimmedProxyUrls.some((u) =>
+    isRoutableTargetProxyUrl(u),
+  );
+  const httpsInvalid =
+    Boolean(proxyErr) &&
+    (trimmedProxyUrls.length === 0 ||
+      (Boolean(proxy.https_url?.trim()) &&
+        !isValidProxyUrl(proxy.https_url!.trim())));
+
+  const activeProxyUrl =
+    proxy.http_url?.trim() || proxy.https_url?.trim() || "";
+  const proxySummaryHost =
+    proxy.mode === "manual" && activeProxyUrl
+      ? formatSafeHost(activeProxyUrl)
+      : "";
+  const proxyScopeShort = proxy.apply_to_target
+    ? t.step2.proxyScopeBothShort
+    : t.step2.proxyScopeHostOnlyShort;
+  const disclosureSummaryParts = [
+    githubMirror ? `GitHub: ${formatSafeHost(githubMirror)}` : "",
+    proxySummaryHost
+      ? `${t.step2.proxySummaryPrefix}${proxySummaryHost} (${proxyScopeShort})`
+      : "",
+  ].filter(Boolean);
+  const disclosureSummary =
+    disclosureSummaryParts.length > 0
+      ? disclosureSummaryParts.join(" · ")
+      : undefined;
 
   const showNoProxyField =
     proxy.mode === "manual" ||
@@ -229,44 +288,88 @@ export function DownloadNetworkCard({
         />
 
         {proxy.mode === "manual" && (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <Field
-              htmlFor="gfl-input-proxy-http"
-              label={t.step2.proxyHttp}
-              error={proxyErr}
-            >
-              {({ inputId, describedBy, invalid }) => (
-                <TextInput
-                  id={inputId}
-                  type="url"
-                  invalid={invalid}
-                  aria-describedby={describedBy}
-                  value={proxy.http_url ?? ""}
-                  placeholder="http://192.168.1.2:7890"
-                  onChange={(e) =>
-                    setProxy({ http_url: e.target.value || null })
-                  }
-                  onBlur={() => markFieldTouched("network.proxy")}
-                  className="font-mono text-xs"
-                />
-              )}
-            </Field>
+          <div className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field
+                htmlFor="gfl-input-proxy-http"
+                label={t.step2.proxyHttp}
+                error={proxyErr}
+              >
+                {({ inputId, describedBy, invalid }) => (
+                  <TextInput
+                    id={inputId}
+                    type="url"
+                    invalid={invalid}
+                    aria-describedby={describedBy}
+                    value={proxy.http_url ?? ""}
+                    placeholder="http://127.0.0.1:7890"
+                    onChange={(e) =>
+                      setProxy({ http_url: e.target.value || null })
+                    }
+                    onBlur={() => markFieldTouched("network.proxy")}
+                    className="font-mono text-xs"
+                  />
+                )}
+              </Field>
 
-            <Field htmlFor="gfl-input-proxy-https" label={t.step2.proxyHttps}>
-              {({ inputId }) => (
-                <TextInput
-                  id={inputId}
-                  type="url"
-                  value={proxy.https_url ?? ""}
-                  placeholder="http://192.168.1.2:7890"
-                  onChange={(e) =>
-                    setProxy({ https_url: e.target.value || null })
-                  }
-                  onBlur={() => markFieldTouched("network.proxy")}
-                  className="font-mono text-xs"
-                />
+              <Field htmlFor="gfl-input-proxy-https" label={t.step2.proxyHttps}>
+                {({ inputId }) => (
+                  <TextInput
+                    id={inputId}
+                    type="url"
+                    invalid={httpsInvalid}
+                    value={proxy.https_url ?? ""}
+                    placeholder="http://127.0.0.1:7890"
+                    onChange={(e) =>
+                      setProxy({ https_url: e.target.value || null })
+                    }
+                    onBlur={() => markFieldTouched("network.proxy")}
+                    className="font-mono text-xs"
+                  />
+                )}
+              </Field>
+            </div>
+
+            <div className="space-y-2 rounded-lg bg-surface-well border border-border-subtle px-3 py-2.5">
+              <Toggle
+                id="gfl-input-proxy-apply-target"
+                checked={Boolean(proxy.apply_to_target)}
+                disabled={
+                  isBusy ||
+                  (!proxy.apply_to_target &&
+                    (!hasAnyValidUrl || hasHostOnlyProxy))
+                }
+                onChange={(checked) => {
+                  markFieldTouched("network.proxy.apply_to_target");
+                  setProxy({ apply_to_target: checked });
+                }}
+                label={t.step2.proxyApplyToTargetToggle}
+              />
+              {applyTargetErr && (
+                <p className="text-xs text-danger-fg" role="alert">
+                  {applyTargetErr}
+                </p>
               )}
-            </Field>
+              {hasHostOnlyProxy ? (
+                <p
+                  data-testid="proxy-host-only-notice"
+                  className="text-[11.5px] text-fg-secondary leading-relaxed"
+                >
+                  {t.step2.proxyHostOnlyNotice}
+                </p>
+              ) : hasRoutableProxy ? (
+                <p
+                  data-testid="proxy-lan-scope-notice"
+                  className="text-[11.5px] text-fg-muted leading-relaxed"
+                >
+                  {t.step2.proxyLanScopeNotice}
+                </p>
+              ) : (
+                <p className="text-[11.5px] text-fg-muted leading-relaxed">
+                  {t.step2.proxyDefaultScopeHint}
+                </p>
+              )}
+            </div>
           </div>
         )}
 
@@ -274,6 +377,11 @@ export function DownloadNetworkCard({
           <Field
             htmlFor="gfl-input-no-proxy"
             label={t.step2.noProxy}
+            hint={
+              proxy.apply_to_target
+                ? t.step2.noProxyHintBoth
+                : t.step2.noProxyHintHostOnly
+            }
             error={noProxyErr}
           >
             {({ inputId, describedBy, invalid }) => (
@@ -361,13 +469,7 @@ export function DownloadNetworkCard({
 
       <Disclosure
         title={t.v05.account.mirrorProxyTitle}
-        summary={
-          githubMirror
-            ? `GitHub: ${formatHost(githubMirror)}`
-            : proxy.mode === "manual" && (proxy.http_url || proxy.https_url)
-              ? formatHost((proxy.http_url || proxy.https_url) ?? undefined)
-              : undefined
-        }
+        summary={disclosureSummary}
         open={detailsOpen}
         onOpenChange={setDetailsOpen}
       >

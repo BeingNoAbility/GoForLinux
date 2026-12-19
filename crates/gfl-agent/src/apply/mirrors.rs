@@ -2,15 +2,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use gfl_schema::{ContainerRuntime, RegionProfile, TargetPlanMeta, TargetPlanSecrets};
+use gfl_schema::{ContainerRuntime, RegionProfile, TargetPlanMeta};
 
 use super::TargetOsKind;
 use super::pkg::{
-    apt_install, apt_update_ok, apt_write_sources, dnf_conf_set, dnf_run, format_baseurls,
+    apt_fix_broken, apt_install, apt_update_ok, apt_write_sources, dnf_conf_set, dnf_run,
+    format_baseurls,
 };
 use crate::sys::{
-    AgentPaths, command_exists, download_verified_file, run_logged, run_logged_capture,
-    write_file_mode, write_user_file,
+    AgentPaths, ProxyPolicy, command_exists, download_verified_file, run_logged,
+    run_logged_capture, write_file_mode, write_user_file,
 };
 
 /// Official RPM Fusion (Fedora 2020 -> F42..F46) RSA-4096 signing keys bundled in binary so
@@ -76,32 +77,39 @@ location = \"docker.m.daocloud.io\"\n";
 pub(super) fn setup_mirrors(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> bool {
     match TargetOsKind::from_meta(meta) {
         TargetOsKind::FedoraAtomic => {
-            let proxy_url = secrets
-                .proxy_https
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(secrets.proxy_http.as_deref().filter(|s| !s.is_empty()));
-            if let Some(pu) = proxy_url
-                && !pu.contains('@')
-            {
-                let http = secrets.proxy_http.as_deref().unwrap_or(pu);
-                let no_proxy = if secrets.no_proxy.is_empty() {
-                    "localhost,127.0.0.1,::1"
-                } else {
-                    &secrets.no_proxy
-                };
-                let body = format!(
-                    "# Managed by GoForLinux\nHTTPS_PROXY={pu}\nhttps_proxy={pu}\nHTTP_PROXY={http}\nhttp_proxy={http}\nNO_PROXY={no_proxy}\nno_proxy={no_proxy}\n"
-                );
-                let _ = write_file_mode(
-                    &paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf"),
-                    body.as_bytes(),
-                    0o644,
-                );
+            if let ProxyPolicy::Explicit(secrets) = policy {
+                let proxy_url = secrets
+                    .proxy_https
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(secrets.proxy_http.as_deref().filter(|s| !s.is_empty()));
+                if let Some(pu) = proxy_url {
+                    let http = secrets
+                        .proxy_http
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(pu);
+                    // Never leak proxy credentials into world-readable 0644 `/etc/environment.d/`.
+                    if !pu.contains('@') && !http.contains('@') {
+                        let no_proxy = if secrets.no_proxy.is_empty() {
+                            "localhost,127.0.0.1,::1"
+                        } else {
+                            &secrets.no_proxy
+                        };
+                        let body = format!(
+                            "# Managed by GoForLinux\nHTTPS_PROXY={pu}\nhttps_proxy={pu}\nHTTP_PROXY={http}\nhttp_proxy={http}\nNO_PROXY={no_proxy}\nno_proxy={no_proxy}\n"
+                        );
+                        let _ = write_file_mode(
+                            &paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf"),
+                            body.as_bytes(),
+                            0o644,
+                        );
+                    }
+                }
             }
             true
         }
@@ -111,7 +119,9 @@ pub(super) fn setup_mirrors(
                 b"// GoForLinux: never hang on a slow or dead mirror.\nAcquire::Retries \"3\";\nAcquire::http::Timeout \"20\";\nAcquire::https::Timeout \"20\";\nAcquire::http::Pipeline-Depth \"0\";\n",
                 0o644,
             );
-            if secrets.proxy_http.is_some() || secrets.proxy_https.is_some() {
+            if let ProxyPolicy::Explicit(secrets) = policy
+                && (secrets.proxy_http.is_some() || secrets.proxy_https.is_some())
+            {
                 let _ = fs::remove_file(paths.root_path("/etc/apt/apt.conf.d/90curtin-aptproxy"));
                 let mut pbody = String::new();
                 if let Some(ref h) = secrets.proxy_http
@@ -149,24 +159,11 @@ pub(super) fn setup_mirrors(
             }
             for m in &meta.pkg_mirrors {
                 apt_write_sources(paths, m, suite);
-                if apt_update_ok(paths) {
+                if apt_update_ok(paths, policy) {
                     paths.log(&format!("APT mirror selected: {m}"));
-                    let _ = run_logged(
-                        paths,
-                        "apt-get",
-                        &[
-                            "-f",
-                            "install",
-                            "-y",
-                            "-o",
-                            "Dpkg::Options::=--force-confdef",
-                            "-o",
-                            "Dpkg::Options::=--force-confold",
-                        ],
-                        &[("DEBIAN_FRONTEND", "noninteractive")],
-                    );
+                    let _ = apt_fix_broken(paths, policy);
                     if !command_exists("curl") {
-                        let _ = apt_install(paths, &["curl"]);
+                        let _ = apt_install(paths, &["curl"], policy);
                     }
                     return true;
                 }
@@ -181,19 +178,24 @@ pub(super) fn setup_mirrors(
             dnf_conf_set(paths, "max_parallel_downloads", "10");
             dnf_conf_set(paths, "timeout", "20");
             dnf_conf_set(paths, "minrate", "30k");
-            let proxy_url = secrets
-                .proxy_https
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or(secrets.proxy_http.as_deref().filter(|s| !s.is_empty()));
-            if let Some(pu) = proxy_url {
-                if pu.contains('@') {
-                    let dropin =
-                        paths.root_path("/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf");
-                    let _ =
-                        write_file_mode(&dropin, format!("[main]\nproxy={pu}\n").as_bytes(), 0o600);
-                } else {
-                    dnf_conf_set(paths, "proxy", pu);
+            if let ProxyPolicy::Explicit(secrets) = policy {
+                let proxy_url = secrets
+                    .proxy_https
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(secrets.proxy_http.as_deref().filter(|s| !s.is_empty()));
+                if let Some(pu) = proxy_url {
+                    if pu.contains('@') {
+                        let dropin =
+                            paths.root_path("/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf");
+                        let _ = write_file_mode(
+                            &dropin,
+                            format!("[main]\nproxy={pu}\n").as_bytes(),
+                            0o600,
+                        );
+                    } else {
+                        dnf_conf_set(paths, "proxy", pu);
+                    }
                 }
             }
             let override_path = paths.root_path("/etc/dnf/repos.override.d/80-goforlinux.repo");
@@ -221,7 +223,7 @@ baseurl={}\n",
                 return true;
             }
             for attempt in 1..=2 {
-                if dnf_run(paths, &["makecache"]) {
+                if dnf_run(paths, &["makecache"], policy) {
                     return true;
                 }
                 paths.log(&format!("dnf makecache attempt {attempt}/2 failed"));
@@ -229,7 +231,7 @@ baseurl={}\n",
             if override_path.exists() {
                 paths.log("pinned Fedora mirrors failed; falling back to MirrorManager");
                 let _ = fs::remove_file(&override_path);
-                return dnf_run(paths, &["makecache"]);
+                return dnf_run(paths, &["makecache"], policy);
             }
             false
         }
@@ -282,11 +284,7 @@ fn verify_rpm_gpg_signatures(paths: &AgentPaths, rpm_paths: &[&Path]) -> bool {
 /// **P0 Fix**: Never silently skips `rpmkeys --checksig` when `distribution-gpg-keys` is absent.
 /// Falls back to our bundled official RSA-4096 RPM Fusion keys, imports them via `rpmkeys --import`,
 /// and strictly rejects any mirror whose RPM fails `rpmkeys --define '_pkgverify_level signature' --checksig`!
-pub fn ensure_rpmfusion(
-    paths: &AgentPaths,
-    meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
-) -> bool {
+pub fn ensure_rpmfusion(paths: &AgentPaths, meta: &TargetPlanMeta, policy: &ProxyPolicy) -> bool {
     if Command::new("rpm")
         .args(["-q", "rpmfusion-free-release", "rpmfusion-nonfree-release"])
         .stdout(Stdio::null())
@@ -355,8 +353,8 @@ pub fn ensure_rpmfusion(
         let _ = fs::remove_file(&nonfree_rpm);
         let free_url = format!("{b}/free/fedora/rpmfusion-free-release-{v}.noarch.rpm");
         let nonfree_url = format!("{b}/nonfree/fedora/rpmfusion-nonfree-release-{v}.noarch.rpm");
-        if !download_verified_file(paths, &free_url, &free_rpm, None, secrets)
-            || !download_verified_file(paths, &nonfree_url, &nonfree_rpm, None, secrets)
+        if !download_verified_file(paths, &free_url, &free_rpm, None, policy)
+            || !download_verified_file(paths, &nonfree_url, &nonfree_rpm, None, policy)
         {
             continue;
         }
@@ -375,6 +373,7 @@ pub fn ensure_rpmfusion(
                 &free_rpm.to_string_lossy(),
                 &nonfree_rpm.to_string_lossy(),
             ],
+            policy,
         ) {
             paths.log(&format!("RPM Fusion enabled & GPG-verified via {b}"));
             if meta.dnf_override {
@@ -397,7 +396,7 @@ pub fn ensure_rpmfusion(
                 }
                 let _ = write_file_mode(&override_path, body.as_bytes(), 0o644);
             }
-            let _ = dnf_run(paths, &["makecache"]);
+            let _ = dnf_run(paths, &["makecache"], policy);
             installed = true;
             break;
         }

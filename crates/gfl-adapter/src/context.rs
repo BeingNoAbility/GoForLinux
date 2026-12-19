@@ -280,26 +280,41 @@ impl ProvisionContext {
     }
 
     /// Build the root-only `0600` `TargetPlanSecrets` JSON contract.
+    ///
+    /// Target proxies are emitted ONLY when `mode == Manual && apply_to_target == true` AND the
+    /// URL passes `gfl_schema::is_routable_target_proxy_url` (fail-closed against loopback /
+    /// link-local host proxies).
     pub fn build_plan_secrets(&self, include_togo_password: bool) -> TargetPlanSecrets {
         let p = &self.intent.network.proxy;
-        let manual = p.mode == ProxyMode::Manual;
-        let proxy_http = if manual {
-            p.http_url.clone().filter(|s| !s.is_empty())
+        let propagate = p.mode == ProxyMode::Manual && p.apply_to_target;
+        let proxy_http = if propagate {
+            p.http_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| gfl_schema::is_routable_target_proxy_url(s))
+                .map(ToOwned::to_owned)
         } else {
             None
         };
-        let proxy_https = if manual {
+        let proxy_https = if propagate {
             p.https_url
-                .clone()
-                .filter(|s| !s.is_empty())
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| gfl_schema::is_routable_target_proxy_url(s))
+                .map(ToOwned::to_owned)
                 .or_else(|| proxy_http.clone())
         } else {
             None
         };
+        let no_proxy = if proxy_http.is_some() || proxy_https.is_some() {
+            p.no_proxy.clone()
+        } else {
+            String::new()
+        };
         TargetPlanSecrets {
             proxy_http,
             proxy_https,
-            no_proxy: p.no_proxy.clone(),
+            no_proxy,
             password_sha512: if include_togo_password {
                 Some(self.intent.identity.password_sha512.clone())
             } else {

@@ -1078,6 +1078,7 @@ def build_intent(
             "http_url": None,
             "https_url": None,
             "no_proxy": "localhost,127.0.0.1,::1",
+            "apply_to_target": False,
         }
     if mirrors is None:
         mirrors = {"iso": [], "pkg": [], "rpmfusion": [], "flathub": []}

@@ -56,6 +56,7 @@ const ENV_MODAL_FOCUS_IDS = new Set([
   "gfl-input-github-mirror",
   "gfl-input-proxy-http",
   "gfl-input-proxy-https",
+  "gfl-input-proxy-apply-target",
   "gfl-input-no-proxy",
 ]);
 

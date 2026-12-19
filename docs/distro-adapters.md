@@ -60,7 +60,7 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
 ### 2.2 Subiquity 防卡死、HiDPI 与桌面调优要点
 
 - 强制关闭安装器自更新与在线驱动探测：`refresh-installer.update: false`、`apt.geoip: false`、`drivers.install: false`、`oem.install: false`、`codecs.install: false`、`source.search_drivers: false`。
-- `apt.fallback: offline-install` + 安装期临时 `disable_suites: [security]`；进入 `gfl-agent apply --stage install` 后，无论联网或离线均写入含 `${suite}-security` 的完整 DEB822 `/etc/apt/sources.list.d/ubuntu.sources`（代理配置 `/etc/apt/apt.conf.d/95goforlinux-proxy` 严格设为 `0600`，并自动将 `socks5://` 归一为 `socks5h://` 供 APT 解析）。
+- `apt.fallback: offline-install` + 安装期临时 `disable_suites: [security]`；进入 `gfl-agent apply --stage install` 后，无论联网或离线均写入含 `${suite}-security` 的完整 DEB822 `/etc/apt/sources.list.d/ubuntu.sources`（代理配置 `/etc/apt/apt.conf.d/95goforlinux-proxy` 仅在显式 `apply_to_target = true` 且代理可达时以 `0600` 写入，自动将 `socks5://` 归一为 `socks5h://`；漫游代理不可达时通过 `ProxyPolicy::DirectOnly` 注入 `-o Acquire::http::Proxy=DIRECT -o Acquire::https::Proxy=DIRECT` 并剥离环境变量回退直连）。
 - Wayland 原生输入法与高分屏缩放：Ubuntu GNOME 使用原生 `ibus`（`ibus-libpinyin` / `ibus-mozc` / `ibus-hangul`），并在 Mutter `experimental-features` 中同时开启 `['scale-monitor-framebuffer', 'xwayland-native-scaling']`，解决 2K/2.5K 笔记本分数缩放下 XWayland 应用（Steam / VS Code / 微信）字体模糊问题。
 
 ## 3. Adapter B：Fedora KDE Plasma Live（`fedora-anaconda-live-v1`）
@@ -80,7 +80,7 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
   - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
     - `disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
     - `enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
-- `gfl_gaming` 在安装 `steam-devices` 手柄规则包前强制先确保 `gfl_rpmfusion` 就绪；代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 与 KWin VRR（可变刷新率）配置均幂等落盘。
+- `gfl_gaming` 在安装 `steam-devices` 手柄规则包前强制先确保 `gfl_rpmfusion` 就绪；代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`；`ProxyPolicy::DirectOnly` 下自动前置 `--setopt=proxy= --setopt=*.proxy=` 并剥离环境变量以覆盖本地配置）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 与 KWin VRR（可变刷新率）配置均幂等落盘。
 
 ## 4. 非阻塞首次开机收尾、游戏沙箱连通与预装辅助工具
 
@@ -101,7 +101,7 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
 
 - **Variants**: `bazzite-kde` (`bazzite-stable-amd64.iso`) and `bazzite-nvidia` (`bazzite-nvidia-open-stable-amd64.iso`).
 - **Boot & Kickstart Architecture**: Preserves `inst.stage2=hd:LABEL=GOFORLINUX` on netinst/OCI ISOs (and `root=live:CDLABEL=GOFORLINUX rd.live.image` on Titanoboa Live ISOs), retains upstream `%pre` (BitLocker check), `%pre-install` (`bazzite_xboot`), `%onerror`, `ostreecontainer`, and `%include /usr/share/anaconda/post-scripts/*.ks`, and auto-discovers `/run/install/repo/*/oci-layout` when needed.
-- **Immutable Filesystem Contract**: Zero `dnf` or `rpm-ostree install` package layering. Pre-baked Steam/Proton/drivers are used directly; Chrome, VS Code, and WeChat map automatically to verified Flathub IDs (`com.google.Chrome`, `com.visualstudio.code`, `com.tencent.WeChat`) and sideload offline from `LABEL=GFLCACHE` during `%post`. `setup-receipt.html` and desktop launchers are written under `/usr/local/share/...` (`/var/usrlocal/share/...`).
+- **Immutable Filesystem Contract**: Zero `dnf` or `rpm-ostree install` package layering. Pre-baked Steam/Proton/drivers are used directly; Chrome, VS Code, and WeChat map automatically to verified Flathub IDs (`com.google.Chrome`, `com.visualstudio.code`, `com.tencent.WeChat`) and sideload offline from `LABEL=GFLCACHE` during `%post` / firstboot (while `flatpak_online_stage` partitions installed vs pending Flatpaks first so already-installed apps are never overwritten as `FAILED`). `setup-receipt.html` and desktop launchers are written under `/usr/local/share/...` (`/var/usrlocal/share/...`). For Flatpak Fcitx5 (`org.fcitx.Fcitx5` + language addon), `apply_atomic_ime_offline` configures `/etc/xdg/kwinrc`, `fcitx5/profile`, and writes the Bazzite announcement seen marker (`~/.local/share/bazzite/announcements_seen/<sha256>`) before `display-manager.service` in To-Go mode. `/etc/environment.d/95-goforlinux-proxy.conf` (`0644`) is written ONLY under `ProxyPolicy::Explicit` when both HTTP and HTTPS URLs are routable and credential-free.
 
 ## 5. `Linux To Go` 随身固态工作站种子与首启引擎（`gfl_adapter::togo` + `gfl-togo-early.service`）
 
@@ -109,7 +109,7 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
   - 生成一次性 `32 MiB` FAT32 分区（卷标 `GFLSEED`）所需的 `plan-meta.json`（标记 `is_togo: true` 并注入宿主锁定的 64 位直装包 SHA-256）、`plan-secrets.json`（含一次性 `password_sha512`，导入后立即剥离）、静态 musl `gfl-agent`、预置 Wi-Fi `.nmconnection`（`0600`）与离线装机成绩单 `setup-receipt.html`。
 - **首启 `< 3 秒` 早启动流水线（`gfl-togo-early.service` -> `gfl-agent togo-init --action grow-and-seed`）**：
   1. 在 `display-manager.service` 启动前在线将 `GFLROOT` 扩容至整块移动固态盘物理上限（Btrfs 执行 `btrfs filesystem resize max /`，ext4 执行 `resize2fs`），并确保重新生成唯一 `/etc/machine-id` 与 OpenSSH 主机密钥。
-  2. 创建/配置目标管理员账户、`$6$` SHA-512 密码哈希、免密 `authorized_keys`（强制关闭密码 SSH 登录防爆破）、主机名、Locale、时区、键盘布局、预置 Wi-Fi 与桌面显示管理器自动登录。
+  2. 创建/配置目标管理员账户、`$6$` SHA-512 密码哈希、免密 `authorized_keys`（强制关闭密码 SSH 登录防爆破）、主机名、Locale、时区、键盘布局、预置 Wi-Fi、桌面显示管理器自动登录，以及 Fedora Atomic / Bazzite 离线输入法配置（`kwinrc`、`fcitx5/profile` 与 Bazzite `announcements_seen/<sha>` 已读标记），同时对 `plan-secrets.json` 执行 `strip_host_only_proxies()` 纵深剥离。
   3. 写入闪存延寿与宿主隔离策略：`btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram`（零磁盘 Swap）、`journald` `SystemMaxUse=64M`、`ENV{UDISKS_AUTO}="0"`（禁止自动挂载宿主电脑内置非 USB 硬盘）与 `AllowHibernation=no`。
   4. 账号、Locale、时区、键盘、预置 Wi-Fi 与宿主隔离规则落盘后，立即注册后台 `gfl-firstboot.service`，对 `GFLSEED` 分区内的敏感文件与分区超级块执行覆写销毁（`wipefs` + 零填充擦除）并写入 `/var/lib/goforlinux/togo-seeded.done` 幂等哨兵，确保 `< 3 秒` 放行图形登录界面且后续跨电脑启动零额外开销。
   5. 进入图形桌面的同时，后台 `gfl-firstboot.service`（`TimeoutStartSec=900`）自动以 `ro,nosuid,nodev,noexec` 只读安全挂载尾部 `LABEL=GFLCACHE` 分区，在本地 USB 3.2 总线下异步完成 Flatpak OSTree 静态增量与验签 `.deb`/`.rpm` 直装包离线侧载，并完成输入法与可选服务收尾。

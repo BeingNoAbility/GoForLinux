@@ -2,13 +2,14 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use gfl_schema::{RegionProfile, TargetPlanMeta, TargetPlanSecrets};
+use gfl_schema::{RegionProfile, TargetPlanMeta};
 
 use super::TargetOsKind;
 use super::mirrors::ensure_rpmfusion;
 use super::pkg::{apt_install, apt_install_each, dnf_run};
 use crate::sys::{
-    AgentPaths, command_exists, has_pci_vendor, is_in_chroot, run_logged, write_file_mode,
+    AgentPaths, ProxyPolicy, command_exists, has_pci_vendor, is_in_chroot, run_logged,
+    write_file_mode,
 };
 
 /// Dual-boot RTC & GRUB tuning.
@@ -105,10 +106,11 @@ pub(super) fn dconf_write(
     allow_apt_install: bool,
     name: &str,
     content: &str,
+    policy: &ProxyPolicy,
 ) -> bool {
     if !paths.is_sandboxed() && !command_exists("dconf") {
         if allow_apt_install {
-            let _ = apt_install(paths, &["dconf-cli"]);
+            let _ = apt_install(paths, &["dconf-cli"], policy);
         }
         if !command_exists("dconf") {
             return false;
@@ -136,6 +138,7 @@ fn apply_windows_like_inner(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
     allow_apt_install: bool,
+    policy: &ProxyPolicy,
 ) -> bool {
     match TargetOsKind::from_meta(meta) {
         TargetOsKind::FedoraAtomic => {
@@ -147,6 +150,7 @@ fn apply_windows_like_inner(
                     false,
                     "20-goforlinux-layout",
                     "[org/gnome/desktop/wm/preferences]\nbutton-layout='appmenu:minimize,maximize,close'",
+                    policy,
                 );
             }
             true
@@ -162,19 +166,24 @@ dock-fixed=true\n\
 click-action='minimize'\n\n\
 [org/gnome/desktop/wm/preferences]\n\
 button-layout='appmenu:minimize,maximize,close'",
+            policy,
         ),
         TargetOsKind::FedoraMutable => true, // KDE Plasma already uses bottom taskbar
     }
 }
 
-pub(super) fn apply_windows_like(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
-    apply_windows_like_inner(paths, meta, true)
+pub(super) fn apply_windows_like(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
+    apply_windows_like_inner(paths, meta, true, policy)
 }
 
 /// Offline-safe variant for `gfl-togo-early.service` (before `NetworkManager`): never runs
 /// `apt-get install dconf-cli`; if `dconf` is missing, `gfl-firstboot` will complete it online.
 pub(crate) fn apply_windows_like_offline(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
-    apply_windows_like_inner(paths, meta, false)
+    apply_windows_like_inner(paths, meta, false, &ProxyPolicy::DirectOnly)
 }
 
 pub fn apply_autologin(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
@@ -258,7 +267,11 @@ pub(super) fn apply_wifi_regdom(paths: &AgentPaths, meta: &TargetPlanMeta) {
     }
 }
 
-pub(super) fn setup_language_support(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+pub(super) fn setup_language_support(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
     if paths.is_sandboxed() {
         return true;
     }
@@ -275,10 +288,10 @@ pub(super) fn setup_language_support(paths: &AgentPaths, meta: &TargetPlanMeta) 
                 "zh_TW" | "zh_HK" => "zh-hant",
                 _ => short_raw,
             };
-            if !apt_install(paths, &[&format!("language-pack-{short}")]) {
+            if !apt_install(paths, &[&format!("language-pack-{short}")], policy) {
                 return false;
             }
-            let _ = apt_install_each(paths, &[&format!("language-pack-gnome-{short}")]);
+            let _ = apt_install_each(paths, &[&format!("language-pack-gnome-{short}")], policy);
             if command_exists("check-language-support")
                 && let Ok(out) = Command::new("check-language-support")
                     .args(["-l", loc])
@@ -287,24 +300,32 @@ pub(super) fn setup_language_support(paths: &AgentPaths, meta: &TargetPlanMeta) 
             {
                 let txt = String::from_utf8_lossy(&out.stdout);
                 let extra: Vec<&str> = txt.split_whitespace().collect();
-                let _ = apt_install_each(paths, &extra);
+                let _ = apt_install_each(paths, &extra, policy);
             }
             true
         }
         TargetOsKind::FedoraMutable => {
-            dnf_run(paths, &["install", &format!("langpacks-{loc}")])
-                || dnf_run(paths, &["install", &format!("langpacks-{short_raw}")])
+            dnf_run(paths, &["install", &format!("langpacks-{loc}")], policy)
+                || dnf_run(
+                    paths,
+                    &["install", &format!("langpacks-{short_raw}")],
+                    policy,
+                )
         }
     }
 }
 
-pub(super) fn setup_cjk_fonts(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+pub(super) fn setup_cjk_fonts(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
     if paths.is_sandboxed() {
         return true;
     }
     match TargetOsKind::from_meta(meta) {
         TargetOsKind::FedoraAtomic => true,
-        TargetOsKind::Ubuntu => apt_install(paths, &["fonts-noto-cjk"]),
+        TargetOsKind::Ubuntu => apt_install(paths, &["fonts-noto-cjk"], policy),
         TargetOsKind::FedoraMutable => dnf_run(
             paths,
             &[
@@ -312,6 +333,7 @@ pub(super) fn setup_cjk_fonts(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool
                 "google-noto-sans-cjk-fonts",
                 "google-noto-serif-cjk-fonts",
             ],
+            policy,
         ),
     }
 }
@@ -319,7 +341,7 @@ pub(super) fn setup_cjk_fonts(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool
 pub(super) fn setup_codecs(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> bool {
     if paths.is_sandboxed() {
         return true;
@@ -328,17 +350,21 @@ pub(super) fn setup_codecs(
     match TargetOsKind::from_meta(meta) {
         TargetOsKind::FedoraAtomic => true,
         TargetOsKind::Ubuntu => {
-            if !apt_install(paths, &["ubuntu-restricted-addons"]) {
+            if !apt_install(paths, &["ubuntu-restricted-addons"], policy) {
                 return false;
             }
-            let _ = apt_install_each(paths, &["libavcodec-extra", "gstreamer1.0-vaapi"]);
+            let _ = apt_install_each(paths, &["libavcodec-extra", "gstreamer1.0-vaapi"], policy);
             true
         }
         TargetOsKind::FedoraMutable => {
-            if !ensure_rpmfusion(paths, meta, secrets) {
+            if !ensure_rpmfusion(paths, meta, policy) {
                 return false;
             }
-            if !dnf_run(paths, &["swap", "ffmpeg-free", "ffmpeg", "--allowerasing"]) {
+            if !dnf_run(
+                paths,
+                &["swap", "ffmpeg-free", "ffmpeg", "--allowerasing"],
+                policy,
+            ) {
                 return false;
             }
             let _ = dnf_run(
@@ -351,6 +377,7 @@ pub(super) fn setup_codecs(
                     "--setopt=install_weak_deps=False",
                     "--exclude=PackageKit-gstreamer-plugin",
                 ],
+                policy,
             );
             if has_pci_vendor(pci, "0x1002") {
                 let _ = dnf_run(
@@ -361,6 +388,7 @@ pub(super) fn setup_codecs(
                         "mesa-va-drivers-freeworld",
                         "--allowerasing",
                     ],
+                    policy,
                 );
                 let _ = dnf_run(
                     paths,
@@ -370,10 +398,11 @@ pub(super) fn setup_codecs(
                         "mesa-vdpau-drivers-freeworld",
                         "--allowerasing",
                     ],
+                    policy,
                 );
             }
             if has_pci_vendor(pci, "0x8086") {
-                let _ = dnf_run(paths, &["install", "intel-media-driver"]);
+                let _ = dnf_run(paths, &["install", "intel-media-driver"], policy);
             }
             true
         }

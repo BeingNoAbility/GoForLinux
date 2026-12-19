@@ -1,11 +1,48 @@
 use std::fs;
 
 use gfl_schema::{ImePreset, TargetPlanMeta};
+use sha2::{Digest, Sha256};
 
 use super::TargetOsKind;
 use super::desktop::dconf_write;
 use super::pkg::{apt_install, dnf_run};
-use crate::sys::{AgentPaths, command_exists, write_file_mode, write_user_file};
+use crate::sys::{AgentPaths, ProxyPolicy, command_exists, write_file_mode, write_user_file};
+
+/// Match upstream `/usr/libexec/bazzite-announcement`'s exact hash contract:
+/// `tr -d '[:space:]' < "$1" | sha256sum | cut -d ' ' -f 1`
+///
+/// Explicitly strips all 6 POSIX `[:space:]` bytes (` `, `\t`, `\n`, `\r`, `0x0b` VT, `0x0c` FF)
+/// — unlike Rust's `u8::is_ascii_whitespace`, which omits `0x0b`.
+pub(super) fn bazzite_announcement_sha256(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    for &b in bytes {
+        if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) {
+            hasher.update([b]);
+        }
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn acknowledge_bazzite_fcitx5_announcement(paths: &AgentPaths, meta: &TargetPlanMeta) {
+    const MAX_ANNOUNCEMENT_BYTES: u64 = 256 * 1024;
+    let ann_path = paths.root_path("/usr/share/ublue-os/announcements/fcitx5-flatpak.msg.json");
+    let Ok(md) = fs::metadata(&ann_path) else {
+        return;
+    };
+    if !md.is_file() || md.len() > MAX_ANNOUNCEMENT_BYTES {
+        return;
+    }
+    let Ok(bytes) = fs::read(&ann_path) else {
+        return;
+    };
+    let sha = bazzite_announcement_sha256(&bytes);
+    let rel = format!(".local/share/bazzite/announcements_seen/{sha}");
+    if let Err(e) = write_user_file(paths, &meta.username, &rel, "") {
+        paths.log(&format!(
+            "failed to acknowledge Bazzite fcitx5 announcement: {e}"
+        ));
+    }
+}
 
 /// Returns `true` when an Atomic KDE system (such as Bazzite KDE 45+, which removed native
 /// `fcitx5` RPMs in favor of the official Flathub `org.fcitx.Fcitx5` Flatpak + addons) needs
@@ -48,60 +85,73 @@ pub(super) fn effective_flatpak_ids(paths: &AgentPaths, meta: &TargetPlanMeta) -
     ids
 }
 
-pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+/// Offline-safe Fedora Atomic / Bazzite IME configuration (`kwinrc`, `fcitx5/profile`, Bazzite
+/// Fcitx5 announcement acknowledgement, or GNOME Atomic `dconf`).
+///
+/// Called both in `togo.rs` (`gfl-togo-early.service`, strictly `Before=display-manager.service`)
+/// so first-login KDE/Bazzite starts with Fcitx5 configured and zero stale announcement popup,
+/// and idempotently in `setup_ime`.
+pub fn apply_atomic_ime_offline(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    if !TargetOsKind::from_meta(meta).is_atomic() || meta.ime_preset == ImePreset::None {
+        return true;
+    }
+    let (im, ibus_engine) = match meta.ime_preset {
+        ImePreset::Pinyin => ("pinyin", "libpinyin"),
+        ImePreset::Mozc => ("mozc", "mozc-jp"),
+        ImePreset::Hangul => ("hangul", "hangul"),
+        ImePreset::None => return true,
+    };
+    if (!paths.is_sandboxed() && command_exists("fcitx5"))
+        || paths
+            .root_path("/usr/share/applications/org.fcitx.Fcitx5.desktop")
+            .is_file()
+    {
+        write_fcitx5_kwin_profile(
+            paths,
+            meta,
+            im,
+            "/usr/share/applications/org.fcitx.Fcitx5.desktop",
+            false,
+        );
+        return true;
+    }
+    if atomic_needs_flatpak_fcitx5(paths, meta) {
+        // Bazzite KDE 45+ ships without native fcitx5 and officially prescribes the
+        // Flathub `org.fcitx.Fcitx5` Flatpak + addon (sideloaded offline or installed online).
+        write_fcitx5_kwin_profile(
+            paths,
+            meta,
+            im,
+            "/var/lib/flatpak/exports/share/applications/org.fcitx.Fcitx5.desktop",
+            true,
+        );
+        acknowledge_bazzite_fcitx5_announcement(paths, meta);
+        return true;
+    }
+    let mut xkb = meta.keyboard_layout.clone();
+    if let Some(ref v) = meta.keyboard_variant
+        && !v.is_empty()
+    {
+        xkb = format!("{xkb}+{v}");
+    }
+    let _ = dconf_write(
+        paths,
+        false,
+        "30-goforlinux-ime",
+        &format!(
+            "[org/gnome/desktop/input-sources]\nsources=[('xkb', '{xkb}'), ('ibus', '{ibus_engine}')]"
+        ),
+        &ProxyPolicy::DirectOnly,
+    );
+    true
+}
+
+pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta, policy: &ProxyPolicy) -> bool {
     if meta.ime_preset == ImePreset::None {
         return true;
     }
     match TargetOsKind::from_meta(meta) {
-        TargetOsKind::FedoraAtomic => {
-            let (im, ibus_engine) = match meta.ime_preset {
-                ImePreset::Pinyin => ("pinyin", "libpinyin"),
-                ImePreset::Mozc => ("mozc", "mozc-jp"),
-                ImePreset::Hangul => ("hangul", "hangul"),
-                ImePreset::None => return true,
-            };
-            if (!paths.is_sandboxed() && command_exists("fcitx5"))
-                || paths
-                    .root_path("/usr/share/applications/org.fcitx.Fcitx5.desktop")
-                    .is_file()
-            {
-                write_fcitx5_kwin_profile(
-                    paths,
-                    meta,
-                    im,
-                    "/usr/share/applications/org.fcitx.Fcitx5.desktop",
-                    false,
-                );
-                return true;
-            }
-            if atomic_needs_flatpak_fcitx5(paths, meta) {
-                // Bazzite KDE 45+ ships without native fcitx5 and officially prescribes the
-                // Flathub `org.fcitx.Fcitx5` Flatpak + addon (installed in `flatpak_online_stage`).
-                write_fcitx5_kwin_profile(
-                    paths,
-                    meta,
-                    im,
-                    "/var/lib/flatpak/exports/share/applications/org.fcitx.Fcitx5.desktop",
-                    true,
-                );
-                return true;
-            }
-            let mut xkb = meta.keyboard_layout.clone();
-            if let Some(ref v) = meta.keyboard_variant
-                && !v.is_empty()
-            {
-                xkb = format!("{xkb}+{v}");
-            }
-            let _ = dconf_write(
-                paths,
-                false,
-                "30-goforlinux-ime",
-                &format!(
-                    "[org/gnome/desktop/input-sources]\nsources=[('xkb', '{xkb}'), ('ibus', '{ibus_engine}')]"
-                ),
-            );
-            true
-        }
+        TargetOsKind::FedoraAtomic => apply_atomic_ime_offline(paths, meta),
         TargetOsKind::Ubuntu => {
             let (pkg, engine) = match meta.ime_preset {
                 ImePreset::Pinyin => ("ibus-libpinyin", "libpinyin"),
@@ -109,7 +159,7 @@ pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 ImePreset::Hangul => ("ibus-hangul", "hangul"),
                 ImePreset::None => return true,
             };
-            if !paths.is_sandboxed() && !apt_install(paths, &["ibus", pkg]) {
+            if !paths.is_sandboxed() && !apt_install(paths, &["ibus", pkg], policy) {
                 return false;
             }
             let mut xkb = meta.keyboard_layout.clone();
@@ -125,6 +175,7 @@ pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 &format!(
                     "[org/gnome/desktop/input-sources]\nsources=[('xkb', '{xkb}'), ('ibus', '{engine}')]"
                 ),
+                policy,
             )
         }
         TargetOsKind::FedoraMutable => {
@@ -147,6 +198,7 @@ pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                         "fcitx5-gtk",
                         engine_pkg,
                     ],
+                    policy,
                 ) {
                     return false;
                 }
@@ -155,7 +207,7 @@ pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
                 // newer Qt6/Plasma/KF6 packages from Fedora `updates`, preventing
                 // `libKF6KIOWidgets.so.6: undefined symbol` crashes in `plasma-login-greeter`
                 // and `plasmashell`.
-                let _ = dnf_run(paths, &["upgrade", "kf6-*"]);
+                let _ = dnf_run(paths, &["upgrade", "kf6-*"], policy);
             }
             write_fcitx5_kwin_profile(
                 paths,

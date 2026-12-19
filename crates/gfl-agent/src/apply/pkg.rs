@@ -3,33 +3,76 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::sys::{AgentPaths, run_logged, run_logged_capture, write_file_mode};
+use crate::sys::{
+    AgentPaths, ProxyPolicy, run_logged, run_logged_capture_net, run_logged_net, write_file_mode,
+};
 
-pub(super) fn apt_install(paths: &AgentPaths, pkgs: &[&str]) -> bool {
+fn apt_proxy_prefix(policy: &ProxyPolicy) -> &'static [&'static str] {
+    match policy {
+        ProxyPolicy::DirectOnly => &[
+            "-o",
+            "Acquire::http::Proxy=DIRECT",
+            "-o",
+            "Acquire::https::Proxy=DIRECT",
+        ],
+        ProxyPolicy::Inherit | ProxyPolicy::Explicit(_) => &[],
+    }
+}
+
+fn dnf_proxy_prefix(policy: &ProxyPolicy) -> &'static [&'static str] {
+    match policy {
+        ProxyPolicy::DirectOnly => &["--setopt=proxy=", "--setopt=*.proxy="],
+        ProxyPolicy::Inherit | ProxyPolicy::Explicit(_) => &[],
+    }
+}
+
+pub(super) fn apt_install(paths: &AgentPaths, pkgs: &[&str], policy: &ProxyPolicy) -> bool {
     if pkgs.is_empty() {
         return true;
     }
-    let mut args = vec![
+    let mut args = apt_proxy_prefix(policy).to_vec();
+    args.extend_from_slice(&[
         "install",
         "-y",
         "-o",
         "Dpkg::Options::=--force-confdef",
         "-o",
         "Dpkg::Options::=--force-confold",
-    ];
+    ]);
     args.extend_from_slice(pkgs);
-    run_logged(
+    run_logged_net(
         paths,
         "apt-get",
         &args,
         &[("DEBIAN_FRONTEND", "noninteractive")],
+        policy,
     )
 }
 
-pub(super) fn apt_install_each(paths: &AgentPaths, pkgs: &[&str]) -> bool {
+pub(super) fn apt_fix_broken(paths: &AgentPaths, policy: &ProxyPolicy) -> bool {
+    let mut args = apt_proxy_prefix(policy).to_vec();
+    args.extend_from_slice(&[
+        "-f",
+        "install",
+        "-y",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+    ]);
+    run_logged_net(
+        paths,
+        "apt-get",
+        &args,
+        &[("DEBIAN_FRONTEND", "noninteractive")],
+        policy,
+    )
+}
+
+pub(super) fn apt_install_each(paths: &AgentPaths, pkgs: &[&str], policy: &ProxyPolicy) -> bool {
     let mut ok = true;
     for &p in pkgs {
-        if !apt_install(paths, &[p]) {
+        if !apt_install(paths, &[p], policy) {
             paths.log(&format!("APT package unavailable or failed: {p}"));
             ok = false;
         }
@@ -37,16 +80,19 @@ pub(super) fn apt_install_each(paths: &AgentPaths, pkgs: &[&str]) -> bool {
     ok
 }
 
-pub(super) fn apt_update_ok(paths: &AgentPaths) -> bool {
-    let Some(out) = run_logged_capture(
+pub(super) fn apt_update_ok(paths: &AgentPaths, policy: &ProxyPolicy) -> bool {
+    let mut args = apt_proxy_prefix(policy).to_vec();
+    args.push("update");
+    let Some(out) = run_logged_capture_net(
         paths,
         "apt-get",
-        &["update"],
+        &args,
         &[
             ("DEBIAN_FRONTEND", "noninteractive"),
             ("LC_ALL", "C"),
             ("LANG", "C"),
         ],
+        policy,
     ) else {
         return false;
     };
@@ -88,16 +134,17 @@ Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n"
     );
 }
 
-pub(super) fn dnf_run(paths: &AgentPaths, args: &[&str]) -> bool {
+pub(super) fn dnf_run(paths: &AgentPaths, args: &[&str], policy: &ProxyPolicy) -> bool {
     let mut full = vec!["-y"];
+    full.extend_from_slice(dnf_proxy_prefix(policy));
     full.extend_from_slice(args);
-    run_logged(paths, "dnf", &full, &[])
+    run_logged_net(paths, "dnf", &full, &[], policy)
 }
 
-pub(super) fn dnf_install_each(paths: &AgentPaths, pkgs: &[&str]) -> bool {
+pub(super) fn dnf_install_each(paths: &AgentPaths, pkgs: &[&str], policy: &ProxyPolicy) -> bool {
     let mut ok = true;
     for &p in pkgs {
-        if !dnf_run(paths, &["install", p]) {
+        if !dnf_run(paths, &["install", p], policy) {
             paths.log(&format!("DNF package unavailable or failed: {p}"));
             ok = false;
         }
@@ -140,7 +187,7 @@ pub(super) fn format_baseurls(suffix: &str, mirrors: &[String]) -> String {
         .join(" ")
 }
 
-pub(super) fn enable_i386_ubuntu(paths: &AgentPaths) -> bool {
+pub(super) fn enable_i386_ubuntu(paths: &AgentPaths, policy: &ProxyPolicy) -> bool {
     let has_i386 = Command::new("dpkg")
         .arg("--print-foreign-architectures")
         .output()
@@ -156,7 +203,7 @@ pub(super) fn enable_i386_ubuntu(paths: &AgentPaths) -> bool {
     if paths.is_done("i386-apt-lists") {
         return true;
     }
-    if apt_update_ok(paths) {
+    if apt_update_ok(paths, policy) {
         paths.mark_done("i386-apt-lists");
         true
     } else {

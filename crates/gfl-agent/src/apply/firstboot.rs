@@ -7,9 +7,9 @@ use super::ime::effective_flatpak_ids;
 use super::pkg::{apt_install, dnf_run};
 use super::{TargetOsKind, app_launcher_dir};
 use crate::sys::{
-    AgentPaths, chown_recursive_if_root, command_exists, is_in_chroot, lookup_passwd_user,
-    resolve_user_desktop_dir, restorecon_paths, run_logged, verify_no_symlinks_under,
-    write_file_mode,
+    AgentPaths, ProxyPolicy, chown_recursive_if_root, command_exists, is_in_chroot,
+    lookup_passwd_user, resolve_user_desktop_dir, restorecon_paths, run_logged,
+    verify_no_symlinks_under, write_file_mode,
 };
 
 const FIRSTBOOT_SERVICE_UNIT: &str =
@@ -99,7 +99,11 @@ pub(super) fn sshd_is_installed(paths: &AgentPaths) -> bool {
     paths.root_path("/usr/sbin/sshd").is_file() || paths.root_path("/usr/bin/sshd").is_file()
 }
 
-pub(super) fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+pub(super) fn setup_ssh_server(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
     if paths.is_sandboxed() {
         return true;
     }
@@ -118,7 +122,7 @@ pub(super) fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> boo
             true
         }
         TargetOsKind::Ubuntu => {
-            if !sshd_is_installed(paths) && !apt_install(paths, &["openssh-server"]) {
+            if !sshd_is_installed(paths) && !apt_install(paths, &["openssh-server"], policy) {
                 return false;
             }
             if command_exists("systemctl") {
@@ -127,7 +131,8 @@ pub(super) fn setup_ssh_server(paths: &AgentPaths, meta: &TargetPlanMeta) -> boo
             true
         }
         TargetOsKind::FedoraMutable => {
-            if !sshd_is_installed(paths) && !dnf_run(paths, &["install", "openssh-server"]) {
+            if !sshd_is_installed(paths) && !dnf_run(paths, &["install", "openssh-server"], policy)
+            {
                 return false;
             }
             if command_exists("systemctl") {
@@ -278,7 +283,9 @@ pub(super) fn mark_deferred_items(paths: &AgentPaths, meta: &TargetPlanMeta) {
         paths.record_failure("step:dotfiles");
     }
     for id in effective_flatpak_ids(paths, meta) {
-        if !command_exists("flatpak") || !flatpak_installed(&id) {
+        if command_exists("flatpak") && flatpak_installed(&id) {
+            paths.clear_failure(&format!("flatpak:{id}"));
+        } else {
             paths.record_failure(&format!("flatpak:{id}"));
         }
     }

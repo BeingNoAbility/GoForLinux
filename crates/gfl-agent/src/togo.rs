@@ -22,9 +22,9 @@ use std::time::Duration;
 use gfl_schema::{ContainerRuntime, RegionProfile};
 
 use crate::apply::{
-    apply_autologin, apply_dev_cn_mirrors, apply_gaming_offline_tuning, apply_windows_like_offline,
-    install_ntfs_steam_shortcut, install_welcome_autostart, register_firstboot_unit,
-    setup_ssh_keys, sync_container_access,
+    apply_atomic_ime_offline, apply_autologin, apply_dev_cn_mirrors, apply_gaming_offline_tuning,
+    apply_windows_like_offline, install_ntfs_steam_shortcut, install_welcome_autostart,
+    register_firstboot_unit, setup_ssh_keys, sync_container_access,
 };
 use crate::sys::{
     AgentPaths, PLAN_META_FILENAME, PLAN_SECRETS_FILENAME, command_exists, ensure_etc_group_entry,
@@ -1452,7 +1452,13 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         Default::default()
     };
     let pw_hash = secrets.password_sha512.take().unwrap_or_default();
-    // Write persistent 0600 plan-secrets.json WITHOUT the ephemeral password hash!
+    let stripped_proxies = secrets.strip_host_only_proxies();
+    if stripped_proxies > 0 {
+        paths.log(&format!(
+            "WARNING: stripped {stripped_proxies} host-only/invalid proxy entry(s) from GFLSEED plan-secrets.json"
+        ));
+    }
+    // Write persistent 0600 plan-secrets.json WITHOUT the ephemeral password hash or host-only proxies!
     let clean_secrets_json = serde_json::to_vec_pretty(&secrets).unwrap_or_else(|_| b"{}".to_vec());
     write_file_mode(&paths.plan_secrets_path(), &clean_secrets_json, 0o600)
         .map_err(|e| format!("install plan-secrets.json: {e}"))?;
@@ -1529,6 +1535,12 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     }
     if meta.windows_like_desktop {
         let _ = apply_windows_like_offline(paths, &meta);
+    }
+    // Configure Fedora Atomic / Bazzite IME (`kwinrc`, `fcitx5/profile`, Bazzite announcement
+    // seen marker) synchronously Before=display-manager.service so first login has IME active
+    // and never pops the obsolete upstream Fcitx5 removal notification.
+    if meta.is_atomic && meta.ime_preset != gfl_schema::ImePreset::None {
+        let _ = apply_atomic_ime_offline(paths, &meta);
     }
     if meta.is_atomic
         || paths.root_path("/usr/bin/plasma-setup").is_file()
@@ -1723,8 +1735,8 @@ mod tests {
         )
         .unwrap();
         let secrets = TargetPlanSecrets {
-            proxy_http: Some("http://127.0.0.1:7890".into()),
-            proxy_https: Some("http://127.0.0.1:7890".into()),
+            proxy_http: Some("http://192.168.1.2:7890".into()),
+            proxy_https: Some("http://192.168.1.2:7890".into()),
             no_proxy: "localhost".into(),
             password_sha512: Some("$6$rounds=5000$saltsalt$hashhash".into()),
         };
@@ -1774,8 +1786,85 @@ mod tests {
         assert!(!togo_dir.join("goforlinux-wifi.nmconnection").exists());
         let installed_secrets = fs::read_to_string(paths.plan_secrets_path()).unwrap();
         assert!(!installed_secrets.contains("$6$"));
-        assert!(installed_secrets.contains("127.0.0.1:7890"));
+        assert!(installed_secrets.contains("192.168.1.2:7890"));
         assert!(paths.is_done("togo-seeded"));
+    }
+
+    #[test]
+    fn togo_strips_host_only_loopback_proxy_and_applies_bazzite_ime_and_announcement_before_dm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let ann_dir = root.join("usr/share/ublue-os/announcements");
+        fs::create_dir_all(&ann_dir).unwrap();
+        let sample_ann = "{\n  \"title\": \"Changes to Fcitx5 on Bazzite\"\n}\n";
+        fs::write(ann_dir.join("fcitx5-flatpak.msg.json"), sample_ann).unwrap();
+
+        let togo_dir = seed.join("gfl/togo");
+        fs::create_dir_all(&togo_dir).unwrap();
+        let mut meta = sample_meta();
+        meta.is_atomic = true;
+        meta.distro_id = "bazzite-kde".into();
+        meta.family = DistroFamily::Fedora;
+        meta.ime_preset = ImePreset::Pinyin;
+        meta.container_runtime = ContainerRuntime::Docker;
+        fs::write(
+            togo_dir.join(PLAN_META_FILENAME),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        let loopback_secrets = TargetPlanSecrets {
+            proxy_http: Some("http://127.0.0.1:7890".into()),
+            proxy_https: Some("http://127.0.0.1:7890".into()),
+            no_proxy: "localhost,127.0.0.1".into(),
+            password_sha512: Some("$6$rounds=5000$bazzsalt$bazzhash".into()),
+        };
+        fs::write(
+            togo_dir.join(PLAN_SECRETS_FILENAME),
+            serde_json::to_vec_pretty(&loopback_secrets).unwrap(),
+        )
+        .unwrap();
+
+        let paths = AgentPaths::resolve(Some(root.clone()), None, None);
+        run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).unwrap();
+
+        // Loopback proxy stripped during grow-and-seed: not in plan-secrets.json, not in podman drop-in!
+        let installed: TargetPlanSecrets =
+            serde_json::from_str(&fs::read_to_string(paths.plan_secrets_path()).unwrap()).unwrap();
+        assert!(installed.proxy_http.is_none());
+        assert!(installed.proxy_https.is_none());
+        assert!(installed.no_proxy.is_empty());
+        assert!(
+            !root
+                .join("etc/systemd/system/podman.service.d/95-goforlinux-proxy.conf")
+                .exists()
+        );
+        assert!(
+            !root
+                .join("etc/environment.d/95-goforlinux-proxy.conf")
+                .exists()
+        );
+
+        // Bazzite IME & announcement seen marker written synchronously before display-manager!
+        let kwinrc = fs::read_to_string(root.join("etc/xdg/kwinrc")).unwrap();
+        assert!(
+            kwinrc.contains("/var/lib/flatpak/exports/share/applications/org.fcitx.Fcitx5.desktop")
+        );
+        let fp_profile = fs::read_to_string(
+            root.join("home/alex/.var/app/org.fcitx.Fcitx5/config/fcitx5/profile"),
+        )
+        .unwrap();
+        assert!(fp_profile.contains("DefaultIM=pinyin"));
+
+        let seen_dir = root.join("home/alex/.local/share/bazzite/announcements_seen");
+        let seen_files: Vec<_> = fs::read_dir(&seen_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(seen_files.len(), 1);
+        assert_eq!(seen_files[0].len(), 64);
     }
 
     #[test]

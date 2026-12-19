@@ -586,9 +586,21 @@ export const koKR: Dictionary = {
     poolFlathub: "Flathub",
     poolRpmfusion: "RPM Fusion",
     proxyToggle: "수동 HTTP / SOCKS5 프록시 사용",
-    proxyHttp: "HTTP 프록시 URL (예: http://192.168.1.2:7890)",
+    proxyHttp: "HTTP 프록시 URL (예: http://127.0.0.1:7890)",
     proxyHttps: "HTTPS 프록시 URL (선택, 비워두면 HTTP 프록시 사용)",
+    proxyApplyToTargetToggle: "이 프록시를 대상 Linux OS에도 함께 기록",
+    proxyHostOnlyNotice:
+      "로컬 루프백 프록시는 이 PC에서 이미지 및 오프라인 패키지를 다운로드할 때만 사용되며 대상 Linux OS에는 기록되지 않습니다.",
+    proxyLanScopeNotice:
+      "기본적으로 이 PC의 다운로드에만 사용됩니다. 위 옵션을 켜면 대상 Linux OS에도 설정되며, 다른 네트워크에서 연결 불가 시 자동으로 직접 연결로 폴백합니다.",
+    proxyDefaultScopeHint:
+      "기본적으로 이 PC의 다운로드에만 적용되며 대상 Linux OS에는 기록되지 않습니다.",
+    proxyScopeHostOnlyShort: "이 PC 전용",
+    proxyScopeBothShort: "이 PC + Linux",
+    proxySummaryPrefix: "프록시: ",
     noProxy: "프록시 제외 호스트 (쉼표로 구분)",
+    noProxyHintHostOnly: "이 PC의 다운로드에만 적용됩니다.",
+    noProxyHintBoth: "이 PC의 다운로드와 대상 Linux OS 모두에 적용됩니다.",
     validation: {
       displayName: ":, \", \\, $, ` 문자를 제외한 1~64자를 입력하세요",
       usernameFormat:
@@ -605,6 +617,8 @@ export const koKR: Dictionary = {
       proxyEmpty: "수동 프록시 모드에서는 HTTP 또는 HTTPS/SOCKS5 URL을 입력하세요",
       proxyInvalidUrl:
         "잘못된 프록시 URL 형식입니다 (http/https/socks5://host:port): ",
+      proxyApplyTargetHostOnly:
+        "로컬 루프백 또는 링크-로컬 프록시 주소는 대상 Linux OS에 적용할 수 없습니다.",
       noProxyInvalid: "쉼표로 구분된 호스트만 입력하세요 (공백 및 따옴표 불가)",
     },
   },
@@ -1128,5 +1142,6 @@ export const koKR: Dictionary = {
     summaryKeyboardLabel: "키보드",
     summaryRouteLabel: "다운로드 경로",
     webRegionInlineLabel: "다운로드 미러",
+    proxyBadge: "프록시",
   },
 };

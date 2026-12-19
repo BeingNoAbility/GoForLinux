@@ -1,18 +1,19 @@
 use std::fs;
 use std::process::Command;
 
-use gfl_schema::{TargetPlanMeta, TargetPlanSecrets};
+use gfl_schema::TargetPlanMeta;
 
 #[cfg(unix)]
 use crate::sys::current_euid;
 use crate::sys::{
-    AgentPaths, command_exists, lookup_passwd_user, proxy_env_pairs, verify_no_symlinks_under,
+    AgentPaths, ProxyPolicy, apply_proxy_policy, command_exists, lookup_passwd_user,
+    verify_no_symlinks_under,
 };
 
 pub(super) fn clone_dotfiles(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> bool {
     let Some(ref repo) = meta.dotfiles_repo else {
         return true;
@@ -50,17 +51,14 @@ pub(super) fn clone_dotfiles(
         return true;
     }
     paths.progress("Cloning read-only ~/dotfiles (hooks & submodules disabled)");
-    // Never leak authenticated proxy credentials (`user:pass@host`) into unprivileged `git` env!
-    let mut envs: Vec<(&str, String)> = proxy_env_pairs(secrets)
-        .into_iter()
-        .filter(|(_, v)| !v.contains('@'))
-        .collect();
-    envs.push(("GIT_TERMINAL_PROMPT", "0".into()));
-    envs.push(("GIT_LFS_SKIP_SMUDGE", "1".into()));
-    envs.push(("GIT_CONFIG_NOSYSTEM", "1".into()));
-    envs.push(("GIT_CONFIG_GLOBAL", "/dev/null".into()));
-    envs.push(("HOME", home.to_string_lossy().into_owned()));
-    envs.push(("USER", meta.username.clone()));
+    let envs = [
+        ("GIT_TERMINAL_PROMPT", "0".to_string()),
+        ("GIT_LFS_SKIP_SMUDGE", "1".to_string()),
+        ("GIT_CONFIG_NOSYSTEM", "1".to_string()),
+        ("GIT_CONFIG_GLOBAL", "/dev/null".to_string()),
+        ("HOME", home.to_string_lossy().into_owned()),
+        ("USER", meta.username.clone()),
+    ];
 
     let dest_s = dest.to_string_lossy().into_owned();
     let git_args = [
@@ -86,6 +84,9 @@ pub(super) fn clone_dotfiles(
     let ok = {
         let mut cmd = Command::new("git");
         cmd.args(git_args);
+        // Never leak authenticated proxy credentials (`user:pass@host`) into unprivileged `git` env,
+        // while still honoring `DirectOnly` fallback and clean unauthenticated proxies.
+        apply_proxy_policy(&mut cmd, policy, false);
         for (k, v) in &envs {
             cmd.env(k, v);
         }

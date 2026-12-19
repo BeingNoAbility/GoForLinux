@@ -23,6 +23,8 @@ import {
 } from "../lib/softwareModel";
 import {
   RESERVED_USERNAMES,
+  isHostOnlyProxyUrl,
+  isValidProxyUrl,
   parseSshAuthorizedKeysInput,
   type WorkbenchSection,
 } from "../lib/validation";
@@ -61,6 +63,7 @@ export const DEFAULT_PROXY: ProxyConfig = {
   http_url: null,
   https_url: null,
   no_proxy: "localhost,127.0.0.1,::1",
+  apply_to_target: false,
 };
 
 export const PREVIEW_UNSET_PASSWORD_SENTINEL =
@@ -777,7 +780,31 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     const nextErrors = { ...prev.backendErrors };
     delete nextErrors["network.proxy"];
     delete nextErrors["network.proxy.no_proxy"];
-    set({ proxy: { ...prev.proxy, ...patch }, backendErrors: nextErrors });
+    delete nextErrors["network.proxy.apply_to_target"];
+
+    const nextProxy: ProxyConfig = { ...prev.proxy, ...patch };
+    if (nextProxy.mode === "none") {
+      nextProxy.apply_to_target = false;
+    } else {
+      const urls = [
+        nextProxy.http_url?.trim() || "",
+        nextProxy.https_url?.trim() || "",
+      ].filter(Boolean);
+      if (urls.some((u) => isValidProxyUrl(u) && isHostOnlyProxyUrl(u))) {
+        nextProxy.apply_to_target = false;
+      }
+    }
+
+    if (
+      (patch.mode !== undefined ||
+        patch.http_url !== undefined ||
+        patch.https_url !== undefined ||
+        patch.no_proxy !== undefined) &&
+      useHardwareStore.getState().speedtestError
+    ) {
+      useHardwareStore.setState({ speedtestError: null });
+    }
+    set({ proxy: nextProxy, backendErrors: nextErrors });
   },
 
   setUseMirrors: (useMirrors) => {
@@ -1243,6 +1270,8 @@ export const useIntentStore = create<IntentState>((set, get) => ({
           http_url: s.proxy.http_url?.trim() || null,
           https_url: s.proxy.https_url?.trim() || null,
           no_proxy: s.proxy.no_proxy.trim() || "localhost,127.0.0.1,::1",
+          apply_to_target:
+            s.proxy.mode === "manual" && Boolean(s.proxy.apply_to_target),
         },
         ...(s.githubMirror?.trim()
           ? {

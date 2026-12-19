@@ -577,10 +577,22 @@ export const zhCN: Dictionary = {
     poolPkg: "系统软件源",
     poolFlathub: "Flathub 应用源",
     poolRpmfusion: "RPM Fusion 驱动源",
-    proxyToggle: "使用手动 HTTP / SOCKS5 代理（局域网共享代理）",
-    proxyHttp: "HTTP 代理地址（例如 http://192.168.1.2:7890）",
+    proxyToggle: "使用手动 HTTP / SOCKS5 代理",
+    proxyHttp: "HTTP 代理地址（例如 http://127.0.0.1:7890）",
     proxyHttps: "HTTPS 代理地址（留空则自动复用上方 HTTP 代理）",
+    proxyApplyToTargetToggle: "同时将该代理写入目标 Linux 系统",
+    proxyHostOnlyNotice:
+      "检测到本机回环地址：仅用于当前电脑加速下载镜像与离线包，不会写入目标 Linux 系统。",
+    proxyLanScopeNotice:
+      "默认仅用于当前电脑下载；勾选上方开关后可同步写入目标 Linux 系统，漫游到其他网络不可达时会自动回退直连。",
+    proxyDefaultScopeHint:
+      "默认仅用于当前电脑下载加速，不会写入新安装的 Linux 系统。",
+    proxyScopeHostOnlyShort: "仅本机下载",
+    proxyScopeBothShort: "本机+目标系统",
+    proxySummaryPrefix: "代理: ",
     noProxy: "不走代理的地址（英文逗号分隔）",
+    noProxyHintHostOnly: "当前仅作用于本机下载。",
+    noProxyHintBoth: "同时作用于本机下载与目标 Linux 系统。",
     validation: {
       displayName: "请输入 1–64 个字符，且不能包含 :、\"、\\、$ 或 `",
       usernameFormat:
@@ -598,6 +610,8 @@ export const zhCN: Dictionary = {
       proxyEmpty: "手动代理模式下请至少填写 HTTP 或 HTTPS/SOCKS5 代理地址",
       proxyInvalidUrl:
         "代理地址格式无效（需为 http/https/socks5://主机:端口）：",
+      proxyApplyTargetHostOnly:
+        "本机回环或链路本地代理地址无法写入目标 Linux 系统，请仅用于当前电脑下载。",
       noProxyInvalid: "仅允许英文逗号分隔的主机列表（不能含空格或引号）",
     },
   },
@@ -1117,5 +1131,6 @@ export const zhCN: Dictionary = {
     summaryKeyboardLabel: "键盘布局",
     summaryRouteLabel: "下载路线",
     webRegionInlineLabel: "下载镜像",
+    proxyBadge: "代理",
   },
 };

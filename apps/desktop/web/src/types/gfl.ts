@@ -213,6 +213,7 @@ export interface ProxyConfig {
   http_url: string | null;
   https_url: string | null;
   no_proxy: string;
+  apply_to_target: boolean;
 }
 
 export interface NetworkConfig {

@@ -346,6 +346,110 @@ pub fn build_github_candidate_urls(original_url: &str, github_mirror: Option<&st
     }
 }
 
+/// Parse a proxy URL with `http`, `https`, `socks5`, or `socks5h` scheme (ASCII case-insensitive)
+/// via WHATWG `url::Url`, normalizing `socks5(h)://` to `http://` for uniform host/port parsing.
+fn parse_proxy_url(u: &str) -> Option<Url> {
+    let trimmed = u.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(
+        scheme_lower.as_str(),
+        "http" | "https" | "socks5" | "socks5h"
+    ) {
+        return None;
+    }
+    let normalized = if matches!(scheme_lower.as_str(), "socks5" | "socks5h") {
+        format!("http://{rest}")
+    } else {
+        format!("{scheme_lower}://{rest}")
+    };
+    Url::parse(&normalized).ok()
+}
+
+fn is_host_only_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback() || ip.octets()[0] == 0 || ip.is_link_local()
+}
+
+/// Positive detector: returns `true` ONLY when `u` parses as a proxy URL whose host resolves to a
+/// host-only / non-target-routable address (loopback `127.0.0.0/8` / `::1`, unspecified `0.0.0.0/8`
+/// / `::`, link-local `169.254.0.0/16` / `fe80::/10`, IPv4-mapped/compatible equivalents,
+/// `localhost`, `*.localhost`, `localhost.localdomain`, `ip6-localhost`, `host.docker.internal`,
+/// `host.containers.internal`).
+///
+/// Empty, incomplete, or unparseable strings return `false` so UI typing never false-positives.
+pub fn is_host_only_proxy_url(u: &str) -> bool {
+    let Some(parsed) = parse_proxy_url(u) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(Host::Ipv4(ip)) => is_host_only_ipv4(ip),
+        Some(Host::Ipv6(ip)) => {
+            if ip.is_loopback() || ip.is_unspecified() {
+                return true;
+            }
+            let segs = ip.segments();
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return true;
+            }
+            if let Some(v4) = ip.to_ipv4_mapped()
+                && is_host_only_ipv4(v4)
+            {
+                return true;
+            }
+            if segs[0..6] == [0; 6] {
+                let v4 = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                if is_host_only_ipv4(v4) {
+                    return true;
+                }
+            }
+            false
+        }
+        Some(Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            matches!(
+                lower.as_str(),
+                "localhost"
+                    | "localhost.localdomain"
+                    | "localhost4"
+                    | "localhost4.localdomain4"
+                    | "localhost6"
+                    | "localhost6.localdomain6"
+                    | "ip6-localhost"
+                    | "ip6-loopback"
+                    | "host.docker.internal"
+                    | "host.containers.internal"
+            ) || lower.ends_with(".localhost")
+                || lower.ends_with(".localhost.localdomain")
+        }
+        None => false,
+    }
+}
+
+/// Fail-closed allowlist for proxy URLs safe to propagate to a target Linux OS: must be a
+/// strictly valid proxy URL AND must NOT point to a host-only loopback/link-local address.
+pub fn is_routable_target_proxy_url(u: &str) -> bool {
+    is_valid_proxy_url(u) && !is_host_only_proxy_url(u)
+}
+
+fn redact_proxy_url_credentials(u: &str) -> String {
+    if let Some((scheme, rest)) = u.split_once("://") {
+        if let Some((_, host)) = rest.rsplit_once('@') {
+            return format!("{scheme}://***:***@{host}");
+        }
+        return u.to_string();
+    }
+    if let Some((_, host)) = u.rsplit_once('@') {
+        format!("***:***@{host}")
+    } else {
+        u.to_string()
+    }
+}
+
 /// Strictly validate a proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
 /// including optional `user:pass@`, valid hostname / IPv4 / `[IPv6]`, and numeric port `1..=65535`.
 pub fn is_valid_proxy_url(u: &str) -> bool {
@@ -367,13 +471,12 @@ pub fn is_valid_proxy_url(u: &str) -> bool {
     if authority.is_empty() || authority.contains('/') {
         return false;
     }
-    // Parse with `url::Url` (normalize socks5/socks5h to http for strict RFC 3986 host/port check).
-    let normalized = if scheme.starts_with("socks5") {
-        format!("http://{rest}")
-    } else {
-        u.to_string()
-    };
-    let Ok(parsed) = Url::parse(&normalized) else {
+    if let Some(at_idx) = authority.find('@')
+        && (at_idx == 0 || authority[at_idx + 1..].contains('@'))
+    {
+        return false;
+    }
+    let Some(parsed) = parse_proxy_url(u) else {
         return false;
     };
     if parsed.query().is_some() || parsed.fragment().is_some() || !matches!(parsed.path(), "" | "/")
@@ -383,11 +486,12 @@ pub fn is_valid_proxy_url(u: &str) -> bool {
     if parsed.port() == Some(0) {
         return false;
     }
-    // Explicit `:0` check in case `url::Url` rejected or normalized port.
+    // Reject empty trailing port (`http://host:`) and explicit `:0` (`url::Url` treats empty port
+    // as absent and normalizes default ports).
     if let Some((_, tail)) = authority.rsplit_once(':')
         && !tail.contains(']')
         && !tail.contains('@')
-        && tail == "0"
+        && (tail.is_empty() || tail == "0")
     {
         return false;
     }
@@ -596,9 +700,20 @@ impl UserIntent {
                 if !is_valid_proxy_url(u) {
                     push(Err(field(
                         "network.proxy",
-                        format!("invalid proxy URL `{u}`"),
+                        format!("invalid proxy URL `{}`", redact_proxy_url_credentials(u)),
                     )));
                 }
+            }
+            if proxy.apply_to_target
+                && [&proxy.http_url, &proxy.https_url]
+                    .into_iter()
+                    .flatten()
+                    .any(|u| is_valid_proxy_url(u) && is_host_only_proxy_url(u))
+            {
+                push(Err(field(
+                    "network.proxy.apply_to_target",
+                    "host loopback or link-local proxy addresses cannot be applied to the target Linux OS",
+                )));
             }
         }
         if has_control_chars(&proxy.no_proxy) || proxy.no_proxy.contains([' ', '"', '\'', '$', '`'])
@@ -949,5 +1064,177 @@ mod tests {
             build_github_candidate_urls(gh_url, Some("http://insecure.example/")),
             vec![gh_url.to_string()]
         );
+    }
+
+    #[test]
+    fn host_only_and_routable_target_proxy_classification_and_secrets_stripping() {
+        for host_only in [
+            "http://127.0.0.1:7890",
+            "http://127.0.0.2:7890",
+            "http://127.1:7890",
+            "http://2130706433:7890",
+            "http://0177.0.0.1:7890",
+            "http://0x7f.1:7890",
+            "http://0.0.0.0:7890",
+            "http://0.1.2.3:7890",
+            "http://0:7890",
+            "http://169.254.169.254:8080",
+            "http://[::1]:7890",
+            "http://[0:0:0:0:0:0:0:1]:7890",
+            "http://[::]:7890",
+            "http://[fe80::1]:8080",
+            "http://[::ffff:127.0.0.1]:7890",
+            "http://[::ffff:127.255.0.1]:7890",
+            "http://[::ffff:0.0.0.0]:7890",
+            "http://[::127.0.0.1]:7890",
+            "socks5://127.1:1080",
+            "socks5h://[::ffff:127.0.0.1]:1080",
+            "http://user:pass@127.0.0.1:7890",
+            "http://localhost:7890",
+            "http://sub.localhost:7890",
+            "http://localhost.:7890",
+            "http://localhost.localdomain:7890",
+            "http://ip6-localhost:7890",
+            "http://host.docker.internal:7890",
+            "http://host.containers.internal:7890",
+            "HTTP://LOCALHOST:7890",
+        ] {
+            assert!(
+                is_host_only_proxy_url(host_only),
+                "expected host-only: {host_only}"
+            );
+            assert!(
+                !is_routable_target_proxy_url(host_only),
+                "host-only must never be routable: {host_only}"
+            );
+        }
+
+        for routable in [
+            "http://192.168.1.2:7890",
+            "socks5h://proxy.corp.lan:1080",
+            "http://[fd00::1]:8080",
+            "http://[::ffff:192.168.1.2]:7890",
+            "http://127.example.com:7890",
+            "http://localhost.example.com:7890",
+        ] {
+            assert!(
+                !is_host_only_proxy_url(routable),
+                "expected non-host-only: {routable}"
+            );
+            assert!(
+                is_routable_target_proxy_url(routable),
+                "expected routable: {routable}"
+            );
+        }
+
+        // Empty / incomplete / malformed URLs return false on BOTH helpers (no false UI alarms, fail-closed allowlist)
+        for incomplete in [
+            "",
+            "http://",
+            "http://not-valid:",
+            "http://192.168.1.2:",
+            "http://[::1]:",
+            "http://@192.168.1.2:7890",
+            "http://alice:p@ss@192.168.1.2:7890",
+            "ftp://127.0.0.1:21",
+        ] {
+            if incomplete != "http://[::1]:" {
+                assert!(
+                    !is_host_only_proxy_url(incomplete),
+                    "incomplete/malformed must not report host-only: {incomplete}"
+                );
+            }
+            assert!(
+                !is_routable_target_proxy_url(incomplete),
+                "malformed/incomplete URL must NEVER be routable: {incomplete}"
+            );
+        }
+
+        // TargetPlanSecrets::strip_host_only_proxies() strips loopback/malformed and clears no_proxy
+        let mut s = crate::plan::TargetPlanSecrets {
+            proxy_http: Some("http://alice:pw@127.0.0.1:7890".into()),
+            proxy_https: Some("http://[::1]:7890".into()),
+            no_proxy: "localhost,127.0.0.1".into(),
+            password_sha512: Some("$6$salt$hash".into()),
+        };
+        assert_eq!(s.strip_host_only_proxies(), 2);
+        assert!(s.proxy_http.is_none());
+        assert!(s.proxy_https.is_none());
+        assert!(s.no_proxy.is_empty());
+        assert!(s.password_sha512.is_some());
+
+        // Mixed: keep routable HTTPS proxy (trimming surrounding whitespace), strip loopback HTTP proxy, keep no_proxy
+        let mut s2 = crate::plan::TargetPlanSecrets {
+            proxy_http: Some("http://127.0.0.1:7890".into()),
+            proxy_https: Some("  http://192.168.1.2:7890  ".into()),
+            no_proxy: "localhost".into(),
+            password_sha512: None,
+        };
+        assert_eq!(s2.strip_host_only_proxies(), 1);
+        assert!(s2.proxy_http.is_none());
+        assert_eq!(s2.proxy_https.as_deref(), Some("http://192.168.1.2:7890"));
+        assert_eq!(s2.no_proxy, "localhost");
+    }
+
+    #[test]
+    fn validate_rejects_apply_to_target_with_host_only_proxy_without_leaking_credentials() {
+        let mut intent: UserIntent =
+            serde_json::from_str(include_str!("../../../tests/fixtures/ubuntu-global.json"))
+                .expect("fixture");
+        intent.network.proxy = crate::intent::ProxyConfig {
+            mode: ProxyMode::Manual,
+            http_url: Some("http://alice:SuperSecretPass@127.0.0.1:7890".into()),
+            https_url: Some("http://alice:SuperSecretPass@127.0.0.1:7890".into()),
+            no_proxy: "localhost,127.0.0.1".into(),
+            apply_to_target: false,
+        };
+        assert!(
+            intent.validate().is_ok(),
+            "host-only proxy with apply_to_target=false must be valid"
+        );
+
+        intent.network.proxy.apply_to_target = true;
+        let errs = intent.validate().unwrap_err();
+        let target_errs: Vec<_> = errs
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ValidationError::Field {
+                        field: "network.proxy.apply_to_target",
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            target_errs.len(),
+            1,
+            "must report exactly one apply_to_target error even when both URLs are loopback"
+        );
+        assert!(
+            !target_errs[0].to_string().contains("SuperSecretPass"),
+            "error message must never echo raw proxy credentials"
+        );
+
+        // Invalid proxy URL with embedded credentials must also redact credentials in error message
+        intent.network.proxy.apply_to_target = false;
+        intent.network.proxy.http_url =
+            Some("http://alice:SuperSecretPass/123@127.0.0.1:99999".into());
+        intent.network.proxy.https_url = None;
+        let bad_errs = intent.validate().unwrap_err();
+        assert!(
+            bad_errs
+                .iter()
+                .all(|e| !e.to_string().contains("SuperSecretPass")),
+            "invalid proxy URL validation error leaked credentials: {bad_errs:?}"
+        );
+
+        // Routable LAN proxy with apply_to_target=true is valid
+        intent.network.proxy.apply_to_target = true;
+        intent.network.proxy.http_url =
+            Some("http://alice:SuperSecretPass@192.168.1.2:7890".into());
+        intent.network.proxy.https_url = None;
+        assert!(intent.validate().is_ok());
     }
 }

@@ -7,6 +7,7 @@ import type {
   SoftwareSelection,
 } from "../types/gfl.ts";
 import {
+  isRoutableTargetProxyUrl,
   isValidDotfilesRepoUrl,
   isValidGithubMirrorUrl,
 } from "./validation.ts";
@@ -50,28 +51,46 @@ function urlContainsCredentials(url: string | null | undefined): boolean {
 
 /**
  * Strip any proxy URL carrying `user:pass@host` credentials before persisting to `localStorage`
- * so zero secrets ever touch disk or browser storage.
+ * so zero secrets ever touch disk or browser storage, and normalize `apply_to_target` safely
+ * (always `false` for legacy entries, `mode !== "manual"`, empty URLs, or host-only proxies).
  */
 export function sanitizeProxyForStorage(proxy: ProxyConfig): ProxyConfig {
-  const cleanHttp = urlContainsCredentials(proxy.http_url)
-    ? null
-    : (proxy.http_url ?? null);
-  const cleanHttps = urlContainsCredentials(proxy.https_url)
-    ? null
-    : (proxy.https_url ?? null);
-  if (proxy.mode === "manual" && !cleanHttp && !cleanHttps) {
+  const rawHttp =
+    typeof proxy.http_url === "string" ? proxy.http_url.trim() : "";
+  const rawHttps =
+    typeof proxy.https_url === "string" ? proxy.https_url.trim() : "";
+  const cleanHttp =
+    rawHttp && !urlContainsCredentials(rawHttp) ? rawHttp : null;
+  const cleanHttps =
+    rawHttps && !urlContainsCredentials(rawHttps) ? rawHttps : null;
+  const noProxy =
+    typeof proxy.no_proxy === "string" && proxy.no_proxy.length > 0
+      ? proxy.no_proxy
+      : "localhost,127.0.0.1,::1";
+  const cleanUrls = [cleanHttp, cleanHttps].filter((u): u is string =>
+    Boolean(u),
+  );
+
+  if (proxy.mode === "manual" && cleanUrls.length === 0) {
     return {
       mode: "none",
       http_url: null,
       https_url: null,
-      no_proxy: proxy.no_proxy || "localhost,127.0.0.1,::1",
+      no_proxy: noProxy,
+      apply_to_target: false,
     };
   }
+  const applyToTarget =
+    proxy.mode === "manual" &&
+    proxy.apply_to_target === true &&
+    cleanUrls.length > 0 &&
+    cleanUrls.every((u) => isRoutableTargetProxyUrl(u));
   return {
     mode: proxy.mode,
     http_url: cleanHttp,
     https_url: cleanHttps,
-    no_proxy: proxy.no_proxy || "localhost,127.0.0.1,::1",
+    no_proxy: noProxy,
+    apply_to_target: applyToTarget,
   };
 }
 

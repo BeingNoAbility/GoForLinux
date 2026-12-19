@@ -6,8 +6,8 @@ use gfl_schema::{ContainerRuntime, TargetPlanMeta, TargetPlanSecrets};
 use super::pkg::{apt_install, apt_install_each, dnf_install_each, dnf_run};
 use super::{TargetOsKind, systemd_env_escape};
 use crate::sys::{
-    AgentPaths, command_exists, ensure_etc_group_entry, group_exists, is_in_chroot, run_logged,
-    write_file_mode,
+    AgentPaths, ProxyPolicy, command_exists, ensure_etc_group_entry, group_exists, is_in_chroot,
+    run_logged, write_file_mode,
 };
 
 pub fn configure_docker_proxy(
@@ -18,13 +18,15 @@ pub fn configure_docker_proxy(
     if meta.container_runtime != ContainerRuntime::Docker {
         return;
     }
-    if secrets.proxy_http.is_none() && secrets.proxy_https.is_none() {
+    let mut clean = secrets.clone();
+    clean.strip_host_only_proxies();
+    if clean.proxy_http.is_none() && clean.proxy_https.is_none() {
         return;
     }
     let mut body = String::from(
         "# Managed by GoForLinux (mode 0600 to protect any proxy credentials).\n[Service]\n",
     );
-    if let Some(ref h) = secrets.proxy_http
+    if let Some(ref h) = clean.proxy_http
         && !h.is_empty()
     {
         let e = systemd_env_escape(h);
@@ -32,7 +34,7 @@ pub fn configure_docker_proxy(
             "Environment=\"HTTP_PROXY={e}\"\nEnvironment=\"http_proxy={e}\"\n"
         ));
     }
-    if let Some(ref hs) = secrets.proxy_https
+    if let Some(ref hs) = clean.proxy_https
         && !hs.is_empty()
     {
         let e = systemd_env_escape(hs);
@@ -40,8 +42,8 @@ pub fn configure_docker_proxy(
             "Environment=\"HTTPS_PROXY={e}\"\nEnvironment=\"https_proxy={e}\"\n"
         ));
     }
-    if !secrets.no_proxy.is_empty() {
-        let e = systemd_env_escape(&secrets.no_proxy);
+    if !clean.no_proxy.is_empty() {
+        let e = systemd_env_escape(&clean.no_proxy);
         body.push_str(&format!(
             "Environment=\"NO_PROXY={e}\"\nEnvironment=\"no_proxy={e}\"\n"
         ));
@@ -130,7 +132,11 @@ pub fn sync_container_access(
     }
 }
 
-pub(super) fn setup_dev_toolchain(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+pub(super) fn setup_dev_toolchain(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
     if paths.is_sandboxed() {
         return true;
     }
@@ -149,10 +155,11 @@ pub(super) fn setup_dev_toolchain(paths: &AgentPaths, meta: &TargetPlanMeta) -> 
                     "python3-venv",
                     "python3-pip",
                 ],
+                policy,
             ) {
                 return false;
             }
-            let _ = apt_install_each(paths, &["ripgrep", "tmux", "fonts-jetbrains-mono"]);
+            let _ = apt_install_each(paths, &["ripgrep", "tmux", "fonts-jetbrains-mono"], policy);
             true
         }
         TargetOsKind::FedoraMutable => {
@@ -170,10 +177,11 @@ pub(super) fn setup_dev_toolchain(paths: &AgentPaths, meta: &TargetPlanMeta) -> 
                     "pkgconf-pkg-config",
                     "python3-pip",
                 ],
+                policy,
             ) {
                 return false;
             }
-            let _ = dnf_install_each(paths, &["ripgrep", "tmux", "jetbrains-mono-fonts"]);
+            let _ = dnf_install_each(paths, &["ripgrep", "tmux", "jetbrains-mono-fonts"], policy);
             true
         }
     }
@@ -183,6 +191,7 @@ pub(super) fn setup_container_runtime(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
     secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> bool {
     if paths.is_sandboxed() {
         sync_container_access(paths, meta, secrets);
@@ -245,19 +254,20 @@ pub(super) fn setup_container_runtime(
             true
         }
         (TargetOsKind::Ubuntu, ContainerRuntime::PodmanRootless) => {
-            if !apt_install(paths, &["podman", "uidmap"]) {
+            if !apt_install(paths, &["podman", "uidmap"], policy) {
                 return false;
             }
-            let _ = apt_install_each(paths, &["slirp4netns", "passt", "podman-compose"]);
+            let _ = apt_install_each(paths, &["slirp4netns", "passt", "podman-compose"], policy);
             true
         }
         (TargetOsKind::Ubuntu, ContainerRuntime::Docker) => {
-            if !apt_install(paths, &["docker.io"]) {
+            if !apt_install(paths, &["docker.io"], policy) {
                 return false;
             }
             let _ = apt_install_each(
                 paths,
                 &["docker-compose-v2", "docker-compose", "docker-buildx"],
+                policy,
             );
             if command_exists("systemctl") {
                 let _ = enable_unit("docker.service");
@@ -265,19 +275,19 @@ pub(super) fn setup_container_runtime(
             true
         }
         (TargetOsKind::FedoraMutable, ContainerRuntime::PodmanRootless) => {
-            if !dnf_run(paths, &["install", "podman", "shadow-utils"]) {
+            if !dnf_run(paths, &["install", "podman", "shadow-utils"], policy) {
                 return false;
             }
-            let _ = dnf_install_each(paths, &["passt", "slirp4netns", "podman-compose"]);
+            let _ = dnf_install_each(paths, &["passt", "slirp4netns", "podman-compose"], policy);
             true
         }
         (TargetOsKind::FedoraMutable, ContainerRuntime::Docker) => {
             // Require `moby-engine` (which provides `dockerd` + `docker.service`); never fall back
             // to daemon-less `docker-cli` and falsely claim Docker setup succeeded.
-            if !dnf_run(paths, &["install", "moby-engine"]) {
+            if !dnf_run(paths, &["install", "moby-engine"], policy) {
                 return false;
             }
-            let _ = dnf_install_each(paths, &["docker-compose"]);
+            let _ = dnf_install_each(paths, &["docker-compose"], policy);
             if command_exists("systemctl") {
                 let _ = enable_unit("docker.service");
             }

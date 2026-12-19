@@ -3,16 +3,16 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
 
-use gfl_schema::{TargetPlanMeta, TargetPlanSecrets};
+use gfl_schema::TargetPlanMeta;
 
 use super::mirrors::ensure_rpmfusion;
 use super::pkg::{apt_install, apt_install_each, dnf_install_each, dnf_run, enable_i386_ubuntu};
 use super::{TargetOsKind, app_launcher_dir};
 use crate::sys::{
-    AgentPaths, SecureBootState, chown_recursive_if_root, command_exists, current_euid,
-    detect_secure_boot, ensure_etc_group_entry, group_exists, has_pci_vendor, is_in_chroot,
-    lookup_passwd_user, resolve_user_desktop_dir, run_logged, verify_no_symlinks_under,
-    write_file_mode, write_user_file,
+    AgentPaths, ProxyPolicy, SecureBootState, chown_recursive_if_root, command_exists,
+    current_euid, detect_secure_boot, ensure_etc_group_entry, group_exists, has_pci_vendor,
+    is_in_chroot, lookup_passwd_user, resolve_online_proxy_policy, resolve_user_desktop_dir,
+    run_logged, run_logged_net, verify_no_symlinks_under, write_file_mode, write_user_file,
 };
 
 pub fn sync_gamemode_group(paths: &AgentPaths, meta: &TargetPlanMeta) {
@@ -178,7 +178,7 @@ pub(super) fn select_ubuntu_signed_nvidia_pkgs(
 pub(super) fn setup_gpu_drivers(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> bool {
     if paths.is_sandboxed() {
         return true;
@@ -201,15 +201,16 @@ pub(super) fn setup_gpu_drivers(
             }
             SecureBootState::Disabled | SecureBootState::LegacyBios => {
                 if !command_exists("ubuntu-drivers")
-                    && !apt_install(paths, &["ubuntu-drivers-common"])
+                    && !apt_install(paths, &["ubuntu-drivers-common"], policy)
                 {
                     return false;
                 }
-                if !run_logged(
+                if !run_logged_net(
                     paths,
                     "ubuntu-drivers",
                     &["install"],
                     &[("DEBIAN_FRONTEND", "noninteractive")],
+                    policy,
                 ) {
                     return false;
                 }
@@ -219,7 +220,7 @@ pub(super) fn setup_gpu_drivers(
             }
             SecureBootState::Enabled => {
                 if !command_exists("ubuntu-drivers")
-                    && !apt_install(paths, &["ubuntu-drivers-common"])
+                    && !apt_install(paths, &["ubuntu-drivers-common"], policy)
                 {
                     return false;
                 }
@@ -240,7 +241,7 @@ pub(super) fn setup_gpu_drivers(
                         "NVIDIA + Secure Boot ON (Ubuntu): installing Canonical pre-signed packages: {}",
                         pkg_refs.join(" ")
                     ));
-                    if !apt_install(paths, &pkg_refs) {
+                    if !apt_install(paths, &pkg_refs, policy) {
                         return false;
                     }
                     let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
@@ -268,12 +269,13 @@ pub(super) fn setup_gpu_drivers(
                 false
             }
             SecureBootState::Disabled | SecureBootState::LegacyBios => {
-                if !ensure_rpmfusion(paths, meta, secrets) {
+                if !ensure_rpmfusion(paths, meta, policy) {
                     return false;
                 }
                 if !dnf_run(
                     paths,
                     &["install", "akmod-nvidia", "xorg-x11-drv-nvidia-cuda"],
+                    policy,
                 ) {
                     return false;
                 }
@@ -335,7 +337,7 @@ Categories=System;Settings;\n";
 pub(super) fn setup_gaming(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> bool {
     if paths.is_sandboxed() {
         sync_gamemode_group(paths, meta);
@@ -347,7 +349,7 @@ pub(super) fn setup_gaming(
             true
         }
         TargetOsKind::Ubuntu => {
-            if !enable_i386_ubuntu(paths) {
+            if !enable_i386_ubuntu(paths, policy) {
                 return false;
             }
             if !apt_install(
@@ -358,10 +360,11 @@ pub(super) fn setup_gaming(
                     "mesa-vulkan-drivers:i386",
                     "libvulkan1:i386",
                 ],
+                policy,
             ) {
                 return false;
             }
-            let _ = apt_install_each(paths, &["mangohud", "steam-devices"]);
+            let _ = apt_install_each(paths, &["mangohud", "steam-devices"], policy);
             sync_gamemode_group(paths, meta);
             true
         }
@@ -376,6 +379,7 @@ pub(super) fn setup_gaming(
                     "vulkan-loader.x86_64",
                     "mesa-vulkan-drivers.x86_64",
                 ],
+                policy,
             );
             if !dnf_run(
                 paths,
@@ -388,11 +392,12 @@ pub(super) fn setup_gaming(
                     "mesa-vulkan-drivers.x86_64",
                     "mesa-vulkan-drivers.i686",
                 ],
+                policy,
             ) {
                 return false;
             }
-            let _ = ensure_rpmfusion(paths, meta, secrets);
-            let _ = dnf_install_each(paths, &["steam-devices"]);
+            let _ = ensure_rpmfusion(paths, meta, policy);
+            let _ = dnf_install_each(paths, &["steam-devices"], policy);
             sync_gamemode_group(paths, meta);
             true
         }
@@ -418,6 +423,7 @@ pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
 
     let meta = paths.load_meta().ok();
     let secrets = paths.load_secrets_optional().unwrap_or_default();
+    let policy = resolve_online_proxy_policy(paths, meta.as_ref(), &secrets);
 
     println!("============================================================");
     println!(" GoForLinux — Fedora NVIDIA + Secure Boot MOK Setup Wizard");
@@ -430,11 +436,12 @@ pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
     );
 
     if let Some(ref m) = meta {
-        let _ = ensure_rpmfusion(paths, m, &secrets);
+        let _ = ensure_rpmfusion(paths, m, &policy);
     }
     if !dnf_run(
         paths,
         &["install", "kmodtool", "akmods", "mokutil", "openssl"],
+        &policy,
     ) {
         return Err("failed to install kmodtool/akmods/mokutil/openssl".into());
     }
@@ -478,6 +485,7 @@ pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
     if !dnf_run(
         paths,
         &["install", "akmod-nvidia", "xorg-x11-drv-nvidia-cuda"],
+        &policy,
     ) {
         return Err("failed to install akmod-nvidia".into());
     }

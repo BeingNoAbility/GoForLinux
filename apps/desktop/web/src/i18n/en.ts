@@ -581,9 +581,21 @@ export const en = {
     poolFlathub: "Flathub",
     poolRpmfusion: "RPM Fusion",
     proxyToggle: "Use manual HTTP / SOCKS5 proxy",
-    proxyHttp: "HTTP Proxy URL (e.g. http://192.168.1.2:7890)",
+    proxyHttp: "HTTP Proxy URL (e.g. http://127.0.0.1:7890)",
     proxyHttps: "HTTPS Proxy URL (optional, defaults to HTTP proxy)",
+    proxyApplyToTargetToggle: "Also write this proxy into the target Linux OS",
+    proxyHostOnlyNotice:
+      "This local loopback proxy is used only on this PC to accelerate image & offline cache downloads and will NOT be written into the target Linux OS.",
+    proxyLanScopeNotice:
+      "Used on this PC for downloads by default. Enable the toggle above to also configure this LAN proxy in the target Linux OS (automatically falls back to direct internet when roaming).",
+    proxyDefaultScopeHint:
+      "By default, manual proxies apply only to downloads on this PC and are not written into the target Linux OS.",
+    proxyScopeHostOnlyShort: "This PC only",
+    proxyScopeBothShort: "This PC + Linux",
+    proxySummaryPrefix: "Proxy: ",
     noProxy: "Bypass proxy for (comma-separated hosts)",
+    noProxyHintHostOnly: "Applies to downloads on this PC only.",
+    noProxyHintBoth: "Applies to both downloads on this PC and the target Linux OS.",
     validation: {
       displayName: "Enter 1–64 characters without :, \", \\, $, or `",
       usernameFormat:
@@ -601,6 +613,8 @@ export const en = {
       proxyEmpty: "Provide at least an HTTP or HTTPS/SOCKS5 proxy URL",
       proxyInvalidUrl:
         "Invalid proxy URL (expected http/https/socks5://host:port): ",
+      proxyApplyTargetHostOnly:
+        "Host loopback or link-local proxy addresses cannot be written to the target Linux OS — keep them for this PC only.",
       noProxyInvalid: "Comma-separated hosts only (no spaces or quotes)",
     },
   },
@@ -1153,6 +1167,7 @@ export const en = {
     summaryKeyboardLabel: "Keyboard",
     summaryRouteLabel: "Download Route",
     webRegionInlineLabel: "Download Mirror",
+    proxyBadge: "Proxy",
   },
 };
 

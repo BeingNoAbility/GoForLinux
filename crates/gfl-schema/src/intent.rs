@@ -175,6 +175,11 @@ pub struct ProxyConfig {
     pub https_url: Option<String>,
     #[serde(default = "default_no_proxy")]
     pub no_proxy: String,
+    /// When `false` (default), the manual proxy is used ONLY on the host PC to download images,
+    /// mirror probes, and offline packages, and is NEVER written into the target Linux OS.
+    /// Host loopback / link-local proxy addresses are forbidden when `apply_to_target` is `true`.
+    #[serde(default)]
+    pub apply_to_target: bool,
 }
 
 impl Default for ProxyConfig {
@@ -184,6 +189,7 @@ impl Default for ProxyConfig {
             http_url: None,
             https_url: None,
             no_proxy: default_no_proxy(),
+            apply_to_target: false,
         }
     }
 }

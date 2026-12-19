@@ -17,7 +17,7 @@ import {
   useIsBusy,
 } from "../../state/wizardStore";
 import type { RegionProfile } from "../../types/gfl";
-import { DownloadNetworkCard } from "./DownloadNetworkCard";
+import { DownloadNetworkCard, formatSafeHost } from "./DownloadNetworkCard";
 import {
   LocalizationInputCard,
   stripImeTechnicalJargon,
@@ -59,6 +59,7 @@ export function EnvironmentBar({ mode, className = "" }: EnvironmentBarProps) {
     localization,
     experience,
     useMirrors,
+    proxy,
     switchRegion,
     jumpToField,
     resetEnvironmentToHostDefaults,
@@ -176,6 +177,15 @@ export function EnvironmentBar({ mode, className = "" }: EnvironmentBarProps) {
     : useMirrors
       ? t.regions[localization.region_profile]
       : t.accountExtras.useMirrorsOffSummary;
+  const activeProxyUrl =
+    proxy.http_url?.trim() || proxy.https_url?.trim() || "";
+  const activeProxyHost =
+    isTauri && proxy.mode === "manual" && activeProxyUrl
+      ? formatSafeHost(activeProxyUrl)
+      : "";
+  const activeProxyScope = proxy.apply_to_target
+    ? t.step2.proxyScopeBothShort
+    : t.step2.proxyScopeHostOnlyShort;
 
   return (
     <>
@@ -221,6 +231,16 @@ export function EnvironmentBar({ mode, className = "" }: EnvironmentBarProps) {
               className="px-2 py-0.5 rounded-md bg-accent-soft border border-accent-border text-accent-fg font-medium"
             >
               {routeShort}
+            </span>
+          )}
+
+          {activeProxyHost && (
+            <span
+              data-testid="env-proxy-badge"
+              title={`${t.envBar.proxyBadge}: ${activeProxyHost} (${activeProxyScope})`}
+              className="px-2 py-0.5 rounded-md bg-surface-well border border-border-subtle text-fg-secondary font-medium text-[11px]"
+            >
+              {t.envBar.proxyBadge}
             </span>
           )}
 

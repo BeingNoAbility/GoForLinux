@@ -42,7 +42,8 @@
       "mode": "none",
       "http_url": null,
       "https_url": null,
-      "no_proxy": "localhost,127.0.0.1,::1"
+      "no_proxy": "localhost,127.0.0.1,::1",
+      "apply_to_target": false
     }
   },
   "mirrors": {
@@ -89,7 +90,7 @@
 | `identity.enable_ssh_server` | 可选本机专属 `openssh-server`（`sshd`）启用开关；当同时配置了 `ssh_authorized_keys` 时，目标机自动写入加固版 `sshd_config.d/50-goforlinux.conf` 禁用密码 SSH 登录与 root 登录 |
 | `localization.timezone` | 支持 `UTC`、`GMT`、`Etc/UTC`、`Etc/GMT±N` 及 2–3 级标准 IANA 时区（如 `America/Los_Angeles`、`America/Argentina/Buenos_Aires`） |
 | `network.wifi` | `Option<WifiConfig>`（`null` 表示不预置 Wi-Fi）；`security` 支持 `open`、`wpa_psk`、`wpa3_sae`；WPA/WPA3 支持 8–63 位 UTF-8 口令或 64 位十六进制裸 PSK |
-| `network.proxy` | `manual` 模式下严格校验 `http://`、`https://`、`socks5://`、`socks5h://` 协议、主机名/IPv6 与端口号 `1..=65535`；仅填 `http_url` 时自动回退复用于 HTTPS 流量；前端 `localStorage` 偏好持久化自动剥离含 `user:pass@` 的认证代理凭据 |
+| `network.proxy` | `manual` 模式下严格校验 `http://`、`https://`、`socks5://`、`socks5h://` 协议、主机名/IPv6 与端口号 `1..=65535`；仅填 `http_url` 时自动回退复用于 HTTPS 流量；`apply_to_target`（默认 `false`）显式区分宿主机下载代理与目标 Linux 代理：宿主机下载始终遵循手动代理（包括 `127.0.0.1`），而目标系统仅在 `apply_to_target = true` 且地址通过 `is_routable_target_proxy_url`（拒绝 `127.0.0.0/8`、`0.0.0.0/8`、`169.254.0.0/16`、`::1`、`::`、`fe80::/10`、IPv4-mapped/compatible 等价地址、`localhost`/`*.localhost`/`localhost.localdomain`/`ip6-localhost`/`host.docker.internal` 等本机地址）时才下发；前端 `localStorage` 持久化自动剥离含 `user:pass@` 的认证凭据并将旧缓存/异常 `apply_to_target` 安全归一为 `false` |
 | `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 自动映射 IBus，Fedora KDE 自动映射 Fcitx 5） |
 | `experience.container_runtime` | `"none"`（默认，序列化省略）\| `"podman_rootless"`（预装 `podman` 并自动配置 `/etc/subuid` 与 `/etc/subgid` 无守护进程普通用户容器）\| `"docker"`（预装 Docker Engine + Compose 并自动将目标用户加入 `docker` 组）；严格三选一枚举，零远程脚本执行面，可安全随 `GflRecipe` 分享 |
 | `experience.dev_toolchain` | `bool`（默认 `false`，为 `false` 时序列化省略以兼容旧客户端）：安装 `git`、C/C++ 编译工具链、`cmake`、`pkg-config`、`python3-venv`、`ripgrep`、`fd`、`jq`、`tmux`、JetBrains Mono 字体，并在 `region_profile == "cn"` 时为用户预置 PyPI 与 Cargo 国内镜像 |

@@ -10,6 +10,7 @@ import {
 import { resolveSoftwareForDistro } from "../src/lib/softwareModel";
 import {
   RESERVED_USERNAMES,
+  isHostOnlyProxyUrl,
   isValidDotfilesRepoUrl,
   isValidGithubMirrorUrl,
   isValidHostname,
@@ -37,6 +38,7 @@ interface CrossStackVectors {
     timezones: { input: string; valid: boolean }[];
     ssh_keys: { input: string; valid: boolean }[];
     proxy_urls: { input: string; valid: boolean }[];
+    host_only_proxy_urls: { input: string; host_only: boolean }[];
     dotfiles_urls: { input: string; valid: boolean }[];
     github_mirror_urls: { input: string; valid: boolean }[];
   };
@@ -91,6 +93,11 @@ describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)
     }
     for (const v of vectors.validation_vectors.proxy_urls) {
       expect(isValidProxyUrl(v.input), `proxy=${v.input}`).toBe(v.valid);
+    }
+    for (const v of vectors.validation_vectors.host_only_proxy_urls) {
+      expect(isHostOnlyProxyUrl(v.input), `host_only_proxy=${v.input}`).toBe(
+        v.host_only,
+      );
     }
     for (const v of vectors.validation_vectors.dotfiles_urls) {
       expect(isValidDotfilesRepoUrl(v.input), `dotfiles=${v.input}`).toBe(v.valid);

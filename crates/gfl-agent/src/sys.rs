@@ -602,8 +602,32 @@ pub fn chown_recursive_if_root(path: &Path, uid: u32, gid: u32) {
     }
 }
 
+/// Compute the exact ancestor chain `[home/c1, home/c1/c2, ..., home/rel]` for a clean
+/// relative path under `home`, rejecting empty paths, `.`, `..`, root dirs, or prefixes.
+pub(crate) fn user_rel_chown_targets(home: &Path, rel: &str) -> Option<Vec<PathBuf>> {
+    let mut targets = Vec::new();
+    let mut cur = home.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                cur.push(seg);
+                targets.push(cur.clone());
+            }
+            _ => return None,
+        }
+    }
+    if targets.is_empty() {
+        None
+    } else {
+        Some(targets)
+    }
+}
+
 /// Write a file into `/etc/skel/<rel>` and `<home>/<rel>` with proper ownership, refusing any
 /// symbolic link along `<home>/<rel>` to prevent root-to-user-home privilege escalation.
+///
+/// Updates ownership in O(depth) via non-recursive `lchown` along the exact path chain
+/// (`user_rel_chown_targets`) instead of recursively traversing `$HOME/.local` or `$HOME/.var`.
 pub fn write_user_file(
     paths: &AgentPaths,
     username: &str,
@@ -611,14 +635,19 @@ pub fn write_user_file(
     content: &str,
 ) -> io::Result<()> {
     let rel = rel_path.trim_start_matches('/');
-    if rel.is_empty() || rel.contains("..") {
+    if user_rel_chown_targets(Path::new("/"), rel).is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unsafe user relative path `{rel_path}`"),
         ));
     }
+    let payload: Vec<u8> = if content.is_empty() {
+        Vec::new()
+    } else {
+        format!("{content}\n").into_bytes()
+    };
     let skel_dst = paths.root_path(&format!("/etc/skel/{rel}"));
-    write_file_mode(&skel_dst, format!("{content}\n").as_bytes(), 0o644)?;
+    write_file_mode(&skel_dst, &payload, 0o644)?;
 
     if let Some((uid, gid, home)) = lookup_passwd_user(&paths.root_prefix, username)
         && fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir())
@@ -628,10 +657,17 @@ pub fn write_user_file(
             paths.log(&format!("blocked unsafe user file write: {e}"));
             return Err(e);
         }
-        write_file_mode(&dst, format!("{content}\n").as_bytes(), 0o644)?;
-        if let Some(top) = rel.split('/').next() {
-            chown_recursive_if_root(&home.join(top), uid, gid);
+        write_file_mode(&dst, &payload, 0o644)?;
+        #[cfg(unix)]
+        if current_euid() == 0
+            && let Some(targets) = user_rel_chown_targets(&home, rel)
+        {
+            for target in targets {
+                let _ = std::os::unix::fs::lchown(&target, Some(uid), Some(gid));
+            }
         }
+        #[cfg(not(unix))]
+        let _ = (uid, gid);
     }
     Ok(())
 }
@@ -712,25 +748,148 @@ fn append_output_to_log(paths: &AgentPaths, program: &str, args: &[&str], out: &
     }
 }
 
-pub fn proxy_env_pairs(secrets: &TargetPlanSecrets) -> Vec<(&'static str, String)> {
-    let mut envs = Vec::new();
-    if let Some(ref http) = secrets.proxy_http
-        && !http.is_empty()
-    {
-        envs.push(("http_proxy", http.clone()));
-        envs.push(("HTTP_PROXY", http.clone()));
+pub const PROXY_ENV_KEYS: &[&str] = &[
+    "http_proxy",
+    "HTTP_PROXY",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyPolicy {
+    /// Inherit the current process environment (preserves manual `sudo -E https_proxy=...`).
+    Inherit,
+    /// Clear conflicting inherited proxy variables and inject sanitized target proxy credentials.
+    Explicit(TargetPlanSecrets),
+    /// Strip all proxy environment variables and force direct connections (used for loopback
+    /// OSTree sideloading, stripped host-only proxies, and automatic roaming direct fallback).
+    DirectOnly,
+}
+
+impl ProxyPolicy {
+    pub fn from_sanitized_secrets(secrets: &TargetPlanSecrets) -> Self {
+        let mut clean = secrets.clone();
+        clean.strip_host_only_proxies();
+        if clean.proxy_http.is_some() || clean.proxy_https.is_some() {
+            Self::Explicit(clean)
+        } else {
+            Self::Inherit
+        }
     }
-    if let Some(ref https) = secrets.proxy_https
-        && !https.is_empty()
-    {
-        envs.push(("https_proxy", https.clone()));
-        envs.push(("HTTPS_PROXY", https.clone()));
+}
+
+pub fn apply_proxy_policy(cmd: &mut Command, policy: &ProxyPolicy, allow_credentials: bool) {
+    match policy {
+        ProxyPolicy::Inherit => {
+            if !allow_credentials {
+                for &k in PROXY_ENV_KEYS {
+                    if std::env::var(k).is_ok_and(|v| v.contains('@')) {
+                        cmd.env_remove(k);
+                    }
+                }
+            }
+        }
+        ProxyPolicy::DirectOnly => {
+            for &k in PROXY_ENV_KEYS {
+                cmd.env_remove(k);
+            }
+        }
+        ProxyPolicy::Explicit(secrets) => {
+            for &k in PROXY_ENV_KEYS {
+                cmd.env_remove(k);
+            }
+            let mut any_set = false;
+            if let Some(ref http) = secrets.proxy_http
+                && !http.is_empty()
+                && (allow_credentials || !http.contains('@'))
+            {
+                cmd.env("http_proxy", http);
+                cmd.env("HTTP_PROXY", http);
+                any_set = true;
+            }
+            if let Some(ref https) = secrets.proxy_https
+                && !https.is_empty()
+                && (allow_credentials || !https.contains('@'))
+            {
+                cmd.env("https_proxy", https);
+                cmd.env("HTTPS_PROXY", https);
+                any_set = true;
+            }
+            if any_set && !secrets.no_proxy.is_empty() {
+                cmd.env("no_proxy", &secrets.no_proxy);
+                cmd.env("NO_PROXY", &secrets.no_proxy);
+            }
+        }
     }
-    if !envs.is_empty() && !secrets.no_proxy.is_empty() {
-        envs.push(("no_proxy", secrets.no_proxy.clone()));
-        envs.push(("NO_PROXY", secrets.no_proxy.clone()));
+}
+
+pub fn has_inherited_proxy_env() -> bool {
+    [
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+/// Run a network-capable external command under `policy`, appending redacted stdout+stderr to
+/// `paths.log_path`.
+pub fn run_logged_net(
+    paths: &AgentPaths,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    policy: &ProxyPolicy,
+) -> bool {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    apply_proxy_policy(&mut cmd, policy, true);
+    for &(k, v) in env {
+        cmd.env(k, v);
     }
-    envs
+    match cmd.output() {
+        Ok(out) => {
+            append_output_to_log(paths, program, args, &out);
+            out.status.success()
+        }
+        Err(e) => {
+            paths.log(&format!("spawn failed: {program} {args:?}: {e}"));
+            false
+        }
+    }
+}
+
+pub fn run_logged_capture_net(
+    paths: &AgentPaths,
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    policy: &ProxyPolicy,
+) -> Option<Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    apply_proxy_policy(&mut cmd, policy, true);
+    for &(k, v) in env {
+        cmd.env(k, v);
+    }
+    match cmd.output() {
+        Ok(out) => {
+            append_output_to_log(paths, program, args, &out);
+            Some(out)
+        }
+        Err(e) => {
+            paths.log(&format!("spawn failed: {program} {args:?}: {e}"));
+            None
+        }
+    }
 }
 
 /// Detect HTML captive-portal login/interception bodies cleanly in pure Rust.
@@ -743,28 +902,35 @@ pub fn is_html_snippet(bytes: &[u8]) -> bool {
         || lower.starts_with("<!doctype\thtml")
 }
 
-/// Probe a URL via `curl` or `wget` with strict timeouts, rejecting HTML captive portals.
-pub fn probe_url(url: &str, secrets: &TargetPlanSecrets) -> bool {
-    let envs = proxy_env_pairs(secrets);
-    let run_probe = |bin: &str, args: &[&str]| -> Option<Vec<u8>> {
+fn first_stderr_line(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    redact_url_credentials(line).chars().take(240).collect()
+}
+
+/// Probe a URL via `curl` or `wget` under `policy`, rejecting HTML captive portals and returning
+/// a credential-redacted diagnostic reason on failure.
+///
+/// Only retries `curl` without `-r 0-255` when the server may have rejected Range requests
+/// (exit code `22`/`33` or empty 2xx stdout), avoiding double stalls against blackhole proxies.
+pub fn probe_url_with_detail(url: &str, policy: &ProxyPolicy) -> Result<(), String> {
+    let run_probe = |bin: &str, args: &[&str]| -> Result<(i32, bool, Vec<u8>, Vec<u8>), String> {
         let mut cmd = Command::new(bin);
         cmd.args(args);
-        for (k, v) in &envs {
-            cmd.env(k, v);
-        }
-        let out = cmd.output().ok()?;
+        apply_proxy_policy(&mut cmd, policy, true);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to spawn {bin}: {e}"))?;
         let code = out.status.code().unwrap_or(1);
-        let ok_status =
-            out.status.success() || ((code == 23 || code == 141) && !out.stdout.is_empty());
-        if ok_status && !out.stdout.is_empty() {
-            Some(out.stdout)
-        } else {
-            None
-        }
+        Ok((code, out.status.success(), out.stdout, out.stderr))
     };
 
     if command_exists("curl") {
-        let sample = run_probe(
+        let first = run_probe(
             "curl",
             &[
                 "-g",
@@ -780,31 +946,58 @@ pub fn probe_url(url: &str, secrets: &TargetPlanSecrets) -> bool {
                 "--",
                 url,
             ],
-        )
-        .or_else(|| {
-            run_probe(
-                "curl",
-                &[
-                    "-g",
-                    "-fsSL",
-                    "--max-redirs",
-                    "5",
-                    "--connect-timeout",
-                    "5",
-                    "--max-time",
-                    "12",
-                    "--",
-                    url,
-                ],
-            )
+        )?;
+        let (code, success, stdout, stderr) = first;
+        let ok_status = success || ((code == 23 || code == 141) && !stdout.is_empty());
+        if ok_status && !stdout.is_empty() {
+            return if is_html_snippet(&stdout[..stdout.len().min(512)]) {
+                Err("HTML captive portal detected".to_string())
+            } else {
+                Ok(())
+            };
+        }
+        let maybe_range_rejected = matches!(code, 22 | 33) || (success && stdout.is_empty());
+        if !maybe_range_rejected {
+            let detail = first_stderr_line(&stderr);
+            return Err(if detail.is_empty() {
+                format!("curl exited {code}")
+            } else {
+                format!("curl exited {code}: {detail}")
+            });
+        }
+        let retry = run_probe(
+            "curl",
+            &[
+                "-g",
+                "-fsSL",
+                "--max-redirs",
+                "5",
+                "--connect-timeout",
+                "5",
+                "--max-time",
+                "12",
+                "--",
+                url,
+            ],
+        )?;
+        let (r_code, r_success, r_stdout, r_stderr) = retry;
+        let r_ok = r_success || ((r_code == 23 || r_code == 141) && !r_stdout.is_empty());
+        if r_ok && !r_stdout.is_empty() {
+            return if is_html_snippet(&r_stdout[..r_stdout.len().min(512)]) {
+                Err("HTML captive portal detected".to_string())
+            } else {
+                Ok(())
+            };
+        }
+        let detail = first_stderr_line(&r_stderr);
+        return Err(if detail.is_empty() {
+            format!("curl exited {r_code}")
+        } else {
+            format!("curl exited {r_code}: {detail}")
         });
-        return match sample {
-            Some(bytes) => !is_html_snippet(&bytes[..bytes.len().min(512)]),
-            None => false,
-        };
     }
     if command_exists("wget") {
-        let sample = run_probe(
+        let (code, success, stdout, stderr) = run_probe(
             "wget",
             &[
                 "-q",
@@ -816,65 +1009,182 @@ pub fn probe_url(url: &str, secrets: &TargetPlanSecrets) -> bool {
                 "--",
                 url,
             ],
-        );
-        return match sample {
-            Some(bytes) => !is_html_snippet(&bytes[..bytes.len().min(512)]),
-            None => false,
-        };
+        )?;
+        let ok_status = success || ((code == 23 || code == 141) && !stdout.is_empty());
+        if ok_status && !stdout.is_empty() {
+            return if is_html_snippet(&stdout[..stdout.len().min(512)]) {
+                Err("HTML captive portal detected".to_string())
+            } else {
+                Ok(())
+            };
+        }
+        let detail = first_stderr_line(&stderr);
+        return Err(if detail.is_empty() {
+            format!("wget exited {code}")
+        } else {
+            format!("wget exited {code}: {detail}")
+        });
     }
-    false
+    Err("neither curl nor wget available".to_string())
 }
 
-/// Check real internet reachability (rejecting captive portals).
-///
-/// **P0 Fix**: Skips `nm-online` when inside an installer chroot (`curtin in-target` / Anaconda `%post`),
-/// because chroot has no running NetworkManager D-Bus socket and `nm-online` would falsely fail!
-pub fn wait_network(
+pub fn probe_url_logged(paths: &AgentPaths, url: &str, policy: &ProxyPolicy) -> bool {
+    match probe_url_with_detail(url, policy) {
+        Ok(()) => true,
+        Err(reason) => {
+            let safe_url = redact_url_credentials(url);
+            let safe_reason = redact_url_credentials(&reason);
+            paths.log(&format!("network probe failed ({safe_url}): {safe_reason}"));
+            false
+        }
+    }
+}
+
+fn collect_network_probe_urls(meta: Option<&TargetPlanMeta>) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut push_unique = |u: String| {
+        if !u.is_empty() && !urls.contains(&u) && urls.len() < 3 {
+            urls.push(u);
+        }
+    };
+    if let Some(m) = meta {
+        if let Some(pkg) = m.pkg_mirrors.first() {
+            let base = pkg.trim_end_matches('/');
+            let probe = match m.family {
+                DistroFamily::Ubuntu => m
+                    .ubuntu_codename
+                    .as_deref()
+                    .map(|c| format!("{base}/dists/{c}/InRelease")),
+                DistroFamily::Fedora if !m.fedora_version.is_empty() => Some(format!(
+                    "{base}/releases/{}/Everything/x86_64/os/repodata/repomd.xml",
+                    m.fedora_version
+                )),
+                DistroFamily::Fedora => None,
+            };
+            if let Some(u) = probe {
+                push_unique(u);
+            }
+        }
+        if let Some(fh) = m.flathub_mirrors.first() {
+            push_unique(format!("{}/summary.idx", fh.trim_end_matches('/')));
+        }
+    }
+    push_unique("https://dl.flathub.org/repo/summary.idx".to_string());
+    urls
+}
+
+fn probe_any_url(paths: &AgentPaths, urls: &[String], policy: &ProxyPolicy) -> bool {
+    urls.iter().any(|u| probe_url_logged(paths, u, policy))
+}
+
+/// Wait for network readiness (`nm-online` first on real live boots, skipped in chroot/sandbox),
+/// strip any host-only proxies fail-closed, probe up to 3 deduplicated endpoints, and
+/// automatically fall back to [`ProxyPolicy::DirectOnly`] when a configured/inherited proxy is
+/// unreachable on a roaming network.
+pub fn wait_and_resolve_network(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
-    timeout_secs: u32,
-) -> bool {
+    raw_secrets: &TargetPlanSecrets,
+    nm_timeout_secs: u32,
+) -> Option<ProxyPolicy> {
     if !paths.is_sandboxed() && !is_in_chroot() && command_exists("nm-online") {
         let ok = Command::new("nm-online")
-            .args(["-q", "-t", &timeout_secs.to_string()])
+            .args(["-q", "-t", &nm_timeout_secs.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            return false;
+            paths.log("nm-online reported network not ready");
+            return None;
         }
+    }
+    let mut sanitized = raw_secrets.clone();
+    let stripped = sanitized.strip_host_only_proxies();
+    if stripped > 0 {
+        paths.log(&format!(
+            "WARNING: stripped {stripped} host-only/invalid proxy entry(s) from plan-secrets.json; using direct connection"
+        ));
     }
     if !command_exists("curl") && !command_exists("wget") {
-        return true;
+        return Some(if stripped > 0 {
+            ProxyPolicy::DirectOnly
+        } else {
+            ProxyPolicy::from_sanitized_secrets(&sanitized)
+        });
     }
-    // Probe primary package repo metadata or Flathub summary.idx.
-    if let Some(m) = meta.pkg_mirrors.first() {
-        let base = m.trim_end_matches('/');
-        let probe = match meta.family {
-            DistroFamily::Ubuntu => meta
-                .ubuntu_codename
-                .as_deref()
-                .map(|c| format!("{base}/dists/{c}/InRelease")),
-            DistroFamily::Fedora => Some(format!(
-                "{base}/releases/{}/Everything/x86_64/os/repodata/repomd.xml",
-                meta.fedora_version
-            )),
-        };
-        if let Some(url) = probe
-            && probe_url(&url, secrets)
-        {
-            return true;
+    let urls = collect_network_probe_urls(Some(meta));
+    if stripped > 0 {
+        return probe_any_url(paths, &urls, &ProxyPolicy::DirectOnly)
+            .then_some(ProxyPolicy::DirectOnly);
+    }
+    let candidate = ProxyPolicy::from_sanitized_secrets(&sanitized);
+    if probe_any_url(paths, &urls, &candidate) {
+        return Some(candidate);
+    }
+    if matches!(candidate, ProxyPolicy::Explicit(_)) || has_inherited_proxy_env() {
+        paths.log("configured or inherited proxy unreachable; probing direct connection fallback");
+        if probe_any_url(paths, &urls, &ProxyPolicy::DirectOnly) {
+            paths.log("direct connection fallback succeeded; bypassing unreachable proxy");
+            return Some(ProxyPolicy::DirectOnly);
         }
     }
-    if let Some(fh) = meta.flathub_mirrors.first() {
-        let url = format!("{}/summary.idx", fh.trim_end_matches('/'));
-        if probe_url(&url, secrets) {
-            return true;
-        }
+    None
+}
+
+fn resolve_proxy_policy_with_urls(
+    paths: &AgentPaths,
+    raw_secrets: &TargetPlanSecrets,
+    urls: &[String],
+) -> ProxyPolicy {
+    let mut sanitized = raw_secrets.clone();
+    let stripped = sanitized.strip_host_only_proxies();
+    if stripped > 0 {
+        paths.log(&format!(
+            "WARNING: stripped {stripped} host-only/invalid proxy entry(s) from plan-secrets.json; forcing direct connection"
+        ));
+        return ProxyPolicy::DirectOnly;
     }
-    false
+    let candidate = ProxyPolicy::from_sanitized_secrets(&sanitized);
+    let needs_fallback_check =
+        matches!(candidate, ProxyPolicy::Explicit(_)) || has_inherited_proxy_env();
+    if !needs_fallback_check {
+        return candidate;
+    }
+    if probe_any_url(paths, urls, &candidate) {
+        return candidate;
+    }
+    paths.log("configured or inherited proxy unreachable; probing direct connection fallback");
+    if probe_any_url(paths, urls, &ProxyPolicy::DirectOnly) {
+        paths.log("direct connection fallback succeeded; bypassing unreachable proxy");
+        return ProxyPolicy::DirectOnly;
+    }
+    candidate
+}
+
+/// Lightweight online proxy resolver for interactive `retry` and `setup-nvidia-mok` (never blocks
+/// 15s on `nm-online`). Immediately forces [`ProxyPolicy::DirectOnly`] if host-only proxies were
+/// stripped, or falls back to [`ProxyPolicy::DirectOnly`] when a configured/inherited proxy is
+/// unreachable while direct internet succeeds.
+pub fn resolve_online_proxy_policy(
+    paths: &AgentPaths,
+    meta: Option<&TargetPlanMeta>,
+    raw_secrets: &TargetPlanSecrets,
+) -> ProxyPolicy {
+    let mut sanitized = raw_secrets.clone();
+    let stripped = sanitized.strip_host_only_proxies();
+    if stripped > 0 {
+        paths.log(&format!(
+            "WARNING: stripped {stripped} host-only/invalid proxy entry(s) from plan-secrets.json; forcing direct connection"
+        ));
+        return ProxyPolicy::DirectOnly;
+    }
+    let candidate = ProxyPolicy::from_sanitized_secrets(&sanitized);
+    if paths.is_sandboxed() || (!command_exists("curl") && !command_exists("wget")) {
+        return candidate;
+    }
+    let urls = collect_network_probe_urls(meta);
+    resolve_proxy_policy_with_urls(paths, raw_secrets, &urls)
 }
 
 /// Download `url` to `dest`, enforcing HTTPS-only transport (blocking HTTP downgrade redirects),
@@ -884,7 +1194,7 @@ pub fn download_verified_file(
     url: &str,
     dest: &Path,
     expected_sha256: Option<&str>,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> bool {
     if !url.starts_with("https://") {
         paths.log(&format!(
@@ -892,11 +1202,9 @@ pub fn download_verified_file(
         ));
         return false;
     }
-    let envs = proxy_env_pairs(secrets);
-    let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let dest_s = dest.to_string_lossy().into_owned();
     let ok = if command_exists("curl") {
-        run_logged(
+        run_logged_net(
             paths,
             "curl",
             &[
@@ -921,10 +1229,11 @@ pub fn download_verified_file(
                 "--",
                 url,
             ],
-            &env_refs,
+            &[],
+            policy,
         )
     } else if command_exists("wget") {
-        run_logged(
+        run_logged_net(
             paths,
             "wget",
             &[
@@ -938,7 +1247,8 @@ pub fn download_verified_file(
                 "--",
                 url,
             ],
-            &env_refs,
+            &[],
+            policy,
         )
     } else {
         paths.log("neither curl nor wget available for download");
@@ -1476,5 +1786,171 @@ mod tests {
         let guard = OfflineCacheGuard::locate_or_mount(&paths)
             .expect("sandbox OfflineCacheGuard must discover /mnt/ventoy/gfl/cache");
         assert_eq!(guard.dir, v_cache);
+    }
+
+    #[test]
+    fn user_rel_chown_targets_builds_exact_ancestor_chain_and_rejects_traversal() {
+        let home = Path::new("/home/gamer");
+        let targets =
+            user_rel_chown_targets(home, ".local/share/bazzite/announcements_seen/32e48a89")
+                .expect("valid relative path");
+        assert_eq!(
+            targets,
+            vec![
+                PathBuf::from("/home/gamer/.local"),
+                PathBuf::from("/home/gamer/.local/share"),
+                PathBuf::from("/home/gamer/.local/share/bazzite"),
+                PathBuf::from("/home/gamer/.local/share/bazzite/announcements_seen"),
+                PathBuf::from("/home/gamer/.local/share/bazzite/announcements_seen/32e48a89"),
+            ]
+        );
+        assert!(user_rel_chown_targets(home, "").is_none());
+        assert!(user_rel_chown_targets(home, "../etc/passwd").is_none());
+        assert!(user_rel_chown_targets(home, "./foo").is_none());
+        assert!(user_rel_chown_targets(home, "/abs/path").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_policy_strips_and_injects_env_and_redacts_probe_failures() {
+        // 1. DirectOnly removes all 8 proxy env vars even when present on the command.
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s|%s|%s' \"$http_proxy\" \"$HTTPS_PROXY\" \"$NO_PROXY\"",
+        ]);
+        cmd.env("http_proxy", "http://127.0.0.1:7890");
+        cmd.env("HTTPS_PROXY", "http://127.0.0.1:7890");
+        cmd.env("NO_PROXY", "localhost");
+        apply_proxy_policy(&mut cmd, &ProxyPolicy::DirectOnly, true);
+        let out = cmd.output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "||");
+
+        // 2. Explicit with allow_credentials=false omits authenticated URLs while clearing inherited vars.
+        let sec_auth = TargetPlanSecrets {
+            proxy_http: Some("http://alice:Secret99@192.168.1.2:7890".into()),
+            proxy_https: Some("http://192.168.1.2:7890".into()),
+            no_proxy: "localhost,127.0.0.1".into(),
+            password_sha512: None,
+        };
+        let mut cmd2 = Command::new("/bin/sh");
+        cmd2.args([
+            "-c",
+            "printf '%s|%s|%s' \"$http_proxy\" \"$HTTPS_PROXY\" \"$no_proxy\"",
+        ]);
+        cmd2.env("http_proxy", "http://stale:9999");
+        apply_proxy_policy(&mut cmd2, &ProxyPolicy::Explicit(sec_auth.clone()), false);
+        let out2 = cmd2.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout),
+            "|http://192.168.1.2:7890|localhost,127.0.0.1"
+        );
+
+        // 3. Explicit with allow_credentials=true injects both URLs.
+        let mut cmd3 = Command::new("/bin/sh");
+        cmd3.args(["-c", "printf '%s|%s' \"$http_proxy\" \"$HTTPS_PROXY\""]);
+        apply_proxy_policy(&mut cmd3, &ProxyPolicy::Explicit(sec_auth), true);
+        let out3 = cmd3.output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out3.stdout),
+            "http://alice:Secret99@192.168.1.2:7890|http://192.168.1.2:7890"
+        );
+
+        // 4. probe_url_with_detail redacts proxy credentials in failure messages.
+        if command_exists("curl") {
+            let dead_proxy = TargetPlanSecrets {
+                proxy_http: Some("http://bob:ProbeSecret42@127.0.0.1:1".into()),
+                proxy_https: Some("http://bob:ProbeSecret42@127.0.0.1:1".into()),
+                no_proxy: String::new(),
+                password_sha512: None,
+            };
+            let err = probe_url_with_detail(
+                "https://127.0.0.1:1/summary.idx",
+                &ProxyPolicy::Explicit(dead_proxy),
+            )
+            .unwrap_err();
+            assert!(
+                !err.contains("ProbeSecret42"),
+                "probe error leaked creds: {err}"
+            );
+            assert!(
+                err.contains("curl exited"),
+                "expected curl exit code: {err}"
+            );
+        }
+
+        // 5. first_stderr_line MUST redact credentials even when URL straddles the 240-char truncation boundary.
+        let long_prefix = "x".repeat(220);
+        let long_stderr =
+            format!("{long_prefix} http://alice:BoundarySecret99@proxy.lan:7890 fail");
+        let redacted = first_stderr_line(long_stderr.as_bytes());
+        assert!(
+            !redacted.contains("BoundarySecret99"),
+            "first_stderr_line leaked creds across truncation boundary: {redacted}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_socket_probe_handles_range_416_captive_portal_and_unreachable_proxy_direct_fallback() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        if !command_exists("curl") {
+            return;
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp: &[u8] = if req.contains("GET /captive") {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 38\r\nConnection: close\r\n\r\n<!DOCTYPE html><html>Captive!</html>\r\n"
+                } else if req.contains("GET /no-range")
+                    && req.to_ascii_lowercase().contains("range:")
+                {
+                    b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 14\r\nConnection: close\r\n\r\nostree-summary"
+                };
+                let _ = stream.write_all(resp);
+            }
+        });
+
+        // 1. Server rejecting `Range:` with 416 succeeds via automatic non-Range retry (2 requests).
+        let no_range_url = format!("http://127.0.0.1:{port}/no-range");
+        assert!(
+            probe_url_with_detail(&no_range_url, &ProxyPolicy::DirectOnly).is_ok(),
+            "expected Range-416 retry to succeed"
+        );
+
+        // 2. HTML captive portal is rejected explicitly (1 request).
+        let captive_url = format!("http://127.0.0.1:{port}/captive");
+        let captive_err =
+            probe_url_with_detail(&captive_url, &ProxyPolicy::DirectOnly).unwrap_err();
+        assert!(
+            captive_err.contains("HTML captive portal"),
+            "unexpected captive portal error: {captive_err}"
+        );
+
+        // 3. Unreachable routable proxy (`proxy.invalid`, RFC 2606 NXDOMAIN) falls back to DirectOnly (1 request).
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(tmp.path().to_path_buf()), None, None);
+        let roaming_secrets = TargetPlanSecrets {
+            proxy_http: Some("http://proxy.invalid:7890".into()),
+            proxy_https: Some("http://proxy.invalid:7890".into()),
+            no_proxy: String::new(),
+            password_sha512: None,
+        };
+        let summary_url = format!("http://127.0.0.1:{port}/summary.idx");
+        let resolved = resolve_proxy_policy_with_urls(&paths, &roaming_secrets, &[summary_url]);
+        assert_eq!(resolved, ProxyPolicy::DirectOnly);
+
+        let _ = server.join();
     }
 }

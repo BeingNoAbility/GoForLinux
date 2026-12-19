@@ -96,6 +96,37 @@ pub struct TargetPlanSecrets {
     pub password_sha512: Option<String>,
 }
 
+impl TargetPlanSecrets {
+    /// Fail-closed defense-in-depth: strip any proxy URL that is not a valid, target-routable
+    /// proxy (such as host loopback `127.0.0.0/8`, `::1`, `localhost`, `0.0.0.0/8`,
+    /// `169.254.0.0/16`, `fe80::/10`, `host.docker.internal`, or malformed URLs).
+    ///
+    /// Returns the number of non-empty proxy URL fields stripped. When both proxy URLs are
+    /// absent or stripped, `no_proxy` is cleared as well.
+    pub fn strip_host_only_proxies(&mut self) -> usize {
+        let mut stripped = 0usize;
+        for slot in [&mut self.proxy_http, &mut self.proxy_https] {
+            if let Some(u) = slot.as_deref() {
+                let trimmed = u.trim();
+                if trimmed.is_empty() {
+                    *slot = None;
+                } else if crate::validation::is_routable_target_proxy_url(trimmed) {
+                    if trimmed.len() != u.len() {
+                        *slot = Some(trimmed.to_string());
+                    }
+                } else {
+                    *slot = None;
+                    stripped += 1;
+                }
+            }
+        }
+        if self.proxy_http.is_none() && self.proxy_https.is_none() {
+            self.no_proxy.clear();
+        }
+        stripped
+    }
+}
+
 fn default_true() -> bool {
     true
 }

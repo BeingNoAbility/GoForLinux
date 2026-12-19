@@ -4,18 +4,61 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use gfl_schema::{TargetPlanMeta, TargetPlanSecrets};
+use gfl_schema::TargetPlanMeta;
 use serde::Deserialize;
 
 use super::apps::setup_flatpak_base;
 use super::ime::effective_flatpak_ids;
 use super::ostree_http::LoopbackOstreeHttpServer;
 use crate::sys::{
-    AgentPaths, command_exists, probe_url, proxy_env_pairs, run_logged, write_file_mode,
+    AgentPaths, ProxyPolicy, command_exists, probe_url_logged, run_logged, run_logged_net,
+    write_file_mode,
 };
 
 pub(super) const FLATHUB_FLATPAKREPO: &str =
     include_str!("../../../gfl-adapter/assets/flathub.flatpakrepo");
+
+const FLATPAK_GAME_LAUNCHERS: &[&str] = &[
+    "com.valvesoftware.Steam",
+    "com.heroicgameslauncher.hgl",
+    "net.lutris.Lutris",
+    "com.usebottles.bottles",
+    "org.prismlauncher.PrismLauncher",
+];
+
+pub(super) fn partition_pending_flatpaks<F>(
+    ids: &[String],
+    mut is_installed: F,
+) -> (Vec<String>, Vec<String>)
+where
+    F: FnMut(&str) -> bool,
+{
+    let mut installed = Vec::new();
+    let mut pending = Vec::new();
+    for id in ids {
+        if is_installed(id) {
+            installed.push(id.clone());
+        } else {
+            pending.push(id.clone());
+        }
+    }
+    (installed, pending)
+}
+
+fn missing_mangohud_refs(meta: &TargetPlanMeta) -> Vec<String> {
+    if !meta.gaming_ready
+        || !FLATPAK_GAME_LAUNCHERS
+            .iter()
+            .any(|launcher| flatpak_installed(launcher))
+    {
+        return Vec::new();
+    }
+    installed_freedesktop_branches()
+        .into_iter()
+        .map(|br| format!("org.freedesktop.Platform.VulkanLayer.MangoHud//{br}"))
+        .filter(|mh_ref| !flatpak_installed(mh_ref))
+        .collect()
+}
 
 pub(super) fn flatpak_installed(app_id: &str) -> bool {
     Command::new("flatpak")
@@ -247,18 +290,13 @@ fn apply_flatpak_gaming_overrides(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
     allow_online_install: bool,
+    policy: &ProxyPolicy,
 ) {
     if !command_exists("flatpak") {
         return;
     }
     let mut has_launcher = false;
-    for launcher in [
-        "com.valvesoftware.Steam",
-        "com.heroicgameslauncher.hgl",
-        "net.lutris.Lutris",
-        "com.usebottles.bottles",
-        "org.prismlauncher.PrismLauncher",
-    ] {
+    for launcher in FLATPAK_GAME_LAUNCHERS {
         if flatpak_installed(launcher) {
             has_launcher = true;
             let _ = run_logged(
@@ -296,7 +334,11 @@ fn apply_flatpak_gaming_overrides(
     }
     if allow_online_install && meta.gaming_ready && has_launcher {
         for br in installed_freedesktop_branches() {
-            let _ = run_logged(
+            let mh_ref = format!("org.freedesktop.Platform.VulkanLayer.MangoHud//{br}");
+            if flatpak_installed(&mh_ref) {
+                continue;
+            }
+            let _ = run_logged_net(
                 paths,
                 "flatpak",
                 &[
@@ -305,9 +347,10 @@ fn apply_flatpak_gaming_overrides(
                     "-y",
                     "--noninteractive",
                     "flathub",
-                    &format!("org.freedesktop.Platform.VulkanLayer.MangoHud//{br}"),
+                    &mh_ref,
                 ],
                 &[],
+                policy,
             );
         }
     }
@@ -322,7 +365,7 @@ struct FlathubRemoteRestoreGuard<'a> {
 
 impl Drop for FlathubRemoteRestoreGuard<'_> {
     fn drop(&mut self) {
-        let _ = run_logged(
+        let _ = run_logged_net(
             self.paths,
             "flatpak",
             &[
@@ -333,6 +376,7 @@ impl Drop for FlathubRemoteRestoreGuard<'_> {
                 "flathub",
             ],
             &[],
+            &ProxyPolicy::DirectOnly,
         );
     }
 }
@@ -365,18 +409,8 @@ pub(super) fn flatpak_offline_sideload(
     };
     let loopback_url = http_server.base_url();
 
-    // Bypass any configured system proxy when talking to 127.0.0.1!
-    let no_proxy_env: &[(&str, &str)] = &[
-        ("HTTP_PROXY", ""),
-        ("HTTPS_PROXY", ""),
-        ("http_proxy", ""),
-        ("https_proxy", ""),
-        ("NO_PROXY", "127.0.0.1,localhost"),
-        ("no_proxy", "127.0.0.1,localhost"),
-    ];
-
     let repo_file = ensure_flathub_flatpakrepo(paths);
-    if !run_logged(
+    if !run_logged_net(
         paths,
         "flatpak",
         &[
@@ -386,25 +420,28 @@ pub(super) fn flatpak_offline_sideload(
             "flathub",
             &repo_file.to_string_lossy(),
         ],
-        no_proxy_env,
+        &[],
+        &ProxyPolicy::DirectOnly,
     ) {
         return false;
     }
-    let _ = run_logged(
+    let _ = run_logged_net(
         paths,
         "flatpak",
         &["remote-modify", "--system", "--enable", "flathub"],
-        no_proxy_env,
+        &[],
+        &ProxyPolicy::DirectOnly,
     );
-    let _ = run_logged(
+    let _ = run_logged_net(
         paths,
         "flatpak",
         &["remote-modify", "--system", "--no-filter", "flathub"],
-        no_proxy_env,
+        &[],
+        &ProxyPolicy::DirectOnly,
     );
 
     let url_arg = format!("--url={loopback_url}");
-    if !run_logged(
+    if !run_logged_net(
         paths,
         "flatpak",
         &[
@@ -414,7 +451,8 @@ pub(super) fn flatpak_offline_sideload(
             &url_arg,
             "flathub",
         ],
-        no_proxy_env,
+        &[],
+        &ProxyPolicy::DirectOnly,
     ) {
         return false;
     }
@@ -454,7 +492,7 @@ pub(super) fn flatpak_offline_sideload(
         paths.progress(&format!(
             "Installing pre-downloaded Flatpak runtime offline: {rt_ref}"
         ));
-        if run_logged(
+        if run_logged_net(
             paths,
             "flatpak",
             &[
@@ -466,7 +504,8 @@ pub(super) fn flatpak_offline_sideload(
                 "flathub",
                 rt_ref,
             ],
-            no_proxy_env,
+            &[],
+            &ProxyPolicy::DirectOnly,
         ) {
             paths.mark_done("offline-cache-used");
         }
@@ -478,7 +517,7 @@ pub(super) fn flatpak_offline_sideload(
             continue;
         }
         paths.progress(&format!("Installing pre-downloaded Flatpak offline: {id}"));
-        if run_logged(
+        if run_logged_net(
             paths,
             "flatpak",
             &[
@@ -490,7 +529,8 @@ pub(super) fn flatpak_offline_sideload(
                 "flathub",
                 install_ref,
             ],
-            no_proxy_env,
+            &[],
+            &ProxyPolicy::DirectOnly,
         ) {
             paths.clear_failure(&format!("flatpak:{id}"));
             paths.mark_done("offline-cache-used");
@@ -503,7 +543,7 @@ pub(super) fn flatpak_offline_sideload(
             if flatpak_installed(&mh_ref) {
                 continue;
             }
-            let _ = run_logged(
+            let _ = run_logged_net(
                 paths,
                 "flatpak",
                 &[
@@ -515,7 +555,8 @@ pub(super) fn flatpak_offline_sideload(
                     "flathub",
                     &mh_ref,
                 ],
-                no_proxy_env,
+                &[],
+                &ProxyPolicy::DirectOnly,
             );
         }
     }
@@ -523,14 +564,14 @@ pub(super) fn flatpak_offline_sideload(
     drop(_restore_guard);
     drop(http_server);
     // Do NOT trigger online MangoHud downloads during the offline sideload stage.
-    apply_flatpak_gaming_overrides(paths, meta, false);
+    apply_flatpak_gaming_overrides(paths, meta, false, &ProxyPolicy::DirectOnly);
     all_flatpaks_installed(paths, meta)
 }
 
 pub(super) fn flatpak_online_stage(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
     deadline: Instant,
 ) {
     let ids = effective_flatpak_ids(paths, meta);
@@ -538,7 +579,7 @@ pub(super) fn flatpak_online_stage(
         return;
     }
     if !command_exists("flatpak") {
-        let _ = setup_flatpak_base(paths, meta);
+        let _ = setup_flatpak_base(paths, meta, policy);
     }
     if !command_exists("flatpak") {
         for id in &ids {
@@ -547,11 +588,23 @@ pub(super) fn flatpak_online_stage(
         return;
     }
 
-    let repo_file = ensure_flathub_flatpakrepo(paths);
-    let envs = proxy_env_pairs(secrets);
-    let env_refs: Vec<(&str, &str)> = envs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let (installed_ids, pending_ids) = partition_pending_flatpaks(&ids, flatpak_installed);
+    for id in &installed_ids {
+        paths.clear_failure(&format!("flatpak:{id}"));
+    }
 
-    if !run_logged(
+    let missing_mangohud = missing_mangohud_refs(meta);
+    if pending_ids.is_empty() && missing_mangohud.is_empty() {
+        paths.log(&format!(
+            "all {} Flatpak target(s) already installed; skipping online Flathub probes",
+            installed_ids.len()
+        ));
+        apply_flatpak_gaming_overrides(paths, meta, false, policy);
+        return;
+    }
+
+    let repo_file = ensure_flathub_flatpakrepo(paths);
+    if !run_logged_net(
         paths,
         "flatpak",
         &[
@@ -561,30 +614,34 @@ pub(super) fn flatpak_online_stage(
             "flathub",
             &repo_file.to_string_lossy(),
         ],
-        &env_refs,
+        &[],
+        policy,
     ) {
-        for id in &ids {
+        for id in &pending_ids {
             paths.record_failure(&format!("flatpak:{id}"));
         }
         return;
     }
-    let _ = run_logged(
+    let _ = run_logged_net(
         paths,
         "flatpak",
         &["remote-modify", "--system", "--enable", "flathub"],
-        &env_refs,
+        &[],
+        policy,
     );
-    let _ = run_logged(
+    let _ = run_logged_net(
         paths,
         "flatpak",
         &["remote-modify", "--system", "--no-filter", "flathub"],
-        &env_refs,
+        &[],
+        policy,
     );
-    let _ = run_logged(
+    let _ = run_logged_net(
         paths,
         "flatpak",
         &["remote-modify", "--system", "--collection-id=", "flathub"],
-        &env_refs,
+        &[],
+        policy,
     );
 
     let mirrors: Vec<String> = if meta.flathub_mirrors.is_empty() {
@@ -595,33 +652,36 @@ pub(super) fn flatpak_online_stage(
 
     let mut active_idx = None;
     for (idx, m) in mirrors.iter().enumerate() {
-        if probe_url(&format!("{}/summary.idx", m.trim_end_matches('/')), secrets)
-            && run_logged(
-                paths,
-                "flatpak",
-                &[
-                    "remote-modify",
-                    "--system",
-                    &format!("--url={m}"),
-                    "flathub",
-                ],
-                &env_refs,
-            )
-        {
+        if probe_url_logged(
+            paths,
+            &format!("{}/summary.idx", m.trim_end_matches('/')),
+            policy,
+        ) && run_logged_net(
+            paths,
+            "flatpak",
+            &[
+                "remote-modify",
+                "--system",
+                &format!("--url={m}"),
+                "flathub",
+            ],
+            &[],
+            policy,
+        ) {
             paths.log(&format!("Flathub mirror selected: {m}"));
             active_idx = Some(idx);
             break;
         }
     }
     let Some(mut cur_idx) = active_idx else {
-        for id in &ids {
+        for id in &pending_ids {
             paths.record_failure(&format!("flatpak:{id}"));
         }
         return;
     };
 
-    let total = ids.len();
-    for (i, id) in ids.iter().enumerate() {
+    let total = pending_ids.len();
+    for (i, id) in pending_ids.iter().enumerate() {
         if flatpak_installed(id) {
             paths.clear_failure(&format!("flatpak:{id}"));
             continue;
@@ -637,10 +697,14 @@ pub(super) fn flatpak_online_stage(
             if step > 0 {
                 cur_idx = (cur_idx + 1) % mirrors.len();
                 let m = &mirrors[cur_idx];
-                if !probe_url(&format!("{}/summary.idx", m.trim_end_matches('/')), secrets) {
+                if !probe_url_logged(
+                    paths,
+                    &format!("{}/summary.idx", m.trim_end_matches('/')),
+                    policy,
+                ) {
                     continue;
                 }
-                let _ = run_logged(
+                let _ = run_logged_net(
                     paths,
                     "flatpak",
                     &[
@@ -649,10 +713,11 @@ pub(super) fn flatpak_online_stage(
                         &format!("--url={m}"),
                         "flathub",
                     ],
-                    &env_refs,
+                    &[],
+                    policy,
                 );
             }
-            if run_logged(
+            if run_logged_net(
                 paths,
                 "flatpak",
                 &[
@@ -663,7 +728,8 @@ pub(super) fn flatpak_online_stage(
                     "flathub",
                     id,
                 ],
-                &env_refs,
+                &[],
+                policy,
             ) {
                 ok = true;
                 break;
@@ -675,5 +741,5 @@ pub(super) fn flatpak_online_stage(
             paths.record_failure(&format!("flatpak:{id}"));
         }
     }
-    apply_flatpak_gaming_overrides(paths, meta, true);
+    apply_flatpak_gaming_overrides(paths, meta, true, policy);
 }

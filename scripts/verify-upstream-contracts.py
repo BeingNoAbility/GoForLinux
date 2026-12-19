@@ -309,9 +309,10 @@ def make_synthetic_intent(distro_id: str) -> dict[str, Any]:
             "wifi": None,
             "proxy": {
                 "mode": "manual",
-                "http_url": "http://alice:top-secret-proxy-pw@127.0.0.1:7890",
-                "https_url": "http://alice:top-secret-proxy-pw@127.0.0.1:7890",
+                "http_url": "http://alice:top-secret-proxy-pw@10.0.0.2:7890",
+                "https_url": "http://alice:top-secret-proxy-pw@10.0.0.2:7890",
                 "no_proxy": "localhost,127.0.0.1",
+                "apply_to_target": True,
             },
         },
         "mirrors": {},
@@ -431,6 +432,16 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                             f"{did}:plan-meta-no-secrets",
                             "top-secret-proxy-pw" not in meta_raw and "$6$" not in meta_raw,
                             "plan-meta.json free of secrets",
+                        )
+                    sec_entry = next((e for e in entries if e["dest"].endswith("plan-secrets.json")), None)
+                    if sec_entry:
+                        sec_obj = json.loads((manifest_p.parent / sec_entry["staged"]).read_text(encoding="utf-8"))
+                        rec.check(
+                            "G-03",
+                            f"{did}:plan-secrets-routable-proxy",
+                            sec_obj.get("proxy_http") == "http://alice:top-secret-proxy-pw@10.0.0.2:7890"
+                            and sec_obj.get("proxy_https") == "http://alice:top-secret-proxy-pw@10.0.0.2:7890",
+                            "plan-secrets.json carries routable target proxy when apply_to_target=true",
                         )
                 else:
                     rec.check("U-03", f"{did}:staged-manifest", False, "missing gfl/payload/manifest.json")
@@ -579,6 +590,96 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                     f.seek(32769)
                     iso_ok = f.read(5) == b"CD001"
             rec.check("G-01", f"{did}:export-vm-iso", iso_ok, f"seed ISO valid ISO9660 ({vm_iso.stat().st_size if vm_iso.is_file() else 0} bytes)")
+
+        # G-07: Negative proxy boundary contracts (`apply_to_target: False` & host loopback `127.0.0.1:7890`)
+        ubuntu_id = next(
+            (d["id"] for d in cat["distros"] if d["adapter"] == "ubuntu-subiquity-v1"),
+            cat["distros"][0]["id"],
+        )
+        host_only_intent = make_synthetic_intent(ubuntu_id)
+        host_only_intent["network"]["proxy"] = {
+            "mode": "manual",
+            "http_url": "http://127.0.0.1:7890",
+            "https_url": "http://127.0.0.1:7890",
+            "no_proxy": "localhost,127.0.0.1",
+            "apply_to_target": False,
+        }
+        ho_intent_p = tmp / "proxy-host-only.json"
+        ho_out_dir = tmp / "gen-proxy-host-only"
+        ho_intent_p.write_text(json.dumps(host_only_intent, indent=2))
+        r_ho = run_cmd([str(gfl_bin), "generate", "--intent", str(ho_intent_p), "--out", str(ho_out_dir)])
+        ho_manifest_p = ho_out_dir / "gfl" / "payload" / "manifest.json"
+        ho_sec_clean = False
+        ho_ud_clean = False
+        if r_ho.returncode == 0 and ho_manifest_p.is_file():
+            ho_entries = json.loads(ho_manifest_p.read_text(encoding="utf-8"))
+            sec_e = next((e for e in ho_entries if e["dest"].endswith("plan-secrets.json")), None)
+            if sec_e:
+                sec_obj = json.loads((ho_manifest_p.parent / sec_e["staged"]).read_text(encoding="utf-8"))
+                ho_sec_clean = (
+                    sec_obj.get("proxy_http") is None
+                    and sec_obj.get("proxy_https") is None
+                    and not sec_obj.get("no_proxy")
+                )
+            ud_p = ho_out_dir / "gfl" / "seed" / "user-data"
+            ud_wipe_p = ho_out_dir / "gfl" / "seed-wipe" / "user-data"
+            if ud_p.is_file() and ud_wipe_p.is_file():
+                ud_txt = ud_p.read_text(encoding="utf-8") + "\n" + ud_wipe_p.read_text(encoding="utf-8")
+                ho_ud_clean = "127.0.0.1:7890" not in ud_txt and "\n  proxy:" not in ud_txt
+        rec.check(
+            "G-07",
+            "proxy-host-only-not-propagated",
+            r_ho.returncode == 0 and ho_sec_clean and ho_ud_clean,
+            f"rc={r_ho.returncode}, plan_secrets_clean={ho_sec_clean}, user_data_clean={ho_ud_clean}",
+        )
+
+        # `apply_to_target: False` with routable LAN proxy also must NOT emit target proxy
+        lan_host_only = make_synthetic_intent(ubuntu_id)
+        lan_host_only["network"]["proxy"] = {
+            "mode": "manual",
+            "http_url": "http://192.168.1.2:7890",
+            "https_url": "http://192.168.1.2:7890",
+            "no_proxy": "localhost,127.0.0.1",
+            "apply_to_target": False,
+        }
+        lho_p = tmp / "proxy-lan-host-only.json"
+        lho_out = tmp / "gen-proxy-lan-host-only"
+        lho_p.write_text(json.dumps(lan_host_only, indent=2))
+        r_lho = run_cmd([str(gfl_bin), "generate", "--intent", str(lho_p), "--out", str(lho_out)])
+        lho_sec_clean = False
+        lho_manifest_p = lho_out / "gfl" / "payload" / "manifest.json"
+        if r_lho.returncode == 0 and lho_manifest_p.is_file():
+            lho_entries = json.loads(lho_manifest_p.read_text(encoding="utf-8"))
+            sec_e = next((e for e in lho_entries if e["dest"].endswith("plan-secrets.json")), None)
+            if sec_e:
+                sec_obj = json.loads((lho_manifest_p.parent / sec_e["staged"]).read_text(encoding="utf-8"))
+                lho_sec_clean = sec_obj.get("proxy_http") is None and sec_obj.get("proxy_https") is None
+        rec.check(
+            "G-07",
+            "proxy-apply-to-target-false-not-propagated",
+            r_lho.returncode == 0 and lho_sec_clean,
+            f"rc={r_lho.returncode}, plan_secrets_clean={lho_sec_clean}",
+        )
+
+        # `apply_to_target: True` + `127.0.0.1:7890` MUST be rejected at validation/generation!
+        bad_loopback = make_synthetic_intent(ubuntu_id)
+        bad_loopback["network"]["proxy"] = {
+            "mode": "manual",
+            "http_url": "http://127.0.0.1:7890",
+            "https_url": None,
+            "no_proxy": "localhost,127.0.0.1",
+            "apply_to_target": True,
+        }
+        bad_p = tmp / "proxy-bad-loopback-target.json"
+        bad_out = tmp / "gen-proxy-bad-loopback"
+        bad_p.write_text(json.dumps(bad_loopback, indent=2))
+        r_bad = run_cmd([str(gfl_bin), "generate", "--intent", str(bad_p), "--out", str(bad_out)])
+        rec.check(
+            "G-07",
+            "proxy-loopback-apply-to-target-rejected",
+            r_bad.returncode != 0,
+            f"rejected with rc={r_bad.returncode}",
+        )
 
 
 def xorriso_extract(iso_path: Path, inner: str, out_path: Path) -> bool:

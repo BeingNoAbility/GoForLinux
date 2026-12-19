@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use gfl_schema::{TargetPlanMeta, TargetPlanSecrets};
+use gfl_schema::TargetPlanMeta;
 
 use super::TargetOsKind;
 use super::mirrors::ensure_rpmfusion;
@@ -12,8 +12,8 @@ use super::pkg::{
     dnf_run, enable_i386_ubuntu, install_offline_rpm, valid_sha256_pin,
 };
 use crate::sys::{
-    AgentPaths, command_exists, download_verified_file, run_logged, verify_package_file,
-    write_file_mode,
+    AgentPaths, ProxyPolicy, command_exists, download_verified_file, run_logged,
+    verify_package_file, write_file_mode,
 };
 
 fn preseed_steam_eula() {
@@ -118,7 +118,7 @@ fn install_official_gpg_repo_app(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
     app_id: &str,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
 ) -> Option<bool> {
     struct VendorRepoSpec {
         key_url: &'static str,
@@ -174,7 +174,7 @@ fn install_official_gpg_repo_app(
         return Some(false);
     };
     let tmp_key = key_dir.join(format!("{app_id}.asc"));
-    if !download_verified_file(paths, spec.key_url, &tmp_key, None, secrets) {
+    if !download_verified_file(paths, spec.key_url, &tmp_key, None, policy) {
         let _ = fs::remove_dir_all(&key_dir);
         paths.log(&format!(
             "failed to fetch official GPG signing key for {app_id} from {}",
@@ -187,7 +187,7 @@ fn install_official_gpg_repo_app(
         TargetOsKind::FedoraAtomic => false,
         TargetOsKind::Ubuntu => {
             if !command_exists("gpg") {
-                let _ = apt_install(paths, &["gpg"]);
+                let _ = apt_install(paths, &["gpg"], policy);
             }
             let keyring_path = paths.root_path(spec.apt_keyring);
             if let Some(parent) = keyring_path.parent() {
@@ -216,7 +216,7 @@ fn install_official_gpg_repo_app(
                     sources.as_bytes(),
                     0o644,
                 );
-                apt_update_ok(paths) && apt_install(paths, &[spec.apt_pkg])
+                apt_update_ok(paths, policy) && apt_install(paths, &[spec.apt_pkg], policy)
             } else {
                 false
             }
@@ -236,7 +236,7 @@ fn install_official_gpg_repo_app(
                 );
                 let _ =
                     write_file_mode(&paths.root_path(spec.dnf_repo_file), repo.as_bytes(), 0o644);
-                dnf_run(paths, &["install", spec.dnf_pkg])
+                dnf_run(paths, &["install", spec.dnf_pkg], policy)
             } else {
                 false
             }
@@ -254,7 +254,7 @@ fn install_official_gpg_repo_app(
 pub(super) fn setup_native_apps(
     paths: &AgentPaths,
     meta: &TargetPlanMeta,
-    secrets: &TargetPlanSecrets,
+    policy: &ProxyPolicy,
     cache_dir: Option<&Path>,
 ) -> bool {
     if paths.is_sandboxed() {
@@ -266,22 +266,22 @@ pub(super) fn setup_native_apps(
         TargetOsKind::Ubuntu => {
             if !meta.apt_packages.is_empty() {
                 if meta.apt_packages.iter().any(|p| p.starts_with("steam")) {
-                    let _ = enable_i386_ubuntu(paths);
+                    let _ = enable_i386_ubuntu(paths, policy);
                     preseed_steam_eula();
                 }
                 let refs: Vec<&str> = meta.apt_packages.iter().map(String::as_str).collect();
-                if !apt_install_each(paths, &refs) {
+                if !apt_install_each(paths, &refs, policy) {
                     ok = false;
                 }
             }
         }
         TargetOsKind::FedoraMutable => {
-            if meta.needs_rpmfusion && !ensure_rpmfusion(paths, meta, secrets) {
+            if meta.needs_rpmfusion && !ensure_rpmfusion(paths, meta, policy) {
                 ok = false;
             }
             if !meta.dnf_packages.is_empty() {
                 let refs: Vec<&str> = meta.dnf_packages.iter().map(String::as_str).collect();
-                if !dnf_install_each(paths, &refs) {
+                if !dnf_install_each(paths, &refs, policy) {
                     ok = false;
                 }
             }
@@ -313,12 +313,12 @@ pub(super) fn setup_native_apps(
                             paths.mark_done("offline-cache-used");
                             installed = match pkg.ext.as_str() {
                                 "deb" => {
-                                    apt_install(paths, &[&dst_s])
+                                    apt_install(paths, &[&dst_s], policy)
                                         || run_logged(paths, "dpkg", &["-i", &dst_s], &[])
                                 }
                                 "rpm" => {
                                     install_offline_rpm(paths, &dst_s)
-                                        || dnf_run(paths, &["install", &dst_s])
+                                        || dnf_run(paths, &["install", &dst_s], policy)
                                 }
                                 _ => false,
                             };
@@ -337,7 +337,7 @@ pub(super) fn setup_native_apps(
             // 2. For Chrome & VS Code, prefer official GPG-signed APT / DNF vendor repos over
             //    unpinned floating `.deb`/`.rpm` URLs.
             if !installed
-                && let Some(repo_ok) = install_official_gpg_repo_app(paths, meta, &pkg.id, secrets)
+                && let Some(repo_ok) = install_official_gpg_repo_app(paths, meta, &pkg.id, policy)
             {
                 installed = repo_ok;
             }
@@ -350,10 +350,10 @@ pub(super) fn setup_native_apps(
                         pkg.id, pkg.url
                     ));
                 }
-                if download_verified_file(paths, &pkg.url, &dst, pkg.sha256.as_deref(), secrets) {
+                if download_verified_file(paths, &pkg.url, &dst, pkg.sha256.as_deref(), policy) {
                     installed = match pkg.ext.as_str() {
-                        "deb" => apt_install(paths, &[&dst_s]),
-                        "rpm" => dnf_run(paths, &["install", &dst_s]),
+                        "deb" => apt_install(paths, &[&dst_s], policy),
+                        "rpm" => dnf_run(paths, &["install", &dst_s], policy),
                         _ => false,
                     };
                 }
@@ -374,24 +374,32 @@ pub(super) fn setup_native_apps(
     ok
 }
 
-pub(super) fn setup_flatpak_base(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+pub(super) fn setup_flatpak_base(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
     if paths.is_sandboxed() {
         return true;
     }
     match TargetOsKind::from_meta(meta) {
         TargetOsKind::FedoraAtomic => command_exists("flatpak"),
         TargetOsKind::Ubuntu => {
-            if !apt_install(paths, &["flatpak"]) {
+            if !apt_install(paths, &["flatpak"], policy) {
                 return false;
             }
-            let _ = apt_install_each(paths, &["gnome-software-plugin-flatpak", "libnotify-bin"]);
+            let _ = apt_install_each(
+                paths,
+                &["gnome-software-plugin-flatpak", "libnotify-bin"],
+                policy,
+            );
             true
         }
         TargetOsKind::FedoraMutable => {
-            if !command_exists("flatpak") && !dnf_run(paths, &["install", "flatpak"]) {
+            if !command_exists("flatpak") && !dnf_run(paths, &["install", "flatpak"], policy) {
                 return false;
             }
-            let _ = dnf_install_each(paths, &["libnotify"]);
+            let _ = dnf_install_each(paths, &["libnotify"], policy);
             true
         }
     }
