@@ -115,6 +115,13 @@ cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 
 深入技术细节可参阅：[系统架构说明](docs/architecture-and-mvp.md)、[数据契约 (`docs/schemas.md`)](docs/schemas.md) 与 [发行版适配器规范 (`docs/distro-adapters.md`)](docs/distro-adapters.md)。
 
+## 赞助支持
+
+GoForLinux 是一款免费开源项目。如果这个工具为你节省了折腾时间或帮你顺利迁移到 Linux，欢迎通过以下渠道支持后续开发与测试维护：
+
+- **爱发电（Afdian）**：[https://afdian.com/a/BeingNoAbility](https://afdian.com/a/BeingNoAbility)
+- **Ko-fi**：[https://ko-fi.com/beingnoability](https://ko-fi.com/beingnoability)
+
 ## 开源许可
 
 [MIT](LICENSE)

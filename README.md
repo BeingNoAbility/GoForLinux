@@ -116,6 +116,13 @@ cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 
 For technical architecture and schema references, see [docs/architecture-and-mvp.md](docs/architecture-and-mvp.md), [docs/schemas.md](docs/schemas.md), and [docs/distro-adapters.md](docs/distro-adapters.md).
 
+## Support the Project
+
+GoForLinux is free and open-source software. If it saved you time or helped you switch to Linux smoothly, consider supporting ongoing development and testing:
+
+- **Ko-fi**: [https://ko-fi.com/beingnoability](https://ko-fi.com/beingnoability)
+- **Afdian (爱发电)**: [https://afdian.com/a/BeingNoAbility](https://afdian.com/a/BeingNoAbility)
+
 ## License
 
 [MIT](LICENSE)
