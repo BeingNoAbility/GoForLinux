@@ -292,6 +292,7 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
     experience.gaming_ready,
     experience.cjk_font_tuning,
     Boolean(experience.dev_toolchain),
+    (experience.container_runtime ?? "none") !== "none",
     Boolean(experience.dotfiles_repo?.trim()),
     experience.ime_preset !== "none",
   ].filter(Boolean).length;
@@ -937,6 +938,18 @@ export function WorkbenchShell({ children }: { children: ReactNode }) {
             >
               <Share2 className="w-3.5 h-3.5" />
             </button>
+            {isTauri && (
+              <button
+                type="button"
+                onClick={() => setToolsModalOpen(true)}
+                disabled={isBusy}
+                title={t.v05.toolsBtn}
+                aria-label={t.v05.toolsBtn}
+                className="gfl-touch-target h-8 w-8 rounded-lg bg-surface-2 hover:bg-surface-hover disabled:opacity-40 border border-border-subtle inline-flex items-center justify-center text-fg-primary transition cursor-pointer"
+              >
+                <Wrench className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setPreviewOpen(true)}

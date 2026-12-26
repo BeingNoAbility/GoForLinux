@@ -362,7 +362,7 @@ export const en = {
   },
   previewExtras: {
     unsetPasswordBanner:
-      "Admin password not entered yet — preview shows a <PASSWORD_NOT_SET_YET> placeholder hash until you set your password in Account & Region.",
+      "Admin password not entered yet — preview shows a <PASSWORD_NOT_SET_YET> placeholder hash until you set your password in Account & Network.",
   },
   recipes: {
     button: "Recipes",

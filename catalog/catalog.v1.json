@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-14T09:00:00Z",
+  "generated_at": "2026-12-26T16:30:00Z",
   "distros": [
     {
       "id": "ubuntu-26.04-lts-desktop",
@@ -37,7 +37,7 @@
       "togo": {
         "filename": "gfl-togo-ubuntu-26.04-amd64.raw.zst",
         "compressed_bytes": 4187593113,
-        "uncompressed_bytes": 15032385536,
+        "uncompressed_bytes": 23622320128,
         "sha256": null,
         "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
         "relative_path": "gfl-togo-ubuntu-26.04-amd64.raw.zst",
@@ -80,7 +80,7 @@
       "togo": {
         "filename": "gfl-togo-fedora-kde-45-x86_64.raw.zst",
         "compressed_bytes": 3543348019,
-        "uncompressed_bytes": 13958643712,
+        "uncompressed_bytes": 23622320128,
         "sha256": null,
         "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
         "relative_path": "gfl-togo-fedora-kde-45-x86_64.raw.zst",
@@ -118,7 +118,7 @@
       "togo": {
         "filename": "gfl-togo-bazzite-kde-45-x86_64.raw.zst",
         "compressed_bytes": 6442450944,
-        "uncompressed_bytes": 19327352832,
+        "uncompressed_bytes": 23622320128,
         "sha256": null,
         "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
         "relative_path": "gfl-togo-bazzite-kde-45-x86_64.raw.zst",
@@ -162,7 +162,7 @@
       "togo": {
         "filename": "gfl-togo-bazzite-nvidia-45-x86_64.raw.zst",
         "compressed_bytes": 6979321856,
-        "uncompressed_bytes": 21474836480,
+        "uncompressed_bytes": 23622320128,
         "sha256": null,
         "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
         "relative_path": "gfl-togo-bazzite-nvidia-45-x86_64.raw.zst",

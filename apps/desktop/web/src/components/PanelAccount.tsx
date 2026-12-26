@@ -77,8 +77,10 @@ export function PanelAccount() {
     useState<WifiSecurity>("wpa_psk");
 
   const effectiveAdvancedOpen = showAdvanced || hasAdvancedError;
+  const trimmedDisplayName = displayName.trim();
   const showNonAsciiUsernameAlert =
-    /[^\x20-\x7e]/.test(displayName.trim()) &&
+    trimmedDisplayName.length > 0 &&
+    !/^linuxuser$/i.test(trimmedDisplayName) &&
     username === "linuxuser" &&
     !usernameTouched;
   const passwordError = visibleFieldError("password");

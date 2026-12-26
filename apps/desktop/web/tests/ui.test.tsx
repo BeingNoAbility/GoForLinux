@@ -251,7 +251,9 @@ describe("GoForLinux UI & A11y Tests (React Testing Library)", () => {
     expect(nav).toHaveTextContent(`2. ${en.workbench.sections.apps}`);
     expect(nav).toHaveTextContent(`3. ${en.workbench.sections.account}`);
     expect(nav).toHaveTextContent(`4. ${en.workbench.sections.flash}`);
-    expect(screen.getByRole("button", { name: en.v05.toolsBtn })).toBeInTheDocument();
+    expect(
+      screen.getAllByRole("button", { name: en.v05.toolsBtn }).length,
+    ).toBeGreaterThanOrEqual(1);
 
     // Verify PanelAccount has blank defaults (no Alex Morgan), hides SHA-512 $6$ badge, and shows Confirm Password
     cleanup();

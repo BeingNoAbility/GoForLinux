@@ -367,7 +367,7 @@ export const jaJP: Dictionary = {
   },
   previewExtras: {
     unsetPasswordBanner:
-      "管理者パスワードが未入力のため、プレビューでは <PASSWORD_NOT_SET_YET> プレースホルダを表示しています。メディア作成前に「アカウントと地域」で設定してください。",
+      "管理者パスワードが未入力のため、プレビューでは <PASSWORD_NOT_SET_YET> プレースホルダを表示しています。メディア作成前に「アカウントとネットワーク」で設定してください。",
   },
   recipes: {
     button: "レシピ共有",

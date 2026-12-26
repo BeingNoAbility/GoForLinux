@@ -367,7 +367,7 @@ export const koKR: Dictionary = {
   },
   previewExtras: {
     unsetPasswordBanner:
-      "관리자 비밀번호가 아직 입력되지 않아 미리보기에 <PASSWORD_NOT_SET_YET> 자리 표시자가 표시됩니다. 제작 전 '계정 및 지역'에서 비밀번호를 설정하세요.",
+      "관리자 비밀번호가 아직 입력되지 않아 미리보기에 <PASSWORD_NOT_SET_YET> 자리 표시자가 표시됩니다. 제작 전 '계정 및 네트워크'에서 비밀번호를 설정하세요.",
   },
   recipes: {
     button: "레시피 공유",

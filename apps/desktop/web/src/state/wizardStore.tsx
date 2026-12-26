@@ -1364,18 +1364,6 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           }));
         }
 
-        const refreshed = useIntentStore.getState();
-        if (refreshed.useMirrors && !useHardwareStore.getState().hasRunSpeedtest()) {
-          void useHardwareStore
-            .getState()
-            .runSpeedtestFor(
-              refreshed.distroId,
-              refreshed.localization.region_profile,
-              refreshed.localization.timezone,
-              refreshed.proxy ?? DEFAULT_PROXY,
-              true,
-            );
-        }
         return hostRes;
       })
       .catch(() => null);
@@ -1434,6 +1422,24 @@ export function WizardProvider({ children }: { children: ReactNode }) {
           void gflApi.ackStartupRecipe().catch(() => {});
         }
         useIntentStore.getState().applyRecipe(startupRecipe, activeCatalog);
+      }
+
+      // Run initial mirror speedtest ONCE after any startup recipe has already selected
+      // its final distroId & region_profile (avoiding duplicate launch speedtests).
+      const refreshed = useIntentStore.getState();
+      if (
+        refreshed.useMirrors &&
+        !useHardwareStore.getState().hasRunSpeedtest()
+      ) {
+        void useHardwareStore
+          .getState()
+          .runSpeedtestFor(
+            refreshed.distroId,
+            refreshed.localization.region_profile,
+            refreshed.localization.timezone,
+            refreshed.proxy ?? DEFAULT_PROXY,
+            true,
+          );
       }
     })();
 
