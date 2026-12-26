@@ -866,6 +866,18 @@ nvidia-driver-570, (kernel modules provided by linux-modules-nvidia-570-generic)
                 "nvidia-driver-570-open".to_string(),
             ])
         );
+        // When the flavor tracking metapackage is available in APT (standard Ubuntu / HWE),
+        // it MUST be included alongside the exact kernel module so future kernel upgrades stay signed.
+        let mut avail_with_meta = avail.clone();
+        avail_with_meta.push("linux-modules-nvidia-570-open-generic".to_string());
+        assert_eq!(
+            select_ubuntu_signed_nvidia_pkgs(list_out, "6.14.0-15-generic", &avail_with_meta),
+            Some(vec![
+                "linux-modules-nvidia-570-open-6.14.0-15-generic".to_string(),
+                "linux-modules-nvidia-570-open-generic".to_string(),
+                "nvidia-driver-570-open".to_string(),
+            ])
+        );
         // No matching signed module for a custom/HWE kernel -> None (do NOT fall back to unsigned DKMS)
         assert_eq!(
             select_ubuntu_signed_nvidia_pkgs(list_out, "6.17.0-1-custom", &avail),

@@ -1454,7 +1454,7 @@ pub fn detect_secure_boot(sys_efi_dir: &Path) -> SecureBootState {
 }
 
 /// Unescape `/proc/mounts` octal escape sequences (e.g. `\040` -> `' '`).
-fn unescape_proc_mount_path(raw: &str) -> String {
+pub(crate) fn unescape_proc_mount_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

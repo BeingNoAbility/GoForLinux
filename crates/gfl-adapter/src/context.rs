@@ -17,6 +17,9 @@ pub const GFL_AGENT_PATH: &str = "/usr/local/bin/gfl-agent";
 pub const PLAN_META_PATH: &str = "/usr/local/lib/goforlinux/plan-meta.json";
 pub const PLAN_SECRETS_PATH: &str = "/usr/local/lib/goforlinux/plan-secrets.json";
 
+/// `true` when a verified static musl `gfl-agent` ELF64 binary was embedded at compile time.
+pub const GFL_AGENT_EMBEDDED: bool = matches!(env!("GFL_AGENT_EMBEDDED").as_bytes(), b"1");
+
 /// Embedded static pure-Rust `x86_64-unknown-linux-musl` `gfl-agent` ELF binary built by `build.rs`.
 pub const GFL_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfl-agent.bin"));
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");

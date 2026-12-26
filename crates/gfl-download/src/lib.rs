@@ -318,9 +318,18 @@ pub async fn resolve_expected_checksum_verified_with_mirror(
             multipart_parts: Vec::new(),
         });
     }
-    let checksum_candidates = build_github_candidate_urls(&iso.checksum_url, github_mirror);
+    // Only route `checksum_url` and `.minisig` through an untrusted third-party GitHub mirror when
+    // cryptographic signature verification is mandatory and at least one trusted public key is
+    // configured. When `require_signature == false` or `trusted_pubkeys` is empty, always fetch
+    // directly from official HTTPS so a rogue mirror cannot forge `SHA256SUMS` or strip `.minisig`.
+    let effective_mirror = if require_signature && !trusted_pubkeys.is_empty() {
+        github_mirror
+    } else {
+        None
+    };
+    let checksum_candidates = build_github_candidate_urls(&iso.checksum_url, effective_mirror);
     let sig_candidates =
-        build_github_candidate_urls(&format!("{}.minisig", iso.checksum_url), github_mirror);
+        build_github_candidate_urls(&format!("{}.minisig", iso.checksum_url), effective_mirror);
     if checksum_candidates.is_empty() {
         return Err(DownloadError::Checksum("empty checksum_url".into()));
     }
@@ -363,25 +372,18 @@ pub async fn resolve_expected_checksum_verified_with_mirror(
                     );
                     Ok(())
                 }
-                Ok(r) => {
+                Ok(r) => Err(DownloadError::Checksum(format!(
+                    "checksum signature `{sig_url}` returned HTTP {}{}",
+                    r.status().as_u16(),
                     if require_signature {
-                        Err(DownloadError::Checksum(format!(
-                            "required checksum signature `{sig_url}` returned HTTP {} (set GFL_TOGO_MINISIGN_KEY in CI to publish `.minisig`)",
-                            r.status().as_u16()
-                        )))
+                        " (set GFL_TOGO_MINISIGN_KEY in CI to publish `.minisig`)"
                     } else {
-                        Ok(())
+                        ""
                     }
-                }
-                Err(e) => {
-                    if require_signature {
-                        Err(DownloadError::Checksum(format!(
-                            "required checksum signature `{sig_url}` unavailable: {e}"
-                        )))
-                    } else {
-                        Ok(())
-                    }
-                }
+                ))),
+                Err(e) => Err(DownloadError::Checksum(format!(
+                    "checksum signature `{sig_url}` unavailable: {e}"
+                ))),
             };
             if let Err(e) = sig_check {
                 errors.push(format!("{checksum_url}: {e}"));
@@ -549,6 +551,21 @@ pub(crate) fn parse_content_range(resp: &reqwest::Response) -> Option<ParsedCont
         t => Some(t.parse::<u64>().ok()?),
     };
     Some(ParsedContentRange { start, end, total })
+}
+
+/// Parse RFC 9110 `Content-Range: bytes */<complete-length>` from an HTTP 416 response.
+pub(crate) fn parse_unsatisfied_content_range_total(resp: &reqwest::Response) -> Option<u64> {
+    let val = resp
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    let rest = val.trim().strip_prefix("bytes ")?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    if range_part.trim() != "*" {
+        return None;
+    }
+    total_part.trim().parse::<u64>().ok()
 }
 
 /// Wait on `fut` with `timeout_dur`, waking every [`CANCEL_POLL_INTERVAL`] to check `cancel_flag`.
@@ -725,10 +742,22 @@ pub async fn download_iso_with_fallback_cancellable(
             }
         }
 
+        // For rolling-checksum assets (`iso.sha256.is_none()`, e.g. Bazzite or monthly To-Go
+        // rebuilds), `iso.size_bytes` in the catalog is only an estimate; enforcing it as a strict
+        // byte-count contract would reject every upstream rebuild whose size changes by 1 byte.
+        let strict_expected_size = if iso.sha256.is_some() {
+            iso.size_bytes
+        } else {
+            0
+        };
         let candidate_urls = build_github_candidate_urls(&raw_url, opts.github_mirror.as_deref());
         let mut switched_to_multipart = false;
         'cand: for url in candidate_urls {
-            for _ in 0..opts.attempts_per_mirror.max(1) {
+            let max_attempts = opts.attempts_per_mirror.max(1);
+            let mut attempt = 0usize;
+            let mut restarted_after_resumed_mismatch = false;
+            while attempt < max_attempts {
+                attempt += 1;
                 if is_cancelled(cancel_flag.as_deref()) {
                     return Err(DownloadError::Cancelled);
                 }
@@ -738,7 +767,7 @@ pub async fn download_iso_with_fallback_cancellable(
                         url: &url,
                         part: &part,
                         base_offset: 0,
-                        expected_size: iso.size_bytes,
+                        expected_size: strict_expected_size,
                         opts,
                         cancel_flag: cancel_flag.as_deref(),
                     },
@@ -748,6 +777,7 @@ pub async fn download_iso_with_fallback_cancellable(
                 .await
                 {
                     Ok((_, streamed_sha)) => {
+                        let resumed_from_existing_part = streamed_sha.is_none();
                         let actual = match streamed_sha {
                             Some(sha) => sha,
                             None => {
@@ -771,6 +801,16 @@ pub async fn download_iso_with_fallback_cancellable(
                             return Ok(dest.to_path_buf());
                         }
                         let _ = tokio::fs::remove_file(&part).await;
+                        if resumed_from_existing_part && !restarted_after_resumed_mismatch {
+                            // A pre-existing `.part` file on disk was corrupted or belonged to an
+                            // older upstream rolling build. Delete it and retry once from byte 0
+                            // against this same mirror so single-mirror pools recover cleanly.
+                            restarted_after_resumed_mismatch = true;
+                            if attempt == max_attempts {
+                                attempt -= 1;
+                            }
+                            continue;
+                        }
                         let reason = format!("checksum mismatch (got {actual})");
                         on_event(DownloadEvent::MirrorFailed {
                             url: url.clone(),
@@ -783,22 +823,19 @@ pub async fn download_iso_with_fallback_cancellable(
                     Err(AttemptError::FatalIo(io_err)) => return Err(DownloadError::Io(io_err)),
                     Err(AttemptError::Retryable(reason)) => {
                         // Check if single-file HTTP 404 is actually a multi-part (<2 GiB/chunk) release artifact.
+                        // Always fetch `iso.checksum_url` directly (without untrusted `github_mirror`)
+                        // because this fallback path does not verify a detached signature.
                         if reason == "HTTP 404" && !iso.checksum_url.is_empty() {
                             if cached_multipart.is_none() {
-                                let c_urls = build_github_candidate_urls(
-                                    &iso.checksum_url,
-                                    opts.github_mirror.as_deref(),
-                                );
                                 let mut parsed_parts = Vec::new();
-                                for cu in c_urls {
-                                    if let Ok(doc) = fetch_checksum_document(client, &cu).await {
-                                        parsed_parts = parse_multipart_checksums(
-                                            &doc,
-                                            &iso.filename,
-                                            &iso.relative_path,
-                                        );
-                                        break;
-                                    }
+                                if let Ok(doc) =
+                                    fetch_checksum_document(client, &iso.checksum_url).await
+                                {
+                                    parsed_parts = parse_multipart_checksums(
+                                        &doc,
+                                        &iso.filename,
+                                        &iso.relative_path,
+                                    );
                                 }
                                 cached_multipart = Some(parsed_parts);
                             }
@@ -1466,9 +1503,9 @@ async fn attempt_at_offset(
             0
         }
         (h, 416) if h > 0 => {
-            if let Some(cr) = parse_content_range(&resp)
-                && cr.total == Some(h)
-            {
+            let total = parse_unsatisfied_content_range_total(&resp)
+                .or_else(|| parse_content_range(&resp).and_then(|cr| cr.total));
+            if total == Some(h) {
                 return Ok((h, None));
             }
             return Err(AttemptError::Restart(
@@ -2664,5 +2701,206 @@ mod tests {
             *part00_ranges.lock().unwrap(),
             vec![None, Some(format!("bytes={partial_len}-"))]
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_checksum_rejects_non_404_minisig_errors_even_when_optional() {
+        use gfl_testkit::{MockServer, Route};
+        use minisign::{KeyAlgorithm, KeyPair};
+
+        let kp = KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap();
+        let pk = kp.pk.to_base64();
+        let hash = "c".repeat(64);
+        let sums = format!("{hash}  rolling.iso\n");
+
+        let srv = MockServer::start([
+            ("/SHA256SUMS", Route::ok(sums)),
+            ("/SHA256SUMS.minisig", Route::status(503)),
+        ])
+        .await;
+        let iso = IsoSpec {
+            filename: "rolling.iso".into(),
+            size_bytes: 0,
+            sha256: None,
+            checksum_url: srv.url("/SHA256SUMS"),
+            relative_path: "rolling.iso".into(),
+        };
+        let err = resolve_expected_checksum_verified_with_mirror(
+            &reqwest::Client::new(),
+            &iso,
+            &[pk.as_str()],
+            false,
+            Some("https://gh-proxy.com/"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("503"),
+            "non-404 .minisig HTTP error must not be silently treated as Ok: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rolling_checksum_iso_succeeds_when_upstream_size_drifts_from_catalog_estimate() {
+        use gfl_testkit::{MockServer, Route};
+
+        // Upstream rebuilt the rolling ISO and its size grew from the catalog estimate (4096 -> 5120).
+        let payload = vec![0x5Au8; 5120];
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let srv = MockServer::start([("/bazzite-stable.iso", Route::ok(payload.clone()))]).await;
+
+        let iso = IsoSpec {
+            filename: "bazzite-stable.iso".into(),
+            size_bytes: 4096, // stale catalog estimate
+            sha256: None,     // rolling checksum
+            checksum_url: String::new(),
+            relative_path: "bazzite-stable.iso".into(),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("bazzite-stable.iso");
+        let out = download_iso_with_fallback(
+            &reqwest::Client::new(),
+            &iso,
+            &[srv.url("")],
+            &dest,
+            &expected_sha,
+            &DownloadOptions::default(),
+            |_| {},
+        )
+        .await
+        .expect("rolling ISO whose size drifted from catalog estimate must succeed");
+        assert_eq!(out, dest);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn http_416_unsatisfied_range_reuses_completed_part_and_corrupt_part_retries_single_mirror()
+     {
+        use std::sync::atomic::AtomicUsize;
+
+        let payload = vec![0x7Cu8; 8192];
+        let expected_sha = hex::encode(Sha256::digest(&payload));
+        let full_get_hits = Arc::new(AtomicUsize::new(0));
+        let range_416_hits = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        let full_hits_srv = full_get_hits.clone();
+        let r416_hits_srv = range_416_hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = payload_srv.clone();
+                let full_hits = full_hits_srv.clone();
+                let r416_hits = r416_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let range_hdr = req.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_string())
+                    });
+                    if let Some(rh) = range_hdr
+                        && let Some(start) = rh
+                            .strip_prefix("bytes=")
+                            .and_then(|s| s.strip_suffix('-'))
+                            .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        if start >= body.len() {
+                            r416_hits.fetch_add(1, Ordering::SeqCst);
+                            let hdr = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            return;
+                        }
+                        let slice = &body[start..];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            start,
+                            body.len() - 1,
+                            body.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                        return;
+                    }
+                    full_hits.fetch_add(1, Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let iso = IsoSpec {
+            filename: "bazzite.iso".into(),
+            size_bytes: 0,
+            sha256: None,
+            checksum_url: String::new(),
+            relative_path: "bazzite.iso".into(),
+        };
+        let opts = DownloadOptions {
+            attempts_per_mirror: 1,
+            ..DownloadOptions::default()
+        };
+        let client = reqwest::Client::new();
+        let base = format!("http://{addr}");
+
+        // Case A: `.part` is already 100% complete on disk -> server responds HTTP 416 with
+        // RFC 9110 `Content-Range: bytes */8192` -> verified and promoted with ZERO full GET!
+        let tmp_ok = tempfile::tempdir().unwrap();
+        let dest_ok = tmp_ok.path().join("bazzite.iso");
+        std::fs::write(tmp_ok.path().join("bazzite.iso.part"), &payload).unwrap();
+        let out_ok = download_iso_with_fallback(
+            &client,
+            &iso,
+            std::slice::from_ref(&base),
+            &dest_ok,
+            &expected_sha,
+            &opts,
+            |_| {},
+        )
+        .await
+        .expect("RFC 9110 HTTP 416 bytes */<total> must preserve completed .part");
+        assert_eq!(out_ok, dest_ok);
+        assert_eq!(std::fs::read(&dest_ok).unwrap(), payload);
+        assert_eq!(range_416_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            full_get_hits.load(Ordering::SeqCst),
+            0,
+            "completed .part should not be wiped and re-downloaded on HTTP 416"
+        );
+
+        // Case B: `.part` on disk has corrupt prefix on a single-mirror pool (`attempts_per_mirror: 1`)
+        // -> resumed download fails SHA-256 -> deletes `.part` and retries ONCE from byte 0 -> succeeds!
+        let tmp_bad = tempfile::tempdir().unwrap();
+        let dest_bad = tmp_bad.path().join("bazzite.iso");
+        std::fs::write(tmp_bad.path().join("bazzite.iso.part"), vec![0xEEu8; 4096]).unwrap();
+        let out_bad = download_iso_with_fallback(
+            &client,
+            &iso,
+            std::slice::from_ref(&base),
+            &dest_bad,
+            &expected_sha,
+            &opts,
+            |_| {},
+        )
+        .await
+        .expect("corrupt resumed .part on single-mirror pool must retry from byte 0 and succeed");
+        server.abort();
+        assert_eq!(out_bad, dest_bad);
+        assert_eq!(std::fs::read(&dest_bad).unwrap(), payload);
+        assert_eq!(full_get_hits.load(Ordering::SeqCst), 1);
     }
 }

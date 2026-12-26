@@ -22,8 +22,21 @@ use gfl_schema::{
 };
 use thiserror::Error;
 
-pub use context::{GFL_AGENT_BIN, GFL_AGENT_PATH, InstalledFile, ProvisionContext};
+pub use context::{
+    GFL_AGENT_BIN, GFL_AGENT_EMBEDDED, GFL_AGENT_PATH, InstalledFile, ProvisionContext,
+};
 pub use togo::generate_togo_seed_files;
+
+/// Fail closed before generating real install media or To-Go seeds if `gfl-adapter` was built
+/// in debug mode without a prebuilt static musl `gfl-agent` binary (`GFL_AGENT_EMBEDDED=0`).
+pub fn require_embedded_gfl_agent() -> Result<(), AdapterError> {
+    if !GFL_AGENT_EMBEDDED || !GFL_AGENT_BIN.starts_with(b"\x7fELF") {
+        return Err(AdapterError::Render(
+            "static musl gfl-agent binary is not embedded (GFL_AGENT_EMBEDDED=0); run `cargo build --locked --profile release-agent --target x86_64-unknown-linux-musl -p gfl-agent` first".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -90,6 +103,7 @@ pub fn generate_payload_with_pinned_hashes(
     catalog: &RemoteCatalog,
     pinned_direct_shas: &BTreeMap<String, String>,
 ) -> Result<GeneratedPayload, AdapterError> {
+    require_embedded_gfl_agent()?;
     intent.validate().map_err(AdapterError::Invalid)?;
     let distro = catalog.distro(&intent.target.distro_id)?;
     adapter_for(&distro.adapter)?.generate_with_pinned_hashes(

@@ -9,7 +9,7 @@ use gfl_schema::{
 use serde_json::{Value, json};
 
 use crate::context::{GFL_AGENT_PATH, InstalledFile, ProvisionContext};
-use crate::fedora::build_ventoy_ubuntu_payload_targz;
+use crate::fedora::build_ventoy_ubuntu_agent_bridge_targz;
 use crate::{AdapterError, DistroAdapter};
 
 pub struct UbuntuSubiquityAdapter;
@@ -166,11 +166,10 @@ pub fn render_user_data_with_mode(
     let mut late: Vec<String> = match mode {
         DeliveryMode::StagedPayload => vec![staged_payload_late_command(&agent_staged)],
         DeliveryMode::EmbeddedForVentoy => {
-            let digest = ctx.config_digest();
             let vt_slug = ctx.ventoy_profile_slug();
             let vt_subdir = format!("gfl/ventoy/{}--{vt_slug}-payload", ctx.distro.id);
             vec![format!(
-                "sh -ec 'GFL_VP=\"${{GFL_VENTOY_PAYLOAD_DIR:-/var/lib/gfl-vp/{digest}}}\"; {GFL_AGENT_PATH} stage-payload --from-dir \"$GFL_VP\" --ventoy-subdir \"{vt_subdir}\" --target \"${{GFL_TARGET_PREFIX:-}}/target\" && install -D -m 0755 {GFL_AGENT_PATH} \"${{GFL_TARGET_PREFIX:-}}/target{GFL_AGENT_PATH}\" && rm -rf /var/lib/gfl-vp'"
+                "sh -ec 'if [ -n \"${{GFL_VENTOY_PAYLOAD_DIR:-}}\" ]; then {GFL_AGENT_PATH} stage-payload --from-dir \"$GFL_VENTOY_PAYLOAD_DIR\" --ventoy-subdir \"{vt_subdir}\" --target \"${{GFL_TARGET_PREFIX:-}}/target\"; else {GFL_AGENT_PATH} stage-payload --ventoy-subdir \"{vt_subdir}\" --target \"${{GFL_TARGET_PREFIX:-}}/target\"; fi && install -D -m 0755 {GFL_AGENT_PATH} \"${{GFL_TARGET_PREFIX:-}}/target{GFL_AGENT_PATH}\"'"
             )]
         }
     };
@@ -378,12 +377,11 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ));
         }
 
-        // Ventoy auto-install plugin bundle: secret-free YAML template(s) + Ventoy injection
-        // archive delivering `/usr/local/bin/gfl-agent` & root-only `var/lib/gfl-vp/<digest>/`
-        // staged config payload + per-profile `gfl/ventoy/<distro>--<slug>-payload/` fallback
-        // for multi-profile Ventoy USB drives.
+        // Ventoy auto-install plugin bundle: secret-free YAML template(s) + strictly secret-free
+        // shared Ventoy injection archive delivering ONLY `/usr/local/bin/gfl-agent` & initramfs
+        // hooks + per-profile `gfl/ventoy/<distro>--<slug>-payload/` carrying isolated config and
+        // secrets so deleting a profile cleanly removes all of its credentials.
         let vt_slug = ctx.ventoy_profile_slug();
-        let vt_digest = ctx.config_digest();
         let safe_vt = format!("gfl/ventoy/{}--{vt_slug}-safe.yaml", distro.id);
         let bridge_vt = format!("gfl/ventoy/{}-agent-bridge.tar.gz", distro.id);
         let vt_payload_dir = format!("gfl/ventoy/{}--{vt_slug}-payload", distro.id);
@@ -397,10 +395,7 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
         let safe_vt_ud = render_user_data_with_mode(&ctx, false, DeliveryMode::EmbeddedForVentoy)?;
         let mut ventoy_files = vec![
             OverlayFile::text(safe_vt.clone(), safe_vt_ud),
-            OverlayFile::binary(
-                bridge_vt.clone(),
-                build_ventoy_ubuntu_payload_targz(&vt_digest, &vt_cfg_manifest, &vt_cfg_staged),
-            ),
+            OverlayFile::binary(bridge_vt.clone(), build_ventoy_ubuntu_agent_bridge_targz()),
             OverlayFile::text(format!("{vt_payload_dir}/manifest.json"), vt_cfg_manifest),
         ];
         for (staged_name, bytes) in vt_cfg_staged {

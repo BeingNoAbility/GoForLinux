@@ -18,6 +18,18 @@ use crate::recipe::{MAX_RECIPE_CURATED_IDS, MAX_RECIPE_FLATPAK_IDS, MAX_RECIPE_P
 /// Maximum number of SSH authorized public keys accepted in [`crate::IdentityConfig`].
 pub const MAX_SSH_AUTHORIZED_KEYS: usize = 16;
 
+/// Maximum length in bytes accepted for `network.proxy.no_proxy`.
+pub const MAX_NO_PROXY_LEN: usize = 1024;
+
+/// Strict allowlist for `network.proxy.no_proxy`: comma-separated hostnames, domain suffixes,
+/// IPv4/IPv6 literals, ports, CIDRs, or `*` wildcards — zero spaces, quotes, or shell metacharacters.
+pub fn is_valid_no_proxy(s: &str) -> bool {
+    s.len() <= MAX_NO_PROXY_LEN
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b',' | b'/' | b'*' | b'-')
+        })
+}
+
 const ALLOWED_SSH_KEY_TYPES: &[&str] = &[
     "ssh-ed25519",
     "ssh-rsa",
@@ -370,18 +382,8 @@ fn is_host_only_ipv4(ip: std::net::Ipv4Addr) -> bool {
     ip.is_loopback() || ip.octets()[0] == 0 || ip.is_link_local()
 }
 
-/// Positive detector: returns `true` ONLY when `u` parses as a proxy URL whose host resolves to a
-/// host-only / non-target-routable address (loopback `127.0.0.0/8` / `::1`, unspecified `0.0.0.0/8`
-/// / `::`, link-local `169.254.0.0/16` / `fe80::/10`, IPv4-mapped/compatible equivalents,
-/// `localhost`, `*.localhost`, `localhost.localdomain`, `ip6-localhost`, `host.docker.internal`,
-/// `host.containers.internal`).
-///
-/// Empty, incomplete, or unparseable strings return `false` so UI typing never false-positives.
-pub fn is_host_only_proxy_url(u: &str) -> bool {
-    let Some(parsed) = parse_proxy_url(u) else {
-        return false;
-    };
-    match parsed.host() {
+fn is_host_only_host(host: Option<Host<&str>>) -> bool {
+    match host {
         Some(Host::Ipv4(ip)) => is_host_only_ipv4(ip),
         Some(Host::Ipv6(ip)) => {
             if ip.is_loopback() || ip.is_unspecified() {
@@ -428,6 +430,29 @@ pub fn is_host_only_proxy_url(u: &str) -> bool {
         }
         None => false,
     }
+}
+
+/// Positive detector: returns `true` ONLY when `u` parses as a proxy URL whose host resolves to a
+/// host-only / non-target-routable address (loopback `127.0.0.0/8` / `::1`, unspecified `0.0.0.0/8`
+/// / `::`, link-local `169.254.0.0/16` / `fe80::/10`, IPv4-mapped/compatible equivalents,
+/// `localhost`, `*.localhost`, `localhost.localdomain`, `ip6-localhost`, `host.docker.internal`,
+/// `host.containers.internal`).
+///
+/// Empty, incomplete, or unparseable strings return `false` so UI typing never false-positives.
+pub fn is_host_only_proxy_url(u: &str) -> bool {
+    let Some(parsed) = parse_proxy_url(u) else {
+        return false;
+    };
+    is_host_only_host(parsed.host())
+}
+
+/// Returns `true` when an `http://` / `https://` URL resolves to a host-only loopback,
+/// unspecified, or link-local address that cannot be routed from the installed target OS.
+pub fn is_host_only_url(u: &str) -> bool {
+    let Ok(parsed) = Url::parse(u.trim()) else {
+        return false;
+    };
+    is_host_only_host(parsed.host())
 }
 
 /// Fail-closed allowlist for proxy URLs safe to propagate to a target Linux OS: must be a
@@ -716,11 +741,10 @@ impl UserIntent {
                 )));
             }
         }
-        if has_control_chars(&proxy.no_proxy) || proxy.no_proxy.contains([' ', '"', '\'', '$', '`'])
-        {
+        if !is_valid_no_proxy(&proxy.no_proxy) {
             push(Err(field(
                 "network.proxy.no_proxy",
-                "comma-separated hosts only",
+                "comma-separated hosts/CIDRs only (<= 1024 chars, `[A-Za-z0-9._:,/*-]`, no spaces or shell metacharacters)",
             )));
         }
         if let Some(gm) = &self.network.github_mirror
@@ -732,17 +756,27 @@ impl UserIntent {
             )));
         }
 
-        // Mirrors: must be plain https/http URLs without credentials or shell metacharacters.
+        // Mirrors: must be routable URLs without credentials, host-only addresses, or shell
+        // metacharacters. `flathub` and `rpmfusion` mirror pools must strictly use `https://`
+        // (matching `RemoteCatalog::validate()`).
         let m = &self.mirrors;
-        for u in m
-            .iso
-            .iter()
-            .chain(&m.pkg)
-            .chain(&m.rpmfusion)
-            .chain(&m.flathub)
-        {
-            if !is_safe_url(u) {
-                push(Err(field("mirrors", format!("invalid mirror URL `{u}`"))));
+        for u in m.iso.iter().chain(&m.pkg) {
+            if !is_safe_url(u) || is_host_only_url(u) {
+                push(Err(field(
+                    "mirrors",
+                    format!("invalid mirror URL `{}`", redact_proxy_url_credentials(u)),
+                )));
+            }
+        }
+        for u in m.rpmfusion.iter().chain(&m.flathub) {
+            if !u.starts_with("https://") || !is_safe_url(u) || is_host_only_url(u) {
+                push(Err(field(
+                    "mirrors",
+                    format!(
+                        "flathub/rpmfusion mirror URL `{}` must be a routable HTTPS URL",
+                        redact_proxy_url_credentials(u)
+                    ),
+                )));
             }
         }
 
@@ -1236,5 +1270,79 @@ mod tests {
             Some("http://alice:SuperSecretPass@192.168.1.2:7890".into());
         intent.network.proxy.https_url = None;
         assert!(intent.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_enforces_https_routable_mirrors_and_strict_no_proxy() {
+        let base: UserIntent =
+            serde_json::from_str(include_str!("../../../tests/fixtures/ubuntu-global.json"))
+                .expect("fixture");
+
+        // 1. Plaintext HTTP for flathub / rpmfusion must be rejected.
+        let mut http_fh = base.clone();
+        http_fh.mirrors.flathub = vec!["http://mirror.example.org/flathub".into()];
+        assert!(http_fh.validate().is_err());
+
+        let mut http_rf = base.clone();
+        http_rf.mirrors.rpmfusion = vec!["http://download1.rpmfusion.org".into()];
+        assert!(http_rf.validate().is_err());
+
+        // 2. Host-only / loopback / cloud-metadata IPs in mirrors.* must be rejected.
+        for bad_mirror in [
+            "https://127.0.0.1/ubuntu",
+            "https://[::1]/ubuntu",
+            "https://169.254.169.254/latest/meta-data",
+            "https://localhost/ubuntu",
+            "http://host.docker.internal/ubuntu",
+        ] {
+            let mut m_iso = base.clone();
+            m_iso.mirrors.iso = vec![bad_mirror.into()];
+            assert!(
+                m_iso.validate().is_err(),
+                "expected loopback/link-local ISO mirror to be rejected: {bad_mirror}"
+            );
+
+            let mut m_fh = base.clone();
+            m_fh.mirrors.flathub = vec![bad_mirror.into()];
+            assert!(
+                m_fh.validate().is_err(),
+                "expected loopback/link-local flathub mirror to be rejected: {bad_mirror}"
+            );
+        }
+
+        // 3. Mirror validation error must redact embedded credentials.
+        let mut cred_mirror = base.clone();
+        cred_mirror.mirrors.flathub =
+            vec!["https://bob:TopSecretMirrorPass@mirror.example.org/flathub".into()];
+        let errs = cred_mirror.validate().unwrap_err();
+        assert!(
+            errs.iter()
+                .all(|e| !e.to_string().contains("TopSecretMirrorPass")),
+            "mirror validation error leaked credentials: {errs:?}"
+        );
+
+        // 4. no_proxy rejects shell metacharacters and > 1024 byte payloads, while allowing CIDRs/IPv6/wildcards.
+        let mut ok_np = base.clone();
+        ok_np.network.proxy.no_proxy =
+            "localhost,127.0.0.1,::1,.corp.lan,*.internal,10.0.0.0/8,proxy-1:8080".into();
+        assert!(ok_np.validate().is_ok());
+
+        for bad_np in [
+            "localhost;rm -rf /",
+            "localhost|cat /etc/shadow",
+            "localhost&id",
+            "localhost>out",
+            "localhost<in",
+            "localhost\\n",
+            "localhost=1",
+            &"a".repeat(MAX_NO_PROXY_LEN + 1),
+        ] {
+            let mut np_intent = base.clone();
+            np_intent.network.proxy.no_proxy = bad_np.into();
+            assert!(
+                np_intent.validate().is_err(),
+                "expected hostile/oversized no_proxy to be rejected: {bad_np}"
+            );
+        }
     }
 }

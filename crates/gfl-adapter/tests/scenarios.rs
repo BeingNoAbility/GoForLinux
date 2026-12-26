@@ -916,24 +916,41 @@ fn ubuntu_ventoy_isolates_secrets_out_of_yaml_and_use_mirrors_false_forces_offic
         "Ubuntu Ventoy YAML must invoke gfl-agent stage-payload"
     );
 
-    // Bridge tar.gz contains root-only 0700/0600 staged payload under var/lib/gfl-vp/<digest>/.
+    // Shared bridge tar.gz must be strictly secret-free (contains ONLY gfl-agent + initramfs hooks,
+    // zero `var/lib/gfl-vp/` or credentials that would outlive a deleted profile).
     let bridge = payload
         .ventoy_files
         .iter()
         .find(|f| f.path.ends_with("-agent-bridge.tar.gz"))
         .unwrap();
     let entries = parse_tar_ustar(&gunzip(&bridge.contents));
-    let (vp_mode, _, _) = entries
-        .get("var/lib/gfl-vp/")
-        .expect("bridge tar.gz must include 0700 var/lib/gfl-vp/");
-    assert_eq!(*vp_mode, 0o700);
-    let secrets_entry = entries
-        .iter()
-        .find(|(k, _)| k.starts_with("var/lib/gfl-vp/") && k.ends_with("plan-secrets.json"))
-        .expect("bridge tar.gz must carry staged plan-secrets.json");
-    assert_eq!(secrets_entry.1.0, 0o600);
     assert!(
-        std::str::from_utf8(&secrets_entry.1.2)
+        entries.contains_key("usr/local/bin/gfl-agent"),
+        "bridge tar.gz must carry usr/local/bin/gfl-agent"
+    );
+    assert!(
+        entries
+            .keys()
+            .all(|k| !k.starts_with("var/lib/gfl-vp/") && !k.ends_with("plan-secrets.json")),
+        "shared bridge tar.gz must not embed per-profile var/lib/gfl-vp/ or secrets"
+    );
+    for (k, (_, _, body)) in &entries {
+        if let Ok(s) = std::str::from_utf8(body) {
+            assert!(
+                !s.contains("ProxySecret999") && !s.contains("SuperSecretWifiPass123!"),
+                "secret leaked into shared bridge tar.gz entry `{k}`"
+            );
+        }
+    }
+
+    // Per-profile staged payload directory carries manifest + isolated plan-secrets.json.
+    let secrets_overlay = payload
+        .ventoy_files
+        .iter()
+        .find(|f| f.path.contains("-payload/") && f.path.ends_with("plan-secrets.json"))
+        .expect("per-profile Ventoy payload dir must carry staged plan-secrets.json");
+    assert!(
+        std::str::from_utf8(&secrets_overlay.contents)
             .unwrap()
             .contains("ProxySecret999")
     );

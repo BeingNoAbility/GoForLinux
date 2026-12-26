@@ -1525,11 +1525,13 @@ pub fn preflight_linux_togo_from_reader<R: Read + Seek>(
         file.read_exact(&mut prefix)?;
         let parsed = validate_base_gpt_prefix_bytes(&prefix, Some(raw_lbas))?;
         if let Some(gflseed_start_lba) = gflseed_start_opt
-            && (file_len > gflseed_start_lba * LBA || parsed.root_last_lba >= gflseed_start_lba)
+            && (file_len > gflseed_start_lba * LBA
+                || parsed.root_last_lba >= gflseed_start_lba
+                || parsed.old_alternate_lba >= gflseed_start_lba)
         {
             return Err(UsbError::Layout(format!(
-                "target USB SSD has insufficient room for base image + GFLSEED + GFLCACHE (root ends at LBA {}, GFLSEED starts at LBA {gflseed_start_lba})",
-                parsed.root_last_lba
+                "target USB SSD has insufficient room for base image + GFLSEED + GFLCACHE (root ends at LBA {}, base image ends at LBA {}, GFLSEED starts at LBA {gflseed_start_lba})",
+                parsed.root_last_lba, parsed.old_alternate_lba
             )));
         }
         let esp_off = parsed.esp_first_lba * LBA;
@@ -1620,11 +1622,12 @@ pub fn preflight_linux_togo_from_reader<R: Read + Seek>(
             if prefix_buf.len() == gpt_prefix_bytes {
                 let parsed = validate_base_gpt_prefix_bytes(&prefix_buf, None)?;
                 if let Some(gflseed_start_lba) = gflseed_start_opt
-                    && parsed.root_last_lba >= gflseed_start_lba
+                    && (parsed.root_last_lba >= gflseed_start_lba
+                        || parsed.old_alternate_lba >= gflseed_start_lba)
                 {
                     return Err(UsbError::Layout(format!(
-                        "target USB SSD has insufficient room after Partition {} (ends at LBA {}, GFLSEED starts at LBA {gflseed_start_lba})",
-                        parsed.base_part_count, parsed.root_last_lba
+                        "target USB SSD has insufficient room after Partition {} (root ends at LBA {}, base image ends at LBA {}, GFLSEED starts at LBA {gflseed_start_lba})",
+                        parsed.base_part_count, parsed.root_last_lba, parsed.old_alternate_lba
                     )));
                 }
                 let esp_off = parsed.esp_first_lba.checked_mul(LBA).ok_or_else(|| {
@@ -2722,5 +2725,53 @@ mod tests {
             .expect("post-first-boot To-Go disk without GFLSEED must still pass");
         assert_eq!(post_rep.partition_count, 2);
         assert!(!post_rep.has_gflseed);
+    }
+
+    #[test]
+    fn togo_preflight_rejects_zst_when_base_alternate_lba_reaches_gflseed_before_wiping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base_raw = build_synthetic_base_raw_image();
+        let zst_bytes = encode_multiframe_zst_with_skippable(&base_raw);
+        let zst_path = tmp.path().join("edge-togo.raw.zst");
+        std::fs::write(&zst_path, &zst_bytes).unwrap();
+
+        let parsed = validate_base_gpt_prefix_bytes(&base_raw[..17_408], None).unwrap();
+        assert!(
+            parsed.root_last_lba < parsed.old_alternate_lba,
+            "synthetic base image must have trailing sectors after root_last_lba"
+        );
+
+        let seeds = vec![
+            OverlayFile::text(
+                "gfl/togo/plan-meta.json",
+                "{\"distro_id\":\"ubuntu-26.04-lts-desktop\"}\n",
+            ),
+            OverlayFile::binary("gfl/togo/gfl-agent", b"\x7fELF_FAKE_AGENT".to_vec()),
+        ];
+        // Choose a target disk size whose `gflseed_start_lba` lands strictly between
+        // `parsed.root_last_lba` and `parsed.old_alternate_lba`!
+        let opts = ToGoWriteOptions {
+            min_target_bytes: 64 * MIB,
+            ..ToGoWriteOptions::default()
+        };
+        let seed_part_bytes = opts.seed_partition_bytes.max(4 * MIB);
+        let raw_bytes = base_raw.len() as u64;
+        // `gflseed_start_lba` is aligned down to 1 MiB from `last_usable - seed_lbas`; picking
+        // `target_bytes = raw_bytes + seed_part_bytes` places `gflseed_start_lba <= old_alternate_lba`
+        // while `root_last_lba < gflseed_start_lba`.
+        let tight_disk_bytes = raw_bytes + seed_part_bytes;
+        let err = preflight_linux_togo_image(
+            &zst_path,
+            &seeds,
+            &opts,
+            Some(tight_disk_bytes),
+            None,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("insufficient room"),
+            "preflight must reject tight target where old_alternate_lba >= gflseed_start_lba: {err}"
+        );
     }
 }

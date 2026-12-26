@@ -410,11 +410,11 @@ pub fn evaluate_macos_disks_from_plists(
 
         let serial = serial_map.get(&bsd).cloned();
         let is_ssd_like = dict_bool(info, "SolidState").or_else(|| {
-            Some(
-                !removable
-                    || bus == StorageBus::Thunderbolt
-                    || crate::model_hints_external_ssd(&model),
-            )
+            if bus == StorageBus::Thunderbolt || crate::model_hints_external_ssd(&model) {
+                Some(true)
+            } else {
+                None
+            }
         });
 
         candidates.push(PhysicalDisk {
@@ -1083,7 +1083,46 @@ mod tests {
         .unwrap();
         let ids: Vec<&str> = with_fixed.iter().map(|d| d.disk_id.as_str()).collect();
         assert_eq!(ids, ["/dev/disk5", "/dev/disk6", "/dev/disk7"]);
+        assert_eq!(with_fixed[0].is_ssd_like, None);
+        assert_eq!(with_fixed[1].is_ssd_like, Some(true));
         assert_eq!(with_fixed[2].bus, StorageBus::Thunderbolt);
+        assert_eq!(with_fixed[2].is_ssd_like, Some(true));
+
+        // External fixed USB HDD lacking `<key>SolidState</key>` must report `is_ssd_like == None`
+        // (never `Some(true)` just because `RemovableMedia` is false).
+        let mut with_hdd_map = per_disk.clone();
+        with_hdd_map.insert(
+            "disk6".into(),
+            r#"<plist version="1.0"><dict>
+                <key>DeviceIdentifier</key><string>disk6</string>
+                <key>WholeDisk</key><true/>
+                <key>Internal</key><false/>
+                <key>VirtualOrPhysical</key><string>Physical</string>
+                <key>BusProtocol</key><string>USB</string>
+                <key>RemovableMedia</key><false/>
+                <key>WritableMedia</key><true/>
+                <key>MediaName</key><string>WD My Passport 2626</string>
+                <key>TotalSize</key><integer>2000000000000</integer>
+            </dict></plist>"#
+                .into(),
+        );
+        let hdd_disks = evaluate_macos_disks_from_plists(
+            SAMPLE_DISKUTIL_LIST_PLIST,
+            SAMPLE_ROOT_INFO_PLIST,
+            None,
+            &with_hdd_map,
+            &serials,
+            true,
+        )
+        .unwrap();
+        let disk6_hdd = hdd_disks
+            .iter()
+            .find(|d| d.disk_id == "/dev/disk6")
+            .unwrap();
+        assert_eq!(
+            disk6_hdd.is_ssd_like, None,
+            "fixed external USB HDD without SolidState plist flag must not bypass To-Go 4K benchmark"
+        );
 
         let mut missing_phys = per_disk.clone();
         missing_phys.remove("disk0");

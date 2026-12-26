@@ -178,21 +178,11 @@ pub fn run_desktop_check(paths: &AgentPaths) {
         if !mok_seen_file.is_file() {
             let _ = fs::create_dir_all(&cache_dir);
             let _ = fs::write(&mok_seen_file, b"");
-            if is_zh {
-                send_desktop_notify(
-                    Some("critical"),
-                    "dialog-information",
-                    "软件与输入法已就绪 · NVIDIA 独显待签名启用",
-                    "主板已开启 Secure Boot：请双击桌面上的「一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)」完成一次蓝屏密钥注册。",
-                );
-            } else {
-                send_desktop_notify(
-                    Some("critical"),
-                    "dialog-information",
-                    "Apps Ready · NVIDIA Driver Needs Secure Boot MOK",
-                    "UEFI Secure Boot is enabled: open 'Setup NVIDIA Driver (Secure Boot Guide)' on your Desktop to enroll your local signing key.",
-                );
-            }
+            let is_ubuntu = meta
+                .as_ref()
+                .is_some_and(|m| m.family == DistroFamily::Ubuntu);
+            let (title, body) = format_nvidia_mok_desktop_notice(is_zh, is_ubuntu);
+            send_desktop_notify(Some("critical"), "dialog-information", title, body);
         }
         return;
     }
@@ -213,6 +203,36 @@ pub fn run_desktop_check(paths: &AgentPaths) {
             "GoForLinux setup is complete!",
             "All drivers, input methods, and selected apps are ready. Run 'gfl-doctor' anytime for a health check.",
         );
+    }
+}
+
+fn format_nvidia_mok_desktop_notice(is_zh: bool, is_ubuntu: bool) -> (&'static str, &'static str) {
+    match (is_zh, is_ubuntu) {
+        (true, true) => (
+            "软件与输入法已就绪 · NVIDIA 独显待签名启用",
+            "主板已开启 Secure Boot：请双击桌面上的「一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)」或在终端运行 gfl-setup-nvidia-mok（底层调用 ubuntu-drivers install）完成一次蓝屏密钥注册。",
+        ),
+        (true, false) => (
+            "软件与输入法已就绪 · NVIDIA 独显待签名启用",
+            "主板已开启 Secure Boot：请双击桌面上的「一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)」或在终端运行 gfl-setup-nvidia-mok 完成一次蓝屏密钥注册。",
+        ),
+        (false, true) => (
+            "Apps Ready · NVIDIA Driver Needs Secure Boot MOK",
+            "UEFI Secure Boot is enabled: launch 'Setup NVIDIA Driver (Secure Boot Guide)' on your Desktop or run 'gfl-setup-nvidia-mok' (runs ubuntu-drivers install) to enroll your local MOK key.",
+        ),
+        (false, false) => (
+            "Apps Ready · NVIDIA Driver Needs Secure Boot MOK",
+            "UEFI Secure Boot is enabled: launch 'Setup NVIDIA Driver (Secure Boot Guide)' on your Desktop or run 'gfl-setup-nvidia-mok' to enroll your local signing key.",
+        ),
+    }
+}
+
+fn format_nvidia_mok_doctor_tip(family: Option<DistroFamily>) -> &'static str {
+    match family {
+        Some(DistroFamily::Ubuntu) => {
+            "Secure Boot is ON. Run 'gfl-setup-nvidia-mok' (or 'sudo ubuntu-drivers install') to enroll MOK & enable NVIDIA driver."
+        }
+        _ => "Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable NVIDIA driver.",
     }
 }
 
@@ -648,7 +668,8 @@ pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_p
             && !command_exists("nvidia-smi"))
     {
         println!(
-            " NVIDIA Tip        : Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable NVIDIA driver."
+            " NVIDIA Tip        : {}",
+            format_nvidia_mok_doctor_tip(meta.as_ref().map(|m| m.family))
         );
     }
     if let Some(proxy_tip) =
@@ -793,5 +814,19 @@ mod tests {
         let conf_tip = detect_host_only_proxy_tip_with_env(&paths, false, |_| None)
             .expect("expected proxy tip for 95-goforlinux-proxy.conf loopback");
         assert!(conf_tip.contains("95-goforlinux-proxy.conf"));
+    }
+
+    #[test]
+    fn nvidia_mok_guidance_dispatches_by_distro_family() {
+        let (_, ubuntu_en) = format_nvidia_mok_desktop_notice(false, true);
+        let (_, fedora_en) = format_nvidia_mok_desktop_notice(false, false);
+        assert!(ubuntu_en.contains("ubuntu-drivers install"));
+        assert!(!fedora_en.contains("ubuntu-drivers"));
+
+        let ub_tip = format_nvidia_mok_doctor_tip(Some(DistroFamily::Ubuntu));
+        let fed_tip = format_nvidia_mok_doctor_tip(Some(DistroFamily::Fedora));
+        assert!(ub_tip.contains("ubuntu-drivers install"));
+        assert!(fed_tip.contains("gfl-setup-nvidia-mok"));
+        assert!(!fed_tip.contains("ubuntu-drivers"));
     }
 }

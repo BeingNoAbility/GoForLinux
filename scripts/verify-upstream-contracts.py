@@ -548,13 +548,15 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                         if adapter == "fedora-anaconda-live-v1":
                             hk = tf.extractfile("var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh")
                             preset_hook_ok = hk is not None and b"00-gfl-live-boot.preset" in hk.read()
-                        ubuntu_vp_ok = True
+                        ubuntu_bridge_clean = True
                         if adapter == "ubuntu-subiquity-v1":
                             vp_members = [m for m in members if m.name.lstrip("./").startswith("var/lib/gfl-vp/")]
-                            ubuntu_vp_ok = (
-                                len(vp_members) > 0
-                                and any(m.name.endswith("/manifest.json") for m in vp_members)
-                                and all((m.mode & 0o077) == 0 for m in vp_members)
+                            secret_members = [m for m in members if "plan-secrets.json" in m.name or ".nmconnection" in m.name]
+                            profile_manifests = list((vt_dir / "gfl" / "ventoy").glob("*-payload/manifest.json"))
+                            ubuntu_bridge_clean = (
+                                len(vp_members) == 0
+                                and len(secret_members) == 0
+                                and len(profile_manifests) > 0
                             )
                         rec.check(
                             "G-04",
@@ -564,8 +566,8 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                             and has_var_dracut
                             and has_agent
                             and preset_hook_ok
-                            and ubuntu_vp_ok,
-                            f"bad_lib={bad_lib}, bad_dracut={bad_dracut}, var_dracut={has_var_dracut}, agent={has_agent}, preset_hook={preset_hook_ok}, ubuntu_vp_0700_0600={ubuntu_vp_ok}",
+                            and ubuntu_bridge_clean,
+                            f"bad_lib={bad_lib}, bad_dracut={bad_dracut}, var_dracut={has_var_dracut}, agent={has_agent}, preset_hook={preset_hook_ok}, ubuntu_bridge_secret_free={ubuntu_bridge_clean}",
                         )
                 if adapter == "ubuntu-subiquity-v1":
                     yamls = list((vt_dir / "gfl" / "ventoy").glob("*.yaml"))

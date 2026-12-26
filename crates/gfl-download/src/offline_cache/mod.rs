@@ -474,6 +474,14 @@ mod tests {
         gv_var_array(&[top_kv], 8)
     }
 
+    fn build_valid_commitmeta(sig_payload: &[u8]) -> Vec<u8> {
+        let sigs_arr = gv_var_array(&[sig_payload.to_vec()], 1);
+        let k = gv_str("ostree.gpgsigs");
+        let v = gv_variant(&sigs_arr, "aay");
+        let kv = gv_tuple(&[(&k, FieldSpec::VAR_1), (&v, FieldSpec::VAR_8)]);
+        gv_var_array(&[kv], 8)
+    }
+
     fn build_superblock(
         to_csum: &[u8; 32],
         commit_bytes: &[u8],
@@ -634,7 +642,7 @@ version = 1.4
                     &app_c_hex[..2],
                     &app_c_hex[2..]
                 ),
-                Route::ok(b"CMETA_APP".to_vec()),
+                Route::ok(build_valid_commitmeta(b"FAKE_GPG_SIG_APP")),
             ),
             (
                 format!(
@@ -642,7 +650,7 @@ version = 1.4
                     &rt_c_hex[..2],
                     &rt_c_hex[2..]
                 ),
-                Route::ok(b"CMETA_RT".to_vec()),
+                Route::ok(build_valid_commitmeta(b"FAKE_GPG_SIG_RT")),
             ),
             (
                 format!("/flathub/delta-indexes/{da0}/{da1}.index"),
@@ -1514,5 +1522,165 @@ version = 1.4
         assert_eq!(report.arch, "x86_64");
         assert_eq!(report.resolved_refs.len(), resolved.len());
         assert!(report.online_only_apps.is_empty());
+    }
+
+    #[tokio::test]
+    async fn corrupt_ostree_meta_falls_back_to_healthy_mirror_and_repairs_corrupt_commit() {
+        let app_commit = b"OSTREE_COMMIT_APP_VLC_PAYLOAD_02";
+        let app_c_arr: [u8; 32] = Sha256::digest(app_commit).into();
+        let app_c_hex = hex::encode(app_c_arr);
+        let (da0, da1) = ostree_delta_key(&app_c_arr);
+
+        let raw_summary = build_synthetic_arch_summary(&[(
+            "app/org.videolan.VLC/x86_64/stable",
+            app_c_arr,
+            Some("[Application]\nname=org.videolan.VLC\n"),
+        )]);
+        let arch_gz = gzip_bytes(&raw_summary);
+        let arch_raw_arr: [u8; 32] = Sha256::digest(&raw_summary).into();
+        let arch_raw_sha = hex::encode(arch_raw_arr);
+        let summary_idx = build_summary_idx_for_x86_64(&arch_raw_arr);
+
+        let part0 = b"DELTA_PART_0_FALLBACK_TEST".to_vec();
+        let part0_sha: [u8; 32] = Sha256::digest(&part0).into();
+        let sb_app = build_superblock(&app_c_arr, app_commit, &part0_sha, part0.len() as u64, None);
+        let sb_app_sha: [u8; 32] = Sha256::digest(&sb_app).into();
+        let didx_app = build_delta_index(&app_c_hex, &sb_app_sha);
+        let valid_cmeta = build_valid_commitmeta(b"REAL_GPG_SIG_PACKET");
+
+        // Mirror #1 serves corrupt `.commitmeta` and corrupt `.index` (truncated garbage).
+        // Mirror #2 serves valid GVariant metadata and delta payloads.
+        let bad_routes: Vec<(String, Route)> = vec![
+            (
+                "/flathub/summary.idx".into(),
+                Route::ok(summary_idx.clone()),
+            ),
+            (
+                "/flathub/summary.idx.sig".into(),
+                Route::ok(b"FAKE_SIG".to_vec()),
+            ),
+            (
+                format!("/flathub/summaries/{arch_raw_sha}.gz"),
+                Route::ok(arch_gz.clone()),
+            ),
+            (
+                format!(
+                    "/flathub/objects/{}/{}.commitmeta",
+                    &app_c_hex[..2],
+                    &app_c_hex[2..]
+                ),
+                Route::ok(b"CORRUPT_NOT_GVARIANT".to_vec()),
+            ),
+            (
+                format!("/flathub/delta-indexes/{da0}/{da1}.index"),
+                Route::ok(b"CORRUPT_INDEX".to_vec()),
+            ),
+        ];
+        let good_routes: Vec<(String, Route)> = vec![
+            ("/flathub/summary.idx".into(), Route::ok(summary_idx)),
+            (
+                "/flathub/summary.idx.sig".into(),
+                Route::ok(b"FAKE_SIG".to_vec()),
+            ),
+            (
+                format!("/flathub/summaries/{arch_raw_sha}.gz"),
+                Route::ok(arch_gz),
+            ),
+            (
+                format!(
+                    "/flathub/objects/{}/{}.commitmeta",
+                    &app_c_hex[..2],
+                    &app_c_hex[2..]
+                ),
+                Route::ok(valid_cmeta.clone()),
+            ),
+            (
+                format!("/flathub/delta-indexes/{da0}/{da1}.index"),
+                Route::ok(didx_app.clone()),
+            ),
+            (
+                format!("/flathub/deltas/{da0}/{da1}/superblock"),
+                Route::ok(sb_app),
+            ),
+            (format!("/flathub/deltas/{da0}/{da1}/0"), Route::ok(part0)),
+        ];
+        let bad_leaked: Vec<(&'static str, Route)> = bad_routes
+            .into_iter()
+            .map(|(k, v)| (&*Box::leak(k.into_boxed_str()), v))
+            .collect();
+        let good_leaked: Vec<(&'static str, Route)> = good_routes
+            .into_iter()
+            .map(|(k, v)| (&*Box::leak(k.into_boxed_str()), v))
+            .collect();
+        let bad_srv = MockServer::start(bad_leaked).await;
+        let good_srv = MockServer::start(good_leaked).await;
+
+        let mut cat: RemoteCatalog =
+            serde_json::from_str(include_str!("../../../../catalog/catalog.v1.json")).unwrap();
+        let fh_pool = cat.mirror_pools.get_mut("flathub").unwrap();
+        fh_pool.mirrors = vec![
+            gfl_schema::MirrorEntry {
+                id: "bad-flathub".into(),
+                name: "Bad Mock Flathub".into(),
+                regions: vec!["global".into()],
+                base_url: bad_srv.url("/flathub"),
+                official: false,
+            },
+            gfl_schema::MirrorEntry {
+                id: "good-flathub".into(),
+                name: "Good Mock Flathub".into(),
+                regions: vec!["global".into()],
+                base_url: good_srv.url("/flathub"),
+                official: true,
+            },
+        ];
+        let mut intent: UserIntent = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/ubuntu-global.json"
+        ))
+        .unwrap();
+        intent.mirrors.flathub = vec![bad_srv.url("/flathub"), good_srv.url("/flathub")];
+        intent.software.preset_ids.clear();
+        intent.software.curated_ids.clear();
+        intent.software.flatpak_ids = vec!["org.videolan.VLC".into()];
+        intent.experience.ime_preset = gfl_schema::ImePreset::None;
+        intent.output.bundle_offline_packages = true;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("cache");
+        let stage_dir = tmp.path().join("stage");
+
+        // Pre-seed a CORRUPT `.commit` file in `cache_root/ostree/objects/` to verify it is
+        // detected by SHA-256 and atomically replaced by the verified commit embedded in the superblock.
+        let cached_commit = cache_root
+            .join("ostree/objects")
+            .join(&app_c_hex[..2])
+            .join(format!("{}.commit", &app_c_hex[2..]));
+        std::fs::create_dir_all(cached_commit.parent().unwrap()).unwrap();
+        std::fs::write(&cached_commit, b"POISONED_COMMIT_BYTES").unwrap();
+
+        let manifest = prefetch_offline_bundle(
+            &reqwest::Client::new(),
+            &intent,
+            &cat,
+            &cache_root,
+            &stage_dir,
+            None,
+            |_| {},
+        )
+        .await
+        .expect(
+            "corrupt mirror #1 metadata must trigger fallback to mirror #2 without cache poisoning",
+        );
+
+        assert_eq!(
+            manifest.ostree_refs,
+            vec!["app/org.videolan.VLC/x86_64/stable"]
+        );
+        assert_eq!(std::fs::read(&cached_commit).unwrap(), app_commit);
+        let staged_cmeta = stage_dir
+            .join(".ostree/repo/objects")
+            .join(&app_c_hex[..2])
+            .join(format!("{}.commitmeta", &app_c_hex[2..]));
+        assert_eq!(std::fs::read(&staged_cmeta).unwrap(), valid_cmeta);
     }
 }

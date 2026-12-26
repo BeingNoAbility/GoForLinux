@@ -645,7 +645,6 @@ pub fn preflight_iso_with_options(
     };
 
     if let (Some(usable_bytes), Some(c_bytes)) = (usable_opt, cache_part_bytes) {
-        let mib = 1024 * 1024u64;
         let total_lbas = usable_bytes / gpt::LBA;
         if total_lbas < 128 {
             return Err(UsbError::Layout(format!(
@@ -668,13 +667,11 @@ pub fn preflight_iso_with_options(
         match layout {
             UsbLayout::SingleFat32 => {
                 let mut p1 = gpt::single_partition(total_lbas, gpt::BASIC_DATA, VOLUME_LABEL);
-                let p1_need_bytes = (image_size_for_layout(&analysis, overlay_bytes, layout)
-                    + 64 * mib)
-                    .div_ceil(mib)
-                    * mib;
-                let effective_cap = options
-                    .max_single_fat32_bytes
-                    .map_or(p1_need_bytes, |cap| cap.min(p1_need_bytes));
+                let effective_cap = single_fat32_p1_bytes_with_cache(
+                    &analysis,
+                    overlay_bytes,
+                    options.max_single_fat32_bytes,
+                );
                 let cap_last = p1
                     .first_lba
                     .saturating_add(effective_cap / gpt::LBA)
@@ -703,11 +700,7 @@ pub fn preflight_iso_with_options(
                     VOLUME_LABEL,
                 )?;
                 let mut p2_last = base_parts[1].last_lba;
-                let p2_target_bytes = (image_size_for_layout(&analysis, overlay_bytes, layout)
-                    .saturating_sub(DUAL_ESP_BYTES)
-                    + 32 * mib)
-                    .div_ceil(mib)
-                    * mib;
+                let p2_target_bytes = dual_iso_p2_bytes(&analysis, overlay_bytes);
                 let p2_cap_last = base_parts[1]
                     .first_lba
                     .saturating_add(p2_target_bytes / gpt::LBA)
@@ -1052,6 +1045,56 @@ pub fn image_size_for_layout(a: &IsoAnalysis, overlay_bytes: u64, layout: UsbLay
     }
 }
 
+/// Shared Partition 1 sizing for `SingleFat32` when a trailing `GFLCACHE` partition is appended.
+fn single_fat32_p1_bytes_with_cache(
+    analysis: &IsoAnalysis,
+    overlay_bytes: u64,
+    max_single_fat32_bytes: Option<u64>,
+) -> u64 {
+    let mib = 1024 * 1024u64;
+    let p1_needed = (image_size_for_layout(analysis, overlay_bytes, UsbLayout::SingleFat32)
+        + 64 * mib)
+        .div_ceil(mib)
+        * mib;
+    max_single_fat32_bytes.map_or(p1_needed, |cap| cap.min(p1_needed))
+}
+
+/// Shared Partition 2 sizing for `DualEspIso9660` (ISO 9660 Level 3 volume).
+fn dual_iso_p2_bytes(analysis: &IsoAnalysis, overlay_bytes: u64) -> u64 {
+    let mib = 1024 * 1024u64;
+    (image_size_for_layout(analysis, overlay_bytes, UsbLayout::DualEspIso9660)
+        .saturating_sub(DUAL_ESP_BYTES)
+        + 32 * mib)
+        .div_ceil(mib)
+        * mib
+}
+
+/// Shared total virtual-disk image size calculation matching `preflight` and `write_usb_device`
+/// identically for both `SingleFat32` and `DualEspIso9660`, with or without `GFLCACHE`.
+fn virtual_usb_image_size(
+    analysis: &IsoAnalysis,
+    overlay_bytes: u64,
+    layout: UsbLayout,
+    cache_part_bytes: u64,
+) -> u64 {
+    let mib = 1024 * 1024u64;
+    if cache_part_bytes == 0 {
+        return image_size_for_layout(analysis, overlay_bytes, layout);
+    }
+    // 1 MiB GPT primary header/alignment + 1 MiB backup GPT tail + 2 MiB margin for
+    // `gfl/flash-manifest.json` JSON sizing difference vs preflight estimate.
+    let gpt_and_manifest_overhead = 4 * mib;
+    match layout {
+        UsbLayout::SingleFat32 => single_fat32_p1_bytes_with_cache(analysis, overlay_bytes, None)
+            .saturating_add(cache_part_bytes)
+            .saturating_add(gpt_and_manifest_overhead),
+        UsbLayout::DualEspIso9660 => DUAL_ESP_BYTES
+            .saturating_add(dual_iso_p2_bytes(analysis, overlay_bytes))
+            .saturating_add(cache_part_bytes)
+            .saturating_add(gpt_and_manifest_overhead),
+    }
+}
+
 /// Size a disk image for the ISO contents (+ overlay + FAT32 or Dual ESP/ISO9660 headroom).
 pub fn image_size_for(a: &IsoAnalysis, overlay_bytes: u64) -> u64 {
     let layout = if a.oversized_files.is_empty() {
@@ -1197,7 +1240,6 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
     let max_aligned_last_lba = ((last_usable_lba + 1) / 2048)
         .saturating_mul(2048)
         .saturating_sub(1);
-    let mib = 1024 * 1024u64;
 
     // Scrub pre-partition gap (`LBA 34..2048`, including LBA 64 / 32 KiB) so any stale whole-disk
     // hybrid ISO 9660 `\x01CD001\x01` PVD from prior `dd`/Etcher/Rufus flashes is completely wiped
@@ -1221,13 +1263,11 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
             let mut parts_vec = vec![part.clone()];
             let mut cache_part_range = None;
             if let Some((_, _, cache_part_bytes, _)) = &cache_plan {
-                let p1_needed = (image_size_for_layout(&analysis, overlay_bytes, layout)
-                    + 64 * mib)
-                    .div_ceil(mib)
-                    * mib;
-                let effective_p1_bytes = options
-                    .max_single_fat32_bytes
-                    .map_or(p1_needed, |cap| cap.min(p1_needed));
+                let effective_p1_bytes = single_fat32_p1_bytes_with_cache(
+                    &analysis,
+                    overlay_bytes,
+                    options.max_single_fat32_bytes,
+                );
                 let p1_last = parts_vec[0]
                     .first_lba
                     .saturating_add(effective_p1_bytes / gpt::LBA)
@@ -1338,11 +1378,7 @@ fn write_usb_device_with_options_inner<D: Read + Write + Seek>(
                 VOLUME_LABEL,
             )?;
             let mut parts_vec = base_parts.to_vec();
-            let p2_target_bytes = (image_size_for_layout(&analysis, overlay_bytes, layout)
-                .saturating_sub(DUAL_ESP_BYTES)
-                + 32 * mib)
-                .div_ceil(mib)
-                * mib;
+            let p2_target_bytes = dual_iso_p2_bytes(&analysis, overlay_bytes);
             let p2_cap_last = parts_vec[1]
                 .first_lba
                 .saturating_add(p2_target_bytes / gpt::LBA)
@@ -1520,19 +1556,19 @@ pub fn build_virtual_usb_with_cache_cancellable(
         .overlay_files
         .iter()
         .map(|f| f.contents.len() as u64)
-        .sum();
-    let mib = 1024 * 1024u64;
-    let extra_cache_bytes = if let Some(dir) = offline_cache_dir {
+        .sum::<u64>()
+        .saturating_add(64 * 1024);
+    let cache_part_bytes = if let Some(dir) = offline_cache_dir {
         let c_entries = collect_offline_cache_entries(dir)?;
         if c_entries.is_empty() {
             0
         } else {
-            offline_cache_partition_bytes(&c_entries)? + 36 * mib
+            offline_cache_partition_bytes(&c_entries)?
         }
     } else {
         0
     };
-    let size = image_size_for_layout(&analysis, overlay, layout) + extra_cache_bytes;
+    let size = virtual_usb_image_size(&analysis, overlay, layout, cache_part_bytes);
 
     if let Some(parent) = out_img.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -2373,5 +2409,113 @@ pub(crate) mod tests {
             matches!(err, UsbError::Cancelled),
             "expected UsbError::Cancelled, got {err:?}"
         );
+    }
+
+    #[test]
+    fn build_virtual_usb_with_cache_succeeds_for_single_fat32_and_verifies() {
+        use hadris_iso::read::PathSeparator;
+        use hadris_iso::write::options::{CreationFeatures, IsoFormatOptions};
+        use hadris_iso::write::{File as IsoFile, InputFiles, IsoImageWriter};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let iso_p = tmp.path().join("single-fat32-mini.iso");
+        let files = vec![
+            IsoFile::Directory {
+                name: Arc::new("EFI".into()),
+                children: vec![IsoFile::Directory {
+                    name: Arc::new("BOOT".into()),
+                    children: vec![IsoFile::File {
+                        name: Arc::new("BOOTX64.EFI".into()),
+                        contents: b"MZ\x90\x00FAKE_UEFI".to_vec(),
+                    }],
+                }],
+            },
+            IsoFile::Directory {
+                name: Arc::new("boot".into()),
+                children: vec![IsoFile::Directory {
+                    name: Arc::new("grub".into()),
+                    children: vec![IsoFile::File {
+                        name: Arc::new("grub.cfg".into()),
+                        contents: b"menuentry \"Ubuntu\" { linux /casper/vmlinuz }\n".to_vec(),
+                    }],
+                }],
+            },
+            IsoFile::Directory {
+                name: Arc::new("casper".into()),
+                children: vec![
+                    IsoFile::File {
+                        name: Arc::new("vmlinuz".into()),
+                        contents: b"FAKE_KERNEL_BYTES".to_vec(),
+                    },
+                    IsoFile::File {
+                        name: Arc::new("initrd".into()),
+                        contents: b"FAKE_INITRD_BYTES".to_vec(),
+                    },
+                ],
+            },
+        ];
+        let mut iso_f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&iso_p)
+            .unwrap();
+        IsoImageWriter::create(
+            &mut iso_f,
+            InputFiles {
+                path_separator: PathSeparator::ForwardSlash,
+                files,
+            },
+            IsoFormatOptions {
+                volume_name: "SINGLE_ISO".into(),
+                system_id: None,
+                volume_set_id: None,
+                publisher_id: None,
+                preparer_id: None,
+                application_id: None,
+                sector_size: 2048,
+                path_separator: PathSeparator::ForwardSlash,
+                features: CreationFeatures::extensions(),
+                strict_charset: false,
+            },
+        )
+        .unwrap();
+        drop(iso_f);
+
+        let cache_dir = tmp.path().join("offline-stage");
+        std::fs::create_dir_all(cache_dir.join("direct")).unwrap();
+        std::fs::write(cache_dir.join("direct/app.deb"), b"!<arch>\nAPP_DEB").unwrap();
+        std::fs::write(
+            cache_dir.join("gfl-cache-manifest.json"),
+            br#"{"schema_version":1}"#,
+        )
+        .unwrap();
+
+        let out_img = tmp.path().join("single-fat32-with-cache.img");
+        let report = build_virtual_usb_with_cache(
+            &iso_p,
+            &dummy_payload(),
+            &out_img,
+            Some(&cache_dir),
+            &mut |_| {},
+        )
+        .expect(
+            "build_virtual_usb_with_cache must allocate enough room for SingleFat32 + GFLCACHE",
+        );
+        assert_eq!(report.layout, UsbLayout::SingleFat32);
+        let (cache_lba, cache_len) = report
+            .offline_cache_partition
+            .expect("GFLCACHE 2nd partition must be present");
+        let deb_back =
+            read_file_from_image(&out_img, cache_lba * 512, cache_len, "direct/app.deb").unwrap();
+        assert_eq!(deb_back, b"!<arch>\nAPP_DEB");
+
+        let img_len = std::fs::metadata(&out_img).unwrap().len();
+        let mut f = OpenOptions::new().read(true).open(&out_img).unwrap();
+        let verify_rep = verify_usb_image(&mut f, img_len).unwrap();
+        assert!(verify_rep.gpt_valid);
+        assert_eq!(verify_rep.layout, UsbLayout::SingleFat32);
+        assert!(verify_rep.has_offline_cache);
     }
 }

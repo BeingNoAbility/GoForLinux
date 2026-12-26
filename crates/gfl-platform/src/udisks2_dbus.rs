@@ -119,11 +119,16 @@ mod client {
             }
         }
 
-        /// Request an exclusive read-write block device FD via `org.freedesktop.UDisks2.Block.OpenDevice`.
+        /// Internal helper for `org.freedesktop.UDisks2.Block.OpenDevice`.
         ///
-        /// Only passes `O_EXCL` in UDisks2 `flags` (UDisks2 explicitly rejects `O_CLOEXEC` in
-        /// `OpenDevice` options), then sets `FD_CLOEXEC` on the received descriptor immediately.
-        pub fn open_block_device_rw_excl(&self, kname: &str) -> Result<OwnedFd, PlatformError> {
+        /// UDisks2 rejects `O_CLOEXEC` in `OpenDevice` options, so we set `FD_CLOEXEC`
+        /// immediately after receiving the `OwnedFd` via `SCM_RIGHTS`.
+        fn open_block_device(
+            &self,
+            kname: &str,
+            mode: &str,
+            flags: i32,
+        ) -> Result<OwnedFd, PlatformError> {
             let obj_path = udisks2_block_object_path(kname);
             let proxy = Proxy::new(
                 &self.conn,
@@ -137,14 +142,16 @@ mod client {
             })?;
 
             let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
-            opts.insert("flags", Value::I32(libc::O_EXCL));
+            if flags != 0 {
+                opts.insert("flags", Value::I32(flags));
+            }
             opts.insert("auth.no_user_interaction", Value::Bool(false));
 
             let reply: zbus::zvariant::OwnedFd = proxy
                 .call_with_flags::<_, _, zbus::zvariant::OwnedFd>(
                     "OpenDevice",
                     MethodFlags::AllowInteractiveAuth.into(),
-                    &("rw", opts),
+                    &(mode, opts),
                 )
                 .map_err(|e| PlatformError::Command {
                     cmd: "udisks2(OpenDevice)",
@@ -163,6 +170,17 @@ mod client {
                 }
             }
             Ok(owned)
+        }
+
+        /// Request an exclusive read-write block device FD via `org.freedesktop.UDisks2.Block.OpenDevice`.
+        pub fn open_block_device_rw_excl(&self, kname: &str) -> Result<OwnedFd, PlatformError> {
+            self.open_block_device(kname, "rw", libc::O_EXCL)
+        }
+
+        /// Request a read-only block device FD via `org.freedesktop.UDisks2.Block.OpenDevice("r")`,
+        /// allowing unprivileged Linux desktop users to run post-flash read-back verification.
+        pub fn open_block_device_ro(&self, kname: &str) -> Result<OwnedFd, PlatformError> {
+            self.open_block_device(kname, "r", 0)
         }
     }
 }

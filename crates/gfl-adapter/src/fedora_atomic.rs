@@ -94,6 +94,8 @@ pub fn render_atomic_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
     ks.push_str("%end\n\n");
 
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
+    ks.push_str("[ -L /usr/local ] && [ ! -d /usr/local ] && mkdir -p /var/usrlocal\n");
+    ks.push_str("[ -L /home ] && [ ! -d /home ] && mkdir -p /var/home\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
     for f in ctx.installed_config_files() {
         ks.push_str(&format!("mkdir -p {}\n", f.dir()));

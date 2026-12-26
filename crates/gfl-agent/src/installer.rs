@@ -765,6 +765,18 @@ pub fn run_cache_mount(
     let sysroot_dir = resolve_sysroot(sysroot);
 
     if copy_agent {
+        // On bootc / OSTree systems (e.g. Bazzite), `/usr/local -> ../var/usrlocal` and
+        // `/home -> var/home` exist as dangling symlinks during Anaconda `%post` before
+        // `systemd-tmpfiles-setup.service` runs on first boot. Materialize `/var/*` targets
+        // before creating `/usr/local/bin` so `create_dir_all` never fails with `EEXIST`.
+        for (link_rel, var_rel) in [("usr/local", "var/usrlocal"), ("home", "var/home")] {
+            let link = sysroot_dir.join(link_rel);
+            if fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink())
+                && !link.is_dir()
+            {
+                let _ = ensure_dir_0755(&sysroot_dir.join(var_rel));
+            }
+        }
         let src_agent = env::current_exe()
             .ok()
             .filter(|p| p.is_file())
@@ -1423,5 +1435,25 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_mount_copy_agent_materializes_dangling_ostree_usr_local_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sysroot = tmp.path().join("sysroot");
+        fs::create_dir_all(sysroot.join("usr")).unwrap();
+        fs::create_dir_all(sysroot.join("var")).unwrap();
+        std::os::unix::fs::symlink("../var/usrlocal", sysroot.join("usr/local")).unwrap();
+        std::os::unix::fs::symlink("var/home", sysroot.join("home")).unwrap();
+        assert!(!sysroot.join("usr/local").is_dir());
+
+        let mp = tmp.path().join("cache-mp");
+        let empty_by_label = tmp.path().join("empty-by-label");
+        fs::create_dir_all(&empty_by_label).unwrap();
+        run_cache_mount(Some(&sysroot), Some(&mp), true, &empty_by_label)
+            .expect("run_cache_mount --copy-agent must materialize dangling OSTree /usr/local");
+        assert!(sysroot.join("var/usrlocal/bin/gfl-agent").is_file());
+        assert!(sysroot.join("var/home").is_dir());
     }
 }

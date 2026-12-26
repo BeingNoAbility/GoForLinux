@@ -112,6 +112,16 @@ fn read_running_kernel_release() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Extract the Ubuntu kernel flavor suffix from `uname -r` (e.g. `"6.19.0-15-generic"` ->
+/// `"generic"`, `"6.14.0-24-lowlatency"` -> `"lowlatency"`).
+pub(super) fn ubuntu_kernel_flavor(kernel_release: &str) -> Option<&str> {
+    let mut parts = kernel_release.splitn(3, '-');
+    let _ver = parts.next()?;
+    let _abi = parts.next()?;
+    let flavor = parts.next()?.trim();
+    (!flavor.is_empty()).then_some(flavor)
+}
+
 fn query_available_ubuntu_signed_nvidia_modules(kernel_release: &str) -> Vec<String> {
     if kernel_release.is_empty() || !command_exists("apt-cache") {
         return Vec::new();
@@ -123,17 +133,26 @@ fn query_available_ubuntu_signed_nvidia_modules(kernel_release: &str) -> Vec<Str
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    let suffix = format!("-{kernel_release}");
+    let exact_suffix = format!("-{kernel_release}");
+    let flavor_suffix = ubuntu_kernel_flavor(kernel_release).map(|f| format!("-{f}"));
+    let flavor_hwe_prefix = ubuntu_kernel_flavor(kernel_release).map(|f| format!("-{f}-hwe-"));
     out.lines()
         .map(str::trim)
-        .filter(|pkg| pkg.ends_with(&suffix))
+        .filter(|pkg| {
+            pkg.ends_with(&exact_suffix)
+                || flavor_suffix.as_deref().is_some_and(|s| pkg.ends_with(s))
+                || flavor_hwe_prefix
+                    .as_deref()
+                    .is_some_and(|p| pkg.contains(p))
+        })
         .map(String::from)
         .collect()
 }
 
 /// Under UEFI Secure Boot on Ubuntu, prefer Canonical's pre-signed `linux-modules-nvidia-*`
-/// kernel module package matching the running kernel over unsigned `nvidia-dkms-*` builds
-/// that would fail signature verification on reboot.
+/// kernel module package matching the running kernel (plus its flavor tracking metapackage, e.g.
+/// `linux-modules-nvidia-590-open-generic`, so future kernel security updates stay signed) over
+/// unsigned `nvidia-dkms-*` builds that would fail signature verification on reboot.
 pub(super) fn select_ubuntu_signed_nvidia_pkgs(
     drivers_list_output: &str,
     kernel_release: &str,
@@ -142,15 +161,24 @@ pub(super) fn select_ubuntu_signed_nvidia_pkgs(
     if kernel_release.is_empty() || available_signed_modules.is_empty() {
         return None;
     }
-    let mut candidates: Vec<String> = drivers_list_output
+    let mut candidates: Vec<(String, Option<String>)> = drivers_list_output
         .lines()
         .filter_map(|line| {
             let pkg = line.split([',', ' ', '\t']).next()?.trim();
-            pkg.strip_prefix("nvidia-driver-").map(|_| pkg.to_string())
+            pkg.strip_prefix("nvidia-driver-")?;
+            // Real `ubuntu-drivers list` prints:
+            // `nvidia-driver-570-open, (kernel modules provided by linux-modules-nvidia-570-open-generic)`
+            let hinted_meta = line
+                .split_once("provided by ")
+                .and_then(|(_, rest)| rest.split([')', ',', ' ', '\t']).next())
+                .map(str::trim)
+                .filter(|s| s.starts_with("linux-modules-nvidia-"))
+                .map(String::from);
+            Some((pkg.to_string(), hinted_meta))
         })
         .collect();
     // Prefer higher driver branch versions and `-open` variants when tied.
-    candidates.sort_by(|a, b| {
+    candidates.sort_by(|(a, _), (b, _)| {
         let parse = |s: &str| -> (u32, bool) {
             let rest = s.strip_prefix("nvidia-driver-").unwrap_or("");
             let ver = rest
@@ -163,16 +191,73 @@ pub(super) fn select_ubuntu_signed_nvidia_pkgs(
         parse(b).cmp(&parse(a))
     });
 
-    for driver_pkg in candidates {
+    let flavor = ubuntu_kernel_flavor(kernel_release);
+    for (driver_pkg, hinted_meta) in candidates {
         let Some(branch) = driver_pkg.strip_prefix("nvidia-driver-") else {
             continue;
         };
         let exact_mod = format!("linux-modules-nvidia-{branch}-{kernel_release}");
         if available_signed_modules.iter().any(|m| m == &exact_mod) {
-            return Some(vec![exact_mod, driver_pkg]);
+            let mut pkgs = vec![exact_mod];
+            // Include the flavor tracking metapackage (preferring ubuntu-drivers' own hint, e.g.
+            // `-generic-hwe-26.04`, then `linux-modules-nvidia-<branch>-<flavor>`) whenever
+            // available in APT so kernel security upgrades automatically pull signed modules.
+            let fallback_meta = flavor.map(|f| format!("linux-modules-nvidia-{branch}-{f}"));
+            let tracking_meta = hinted_meta
+                .filter(|m| available_signed_modules.iter().any(|a| a == m))
+                .or_else(|| {
+                    fallback_meta.filter(|m| available_signed_modules.iter().any(|a| a == m))
+                });
+            if let Some(meta_pkg) = tracking_meta
+                && !pkgs.contains(&meta_pkg)
+            {
+                pkgs.push(meta_pkg);
+            }
+            pkgs.push(driver_pkg);
+            return Some(pkgs);
         }
     }
     None
+}
+
+fn install_nvidia_mok_launcher(paths: &AgentPaths, meta: &TargetPlanMeta, is_ubuntu: bool) {
+    let comment_en = if is_ubuntu {
+        "Interactive MOK enrollment wizard for installing NVIDIA drivers on Ubuntu with Secure Boot"
+    } else {
+        "Interactive MOK enrollment wizard for installing NVIDIA drivers on Fedora with Secure Boot"
+    };
+    let desktop_entry = format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Name=Setup NVIDIA Driver (Secure Boot Guide)\n\
+Name[zh_CN]=一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)\n\
+Comment={comment_en}\n\
+Comment[zh_CN]=在不关闭主板 Secure Boot 的前提下引导注册 MOK 密钥并安装 NVIDIA 独显驱动\n\
+Exec=/usr/local/bin/gfl-setup-nvidia-mok\n\
+Icon=dialog-information\n\
+Terminal=true\n\
+Categories=System;Settings;\n"
+    );
+    let _ = write_file_mode(
+        &paths.root_path("/usr/share/applications/goforlinux-nvidia-sb.desktop"),
+        desktop_entry.as_bytes(),
+        0o644,
+    );
+    if let Some((uid, gid, home)) = lookup_passwd_user(&paths.root_prefix, &meta.username)
+        && fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir())
+    {
+        let dd = resolve_user_desktop_dir(&home);
+        let dst = dd.join("goforlinux-nvidia-sb.desktop");
+        if verify_no_symlinks_under(&home, &dst).is_ok() {
+            let created_dd = !dd.exists();
+            let _ = fs::create_dir_all(&dd);
+            if created_dd {
+                chown_recursive_if_root(&dd, uid, gid);
+            }
+            let _ = write_file_mode(&dst, desktop_entry.as_bytes(), 0o755);
+            chown_recursive_if_root(&dst, uid, gid);
+        }
+    }
 }
 
 pub(super) fn setup_gpu_drivers(
@@ -255,10 +340,11 @@ pub(super) fn setup_gpu_drivers(
                     let guide = paths.root_path("/usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt");
                     let _ = write_file_mode(
                         &guide,
-                        b"GoForLinux detected an NVIDIA GPU on Ubuntu with UEFI Secure Boot enabled,\nbut no pre-signed Canonical `linux-modules-nvidia-*` package matched the running kernel.\nTo avoid an unsigned DKMS black screen on reboot, run `sudo ubuntu-drivers install` in a terminal to enroll a local MOK key interactively.\n",
+                        b"GoForLinux detected an NVIDIA GPU on Ubuntu with UEFI Secure Boot enabled,\nbut no pre-signed Canonical `linux-modules-nvidia-*` package matched the running kernel.\nTo avoid an unsigned DKMS black screen on reboot, run `gfl-setup-nvidia-mok` (or `sudo ubuntu-drivers install`) or click the Desktop shortcut to enroll a local MOK key interactively.\n",
                         0o644,
                     );
-                    paths.log("NVIDIA + Secure Boot ON (Ubuntu): no pre-signed linux-modules-nvidia-* matched running kernel; skipped unsigned DKMS fallback and wrote MOK notice");
+                    install_nvidia_mok_launcher(paths, meta, true);
+                    paths.log("NVIDIA + Secure Boot ON (Ubuntu): no pre-signed linux-modules-nvidia-* matched running kernel; skipped unsigned DKMS fallback and wrote MOK wizard launcher & notice");
                     true
                 }
             }
@@ -296,37 +382,7 @@ pub(super) fn setup_gpu_drivers(
                     b"GoForLinux detected an NVIDIA GPU with UEFI Secure Boot enabled.\nRun `gfl-setup-nvidia-mok` (or click the Desktop shortcut) to enroll your local MOK key and activate akmod-nvidia.\n",
                     0o644,
                 );
-                let desktop_entry = "[Desktop Entry]\n\
-Type=Application\n\
-Name=Setup NVIDIA Driver (Secure Boot Guide)\n\
-Name[zh_CN]=一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)\n\
-Comment=Interactive MOK enrollment wizard for installing NVIDIA drivers on Fedora with Secure Boot\n\
-Comment[zh_CN]=在不关闭主板 Secure Boot 的前提下引导注册 MOK 密钥并安装 NVIDIA 独显驱动\n\
-Exec=/usr/local/bin/gfl-setup-nvidia-mok\n\
-Icon=dialog-information\n\
-Terminal=true\n\
-Categories=System;Settings;\n";
-                let _ = write_file_mode(
-                    &paths.root_path("/usr/share/applications/goforlinux-nvidia-sb.desktop"),
-                    desktop_entry.as_bytes(),
-                    0o644,
-                );
-                if let Some((uid, gid, home)) =
-                    lookup_passwd_user(&paths.root_prefix, &meta.username)
-                    && fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir())
-                {
-                    let dd = resolve_user_desktop_dir(&home);
-                    let dst = dd.join("goforlinux-nvidia-sb.desktop");
-                    if verify_no_symlinks_under(&home, &dst).is_ok() {
-                        let created_dd = !dd.exists();
-                        let _ = fs::create_dir_all(&dd);
-                        if created_dd {
-                            chown_recursive_if_root(&dd, uid, gid);
-                        }
-                        let _ = write_file_mode(&dst, desktop_entry.as_bytes(), 0o755);
-                        chown_recursive_if_root(&dst, uid, gid);
-                    }
-                }
+                install_nvidia_mok_launcher(paths, meta, false);
                 paths.log("NVIDIA + Secure Boot ON: wrote MOK wizard launcher & guide");
                 true
             }
@@ -404,7 +460,9 @@ pub(super) fn setup_gaming(
     }
 }
 
-/// Interactive Fedora NVIDIA + Secure Boot MOK enrollment wizard (`gfl-setup-nvidia-mok`).
+/// Interactive NVIDIA + Secure Boot MOK enrollment wizard (`gfl-setup-nvidia-mok`),
+/// dispatched by distro family (`Ubuntu` -> `ubuntu-drivers install`, `Fedora` -> RPM Fusion +
+/// `kmodgenca`/`mokutil`/`akmods`).
 pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
     if current_euid() != 0 {
         let exe = std::env::current_exe()
@@ -424,6 +482,51 @@ pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
     let meta = paths.load_meta().ok();
     let secrets = paths.load_secrets_optional().unwrap_or_default();
     let policy = resolve_online_proxy_policy(paths, meta.as_ref(), &secrets);
+
+    let is_ubuntu = match meta.as_ref() {
+        Some(m) => TargetOsKind::from_meta(m) == TargetOsKind::Ubuntu,
+        None => {
+            paths.root_path("/etc/debian_version").is_file() || command_exists("ubuntu-drivers")
+        }
+    };
+    if is_ubuntu {
+        println!("============================================================");
+        println!(" GoForLinux — Ubuntu NVIDIA + Secure Boot MOK Setup Wizard");
+        println!("============================================================");
+        println!(
+            " [EN] Launching Ubuntu's interactive NVIDIA driver installer (`ubuntu-drivers install`)."
+        );
+        println!(
+            " [EN] When prompted, set a one-time MOK password, then reboot and choose 'Enroll MOK'."
+        );
+        println!(
+            " [中] 正在运行 Ubuntu 官方交互式 NVIDIA 驱动安装向导（ubuntu-drivers install）。"
+        );
+        println!(
+            " [中] 若提示设置一次性 MOK 密码，请牢记并在重启后的蓝色界面选择 Enroll MOK 完成注册。\n"
+        );
+        let _ = io::stdout().flush();
+
+        if !command_exists("ubuntu-drivers")
+            && !apt_install(paths, &["ubuntu-drivers-common"], &policy)
+        {
+            return Err("failed to install ubuntu-drivers-common".into());
+        }
+        let mut cmd = Command::new("ubuntu-drivers");
+        cmd.arg("install");
+        crate::sys::apply_proxy_policy(&mut cmd, &policy, true);
+        let st = cmd
+            .status()
+            .map_err(|e| format!("failed to run ubuntu-drivers install: {e}"))?;
+        if !st.success() {
+            return Err(format!("ubuntu-drivers install exited with status {st}"));
+        }
+        enable_nvidia_power_units(paths);
+        let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
+        println!("\n [OK] Ready! Reboot your PC now to enroll your MOK key and activate NVIDIA.");
+        let _ = io::stdout().flush();
+        return Ok(());
+    }
 
     println!("============================================================");
     println!(" GoForLinux — Fedora NVIDIA + Secure Boot MOK Setup Wizard");

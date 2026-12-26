@@ -578,39 +578,24 @@ fn device_path_is_thunderbolt_external(resolved_device_path: &Path) -> bool {
 
 fn detect_linux_usb_ssd_hint(
     disk_sys: &Path,
-    resolved_dev: Option<&Path>,
+    _resolved_dev: Option<&Path>,
     bus: StorageBus,
     removable: bool,
     model: &str,
 ) -> Option<bool> {
-    if bus == StorageBus::Thunderbolt {
+    if bus == StorageBus::Thunderbolt || crate::model_hints_external_ssd(model) {
         return Some(true);
     }
-    let mut is_uas = false;
-    let mut cur = resolved_dev;
-    for _ in 0..8 {
-        let Some(dir) = cur else { break };
-        if let Ok(drv_link) = std::fs::read_link(dir.join("driver"))
-            && drv_link
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n == "uas")
-        {
-            is_uas = true;
-            break;
-        }
-        cur = dir.parent();
+    // Only trust `queue/rotational == 0` as positive SSD evidence (kernel confirmed non-rotating
+    // medium via NVMe or SCSI VPD 0xB1). Do NOT treat the `uas` driver or `!removable` alone as
+    // SSD proof: modern USB 3.x mechanical HDDs (WD My Passport, Seagate Expansion, Toshiba
+    // Canvio) use `uas` with `removable=0`. Returning `None` when unknown aligns with Windows so
+    // Linux To Go Iron Law #1 enforces a real 4K random-write benchmark.
+    match read_u64_sysfs(&disk_sys.join("queue/rotational")) {
+        Some(0) => Some(true),
+        _ if removable => Some(false),
+        _ => None,
     }
-    let model_ssd = crate::model_hints_external_ssd(model);
-    if is_uas || model_ssd {
-        return Some(true);
-    }
-    // Linux's SCSI `sd` driver defaults `queue/rotational = 1` for USB bridges that omit VPD 0xB1;
-    // only treat rotational=1 as HDD when neither UAS nor SSD/NVMe model hints matched above.
-    if read_u64_sysfs(&disk_sys.join("queue/rotational")) == Some(1) {
-        return Some(false);
-    }
-    Some(!removable)
 }
 
 /// Returns `true` for a Linux PCI BDF address (`0000:00:14.0`), which Linux exposes as `serial`
@@ -1181,10 +1166,20 @@ impl DiskService for LinuxDiskService {
                 libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             )
         };
-        if fd < 0 {
-            return Err(PlatformError::Io(std::io::Error::last_os_error()));
-        }
-        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let file = if fd >= 0 {
+            unsafe { std::fs::File::from_raw_fd(fd) }
+        } else {
+            let err = std::io::Error::last_os_error();
+            let is_perm_denied =
+                matches!(err.raw_os_error(), Some(libc::EACCES) | Some(libc::EPERM));
+            if is_perm_denied && unsafe { libc::geteuid() } != 0 {
+                let dbus = crate::udisks2_dbus::SystemDbusClient::connect()?;
+                let owned_fd = dbus.open_block_device_ro(kname)?;
+                std::fs::File::from(owned_fd)
+            } else {
+                return Err(PlatformError::Io(err));
+            }
+        };
         Self::verify_opened_block_fd(&file, &found.disk_id, expected_maj_min)?;
 
         let sector_align = detect_disk_sector_align(sys, kname);
@@ -1463,6 +1458,43 @@ mod tests {
         assert!(
             matches!(loop_err, PlatformError::UnsafeDisk { .. }),
             "unbacked loop root must fail closed instead of marking root_proven=true: {loop_err:?}"
+        );
+
+        // 5. External USB 3.x mechanical HDD on `uas` driver (`removable=0`, `rotational=1`) must
+        //    report `is_ssd_like == None` (never `Some(true)`) so To-Go Iron Law #1 enforces a real
+        //    4K random-write benchmark instead of trusting `uas` or `!removable`.
+        let usb_hdd_hw =
+            sys.join("devices/pci0000:00/0000:00:14.0/usb2/2-5/2-5:1.0/host3/target3:0:0/3:0:0:0");
+        std::fs::create_dir_all(usb_hdd_hw.join("block/sdd/queue")).unwrap();
+        let uas_drv = sys.join("bus/usb/drivers/uas");
+        std::fs::create_dir_all(&uas_drv).unwrap();
+        symlink(
+            &uas_drv,
+            sys.join("devices/pci0000:00/0000:00:14.0/usb2/2-5/2-5:1.0/driver"),
+        )
+        .unwrap();
+        std::fs::write(usb_hdd_hw.join("vendor"), "WD").unwrap();
+        std::fs::write(usb_hdd_hw.join("model"), "My Passport 2626").unwrap();
+        let sdd_dir = usb_hdd_hw.join("block/sdd");
+        std::fs::write(sdd_dir.join("size"), (2_000_000_000u64 * 2).to_string()).unwrap();
+        std::fs::write(sdd_dir.join("ro"), "0").unwrap();
+        std::fs::write(sdd_dir.join("removable"), "0").unwrap();
+        std::fs::write(sdd_dir.join("queue/rotational"), "1").unwrap();
+        symlink(&usb_hdd_hw, sdd_dir.join("device")).unwrap();
+        symlink(&sdd_dir, sys.join("block/sdd")).unwrap();
+        symlink(&sdd_dir, sys.join("class/block/sdd")).unwrap();
+
+        let with_hdd = scan_linux_usb_disks_at(&sys, &dev, mountinfo, None, true).unwrap();
+        let sdd = with_hdd.iter().find(|d| d.disk_id == "/dev/sdd").unwrap();
+        assert_eq!(
+            sdd.is_ssd_like, None,
+            "UAS external HDD must never be classified as is_ssd_like=Some(true)"
+        );
+        let sdc = with_hdd.iter().find(|d| d.disk_id == "/dev/sdc").unwrap();
+        assert_eq!(
+            sdc.is_ssd_like,
+            Some(true),
+            "explicit Samsung Portable SSD T7 model hint must still be classified as SSD"
         );
     }
 }

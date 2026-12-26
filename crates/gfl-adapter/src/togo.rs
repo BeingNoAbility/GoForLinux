@@ -26,6 +26,7 @@ pub fn generate_togo_seed_files(
     catalog: &RemoteCatalog,
     pinned_direct_shas: &BTreeMap<String, String>,
 ) -> Result<Vec<OverlayFile>, AdapterError> {
+    crate::require_embedded_gfl_agent()?;
     let mut togo_intent = intent.clone();
     togo_intent.output.mode = OutputMode::LinuxToGo;
     togo_intent.target.safety_mode = SafetyMode::InteractiveStorage;

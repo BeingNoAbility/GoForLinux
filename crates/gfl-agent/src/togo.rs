@@ -359,17 +359,67 @@ fn emit_togo_fatal_diagnostic(paths: &AgentPaths, err: &str) {
     }
 }
 
-/// Resolve the whole parent disk name (e.g. `sda` or `nvme0n1`) for a partition device path.
+/// Recursively walk `/sys/class/block/<dev>` partitions and `slaves/*` (for `dm-crypt` / LVM /
+/// `md` stacks) until reaching the underlying physical whole disk name (e.g. `dm-0 -> sda2 -> sda`).
+fn parent_whole_disk_name_at(sys_class_block: &Path, start_name: &str) -> Option<String> {
+    let mut cur = start_name.trim().to_string();
+    if cur.is_empty() {
+        return None;
+    }
+    for _ in 0..8 {
+        let sys_entry = sys_class_block.join(&cur);
+        // 1. If this node is a partition whose canonical parent directory is a block device (`dev`
+        //    file present, e.g. `/sys/devices/.../block/sda/sda2` -> `sda`), step up to parent.
+        if let Ok(resolved) = fs::canonicalize(&sys_entry)
+            && let Some(parent) = resolved.parent()
+            && parent.join("dev").exists()
+            && let Some(pk) = parent.file_name()
+        {
+            let pk_str = pk.to_string_lossy().into_owned();
+            if !pk_str.is_empty() && pk_str != cur {
+                cur = pk_str;
+                continue;
+            }
+        }
+        // 2. If this node is a stacked virtual block device (`dm-*`, `md*`) with `slaves/*`,
+        //    follow its slave(s) down to the underlying partition / physical disk.
+        let mut slaves: Vec<String> = fs::read_dir(sys_entry.join("slaves"))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .collect();
+        slaves.sort();
+        if let Some(first_slave) = slaves.into_iter().next()
+            && first_slave != cur
+        {
+            cur = first_slave;
+            continue;
+        }
+        if cur.starts_with("dm-") || cur.starts_with("md") {
+            return None;
+        }
+        return Some(cur);
+    }
+    if cur.starts_with("dm-") || cur.starts_with("md") {
+        None
+    } else {
+        Some(cur)
+    }
+}
+
+/// Resolve the whole parent disk name (e.g. `sda` or `nvme0n1`) for a partition or dm-crypt/LVM
+/// device path.
 fn parent_whole_disk_name(dev: &Path) -> Option<String> {
     let canonical = fs::canonicalize(dev).unwrap_or_else(|_| dev.to_path_buf());
     let base = canonical.file_name()?.to_string_lossy().into_owned();
-    let sys_entry = Path::new("/sys/class/block").join(&base);
-    if let Ok(resolved) = fs::canonicalize(&sys_entry)
-        && let Some(parent) = resolved.parent()
-        && parent.join("dev").exists()
-        && let Some(pk) = parent.file_name()
+    let sys_class = Path::new("/sys/class/block");
+    if sys_class.join(&base).exists()
+        && let Some(whole) = parent_whole_disk_name_at(sys_class, &base)
     {
-        return Some(pk.to_string_lossy().into_owned());
+        return Some(whole);
     }
     if command_exists("lsblk")
         && let Ok(out) = Command::new("lsblk")
@@ -386,6 +436,11 @@ fn parent_whole_disk_name(dev: &Path) -> Option<String> {
             .trim()
             .to_string();
         if !pk.is_empty() {
+            if sys_class.join(&pk).exists()
+                && let Some(whole) = parent_whole_disk_name_at(sys_class, &pk)
+            {
+                return Some(whole);
+            }
             return Some(pk);
         }
     }
@@ -754,6 +809,11 @@ fn seed_user_account(
             .stderr(Stdio::null())
             .status()
             .is_ok_and(|s| s.success());
+        if !user_exists && clean_hash.is_empty() {
+            return Err(format!(
+                "refusing to create To-Go user `{username}` without a password hash (would leave zero loginable accounts after locking root)"
+            ));
+        }
         if !user_exists
             && !run_logged(
                 paths,
@@ -821,14 +881,19 @@ fn seed_user_account(
             ));
         }
     } else {
-        fs::create_dir_all(paths.root_path(&format!("/home/{username}")))
-            .map_err(|e| format!("create sandbox home dir: {e}"))?;
         let passwd_p = paths.root_path("/etc/passwd");
         let mut passwd = fs::read_to_string(&passwd_p).unwrap_or_default();
-        if !passwd
+        let user_exists = passwd
             .lines()
-            .any(|l| l.starts_with(&format!("{username}:")))
-        {
+            .any(|l| l.starts_with(&format!("{username}:")));
+        if !user_exists && clean_hash.is_empty() {
+            return Err(format!(
+                "refusing to create To-Go user `{username}` without a password hash (would leave zero loginable accounts after locking root)"
+            ));
+        }
+        fs::create_dir_all(paths.root_path(&format!("/home/{username}")))
+            .map_err(|e| format!("create sandbox home dir: {e}"))?;
+        if !user_exists {
             passwd.push_str(&format!(
                 "{username}:x:1000:1000:{display_name}:/home/{username}:/bin/bash\n"
             ));
@@ -1041,16 +1106,62 @@ fn verify_gpt_header_crc(hdr: &[u8]) -> Option<usize> {
     }
 }
 
+fn detect_block_logical_sector_size(whole_dev: &Path, file: &fs::File) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        // `BLKSSZGET` = `_IO(0x12, 104)` = `0x1268` returns logical block size in bytes (`c_int`).
+        const BLKSSZGET: libc::c_ulong = 0x1268;
+        let mut ssz: libc::c_int = 0;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET as _, &mut ssz) };
+        if rc == 0 && (512..=4096).contains(&ssz) && (ssz as u64).is_power_of_two() {
+            return ssz as u64;
+        }
+    }
+    let _ = file;
+    if let Some(name) = whole_dev.file_name().and_then(|n| n.to_str())
+        && let Ok(raw) = fs::read_to_string(
+            Path::new("/sys/block")
+                .join(name)
+                .join("queue/logical_block_size"),
+        )
+        && let Ok(v) = raw.trim().parse::<u64>()
+        && (512..=4096).contains(&v)
+        && v.is_power_of_two()
+    {
+        return v;
+    }
+    512
+}
+
 /// Pure-Rust UEFI GPT partition deleter + Linux `BLKPG_DEL_PARTITION` ioctl.
 ///
 /// Works on minimal/immutable images (including Ubuntu 26.04 To-Go where `sfdisk`/`partx` are
-/// absent) with strict safety bounds: refuses `partnum < 3`, verifies Primary GPT header &
-/// partition-array CRC-32 before touching a single byte, verifies partition size `<= 128 MiB`,
-/// updates BOTH Primary and Backup GPT tables + CRC-32s, `fsync`s, and notifies the live kernel
-/// via `BLKPG_DEL_PARTITION` without disturbing mounted partitions 1 & 2.
+/// absent) and both 512e and native 4Kn SSDs with strict safety bounds: refuses `partnum < 3`,
+/// verifies Primary GPT header & partition-array CRC-32 before touching a single byte, verifies
+/// partition size `<= 128 MiB`, updates BOTH Primary and Backup GPT tables + CRC-32s, `fsync`s,
+/// and notifies the live kernel via `BLKPG_DEL_PARTITION` without disturbing mounted partitions 1 & 2.
 pub(crate) fn delete_gpt_partition_pure_rust(whole_dev: &Path, partnum: u32) -> Result<(), String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(whole_dev)
+        .map_err(|e| format!("open {} rw: {e}", whole_dev.display()))?;
+    let lba_size = detect_block_logical_sector_size(whole_dev, &f);
+    drop(f);
+    delete_gpt_partition_pure_rust_with_lba_size(whole_dev, partnum, lba_size)
+}
+
+pub(crate) fn delete_gpt_partition_pure_rust_with_lba_size(
+    whole_dev: &Path,
+    partnum: u32,
+    lba_size: u64,
+) -> Result<(), String> {
     if partnum < 3 {
         return Err(format!("refusing to delete protected partition #{partnum}"));
+    }
+    if !(512..=4096).contains(&lba_size) || !lba_size.is_power_of_two() {
+        return Err(format!("unsupported logical sector size {lba_size}"));
     }
     let mut f = OpenOptions::new()
         .read(true)
@@ -1058,8 +1169,8 @@ pub(crate) fn delete_gpt_partition_pure_rust(whole_dev: &Path, partnum: u32) -> 
         .open(whole_dev)
         .map_err(|e| format!("open {} rw: {e}", whole_dev.display()))?;
 
-    let mut pri_hdr = [0u8; 512];
-    f.seek(SeekFrom::Start(512))
+    let mut pri_hdr = vec![0u8; lba_size as usize];
+    f.seek(SeekFrom::Start(lba_size))
         .map_err(|e| format!("seek primary GPT header: {e}"))?;
     f.read_exact(&mut pri_hdr)
         .map_err(|e| format!("read primary GPT header: {e}"))?;
@@ -1086,7 +1197,10 @@ pub(crate) fn delete_gpt_partition_pure_rust(whole_dev: &Path, partnum: u32) -> 
 
     let array_len = num_entries * entry_size;
     let mut entries = vec![0u8; array_len];
-    f.seek(SeekFrom::Start(entries_lba * 512))
+    let entries_off = entries_lba
+        .checked_mul(lba_size)
+        .ok_or_else(|| "primary GPT entries offset overflow".to_string())?;
+    f.seek(SeekFrom::Start(entries_off))
         .map_err(|e| format!("seek primary GPT entries: {e}"))?;
     f.read_exact(&mut entries)
         .map_err(|e| format!("read primary GPT entries: {e}"))?;
@@ -1103,7 +1217,7 @@ pub(crate) fn delete_gpt_partition_pure_rust(whole_dev: &Path, partnum: u32) -> 
     let part_bytes = last_lba
         .saturating_sub(first_lba)
         .saturating_add(1)
-        .saturating_mul(512);
+        .saturating_mul(lba_size);
     if part_bytes == 0 || part_bytes > MAX_GFLSEED_BYTES {
         return Err(format!(
             "refusing to delete GPT partition #{partnum}: size {part_bytes} bytes exceeds 128 MiB safety bound"
@@ -1118,19 +1232,21 @@ pub(crate) fn delete_gpt_partition_pure_rust(whole_dev: &Path, partnum: u32) -> 
     let new_pri_crc = crc32_ieee(&pri_hdr[..pri_hdr_size]);
     pri_hdr[16..20].copy_from_slice(&new_pri_crc.to_le_bytes());
 
-    f.seek(SeekFrom::Start(entries_lba * 512))
+    f.seek(SeekFrom::Start(entries_off))
         .map_err(|e| format!("seek write primary GPT entries: {e}"))?;
     f.write_all(&entries)
         .map_err(|e| format!("write primary GPT entries: {e}"))?;
-    f.seek(SeekFrom::Start(512))
+    f.seek(SeekFrom::Start(lba_size))
         .map_err(|e| format!("seek write primary GPT header: {e}"))?;
     f.write_all(&pri_hdr)
         .map_err(|e| format!("write primary GPT header: {e}"))?;
 
     // Update Backup GPT header + partition array if valid.
-    if backup_lba > 1 {
-        let mut bak_hdr = [0u8; 512];
-        if f.seek(SeekFrom::Start(backup_lba * 512)).is_ok()
+    if backup_lba > 1
+        && let Some(backup_off) = backup_lba.checked_mul(lba_size)
+    {
+        let mut bak_hdr = vec![0u8; lba_size as usize];
+        if f.seek(SeekFrom::Start(backup_off)).is_ok()
             && f.read_exact(&mut bak_hdr).is_ok()
             && let Some(bak_hdr_size) = verify_gpt_header_crc(&bak_hdr)
         {
@@ -1139,10 +1255,12 @@ pub(crate) fn delete_gpt_partition_pure_rust(whole_dev: &Path, partnum: u32) -> 
             bak_hdr[16..20].fill(0);
             let new_bak_crc = crc32_ieee(&bak_hdr[..bak_hdr_size]);
             bak_hdr[16..20].copy_from_slice(&new_bak_crc.to_le_bytes());
-            if f.seek(SeekFrom::Start(bak_entries_lba * 512)).is_ok() {
+            if let Some(bak_entries_off) = bak_entries_lba.checked_mul(lba_size)
+                && f.seek(SeekFrom::Start(bak_entries_off)).is_ok()
+            {
                 let _ = f.write_all(&entries);
             }
-            if f.seek(SeekFrom::Start(backup_lba * 512)).is_ok() {
+            if f.seek(SeekFrom::Start(backup_off)).is_ok() {
                 let _ = f.write_all(&bak_hdr);
             }
         }
@@ -1278,12 +1396,50 @@ fn ensure_ostree_var_symlinks(paths: &AgentPaths) {
     }
 }
 
+/// Atomically write and `fsync` a durable sentinel file (temp file + `sync_all` + rename +
+/// parent directory `fsync`) so power loss during `GFLSEED` wiping can never lose committed state.
+fn write_durable_sentinel(path: &Path, body: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("sentinel path `{}` has no parent", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("create sentinel dir `{}`: {e}", parent.display()))?;
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("sentinel");
+    let tmp = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("create temp sentinel `{}`: {e}", tmp.display()))?;
+    f.write_all(body)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("sync temp sentinel `{}`: {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, path).map_err(|e| {
+        format!(
+            "rename sentinel `{}` -> `{}`: {e}",
+            tmp.display(),
+            path.display()
+        )
+    })?;
+    #[cfg(unix)]
+    if let Ok(dir_f) = fs::File::open(parent) {
+        let _ = dir_f.sync_all();
+    }
+    Ok(())
+}
+
 fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result<(), String> {
     if paths.is_done("togo-seeded") {
         paths.log("Linux To Go first-boot seed already completed; skipping");
         return Ok(());
     }
 
+    let committed_sentinel = paths.state_dir.join("togo-identity-committed");
     paths.log("starting Linux To Go pre-display-manager grow-and-seed");
     ensure_ostree_var_symlinks(paths);
     expand_rootfs(paths);
@@ -1299,6 +1455,15 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     let mut seed_mount_guard: Option<SeedMountGuard> = None;
 
     let seed_mp: PathBuf = if let Some(ov) = seed_dir_override {
+        if !ov.join("gfl/togo").is_dir() && committed_sentinel.is_file() {
+            paths.log(
+                "recovering cleanly after power loss post-GFLSEED-wipe (togo-identity-committed present)",
+            );
+            paths.mark_done("togo-seeded");
+            let _ = fs::remove_file(&committed_sentinel);
+            reload_host_isolation_udev_rules(paths);
+            return Ok(());
+        }
         // When self-bootstrapped via `GFL_TOGO_REEXECED=1`, re-adopt the already-mounted GFLSEED
         // guard and verified block device so the upgraded agent still wipes & deletes P3 cleanly!
         if !paths.is_sandboxed()
@@ -1329,6 +1494,35 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
             }
         }
         let Some(ref dev) = seed_dev else {
+            if committed_sentinel.is_file() {
+                // Power loss occurred AFTER user identity was committed and AFTER `GFLSEED` was
+                // wiped/deleted, but BEFORE `togo-seeded.done` hit disk. Finalize cleanly!
+                paths.log(
+                    "GFLSEED already wiped after durable togo-identity-committed sentinel; finalizing togo-seeded cleanly",
+                );
+                let enabled_ssh_unit = paths
+                    .load_meta()
+                    .ok()
+                    .filter(|m| m.enable_ssh_server)
+                    .and_then(|_| enable_togo_ssh_server(paths));
+                paths.mark_done("togo-seeded");
+                let _ = fs::remove_file(&committed_sentinel);
+                reload_host_isolation_udev_rules(paths);
+                if !paths.is_sandboxed() && command_exists("systemctl") {
+                    let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
+                    if let Some(ssh_unit) = enabled_ssh_unit {
+                        let _ =
+                            run_logged(paths, "systemctl", &["start", "--no-block", ssh_unit], &[]);
+                    }
+                    let _ = run_logged(
+                        paths,
+                        "systemctl",
+                        &["start", "--no-block", "gfl-firstboot.service"],
+                        &[],
+                    );
+                }
+                return Ok(());
+            }
             // P0 Fix: Do NOT latch `togo-seeded.done` when GFLSEED is missing!
             // Retry cleanly on next boot instead of bricking the To-Go SSD with zero user account.
             paths.log("WARNING: GFLSEED partition not found yet; NOT latching togo-seeded.done");
@@ -1568,6 +1762,11 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
         &["/etc", "/home", "/var/lib/goforlinux", "/usr/local"],
     );
 
+    // Crash-safety: durably persist + fsync `togo-identity-committed` BEFORE wiping `GFLSEED` so
+    // an unexpected power loss mid-wipe or between GPT deletion and `togo-seeded.done` cleanly
+    // finalizes on the next boot instead of failing with "GFLSEED partition not found".
+    write_durable_sentinel(&committed_sentinel, b"committed\n")?;
+
     // Cryptographically wipe secret files on `GFLSEED` before unmounting.
     overwrite_and_unlink(&seed_secrets_path);
     overwrite_and_unlink(&togo_dir.join("goforlinux-wifi.nmconnection"));
@@ -1618,6 +1817,7 @@ fn grow_and_seed(paths: &AgentPaths, seed_dir_override: Option<&Path>) -> Result
     }
 
     paths.mark_done("togo-seeded");
+    let _ = fs::remove_file(&committed_sentinel);
 
     // Apply udev host-disk isolation rules cleanly AFTER GFLSEED wipe/deletion.
     reload_host_isolation_udev_rules(paths);
@@ -2074,5 +2274,165 @@ mod tests {
         );
         assert!(root.join("var/usrlocal/bin/gfl-agent").is_file());
         assert!(root.join("var/home/alex/.ssh/authorized_keys").is_file());
+    }
+
+    #[test]
+    fn togo_fails_closed_on_empty_password_hash_and_recovers_after_identity_committed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let seed = tmp.path().join("seed");
+        fs::create_dir_all(root.join("etc")).unwrap();
+        let togo_dir = seed.join("gfl/togo");
+        fs::create_dir_all(&togo_dir).unwrap();
+        let meta = sample_meta();
+        fs::write(
+            togo_dir.join(PLAN_META_FILENAME),
+            serde_json::to_vec_pretty(&meta).unwrap(),
+        )
+        .unwrap();
+        // Empty `plan-secrets.json` (no password_sha512) -> MUST fail closed!
+        fs::write(togo_dir.join(PLAN_SECRETS_FILENAME), b"{}").unwrap();
+
+        let paths = AgentPaths::resolve(Some(root.clone()), None, None);
+        let err = run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&seed)).unwrap_err();
+        assert!(
+            err.contains("without a password hash"),
+            "expected fail-closed empty password hash error, got: {err}"
+        );
+        assert!(!paths.is_done("togo-seeded"));
+        assert!(!root.join("etc/passwd").exists());
+
+        // Simulate power loss AFTER `togo-identity-committed` was fsynced and GFLSEED was wiped:
+        // next boot with missing GFLSEED recovers cleanly and latches `togo-seeded`!
+        let wiped_seed = tmp.path().join("wiped-seed");
+        fs::create_dir_all(&wiped_seed).unwrap();
+        write_durable_sentinel(
+            &paths.state_dir.join("togo-identity-committed"),
+            b"committed\n",
+        )
+        .unwrap();
+        run_togo_init(&paths, ToGoAction::GrowAndSeed, Some(&wiped_seed))
+            .expect("must recover cleanly when togo-identity-committed sentinel is present");
+        assert!(paths.is_done("togo-seeded"));
+        assert!(!paths.state_dir.join("togo-identity-committed").exists());
+    }
+
+    #[test]
+    fn delete_gpt_partition_pure_rust_supports_4kn_logical_sectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("togo-4kn.img");
+        let lba_size = 4096u64;
+        let total_lbas = 256u64;
+        let backup_lba = total_lbas - 1;
+        let bak_entries_lba = backup_lba - 4; // 128 * 128 = 16384 bytes = 4 x 4Kn LBAs
+        let mut disk = vec![0u8; (total_lbas * lba_size) as usize];
+
+        let mut entries = vec![0u8; 128 * 128];
+        // P1: ESP (LBA 8..20)
+        entries[0..16].copy_from_slice(&[0x28; 16]);
+        entries[16..32].copy_from_slice(&[0x01; 16]);
+        entries[32..40].copy_from_slice(&8u64.to_le_bytes());
+        entries[40..48].copy_from_slice(&20u64.to_le_bytes());
+        // P2: Root (LBA 21..200)
+        entries[128..144].copy_from_slice(&[0xAF; 16]);
+        entries[144..160].copy_from_slice(&[0x02; 16]);
+        entries[160..168].copy_from_slice(&21u64.to_le_bytes());
+        entries[168..176].copy_from_slice(&200u64.to_le_bytes());
+        // P3: GFLSEED (LBA 201..240 = 40 * 4096 = 160 KiB <= 128 MiB)
+        entries[256..272].copy_from_slice(&[0xA2; 16]);
+        entries[272..288].copy_from_slice(&[0x03; 16]);
+        entries[288..296].copy_from_slice(&201u64.to_le_bytes());
+        entries[296..304].copy_from_slice(&240u64.to_le_bytes());
+        let ecrc = crc32_ieee(&entries);
+
+        let write_hdr = |buf: &mut [u8], my_lba: u64, alt_lba: u64, ent_lba: u64| {
+            buf[0..8].copy_from_slice(b"EFI PART");
+            buf[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&92u32.to_le_bytes());
+            buf[24..32].copy_from_slice(&my_lba.to_le_bytes());
+            buf[32..40].copy_from_slice(&alt_lba.to_le_bytes());
+            buf[40..48].copy_from_slice(&6u64.to_le_bytes());
+            buf[48..56].copy_from_slice(&(bak_entries_lba - 1).to_le_bytes());
+            buf[56..72].copy_from_slice(&[0x55; 16]);
+            buf[72..80].copy_from_slice(&ent_lba.to_le_bytes());
+            buf[80..84].copy_from_slice(&128u32.to_le_bytes());
+            buf[84..88].copy_from_slice(&128u32.to_le_bytes());
+            buf[88..92].copy_from_slice(&ecrc.to_le_bytes());
+            let hcrc = crc32_ieee(&buf[..92]);
+            buf[16..20].copy_from_slice(&hcrc.to_le_bytes());
+        };
+
+        write_hdr(
+            &mut disk[lba_size as usize..(2 * lba_size) as usize],
+            1,
+            backup_lba,
+            2,
+        );
+        disk[(2 * lba_size) as usize..(2 * lba_size) as usize + entries.len()]
+            .copy_from_slice(&entries);
+        disk[(bak_entries_lba * lba_size) as usize
+            ..(bak_entries_lba * lba_size) as usize + entries.len()]
+            .copy_from_slice(&entries);
+        write_hdr(
+            &mut disk[(backup_lba * lba_size) as usize..((backup_lba + 1) * lba_size) as usize],
+            backup_lba,
+            1,
+            bak_entries_lba,
+        );
+        fs::write(&img, &disk).unwrap();
+
+        delete_gpt_partition_pure_rust_with_lba_size(&img, 3, lba_size)
+            .expect("4Kn pure-Rust GPT partition deletion must succeed");
+        let after = fs::read(&img).unwrap();
+        assert!(
+            verify_gpt_header_crc(&after[lba_size as usize..(2 * lba_size) as usize]).is_some()
+        );
+        assert!(
+            verify_gpt_header_crc(
+                &after[(backup_lba * lba_size) as usize..((backup_lba + 1) * lba_size) as usize]
+            )
+            .is_some()
+        );
+        let pri_ent = &after[(2 * lba_size) as usize..(2 * lba_size) as usize + 128 * 128];
+        assert!(pri_ent[256..384].iter().all(|&b| b == 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_whole_disk_name_at_unwraps_dm_crypt_and_lvm_slaves_to_whole_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sys_class = tmp.path().join("sys/class/block");
+        let sda_dir = tmp.path().join("sys/devices/pci0/usb1/block/sda");
+        let sda2_dir = sda_dir.join("sda2");
+        let dm0_dir = tmp.path().join("sys/devices/virtual/block/dm-0");
+        let dm1_dir = tmp.path().join("sys/devices/virtual/block/dm-1");
+        fs::create_dir_all(&sys_class).unwrap();
+        fs::create_dir_all(&sda2_dir).unwrap();
+        fs::create_dir_all(dm0_dir.join("slaves")).unwrap();
+        fs::create_dir_all(dm1_dir.join("slaves")).unwrap();
+        fs::write(sda_dir.join("dev"), "8:0\n").unwrap();
+        fs::write(sda2_dir.join("dev"), "8:2\n").unwrap();
+        fs::write(dm0_dir.join("dev"), "253:0\n").unwrap();
+        fs::write(dm1_dir.join("dev"), "253:1\n").unwrap();
+
+        std::os::unix::fs::symlink(&sda_dir, sys_class.join("sda")).unwrap();
+        std::os::unix::fs::symlink(&sda2_dir, sys_class.join("sda2")).unwrap();
+        std::os::unix::fs::symlink(&dm0_dir, sys_class.join("dm-0")).unwrap();
+        std::os::unix::fs::symlink(&dm1_dir, sys_class.join("dm-1")).unwrap();
+        std::os::unix::fs::symlink(&sda2_dir, dm0_dir.join("slaves/sda2")).unwrap();
+        std::os::unix::fs::symlink(&dm0_dir, dm1_dir.join("slaves/dm-0")).unwrap();
+
+        assert_eq!(
+            parent_whole_disk_name_at(&sys_class, "dm-1").as_deref(),
+            Some("sda")
+        );
+        assert_eq!(
+            parent_whole_disk_name_at(&sys_class, "dm-0").as_deref(),
+            Some("sda")
+        );
+        assert_eq!(
+            parent_whole_disk_name_at(&sys_class, "sda2").as_deref(),
+            Some("sda")
+        );
     }
 }

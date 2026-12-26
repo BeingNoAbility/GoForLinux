@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::direct::{
     CacheFreshness, VerifiedFileRequest, VerifyMode, download_verified_file, fetch_bounded_bytes,
-    link_or_copy,
+    link_or_copy, temp_part_path,
 };
 use super::{
     MAX_ARCH_SUMMARY_BYTES, MAX_ASSET_BYTES, MAX_FILEZ_HEADER_BYTES, MAX_OSTREE_META_BYTES,
@@ -791,7 +791,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         let commit_hex = &ref_entry.commit_sha256;
         let (c0, c1) = (&commit_hex[..2], &commit_hex[2..]);
 
-        // 1. `.commitmeta`
+        // 1. `.commitmeta` (structurally validated GVariant `a{sv}` before cache commit)
         let cmeta_rel = format!("objects/{c0}/{c1}.commitmeta");
         let cmeta_urls: Vec<String> = fh_mirrors
             .iter()
@@ -803,7 +803,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
             &VerifiedFileRequest {
                 urls: &cmeta_urls,
                 cache_dest: &cache_cmeta,
-                verify: VerifyMode::None,
+                verify: VerifyMode::OstreeCommitMeta,
                 freshness: CacheFreshness::ContentAddressed,
                 magic_ext: None,
                 max_bytes: MAX_OSTREE_META_BYTES as u64,
@@ -816,7 +816,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         total_bytes =
             total_bytes.saturating_add(link_or_copy(&cache_cmeta, &stage_repo.join(&cmeta_rel))?);
 
-        // 2. `.index` + from-scratch `superblock`
+        // 2. `.index` (structurally validated for a from-scratch delta before cache commit) + `superblock`
         let (d0, d1) = ostree_delta_key(&ref_entry.commit_bytes);
         let didx_rel = format!("delta-indexes/{d0}/{d1}.index");
         let didx_urls: Vec<String> = fh_mirrors
@@ -829,7 +829,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
             &VerifiedFileRequest {
                 urls: &didx_urls,
                 cache_dest: &cache_didx,
-                verify: VerifyMode::None,
+                verify: VerifyMode::OstreeDeltaIndex { commit_hex },
                 freshness: CacheFreshness::ContentAddressed,
                 magic_ext: None,
                 max_bytes: MAX_OSTREE_META_BYTES as u64,
@@ -884,7 +884,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
             )));
         }
 
-        // Verify & persist embedded `.commit` object
+        // Verify & atomically persist embedded `.commit` object
         let commit_rel = format!("objects/{c0}/{c1}.commit");
         let cache_commit = cache_repo.join(&commit_rel);
         let embedded_commit_sha = hex::encode(Sha256::digest(&parsed_sb.commit_bytes));
@@ -892,8 +892,21 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
             if let Some(p) = cache_commit.parent() {
                 tokio::fs::create_dir_all(p).await?;
             }
-            if !cache_commit.is_file() {
-                tokio::fs::write(&cache_commit, &parsed_sb.commit_bytes).await?;
+            let existing_valid = tokio::task::spawn_blocking({
+                let p = cache_commit.clone();
+                let exp = commit_hex.to_string();
+                move || {
+                    p.is_file()
+                        && crate::sha256_file(&p)
+                            .is_ok_and(|actual| actual.eq_ignore_ascii_case(&exp))
+                }
+            })
+            .await
+            .unwrap_or(false);
+            if !existing_valid {
+                let tmp_commit = temp_part_path(&cache_commit);
+                tokio::fs::write(&tmp_commit, &parsed_sb.commit_bytes).await?;
+                tokio::fs::rename(&tmp_commit, &cache_commit).await?;
             }
         } else {
             let commit_urls: Vec<String> = fh_mirrors

@@ -551,6 +551,42 @@ pub fn ostree_delta_key(csum: &[u8; 32]) -> (String, String) {
     (s[..2].to_string(), s[2..].to_string())
 }
 
+/// Validate an OSTree `.commitmeta` detached metadata file (`a{sv}` GVariant).
+///
+/// Rejects empty, truncated, HTML, or malformed payloads before committing into the permanent
+/// content-addressed cache so a corrupt mirror triggers fallback to healthy mirrors instead of
+/// permanently poisoning the local OSTree cache.
+pub fn validate_ostree_commitmeta(buf: &[u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        return Err("empty OSTree .commitmeta payload".into());
+    }
+    let map = parse_asv(buf)?;
+    if map.is_empty() {
+        return Err("OSTree .commitmeta dictionary is empty".into());
+    }
+    let mut has_non_empty_entry = false;
+    for (key, (val_bytes, val_ty)) in &map {
+        if key == "ostree.gpgsigs" {
+            if *val_ty != "aay" {
+                return Err(format!(
+                    "unexpected ostree.gpgsigs type `{val_ty}` in .commitmeta"
+                ));
+            }
+            let sigs = split_var_array(val_bytes, 1)?;
+            if sigs.is_empty() || sigs.iter().any(|s| s.is_empty()) {
+                return Err("OSTree .commitmeta contains empty ostree.gpgsigs entry".into());
+            }
+            has_non_empty_entry = true;
+        } else if !val_bytes.is_empty() {
+            has_non_empty_entry = true;
+        }
+    }
+    if !has_non_empty_entry {
+        return Err("OSTree .commitmeta contains no non-empty signature or metadata values".into());
+    }
+    Ok(())
+}
+
 /// Parse `delta-indexes/<d0>/<d1>.index` (`a{sv}`), returning the expected SHA-256 hex digest of
 /// the from-scratch `deltas/<d0>/<d1>/superblock` for `target_commit_hex`.
 pub fn parse_delta_index_from_scratch(

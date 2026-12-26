@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use crate::sys::write_file_mode;
+use crate::sys::{unescape_proc_mount_path, write_file_mode};
 
 const MIN_TARGET_SECTORS: u64 = 16_777_216; // 8 GiB in 512B sectors
 
@@ -35,6 +35,11 @@ const PROTECTED_MOUNT_PREFIXES: &[&str] = &[
     "/run/rootfsbase",
     "/run/install/repo",
     "/run/install/source",
+    "/run/gfl-seed",
+    "/run/gfl-agent-src",
+    "/run/gfl-cidata",
+    "/run/gfl-togo-seed",
+    "/run/gfl-offline-cache",
     "/run/media",
     "/media",
     "/mnt",
@@ -105,17 +110,19 @@ fn collect_excluded_devices(cfg: &StorageGuardConfig) -> BTreeSet<String> {
     let mut mount_entries: Vec<(String, String)> = Vec::new();
     for line in mounts_raw.lines() {
         let mut cols = line.split_whitespace();
-        let (Some(dev), Some(mp)) = (cols.next(), cols.next()) else {
+        let (Some(dev_raw), Some(mp_raw)) = (cols.next(), cols.next()) else {
             continue;
         };
-        mount_entries.push((dev.to_string(), mp.to_string()));
+        let dev = unescape_proc_mount_path(dev_raw);
+        let mp = unescape_proc_mount_path(mp_raw);
         let is_protected_mp = mp == "/"
             || PROTECTED_MOUNT_PREFIXES
                 .iter()
                 .any(|p| mp == *p || mp.starts_with(&format!("{p}/")));
         if is_protected_mp && dev.starts_with('/') {
-            add_dev_name(&mut excluded, dev);
+            add_dev_name(&mut excluded, &dev);
         }
+        mount_entries.push((dev, mp));
     }
 
     // 2. Active swap devices in `/proc/swaps`.
@@ -200,6 +207,26 @@ fn is_virtual_or_boot_device(name: &str) -> bool {
         || (name.starts_with("mmcblk") && (name.contains("boot") || name.contains("rpmb")))
 }
 
+fn has_active_holders(disk_dir: &Path) -> bool {
+    let dir_non_empty = |p: &Path| {
+        fs::read_dir(p)
+            .ok()
+            .is_some_and(|mut it| it.next().is_some())
+    };
+    if dir_non_empty(&disk_dir.join("holders")) {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(disk_dir) {
+        for child in entries.flatten() {
+            let p = child.path();
+            if p.join("partition").is_file() && dir_non_empty(&p.join("holders")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Discover qualifying non-USB, non-excluded, writable `>= 8 GiB` internal block disks.
 pub fn discover_qualifying_internal_disks(cfg: &StorageGuardConfig) -> Vec<String> {
     let excluded = collect_excluded_devices(cfg);
@@ -258,6 +285,28 @@ pub fn discover_qualifying_internal_disks(cfg: &StorageGuardConfig) -> Vec<Strin
             .to_string();
         if rem == "1" {
             log_line(cfg, &format!("skip {d}: removable external media"));
+            continue;
+        }
+        if d.starts_with("mmcblk") {
+            let mmc_type = fs::read_to_string(entry.join("device/type"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if mmc_type != "MMC" {
+                log_line(
+                    cfg,
+                    &format!(
+                        "skip {d}: mmcblk device/type is `{mmc_type}` (require soldered eMMC `MMC`, refuse SD/SDIO/unknown)"
+                    ),
+                );
+                continue;
+            }
+        }
+        if has_active_holders(&entry) {
+            log_line(
+                cfg,
+                &format!("skip {d}: has active RAID/LVM/dm-crypt holders"),
+            );
             continue;
         }
         let sectors: u64 = fs::read_to_string(entry.join("size"))
@@ -323,6 +372,8 @@ fn strip_yaml_key_block(lines: &[String], target_indent: usize, key: &str) -> Ve
             && indent == target_indent
             && trimmed.starts_with(&prefix)
         {
+            let rest = trimmed[prefix.len()..].trim();
+            let has_inline_val = !rest.is_empty() && !rest.starts_with('#');
             i += 1;
             while i < lines.len() {
                 let next_trimmed = lines[i].trim();
@@ -335,7 +386,12 @@ fn strip_yaml_key_block(lines: &[String], target_indent: usize, key: &str) -> Ve
                     i += 1;
                     continue;
                 }
-                if next_indent > target_indent {
+                // PyYAML and serde_yaml emit zero-extra-indent sequences (`indent == target_indent`,
+                // starting with `- ` or `-`) directly under a block mapping key.
+                let is_same_indent_seq_item = !has_inline_val
+                    && next_indent == target_indent
+                    && (next_trimmed == "-" || next_trimmed.starts_with("- "));
+                if next_indent > target_indent || is_same_indent_seq_item {
                     i += 1;
                 } else {
                     break;
@@ -376,7 +432,9 @@ fn extract_interactive_sections(lines: &[String], target_indent: usize) -> Vec<S
                     i += 1;
                     continue;
                 }
-                if ni <= target_indent {
+                let is_same_indent_seq_item =
+                    ni == target_indent && (nt == "-" || nt.starts_with("- "));
+                if ni < target_indent || (ni == target_indent && !is_same_indent_seq_item) {
                     break;
                 }
                 if let Some(item) = nt.strip_prefix('-') {
@@ -692,5 +750,97 @@ mod tests {
             storage_pos < end_pos,
             "storage injected after `...`:\n{with_end}"
         );
+
+        // Case 8: PyYAML / serde_yaml zero-extra-indent sequences (`- network` at same indent as
+        // `interactive-sections:`) must be parsed AND stripped cleanly without leaving orphan items!
+        let pyyaml_input = "#cloud-config\nautoinstall:\n  version: 1\n  interactive-sections:\n  - network\n  - identity\n  storage:\n    layout:\n      name: direct\n";
+        let fallback_yaml = rewrite_ubuntu_autoinstall_yaml(pyyaml_input, None).unwrap();
+        assert!(fallback_yaml.contains("- network"));
+        assert!(fallback_yaml.contains("- identity"));
+        assert!(fallback_yaml.contains("- storage"));
+        // Verify zero duplicate or orphan `- network` lines!
+        assert_eq!(
+            fallback_yaml.matches("- network").count(),
+            1,
+            "{fallback_yaml}"
+        );
+
+        let pinned_yaml =
+            rewrite_ubuntu_autoinstall_yaml(pyyaml_input, Some("/dev/nvme0n1")).unwrap();
+        assert!(pinned_yaml.contains("- network"));
+        assert!(pinned_yaml.contains("- identity"));
+        assert!(!pinned_yaml.contains("- storage"));
+        assert_eq!(pinned_yaml.matches("- network").count(), 1, "{pinned_yaml}");
+
+        // Case 9: PCIe SD card reader (`mmcblk0` with `removable=0`, `device/type=SD` or missing)
+        // MUST be excluded, while soldered eMMC (`device/type=MMC`) qualifies; disks with active
+        // `holders/` (RAID/LVM/dm-crypt) and space-escaped `/proc/mounts` (`\040`) are excluded!
+        let tmp2 = tempfile::tempdir().unwrap();
+        let sb2 = tmp2.path().join("sys_block");
+        let sc2 = tmp2.path().join("sys_class");
+        let bl2 = tmp2.path().join("by_label");
+        fs::create_dir_all(&sb2).unwrap();
+        fs::create_dir_all(&sc2).unwrap();
+        fs::create_dir_all(&bl2).unwrap();
+        let cfg2 = StorageGuardConfig {
+            sys_block_dir: sb2.clone(),
+            sys_class_block_dir: sc2.clone(),
+            proc_mounts: tmp2.path().join("mounts"),
+            proc_swaps: tmp2.path().join("swaps"),
+            by_label_dir: bl2,
+            log_file: tmp2.path().join("guard2.log"),
+        };
+        fs::write(&cfg2.proc_swaps, "Filename\tType\n").unwrap();
+
+        // mmcblk0: external PCIe SD card (`type=SD`, `removable=0`) -> MUST be skipped!
+        let sd_card = sb2.join("mmcblk0");
+        fs::create_dir_all(sd_card.join("device")).unwrap();
+        fs::write(sd_card.join("size"), "500000000\n").unwrap();
+        fs::write(sd_card.join("ro"), "0\n").unwrap();
+        fs::write(sd_card.join("removable"), "0\n").unwrap();
+        fs::write(sd_card.join("device/type"), "SD\n").unwrap();
+
+        // mmcblk1: missing `device/type` -> fail-closed MUST be skipped!
+        let mmc_unknown = sb2.join("mmcblk1");
+        fs::create_dir_all(&mmc_unknown).unwrap();
+        fs::write(mmc_unknown.join("size"), "500000000\n").unwrap();
+        fs::write(mmc_unknown.join("ro"), "0\n").unwrap();
+        fs::write(mmc_unknown.join("removable"), "0\n").unwrap();
+
+        // mmcblk2: real soldered eMMC (`type=MMC`) -> MUST qualify!
+        let emmc = sb2.join("mmcblk2");
+        fs::create_dir_all(emmc.join("device")).unwrap();
+        fs::write(emmc.join("size"), "500000000\n").unwrap();
+        fs::write(emmc.join("ro"), "0\n").unwrap();
+        fs::write(emmc.join("removable"), "0\n").unwrap();
+        fs::write(emmc.join("device/type"), "MMC\n").unwrap();
+
+        // nvme0n1: RAID/LVM member with active `holders/md0` -> MUST be skipped!
+        let raid_member = sb2.join("nvme0n1");
+        fs::create_dir_all(raid_member.join("holders")).unwrap();
+        fs::write(raid_member.join("holders/md0"), "").unwrap();
+        fs::write(raid_member.join("size"), "500000000\n").unwrap();
+        fs::write(raid_member.join("ro"), "0\n").unwrap();
+        fs::write(raid_member.join("removable"), "0\n").unwrap();
+
+        // sde: hosts a loop ISO mounted at a space-containing path `/mnt/My\040USB` -> MUST be skipped!
+        let sde = sb2.join("sde");
+        fs::create_dir_all(sde.join("sde1")).unwrap();
+        fs::write(sde.join("size"), "500000000\n").unwrap();
+        fs::write(sde.join("ro"), "0\n").unwrap();
+        fs::write(sde.join("removable"), "0\n").unwrap();
+        fs::create_dir_all(sc2.join("loop0/loop")).unwrap();
+        fs::write(
+            sc2.join("loop0/loop/backing_file"),
+            "/mnt/My USB/ubuntu.iso\n",
+        )
+        .unwrap();
+        fs::write(
+            &cfg2.proc_mounts,
+            "/dev/loop0 /run/gfl-seed iso9660 ro 0 0\n/dev/sde1 /mnt/My\\040USB exfat ro 0 0\n",
+        )
+        .unwrap();
+
+        assert_eq!(discover_qualifying_internal_disks(&cfg2), vec!["mmcblk2"]);
     }
 }

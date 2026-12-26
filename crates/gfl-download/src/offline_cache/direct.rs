@@ -18,6 +18,7 @@ use super::{
     CACHE_STALL_TIMEOUT, FLOATING_DIRECT_TTL_SECS, MAX_ASSET_BYTES, OfflineCacheEvent,
     StagedDirectPackage,
 };
+use crate::gvariant::{parse_delta_index_from_scratch, validate_ostree_commitmeta};
 use crate::{
     DownloadError, await_with_stall_and_cancel, is_cancelled, is_fatal_io_error,
     parse_content_range, sha256_file,
@@ -40,6 +41,44 @@ pub(super) enum VerifyMode<'a> {
         max_uncompressed: usize,
     },
     ArchiveZ2Filez(&'a str),
+    OstreeCommitMeta,
+    OstreeDeltaIndex {
+        commit_hex: &'a str,
+    },
+}
+
+fn verify_ostree_commitmeta_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat commitmeta: {e}"))?;
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err(format!(
+            "commitmeta size {} out of bounds (1..={max_bytes})",
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read commitmeta: {e}"))?;
+    validate_ostree_commitmeta(&bytes)?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+fn verify_ostree_delta_index_file(
+    path: &Path,
+    commit_hex: &str,
+    max_bytes: u64,
+) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("stat delta index: {e}"))?;
+    if meta.len() == 0 || meta.len() > max_bytes {
+        return Err(format!(
+            "delta index size {} out of bounds (1..={max_bytes})",
+            meta.len()
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("read delta index: {e}"))?;
+    match parse_delta_index_from_scratch(&bytes, commit_hex)? {
+        Some(_) => Ok(hex::encode(Sha256::digest(&bytes))),
+        None => Err(format!(
+            "delta index has no from-scratch static delta for commit `{commit_hex}`"
+        )),
+    }
 }
 
 /// Stream-decompress a gzip file on disk with a hard `max_uncompressed` byte ceiling and verify
@@ -115,7 +154,7 @@ fn meta_sidecar_path(cache_dest: &Path) -> PathBuf {
     cache_dest.with_file_name(format!(".{fname}.meta.json"))
 }
 
-fn temp_part_path(cache_dest: &Path) -> PathBuf {
+pub(super) fn temp_part_path(cache_dest: &Path) -> PathBuf {
     let fname = cache_dest
         .file_name()
         .and_then(|n| n.to_str())
@@ -267,6 +306,8 @@ async fn verify_existing_cache(
             max_uncompressed: usize,
         },
         ArchiveZ2Filez(String),
+        OstreeCommitMeta,
+        OstreeDeltaIndex(String),
     }
     let mode = match verify {
         VerifyMode::None => OwnedVerify::None,
@@ -279,6 +320,10 @@ async fn verify_existing_cache(
             max_uncompressed,
         },
         VerifyMode::ArchiveZ2Filez(s) => OwnedVerify::ArchiveZ2Filez(s.to_string()),
+        VerifyMode::OstreeCommitMeta => OwnedVerify::OstreeCommitMeta,
+        VerifyMode::OstreeDeltaIndex { commit_hex } => {
+            OwnedVerify::OstreeDeltaIndex(commit_hex.to_string())
+        }
     };
     tokio::task::spawn_blocking(move || {
         let meta = std::fs::metadata(&path).ok()?;
@@ -307,6 +352,14 @@ async fn verify_existing_cache(
             }
             OwnedVerify::ArchiveZ2Filez(exp) => {
                 let sha = verify_archive_z2_filez(&path, &exp, max_bytes).ok()?;
+                Some((sha, meta.len()))
+            }
+            OwnedVerify::OstreeCommitMeta => {
+                let sha = verify_ostree_commitmeta_file(&path, max_bytes).ok()?;
+                Some((sha, meta.len()))
+            }
+            OwnedVerify::OstreeDeltaIndex(commit_hex) => {
+                let sha = verify_ostree_delta_index_file(&path, &commit_hex, max_bytes).ok()?;
                 Some((sha, meta.len()))
             }
         }
@@ -646,6 +699,39 @@ pub(super) async fn download_verified_file(
                         let _ = tokio::fs::remove_file(&tmp_dest).await;
                         errors.push(format!("{url}: {reason}"));
                         last_mismatch = Some((exp.to_ascii_lowercase(), reason));
+                        continue;
+                    }
+                }
+            }
+            VerifyMode::OstreeCommitMeta => {
+                let p = tmp_dest.clone();
+                match tokio::task::spawn_blocking(move || {
+                    verify_ostree_commitmeta_file(&p, max_bytes)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                {
+                    Ok(sha) => sha,
+                    Err(reason) => {
+                        let _ = tokio::fs::remove_file(&tmp_dest).await;
+                        errors.push(format!("{url}: {reason}"));
+                        continue;
+                    }
+                }
+            }
+            VerifyMode::OstreeDeltaIndex { commit_hex } => {
+                let p = tmp_dest.clone();
+                let commit_owned = commit_hex.to_string();
+                match tokio::task::spawn_blocking(move || {
+                    verify_ostree_delta_index_file(&p, &commit_owned, max_bytes)
+                })
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))?
+                {
+                    Ok(sha) => sha,
+                    Err(reason) => {
+                        let _ = tokio::fs::remove_file(&tmp_dest).await;
+                        errors.push(format!("{url}: {reason}"));
                         continue;
                     }
                 }
