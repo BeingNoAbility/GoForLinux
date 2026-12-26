@@ -348,7 +348,7 @@ where
     J: Serialize + Clone,
     O: DeserializeOwned,
 {
-    serve_unix_stream_handshake_once_for_uid(guard, token, req, aborted, 0, on_progress)
+    serve_unix_stream_handshake_impl(guard, token, req, aborted, None, 0, on_progress)
 }
 
 pub fn serve_unix_stream_handshake_once_for_uid<J, O>(
@@ -356,6 +356,30 @@ pub fn serve_unix_stream_handshake_once_for_uid<J, O>(
     token: &str,
     req: &J,
     aborted: &AtomicBool,
+    expected_peer_uid: libc::uid_t,
+    on_progress: &mut dyn FnMut(HelperProgress),
+) -> Result<Option<Result<O, String>>, String>
+where
+    J: Serialize + Clone,
+    O: DeserializeOwned,
+{
+    serve_unix_stream_handshake_impl(
+        guard,
+        token,
+        req,
+        aborted,
+        None,
+        expected_peer_uid,
+        on_progress,
+    )
+}
+
+fn serve_unix_stream_handshake_impl<J, O>(
+    guard: &UnixElevSocketGuard,
+    token: &str,
+    req: &J,
+    aborted: &AtomicBool,
+    handshake_complete: Option<&AtomicBool>,
     expected_peer_uid: libc::uid_t,
     on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<Option<Result<O, String>>, String>
@@ -388,6 +412,9 @@ where
                 }
                 if !verify_client_hello_line(&hello_buf, token) {
                     continue;
+                }
+                if let Some(flag) = handshake_complete {
+                    flag.store(true, Ordering::SeqCst);
                 }
 
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
@@ -495,14 +522,27 @@ where
     let mut child = spawn_unix_elevated_child(&helper_args)?;
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_worker = Arc::clone(&aborted);
+    let handshake_complete = Arc::new(AtomicBool::new(false));
+    let handshake_worker = Arc::clone(&handshake_complete);
+    let worker_done = Arc::new(AtomicBool::new(false));
+    let worker_done_flag = Arc::clone(&worker_done);
     let (prog_tx, prog_rx) = mpsc::channel::<HelperProgress>();
 
     let worker = std::thread::spawn(move || {
-        let res = serve_unix_stream_handshake_once::<J, O>(
+        struct DoneGuard(Arc<AtomicBool>);
+        impl Drop for DoneGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _done = DoneGuard(worker_done_flag);
+        let res = serve_unix_stream_handshake_impl::<J, O>(
             &guard,
             &token,
             &req,
             &aborted_worker,
+            Some(&handshake_worker),
+            0,
             &mut |wp| {
                 let _ = prog_tx.send(wp);
             },
@@ -530,8 +570,6 @@ where
             Err(RecvTimeoutError::Timeout) => {
                 if let Ok(Some(st)) = child.try_wait() {
                     exit_status = Some(st);
-                    // Do NOT set `aborted = true` on normal exit: let the socket naturally hit
-                    // EOF so any buffered final `HelperStreamMsg::Done` frame is drained cleanly!
                     break;
                 }
             }
@@ -544,6 +582,27 @@ where
 
     if timed_out || cancelled {
         aborted.store(true, Ordering::SeqCst);
+    } else if exit_status.is_some() {
+        // The elevated child exited (e.g. Polkit/osascript cancel exit 126, or early helper exit).
+        // If it never completed the authenticated handshake, abort the 30-minute `accept()` loop
+        // immediately after a tiny grace window; if it DID complete the handshake, give a bounded
+        // drain window for any buffered `Done` frame on socket EOF before forcing abort.
+        let start = Instant::now();
+        loop {
+            if worker_done.load(Ordering::SeqCst) {
+                break;
+            }
+            let limit = if handshake_complete.load(Ordering::SeqCst) {
+                Duration::from_secs(3)
+            } else {
+                Duration::from_millis(150)
+            };
+            if start.elapsed() >= limit {
+                aborted.store(true, Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
     }
     // Join the socket worker FIRST so on cancel/timeout `{"cmd":"cancel"}` + `Shutdown::Write` +
     // socket EOF are delivered immediately to the elevated helper (and on normal exit, all
@@ -623,5 +682,43 @@ where
                 stderr_txt.trim()
             ))
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_abort_before_handshake_exits_accept_loop_immediately() {
+        let (guard, token) = UnixElevSocketGuard::create_fresh().expect("fresh unix socket");
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_w = Arc::clone(&aborted);
+        let handshake = Arc::new(AtomicBool::new(false));
+        let handshake_w = Arc::clone(&handshake);
+
+        let t0 = Instant::now();
+        let worker = std::thread::spawn(move || {
+            serve_unix_stream_handshake_impl::<String, String>(
+                &guard,
+                &token,
+                &"noop".to_string(),
+                &aborted_w,
+                Some(&handshake_w),
+                unsafe { libc::geteuid() },
+                &mut |_| {},
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!handshake.load(Ordering::SeqCst));
+        aborted.store(true, Ordering::SeqCst);
+        let res = worker.join().expect("unix worker join");
+        assert!(matches!(res, Ok(None)));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "unix accept loop should exit immediately on abort, took {:?}",
+            t0.elapsed()
+        );
     }
 }

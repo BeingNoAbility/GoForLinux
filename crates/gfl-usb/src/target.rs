@@ -8,6 +8,46 @@ use crate::UsbError;
 /// Default aligned staging window size (1 MiB) for [`AlignedSectorDevice`].
 const DEFAULT_ALIGNED_WINDOW_BYTES: usize = 1024 * 1024;
 
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Page4K([u8; 4096]);
+
+/// 4096-byte-aligned byte buffer satisfying Windows raw `\\.\PhysicalDriveN` (`DO_DIRECT_IO` /
+/// `STORAGE_ADAPTER_DESCRIPTOR.AlignmentMask`) user-space memory pointer alignment requirements.
+pub(crate) struct AlignedBuf4K {
+    pages: Vec<Page4K>,
+    len: usize,
+}
+
+impl AlignedBuf4K {
+    pub(crate) fn zeroed(len: usize) -> Self {
+        let count = len.div_ceil(4096).max(1);
+        Self {
+            pages: vec![Page4K([0u8; 4096]); count],
+            len,
+        }
+    }
+}
+
+impl std::ops::Deref for AlignedBuf4K {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: `Page4K` is `#[repr(C, align(4096))]` containing `[u8; 4096]` with no padding,
+        // and `self.pages.len() * 4096 >= self.len`.
+        unsafe { std::slice::from_raw_parts(self.pages.as_ptr().cast::<u8>(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for AlignedBuf4K {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: Same layout invariants as `Deref`; `&mut self` guarantees exclusive access.
+        unsafe { std::slice::from_raw_parts_mut(self.pages.as_mut_ptr().cast::<u8>(), self.len) }
+    }
+}
+
 /// Minimal filesystem sink used by [`crate::populate`].
 pub trait TargetFs {
     fn create_dir_all(&mut self, path: &str) -> Result<(), UsbError>;
@@ -60,25 +100,7 @@ impl TargetFs for DirTarget {
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.custom_flags(0x0020_0000);
-        }
-        let raw_file = opts.open(&p)?;
-        if !raw_file.metadata()?.file_type().is_file() {
-            return Err(UsbError::UnsafePath(format!(
-                "refusing non-regular target `{}`",
-                p.display()
-            )));
-        }
+        let raw_file = crate::offline_stage::open_write_nofollow(&p)?;
         let mut f = io::BufWriter::with_capacity(1 << 20, raw_file);
         copy_exact(data, &mut f, len, path)?;
         f.flush()?;
@@ -172,11 +194,11 @@ impl<T> Seek for PartitionSlice<T> {
 /// sub-sector writes (MBR, GPT headers, FAT/ISO metadata) perform aligned
 /// read-modify-write transparently.
 pub struct AlignedSectorDevice<T: Read + Write + Seek> {
-    inner: T,
+    inner: Option<T>,
     device_len: u64,
     sector_align: usize,
     pos: u64,
-    buf: Vec<u8>,
+    buf: AlignedBuf4K,
     win_start: u64,
     win_len: usize,
     win_dirty: bool,
@@ -201,11 +223,11 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
         let buf_cap = DEFAULT_ALIGNED_WINDOW_BYTES.max(sector_align);
         debug_assert_eq!(buf_cap % sector_align, 0);
         Ok(Self {
-            inner,
+            inner: Some(inner),
             device_len,
             sector_align,
             pos: 0,
-            buf: vec![0u8; buf_cap],
+            buf: AlignedBuf4K::zeroed(buf_cap),
             win_start: 0,
             win_len: 0,
             win_dirty: false,
@@ -220,10 +242,20 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
         self.sector_align
     }
 
+    #[inline]
+    fn inner_mut(&mut self) -> &mut T {
+        self.inner
+            .as_mut()
+            .expect("AlignedSectorDevice inner handle unavailable")
+    }
+
     /// Flush any pending dirty aligned sectors and return the inner device.
     pub fn into_inner(mut self) -> io::Result<T> {
         self.flush()?;
-        Ok(self.inner)
+        Ok(self
+            .inner
+            .take()
+            .expect("AlignedSectorDevice inner handle already moved"))
     }
 
     /// Physical I/O transfer size for the block starting at `block_off` (`sector_align` for all
@@ -243,11 +275,11 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
                 let tail_block_off = self.win_start + (self.win_len - rem_in_blk) as u64;
                 let tail_blk_len = self.block_io_len(tail_block_off);
                 if rem_in_blk < tail_blk_len {
-                    let mut tail_buf = vec![0u8; tail_blk_len];
+                    let mut tail_buf = AlignedBuf4K::zeroed(tail_blk_len);
                     read_aligned_into(
-                        &mut self.inner,
+                        self.inner.as_mut().expect("AlignedSectorDevice active"),
                         tail_block_off,
-                        &mut tail_buf,
+                        &mut tail_buf[..tail_blk_len],
                         crate::gpt::LBA as usize,
                         true,
                     )?;
@@ -258,7 +290,7 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
                 }
             }
             write_aligned_all(
-                &mut self.inner,
+                self.inner.as_mut().expect("AlignedSectorDevice active"),
                 self.win_start,
                 &self.buf[..self.win_len],
                 crate::gpt::LBA as usize,
@@ -266,6 +298,14 @@ impl<T: Read + Write + Seek> AlignedSectorDevice<T> {
             self.win_dirty = false;
         }
         Ok(())
+    }
+}
+
+impl<T: Read + Write + Seek> Drop for AlignedSectorDevice<T> {
+    fn drop(&mut self) {
+        if self.inner.is_some() && self.win_dirty {
+            let _ = self.flush_window();
+        }
     }
 }
 
@@ -358,10 +398,13 @@ impl<T: Read + Write + Seek> Read for AlignedSectorDevice<T> {
             let block_off = (self.pos / align_u64) * align_u64;
             let in_block = (self.pos - block_off) as usize;
 
-            if in_block == 0 && rem.len() >= self.sector_align {
+            if in_block == 0
+                && rem.len() >= self.sector_align
+                && (rem.as_ptr() as usize).is_multiple_of(self.sector_align)
+            {
                 let direct = (rem.len() / self.sector_align) * self.sector_align;
                 read_aligned_into(
-                    &mut self.inner,
+                    self.inner.as_mut().expect("AlignedSectorDevice active"),
                     self.pos,
                     &mut rem[..direct],
                     self.sector_align,
@@ -372,20 +415,34 @@ impl<T: Read + Write + Seek> Read for AlignedSectorDevice<T> {
                 continue;
             }
 
-            // Load single aligned sector (or 512B-aligned tail block) into clean cache window.
-            let blk_len = self.block_io_len(block_off);
+            // Load aligned window (at least one block; up to full 1 MiB staging buffer when reading
+            // larger spans into unaligned caller buffers) into our 4K-aligned cache window.
+            let rem_dev = self.device_len.saturating_sub(block_off);
+            let want_read = (in_block + rem.len()).min(self.buf.len());
+            let read_len = if want_read > self.sector_align {
+                let aligned_want = ((want_read.div_ceil(self.sector_align)) * self.sector_align)
+                    .min(self.buf.len());
+                let capped = (aligned_want as u64).min(rem_dev) as usize;
+                if capped >= self.sector_align {
+                    (capped / self.sector_align) * self.sector_align
+                } else {
+                    self.block_io_len(block_off)
+                }
+            } else {
+                self.block_io_len(block_off)
+            };
             self.win_start = block_off;
             self.win_len = 0;
             self.win_dirty = false;
             read_aligned_into(
-                &mut self.inner,
+                self.inner.as_mut().expect("AlignedSectorDevice active"),
                 block_off,
-                &mut self.buf[..blk_len],
+                &mut self.buf[..read_len],
                 crate::gpt::LBA as usize,
                 false,
             )?;
-            self.win_len = blk_len;
-            let n = rem.len().min(blk_len - in_block);
+            self.win_len = read_len;
+            let n = rem.len().min(read_len - in_block);
             rem[..n].copy_from_slice(&self.buf[in_block..in_block + n]);
             self.pos += n as u64;
             rem = &mut rem[n..];
@@ -441,9 +498,12 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
                 && self.pos == self.win_start + self.win_len as u64
                 && self.win_len < self.buf.len()
             {
-                // If caller handed us a huge (>= 1 MiB) buffer at an aligned boundary,
-                // flush the dirty prefix and let Case C stream directly without copying.
-                if self.win_len.is_multiple_of(self.sector_align) && rem.len() >= self.buf.len() {
+                // If caller handed us a huge (>= 1 MiB) buffer at an aligned offset AND aligned
+                // memory address, flush the dirty prefix and let Case C stream directly without copying.
+                if self.win_len.is_multiple_of(self.sector_align)
+                    && rem.len() >= self.buf.len()
+                    && (rem.as_ptr() as usize).is_multiple_of(self.sector_align)
+                {
                     self.flush_window()?;
                     self.win_len = 0;
                     continue;
@@ -471,18 +531,26 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
             let block_off = (self.pos / align_u64) * align_u64;
             let in_block = (self.pos - block_off) as usize;
 
-            if in_block == 0 && rem.len() >= self.buf.len() {
-                // Fast zero-copy pass-through for large (>= 1 MiB) sector-aligned chunks!
+            if in_block == 0
+                && rem.len() >= self.buf.len()
+                && (rem.as_ptr() as usize).is_multiple_of(self.sector_align)
+            {
+                // Fast zero-copy pass-through for large (>= 1 MiB) sector- & address-aligned chunks!
                 let direct = (rem.len() / self.sector_align) * self.sector_align;
-                write_aligned_all(&mut self.inner, self.pos, &rem[..direct], self.sector_align)?;
+                write_aligned_all(
+                    self.inner.as_mut().expect("AlignedSectorDevice active"),
+                    self.pos,
+                    &rem[..direct],
+                    self.sector_align,
+                )?;
                 self.pos += direct as u64;
                 rem = &rem[direct..];
                 continue;
             }
 
             if in_block == 0 {
-                // Start coalescing in our 1 MiB window with zero disk reads (if flushed before a
-                // full sector completes, `flush_window()` merges the single untouched tail block).
+                // Start coalescing in our 1 MiB 4K-aligned window with zero disk reads (if flushed
+                // before a full sector completes, `flush_window()` merges the single untouched tail block).
                 let take = rem.len().min(self.buf.len());
                 self.win_start = self.pos;
                 self.buf[..take].copy_from_slice(&rem[..take]);
@@ -501,7 +569,7 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
             let blk_len = self.block_io_len(block_off);
             self.win_start = block_off;
             read_aligned_into(
-                &mut self.inner,
+                self.inner.as_mut().expect("AlignedSectorDevice active"),
                 block_off,
                 &mut self.buf[..blk_len],
                 crate::gpt::LBA as usize,
@@ -520,7 +588,7 @@ impl<T: Read + Write + Seek> Write for AlignedSectorDevice<T> {
 
     fn flush(&mut self) -> io::Result<()> {
         self.flush_window()?;
-        self.inner.flush()
+        self.inner_mut().flush()
     }
 }
 
@@ -611,6 +679,13 @@ mod tests {
                 buf.len(),
                 self.align
             );
+            assert_eq!(
+                buf.as_ptr() as usize % self.align,
+                0,
+                "unaligned read buffer pointer {:p} (align {})",
+                buf.as_ptr(),
+                self.align
+            );
             let start = self.pos as usize;
             let end = start + buf.len();
             assert!(
@@ -637,6 +712,13 @@ mod tests {
                 !buf.is_empty() && buf.len().is_multiple_of(self.align),
                 "unaligned write length {} (align {})",
                 buf.len(),
+                self.align
+            );
+            assert_eq!(
+                buf.as_ptr() as usize % self.align,
+                0,
+                "unaligned write buffer pointer {:p} (align {})",
+                buf.as_ptr(),
                 self.align
             );
             let start = self.pos as usize;
@@ -961,5 +1043,44 @@ mod tests {
         );
         assert!(raw.data[end - tail.len()..end].iter().all(|&b| b == 0x77));
         assert!(raw.data[end..].iter().all(|&b| b == 0xAA));
+    }
+
+    #[test]
+    fn unaligned_caller_slice_pointers_never_reach_raw_physical_device() {
+        // Regression test for P0-03: odd-address (1-byte aligned) caller slices of >= 1 MiB
+        // written/read at 4K-aligned offsets (and after unaligned prefix hits) must still hand
+        // strictly 4096-byte-aligned buffer pointers to the underlying raw disk handle.
+        let size = 4 * 1024 * 1024;
+        let raw = StrictAlignedStorage::new(size, 4096);
+        let mut dev = AlignedSectorDevice::new(raw, size as u64, 4096).unwrap();
+
+        // Force odd 1-byte pointer alignment (`+1` offset inside backing vec).
+        let backing_w: Vec<u8> = (0..(2 * 1024 * 1024 + 17))
+            .map(|i| (i * 13 + 5) as u8)
+            .collect();
+        let odd_slice = &backing_w[1..1 + 2 * 1024 * 1024];
+        assert_ne!(odd_slice.as_ptr() as usize % 4096, 0);
+
+        dev.seek(SeekFrom::Start(4096)).unwrap();
+        dev.write_all(odd_slice).unwrap();
+        dev.flush().unwrap();
+
+        // Also test reading a large span starting at an unaligned offset into an odd-pointer slice,
+        // which hits the cached window prefix first and then shifts `rem` to another unaligned ptr.
+        let mut backing_r = vec![0u8; 2 * 1024 * 1024 + 17];
+        let odd_out = &mut backing_r[1..1 + 2 * 1024 * 1024];
+        assert_ne!(odd_out.as_ptr() as usize % 4096, 0);
+        dev.seek(SeekFrom::Start(4096)).unwrap();
+        dev.read_exact(odd_out).unwrap();
+        assert_eq!(odd_out, odd_slice);
+
+        // Verify Drop flushes dirty writes even without an explicit `flush()`.
+        let mut buf_drop = io::Cursor::new(vec![0u8; 16 * 1024]);
+        {
+            let mut drop_dev = AlignedSectorDevice::new(&mut buf_drop, 16 * 1024, 4096).unwrap();
+            drop_dev.seek(SeekFrom::Start(512)).unwrap();
+            drop_dev.write_all(b"DROP-FLUSHED").unwrap();
+        }
+        assert_eq!(&buf_drop.into_inner()[512..524], b"DROP-FLUSHED");
     }
 }

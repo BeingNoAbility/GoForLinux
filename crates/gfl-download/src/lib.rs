@@ -1641,8 +1641,10 @@ async fn attempt_at_offset(
     let final_gained = offset.saturating_sub(initial_offset);
     let final_bps = smoothed_bps
         .map(|v| v.round() as u64)
-        .or_else(|| {
-            (final_dt >= 0.001 && final_gained > 0).then(|| (final_gained as f64 / final_dt) as u64)
+        .or(if final_dt >= 0.001 && final_gained > 0 {
+            Some((final_gained as f64 / final_dt) as u64)
+        } else {
+            None
         })
         .filter(|&v| v > 0);
 

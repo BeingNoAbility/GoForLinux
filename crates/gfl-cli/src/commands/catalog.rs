@@ -94,6 +94,7 @@ pub fn generate_catalog_keypair_files(
     password: Option<String>,
     force: bool,
 ) -> Result<String, CliError> {
+    #[cfg(unix)]
     use std::io::Write as _;
 
     if !force && (out_pub.exists() || out_key.exists()) {

@@ -79,6 +79,7 @@ export interface HostPreflightReport {
 export type WifiImportOutcome =
   | { status: "imported"; wifi: WifiConfig }
   | { status: "enterprise_unsupported"; ssid: string; auth: string }
+  | { status: "location_permission_required" }
   | { status: "no_active_wifi" };
 
 export interface CachedIsoEntry {

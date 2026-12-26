@@ -391,7 +391,7 @@ struct ReadCacheSlot {
     start: u64,
     len: usize,
     tick: u64,
-    buf: Vec<u8>,
+    buf: crate::target::AlignedBuf4K,
 }
 
 /// Sector-aligned read-only wrapper with a small multi-slot LRU cache so [`verify_usb_image`] and
@@ -426,7 +426,7 @@ impl<'a, T: Read + Seek> AlignedReadDevice<'a, T> {
                 start: 0,
                 len: 0,
                 tick: 0,
-                buf: vec![0u8; win_cap],
+                buf: crate::target::AlignedBuf4K::zeroed(win_cap),
             })
             .collect();
         Ok(Self {

@@ -9,10 +9,10 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::time::Duration;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
-    DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
-    SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
-    SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
-    SetupDiGetDevicePropertyW,
+    CM_Get_Device_IDW, CM_Get_Parent, CR_SUCCESS, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+    SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA,
+    SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+    SetupDiGetDeviceInterfaceDetailW, SetupDiGetDevicePropertyW,
 };
 use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_InLocalMachineContainer, DEVPROP_TYPE_BOOLEAN,
@@ -33,13 +33,13 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT,
     FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION,
-    GUID_DEVINTERFACE_DISK, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_UPDATE_PROPERTIES, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_INFORMATION_GPT,
-    PARTITION_INFORMATION_MBR, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PARTITION_STYLE_RAW,
-    PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY, StorageAccessAlignmentProperty,
-    StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    GUID_DEVINTERFACE_DISK, GUID_DEVINTERFACE_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_UPDATE_PROPERTIES,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
+    PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR,
+    PARTITION_STYLE_RAW, PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+    StorageAccessAlignmentProperty, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
@@ -154,9 +154,10 @@ fn open_metadata_handle(path: &str) -> Option<OwnedHandle> {
     }
 }
 
-/// Read all physical drive numbers backing a volume handle (`\\.\C:`, `\\.\E:`, or `\\?\Volume{...}`),
-/// supporting multi-extent dynamic / Storage Spaces volumes as well as single-disk partitions.
-fn volume_disk_numbers(handle: &OwnedHandle) -> Vec<u32> {
+/// Return `(disk_number, extent_key)` pairs for a volume handle so callers can identify all
+/// backing disks AND deduplicate symbolic links (`\\?\Volume{GUID}`, `\\.\E:`, and SetupAPI
+/// `\\?\storage#volume#...` interface paths) that resolve to the exact same disk partition.
+fn volume_disk_extents(handle: &OwnedHandle) -> Vec<(u32, u64)> {
     let mut raw = vec![0u8; 512];
     let mut returned = 0u32;
     let mut ok = unsafe {
@@ -206,9 +207,12 @@ fn volume_disk_numbers(handle: &OwnedHandle) -> Vec<u32> {
                 break;
             }
             let disk_off = base + offset_of!(DISK_EXTENT, DiskNumber);
+            let start_off = base + offset_of!(DISK_EXTENT, StartingOffset);
             let num = u32::from_ne_bytes(raw[disk_off..disk_off + 4].try_into().unwrap());
-            if !out.contains(&num) {
-                out.push(num);
+            let start = i64::from_ne_bytes(raw[start_off..start_off + 8].try_into().unwrap());
+            let entry = (num, start as u64);
+            if !out.contains(&entry) {
+                out.push(entry);
             }
         }
         if !out.is_empty() {
@@ -230,10 +234,24 @@ fn volume_disk_numbers(handle: &OwnedHandle) -> Vec<u32> {
         )
     };
     if ok != 0 {
-        vec![num.DeviceNumber]
+        // Distinguish partition-number fallback key from byte offsets by tagging the top bit.
+        vec![(
+            num.DeviceNumber,
+            (1u64 << 63) | (num.PartitionNumber as u64),
+        )]
     } else {
         Vec::new()
     }
+}
+
+fn volume_disk_numbers(handle: &OwnedHandle) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (num, _) in volume_disk_extents(handle) {
+        if !out.contains(&num) {
+            out.push(num);
+        }
+    }
+    out
 }
 
 /// EFI System Partition GPT type GUID (`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`) in mixed-endian
@@ -242,14 +260,75 @@ const GPT_EFI_SYSTEM_GUID_BYTES: [u8; 16] = [
     0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
 
-/// Query `DEVPKEY_Device_InLocalMachineContainer` across present disk device interfaces to
-/// confirm that `PhysicalDrive{disk_number}` lives **outside** the local machine chassis container
-/// (e.g. a real external Thunderbolt / USB4 NVMe enclosure rather than an internal M.2/U.2/PCIe
-/// NVMe slot or VM virtual NVMe controller with BIOS PCIe Hot-Plug enabled).
+#[derive(Debug, Clone, Copy, Default)]
+struct DiskPnpLocality {
+    /// `DEVPKEY_Device_InLocalMachineContainer == DEVPROP_FALSE` (device sits outside chassis).
+    external_container: bool,
+    /// At least one PnP ancestor has a USB / UASP / USB4 enumerator (`USB\`, `USBSTOR\`, etc.).
+    parent_is_usb: bool,
+    /// Device or ancestor belongs to a virtual/synthetic bus (`VMBUS\`, `ROOT\`, `SWD\`).
+    is_virtual_bus: bool,
+}
+
+fn classify_pnp_ancestor_ids(dev_path: &str, ancestor_ids: &[String]) -> (bool, bool) {
+    let mut parent_is_usb = false;
+    let mut is_virtual_bus = false;
+    let path_up = dev_path.to_ascii_uppercase();
+    if path_up.contains("VMBUS") || path_up.contains("SWD#") {
+        is_virtual_bus = true;
+    }
+    if path_up.contains("USBSTOR#") || path_up.contains("UASPSTOR#") {
+        parent_is_usb = true;
+    }
+    for id in ancestor_ids {
+        let up = id.trim().to_ascii_uppercase();
+        if up.starts_with("VMBUS\\")
+            || up.starts_with("ROOT\\ISCSIPRT")
+            || up.starts_with("ROOT\\SPACEPORT")
+            || up.starts_with("SWD\\")
+        {
+            is_virtual_bus = true;
+        }
+        if up.starts_with("USB\\")
+            || up.starts_with("USBSTOR\\")
+            || up.starts_with("USB4\\")
+            || up.starts_with("UASPSTOR\\")
+        {
+            parent_is_usb = true;
+        }
+    }
+    (parent_is_usb, is_virtual_bus)
+}
+
+fn collect_pnp_ancestor_ids(start_dev_inst: u32) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut cur = start_dev_inst;
+    for _ in 0..8 {
+        let mut buf = [0u16; 260];
+        if unsafe { CM_Get_Device_IDW(cur, buf.as_mut_ptr(), buf.len() as u32, 0) } == CR_SUCCESS {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let s = String::from_utf16_lossy(&buf[..end]);
+            if !s.is_empty() {
+                ids.push(s);
+            }
+        }
+        let mut parent = 0u32;
+        if unsafe { CM_Get_Parent(&raw mut parent, cur, 0) } != CR_SUCCESS || parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    ids
+}
+
+/// Query Windows SetupAPI / PnP topology for `PhysicalDrive{disk_number}` to distinguish:
+/// - External Thunderbolt / USB4 NVMe enclosures (`external_container && !is_virtual_bus`, even
+///   when `DeviceHotplug == false` under Windows "Better performance" policy);
+/// - External USB UASP SSD enclosures reporting `BusTypeScsi` (`external_container && parent_is_usb
+///   && !is_virtual_bus`), while keeping Hyper-V SCSI (`VMBUS\`), iSCSI, and internal SCSI blocked.
 ///
-/// Fails closed (`false` -> treat as internal `StorageBus::Nvme`) whenever SetupAPI cannot prove
-/// the drive is external.
-fn is_nvme_external_thunderbolt_disk(disk_number: u32) -> bool {
+/// Fails closed (`None`) whenever SetupAPI cannot prove external locality.
+fn query_disk_pnp_locality(disk_number: u32) -> Option<DiskPnpLocality> {
     let disk_guid = GUID_DEVINTERFACE_DISK;
     let hdev = unsafe {
         SetupDiGetClassDevsW(
@@ -260,7 +339,7 @@ fn is_nvme_external_thunderbolt_disk(disk_number: u32) -> bool {
         )
     };
     if hdev == -1 || hdev == 0 {
-        return false;
+        return None;
     }
 
     struct DevInfoGuard(windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
@@ -308,7 +387,6 @@ fn is_nvme_external_thunderbolt_disk(disk_number: u32) -> bool {
         let mut detail_buf = vec![0u8; required as usize];
         let mut dev_info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
         dev_info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
-        // Write `cbSize` of `SP_DEVICE_INTERFACE_DETAIL_DATA_W` (8 on x64, 6 on x86).
         let cb_size = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
         detail_buf[0..4].copy_from_slice(&cb_size.to_ne_bytes());
 
@@ -359,7 +437,7 @@ fn is_nvme_external_thunderbolt_disk(disk_number: u32) -> bool {
         }
 
         let mut prop_type = 0u32;
-        let mut in_local_container = 0u8;
+        let mut in_local_container = 1u8;
         let prop_key = DEVPKEY_Device_InLocalMachineContainer;
         let prop_ok = unsafe {
             SetupDiGetDevicePropertyW(
@@ -373,10 +451,27 @@ fn is_nvme_external_thunderbolt_disk(disk_number: u32) -> bool {
                 0,
             )
         };
-        // `DEVPROP_FALSE` (`0`) proves the disk is outside the local machine container (external).
-        return prop_ok != 0 && prop_type == DEVPROP_TYPE_BOOLEAN && in_local_container == 0;
+        let external_container =
+            prop_ok != 0 && prop_type == DEVPROP_TYPE_BOOLEAN && in_local_container == 0;
+        let ancestors = collect_pnp_ancestor_ids(dev_info.DevInst);
+        let (parent_is_usb, is_virtual_bus) = classify_pnp_ancestor_ids(&dev_path, &ancestors);
+        return Some(DiskPnpLocality {
+            external_container,
+            parent_is_usb,
+            is_virtual_bus,
+        });
     }
-    false
+    None
+}
+
+fn is_external_thunderbolt_nvme(disk_number: u32) -> bool {
+    query_disk_pnp_locality(disk_number)
+        .is_some_and(|loc| loc.external_container && !loc.is_virtual_bus)
+}
+
+fn is_external_usb_uasp_scsi(disk_number: u32) -> bool {
+    query_disk_pnp_locality(disk_number)
+        .is_some_and(|loc| loc.external_container && loc.parent_is_usb && !loc.is_virtual_bus)
 }
 
 /// Returns `true` if `handle` has a GPT EFI System Partition on an internal (non-USB/non-Thunderbolt)
@@ -409,14 +504,15 @@ fn internal_disk_hosts_gpt_esp(num: u32, handle: HANDLE) -> bool {
     if raw_bus == BusTypeUsb {
         return false;
     }
-    if raw_bus == BusTypeNvme
-        && query_device_hotplug_info(handle) == Some(true)
-        && is_nvme_external_thunderbolt_disk(num)
-    {
+    if raw_bus == BusTypeNvme && is_external_thunderbolt_nvme(num) {
+        return false;
+    }
+    if raw_bus == BusTypeScsi && is_external_usb_uasp_scsi(num) {
         return false;
     }
 
-    let mut layout_buf = vec![0u8; 16 * 1024];
+    // 32 KiB comfortably holds a full 128-partition GPT `DRIVE_LAYOUT_INFORMATION_EX` (~18.5 KiB).
+    let mut layout_buf = vec![0u8; 32 * 1024];
     let mut layout_ret = 0u32;
     let layout_ok = unsafe {
         DeviceIoControl(
@@ -622,29 +718,6 @@ fn read_u32_ne(buf: &[u8], offset: usize) -> u32 {
         .unwrap_or(0)
 }
 
-/// Query `IOCTL_STORAGE_GET_HOTPLUG_INFO` (`0x002D0C14`, `FILE_ANY_ACCESS`) to identify external
-/// hot-pluggable PCIe/Thunderbolt/USB4 NVMe enclosures on Windows.
-fn query_device_hotplug_info(handle: HANDLE) -> Option<bool> {
-    const IOCTL_STORAGE_GET_HOTPLUG_INFO: u32 = 0x002D_0C14;
-    // `STORAGE_HOTPLUG_INFO`: `Size: u32` (0..4), `MediaRemovable: u8` (4),
-    // `MediaHotplug: u8` (5), `DeviceHotplug: u8` (6), `WriteCacheEnableOverride: u8` (7).
-    let mut out = [0u8; 8];
-    let mut returned = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_GET_HOTPLUG_INFO,
-            std::ptr::null(),
-            0,
-            out.as_mut_ptr().cast(),
-            out.len() as u32,
-            &raw mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0 && returned >= 7).then(|| out[6] != 0)
-}
-
 /// Query `StorageDeviceSeekPenaltyProperty` (`PropertyId = 7`) to check whether the device incurs
 /// mechanical rotational seek penalty (`Some(true)` = HDD, `Some(false)` = flash/SSD).
 fn query_incurs_seek_penalty(handle: HANDLE) -> Option<bool> {
@@ -771,16 +844,19 @@ fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Op
         x if x == BusTypeUsb => StorageBus::Usb,
         x if x == BusTypeSata => StorageBus::Sata,
         x if x == BusTypeNvme => {
-            if !is_system_disk
-                && query_device_hotplug_info(handle) == Some(true)
-                && is_nvme_external_thunderbolt_disk(num)
-            {
+            if !is_system_disk && is_external_thunderbolt_nvme(num) {
                 StorageBus::Thunderbolt
             } else {
                 StorageBus::Nvme
             }
         }
-        x if x == BusTypeScsi => StorageBus::Scsi,
+        x if x == BusTypeScsi => {
+            if !is_system_disk && is_external_usb_uasp_scsi(num) {
+                StorageBus::Usb
+            } else {
+                StorageBus::Scsi
+            }
+        }
         x if x == BusTypeVirtual => StorageBus::Virtual,
         x => StorageBus::Other(x as u32),
     };
@@ -1056,12 +1132,40 @@ pub(crate) fn update_disk_properties(file: &std::fs::File) -> Result<(), Platfor
 /// left behind by Etcher, Fedora Media Writer, Rufus, or Ventoy), deduplicating against
 /// `GetLogicalDrives()` (`A:`..=`Z:`), and returning the open locked volume handles so Windows
 /// cannot re-mount or write to those volumes during raw I/O.
+fn register_volume_if_on_disk(
+    disk_number: u32,
+    vol_dev: String,
+    display_name: String,
+    targets: &mut Vec<(String, String)>,
+    seen_devs: &mut Vec<String>,
+    seen_extents: &mut Vec<(u32, u64)>,
+) {
+    let key = vol_dev.to_ascii_lowercase();
+    if seen_devs.contains(&key) {
+        return;
+    }
+    let Some(meta) = open_metadata_handle(&vol_dev) else {
+        return;
+    };
+    let extents = volume_disk_extents(&meta);
+    if !extents.iter().any(|&(d, _)| d == disk_number) {
+        return;
+    }
+    if extents.iter().any(|e| seen_extents.contains(e)) {
+        return;
+    }
+    seen_devs.push(key);
+    seen_extents.extend(extents);
+    targets.push((vol_dev, display_name));
+}
+
 fn lock_and_dismount_usb_volumes(
     disk_number: u32,
     disk_id: &str,
 ) -> Result<Vec<std::fs::File>, PlatformError> {
     let mut targets: Vec<(String, String)> = Vec::new();
     let mut seen_devs: Vec<String> = Vec::new();
+    let mut seen_extents: Vec<(u32, u64)> = Vec::new();
 
     // 1. Enumerate every mounted or letterless volume GUID (`\\?\Volume{...}\`) on the system.
     let mut vol_buf = [0u16; 260];
@@ -1076,16 +1180,14 @@ fn lock_and_dismount_usb_volumes(
             let raw_vol = String::from_utf16_lossy(&vol_buf[..end]);
             let vol_dev = raw_vol.trim_end_matches('\\').to_string();
             if !vol_dev.is_empty() {
-                let key = vol_dev.to_ascii_lowercase();
-                if !seen_devs.contains(&key) {
-                    let is_on_disk = open_metadata_handle(&vol_dev)
-                        .map(|meta| volume_disk_numbers(&meta).contains(&disk_number))
-                        .unwrap_or(false);
-                    if is_on_disk {
-                        seen_devs.push(key);
-                        targets.push((vol_dev.clone(), vol_dev));
-                    }
-                }
+                register_volume_if_on_disk(
+                    disk_number,
+                    vol_dev.clone(),
+                    vol_dev,
+                    &mut targets,
+                    &mut seen_devs,
+                    &mut seen_extents,
+                );
             }
             vol_buf.fill(0);
             let next_ok =
@@ -1096,7 +1198,7 @@ fn lock_and_dismount_usb_volumes(
         }
     }
 
-    // 2. Also check logical drive letters (`A:`..=`Z:`), deduplicating against volume GUIDs
+    // 2. Also check logical drive letters (`A:`..=`Z:`), deduplicating against volume GUIDs & extents
     //    so we never open a second conflicting handle to an already-discovered volume.
     let mask = unsafe { GetLogicalDrives() };
     for bit in 0..26u32 {
@@ -1130,16 +1232,110 @@ fn lock_and_dismount_usb_volumes(
         }
 
         let vol_dev = format!(r"\\.\{letter}:");
-        let key = vol_dev.to_ascii_lowercase();
-        if seen_devs.contains(&key) {
-            continue;
+        register_volume_if_on_disk(
+            disk_number,
+            vol_dev,
+            format!("{letter}:"),
+            &mut targets,
+            &mut seen_devs,
+            &mut seen_extents,
+        );
+    }
+
+    // 3. Also enumerate `GUID_DEVINTERFACE_VOLUME` via SetupAPI to catch non-MountMgr GPT EFI
+    //    System Partitions (`GFLBOOT`, `GFLTOGOEFI`, `VTOYEFI`) and hidden volumes that
+    //    `FindFirstVolumeW` omits even though `volmgr.sys` created a `\Device\HarddiskVolumeX`.
+    let vol_guid = GUID_DEVINTERFACE_VOLUME;
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            &raw const vol_guid,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if hdev != -1 && hdev != 0 {
+        struct VolDevInfoGuard(windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+        impl Drop for VolDevInfoGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
         }
-        let is_on_disk = open_metadata_handle(&vol_dev)
-            .map(|h| volume_disk_numbers(&h).contains(&disk_number))
-            .unwrap_or(false);
-        if is_on_disk {
-            seen_devs.push(key);
-            targets.push((vol_dev, format!("{letter}:")));
+        let _vol_guard = VolDevInfoGuard(hdev);
+        let mut idx = 0u32;
+        loop {
+            let mut iface: SP_DEVICE_INTERFACE_DATA = unsafe { std::mem::zeroed() };
+            iface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
+            if unsafe {
+                SetupDiEnumDeviceInterfaces(
+                    hdev,
+                    std::ptr::null(),
+                    &raw const vol_guid,
+                    idx,
+                    &raw mut iface,
+                )
+            } == 0
+            {
+                break;
+            }
+            idx += 1;
+
+            let mut required = 0u32;
+            unsafe {
+                SetupDiGetDeviceInterfaceDetailW(
+                    hdev,
+                    &raw const iface,
+                    std::ptr::null_mut(),
+                    0,
+                    &raw mut required,
+                    std::ptr::null_mut(),
+                );
+            }
+            if required == 0 || required > 65_536 {
+                continue;
+            }
+            let mut detail_buf = vec![0u8; required as usize];
+            let cb_size = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            detail_buf[0..4].copy_from_slice(&cb_size.to_ne_bytes());
+            if unsafe {
+                SetupDiGetDeviceInterfaceDetailW(
+                    hdev,
+                    &raw const iface,
+                    detail_buf.as_mut_ptr().cast(),
+                    required,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            } == 0
+            {
+                continue;
+            }
+            let path_off = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
+            if path_off >= detail_buf.len() {
+                continue;
+            }
+            let wide_slice: Vec<u16> = detail_buf[path_off..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_ne_bytes(c))
+                .take_while(|&u| u != 0)
+                .collect();
+            let vol_dev = String::from_utf16_lossy(&wide_slice)
+                .trim_end_matches('\\')
+                .to_string();
+            if !vol_dev.is_empty() {
+                register_volume_if_on_disk(
+                    disk_number,
+                    vol_dev.clone(),
+                    vol_dev,
+                    &mut targets,
+                    &mut seen_devs,
+                    &mut seen_extents,
+                );
+            }
         }
     }
 
@@ -2043,5 +2239,39 @@ mod tests {
         assert_eq!(free_drive_letters_from_mask(0).first().copied(), Some('D'));
         // When D..=Z are all occupied, returns empty.
         assert!(free_drive_letters_from_mask(0x03FF_FFF8).is_empty());
+    }
+
+    #[test]
+    fn classify_pnp_ancestors_admits_usb_uasp_and_blocks_hyperv_and_internal_scsi() {
+        // Real UASP USB-NVMe enclosure reporting BusTypeScsi: parent chain has USB\ -> admitted.
+        let (usb, virt) = classify_pnp_ancestor_ids(
+            r"\\?\scsi#disk&ven_realtek&prod_rtl9210b#000000#{53f56307}",
+            &[
+                r"SCSI\DISK&VEN_REALTEK&PROD_RTL9210B\000000".into(),
+                r"USB\VID_0BDA&PID_9210\0123456789".into(),
+                r"PCI\VEN_1022&DEV_149C".into(),
+            ],
+        );
+        assert!(usb && !virt);
+
+        // Hyper-V virtual SCSI disk: VMBUS ancestor -> blocked as virtual!
+        let (usb_hv, virt_hv) = classify_pnp_ancestor_ids(
+            r"\\?\scsi#disk&ven_msft&prod_virtual_disk#000000#{53f56307}",
+            &[
+                r"SCSI\DISK&VEN_MSFT&PROD_VIRTUAL_DISK\000000".into(),
+                r"VMBUS\{ba6163d9-04a1-4d29-b605-72e2ffb1dc7f}".into(),
+            ],
+        );
+        assert!(!usb_hv && virt_hv);
+
+        // Internal PCIe NVMe / SCSI controller: neither USB nor virtual.
+        let (usb_int, virt_int) = classify_pnp_ancestor_ids(
+            r"\\?\scsi#disk&ven_nvme&prod_samsung#000000#{53f56307}",
+            &[
+                r"SCSI\DISK&VEN_NVME&PROD_SAMSUNG\000000".into(),
+                r"PCI\VEN_144D&DEV_A80A".into(),
+            ],
+        );
+        assert!(!usb_int && !virt_int);
     }
 }

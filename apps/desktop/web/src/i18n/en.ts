@@ -558,6 +558,8 @@ export const en = {
     importWifi: "Import Windows Wi-Fi",
     importingWifi: "Reading WLAN...",
     noActiveWifi: "No active Wi-Fi connection detected on this machine.",
+    wifiLocationPermissionRequired:
+      "Windows 11 blocked Wi-Fi reading because Location Services are off. Enable Settings -> Privacy & security -> Location -> Let desktop apps access your location, or type your SSID and password manually.",
     clearWifi: "Clear Wi-Fi",
     ssid: "Wi-Fi Network Name (SSID)",
     wifiSecurity: "Security",

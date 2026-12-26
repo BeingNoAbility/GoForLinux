@@ -336,9 +336,10 @@ fn verify_connected_client_pid(pipe_handle: HANDLE, expected_pid: &AtomicU32) ->
     }
 }
 
-pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Result<T, String> {
-    const MAX_PIPE_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_PIPE_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_PIPE_AUTH_ATTEMPTS: usize = 8;
 
+pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Result<T, String> {
     let mut pipe_rand = [0u8; 16];
     let mut tok_rand = [0u8; 16];
     getrandom::fill(&mut pipe_rand).map_err(|e| format!("RNG failure: {e}"))?;
@@ -395,55 +396,27 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         .collect::<Vec<_>>()
         .join(" ");
 
+    let aborted = Arc::new(AtomicBool::new(false));
+    let aborted_reader = Arc::clone(&aborted);
+    let connected = Arc::new(AtomicBool::new(false));
+    let connected_reader = Arc::clone(&connected);
+    let reader_done = Arc::new(AtomicBool::new(false));
+    let reader_done_worker = Arc::clone(&reader_done);
+
     let reader = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-        let h = send_pipe_reader.0 as HANDLE;
-        let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-        if conn_ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_PIPE_CONNECTED && err != ERROR_NO_DATA {
-                if err == ERROR_OPERATION_ABORTED {
-                    return Ok(Vec::new());
-                }
-                return Err(format!("ConnectNamedPipe failed (Win32 error {err})"));
+        struct DoneFlag(Arc<AtomicBool>);
+        impl Drop for DoneFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
             }
         }
-        if !verify_connected_client_pid(h, &expected_pid_reader) {
-            unsafe {
-                DisconnectNamedPipe(h);
-            }
-            return Err("Rejected unauthorized Named Pipe client PID".into());
-        }
-        let mut out = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let mut got = 0u32;
-            let read_ok = unsafe {
-                ReadFile(
-                    h,
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len() as u32,
-                    &raw mut got,
-                    std::ptr::null_mut(),
-                )
-            };
-            if read_ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_BROKEN_PIPE || err == ERROR_OPERATION_ABORTED {
-                    break;
-                }
-                return Err(format!(
-                    "ReadFile on helper pipe failed (Win32 error {err})"
-                ));
-            }
-            if got == 0 {
-                break;
-            }
-            if out.len() + (got as usize) > MAX_PIPE_RESPONSE_BYTES {
-                return Err("Elevated helper response exceeded 64 KiB cap".into());
-            }
-            out.extend_from_slice(&chunk[..got as usize]);
-        }
-        Ok(out)
+        let _done_guard = DoneFlag(reader_done_worker);
+        run_win_non_stream_pipe_reader(
+            send_pipe_reader.0 as HANDLE,
+            &expected_pid_reader,
+            &aborted_reader,
+            &connected_reader,
+        )
     });
 
     let verb_w = encode_wide_nul("runas");
@@ -463,6 +436,7 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
     let ok = unsafe { ShellExecuteExW(&raw mut sei) };
     if ok == 0 {
         let err = unsafe { GetLastError() };
+        aborted.store(true, Ordering::SeqCst);
         unsafe {
             CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
         }
@@ -489,6 +463,7 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, 180_000) };
         if wait_rc != WAIT_OBJECT_0 {
             timed_out = true;
+            aborted.store(true, Ordering::SeqCst);
             unsafe {
                 TerminateProcess(sei.hProcess, 1);
                 CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
@@ -500,10 +475,20 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         }
     }
 
-    unsafe {
-        CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
+    if timed_out {
+        let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+    } else {
+        // Give the pipe reader a brief window to finish draining if the helper wrote and exited
+        // immediately before aborting an unconnected `ConnectNamedPipe` wait.
+        wait_or_abort_pipe_worker(
+            &connected,
+            &reader_done,
+            &aborted,
+            send_pipe.0 as HANDLE,
+            Path::new(&pipe_name),
+            false,
+        );
     }
-    let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
 
     let raw = reader
         .join()
@@ -553,7 +538,6 @@ where
     O: DeserializeOwned + Send + 'static,
 {
     const PIPE_BUF_BYTES: u32 = 64 * 1024;
-    const MAX_PIPE_AUTH_ATTEMPTS: usize = 8;
     const FLASH_TIMEOUT: Duration = Duration::from_millis(1_800_000);
 
     let mut pipe_rand = [0u8; 16];
@@ -626,9 +610,20 @@ where
     let (prog_tx, prog_rx) = mpsc::channel::<HelperProgress>();
     let aborted = Arc::new(AtomicBool::new(false));
     let aborted_thread = Arc::clone(&aborted);
+    let handshake_complete = Arc::new(AtomicBool::new(false));
+    let handshake_thread = Arc::clone(&handshake_complete);
+    let worker_done = Arc::new(AtomicBool::new(false));
+    let worker_done_thread = Arc::clone(&worker_done);
     let auth_token_thread = auth_token.clone();
 
     let io_worker = std::thread::spawn(move || -> Result<Option<Result<O, String>>, String> {
+        struct DoneFlag(Arc<AtomicBool>);
+        impl Drop for DoneFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let _done_guard = DoneFlag(worker_done_thread);
         let h = send_pipe_worker.0 as HANDLE;
         let mut line_buf = Vec::with_capacity(4096);
 
@@ -648,6 +643,9 @@ where
                 }
             }
             if aborted_thread.load(Ordering::SeqCst) {
+                unsafe {
+                    DisconnectNamedPipe(h);
+                }
                 return Ok(None);
             }
             if !verify_connected_client_pid(h, &expected_pid_worker) {
@@ -715,6 +713,7 @@ where
                 && verify_client_hello_line(&hello_buf, &auth_token_thread)
             {
                 authenticated = true;
+                handshake_thread.store(true, Ordering::SeqCst);
                 break;
             }
             line_buf.clear();
@@ -983,9 +982,20 @@ where
         on_progress(wp);
     }
 
-    // The elevated helper process has ALREADY exited cleanly above (its pipe handle is closed by
-    // the OS, so `io_worker` drains all buffered frames until `ERROR_BROKEN_PIPE`). Do NOT set
-    // `aborted = true` or cancel I/O here — doing so races with and discards `done_outcome`!
+    // The elevated helper process has exited above. If it completed the authenticated handshake,
+    // wait briefly for `io_worker` to drain any buffered `Done` frames until natural
+    // `ERROR_BROKEN_PIPE`; if it exited early BEFORE handshake (e.g., AV block, early crash,
+    // inaccessible `%TEMP%`), wake the synchronous `ConnectNamedPipe` wait immediately so
+    // `io_worker.join()` can never deadlock forever and leak `build_lock`!
+    wait_or_abort_pipe_worker(
+        &handshake_complete,
+        &worker_done,
+        &aborted,
+        send_pipe.0 as HANDLE,
+        Path::new(&pipe_name),
+        true,
+    );
+
     let done_outcome = io_worker
         .join()
         .map_err(|_| "Elevated helper duplex pipe worker panicked".to_string())??;
@@ -1005,6 +1015,125 @@ where
         None => Err(format!(
             "Elevated helper exited without completion response (code {exit_code})"
         )),
+    }
+}
+
+/// Non-streaming Named Pipe accept + PID verification + bounded read loop with bounded retry on
+/// unauthorized same-user clients (`MAX_PIPE_AUTH_ATTEMPTS`) and clean abort handling.
+fn run_win_non_stream_pipe_reader(
+    h: HANDLE,
+    expected_pid: &AtomicU32,
+    aborted: &AtomicBool,
+    connected: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let mut authenticated = false;
+    for _ in 0..MAX_PIPE_AUTH_ATTEMPTS {
+        if aborted.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+        if conn_ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err != ERROR_PIPE_CONNECTED && err != ERROR_NO_DATA {
+                if err == ERROR_OPERATION_ABORTED || aborted.load(Ordering::SeqCst) {
+                    return Ok(Vec::new());
+                }
+                return Err(format!("ConnectNamedPipe failed (Win32 error {err})"));
+            }
+        }
+        if aborted.load(Ordering::SeqCst) {
+            unsafe {
+                DisconnectNamedPipe(h);
+            }
+            return Ok(Vec::new());
+        }
+        if !verify_connected_client_pid(h, expected_pid) {
+            unsafe {
+                DisconnectNamedPipe(h);
+            }
+            continue;
+        }
+        authenticated = true;
+        connected.store(true, Ordering::SeqCst);
+        break;
+    }
+
+    if !authenticated {
+        if aborted.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        return Err("Rejected unauthorized Named Pipe client PID".into());
+    }
+
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut got = 0u32;
+        let read_ok = unsafe {
+            ReadFile(
+                h,
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &raw mut got,
+                std::ptr::null_mut(),
+            )
+        };
+        if read_ok == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_BROKEN_PIPE || err == ERROR_OPERATION_ABORTED {
+                break;
+            }
+            return Err(format!(
+                "ReadFile on helper pipe failed (Win32 error {err})"
+            ));
+        }
+        if got == 0 {
+            break;
+        }
+        if out.len() + (got as usize) > MAX_PIPE_RESPONSE_BYTES {
+            return Err("Elevated helper response exceeded 64 KiB cap".into());
+        }
+        out.extend_from_slice(&chunk[..got as usize]);
+    }
+    Ok(out)
+}
+
+/// Wait briefly for a pipe worker thread to finish draining after the elevated child process has
+/// exited; if the child exited before completing the pipe handshake (or a leaked handle keeps the
+/// pipe open past the bounded drain window), abort and wake `ConnectNamedPipe` / `ReadFile`.
+fn wait_or_abort_pipe_worker(
+    handshake_complete: &AtomicBool,
+    worker_done: &AtomicBool,
+    aborted: &AtomicBool,
+    pipe_handle: HANDLE,
+    pipe_path: &Path,
+    duplex: bool,
+) {
+    let pre_handshake_grace = Duration::from_millis(150);
+    let post_handshake_grace = Duration::from_secs(5);
+    let start = Instant::now();
+    loop {
+        if worker_done.load(Ordering::SeqCst) {
+            return;
+        }
+        let limit = if handshake_complete.load(Ordering::SeqCst) {
+            post_handshake_grace
+        } else {
+            pre_handshake_grace
+        };
+        if start.elapsed() >= limit {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    aborted.store(true, Ordering::SeqCst);
+    unsafe {
+        CancelIoEx(pipe_handle, std::ptr::null());
+    }
+    if duplex {
+        let _ = open_pipe_client_duplex_anonymous(pipe_path);
+    } else {
+        let _ = open_pipe_client_anonymous(pipe_path);
     }
 }
 
@@ -1355,5 +1484,137 @@ mod tests {
             DisconnectNamedPipe(h);
         }
         drop(server_pipe);
+    }
+
+    #[test]
+    fn early_exit_before_handshake_unblocks_connect_named_pipe_without_deadlock() {
+        let (pipe_name, server_pipe) = create_test_duplex_pipe();
+        let server_pipe = Arc::new(server_pipe);
+        let worker_pipe = Arc::clone(&server_pipe);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_w = Arc::clone(&aborted);
+        let handshake_complete = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_w = Arc::clone(&worker_done);
+
+        let io_worker = std::thread::spawn(move || -> Result<Option<()>, String> {
+            struct DoneGuard(Arc<AtomicBool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _g = DoneGuard(worker_done_w);
+            let h = worker_pipe.0 as HANDLE;
+            let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+            if conn_ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err != ERROR_PIPE_CONNECTED
+                    && err != ERROR_NO_DATA
+                    && (err == ERROR_OPERATION_ABORTED || aborted_w.load(Ordering::SeqCst))
+                {
+                    return Ok(None);
+                }
+            }
+            if aborted_w.load(Ordering::SeqCst) {
+                unsafe {
+                    DisconnectNamedPipe(h);
+                }
+                return Ok(None);
+            }
+            Ok(Some(()))
+        });
+
+        // Give worker a moment to enter blocking `ConnectNamedPipe`.
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        wait_or_abort_pipe_worker(
+            &handshake_complete,
+            &worker_done,
+            &aborted,
+            server_pipe.0 as HANDLE,
+            Path::new(&pipe_name),
+            true,
+        );
+        let res = io_worker.join().expect("worker joined without deadlock");
+        assert_eq!(res, Ok(None));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "abort took too long: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn non_stream_pipe_reader_retries_unauthorized_client_and_aborts_cleanly_on_wakeup() {
+        let mut rand_bytes = [0u8; 16];
+        getrandom::fill(&mut rand_bytes).expect("rng");
+        let pipe_name = format!(r"\\.\pipe\gfl-test-ns-{}", hex::encode(rand_bytes));
+        let pipe_w = encode_wide_nul(&pipe_name);
+        let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL).expect("sddl");
+        let sa = sd.as_security_attributes();
+        let raw_pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                0,
+                MAX_PIPE_RESPONSE_BYTES as u32,
+                5_000,
+                &raw const sa,
+            )
+        };
+        assert!(raw_pipe != INVALID_HANDLE_VALUE && !raw_pipe.is_null());
+        let pipe = Arc::new(SendPipeHandle(raw_pipe as isize));
+        let pipe_w_handle = Arc::clone(&pipe);
+
+        // Expect a different PID than ours so our spoof probe is rejected without aborting the loop.
+        let expected_pid = Arc::new(AtomicU32::new(std::process::id().wrapping_add(9999)));
+        let expected_pid_w = Arc::clone(&expected_pid);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_w = Arc::clone(&aborted);
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_w = Arc::clone(&connected);
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let reader_done_w = Arc::clone(&reader_done);
+
+        let reader = std::thread::spawn(move || {
+            struct DoneGuard(Arc<AtomicBool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _g = DoneGuard(reader_done_w);
+            run_win_non_stream_pipe_reader(
+                pipe_w_handle.0 as HANDLE,
+                &expected_pid_w,
+                &aborted_w,
+                &connected_w,
+            )
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        // Unauthorized same-user probe must be rejected WITHOUT aborting the reader thread!
+        let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(
+            !reader_done.load(Ordering::SeqCst),
+            "single unauthorized client should not DoS non-stream pipe reader"
+        );
+
+        // Now simulate helper early exit -> wait_or_abort wakes pipe cleanly with Ok(empty),
+        // never misattributing our own wake-up connect as a PID violation error.
+        wait_or_abort_pipe_worker(
+            &connected,
+            &reader_done,
+            &aborted,
+            pipe.0 as HANDLE,
+            Path::new(&pipe_name),
+            false,
+        );
+        let out = reader.join().expect("reader join");
+        assert_eq!(out, Ok(Vec::new()));
     }
 }

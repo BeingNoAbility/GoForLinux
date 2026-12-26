@@ -5,6 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use gfl_schema::{GeneratedPayload, SafetyMode, UserIntent};
 use hadris_iso::read::PathSeparator;
@@ -81,31 +82,10 @@ fn read_to_string_bounded(path: &Path, max_bytes: u64) -> std::io::Result<String
     Ok(out)
 }
 
-fn open_write_nofollow(path: &Path) -> std::io::Result<File> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
-    }
-    let f = opts.open(path)?;
-    if !f.metadata()?.file_type().is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing non-regular target `{}`", path.display()),
-        ));
-    }
-    Ok(f)
-}
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically write bytes to `path` via a sibling temp file + `sync_all()` + `rename()` so a
-/// mid-write crash, unplug, or `ENOSPC` never truncates an existing `ventoy/ventoy.json`.
+/// Atomically write bytes to `path` via a unique sibling temp file (`CREATE_NEW`) + `sync_all()` +
+/// `rename()` so a mid-write crash, unplug, or `ENOSPC` never truncates an existing `ventoy.json`.
 fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && meta.file_type().is_symlink()
@@ -120,8 +100,9 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("gfl-out");
-    let tmp_path = parent.join(format!(".{file_name}.gfl-tmp-{}", std::process::id()));
-    let mut f = open_write_nofollow(&tmp_path)?;
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.gfl-tmp-{}-{seq}", std::process::id()));
+    let mut f = crate::offline_stage::open_create_new_nofollow(&tmp_path)?;
     let res = (|| -> std::io::Result<()> {
         f.write_all(bytes)?;
         f.flush()?;
@@ -142,7 +123,7 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// Stream a `Read` source into `path` and `sync_all()` without buffering large packages in RAM.
 fn stream_write_and_sync(path: &Path, src: &mut dyn Read) -> std::io::Result<u64> {
-    let mut f = open_write_nofollow(path)?;
+    let mut f = crate::offline_stage::open_write_nofollow(path)?;
     let n = std::io::copy(src, &mut f)?;
     f.flush()?;
     f.sync_all()?;

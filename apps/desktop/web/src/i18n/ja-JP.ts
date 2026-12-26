@@ -563,6 +563,8 @@ export const jaJP: Dictionary = {
     importWifi: "現在の Wi-Fi を読み込む",
     importingWifi: "WLAN 読取中...",
     noActiveWifi: "現在接続中の Wi-Fi ネットワークが見つかりませんでした。",
+    wifiLocationPermissionRequired:
+      "Windows 11 の位置情報サービスがオフのため Wi-Fi 情報の読み取りが拒否されました。「設定 -> プライバシーとセキュリティ -> 位置情報 -> デスクトップアプリに位置情報へのアクセスを許可する」を有効にするか、手動で入力してください。",
     clearWifi: "Wi-Fi をクリア",
     ssid: "Wi-Fi ネットワーク名 (SSID)",
     wifiSecurity: "セキュリティ方式",

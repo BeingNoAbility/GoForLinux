@@ -82,14 +82,22 @@ fn open_locked_source_file(path: &Path, label: &str) -> Result<std::fs::File, St
     Ok(f)
 }
 
-/// On Linux, resolve an already-opened, already-hashed `File` via `/proc/self/fd/<fd>` so
-/// downstream `gfl_usb` calls open the EXACT verified inode without re-traversing any untrusted
-/// parent path (eliminating Unix path-swap TOCTOU completely).
+/// On Linux and macOS, resolve an already-opened, already-hashed `File` via `/proc/self/fd/<fd>`
+/// or `/dev/fd/<fd>` so downstream `gfl_usb` calls open the EXACT verified inode without
+/// re-traversing any untrusted parent path (eliminating Unix path-swap TOCTOU completely).
 fn verified_read_path(original: &Path, locked_file: &std::fs::File) -> PathBuf {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", locked_file.as_raw_fd()));
+        if fd_path.exists() {
+            return fd_path;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        let fd_path = PathBuf::from(format!("/dev/fd/{}", locked_file.as_raw_fd()));
         if fd_path.exists() {
             return fd_path;
         }
@@ -156,8 +164,13 @@ fn verify_offline_cache_directory(
             dir.display()
         ));
     }
-    // Verify `gfl-cache-manifest.json` + all direct package hashes & non-symlink constraints.
-    gfl_engine::offline::verify_offline_cache_manifest_hashes(dir).map_err(|e| e.to_string())?;
+    // Verify `gfl-cache-manifest.json`, no symlinks anywhere under `dir`, no Windows drive-prefix
+    // filename escapes, no unlisted files in `direct/`, and exact 1:1 match against `expected_direct`.
+    gfl_engine::offline::verify_offline_cache_manifest_hashes_with_expected(
+        dir,
+        Some(expected_direct),
+    )
+    .map_err(|e| e.to_string())?;
 
     if expected_direct.is_empty() {
         return Ok(Vec::new());

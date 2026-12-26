@@ -563,6 +563,8 @@ export const koKR: Dictionary = {
     importWifi: "현재 Wi-Fi 가져오기",
     importingWifi: "WLAN 읽는 중...",
     noActiveWifi: "이 PC에서 활성 Wi-Fi 연결이 감지되지 않았습니다.",
+    wifiLocationPermissionRequired:
+      "Windows 11 위치 서비스가 꺼져 있어 Wi-Fi 정보를 읽을 수 없습니다. 설정 -> 개인 정보 및 보안 -> 위치 -> 데스크톱 앱에서 위치에 액세스하도록 허용을 켜거나 Wi-Fi 정보를 직접 입력하세요.",
     clearWifi: "Wi-Fi 지우기",
     ssid: "Wi-Fi 네트워크 이름 (SSID)",
     wifiSecurity: "보안 방식",

@@ -102,13 +102,26 @@ pub fn classify_gpu_device(desc: &str, pnp_id: &str) -> Option<DetectedGpu> {
     let pnp_up = clean_pnp.to_ascii_uppercase();
 
     if pnp_up.contains("VEN_1414")
+        || pnp_up.contains("VEN_15AD")
+        || pnp_up.contains("VEN_80EE")
+        || pnp_up.contains("VEN_1B36")
+        || pnp_up.contains("VEN_1AF4")
         || pnp_up.starts_with("ROOT\\BASICDISPLAY")
         || pnp_up.starts_with("ROOT\\BASICRENDER")
         || pnp_up.starts_with("ROOT\\RDP")
+        || pnp_up.contains("PARSEC")
+        || pnp_up.contains("IDDSAMPLEDRIVER")
         || desc_up.contains("MICROSOFT BASIC DISPLAY")
         || desc_up.contains("MICROSOFT BASIC RENDER")
         || desc_up.contains("MICROSOFT REMOTE DISPLAY")
         || desc_up.contains("HYPER-V VIDEO")
+        || desc_up.contains("PARSEC VIRTUAL DISPLAY")
+        || desc_up.contains("VIRTUAL DISPLAY DRIVER")
+        || desc_up.contains("VMWARE SVGA")
+        || desc_up.contains("VIRTUALBOX GRAPHICS")
+        || desc_up.contains("RED HAT QXL")
+        || desc_up.contains("SPACEDESK")
+        || desc_up.contains("CITRIX INDIRECT")
     {
         return None;
     }
@@ -404,4 +417,24 @@ pub fn evaluate_preflight_advisories_from_signals(
     }
 
     advisories
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_gpu_device_filters_virtual_display_adapters_and_keeps_physical_gpus() {
+        assert!(
+            classify_gpu_device("Parsec Virtual Display Adapter", "ROOT\\PARSEC\\0000").is_none()
+        );
+        assert!(classify_gpu_device("Virtual Display Driver", "ROOT\\IDDSAMPLEDRIVER").is_none());
+        assert!(classify_gpu_device("VMware SVGA 3D", "PCI\\VEN_15AD&DEV_0405").is_none());
+        assert!(classify_gpu_device("Microsoft Hyper-V Video", "VMBUS\\VEN_1414").is_none());
+
+        let nv = classify_gpu_device("NVIDIA GeForce RTX 4080", "PCI\\VEN_10DE&DEV_2704").unwrap();
+        assert_eq!(nv.vendor, GpuVendor::Nvidia);
+        let amd = classify_gpu_device("AMD Radeon RX 7900 XTX", "PCI\\VEN_1002&DEV_744C").unwrap();
+        assert_eq!(amd.vendor, GpuVendor::Amd);
+    }
 }

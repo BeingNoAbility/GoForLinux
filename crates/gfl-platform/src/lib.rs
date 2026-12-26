@@ -869,6 +869,9 @@ pub enum WifiImportOutcome {
     Imported { wifi: WifiConfig },
     /// Connected to an 802.1X Enterprise / campus Wi-Fi network (e.g. `eduroam`).
     EnterpriseUnsupported { ssid: String, auth: String },
+    /// Windows 11 24H2+ denied `WlanQueryInterface` because Location Services are disabled for
+    /// desktop apps (cannot be bypassed by UAC elevation).
+    LocationPermissionRequired,
     /// No Wi-Fi adapter is currently associated with an access point.
     NoActiveWifi,
 }
@@ -965,14 +968,22 @@ impl RawUsbDevice {
 
         #[cfg(windows)]
         if is_phys {
-            let first_update = win_disks::update_disk_properties(&self.file);
+            // Drop locked/dismounted volume handles FIRST so `partmgr.sys` can tear down stale
+            // volume PDOs cleanly before refreshing the newly written GPT layout.
             drop(self.locked_volumes);
-            if first_update.is_err() {
-                win_disks::update_disk_properties(&self.file)?;
-            } else {
-                let _ = win_disks::update_disk_properties(&self.file);
+            let mut last_err = None;
+            for attempt in 0..5u32 {
+                match win_disks::update_disk_properties(&self.file) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        last_err = Some(e);
+                        if attempt < 4 {
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                }
             }
-            return Ok(());
+            return Err(last_err.expect("at least one update_disk_properties attempt"));
         }
 
         #[cfg(target_os = "linux")]

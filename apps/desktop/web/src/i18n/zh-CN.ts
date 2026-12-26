@@ -555,6 +555,8 @@ export const zhCN: Dictionary = {
     importWifi: "读取当前 Windows Wi-Fi",
     importingWifi: "正在读取...",
     noActiveWifi: "未检测到当前电脑正在连接的 Wi-Fi 网络。",
+    wifiLocationPermissionRequired:
+      "Windows 11 因未开启“位置服务”阻止了读取当前 Wi-Fi。请前往「设置 -> 隐私和安全性 -> 位置 -> 允许桌面应用访问你的位置」开启后重试，或直接手动填写 Wi-Fi 名称与密码。",
     clearWifi: "清除 Wi-Fi",
     ssid: "Wi-Fi 名称（SSID）",
     wifiSecurity: "加密方式",

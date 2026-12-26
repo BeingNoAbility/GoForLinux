@@ -15,28 +15,32 @@ use crate::{
 
 const MAX_OFFLINE_CACHE_DEPTH: usize = 32;
 
-/// Returns `true` strictly for Linux procfs self-FD paths of the exact form
-/// `/proc/self/fd/<ascii_digits>`. Those entries are kernel magic symlinks pinned by the caller
-/// to an already-verified open file descriptor (`open_locked_source_file` with `O_NOFOLLOW`),
-/// so passing `O_NOFOLLOW` to `open("/proc/self/fd/N")` would always fail with `ELOOP`.
-#[cfg(target_os = "linux")]
-fn is_linux_proc_self_fd(path: &Path) -> bool {
+/// Returns `true` strictly for Linux `/proc/self/fd/<digits>` or macOS `/dev/fd/<digits>`
+/// descriptors pinned by the caller to an already-verified open file descriptor (`O_NOFOLLOW`),
+/// where passing `O_NOFOLLOW` on re-open can fail with `ELOOP`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn is_pinned_self_fd(path: &Path) -> bool {
     let Some(s) = path.to_str() else {
         return false;
     };
-    let Some(rest) = s.strip_prefix("/proc/self/fd/") else {
+    #[cfg(target_os = "linux")]
+    let rest = s.strip_prefix("/proc/self/fd/");
+    #[cfg(target_os = "macos")]
+    let rest = s.strip_prefix("/dev/fd/");
+    let Some(rest) = rest else {
         return false;
     };
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// Open a regular file without following symlinks (`O_NOFOLLOW` on Unix) and verify that the
-/// opened file descriptor's metadata reports `file_type().is_file()` so a TOCTOU-swapped symlink
-/// in a staging folder can never exfiltrate host files onto `GFLCACHE`.
+/// Open a regular file for reading without following symlinks (`O_NOFOLLOW` on Unix).
 ///
-/// On Linux, caller-pinned `/proc/self/fd/<N>` descriptors (already opened with `O_NOFOLLOW` by
-/// the elevated worker to prevent path-swap TOCTOU) are opened as an independent regular-file
-/// description while still verifying `file.metadata()?.file_type().is_file()`.
+/// On Windows, avoids unconditionally passing `FILE_FLAG_OPEN_REPARSE_POINT` on `CreateFileW`
+/// because Windows 11 OneDrive Known Folder Move (`Downloads`/`Desktop`) stores cloud files as
+/// non-symlink reparse points (`IO_REPARSE_TAG_CLOUD*`) whose `CldFlt.sys` hydration is suppressed
+/// by `FILE_FLAG_OPEN_REPARSE_POINT`. Instead, we inspect `symlink_metadata()` (which distinguishes
+/// symlink/junction reparse tags from cloud/dedup tags), refuse symlinks/junctions, and verify the
+/// opened handle is a regular file.
 pub(crate) fn open_regular_file_nofollow(
     path: &Path,
 ) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
@@ -45,26 +49,35 @@ pub(crate) fn open_regular_file_nofollow(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(target_os = "linux")]
-        let skip_nofollow = is_linux_proc_self_fd(path);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let skip_nofollow = is_pinned_self_fd(path);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let skip_nofollow = false;
         if !skip_nofollow {
             opts.custom_flags(libc::O_NOFOLLOW);
         }
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        // FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000) prevents opening symlink/junction targets.
-        opts.custom_flags(0x0020_0000);
-        if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+    let pre_was_reparse = {
+        use std::os::windows::fs::MetadataExt;
+        let sm = std::fs::symlink_metadata(path)?;
+        if sm.file_type().is_symlink() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 format!("refusing to open symlink `{}`", path.display()),
             ));
         }
-    }
+        if !sm.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("staged path `{}` is not a regular file", path.display()),
+            ));
+        }
+        // `FILE_ATTRIBUTE_REPARSE_POINT` (0x0400): non-symlink reparse points such as OneDrive
+        // `IO_REPARSE_TAG_CLOUD*` or NTFS dedup must open WITHOUT `FILE_FLAG_OPEN_REPARSE_POINT`
+        // so `CldFlt.sys` hydrates the file transparently.
+        (sm.file_attributes() & 0x0400) != 0
+    };
     #[cfg(not(any(unix, windows)))]
     {
         if std::fs::symlink_metadata(path)?.file_type().is_symlink() {
@@ -82,7 +95,133 @@ pub(crate) fn open_regular_file_nofollow(
             format!("staged path `{}` is not a regular file", path.display()),
         ));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Post-open verification closes narrow TOCTOU swaps to symlinks on Windows:
+        // - If the file was not a reparse point pre-open, reject if the opened handle became one
+        //   or if `symlink_metadata(path)` now reports a symlink.
+        // - If it was a non-symlink reparse point (e.g. OneDrive cloud placeholder), re-verify
+        //   that `symlink_metadata(path)` is still not a symlink.
+        let post_sm = std::fs::symlink_metadata(path)?;
+        if post_sm.file_type().is_symlink()
+            || (!pre_was_reparse && (meta.file_attributes() & 0x0400) != 0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink/reparse swap on `{}`", path.display()),
+            ));
+        }
+    }
     Ok((file, meta))
+}
+
+/// Atomically create a brand-new regular file without following symlinks (`CREATE_NEW` on Windows,
+/// `O_CREAT | O_EXCL | O_NOFOLLOW` on Unix). Legal with `FILE_FLAG_OPEN_REPARSE_POINT` on Windows.
+pub(crate) fn open_create_new_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // `CREATE_NEW` + `FILE_FLAG_OPEN_REPARSE_POINT` is explicitly legal per Win32 CreateFileW
+        // docs and fails atomically if a pre-planted symlink or file already exists.
+        opts.custom_flags(0x0020_0000);
+    }
+    let f = opts.open(path)?;
+    if !f.metadata()?.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing non-regular target `{}`", path.display()),
+        ));
+    }
+    Ok(f)
+}
+
+/// Open a regular file for writing/truncation without following symlinks and without using the
+/// illegal Win32 `CREATE_ALWAYS | FILE_FLAG_OPEN_REPARSE_POINT` combination.
+pub(crate) fn open_write_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW);
+        let f = opts.open(path)?;
+        if !f.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular target `{}`", path.display()),
+            ));
+        }
+        Ok(f)
+    }
+    #[cfg(windows)]
+    {
+        // Fast path: create new atomically (`CREATE_NEW | FILE_FLAG_OPEN_REPARSE_POINT`).
+        match open_create_new_nofollow(path) {
+            Ok(f) => return Ok(f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        // Existing path: verify it is a regular non-symlink file before truncating, and NEVER
+        // combine `CREATE_ALWAYS` with `FILE_FLAG_OPEN_REPARSE_POINT`.
+        let sm = std::fs::symlink_metadata(path)?;
+        if sm.file_type().is_symlink() || !sm.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing to overwrite symlink or non-regular target `{}`",
+                    path.display()
+                ),
+            ));
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).truncate(true);
+        let f = opts.open(path)?;
+        if !f.metadata()?.file_type().is_file()
+            || std::fs::symlink_metadata(path)?.file_type().is_symlink()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular target `{}`", path.display()),
+            ));
+        }
+        Ok(f)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        if let Ok(sm) = std::fs::symlink_metadata(path)
+            && (sm.file_type().is_symlink() || !sm.file_type().is_file())
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing symlink or non-regular target `{}`",
+                    path.display()
+                ),
+            ));
+        }
+        let f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)?;
+        if !f.metadata()?.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing non-regular target `{}`", path.display()),
+            ));
+        }
+        Ok(f)
+    }
 }
 
 /// Open a regular file under `expected_root` while defending against intermediate directory
@@ -312,6 +451,46 @@ mod tests {
         assert!(open_regular_file_nofollow(dir.path()).is_err());
     }
 
+    #[test]
+    fn open_write_and_create_new_nofollow_handle_create_overwrite_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("payload.json");
+
+        // `open_create_new_nofollow` creates once and refuses existing files atomically.
+        {
+            let mut f = open_create_new_nofollow(&target).unwrap();
+            f.write_all(b"v1").unwrap();
+        }
+        assert!(open_create_new_nofollow(&target).is_err());
+
+        // `open_write_nofollow` overwrites existing regular files cleanly without
+        // `CREATE_ALWAYS | FILE_FLAG_OPEN_REPARSE_POINT`.
+        {
+            let mut f = open_write_nofollow(&target).unwrap();
+            f.write_all(b"v2-updated").unwrap();
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"v2-updated");
+
+        // Symlinks must be rejected by both read and write helpers.
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("link.json");
+            if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+                assert!(open_regular_file_nofollow(&link).is_err());
+                assert!(open_write_nofollow(&link).is_err());
+                assert!(open_create_new_nofollow(&link).is_err());
+            }
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(open_regular_file_nofollow(&link).is_err());
+            assert!(open_write_nofollow(&link).is_err());
+            assert!(open_create_new_nofollow(&link).is_err());
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_proc_self_fd_opens_regular_file_while_symlinks_stay_blocked() {
@@ -327,10 +506,10 @@ mod tests {
 
         // Untrusted symlinks must still be rejected with ELOOP.
         assert!(open_regular_file_nofollow(&symlink_path).is_err());
-        assert!(!is_linux_proc_self_fd(Path::new(
+        assert!(!is_pinned_self_fd(Path::new(
             "/proc/self/fd/1/../etc/passwd"
         )));
-        assert!(!is_linux_proc_self_fd(Path::new("/proc/self/fd/")));
+        assert!(!is_pinned_self_fd(Path::new("/proc/self/fd/")));
 
         // Caller-pinned `/proc/self/fd/<N>` for a regular file opens an independent FD at offset 0.
         let mut pinned = std::fs::File::open(&real_file).unwrap();
@@ -338,7 +517,7 @@ mod tests {
         pinned.read_exact(&mut discard).unwrap();
 
         let fd_path = PathBuf::from(format!("/proc/self/fd/{}", pinned.as_raw_fd()));
-        assert!(is_linux_proc_self_fd(&fd_path));
+        assert!(is_pinned_self_fd(&fd_path));
         let (mut reopened, meta) = open_regular_file_nofollow(&fd_path).unwrap();
         assert_eq!(meta.len(), 16);
         let mut full = String::new();

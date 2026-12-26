@@ -889,6 +889,12 @@ export function useDiagnostics() {
           );
         return null;
       }
+      if (outcome.status === "location_permission_required") {
+        useHardwareStore
+          .getState()
+          .setWifiNote(t.step2.wifiLocationPermissionRequired);
+        return null;
+      }
       useHardwareStore.getState().setWifiNote(t.step2.noActiveWifi);
       return null;
     } catch (e: unknown) {

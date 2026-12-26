@@ -4,9 +4,14 @@
 use std::mem::size_of;
 
 use gfl_schema::WifiConfig;
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+    DIGCF_PRESENT, HDEVINFO, SP_DEVINFO_DATA, SPDRP_DEVICEDESC, SPDRP_FRIENDLYNAME,
+    SPDRP_HARDWAREID, SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW,
+    SetupDiGetDeviceRegistryPropertyW,
+};
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HANDLE, PROPERTYKEY,
-    RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    ERROR_ACCESS_DENIED, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, PROPERTYKEY, RPC_E_CHANGED_MODE,
+    S_FALSE, S_OK,
 };
 use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
 use windows_sys::Win32::NetworkManagement::WiFi::{
@@ -23,8 +28,8 @@ use windows_sys::Win32::System::Com::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_DWORD, REG_EXPAND_SZ,
-    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegEnumKeyExW, RegOpenKeyExW,
-    RegQueryValueExW, RegSetValueExW,
+    REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::{
     FirmwareTypeBios, FirmwareTypeUefi, GetFirmwareType, GlobalMemoryStatusEx, MEMORYSTATUSEX,
@@ -200,38 +205,110 @@ fn query_reg_string(key: &RegKey, value_name: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn enum_numeric_class_subkeys(class_key: &RegKey, max_items: u32) -> Vec<String> {
-    let mut subkeys = Vec::new();
-    for idx in 0..256u32 {
-        if subkeys.len() >= max_items as usize {
-            break;
-        }
-        let mut name_buf = [0u16; 64];
-        let mut cch_name = name_buf.len() as u32;
-        let rc = unsafe {
-            RegEnumKeyExW(
-                class_key.0,
-                idx,
-                name_buf.as_mut_ptr(),
-                &raw mut cch_name,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc == ERROR_NO_MORE_ITEMS {
-            break;
-        }
-        if rc != ERROR_SUCCESS {
-            continue;
-        }
-        let name = String::from_utf16_lossy(&name_buf[..(cch_name as usize).min(name_buf.len())]);
-        if name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit()) {
-            subkeys.push(name);
+/// Query a UTF-16 `REG_SZ` or `REG_MULTI_SZ` SetupAPI device registry property for a present
+/// PnP device (`SPDRP_DEVICEDESC`, `SPDRP_FRIENDLYNAME`, `SPDRP_HARDWAREID`, etc.).
+/// For `REG_MULTI_SZ`, joins all non-empty entries with spaces so callers can match any PCI/USB ID.
+fn query_dev_reg_property(hdev: HDEVINFO, dev_info: &mut SP_DEVINFO_DATA, prop: u32) -> String {
+    let mut needed = 0u32;
+    let mut reg_type = 0u32;
+    unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            hdev,
+            dev_info,
+            prop,
+            &raw mut reg_type,
+            std::ptr::null_mut(),
+            0,
+            &raw mut needed,
+        );
+    }
+    if needed == 0 || needed > 65_536 {
+        return String::new();
+    }
+    let mut buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            hdev,
+            dev_info,
+            prop,
+            &raw mut reg_type,
+            buf.as_mut_ptr(),
+            needed,
+            &raw mut needed,
+        )
+    };
+    if ok == 0 {
+        return String::new();
+    }
+    let valid_len = (needed as usize).min(buf.len());
+    let u16s: Vec<u16> = buf[..valid_len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_ne_bytes)
+        .collect();
+    // Split on NUL so both `REG_SZ` and `REG_MULTI_SZ` return all non-empty strings cleanly.
+    let mut parts = Vec::new();
+    for seg in u16s.split(|&c| c == 0) {
+        if !seg.is_empty() {
+            let s = String::from_utf16_lossy(seg);
+            let t = s.trim();
+            if !t.is_empty() {
+                parts.push(t.to_string());
+            }
         }
     }
-    subkeys
+    parts.join(" ")
+}
+
+/// Enumerate ONLY currently present PnP devices in a Windows device setup class (unprivileged
+/// `SetupDiGetClassDevsW(..., DIGCF_PRESENT)`), eliminating stale historical entries from
+/// `Control\Class\{GUID}` (previously removed GPUs, unplugged USB Wi-Fi dongles, etc.).
+fn enum_present_pnp_class_devices(class_guid: &GUID) -> Vec<(String, String)> {
+    let hdev = unsafe {
+        SetupDiGetClassDevsW(
+            class_guid,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT,
+        )
+    };
+    if hdev == -1 || hdev == 0 {
+        return Vec::new();
+    }
+    struct DevInfoGuard(HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            unsafe {
+                SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+    let _guard = DevInfoGuard(hdev);
+
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    loop {
+        let mut dev_info: SP_DEVINFO_DATA = unsafe { std::mem::zeroed() };
+        dev_info.cbSize = size_of::<SP_DEVINFO_DATA>() as u32;
+        if unsafe { SetupDiEnumDeviceInfo(hdev, idx, &raw mut dev_info) } == 0 {
+            break;
+        }
+        idx += 1;
+
+        let friendly = query_dev_reg_property(hdev, &mut dev_info, SPDRP_FRIENDLYNAME);
+        let desc = if !friendly.is_empty() {
+            friendly
+        } else {
+            query_dev_reg_property(hdev, &mut dev_info, SPDRP_DEVICEDESC)
+        };
+        let hw_ids = query_dev_reg_property(hdev, &mut dev_info, SPDRP_HARDWAREID);
+        if !desc.is_empty() || !hw_ids.is_empty() {
+            out.push((desc, hw_ids));
+        }
+    }
+    out
 }
 
 fn detect_firmware_and_secure_boot() -> (FirmwareMode, Option<bool>) {
@@ -508,20 +585,26 @@ fn detect_bitlocker_active() -> Option<bool> {
     known.then_some(false)
 }
 
+/// `GUID_DEVCLASS_DISPLAY`: `{4d36e968-e325-11ce-bfc1-08002be10318}`
+const GUID_DEVCLASS_DISPLAY: GUID = GUID {
+    data1: 0x4d36_e968,
+    data2: 0xe325,
+    data3: 0x11ce,
+    data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+};
+
+/// `GUID_DEVCLASS_NET`: `{4d36e972-e325-11ce-bfc1-08002be10318}`
+const GUID_DEVCLASS_NET: GUID = GUID {
+    data1: 0x4d36_e972,
+    data2: 0xe325,
+    data3: 0x11ce,
+    data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
+};
+
 fn detect_gpus() -> Vec<DetectedGpu> {
-    const DISPLAY_CLASS_PATH: &str =
-        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
-    let Some(class_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, DISPLAY_CLASS_PATH) else {
-        return Vec::new();
-    };
     let mut gpus: Vec<DetectedGpu> = Vec::new();
-    for sub in enum_numeric_class_subkeys(&class_key, 32) {
-        let Some(dev_key) = open_reg_subkey(class_key.0, &sub) else {
-            continue;
-        };
-        let desc = query_reg_string(&dev_key, "DriverDesc").unwrap_or_default();
-        let pnp_id = query_reg_string(&dev_key, "MatchingDeviceId").unwrap_or_default();
-        if let Some(gpu) = classify_gpu_device(&desc, &pnp_id)
+    for (desc, hw_ids) in enum_present_pnp_class_devices(&GUID_DEVCLASS_DISPLAY) {
+        if let Some(gpu) = classify_gpu_device(&desc, &hw_ids)
             && !gpus
                 .iter()
                 .any(|existing| existing.vendor == gpu.vendor && existing.name == gpu.name)
@@ -533,19 +616,9 @@ fn detect_gpus() -> Vec<DetectedGpu> {
 }
 
 fn detect_wifi_adapters() -> Vec<DetectedWifiAdapter> {
-    const NET_CLASS_PATH: &str =
-        r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
-    let Some(class_key) = open_reg_subkey(HKEY_LOCAL_MACHINE, NET_CLASS_PATH) else {
-        return Vec::new();
-    };
     let mut adapters: Vec<DetectedWifiAdapter> = Vec::new();
-    for sub in enum_numeric_class_subkeys(&class_key, 64) {
-        let Some(dev_key) = open_reg_subkey(class_key.0, &sub) else {
-            continue;
-        };
-        let desc = query_reg_string(&dev_key, "DriverDesc").unwrap_or_default();
-        let pnp_id = query_reg_string(&dev_key, "MatchingDeviceId").unwrap_or_default();
-        if let Some(wifi) = classify_wifi_device(&desc, &pnp_id)
+    for (desc, hw_ids) in enum_present_pnp_class_devices(&GUID_DEVCLASS_NET) {
+        if let Some(wifi) = classify_wifi_device(&desc, &hw_ids)
             && !adapters.iter().any(|existing| existing.name == wifi.name)
         {
             adapters.push(wifi);
@@ -585,9 +658,9 @@ impl HostInfoService for WindowsHostInfoService {
     fn read_current_wifi(&self) -> Result<Option<WifiConfig>, PlatformError> {
         match self.read_current_wifi_detailed()? {
             WifiImportOutcome::Imported { wifi } => Ok(Some(wifi)),
-            WifiImportOutcome::EnterpriseUnsupported { .. } | WifiImportOutcome::NoActiveWifi => {
-                Ok(None)
-            }
+            WifiImportOutcome::EnterpriseUnsupported { .. }
+            | WifiImportOutcome::LocationPermissionRequired
+            | WifiImportOutcome::NoActiveWifi => Ok(None),
         }
     }
 
@@ -626,6 +699,7 @@ impl HostInfoService for WindowsHostInfoService {
             let first =
                 unsafe { (&raw const (*list_ptr).InterfaceInfo).cast::<WLAN_INTERFACE_INFO>() };
             let mut saw_access_denied = false;
+            let mut saw_location_denied = false;
             let mut saw_enterprise: Option<(String, String)> = None;
 
             for i in 0..count {
@@ -646,6 +720,12 @@ impl HostInfoService for WindowsHostInfoService {
                         std::ptr::null_mut(),
                     )
                 };
+                if qrc == ERROR_ACCESS_DENIED {
+                    // Windows 11 24H2+ denies `wlan_intf_opcode_current_connection` whenever
+                    // Windows Location Services for desktop apps are off (even if elevated!).
+                    saw_location_denied = true;
+                    continue;
+                }
                 if qrc != ERROR_SUCCESS || data_ptr.is_null() {
                     continue;
                 }
@@ -733,6 +813,9 @@ impl HostInfoService for WindowsHostInfoService {
             }
             if let Some((ssid, auth)) = saw_enterprise {
                 return Ok(WifiImportOutcome::EnterpriseUnsupported { ssid, auth });
+            }
+            if saw_location_denied {
+                return Ok(WifiImportOutcome::LocationPermissionRequired);
             }
             Ok(WifiImportOutcome::NoActiveWifi)
         })();
