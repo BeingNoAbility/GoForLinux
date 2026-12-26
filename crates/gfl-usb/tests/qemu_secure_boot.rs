@@ -93,38 +93,57 @@ if [ -f \"/user-data\" ]; then
 fi
 ";
     let patched = format!("{probe}\n{orig}");
-    let mut wf = efi_ubuntu.open_file("grub.cfg").unwrap();
-    wf.seek(SeekFrom::Start(0)).unwrap();
-    wf.write_all(patched.as_bytes()).unwrap();
-    wf.truncate().unwrap();
-    wf.flush().unwrap();
+    {
+        let mut wf = efi_ubuntu.open_file("grub.cfg").unwrap();
+        wf.seek(SeekFrom::Start(0)).unwrap();
+        wf.write_all(patched.as_bytes()).unwrap();
+        wf.truncate().unwrap();
+        wf.flush().unwrap();
+    }
+    drop(efi_ubuntu);
+    fs.unmount().expect("unmount P1 FAT32");
 }
 
 #[test]
 #[ignore = "requires Linux QEMU + OVMF Secure Boot + signed shim/grub binaries"]
 fn qemu_ovmf_secure_boot_boots_gpt3_raw_iso_layout() {
-    let ovmf_code = first_existing(
-        "OVMF_CODE Secure Boot",
-        &[
-            "/usr/share/OVMF/OVMF_CODE_4M.ms.fd",
-            "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
-        ],
-    );
-    let ovmf_vars_src = first_existing(
-        "OVMF_VARS Secure Boot",
-        &[
-            "/usr/share/OVMF/OVMF_VARS_4M.ms.fd",
-            "/usr/share/OVMF/OVMF_VARS_4M.fd",
-        ],
-    );
+    let (ovmf_code, ovmf_vars_src) = if Path::new("/usr/share/OVMF/OVMF_CODE_4M.ms.fd").exists()
+        && Path::new("/usr/share/OVMF/OVMF_VARS_4M.ms.fd").exists()
+    {
+        (
+            Path::new("/usr/share/OVMF/OVMF_CODE_4M.ms.fd"),
+            Path::new("/usr/share/OVMF/OVMF_VARS_4M.ms.fd"),
+        )
+    } else {
+        (
+            first_existing(
+                "OVMF_CODE Secure Boot",
+                &[
+                    "/usr/share/OVMF/OVMF_CODE.ms.fd",
+                    "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd",
+                ],
+            ),
+            first_existing(
+                "OVMF_VARS Secure Boot",
+                &[
+                    "/usr/share/OVMF/OVMF_VARS.ms.fd",
+                    "/usr/share/OVMF/OVMF_VARS_4M.fd",
+                ],
+            ),
+        )
+    };
     let shim = first_existing(
         "Microsoft-signed shim",
         &[
             "/usr/lib/shim/shimx64.efi.dualsigned",
+            "/usr/lib/shim/shimx64.efi.signed.latest",
             "/usr/lib/shim/shimx64.efi.signed",
         ],
     );
-    let mm = first_existing("MokManager", &["/usr/lib/shim/mmx64.efi"]);
+    let mm = first_existing(
+        "MokManager",
+        &["/usr/lib/shim/mmx64.efi.signed", "/usr/lib/shim/mmx64.efi"],
+    );
     let grub = first_existing(
         "Canonical-signed disk GRUB",
         &["/usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed"],
@@ -190,7 +209,8 @@ fn qemu_ovmf_secure_boot_boots_gpt3_raw_iso_layout() {
         &std::fs::read_to_string(repo_root().join("tests/fixtures/ubuntu-global.json")).unwrap(),
     )
     .unwrap();
-    let payload = gfl_adapter::generate_payload(&intent, &cat).unwrap();
+    let mut payload = gfl_adapter::generate_payload(&intent, &cat).unwrap();
+    payload.boot_menu.timeout_secs = 60;
 
     let usb_img = tmp.path().join("gfl-gpt3-sb.img");
     let opts = UsbWriteOptions {
@@ -209,13 +229,20 @@ fn qemu_ovmf_secure_boot_boots_gpt3_raw_iso_layout() {
     std::fs::copy(ovmf_vars_src, &ovmf_vars).unwrap();
     let serial_log = tmp.path().join("serial.log");
 
+    // Check read+write access to `/dev/kvm` rather than mere existence (CI runners may expose
+    // `/dev/kvm` without runner-user write permission).
+    let kvm_writable = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/kvm")
+        .is_ok();
+
     let mut cmd = Command::new("qemu-system-x86_64");
     cmd.args([
         "-machine",
         "q35,smm=on",
         "-m",
         "1024",
-        "-nographic",
         "-no-reboot",
         "-global",
         "driver=cfi.pflash01,property=secure,value=on",
@@ -226,43 +253,77 @@ fn qemu_ovmf_secure_boot_boots_gpt3_raw_iso_layout() {
         ),
         "-drive",
         &format!("if=pflash,format=raw,unit=1,file={}", ovmf_vars.display()),
+        "-device",
+        "qemu-xhci,id=xhci",
         "-drive",
-        &format!("format=raw,file={}", usb_img.display()),
+        &format!(
+            "id=gflusb,file={},format=raw,if=none,readonly=on",
+            usb_img.display()
+        ),
+        "-device",
+        "usb-storage,bus=xhci.0,drive=gflusb,bootindex=1",
+        "-display",
+        "none",
+        "-vga",
+        "std",
+        "-monitor",
+        "stdio",
         "-serial",
         &format!("file:{}", serial_log.display()),
-        "-monitor",
-        "none",
     ]);
-    if Path::new("/dev/kvm").exists() {
+    if kvm_writable {
         cmd.args(["-enable-kvm", "-cpu", "host"]);
+    } else {
+        cmd.args(["-cpu", "max"]);
     }
     let mut child = cmd
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn qemu-system-x86_64");
 
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let max_wait = if kvm_writable {
+        Duration::from_secs(25)
+    } else {
+        Duration::from_secs(60)
+    };
+    let deadline = Instant::now() + max_wait;
     let mut clean = String::new();
     while Instant::now() < deadline {
         if let Ok(raw) = std::fs::read_to_string(&serial_log) {
             clean = strip_ansi(&raw);
             if clean.contains("GFL_CIDATA_SEED_VISIBLE") {
+                std::thread::sleep(Duration::from_millis(300));
+                if let Ok(raw2) = std::fs::read_to_string(&serial_log) {
+                    clean = strip_ansi(&raw2);
+                }
                 break;
             }
         }
+        if let Ok(Some(_)) = child.try_wait() {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = writeln!(stdin, "quit");
+        let _ = stdin.flush();
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(
         clean.contains("GFL_SECURE_BOOT_GPT3_OK"),
-        "serial:\n{clean}"
+        "missing GFL_SECURE_BOOT_GPT3_OK (kvm={kvm_writable}, status={:?}):\n--- serial ---\n{clean}\n--- qemu stderr ---\n{stderr}",
+        output.status
     );
-    assert!(clean.contains("GFL_ISO_KERNEL_VISIBLE"), "serial:\n{clean}");
+    assert!(
+        clean.contains("GFL_ISO_KERNEL_VISIBLE"),
+        "missing GFL_ISO_KERNEL_VISIBLE:\n--- serial ---\n{clean}\n--- qemu stderr ---\n{stderr}"
+    );
     assert!(
         clean.contains("GFL_CIDATA_SEED_VISIBLE"),
-        "serial:\n{clean}"
+        "missing GFL_CIDATA_SEED_VISIBLE:\n--- serial ---\n{clean}\n--- qemu stderr ---\n{stderr}"
     );
 }

@@ -162,7 +162,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Boot SingleFat32 & DualEspIso9660 UEFI USB images under OVMF Microsoft Secure Boot
+      - name: Boot GPT 3-Partition Raw ISO UEFI USB image under OVMF Microsoft Secure Boot
         run: cargo test --locked -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 
   frontend:
