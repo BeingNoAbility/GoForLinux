@@ -209,5 +209,49 @@ mod tests {
                 .any(|a| a.code == AdvisoryCode::LegacyBiosDetected
                     && a.severity == AdvisorySeverity::Blocker)
         );
+
+        // Dynamic dual-boot space formula & ESP 30/40 MiB threshold gates:
+        assert_eq!(required_dualboot_free_bytes(0), 30 * gib);
+        assert_eq!(required_dualboot_free_bytes(2 * gib), 30 * gib);
+        assert_eq!(required_dualboot_free_bytes(5 * gib), 36 * gib);
+
+        let esp_blocker = evaluate_preflight_advisories_from_signals(&PreflightSignals {
+            firmware: FirmwareMode::Uefi,
+            secure_boot: Some(true),
+            gpus: &[],
+            intel_rst_vmd_active: false,
+            fast_startup_enabled: Some(false),
+            bitlocker_active: Some(false),
+            wifi_adapters: &[],
+            max_internal_unallocated_bytes: Some(100 * gib),
+            esp_free_bytes: Some(25 * MIB),
+            total_ram_bytes: Some(16 * gib),
+            is_apple_silicon_mac: false,
+        });
+        assert!(
+            esp_blocker
+                .iter()
+                .any(|a| a.code == AdvisoryCode::LowEspFreeSpace
+                    && a.severity == AdvisorySeverity::Blocker)
+        );
+        let esp_warn = evaluate_preflight_advisories_from_signals(&PreflightSignals {
+            firmware: FirmwareMode::Uefi,
+            secure_boot: Some(true),
+            gpus: &[],
+            intel_rst_vmd_active: false,
+            fast_startup_enabled: Some(false),
+            bitlocker_active: Some(false),
+            wifi_adapters: &[],
+            max_internal_unallocated_bytes: Some(100 * gib),
+            esp_free_bytes: Some(35 * MIB),
+            total_ram_bytes: Some(16 * gib),
+            is_apple_silicon_mac: false,
+        });
+        assert!(
+            esp_warn
+                .iter()
+                .any(|a| a.code == AdvisoryCode::LowEspFreeSpace
+                    && a.severity == AdvisorySeverity::Warning)
+        );
     }
 }

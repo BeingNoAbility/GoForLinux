@@ -9,7 +9,6 @@ import {
   FolderOpen,
   HardDrive,
   RefreshCw,
-  ShieldCheck,
   Usb,
 } from "lucide-react";
 import {
@@ -27,6 +26,7 @@ import { buildOfflineCheatSheetText, renderQrSvgPath } from "../lib/qr";
 import { encodeRecipeDeepLink, encodeRecipeShareHash } from "../lib/recipe";
 import { useAppStore } from "../store/appStore";
 import type { OutputMode, PhysicalDisk, PipelineEvent } from "../types/gfl";
+import { DualBootDoctor } from "./DualBootDoctor";
 import { EraseConfirmModal } from "./Modals";
 import { Button } from "./ui/Button";
 import { Toggle } from "./ui/Toggle";
@@ -83,7 +83,6 @@ export function StepFlash() {
   const experience = useAppStore((s) => s.experience);
   const software = useAppStore((s) => s.software);
   const hostPreflight = useAppStore((s) => s.hostPreflight);
-  const refreshPreflight = useAppStore((s) => s.refreshPreflight);
   const output = useAppStore((s) => s.output);
   const setOutputMode = useAppStore((s) => s.setOutputMode);
   const setOutput = useAppStore((s) => s.setOutput);
@@ -238,87 +237,7 @@ export function StepFlash() {
       </div>
 
       {/* Dual-Boot & Hardware Preflight Doctor */}
-      {hostPreflight && (
-        <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4 text-accent-fg" aria-hidden="true" />
-              {t.flash.doctorTitle}
-            </h2>
-            <div className="flex flex-wrap gap-1.5">
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => void gflApi.openDiskManagement()}
-              >
-                {t.flash.openDiskMgmt}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => void gflApi.openPowerOptions()}
-              >
-                {t.flash.openPowerOpts}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                leftIcon={<RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />}
-                onClick={() => void refreshPreflight()}
-              >
-                {t.flash.refreshScan}
-              </Button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
-            <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
-              <div className="text-fg-muted">{t.flash.firmware}</div>
-              <div className="font-semibold mt-0.5 uppercase">{hostPreflight.firmware}</div>
-            </div>
-            <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
-              <div className="text-fg-muted">{t.flash.secureBoot}</div>
-              <div className="font-semibold mt-0.5">
-                {hostPreflight.secure_boot === null
-                  ? "—"
-                  : hostPreflight.secure_boot
-                    ? "ON"
-                    : "OFF"}
-              </div>
-            </div>
-            <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
-              <div className="text-fg-muted">{t.flash.fastStartup}</div>
-              <div className={`font-semibold mt-0.5 ${hostPreflight.fast_startup_enabled ? "text-warning-fg" : "text-success-fg"}`}>
-                {hostPreflight.fast_startup_enabled === null
-                  ? "—"
-                  : hostPreflight.fast_startup_enabled
-                    ? "ON (Warn)"
-                    : "OFF"}
-              </div>
-            </div>
-            <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
-              <div className="text-fg-muted">{t.flash.bitlocker}</div>
-              <div className="font-semibold mt-0.5">
-                {hostPreflight.bitlocker_active ? "Active" : "Off"}
-              </div>
-            </div>
-            <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
-              <div className="text-fg-muted">{t.flash.vmd}</div>
-              <div className={`font-semibold mt-0.5 ${hostPreflight.intel_rst_vmd_active ? "text-warning-fg" : "text-success-fg"}`}>
-                {hostPreflight.intel_rst_vmd_active ? "Active (Check BIOS)" : "AHCI / OK"}
-              </div>
-            </div>
-            <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
-              <div className="text-fg-muted">{t.flash.freeSpace}</div>
-              <div className="font-semibold mt-0.5">
-                {hostPreflight.max_internal_unallocated_bytes != null
-                  ? formatGiB(hostPreflight.max_internal_unallocated_bytes)
-                  : "—"}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
+      <DualBootDoctor />
 
       {/* Output Mode Selector */}
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">

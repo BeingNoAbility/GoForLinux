@@ -136,6 +136,27 @@ pub fn run_desktop_check(paths: &AgentPaths) {
         return;
     }
 
+    if paths
+        .root_path(crate::pam_unlock::SECRETS_AGE_PATH)
+        .is_file()
+    {
+        if is_zh {
+            send_desktop_notify(
+                Some("critical"),
+                "network-wireless",
+                "待解锁已预置的 Wi-Fi / 代理配置",
+                "因启用了自动登录跳过密码验证，预置的加密网络凭据尚未解锁。请在终端运行 sudo gfl-agent unlock-secrets 解锁，或在系统设置中直接连接 Wi-Fi。",
+            );
+        } else {
+            send_desktop_notify(
+                Some("critical"),
+                "network-wireless",
+                "Encrypted Wi-Fi / proxy credentials waiting for unlock",
+                "Auto-login skipped password authentication. Run 'sudo gfl-agent unlock-secrets' in a terminal to unlock pre-seeded Wi-Fi/proxy, or connect normally in Settings.",
+            );
+        }
+    }
+
     if !paths.is_done("firstboot") {
         if is_zh {
             send_desktop_notify(

@@ -1,0 +1,40 @@
+[package]
+name = "gfl-helper"
+description = "Minimal standalone privileged helper for GoForLinux (5 audited primitives: probe-preflight, flash-and-verify, restore-usb, fix-uefi-boot-order, set-fast-startup)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "gfl-helper"
+path = "src/main.rs"
+
+[features]
+default = []
+# Enforce Windows Authenticode WinVerifyTrust signature verification on peer IPC executables.
+require-authenticode = []
+
+[dependencies]
+gfl-schema.workspace = true
+gfl-usb.workspace = true
+gfl-platform.workspace = true
+gfl-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -13,6 +13,24 @@ pub const LIB_DIR: &str = "/usr/local/lib/goforlinux";
 pub const GFL_AGENT_PATH: &str = "/usr/local/bin/gfl-agent";
 pub const PLAN_META_PATH: &str = "/usr/local/lib/goforlinux/plan-meta.json";
 pub const PLAN_SECRETS_PATH: &str = "/usr/local/lib/goforlinux/plan-secrets.json";
+pub const SECRETS_AGE_PATH: &str = "/var/lib/gfl/staging/secrets.age";
+pub const PAM_UNLOCK_CONFIG_PATH: &str = "/usr/share/pam-configs/goforlinux-unlock";
+pub const FWUPD_NO_CAPSULE_PATH: &str = "/etc/fwupd/fwupd.conf.d/90-goforlinux-no-capsule.conf";
+
+pub const PAM_UNLOCK_CONFIG: &str = "\
+Name: GoForLinux first-login encrypted secrets unlock
+Default: yes
+Priority: 0
+Auth-Type: Additional
+Auth:
+\toptional\tpam_exec.so expose_authtok quiet /usr/local/bin/gfl-agent pam-unlock
+";
+
+pub const FWUPD_NO_CAPSULE_CONF: &str = "\
+# Managed by GoForLinux: prevent fwupd UEFI capsule updates from clobbering dual-boot Windows NVRAM/ESP.
+[fwupd]
+DisabledPlugins=uefi_capsule
+";
 
 /// `true` when a verified static musl `gfl-agent` ELF64 binary was embedded at compile time.
 pub const GFL_AGENT_EMBEDDED: bool = matches!(env!("GFL_AGENT_EMBEDDED").as_bytes(), b"1");
@@ -56,6 +74,9 @@ pub struct ProvisionContext {
     pub pkg_mirrors: Vec<String>,
     pub flathub_mirrors: Vec<String>,
     pub software: ResolvedSoftware,
+    /// Optional login passphrase used to encrypt Wi-Fi/proxy secrets into `secrets.age`
+    /// (`GFLSEC01`: Argon2id 64 MiB + ChaCha20-Poly1305) so zero plaintext credentials touch USB.
+    pub secrets_passphrase: Option<String>,
 }
 
 fn chain(
@@ -100,6 +121,15 @@ impl ProvisionContext {
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
     ) -> Result<Self, AdapterError> {
+        Self::build_with_passphrase(intent, distro, catalog, None)
+    }
+
+    pub fn build_with_passphrase(
+        intent: &UserIntent,
+        distro: &DistroSpec,
+        catalog: &RemoteCatalog,
+        secrets_passphrase: Option<&str>,
+    ) -> Result<Self, AdapterError> {
         let tags = region_tags(
             intent.localization.region_profile,
             &intent.localization.timezone,
@@ -131,7 +161,15 @@ impl ProvisionContext {
             pkg_mirrors,
             flathub_mirrors,
             software,
+            secrets_passphrase: secrets_passphrase
+                .filter(|p| !p.is_empty())
+                .map(ToOwned::to_owned),
         })
+    }
+
+    /// Returns `true` when secrets will be sealed into `secrets.age` (zero plaintext credentials on USB).
+    pub fn uses_sealed_secrets(&self) -> bool {
+        self.secrets_passphrase.is_some() && !self.build_plan_secrets().is_empty()
     }
 
     pub fn gaming(&self) -> bool {
@@ -252,7 +290,6 @@ impl ProvisionContext {
     pub fn installed_config_files(&self) -> Vec<InstalledFile> {
         let mut files = vec![
             InstalledFile::new(PLAN_META_PATH, self.render_plan_meta_json(), 0o644),
-            InstalledFile::new(PLAN_SECRETS_PATH, self.render_plan_secrets_json(), 0o600),
             InstalledFile::new(
                 format!("{LIB_DIR}/gfl-firstboot.service"),
                 FIRSTBOOT_UNIT,
@@ -263,6 +300,7 @@ impl ProvisionContext {
                 FLATHUB_REPO,
                 0o644,
             ),
+            InstalledFile::new(FWUPD_NO_CAPSULE_PATH, FWUPD_NO_CAPSULE_CONF, 0o644),
             InstalledFile::new("/usr/local/bin/gfl-doctor", DOCTOR_WRAPPER, 0o755),
             InstalledFile::new(
                 "/usr/local/bin/gfl-ntfs-steam-helper",
@@ -285,12 +323,33 @@ impl ProvisionContext {
                 0o644,
             ),
         ];
-        if let Some(w) = &self.intent.network.wifi {
+
+        let secrets = self.build_plan_secrets();
+        if let Some(passphrase) = self.secrets_passphrase.as_deref()
+            && !secrets.is_empty()
+            && let Ok(sealed) = gfl_schema::seal_secrets(&secrets, passphrase)
+        {
+            // Zero plaintext Wi-Fi/proxy credentials on CIDATA FAT32: ship only AEAD-encrypted
+            // `secrets.age` + self-destructing PAM unlock module!
+            files.push(InstalledFile::new(SECRETS_AGE_PATH, sealed, 0o600));
             files.push(InstalledFile::new(
-                NM_CONNECTION_PATH,
-                render_wifi_keyfile(w),
+                PAM_UNLOCK_CONFIG_PATH,
+                PAM_UNLOCK_CONFIG,
+                0o644,
+            ));
+        } else {
+            files.push(InstalledFile::new(
+                PLAN_SECRETS_PATH,
+                self.render_plan_secrets_json(),
                 0o600,
             ));
+            if let Some(w) = &self.intent.network.wifi {
+                files.push(InstalledFile::new(
+                    NM_CONNECTION_PATH,
+                    render_wifi_keyfile(w),
+                    0o600,
+                ));
+            }
         }
         files
     }

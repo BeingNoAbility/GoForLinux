@@ -11,7 +11,9 @@ pub mod worker;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use gfl_platform::{RestoredUsb, WifiImportOutcome, native_host_service};
+use gfl_platform::{
+    FastStartupResult, RestoredUsb, UefiBootOrderReport, WifiImportOutcome, native_host_service,
+};
 use gfl_schema::WifiConfig;
 
 pub use protocol::{
@@ -87,6 +89,52 @@ pub fn read_wifi_privileged() -> Result<Option<WifiConfig>, String> {
                 .map_err(|e| e.to_string());
         }
         win_pipe::invoke_elevated_helper(&["read-wifi".to_string()])
+    }
+}
+
+pub fn set_fast_startup_privileged(enabled: bool) -> Result<FastStartupResult, String> {
+    #[cfg(windows)]
+    {
+        if win_pipe::is_current_process_elevated() {
+            return gfl_platform::set_fast_startup(enabled).map_err(|e| e.to_string());
+        }
+        let sub = if enabled {
+            "enable-fast-startup"
+        } else {
+            "disable-fast-startup"
+        };
+        win_pipe::invoke_elevated_helper(&[sub.to_string()])
+    }
+    #[cfg(not(windows))]
+    {
+        gfl_platform::set_fast_startup(enabled).map_err(|e| e.to_string())
+    }
+}
+
+pub fn fix_uefi_boot_order_privileged(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, String> {
+    let sub = if prefer_ubuntu {
+        "fix-uefi-boot-ubuntu"
+    } else {
+        "fix-uefi-boot-windows"
+    };
+    #[cfg(windows)]
+    {
+        if win_pipe::is_current_process_elevated() {
+            return gfl_platform::fix_uefi_boot_order(prefer_ubuntu).map_err(|e| e.to_string());
+        }
+        win_pipe::invoke_elevated_helper(&[sub.to_string()])
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if unix_sock::is_unix_root() {
+            return gfl_platform::fix_uefi_boot_order(prefer_ubuntu).map_err(|e| e.to_string());
+        }
+        unix_sock::invoke_unix_elevated_helper(&[sub.to_string()])
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = sub;
+        gfl_platform::fix_uefi_boot_order(prefer_ubuntu).map_err(|e| e.to_string())
     }
 }
 

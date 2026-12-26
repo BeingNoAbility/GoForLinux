@@ -398,7 +398,11 @@ pub(super) fn flatpak_offline_sideload(
     if all_flatpaks_installed(meta) {
         return true;
     }
-    let repo_dir = cache_dir.join(".ostree/repo");
+    let repo_dir = if cache_dir.join(".ostree/repo/summary.idx").is_file() {
+        cache_dir.join(".ostree/repo")
+    } else {
+        cache_dir.to_path_buf()
+    };
     if !repo_dir.join("summary.idx").is_file() || !command_exists("flatpak") {
         return false;
     }

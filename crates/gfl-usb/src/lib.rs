@@ -17,6 +17,7 @@
 
 pub mod exfat;
 pub mod exporters;
+pub mod fake_capacity;
 pub mod fat32;
 pub mod gpt;
 pub mod iso;
@@ -38,8 +39,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-pub use exfat::{ExfatGeometry, format_exfat, sanitize_exfat_label};
+pub use exfat::{
+    ExfatGeometry, ExfatRootFile, format_exfat, format_exfat_with_files, sanitize_exfat_label,
+};
 pub use exporters::export_vm_seed_iso;
+pub use fake_capacity::probe_fake_capacity_tail_lba;
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
 pub use offline_stage::offline_cache_partition_bytes;
@@ -487,30 +491,72 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
     }
     let iso_sha256 = iso_tee.finalize_hex();
 
-    // 2. Populate P3 (`GFL_VAULT`): FAT32 with offline cache if present, else clean exFAT!
+    // 2. Populate P3 (`GFL_VAULT`): pure-Rust exFAT when staging flat SquashFS vaults (supports >4 GiB
+    //    files natively!) or empty spare vault; FAT32 when staging nested legacy directories.
     let mut verified_files: BTreeMap<String, String> = BTreeMap::new();
     let mut files_written = 1usize; // raw ISO on P2
     let mut bytes_written = iso_size_bytes;
     let has_offline_cache = if let Some((cache_root, entries)) = cache_entries {
-        let fat32_p3_len = p3_len.min(MAX_RESTORE_FAT32_BYTES);
-        let spec = OfflineCachePartitionSpec {
-            part_offset: p3_offset,
-            part_len: fat32_p3_len,
-            distro_id: &payload.distro_id,
-            cache_root,
-            entries: &entries,
-            cancel_flag: options.cancel.as_deref(),
-            base_done: copied,
-            grand_total,
-        };
-        let (cnt, b) = populate_offline_cache_partition(
-            &mut aligned,
-            &spec,
-            Some(&mut verified_files),
-            progress,
-        )?;
-        files_written += cnt;
-        bytes_written += b;
+        let is_flat_sqfs_vault = entries.iter().all(|(rel, _, _)| !rel.contains('/'))
+            && entries.iter().any(|(rel, _, _)| rel.ends_with(".sqfs"));
+        if is_flat_sqfs_vault {
+            let mut opened: Vec<(String, u64, Sha256TeeReader<std::fs::File>)> = Vec::new();
+            for (rel, full_path, sz) in &entries {
+                let (f, meta) = offline_stage::open_staged_file_under_root(cache_root, full_path)?;
+                if meta.len() != *sz {
+                    return Err(UsbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("staged vault `{rel}` changed size"),
+                    )));
+                }
+                opened.push((rel.clone(), *sz, Sha256TeeReader::new(f)));
+            }
+            let mut exfat_files: Vec<ExfatRootFile<'_, Sha256TeeReader<std::fs::File>>> = opened
+                .iter_mut()
+                .map(|(name, size, reader)| ExfatRootFile {
+                    name: name.as_str(),
+                    size: *size,
+                    reader,
+                })
+                .collect();
+            let _ = format_exfat_with_files(
+                &mut aligned,
+                parts[2].first_lba,
+                p3_len,
+                OFFLINE_CACHE_LABEL,
+                &format!("{seed}:vault"),
+                &mut exfat_files,
+            )?;
+            drop(exfat_files);
+            for (rel, sz, tee) in opened {
+                if verify::is_manifest_verified_cache_file(&rel) {
+                    verified_files
+                        .insert(format!("{OFFLINE_CACHE_LABEL}/{rel}"), tee.finalize_hex());
+                }
+                files_written += 1;
+                bytes_written += sz;
+            }
+        } else {
+            let fat32_p3_len = p3_len.min(MAX_RESTORE_FAT32_BYTES);
+            let spec = OfflineCachePartitionSpec {
+                part_offset: p3_offset,
+                part_len: fat32_p3_len,
+                distro_id: &payload.distro_id,
+                cache_root,
+                entries: &entries,
+                cancel_flag: options.cancel.as_deref(),
+                base_done: copied,
+                grand_total,
+            };
+            let (cnt, b) = populate_offline_cache_partition(
+                &mut aligned,
+                &spec,
+                Some(&mut verified_files),
+                progress,
+            )?;
+            files_written += cnt;
+            bytes_written += b;
+        }
         true
     } else {
         let _ = format_exfat(

@@ -10,6 +10,14 @@ rust-version.workspace = true
 gfl-http.workspace = true
 gfl-schema.workspace = true
 flate2.workspace = true
+ar.workspace = true
+tar.workspace = true
+ruzstd.workspace = true
+lzma-rs.workspace = true
+backhand.workspace = true
+pgp.workspace = true
+resolvo.workspace = true
+hadris-iso.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -18,9 +26,10 @@ sha2.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 gfl-testkit.workspace = true
-tempfile.workspace = true
+rand = "0.8"

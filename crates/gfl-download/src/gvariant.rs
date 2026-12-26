@@ -556,6 +556,28 @@ pub fn ostree_delta_key(csum: &[u8; 32]) -> (String, String) {
     (s[..2].to_string(), s[2..].to_string())
 }
 
+/// Extract raw OpenPGP detached signature blobs from an OSTree `summary.idx.sig` or `.commitmeta`
+/// GVariant `a{sv}` dictionary (`ostree.gpgsigs` -> `aay`).
+pub fn extract_ostree_gpgsigs(buf: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+    let map = parse_asv(buf)?;
+    let Some(&(val_bytes, val_ty)) = map.get("ostree.gpgsigs") else {
+        return Err("OSTree signature metadata missing `ostree.gpgsigs` entry".into());
+    };
+    if val_ty != "aay" {
+        return Err(format!("unexpected ostree.gpgsigs type `{val_ty}`"));
+    }
+    let sigs = split_var_array(val_bytes, 1)?;
+    let out: Vec<Vec<u8>> = sigs
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_vec())
+        .collect();
+    if out.is_empty() {
+        return Err("OSTree `ostree.gpgsigs` contains zero non-empty signatures".into());
+    }
+    Ok(out)
+}
+
 /// Validate an OSTree `.commitmeta` detached metadata file (`a{sv}` GVariant).
 ///
 /// Rejects empty, truncated, HTML, or malformed payloads before committing into the permanent

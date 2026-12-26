@@ -7,6 +7,7 @@ mod apply;
 mod desktop;
 mod installer;
 mod ntfs_steam;
+mod pam_unlock;
 mod storage_guard;
 mod sys;
 
@@ -127,6 +128,35 @@ enum Commands {
         sysroot: Option<PathBuf>,
         #[arg(long)]
         target: Option<PathBuf>,
+    },
+    /// Copy `*.sqfs` vaults from `P3 (GFL_VAULT)` onto `/target/var/lib/gfl/staging/`.
+    StageVault {
+        #[arg(long)]
+        from_dir: Option<PathBuf>,
+        #[arg(long, default_value = "/target/var/lib/gfl/staging")]
+        target: PathBuf,
+        #[arg(long, default_value = "/dev/disk/by-label")]
+        by_label: PathBuf,
+        #[arg(long, default_value = "/run/gfl-vault-stage")]
+        mount_dir: PathBuf,
+    },
+    /// Self-destructing PAM `pam_exec expose_authtok` handler decrypting `secrets.age` on first GDM login.
+    PamUnlock {
+        #[arg(long)]
+        root_prefix: Option<PathBuf>,
+        #[arg(long)]
+        plan_dir: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
+    /// Interactive fallback to decrypt `secrets.age` (e.g. when `auto_login = true` skipped GDM PAM).
+    UnlockSecrets {
+        #[arg(long)]
+        root_prefix: Option<PathBuf>,
+        #[arg(long)]
+        plan_dir: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
     },
     /// Install staged Ubuntu payload files (`manifest.json`) into `/target` with explicit POSIX modes.
     StagePayload {
@@ -252,6 +282,28 @@ fn main() -> ExitCode {
         }
         Commands::CacheUmount { sysroot, target } => {
             installer::run_cache_umount(sysroot.as_deref(), target.as_deref())
+        }
+        Commands::StageVault {
+            from_dir,
+            target,
+            by_label,
+            mount_dir,
+        } => installer::run_stage_vault(from_dir.as_deref(), &target, &by_label, &mount_dir),
+        Commands::PamUnlock {
+            root_prefix,
+            plan_dir,
+            state_dir,
+        } => {
+            let paths = AgentPaths::resolve(root_prefix, plan_dir, state_dir);
+            pam_unlock::run_pam_unlock(&paths)
+        }
+        Commands::UnlockSecrets {
+            root_prefix,
+            plan_dir,
+            state_dir,
+        } => {
+            let paths = AgentPaths::resolve(root_prefix, plan_dir, state_dir);
+            pam_unlock::run_unlock_secrets_interactive(&paths)
         }
         Commands::StagePayload {
             from_dir,

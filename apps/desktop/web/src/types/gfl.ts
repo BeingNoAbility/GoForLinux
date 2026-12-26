@@ -46,9 +46,32 @@ export type AdvisoryCode =
   | "fast_startup_enabled"
   | "bit_locker_enabled"
   | "unsupported_wifi_chipset"
+  | "low_esp_free_space"
   | "low_unallocated_disk_space"
   | "low_system_ram"
   | "apple_silicon_target_pc_note";
+
+export interface InternalDiskAnchor {
+  disk_number: number;
+  model: string;
+  serial?: string | null;
+  size_bytes: number;
+  unallocated_bytes: number;
+  has_esp: boolean;
+}
+
+export interface FastStartupResult {
+  enabled: boolean;
+  previous: boolean | null;
+  summary: string;
+}
+
+export interface UefiBootOrderReport {
+  repaired: boolean;
+  ubuntu_entry_id: string | null;
+  windows_entry_id: string | null;
+  summary: string;
+}
 
 export interface PreflightAdvisory {
   code: AdvisoryCode;
@@ -70,6 +93,9 @@ export interface HostPreflightReport {
   system_manufacturer?: string | null;
   boot_menu_hotkey?: string | null;
   max_internal_unallocated_bytes?: number | null;
+  esp_free_bytes?: number | null;
+  esp_total_bytes?: number | null;
+  internal_disks?: InternalDiskAnchor[];
   host_arch?: string | null;
   total_ram_bytes?: number | null;
   cache_free_bytes?: number | null;
@@ -424,6 +450,7 @@ export interface BuildRequest {
   expected_disk_size?: number | null;
   expected_disk_serial?: string | null;
   skip_local_checksum: boolean;
+  secrets_passphrase?: string | null;
 }
 
 export interface BuildResult {

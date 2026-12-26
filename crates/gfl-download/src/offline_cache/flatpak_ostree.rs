@@ -23,10 +23,17 @@ use super::{
 };
 use crate::DownloadError;
 use crate::gvariant::{
-    FieldSpec, SummaryRefEntry, encode_tuple, is_safe_ostree_ref, ostree_delta_key,
-    parse_arch_summary, parse_delta_index_from_scratch, parse_delta_superblock, parse_summary_idx,
-    split_tuple,
+    FieldSpec, SummaryRefEntry, encode_tuple, extract_ostree_gpgsigs, is_safe_ostree_ref,
+    ostree_delta_key, parse_arch_summary, parse_delta_index_from_scratch, parse_delta_superblock,
+    parse_summary_idx, split_tuple,
 };
+use crate::openpgp::flathub_ostree_keyring;
+
+fn is_loopback_test_mirror(url: &str) -> bool {
+    url.starts_with("http://127.0.0.1")
+        || url.starts_with("http://localhost")
+        || url.starts_with("http://[::1]")
+}
 
 /// Bounded multi-member gzip decompression using `flate2`.
 fn gunzip_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
@@ -703,18 +710,35 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
             fetch_bounded_bytes(client, &idx_url, MAX_OSTREE_META_BYTES, cancel_flag).await,
             fetch_bounded_bytes(client, &sig_url, MAX_OSTREE_META_BYTES, cancel_flag).await,
         ) {
-            (Ok(idx_b), Ok(sig_b)) => match parse_summary_idx(&idx_b) {
-                Ok(arch_map) => {
-                    if let Some(d) = arch_map.get(arch) {
-                        active_idx_bytes = Some(idx_b);
-                        active_idx_sig = Some(sig_b);
-                        arch_digest = Some(d.clone());
-                        break;
-                    }
-                    mirror_errs.push(format!("{m}: `{arch}` missing from summary.idx"));
+            (Ok(idx_b), Ok(sig_b)) => {
+                // Verify real Flathub mirrors cryptographically against the pinned Flathub GPG key
+                // before trusting any OSTree summary digest (skip only for localhost mock tests).
+                let sig_ok = if is_loopback_test_mirror(m) {
+                    Ok(())
+                } else {
+                    extract_ostree_gpgsigs(&sig_b)
+                        .map_err(DownloadError::Checksum)
+                        .and_then(|blobs| {
+                            flathub_ostree_keyring().verify_any_detached_blob(&idx_b, &blobs)
+                        })
+                };
+                if let Err(e) = sig_ok {
+                    mirror_errs.push(format!("{m}: Flathub GPG verification failed: {e}"));
+                    continue;
                 }
-                Err(e) => mirror_errs.push(format!("{m}: invalid summary.idx: {e}")),
-            },
+                match parse_summary_idx(&idx_b) {
+                    Ok(arch_map) => {
+                        if let Some(d) = arch_map.get(arch) {
+                            active_idx_bytes = Some(idx_b);
+                            active_idx_sig = Some(sig_b);
+                            arch_digest = Some(d.clone());
+                            break;
+                        }
+                        mirror_errs.push(format!("{m}: `{arch}` missing from summary.idx"));
+                    }
+                    Err(e) => mirror_errs.push(format!("{m}: invalid summary.idx: {e}")),
+                }
+            }
             (Err(DownloadError::Cancelled), _) | (_, Err(DownloadError::Cancelled)) => {
                 return Err(DownloadError::Cancelled);
             }

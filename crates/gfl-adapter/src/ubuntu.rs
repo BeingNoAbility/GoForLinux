@@ -162,8 +162,11 @@ pub fn render_user_data(
         .map(|(idx, f)| staged_payload_filename(idx, f))
         .unwrap_or_else(|| "09-gfl-agent".to_string());
 
-    let late: Vec<String> = vec![
+    let mut late: Vec<String> = vec![
         staged_payload_late_command(&agent_staged),
+        // Copy P3 (`GFL_VAULT`) SquashFS vaults onto target NVMe so the USB stick can be safely
+        // unplugged immediately when Subiquity finishes and reboots into Stage 1!
+        format!("/target{GFL_AGENT_PATH} stage-vault --target /target/var/lib/gfl/staging || true"),
         format!(
             "/target{GFL_AGENT_PATH} cache-mount --target /target/var/cache/gfl-offline-cache || true"
         ),
@@ -177,6 +180,11 @@ pub fn render_user_data(
             "/target{GFL_AGENT_PATH} cache-umount --target /target/var/cache/gfl-offline-cache || true"
         ),
     ];
+    if ctx.uses_sealed_secrets() {
+        late.push(
+            "curtin in-target --target=/target -- pam-auth-update --enable goforlinux-unlock --force || true".into(),
+        );
+    }
 
     let mut ai = json!({
         "version": 1,
@@ -266,7 +274,18 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
     ) -> Result<GeneratedPayload, AdapterError> {
-        let ctx = ProvisionContext::build(intent, distro, catalog)?;
+        self.generate_with_passphrase(intent, distro, catalog, None)
+    }
+
+    fn generate_with_passphrase(
+        &self,
+        intent: &UserIntent,
+        distro: &DistroSpec,
+        catalog: &RemoteCatalog,
+        secrets_passphrase: Option<&str>,
+    ) -> Result<GeneratedPayload, AdapterError> {
+        let ctx =
+            ProvisionContext::build_with_passphrase(intent, distro, catalog, secrets_passphrase)?;
         let wipe_enabled = intent.target.safety_mode == SafetyMode::FullWipeUnattended;
         let installed = ctx.installed_files();
 

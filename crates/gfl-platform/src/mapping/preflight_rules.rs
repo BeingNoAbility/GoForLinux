@@ -1,6 +1,8 @@
 //! Hardware classification (GPU, Wi-Fi chipsets, OEM boot hotkeys) and pre-flight advisory rules.
 
-use crate::mapping::geometry::MIN_DUALBOOT_UNALLOCATED_BYTES;
+use crate::mapping::geometry::{
+    ESP_BLOCK_FREE_BYTES, ESP_WARN_FREE_BYTES, MIN_DUALBOOT_UNALLOCATED_BYTES,
+};
 use crate::{
     AdvisoryCode, AdvisorySeverity, DetectedGpu, DetectedWifiAdapter, FirmwareMode, GpuVendor,
     PreflightAdvisory, WifiSupportLevel,
@@ -249,6 +251,7 @@ pub struct PreflightSignals<'a> {
     pub bitlocker_active: Option<bool>,
     pub wifi_adapters: &'a [DetectedWifiAdapter],
     pub max_internal_unallocated_bytes: Option<u64>,
+    pub esp_free_bytes: Option<u64>,
     pub total_ram_bytes: Option<u64>,
     pub is_apple_silicon_mac: bool,
 }
@@ -271,6 +274,7 @@ pub fn evaluate_preflight_advisories(
         bitlocker_active,
         wifi_adapters,
         max_internal_unallocated_bytes: None,
+        esp_free_bytes: None,
         total_ram_bytes: None,
         is_apple_silicon_mac: false,
     })
@@ -288,6 +292,7 @@ pub fn evaluate_preflight_advisories_from_signals(
         bitlocker_active,
         wifi_adapters,
         max_internal_unallocated_bytes,
+        esp_free_bytes,
         total_ram_bytes,
         is_apple_silicon_mac,
     } = *signals;
@@ -377,6 +382,30 @@ pub fn evaluate_preflight_advisories_from_signals(
         });
     }
 
+    if let Some(esp_free) = esp_free_bytes
+        && esp_free < ESP_WARN_FREE_BYTES
+    {
+        let esp_mib = esp_free as f64 / (1024.0 * 1024.0);
+        let is_blocker = esp_free < ESP_BLOCK_FREE_BYTES;
+        advisories.push(PreflightAdvisory {
+            code: AdvisoryCode::LowEspFreeSpace,
+            severity: if is_blocker {
+                AdvisorySeverity::Blocker
+            } else {
+                AdvisorySeverity::Warning
+            },
+            title: format!(
+                "EFI System Partition (ESP) has low free space ({esp_mib:.1} MiB free)"
+            ),
+            detail: if is_blocker {
+                "Your Windows EFI System Partition has under 30 MiB free — Ubuntu's GRUB + shim bootloader and future kernel updates can fail to install into a nearly-full ESP. Clean unused vendor firmware/font files in the ESP or create a separate >= 300 MiB ESP for Linux during manual partitioning.".to_string()
+            } else {
+                "Your EFI System Partition has under 40 MiB free. Dual-booting is safest when the ESP has at least 40–100 MiB of free space for Ubuntu's shim/GRUB binaries.".to_string()
+            },
+            recommended_distro_id: None,
+        });
+    }
+
     if let Some(unalloc) = max_internal_unallocated_bytes
         && unalloc < MIN_DUALBOOT_UNALLOCATED_BYTES
     {
@@ -385,7 +414,7 @@ pub fn evaluate_preflight_advisories_from_signals(
             code: AdvisoryCode::LowUnallocatedDiskSpace,
             severity: AdvisorySeverity::Warning,
             title: format!(
-                "Less than 25 GiB of unallocated space on internal drives ({unalloc_gib:.1} GiB free)"
+                "Less than 30 GiB of unallocated space on internal drives ({unalloc_gib:.1} GiB free)"
             ),
             detail: "If dual-booting on this PC, shrink an internal partition by at least 40–60 GiB to leave unallocated space for Linux (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive.".to_string(),
             recommended_distro_id: None,

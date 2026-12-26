@@ -1,11 +1,15 @@
 //! Host OS defaults, hardware pre-flight scan, Wi-Fi import, and OS system utility launchers.
 
 use gfl_platform::{
-    HostDefaults, HostPreflightReport, WifiImportOutcome, native_disk_service, native_host_service,
+    FastStartupResult, HostDefaults, HostPreflightReport, UefiBootOrderReport, WifiImportOutcome,
+    native_disk_service, native_host_service,
 };
 use serde::Serialize;
 
-use crate::elevate::{read_wifi_detailed_privileged, read_wifi_privileged};
+use crate::elevate::{
+    fix_uefi_boot_order_privileged, read_wifi_detailed_privileged, read_wifi_privileged,
+    set_fast_startup_privileged,
+};
 use crate::logging::{read_redacted_log_tail, redact_json_value};
 
 #[derive(Debug, Clone, Serialize)]
@@ -173,6 +177,20 @@ pub fn open_disk_management() -> Result<(), String> {
     {
         Err("Disk Management shortcut is not supported on this OS.".into())
     }
+}
+
+#[tauri::command]
+pub async fn set_fast_startup(enabled: bool) -> Result<FastStartupResult, String> {
+    tokio::task::spawn_blocking(move || set_fast_startup_privileged(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, String> {
+    tokio::task::spawn_blocking(move || fix_uefi_boot_order_privileged(prefer_ubuntu))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

@@ -961,6 +961,7 @@ impl HostInfoService for UnixHostInfoService {
                 bitlocker_active: None,
                 wifi_adapters: &wifi_adapters,
                 max_internal_unallocated_bytes: None,
+                esp_free_bytes: None,
                 total_ram_bytes,
                 is_apple_silicon_mac: is_apple_silicon,
             });
@@ -976,6 +977,9 @@ impl HostInfoService for UnixHostInfoService {
                 system_manufacturer,
                 boot_menu_hotkey,
                 max_internal_unallocated_bytes: None,
+                esp_free_bytes: None,
+                esp_total_bytes: None,
+                internal_disks: Vec::new(),
                 host_arch,
                 total_ram_bytes,
                 cache_free_bytes,
@@ -995,6 +999,8 @@ impl HostInfoService for UnixHostInfoService {
                 .ok()
                 .and_then(|s| parse_proc_meminfo_total_bytes(&s));
             let max_internal_unallocated_bytes = scan_linux_max_internal_unallocated_at(sys_root);
+            let esp_free_bytes = statvfs_available_bytes(Path::new("/boot/efi"))
+                .or_else(|| statvfs_available_bytes(Path::new("/efi")));
             let advisories = evaluate_preflight_advisories_from_signals(&PreflightSignals {
                 firmware,
                 secure_boot,
@@ -1004,6 +1010,7 @@ impl HostInfoService for UnixHostInfoService {
                 bitlocker_active: None,
                 wifi_adapters: &wifi_adapters,
                 max_internal_unallocated_bytes,
+                esp_free_bytes,
                 total_ram_bytes,
                 is_apple_silicon_mac: false,
             });
@@ -1019,6 +1026,9 @@ impl HostInfoService for UnixHostInfoService {
                 system_manufacturer,
                 boot_menu_hotkey,
                 max_internal_unallocated_bytes,
+                esp_free_bytes,
+                esp_total_bytes: None,
+                internal_disks: Vec::new(),
                 host_arch,
                 total_ram_bytes,
                 cache_free_bytes,

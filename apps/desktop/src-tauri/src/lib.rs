@@ -73,6 +73,8 @@ pub fn run() {
             commands::disk::clear_offline_cache,
             commands::host::open_disk_management,
             commands::host::open_power_options,
+            commands::host::set_fast_startup,
+            commands::host::fix_uefi_boot_order,
             commands::host::open_release_page,
             commands::host::get_diagnostic_log_info,
             commands::host::export_diagnostic_bundle,

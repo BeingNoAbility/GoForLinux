@@ -39,11 +39,21 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 # Compression & QR (pure Rust, zero C dependencies)
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 qrcode = { version = "0.14", default-features = false }
+ar = "0.9"
+tar = "0.4"
+ruzstd = "0.9"
+lzma-rs = "0.3"
+backhand = { version = "0.25", default-features = false, features = ["gzip"] }
 
-# Crypto / integrity
+# Crypto / integrity (100% pure Rust, zero OpenSSL/C dependencies)
 sha2 = "0.10"
 hex = "0.4"
 sha-crypt = { version = "0.6", default-features = false, features = ["alloc", "password-hash"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc", "zeroize"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+zeroize = { version = "1", features = ["derive"] }
+pgp = { version = "0.22", default-features = false }
+resolvo = "0.13"
 getrandom = "0.3"
 minisign-verify = "0.3"
 crc32fast = "1"

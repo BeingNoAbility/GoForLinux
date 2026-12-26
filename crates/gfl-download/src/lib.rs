@@ -5,16 +5,35 @@
 //! streaming and must match a hash from the signed catalog or the official checksum file;
 //! mirrors are never trusted for integrity.
 
+pub mod apt_solver;
+pub mod deb_extract;
 pub mod gvariant;
 pub mod offline_cache;
+pub mod openpgp;
+pub mod squashfs;
 
+pub use apt_solver::{
+    DebPackage, EXCLUDED_APT_PACKAGES, compare_deb_versions, parse_manifest_packages,
+    parse_packages_index, read_iso_baseline_manifest, solve_missing_debs, write_local_apt_index,
+};
+pub use deb_extract::{
+    PairedEfiBinaries, decompress_apt_index, extract_deb_files, fetch_paired_ubuntu_efi_binaries,
+    fetch_verified_apt_release, find_deb_in_packages_index, parse_inrelease_sha256,
+};
 pub use gvariant::is_safe_ostree_ref;
 pub use offline_cache::{
-    FlatpakLiveVerificationReport, FlatpakLiveVerifyRequest, FlatpakRefVerification,
-    MAX_OSTREE_META_BYTES, OfflineCacheEvent, OfflineCacheManifest, OfflineCacheStatus,
-    clear_offline_cache_dir, inspect_offline_cache_dir, intent_has_offline_bundle_targets,
-    ostree_arch_for_distro, prefetch_offline_bundle, verify_flatpak_ostree_refs_live,
+    AptVaultPrefetchRequest, AptVaultPrefetchResult, FlatpakLiveVerificationReport,
+    FlatpakLiveVerifyRequest, FlatpakRefVerification, MAX_OSTREE_META_BYTES, OfflineCacheEvent,
+    OfflineCacheManifest, OfflineCacheStatus, clear_offline_cache_dir, inspect_offline_cache_dir,
+    intent_has_offline_bundle_targets, ostree_arch_for_distro, prefetch_apt_squashfs_vault,
+    prefetch_offline_bundle, verify_flatpak_ostree_refs_live,
 };
+pub use openpgp::{
+    FLATHUB_OSTREE_FP, GOOGLE_APT_FP, MICROSOFT_APT_FP, TrustedKeyring, UBUNTU_ARCHIVE_FP,
+    UBUNTU_CDIMAGE_FP, flathub_ostree_keyring, google_apt_keyring, microsoft_apt_keyring,
+    ubuntu_archive_keyring, ubuntu_cdimage_keyring, vendor_apt_keyring,
+};
+pub use squashfs::pack_directory_to_squashfs;
 
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -143,7 +162,8 @@ async fn fetch_checksum_document_bytes(
 }
 
 /// Resolve the trusted SHA-256: pinned in the signed catalog, else fetched directly from the
-/// official HTTPS `checksum_url`.
+/// official HTTPS `checksum_url`. For official Ubuntu `SHA256SUMS` URLs, also fetches and
+/// cryptographically verifies `SHA256SUMS.gpg` against the pinned Ubuntu CD Image OpenPGP key.
 pub async fn resolve_expected_sha256(
     client: &reqwest::Client,
     iso: &IsoSpec,
@@ -160,6 +180,24 @@ pub async fn resolve_expected_sha256(
         return Err(DownloadError::Checksum("empty checksum_url".into()));
     }
     let raw = fetch_checksum_document_bytes(client, &iso.checksum_url).await?;
+    if openpgp::is_official_ubuntu_checksum_url(&iso.checksum_url) {
+        let sig_url = format!("{}.gpg", iso.checksum_url);
+        let sig_resp = client
+            .get(&sig_url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| {
+                DownloadError::Checksum(format!(
+                    "could not fetch official OpenPGP signature {sig_url}: {e}"
+                ))
+            })?;
+        let sig_bytes = read_bounded_bytes(sig_resp, 256 * 1024, false, None, None)
+            .await
+            .map_err(|e| DownloadError::Checksum(e.to_string()))?;
+        openpgp::ubuntu_cdimage_keyring().verify_detached(&raw, &sig_bytes)?;
+    }
     let text = String::from_utf8_lossy(&raw);
     parse_checksum_file(&text, &iso.filename).ok_or_else(|| {
         DownloadError::Checksum(format!(

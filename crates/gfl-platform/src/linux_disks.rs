@@ -1160,12 +1160,22 @@ impl DiskService for LinuxDiskService {
 
         let c_dev = CString::new(found.disk_id.as_bytes())
             .map_err(|_| PlatformError::DiskNotFound(found.disk_id.clone()))?;
-        let fd = unsafe {
+        // Prefer `O_DIRECT` so post-flash read-back verification reads real USB flash rather than
+        // Linux kernel page cache; fall back cleanly if the backing device rejects `O_DIRECT`.
+        let mut fd = unsafe {
             libc::open(
                 c_dev.as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                libc::O_RDONLY | libc::O_DIRECT | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             )
         };
+        if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+            fd = unsafe {
+                libc::open(
+                    c_dev.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+        }
         let file = if fd >= 0 {
             unsafe { std::fs::File::from_raw_fd(fd) }
         } else {
@@ -1244,6 +1254,18 @@ impl DiskService for LinuxDiskService {
         // No mounted writable partition: fall back to read-only hardware bus/SSD qualification
         // (NEVER overwrite live raw disk sectors prior to wipe confirmation!).
         Ok(hardware_bus_togo_report(found))
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn flush_linux_block_cache(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // Linux `BLKFLSBUF` (`_IO(0x12, 97)` = `0x1261`): drop kernel page cache for the block device
+    // so post-flash verification reads actual NAND flash sectors.
+    const BLKFLSBUF: libc::c_ulong = 0x1261;
+    let _ = file.sync_all();
+    unsafe {
+        let _ = libc::ioctl(file.as_raw_fd(), BLKFLSBUF as _);
     }
 }
 

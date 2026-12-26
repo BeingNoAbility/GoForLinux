@@ -17,6 +17,7 @@ use gfl_schema::{RemoteCatalog, UserIntent};
 use serde::{Deserialize, Serialize};
 
 pub use crate::gvariant::is_safe_ostree_ref;
+pub use apt::{AptVaultPrefetchRequest, AptVaultPrefetchResult, prefetch_apt_squashfs_vault};
 #[cfg(test)]
 use flatpak_ostree::verify_archive_z2_filez;
 pub use flatpak_ostree::{

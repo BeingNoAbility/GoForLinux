@@ -6,9 +6,24 @@ use crate::PlatformError;
 /// during full-capacity USB restoration (keeps wide Windows compatibility).
 pub const WINDOWS_FAT32_CAP_MIB: u64 = 32_000;
 
-/// Minimum free unallocated internal disk extent (`25 GiB`) below which dual-boot users get a
-/// gentle pre-flight reminder to shrink a partition (`>= 40 GiB` recommended).
-pub const MIN_DUALBOOT_UNALLOCATED_BYTES: u64 = 25 * 1024 * 1024 * 1024;
+/// Minimum free unallocated internal disk extent (`30 GiB`) for safe dual-boot installation
+/// (or dynamic `max(30 GiB, 25 GiB + ceil(2.2 × vault_bytes))` when offline vaults are staged).
+pub const MIN_DUALBOOT_UNALLOCATED_BYTES: u64 = 30 * 1024 * 1024 * 1024;
+
+/// EFI System Partition (ESP) free-space warning threshold (`40 MiB`).
+pub const ESP_WARN_FREE_BYTES: u64 = 40 * 1024 * 1024;
+/// EFI System Partition (ESP) free-space critical blocker threshold (`30 MiB`).
+pub const ESP_BLOCK_FREE_BYTES: u64 = 30 * 1024 * 1024;
+
+/// Dynamic dual-boot unallocated space requirement:
+/// `max(30 GiB, 25 GiB + ceil(2.2 × vault_bytes))` so target NVMe always fits Ubuntu 26.04 LTS
+/// plus copied `GFL_VAULT` `.sqfs` staging images and expanded Flatpak/APT installations.
+pub fn required_dualboot_free_bytes(vault_bytes: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let base = 25 * GIB;
+    let vault_overhead = (u128::from(vault_bytes) * 22).div_ceil(10) as u64;
+    (30 * GIB).max(base.saturating_add(vault_overhead))
+}
 
 /// Maximum trusted physical sector alignment (1 MiB) accepted from USB storage bridge descriptors.
 pub const MAX_SECTOR_ALIGN_BYTES: usize = 1024 * 1024;

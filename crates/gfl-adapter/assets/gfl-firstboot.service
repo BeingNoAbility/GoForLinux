@@ -1,15 +1,15 @@
 [Unit]
-Description=GoForLinux: background post-install setup (non-blocking desktop boot)
+Description=GoForLinux: Stage 1 pre-login offline vault, RTC, and Zero-Snap setup
 Documentation=https://github.com/BeingNoAbility/GoForLinux
-After=NetworkManager.service network-online.target NetworkManager-wait-online.service systemd-resolved.service systemd-user-sessions.service
-Wants=NetworkManager.service network-online.target NetworkManager-wait-online.service
+After=local-fs.target
+Before=display-manager.service systemd-timesyncd.service
 ConditionPathExists=!/var/lib/goforlinux/firstboot.done
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/gfl-agent apply --stage firstboot
 ExecStopPost=/usr/local/bin/gfl-agent apply --stage finalize-firstboot
-TimeoutStartSec=900
+TimeoutStartSec=300
 StandardOutput=journal
 StandardError=journal
 

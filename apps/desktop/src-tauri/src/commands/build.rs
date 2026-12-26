@@ -7,10 +7,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gfl_adapter::generate_payload;
+use gfl_adapter::generate_payload_with_passphrase;
 use gfl_download::{DownloadEvent, OfflineCacheEvent};
 use gfl_engine::EngineError;
-use gfl_engine::download::{MediaAcquireEvent, MediaAcquireRequest, acquire_verified_iso_stream};
+use gfl_engine::download::{
+    EfiAcquireRequest, MediaAcquireEvent, MediaAcquireRequest, acquire_paired_ubuntu_efi_binaries,
+    acquire_verified_iso_stream,
+};
 use gfl_engine::offline::{OfflineCacheRequest, resolve_offline_cache};
 use gfl_engine::usb::{build_virtual_usb_image_cancellable, resolve_and_verify_target_disk};
 use gfl_platform::{PlatformError, native_disk_service};
@@ -41,6 +44,10 @@ pub struct BuildRequest {
     pub expected_disk_serial: Option<String>,
     #[serde(default)]
     pub skip_local_checksum: bool,
+    /// Optional login passphrase kept strictly in RAM to seal Wi-Fi/proxy credentials into
+    /// `secrets.age` (`GFLSEC01`: Argon2id 64 MiB + ChaCha20-Poly1305) — NEVER logged or saved.
+    #[serde(default)]
+    pub secrets_passphrase: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -328,7 +335,12 @@ pub async fn execute_build(
                     "Please choose an output file path for the VM Seed ISO.".to_string()
                 })?,
         );
-        let payload = generate_payload(&request.intent, &cat).map_err(|e| e.to_string())?;
+        let payload = generate_payload_with_passphrase(
+            &request.intent,
+            &cat,
+            request.secrets_passphrase.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
         let _ = on_event.send(PipelineEvent::GeneratingPayload {
             adapter_id: payload.adapter_id.clone(),
         });
@@ -515,10 +527,32 @@ pub async fn execute_build(
     .map_err(map_engine_err)?;
     ensure_not_cancelled(&state.cancel_flag)?;
 
-    let payload = generate_payload(&request.intent, &cat).map_err(|e| e.to_string())?;
+    let payload = generate_payload_with_passphrase(
+        &request.intent,
+        &cat,
+        request.secrets_passphrase.as_deref(),
+    )
+    .map_err(|e| e.to_string())?;
     let _ = on_event.send(PipelineEvent::GeneratingPayload {
         adapter_id: payload.adapter_id.clone(),
     });
+
+    // Best-effort fetch of GPG-verified paired same-repo Ubuntu 26.04 APT `shim-signed` +
+    // `grub-efi-amd64-signed` binaries (cached under `state.iso_cache_dir/efi-boot/`).
+    let paired_efi = acquire_paired_ubuntu_efi_binaries(
+        &http_client,
+        &EfiAcquireRequest {
+            cat: &cat,
+            spec: &spec,
+            cache_dir: Some(&state.iso_cache_dir),
+            region: request.intent.localization.region_profile,
+            timezone: &request.intent.localization.timezone,
+            preferred_pkg_mirrors: &request.intent.mirrors.pkg,
+            use_mirrors: request.intent.mirrors.use_mirrors,
+        },
+    )
+    .await
+    .ok();
 
     match mode {
         OutputMode::VirtualUsbImage => {
@@ -535,6 +569,7 @@ pub async fn execute_build(
             let iso_clone = iso_path.clone();
             let payload_clone = payload.clone();
             let stage_clone = resolved_cache.stage_dir.clone();
+            let efi_clone = paired_efi.clone();
             let cancel_for_img = Arc::clone(&state.cancel_flag);
             let ch = on_event.clone();
             let (report, _) = tokio::task::spawn_blocking(move || {
@@ -544,7 +579,7 @@ pub async fn execute_build(
                     &iso_clone,
                     &payload_clone,
                     &out_clone,
-                    None,
+                    efi_clone,
                     stage_clone,
                     Some(cancel_for_img),
                     &mut |wp| {

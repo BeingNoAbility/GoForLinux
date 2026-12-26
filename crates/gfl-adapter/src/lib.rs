@@ -18,7 +18,8 @@ use gfl_schema::{
 use thiserror::Error;
 
 pub use context::{
-    GFL_AGENT_BIN, GFL_AGENT_EMBEDDED, GFL_AGENT_PATH, InstalledFile, ProvisionContext,
+    FWUPD_NO_CAPSULE_PATH, GFL_AGENT_BIN, GFL_AGENT_EMBEDDED, GFL_AGENT_PATH, InstalledFile,
+    PAM_UNLOCK_CONFIG_PATH, ProvisionContext, SECRETS_AGE_PATH,
 };
 
 /// Fail closed before generating real install media if `gfl-adapter` was built in debug mode
@@ -54,6 +55,16 @@ pub trait DistroAdapter: Send + Sync {
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
     ) -> Result<GeneratedPayload, AdapterError>;
+
+    fn generate_with_passphrase(
+        &self,
+        intent: &UserIntent,
+        distro: &DistroSpec,
+        catalog: &RemoteCatalog,
+        _secrets_passphrase: Option<&str>,
+    ) -> Result<GeneratedPayload, AdapterError> {
+        self.generate(intent, distro, catalog)
+    }
 }
 
 /// All built-in adapters (Phase 1 flagship: Ubuntu 26.04 LTS Clean Flatpak Edition).
@@ -73,8 +84,23 @@ pub fn generate_payload(
     intent: &UserIntent,
     catalog: &RemoteCatalog,
 ) -> Result<GeneratedPayload, AdapterError> {
+    generate_payload_with_passphrase(intent, catalog, None)
+}
+
+/// Validate the intent, look up the distro, and generate the payload—sealing Wi-Fi/proxy secrets
+/// into `secrets.age` (Argon2id 64 MiB + ChaCha20-Poly1305) when `secrets_passphrase` is provided.
+pub fn generate_payload_with_passphrase(
+    intent: &UserIntent,
+    catalog: &RemoteCatalog,
+    secrets_passphrase: Option<&str>,
+) -> Result<GeneratedPayload, AdapterError> {
     require_embedded_gfl_agent()?;
     intent.validate().map_err(AdapterError::Invalid)?;
     let distro = catalog.distro(&intent.target.distro_id)?;
-    adapter_for(&distro.adapter)?.generate(intent, distro, catalog)
+    adapter_for(&distro.adapter)?.generate_with_passphrase(
+        intent,
+        distro,
+        catalog,
+        secrets_passphrase,
+    )
 }

@@ -12,16 +12,23 @@
 
 pub mod catalog;
 pub mod intent;
+pub mod nm;
 pub mod payload;
 pub mod plan;
 pub mod recipe;
+pub mod secrets_vault;
 pub mod validation;
 
 pub use catalog::*;
 pub use intent::*;
+pub use nm::{NM_CONNECTION_PATH, render_wifi_keyfile};
 pub use payload::*;
 pub use plan::*;
 pub use recipe::*;
+pub use secrets_vault::{
+    DEFAULT_ARGON2_M_COST_KIB, DEFAULT_ARGON2_P_COST, DEFAULT_ARGON2_T_COST, VaultError,
+    seal_secrets, seal_secrets_with_params, unseal_secrets,
+};
 pub use validation::{
     MAX_SSH_AUTHORIZED_KEYS, ValidationError, hash_password_sha512, is_host_only_proxy_url,
     is_password_crypt_hash, is_routable_target_proxy_url, is_safe_url, is_sha512_crypt,

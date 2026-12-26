@@ -51,8 +51,8 @@ use crate::mapping::{
     klid_to_xkb, windows_locale_to_posix, windows_tz_to_iana,
 };
 use crate::win_disks::{
-    has_locked_bitlocker_fixed_volume, probe_max_internal_unallocated_bytes,
-    query_win_cache_free_bytes,
+    has_locked_bitlocker_fixed_volume, probe_esp_free_bytes, probe_internal_disk_anchors,
+    probe_max_internal_unallocated_bytes, query_win_cache_free_bytes,
 };
 use crate::{
     DetectedGpu, DetectedWifiAdapter, FirmwareMode, HostDefaults, HostInfoService,
@@ -877,6 +877,11 @@ impl HostInfoService for WindowsHostInfoService {
         let gpus = detect_gpus();
         let wifi_adapters = detect_wifi_adapters();
         let max_internal_unallocated_bytes = probe_max_internal_unallocated_bytes();
+        let (esp_free_bytes, esp_total_bytes) = match probe_esp_free_bytes() {
+            Some((f, t)) => (Some(f), Some(t)),
+            None => (None, None),
+        };
+        let internal_disks = probe_internal_disk_anchors();
         let total_ram_bytes = detect_total_ram_bytes();
         let cache_free_bytes = query_win_cache_free_bytes();
         let host_arch = Some(std::env::consts::ARCH.to_string());
@@ -889,6 +894,7 @@ impl HostInfoService for WindowsHostInfoService {
             bitlocker_active,
             wifi_adapters: &wifi_adapters,
             max_internal_unallocated_bytes,
+            esp_free_bytes,
             total_ram_bytes,
             is_apple_silicon_mac: false,
         });
@@ -905,6 +911,9 @@ impl HostInfoService for WindowsHostInfoService {
             system_manufacturer,
             boot_menu_hotkey,
             max_internal_unallocated_bytes,
+            esp_free_bytes,
+            esp_total_bytes,
+            internal_disks,
             host_arch,
             total_ram_bytes,
             cache_free_bytes,

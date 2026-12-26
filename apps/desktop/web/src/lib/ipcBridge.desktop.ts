@@ -8,6 +8,7 @@ import type {
   CatalogResponse,
   DiagnosticBundleResult,
   DiagnosticLogInfo,
+  FastStartupResult,
   FlathubAppCard,
   GflRecipe,
   HostInfoResponse,
@@ -24,6 +25,7 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
+  UefiBootOrderReport,
   UserIntent,
   WifiImportOutcome,
 } from "../types/gfl";
@@ -106,6 +108,14 @@ export const gflApi = {
 
   async openPowerOptions(): Promise<void> {
     return invoke<void>("open_power_options");
+  },
+
+  async setFastStartup(enabled: boolean): Promise<FastStartupResult> {
+    return invoke<FastStartupResult>("set_fast_startup", { enabled });
+  },
+
+  async fixUefiBootOrder(preferUbuntu: boolean): Promise<UefiBootOrderReport> {
+    return invoke<UefiBootOrderReport>("fix_uefi_boot_order", { preferUbuntu });
   },
 
   async openReleasePage(url: string): Promise<void> {

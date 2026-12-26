@@ -221,6 +221,85 @@ pub fn run_cache_umount(sysroot: Option<&Path>, target: Option<&Path>) -> Result
     Ok(())
 }
 
+/// Copy `*.sqfs` vaults (`apt-local.sqfs`, `flatpak-repo.sqfs`) and `gfl-cache-manifest.json`
+/// from `P3 (GFL_VAULT)` onto internal target storage (`/target/var/lib/gfl/staging/`) during
+/// Subiquity `late-commands`, so the user can unplug the USB stick immediately at reboot.
+pub fn run_stage_vault(
+    from_dir: Option<&Path>,
+    target_dir: &Path,
+    by_label_dir: &Path,
+    mount_dir: &Path,
+) -> Result<(), String> {
+    let mut _guard: Option<TempMountGuard> = None;
+    let src_dir = if let Some(d) = from_dir {
+        d.to_path_buf()
+    } else {
+        let mut mounted_mp: Option<PathBuf> = None;
+        for label in ["GFL_VAULT", "GFLCACHE"] {
+            let mut candidates = vec![by_label_dir.join(label)];
+            if command_exists("blkid")
+                && let Ok(out) = Command::new("blkid").args(["-L", label]).output()
+                && out.status.success()
+            {
+                let dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !dev.is_empty() {
+                    candidates.push(PathBuf::from(dev));
+                }
+            }
+            for dev in candidates {
+                if !dev.exists() {
+                    continue;
+                }
+                let _ = ensure_dir_0755(mount_dir);
+                if Command::new("mount")
+                    .args([
+                        "-o",
+                        "ro,nosuid,nodev,noexec",
+                        &dev.to_string_lossy(),
+                        &mount_dir.to_string_lossy(),
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    _guard = Some(TempMountGuard::new(mount_dir.to_path_buf()));
+                    mounted_mp = Some(mount_dir.to_path_buf());
+                    break;
+                }
+            }
+            if mounted_mp.is_some() {
+                break;
+            }
+        }
+        let Some(mp) = mounted_mp else {
+            return Ok(());
+        };
+        mp
+    };
+
+    ensure_dir_0755(target_dir).map_err(|e| format!("create {}: {e}", target_dir.display()))?;
+    for entry in fs::read_dir(&src_dir).map_err(|e| format!("read {}: {e}", src_dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".sqfs") || name == "gfl-cache-manifest.json" {
+            let dst = target_dir.join(&name);
+            fs::copy(entry.path(), &dst).map_err(|e| {
+                format!("copy {} -> {}: {e}", entry.path().display(), dst.display())
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o644));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_staged_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
         return Err(format!("invalid staged payload filename `{name}`"));

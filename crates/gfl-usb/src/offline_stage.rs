@@ -299,7 +299,7 @@ pub(crate) fn collect_offline_cache_entries(
                 }
                 let (_f, meta) = open_staged_file_under_root(base, &p)?;
                 let sz = meta.len();
-                if sz > u64::from(u32::MAX) {
+                if sz > u64::from(u32::MAX) && !rel.ends_with(".sqfs") {
                     return Err(UsbError::Layout(format!(
                         "offline cache file `{rel}` ({sz} bytes) exceeds 4 GiB FAT32 single-file limit"
                     )));

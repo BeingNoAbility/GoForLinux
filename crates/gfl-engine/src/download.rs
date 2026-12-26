@@ -6,13 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gfl_download::{
     DownloadEvent, DownloadOptions, MirrorDownloadRequest, download_iso_with_fallback_cancellable,
-    resolve_expected_sha256, sha256_file,
+    fetch_paired_ubuntu_efi_binaries, resolve_expected_sha256, sha256_file,
 };
 use gfl_mirror::{ProbeConfig, rank_pool};
 use gfl_schema::{
     DistroSpec, IsoSource, IsoSourceKind, MirrorPool, RegionProfile, RemoteCatalog, region_tags,
 };
-use gfl_usb::{UsbLayout, analyze, sha256_reader_with_progress_cancellable};
+use gfl_usb::{EfiBootBinaries, UsbLayout, analyze, sha256_reader_with_progress_cancellable};
 use serde::{Deserialize, Serialize};
 
 use crate::EngineError;
@@ -145,6 +145,46 @@ pub struct CatalogDownloadRequest<'a> {
     pub preferred_mirrors: &'a [String],
     pub use_mirrors: bool,
     pub cancel: Option<Arc<AtomicBool>>,
+}
+
+pub struct EfiAcquireRequest<'a> {
+    pub cat: &'a RemoteCatalog,
+    pub spec: &'a DistroSpec,
+    pub cache_dir: Option<&'a Path>,
+    pub region: RegionProfile,
+    pub timezone: &'a str,
+    pub preferred_pkg_mirrors: &'a [String],
+    pub use_mirrors: bool,
+}
+
+/// Acquire GPG-verified paired same-repo Canonical UEFI Secure Boot binaries (`shim-signed` +
+/// `grub-efi-amd64-signed`) for `spec.codename` from Ubuntu APT, caching locally under `cache_dir`.
+pub async fn acquire_paired_ubuntu_efi_binaries(
+    client: &reqwest::Client,
+    req: &EfiAcquireRequest<'_>,
+) -> Result<EfiBootBinaries, EngineError> {
+    let pkg_pool = req.cat.pool(req.spec, &req.spec.pools.pkg)?;
+    let mirrors = resolve_pool_fallback_urls(
+        client,
+        PoolFallbackRequest {
+            pool_id: &req.spec.pools.pkg,
+            pool: pkg_pool,
+            relative_path: None,
+            region: req.region,
+            timezone: req.timezone,
+            preferred_mirrors: req.preferred_pkg_mirrors,
+            use_mirrors: req.use_mirrors,
+        },
+    )
+    .await;
+    let paired =
+        fetch_paired_ubuntu_efi_binaries(client, &mirrors, &req.spec.codename, req.cache_dir)
+            .await?;
+    Ok(EfiBootBinaries {
+        shim_x64: paired.shim_x64,
+        mm_x64: paired.mm_x64,
+        grub_x64: paired.grub_x64,
+    })
 }
 
 /// Acquire and SHA-256-verify either a local or downloaded official ISO with live streaming events.

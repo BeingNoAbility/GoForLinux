@@ -174,3 +174,90 @@ fn authenticated_and_loopback_proxies_never_leak_into_user_data_or_plan_secrets(
     assert!(sec.proxy_http.is_none());
     assert!(sec.proxy_https.is_none());
 }
+
+#[test]
+fn sealed_secrets_omits_plaintext_credentials_and_arms_pam_and_vault_staging() {
+    let cat = bundled_catalog();
+    let mut intent = load_fixture("ubuntu-global");
+    intent.network.wifi = Some(gfl_schema::WifiConfig {
+        ssid: "Office5G".into(),
+        psk: Some("UltraSecretPsk!987".into()),
+        security: Some(gfl_schema::WifiSecurity::Wpa3Sae),
+        hidden: false,
+        inherited_from_windows: true,
+    });
+    intent.network.proxy.mode = gfl_schema::ProxyMode::Manual;
+    intent.network.proxy.apply_to_target = true;
+    intent.network.proxy.http_url = Some("http://proxyuser:ProxyPass456@10.0.0.5:8080".into());
+
+    let p = gfl_adapter::generate_payload_with_passphrase(&intent, &cat, Some("UserLoginPass!42"))
+        .unwrap();
+
+    // 1. Zero plaintext credentials anywhere in overlay files!
+    for f in &p.overlay_files {
+        assert!(
+            !f.contents
+                .windows(b"UltraSecretPsk!987".len())
+                .any(|w| w == b"UltraSecretPsk!987"),
+            "plaintext Wi-Fi PSK leaked into {}",
+            f.path
+        );
+        assert!(
+            !f.contents
+                .windows(b"ProxyPass456".len())
+                .any(|w| w == b"ProxyPass456"),
+            "plaintext proxy password leaked into {}",
+            f.path
+        );
+    }
+
+    // 2. Verify manifest contains secrets.age + PAM unlock + fwupd drop-in, NOT plan-secrets.json or wifi keyfile.
+    let manifest_raw = p
+        .overlay("gfl/payload/manifest.json")
+        .unwrap()
+        .as_str()
+        .unwrap();
+    let entries: Vec<serde_json::Value> = serde_json::from_str(manifest_raw).unwrap();
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["dest"] == "/usr/local/lib/goforlinux/plan-secrets.json")
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e["dest"] == gfl_schema::NM_CONNECTION_PATH)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["dest"] == gfl_adapter::PAM_UNLOCK_CONFIG_PATH)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["dest"] == gfl_adapter::FWUPD_NO_CAPSULE_PATH)
+    );
+    let age_entry = entries
+        .iter()
+        .find(|e| e["dest"] == gfl_adapter::SECRETS_AGE_PATH)
+        .unwrap();
+    assert_eq!(age_entry["mode"].as_u64(), Some(0o600));
+    let sealed_bytes = &p
+        .overlay(&format!(
+            "gfl/payload/{}",
+            age_entry["staged"].as_str().unwrap()
+        ))
+        .unwrap()
+        .contents;
+    let unsealed = gfl_schema::unseal_secrets(sealed_bytes, "UserLoginPass!42").unwrap();
+    assert_eq!(
+        unsealed.wifi.as_ref().unwrap().psk.as_deref(),
+        Some("UltraSecretPsk!987")
+    );
+
+    // 3. Verify late-commands stage GFL_VAULT vaults and enable PAM unlock.
+    let ud = p.overlay("user-data").unwrap().as_str().unwrap();
+    assert!(ud.contains("stage-vault --target /target/var/lib/gfl/staging"));
+    assert!(ud.contains("pam-auth-update --enable goforlinux-unlock --force"));
+}

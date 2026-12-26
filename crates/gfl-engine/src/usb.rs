@@ -139,6 +139,10 @@ where
         target.serial.as_deref(),
     )?;
     let canon_id = raw.disk_id.clone();
+    // Pre-flash tail-LBA counterfeit / fake-capacity probe (catches wrap-around sticks in <1s).
+    gfl_usb::probe_fake_capacity_tail_lba(&mut raw.file, raw.size_bytes, raw.sector_align, |f| {
+        f.sync_all()
+    })?;
     let write = write_usb_device(
         spec.iso,
         spec.payload,
@@ -148,6 +152,7 @@ where
         &opts,
         on_progress,
     )?;
+    raw.flush_os_cache()?;
     let verified =
         verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align, on_progress)?;
     raw.finish()?;
@@ -189,6 +194,9 @@ where
         target.serial.as_deref(),
     )?;
     let canon_id = raw.disk_id.clone();
+    gfl_usb::probe_fake_capacity_tail_lba(&mut raw.file, raw.size_bytes, raw.sector_align, |f| {
+        f.sync_all()
+    })?;
     let write = write_raw_iso_passthrough(
         spec.iso,
         &mut raw.file,
@@ -197,6 +205,7 @@ where
         spec.cancel,
         on_progress,
     )?;
+    raw.flush_os_cache()?;
     let _ = verify_raw_iso_device(
         &mut raw.file,
         write.iso_size_bytes,

@@ -86,6 +86,17 @@ pub fn apply_dualboot_tuning(paths: &AgentPaths) -> bool {
         let _ = run_logged(paths, "update-grub", &[], &[]);
     }
 
+    // Belt-and-suspenders: disable fwupd UEFI capsule updates so firmware flashes never clobber
+    // dual-boot Windows NVRAM / ESP entries.
+    let fwupd_dropin = paths.root_path("/etc/fwupd/fwupd.conf.d/90-goforlinux-no-capsule.conf");
+    if !fwupd_dropin.is_file() {
+        let _ = write_file_mode(
+            &fwupd_dropin,
+            b"# Managed by GoForLinux: prevent fwupd UEFI capsule updates from clobbering dual-boot Windows NVRAM/ESP.\n[fwupd]\nDisabledPlugins=uefi_capsule\n",
+            0o644,
+        );
+    }
+
     in_live_boot
 }
 

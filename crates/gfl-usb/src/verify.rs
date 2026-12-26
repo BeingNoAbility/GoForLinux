@@ -121,34 +121,46 @@ pub(crate) fn is_manifest_verified_cache_file(rel: &str) -> bool {
     lower == "gfl-cache-manifest.json" || lower.ends_with(".sqfs")
 }
 
+/// 4096-byte aligned page unit so `AlignedReadDevice::block_buf` satisfies Windows
+/// `FILE_FLAG_NO_BUFFERING` and Linux `O_DIRECT` buffer-alignment requirements.
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct AlignedPage4K([u8; 4096]);
+
 /// Read-only sector-aligned adapter so unaligned `fatfs` reads succeed on raw Windows/macOS/Linux
-/// block devices requiring 512B/4096B aligned reads.
+/// block devices requiring 512B/4096B aligned reads (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`).
 pub(crate) struct AlignedReadDevice<R> {
     inner: R,
     pos: u64,
     total_len: u64,
     align: usize,
     cached_block: Option<u64>,
-    block_buf: Vec<u8>,
+    block_buf: Vec<AlignedPage4K>,
 }
 
 impl<R: Read + Seek> AlignedReadDevice<R> {
     pub(crate) fn new(inner: R, total_len: u64, align: usize) -> io::Result<Self> {
-        let align = align.max(512);
+        let align = align.max(4096);
         if !align.is_power_of_two() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("sector_align ({align}) must be a power of two"),
             ));
         }
+        let pages = align / 4096;
         Ok(Self {
             inner,
             pos: 0,
             total_len,
             align,
             cached_block: None,
-            block_buf: vec![0u8; align],
+            block_buf: vec![AlignedPage4K([0u8; 4096]); pages],
         })
+    }
+
+    fn buf_as_slice(&self) -> &[u8] {
+        // SAFETY: `AlignedPage4K` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]` with no padding.
+        unsafe { std::slice::from_raw_parts(self.block_buf.as_ptr().cast::<u8>(), self.align) }
     }
 
     fn load_block(&mut self, block_idx: u64) -> io::Result<usize> {
@@ -159,10 +171,20 @@ impl<R: Read + Seek> AlignedReadDevice<R> {
         let valid = ((self.total_len - off) as usize).min(self.align);
         if self.cached_block != Some(block_idx) {
             self.inner.seek(SeekFrom::Start(off))?;
-            self.block_buf.fill(0);
+            let align = self.align;
+            let read_target = if valid < align && (self.total_len - off) >= align as u64 {
+                align
+            } else {
+                valid
+            };
+            // SAFETY: `AlignedPage4K` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]` with no padding.
+            let raw_buf = unsafe {
+                std::slice::from_raw_parts_mut(self.block_buf.as_mut_ptr().cast::<u8>(), align)
+            };
+            raw_buf.fill(0);
             let mut got = 0usize;
             while got < valid {
-                let n = self.inner.read(&mut self.block_buf[got..valid])?;
+                let n = self.inner.read(&mut raw_buf[got..read_target])?;
                 if n == 0 {
                     break;
                 }
@@ -191,7 +213,7 @@ impl<R: Read + Seek> Read for AlignedReadDevice<R> {
                 break;
             }
             let take = buf.len().min(valid - in_block);
-            buf[..take].copy_from_slice(&self.block_buf[in_block..in_block + take]);
+            buf[..take].copy_from_slice(&self.buf_as_slice()[in_block..in_block + take]);
             self.pos += take as u64;
             buf = &mut buf[take..];
             total += take;
@@ -409,22 +431,44 @@ pub fn verify_usb_image_aligned<R: Read + Seek>(
             )
         })?;
         let cache_prefix = format!("{OFFLINE_CACHE_LABEL}/");
-        let slice = ReadOnlyFatSlice::new(&mut aligned, p3_part.byte_offset(), p3_part.byte_len())?;
-        let fs = fatfs::FileSystem::new(slice, fatfs::FsOptions::new()).map_err(|e| {
-            UsbError::Layout(format!(
-                "P3 ({OFFLINE_CACHE_LABEL}) FAT32 failed mount verification: {e}"
-            ))
-        })?;
-        for (rel, expected) in &manifest.verified_files {
-            if let Some(sub) = rel.strip_prefix(&cache_prefix) {
-                let mut f = open_fat_file_ci(&fs, sub)?;
-                let actual = sha256_hex_reader(&mut f)?;
-                if !actual.eq_ignore_ascii_case(expected) {
-                    return Err(UsbError::Layout(format!(
-                        "P3 verification mismatch for `{sub}`: expected {expected}, got {actual}"
-                    )));
+        let mut p3_head = [0u8; 16];
+        aligned.seek(SeekFrom::Start(p3_part.byte_offset()))?;
+        aligned.read_exact(&mut p3_head)?;
+        if &p3_head[3..11] == b"EXFAT   " {
+            for (rel, expected) in &manifest.verified_files {
+                if let Some(sub) = rel.strip_prefix(&cache_prefix) {
+                    let actual = crate::exfat::verify_exfat_root_file_sha256(
+                        &mut aligned,
+                        p3_part.byte_offset(),
+                        sub,
+                    )?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(UsbError::Layout(format!(
+                            "P3 exFAT verification mismatch for `{sub}`: expected {expected}, got {actual}"
+                        )));
+                    }
+                    total_checked += 1;
                 }
-                total_checked += 1;
+            }
+        } else {
+            let slice =
+                ReadOnlyFatSlice::new(&mut aligned, p3_part.byte_offset(), p3_part.byte_len())?;
+            let fs = fatfs::FileSystem::new(slice, fatfs::FsOptions::new()).map_err(|e| {
+                UsbError::Layout(format!(
+                    "P3 ({OFFLINE_CACHE_LABEL}) FAT32 failed mount verification: {e}"
+                ))
+            })?;
+            for (rel, expected) in &manifest.verified_files {
+                if let Some(sub) = rel.strip_prefix(&cache_prefix) {
+                    let mut f = open_fat_file_ci(&fs, sub)?;
+                    let actual = sha256_hex_reader(&mut f)?;
+                    if !actual.eq_ignore_ascii_case(expected) {
+                        return Err(UsbError::Layout(format!(
+                            "P3 verification mismatch for `{sub}`: expected {expected}, got {actual}"
+                        )));
+                    }
+                    total_checked += 1;
+                }
             }
         }
     }

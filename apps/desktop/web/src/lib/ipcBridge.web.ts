@@ -12,6 +12,7 @@ import type {
   CatalogResponse,
   DiagnosticBundleResult,
   DiagnosticLogInfo,
+  FastStartupResult,
   FlathubAppCard,
   GflRecipe,
   HostInfoResponse,
@@ -31,6 +32,7 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
+  UefiBootOrderReport,
   UserIntent,
   WifiImportOutcome,
 } from "../types/gfl.ts";
@@ -185,6 +187,12 @@ export const gflApi = {
   },
   async openDiskManagement(): Promise<void> {},
   async openPowerOptions(): Promise<void> {},
+  async setFastStartup(_enabled: boolean): Promise<FastStartupResult> {
+    throw new Error("Requires GoForLinux Desktop App.");
+  },
+  async fixUefiBootOrder(_preferUbuntu: boolean): Promise<UefiBootOrderReport> {
+    throw new Error("Requires GoForLinux Desktop App.");
+  },
   async openReleasePage(url: string): Promise<void> {
     if (typeof window !== "undefined" && isValidOfficialReleaseUrl(url)) {
       window.open(url.trim(), "_blank", "noopener,noreferrer");

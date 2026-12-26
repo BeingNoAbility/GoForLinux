@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>GoForLinux</vendor>
+  <vendor_url>https://github.com/BeingNoAbility/GoForLinux</vendor_url>
+  <icon_name>drive-removable-media-usb</icon_name>
+
+  <action id="io.github.beingnoability.goforlinux.helper">
+    <description>Write a verified Linux installer USB or repair dual-boot firmware settings</description>
+    <description xml:lang="zh_CN">写入经校验的 Linux 安装 U 盘或修复双系统启动项</description>
+    <message>Authentication is required by GoForLinux to perform privileged USB or UEFI boot operations</message>
+    <message xml:lang="zh_CN">GoForLinux 需要管理员权限以执行 USB 写入或 UEFI 启动项修复</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/gfl-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>

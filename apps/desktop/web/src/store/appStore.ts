@@ -540,6 +540,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           expected_disk_size: disk?.size_bytes ?? null,
           expected_disk_serial: disk?.serial ?? null,
           skip_local_checksum: s.skipLocalChecksum,
+          secrets_passphrase: isRaw ? null : s.plainPassword || null,
         },
         (ev) =>
           set((prev) => ({

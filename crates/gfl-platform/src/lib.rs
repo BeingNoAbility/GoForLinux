@@ -9,6 +9,7 @@
 //! and post-restore mount waits, while pure-Rust partition/filesystem formatting and flashing live
 //! in `gfl-usb` and are orchestrated by `gfl-engine`.
 
+pub mod dualboot_ops;
 #[cfg(any(target_os = "linux", test))]
 pub mod linux_disks;
 #[cfg(any(target_os = "macos", test))]
@@ -16,6 +17,12 @@ pub mod macos_disks;
 pub mod mapping;
 #[cfg(any(target_os = "linux", test))]
 pub mod udisks2_dbus;
+#[cfg(windows)]
+pub mod win_locks;
+
+pub use dualboot_ops::{
+    FastStartupResult, UefiBootOrderReport, fix_uefi_boot_order, set_fast_startup,
+};
 
 #[cfg(not(windows))]
 mod non_windows;
@@ -984,6 +991,18 @@ impl RawUsbDevice {
         }
     }
 
+    /// Flush dirty OS buffers AND drop kernel block-device read cache (`BLKFLSBUF` on Linux,
+    /// `FlushFileBuffers` / `sync_all` on Windows/macOS) before post-flash read-back verification.
+    pub fn flush_os_cache(&mut self) -> Result<(), PlatformError> {
+        self.file.flush()?;
+        let _ = self.file.sync_all();
+        #[cfg(target_os = "linux")]
+        if self.is_physical_disk {
+            linux_disks::flush_linux_block_cache(&self.file);
+        }
+        Ok(())
+    }
+
     /// Flush pending writes, ask the OS partition manager to re-read the newly written GPT table
     /// (`IOCTL_DISK_UPDATE_PROPERTIES` on Windows, `BLKRRPART` on Linux), and drop locked guards.
     /// For read-only handles opened via [`DiskService::open_raw_usb_readonly`], this is a safe no-op.
@@ -1096,9 +1115,23 @@ pub enum AdvisoryCode {
     FastStartupEnabled,
     BitLockerEnabled,
     UnsupportedWifiChipset,
+    LowEspFreeSpace,
     LowUnallocatedDiskSpace,
     LowSystemRam,
     AppleSiliconTargetPcNote,
+}
+
+/// Hardware anchor for one internal drive (`preflight-report.json`), letting `target_disk_serial`
+/// unambiguously pin a single internal disk before unattended wipe installs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalDiskAnchor {
+    pub disk_number: u32,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub size_bytes: u64,
+    pub unallocated_bytes: u64,
+    pub has_esp: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1126,6 +1159,12 @@ pub struct HostPreflightReport {
     pub boot_menu_hotkey: Option<String>,
     #[serde(default)]
     pub max_internal_unallocated_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esp_free_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esp_total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internal_disks: Vec<InternalDiskAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_arch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

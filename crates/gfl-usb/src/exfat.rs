@@ -417,6 +417,298 @@ pub fn format_exfat<W: Write + Seek>(
     Ok((geo, clean_label))
 }
 
+fn decode_upcase_table(raw: &[u8]) -> Vec<u16> {
+    let mut decoded = Vec::with_capacity(0x1_0000);
+    let mut i = 0usize;
+    while i + 1 < raw.len() && decoded.len() < 0x1_0000 {
+        let word = u16::from_le_bytes([raw[i], raw[i + 1]]);
+        i += 2;
+        if word == 0xFFFF && i + 1 < raw.len() {
+            let run_len = u16::from_le_bytes([raw[i], raw[i + 1]]) as usize;
+            i += 2;
+            let base = decoded.len();
+            for offset in 0..run_len {
+                if decoded.len() < 0x1_0000 {
+                    decoded.push((base + offset) as u16);
+                }
+            }
+        } else {
+            decoded.push(word);
+        }
+    }
+    while decoded.len() < 0x1_0000 {
+        decoded.push(decoded.len() as u16);
+    }
+    decoded
+}
+
+/// Microsoft exFAT §7.6.4 NameHash over up-cased UTF-16LE filename code units.
+pub fn compute_exfat_name_hash(utf16_units: &[u16], upcase_map: &[u16]) -> u16 {
+    let mut hash = 0u16;
+    for &unit in utf16_units {
+        let up = upcase_map.get(unit as usize).copied().unwrap_or(unit);
+        for b in up.to_le_bytes() {
+            hash = hash.rotate_right(1).wrapping_add(u16::from(b));
+        }
+    }
+    hash
+}
+
+/// Microsoft exFAT §7.4.1.2 16-bit Directory Entry Set checksum (skipping bytes 2 and 3).
+pub fn compute_entry_set_checksum(entry_set: &[u8]) -> u16 {
+    let mut sum = 0u16;
+    for (idx, &b) in entry_set.iter().enumerate() {
+        if idx == 2 || idx == 3 {
+            continue;
+        }
+        sum = sum.rotate_right(1).wrapping_add(u16::from(b));
+    }
+    sum
+}
+
+/// A root-directory file streamed contiguously (`NoFatChain=1`) into an exFAT `GFL_VAULT` volume.
+pub struct ExfatRootFile<'a, R: std::io::Read> {
+    pub name: &'a str,
+    pub size: u64,
+    pub reader: &'a mut R,
+}
+
+/// Format an exFAT partition and write contiguous root-directory files (supporting > 4 GiB files
+/// such as `apt-local.sqfs` and `flatpak-repo.sqfs` with `NoFatChain=1`).
+pub fn format_exfat_with_files<W: Write + Seek, R: std::io::Read>(
+    dev: &mut W,
+    partition_first_lba: u64,
+    volume_bytes: u64,
+    label: &str,
+    seed: &str,
+    files: &mut [ExfatRootFile<'_, R>],
+) -> Result<(ExfatGeometry, String), UsbError> {
+    let (geo, clean_label) = format_exfat(dev, partition_first_lba, volume_bytes, label, seed)?;
+    if files.is_empty() {
+        return Ok((geo, clean_label));
+    }
+
+    let part_byte_offset = partition_first_lba * SECTOR_BYTES;
+    let cluster_bytes = geo.cluster_bytes();
+    let upcase_map = decode_upcase_table(OFFICIAL_UPCASE_TABLE);
+
+    let mut next_cluster = geo.root_dir_cluster + 1;
+    let max_cluster_exclusive = geo.cluster_count + 2;
+    let mut dir_entries: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    const DOS_TS: u32 = ((2026 - 1980) << 25) | (4 << 21) | (23 << 16);
+
+    for file in files.iter_mut() {
+        if file.name.is_empty()
+            || file
+                .name
+                .contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        {
+            return Err(UsbError::UnsafePath(format!(
+                "invalid exFAT root filename `{}`",
+                file.name
+            )));
+        }
+        let utf16: Vec<u16> = file.name.encode_utf16().collect();
+        if utf16.is_empty() || utf16.len() > 255 {
+            return Err(UsbError::UnsafePath(format!(
+                "exFAT filename `{}` length {} out of 1..=255 range",
+                file.name,
+                utf16.len()
+            )));
+        }
+
+        let need_clusters = if file.size == 0 {
+            0u32
+        } else {
+            u32::try_from(file.size.div_ceil(cluster_bytes))
+                .map_err(|_| UsbError::Layout("exFAT file cluster count overflow".into()))?
+        };
+        if u64::from(next_cluster) + u64::from(need_clusters) > u64::from(max_cluster_exclusive) {
+            return Err(UsbError::Layout(format!(
+                "exFAT partition out of clusters while writing `{}` ({} bytes)",
+                file.name, file.size
+            )));
+        }
+
+        let first_cluster = if file.size == 0 { 0 } else { next_cluster };
+        if file.size > 0 {
+            dev.seek(SeekFrom::Start(
+                part_byte_offset + geo.cluster_byte_offset(first_cluster),
+            ))?;
+            let mut written = 0u64;
+            while written < file.size {
+                let want = buf.len().min((file.size - written) as usize);
+                let n = file.reader.read(&mut buf[..want])?;
+                if n == 0 {
+                    return Err(UsbError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("unexpected EOF writing exFAT file `{}`", file.name),
+                    )));
+                }
+                dev.write_all(&buf[..n])?;
+                written += n as u64;
+            }
+            let total_alloc = u64::from(need_clusters) * cluster_bytes;
+            let mut pad = total_alloc - file.size;
+            let zeros = [0u8; 65536];
+            while pad > 0 {
+                let n = pad.min(zeros.len() as u64) as usize;
+                dev.write_all(&zeros[..n])?;
+                pad -= n as u64;
+            }
+            next_cluster += need_clusters;
+        }
+
+        let name_entry_count = utf16.len().div_ceil(15);
+        let secondary_count = (1 + name_entry_count) as u8;
+        let mut set = vec![0u8; (1 + usize::from(secondary_count)) * 32];
+
+        // Primary 0x85 File Directory Entry
+        set[0] = 0x85;
+        set[1] = secondary_count;
+        set[4..6].copy_from_slice(&0x0020u16.to_le_bytes()); // Archive attribute
+        set[8..12].copy_from_slice(&DOS_TS.to_le_bytes());
+        set[12..16].copy_from_slice(&DOS_TS.to_le_bytes());
+        set[16..20].copy_from_slice(&DOS_TS.to_le_bytes());
+
+        // Stream Extension 0xC0 Entry
+        let st = &mut set[32..64];
+        st[0] = 0xC0;
+        st[1] = if file.size > 0 { 0x03 } else { 0x01 }; // AllocationPossible | NoFatChain
+        st[3] = utf16.len() as u8;
+        let name_hash = compute_exfat_name_hash(&utf16, &upcase_map);
+        st[4..6].copy_from_slice(&name_hash.to_le_bytes());
+        st[8..16].copy_from_slice(&file.size.to_le_bytes()); // ValidDataLength
+        st[20..24].copy_from_slice(&first_cluster.to_le_bytes());
+        st[24..32].copy_from_slice(&file.size.to_le_bytes()); // DataLength
+
+        // File Name 0xC1 Entries (15 UTF-16LE chars per entry)
+        for (chunk_idx, chunk) in utf16.chunks(15).enumerate() {
+            let base = (2 + chunk_idx) * 32;
+            set[base] = 0xC1;
+            set[base + 1] = 0x00;
+            for (i, &u) in chunk.iter().enumerate() {
+                let off = base + 2 + i * 2;
+                set[off..off + 2].copy_from_slice(&u.to_le_bytes());
+            }
+        }
+
+        let set_crc = compute_entry_set_checksum(&set);
+        set[2..4].copy_from_slice(&set_crc.to_le_bytes());
+        dir_entries.extend_from_slice(&set);
+    }
+
+    // Root directory starts with 3 system entries (96 bytes): 0x83 Volume Label, 0x81 Bitmap, 0x82 Upcase.
+    if 96 + dir_entries.len() > cluster_bytes as usize {
+        return Err(UsbError::Layout(
+            "exFAT root directory exceeded single-cluster limit".into(),
+        ));
+    }
+
+    // Update Allocation Bitmap with all newly allocated contiguous file clusters.
+    let total_used_clusters = next_cluster - 2;
+    let total_bitmap_alloc_bytes = u64::from(geo.bitmap_clusters) as usize * cluster_bytes as usize;
+    let mut bitmap_buf = vec![0u8; total_bitmap_alloc_bytes];
+    for bit in 0..total_used_clusters {
+        bitmap_buf[(bit / 8) as usize] |= 1u8 << (bit % 8);
+    }
+    dev.seek(SeekFrom::Start(
+        part_byte_offset + geo.cluster_byte_offset(geo.bitmap_first_cluster),
+    ))?;
+    dev.write_all(&bitmap_buf)?;
+
+    // Append file directory entry sets immediately after the 3 system entries (offset 96).
+    dev.seek(SeekFrom::Start(
+        part_byte_offset + geo.cluster_byte_offset(geo.root_dir_cluster) + 96,
+    ))?;
+    dev.write_all(&dir_entries)?;
+    dev.flush()?;
+
+    Ok((geo, clean_label))
+}
+
+/// Read a contiguous root-directory file from an exFAT partition and return its lowercase SHA-256.
+pub fn verify_exfat_root_file_sha256<R: std::io::Read + Seek>(
+    dev: &mut R,
+    part_byte_offset: u64,
+    filename: &str,
+) -> Result<String, UsbError> {
+    let mut bs = [0u8; 512];
+    dev.seek(SeekFrom::Start(part_byte_offset))?;
+    dev.read_exact(&mut bs)?;
+    if &bs[3..11] != b"EXFAT   " {
+        return Err(UsbError::Layout("P3 is not a valid exFAT volume".into()));
+    }
+    let heap_off = u64::from(u32::from_le_bytes(bs[88..92].try_into().unwrap()));
+    let root_cluster = u32::from_le_bytes(bs[96..100].try_into().unwrap());
+    let sector_shift = bs[108];
+    let spc_shift = bs[109];
+    let sector_bytes = 1u64 << sector_shift;
+    let spc = 1u64 << spc_shift;
+    let cluster_bytes = sector_bytes * spc;
+    let cluster_off =
+        |c: u32| part_byte_offset + (heap_off + u64::from(c - 2) * spc) * sector_bytes;
+
+    let mut root_buf = vec![0u8; cluster_bytes as usize];
+    dev.seek(SeekFrom::Start(cluster_off(root_cluster)))?;
+    dev.read_exact(&mut root_buf)?;
+
+    let mut idx = 0usize;
+    while idx + 32 <= root_buf.len() {
+        let etype = root_buf[idx];
+        if etype == 0x00 {
+            break;
+        }
+        if etype == 0x85 {
+            let sec_count = usize::from(root_buf[idx + 1]);
+            let set_len = (1 + sec_count) * 32;
+            if sec_count >= 2 && idx + set_len <= root_buf.len() && root_buf[idx + 32] == 0xC0 {
+                let st = &root_buf[idx + 32..idx + 64];
+                let name_len = usize::from(st[3]);
+                let first_cluster = u32::from_le_bytes(st[20..24].try_into().unwrap());
+                let data_len = u64::from_le_bytes(st[24..32].try_into().unwrap());
+                let mut units = Vec::with_capacity(name_len);
+                for n_idx in 0..(sec_count - 1) {
+                    let base = idx + (2 + n_idx) * 32;
+                    if root_buf[base] != 0xC1 {
+                        break;
+                    }
+                    for ch in 0..15 {
+                        if units.len() >= name_len {
+                            break;
+                        }
+                        let off = base + 2 + ch * 2;
+                        units.push(u16::from_le_bytes([root_buf[off], root_buf[off + 1]]));
+                    }
+                }
+                let entry_name = String::from_utf16_lossy(&units);
+                if entry_name.eq_ignore_ascii_case(filename) {
+                    let mut hasher = Sha256::new();
+                    if data_len > 0 {
+                        dev.seek(SeekFrom::Start(cluster_off(first_cluster)))?;
+                        let mut rem = data_len;
+                        let mut buf = vec![0u8; 256 * 1024];
+                        while rem > 0 {
+                            let want = buf.len().min(rem as usize);
+                            dev.read_exact(&mut buf[..want])?;
+                            hasher.update(&buf[..want]);
+                            rem -= want as u64;
+                        }
+                    }
+                    return Ok(hex::encode(hasher.finalize()));
+                }
+            }
+            idx += set_len;
+        } else {
+            idx += 32;
+        }
+    }
+    Err(UsbError::Layout(format!(
+        "exFAT P3 verification failed: missing file `{filename}`"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -459,6 +751,55 @@ mod tests {
         assert_eq!(decoded[b'A' as usize], u16::from(b'A'));
         assert_eq!(decoded[0x00E9], 0x00C9); // 'é' -> 'É'
         assert_eq!(decoded[0xFFFF], 0xFFFF);
+    }
+
+    #[test]
+    fn format_exfat_with_files_writes_valid_directory_sets_and_contiguous_payload() {
+        let vol_bytes = 64 * 1024 * 1024u64;
+        let mut img = std::io::Cursor::new(vec![0u8; vol_bytes as usize]);
+        let f1_bytes = b"{\"schema_version\":2}".to_vec();
+        let f2_bytes = vec![0x5Au8; 100_000]; // spans > 3 clusters at 32 KiB
+        let mut r1 = std::io::Cursor::new(f1_bytes.as_slice());
+        let mut r2 = std::io::Cursor::new(f2_bytes.as_slice());
+        let mut files = [
+            ExfatRootFile {
+                name: "gfl-cache-manifest.json",
+                size: f1_bytes.len() as u64,
+                reader: &mut r1,
+            },
+            ExfatRootFile {
+                name: "apt-local.sqfs",
+                size: f2_bytes.len() as u64,
+                reader: &mut r2,
+            },
+        ];
+        let (geo, label) =
+            format_exfat_with_files(&mut img, 0, vol_bytes, "GFL_VAULT", "seed", &mut files)
+                .unwrap();
+        assert_eq!(label, "GFL_VAULT");
+
+        let buf = img.into_inner();
+        let root_off = geo.cluster_byte_offset(geo.root_dir_cluster) as usize;
+        // Entry 3 (offset 96): primary 0x85 for gfl-cache-manifest.json (23 chars -> 2 name entries -> secondary_count = 3)
+        assert_eq!(buf[root_off + 96], 0x85);
+        assert_eq!(buf[root_off + 97], 3);
+        let set1 = &buf[root_off + 96..root_off + 96 + 4 * 32];
+        let stored_crc1 = u16::from_le_bytes([set1[2], set1[3]]);
+        assert_eq!(stored_crc1, compute_entry_set_checksum(set1));
+        let f1_cluster = u32::from_le_bytes(set1[32 + 20..32 + 24].try_into().unwrap());
+        assert_eq!(f1_cluster, geo.root_dir_cluster + 1);
+        let f1_off = geo.cluster_byte_offset(f1_cluster) as usize;
+        assert_eq!(&buf[f1_off..f1_off + f1_bytes.len()], f1_bytes.as_slice());
+
+        // Entry set 2 starts immediately after set 1 (offset 96 + 128 = 224)
+        let set2 = &buf[root_off + 224..root_off + 224 + 3 * 32];
+        assert_eq!(set2[0], 0x85);
+        assert_eq!(set2[1], 2); // 14 chars -> 1 name entry -> secondary_count = 2
+        let stored_crc2 = u16::from_le_bytes([set2[2], set2[3]]);
+        assert_eq!(stored_crc2, compute_entry_set_checksum(set2));
+        let f2_cluster = u32::from_le_bytes(set2[32 + 20..32 + 24].try_into().unwrap());
+        let f2_off = geo.cluster_byte_offset(f2_cluster) as usize;
+        assert_eq!(&buf[f2_off..f2_off + f2_bytes.len()], f2_bytes.as_slice());
     }
 
     #[test]

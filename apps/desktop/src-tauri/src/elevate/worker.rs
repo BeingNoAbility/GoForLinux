@@ -783,6 +783,22 @@ pub fn run_helper_cli(args: &[String]) -> i32 {
             );
             write_helper_output(pipe_path, token, res)
         }
+        "disable-fast-startup" => {
+            let res = gfl_platform::set_fast_startup(false).map_err(|e| e.to_string());
+            write_helper_output(pipe_path, token, res)
+        }
+        "enable-fast-startup" => {
+            let res = gfl_platform::set_fast_startup(true).map_err(|e| e.to_string());
+            write_helper_output(pipe_path, token, res)
+        }
+        "fix-uefi-boot-ubuntu" => {
+            let res = gfl_platform::fix_uefi_boot_order(true).map_err(|e| e.to_string());
+            write_helper_output(pipe_path, token, res)
+        }
+        "fix-uefi-boot-windows" => {
+            let res = gfl_platform::fix_uefi_boot_order(false).map_err(|e| e.to_string());
+            write_helper_output(pipe_path, token, res)
+        }
         "flash-usb-raw" => run_flash_usb_raw_helper(pipe_path, token),
         "flash-raw-iso" => run_flash_raw_iso_helper(pipe_path, token),
         _ => 2,

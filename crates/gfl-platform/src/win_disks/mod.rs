@@ -1,6 +1,24 @@
 //! Windows physical USB disk enumeration, safe mounted-temp-file 4K random write benchmarking,
 //! and locked/dismounted raw physical USB handle acquisition (zero `diskpart.exe` dependency).
 
+mod preflight;
+mod volumes;
+
+pub(crate) use preflight::{
+    has_locked_bitlocker_fixed_volume, probe_esp_free_bytes, probe_internal_disk_anchors,
+    probe_max_internal_unallocated_bytes,
+};
+pub(crate) use volumes::update_disk_properties;
+
+use preflight::query_sector_geometry;
+use volumes::{
+    assign_drive_letter_to_restored_volume, find_mounted_volume,
+    find_mounted_volume_infos_for_disk, find_mounted_volumes_for_disk,
+    lock_and_dismount_usb_volumes,
+};
+#[cfg(test)]
+use volumes::{free_drive_letters_from_mask, lock_and_dismount_volume_with_retries};
+
 use std::ffi::{OsStr, OsString};
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -17,49 +35,43 @@ use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
 use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_InLocalMachineContainer, DEVPROP_TYPE_BOOLEAN,
 };
+#[cfg(test)]
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
-    ERROR_MORE_DATA, ERROR_NOT_READY, ERROR_UNRECOGNIZED_VOLUME, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_MORE_DATA, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeNvme, BusTypeSata, BusTypeScsi, BusTypeUsb, BusTypeVirtual, CreateFileW,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetLogicalDrives,
-    GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNamesForVolumeNameW,
-    IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, STORAGE_BUS_TYPE, SetVolumeMountPointW,
+    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FindVolumeClose, GetDiskFreeSpaceExW, GetLogicalDrives,
+    GetVolumeInformationW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, STORAGE_BUS_TYPE,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT,
-    FSCTL_ALLOW_EXTENDED_DASD_IO, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, GET_LENGTH_INFORMATION,
-    GUID_DEVINTERFACE_DISK, GUID_DEVINTERFACE_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_DISK_UPDATE_PROPERTIES,
-    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX,
-    PARTITION_INFORMATION_GPT, PARTITION_INFORMATION_MBR, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR,
-    PARTITION_STYLE_RAW, PropertyStandardQuery, STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR,
-    STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
-    StorageAccessAlignmentProperty, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_ALLOW_EXTENDED_DASD_IO,
+    GET_LENGTH_INFORMATION, GUID_DEVINTERFACE_DISK, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER,
+    IOCTL_STORAGE_QUERY_PROPERTY, PARTITION_INFORMATION_EX, PARTITION_INFORMATION_GPT,
+    PARTITION_STYLE_GPT, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER,
+    STORAGE_PROPERTY_QUERY, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-use crate::mapping::{
-    clamp_sector_alignment, compute_largest_unallocated_extent, ensure_512b_logical_sector,
-    sanitize_volume_label_or,
-};
+use crate::mapping::{ensure_512b_logical_sector, sanitize_volume_label_or};
 use crate::{
-    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, DiskVolumeInfo, MountedVentoyVolume, PhysicalDisk,
-    PlatformError, RawUsbDevice, StorageBus, UsbSpeedBenchmarkReport, benchmark_4k_in_mounted_dir,
+    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, MountedVentoyVolume, PhysicalDisk, PlatformError,
+    RawUsbDevice, StorageBus, UsbSpeedBenchmarkReport, benchmark_4k_in_mounted_dir,
     check_disk_safety, filter_safe_usb_disks, hardware_bus_togo_report, parse_disk_number,
     verify_disk_identity,
 };
 
 pub struct WindowsDiskService;
 
-struct OwnedHandle(HANDLE);
+pub(super) struct OwnedHandle(HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -71,7 +83,7 @@ impl Drop for OwnedHandle {
     }
 }
 
-struct VolumeFindGuard(HANDLE);
+pub(super) struct VolumeFindGuard(pub(super) HANDLE);
 
 impl Drop for VolumeFindGuard {
     fn drop(&mut self) {
@@ -83,7 +95,7 @@ impl Drop for VolumeFindGuard {
     }
 }
 
-fn wide_nul(s: &str) -> Vec<u16> {
+pub(super) fn wide_nul(s: &str) -> Vec<u16> {
     OsStr::new(s)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -131,7 +143,7 @@ fn trusted_system32_dir() -> Result<PathBuf, PlatformError> {
     Ok(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
-fn open_metadata_handle(path: &str) -> Option<OwnedHandle> {
+pub(super) fn open_metadata_handle(path: &str) -> Option<OwnedHandle> {
     let w = wide_nul(path);
     // Access = 0 allows FILE_ANY_ACCESS IOCTLs (STORAGE_QUERY_PROPERTY, GET_DEVICE_NUMBER,
     // DISK_GET_DRIVE_GEOMETRY_EX, VOLUME_GET_VOLUME_DISK_EXTENTS) without requiring UAC
@@ -157,7 +169,7 @@ fn open_metadata_handle(path: &str) -> Option<OwnedHandle> {
 /// Return `(disk_number, extent_key)` pairs for a volume handle so callers can identify all
 /// backing disks AND deduplicate symbolic links (`\\?\Volume{GUID}`, `\\.\E:`, and SetupAPI
 /// `\\?\storage#volume#...` interface paths) that resolve to the exact same disk partition.
-fn volume_disk_extents(handle: &OwnedHandle) -> Vec<(u32, u64)> {
+pub(super) fn volume_disk_extents(handle: &OwnedHandle) -> Vec<(u32, u64)> {
     let mut raw = vec![0u8; 512];
     let mut returned = 0u32;
     let mut ok = unsafe {
@@ -244,7 +256,7 @@ fn volume_disk_extents(handle: &OwnedHandle) -> Vec<(u32, u64)> {
     }
 }
 
-fn volume_disk_numbers(handle: &OwnedHandle) -> Vec<u32> {
+pub(super) fn volume_disk_numbers(handle: &OwnedHandle) -> Vec<u32> {
     let mut out = Vec::new();
     for (num, _) in volume_disk_extents(handle) {
         if !out.contains(&num) {
@@ -640,7 +652,7 @@ fn active_pagefile_drive_letters() -> Vec<char> {
 /// Find every physical drive number hosting the Windows system volume (usually `C:`), active
 /// pagefiles, or an internal GPT EFI System Partition (ESP).
 /// Fails closed if the system volume cannot be resolved so we never guess `is_system_disk = false`.
-fn system_disk_numbers() -> Result<Vec<u32>, PlatformError> {
+pub(super) fn system_disk_numbers() -> Result<Vec<u32>, PlatformError> {
     let sys32 = trusted_system32_dir()?;
     let drive_letter = sys32
         .components()
@@ -711,7 +723,7 @@ fn cstr_at(buf: &[u8], offset: u32) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn read_u32_ne(buf: &[u8], offset: usize) -> u32 {
+pub(super) fn read_u32_ne(buf: &[u8], offset: usize) -> u32 {
     buf.get(offset..offset + 4)
         .and_then(|s| s.try_into().ok())
         .map(u32::from_ne_bytes)
@@ -891,785 +903,10 @@ fn probe_physical_disk_handle(num: u32, handle: HANDLE, sys_disks: &[u32]) -> Op
     })
 }
 
-fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
+pub(super) fn probe_physical_disk(num: u32, sys_disks: &[u32]) -> Option<PhysicalDisk> {
     let path = format!(r"\\.\PhysicalDrive{num}");
     let handle = open_metadata_handle(&path)?;
     probe_physical_disk_handle(num, handle.0, sys_disks)
-}
-
-/// Find all drive roots (`E:\`, `F:\`) with volume labels & filesystems currently mounted on `disk_number`.
-fn find_mounted_volume_infos_for_disk(disk_number: u32) -> Vec<DiskVolumeInfo> {
-    let mut out = Vec::new();
-    let mask = unsafe { GetLogicalDrives() };
-    for bit in 0..26u32 {
-        if (mask & (1 << bit)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + bit as u8) as char;
-        let vol_dev = format!(r"\\.\{letter}:");
-        let Some(handle) = open_metadata_handle(&vol_dev) else {
-            continue;
-        };
-        if !volume_disk_numbers(&handle).contains(&disk_number) {
-            continue;
-        }
-        let root = format!(r"{letter}:\");
-        let root_w = wide_nul(&root);
-        let mut label_buf = [0u16; 64];
-        let mut fs_buf = [0u16; 32];
-        let vol_ok = unsafe {
-            GetVolumeInformationW(
-                root_w.as_ptr(),
-                label_buf.as_mut_ptr(),
-                label_buf.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                fs_buf.as_mut_ptr(),
-                fs_buf.len() as u32,
-            )
-        };
-        let (label, fs_type) = if vol_ok != 0 {
-            let end_l = label_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(label_buf.len());
-            let lbl = String::from_utf16_lossy(&label_buf[..end_l])
-                .trim()
-                .to_string();
-            let end_f = fs_buf.iter().position(|&c| c == 0).unwrap_or(fs_buf.len());
-            let fs = String::from_utf16_lossy(&fs_buf[..end_f])
-                .trim()
-                .to_string();
-            (
-                (!lbl.is_empty()).then_some(lbl),
-                (!fs.is_empty()).then_some(fs),
-            )
-        } else {
-            (None, None)
-        };
-        out.push(DiskVolumeInfo {
-            mount_point: root,
-            label,
-            fs_type,
-        });
-    }
-    out
-}
-
-/// Find all drive roots (`E:\`, `F:\`) currently mounted on `disk_number`.
-fn find_mounted_volumes_for_disk(disk_number: u32) -> Vec<(PathBuf, String)> {
-    find_mounted_volume_infos_for_disk(disk_number)
-        .into_iter()
-        .map(|v| (PathBuf::from(v.mount_point), v.label.unwrap_or_default()))
-        .collect()
-}
-
-/// Find the drive root (`E:\`) currently mounted on `disk_number` with volume label `expected_label`.
-fn find_mounted_volume(disk_number: u32, expected_label: &str) -> Option<PathBuf> {
-    let mounts = find_mounted_volumes_for_disk(disk_number);
-    mounts
-        .iter()
-        .find(|(_, lbl)| lbl.eq_ignore_ascii_case(expected_label))
-        .or_else(|| mounts.first())
-        .map(|(p, _)| p.clone())
-}
-
-/// Candidate unused Windows drive letters (`D`..=`Z`, never touching `A`/`B`/`C`) given the
-/// bitmask returned by `GetLogicalDrives()`.
-fn free_drive_letters_from_mask(logical_drives_mask: u32) -> Vec<char> {
-    (3..26u32)
-        .filter(|&bit| (logical_drives_mask & (1 << bit)) == 0)
-        .map(|bit| (b'A' + bit as u8) as char)
-        .collect()
-}
-
-/// Query the first existing drive mount path (e.g. `F:\`) for a volume GUID (`\\?\Volume{...}\`).
-fn first_mount_path_for_volume_guid(vol_guid_trailing_slash: &str) -> Option<PathBuf> {
-    let vol_w = wide_nul(vol_guid_trailing_slash);
-    let mut buf = vec![0u16; 512];
-    let mut ret_len = 0u32;
-    let ok = unsafe {
-        GetVolumePathNamesForVolumeNameW(
-            vol_w.as_ptr(),
-            buf.as_mut_ptr(),
-            buf.len() as u32,
-            &raw mut ret_len,
-        )
-    };
-    if ok == 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    if end == 0 {
-        return None;
-    }
-    let first = String::from_utf16_lossy(&buf[..end]).trim().to_string();
-    (!first.is_empty()).then(|| PathBuf::from(first))
-}
-
-/// When Windows Mount Manager creates a newly restored GPT volume on a fixed external USB SSD
-/// (`removable == false`) without auto-assigning a drive letter (common after replacing a
-/// multi-partition GPT in-place), explicitly mount the letterless volume via `SetVolumeMountPointW`
-/// onto the first free drive letter (`D:\`..=`Z:\`) so File Explorer shows the restored drive.
-fn assign_drive_letter_to_restored_volume(
-    disk_number: u32,
-    expected_label: &str,
-) -> Option<PathBuf> {
-    let sys_disks = system_disk_numbers().ok()?;
-    let disk = probe_physical_disk(disk_number, &sys_disks)?;
-    // Strict Article II safety guard: never assign/mutate mount points on non-USB or system disks.
-    if disk.is_system_disk || !matches!(disk.bus, StorageBus::Usb | StorageBus::Thunderbolt) {
-        return None;
-    }
-
-    let mut preferred_guid: Option<String> = None;
-    let mut fallback_guid: Option<String> = None;
-
-    let mut vol_buf = [0u16; 260];
-    let find_h = unsafe { FindFirstVolumeW(vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
-    if find_h != INVALID_HANDLE_VALUE && !find_h.is_null() {
-        let _find_guard = VolumeFindGuard(find_h);
-        loop {
-            let end = vol_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(vol_buf.len());
-            let raw_vol = String::from_utf16_lossy(&vol_buf[..end]);
-            let vol_dev = raw_vol.trim_end_matches('\\').to_string();
-            if !vol_dev.is_empty() {
-                let backing = open_metadata_handle(&vol_dev)
-                    .map(|meta| volume_disk_numbers(&meta))
-                    .unwrap_or_default();
-                if backing == [disk_number] {
-                    if let Some(existing) = first_mount_path_for_volume_guid(&raw_vol) {
-                        return Some(existing);
-                    }
-                    let vol_w = wide_nul(&raw_vol);
-                    let mut label_buf = [0u16; 64];
-                    let mut fs_buf = [0u16; 32];
-                    let info_ok = unsafe {
-                        GetVolumeInformationW(
-                            vol_w.as_ptr(),
-                            label_buf.as_mut_ptr(),
-                            label_buf.len() as u32,
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            std::ptr::null_mut(),
-                            fs_buf.as_mut_ptr(),
-                            fs_buf.len() as u32,
-                        )
-                    };
-                    if info_ok != 0 {
-                        let lbl_end = label_buf
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(label_buf.len());
-                        let lbl = String::from_utf16_lossy(&label_buf[..lbl_end])
-                            .trim()
-                            .to_string();
-                        if lbl.eq_ignore_ascii_case(expected_label) {
-                            preferred_guid = Some(raw_vol);
-                            break;
-                        }
-                        if fallback_guid.is_none() {
-                            fallback_guid = Some(raw_vol);
-                        }
-                    }
-                }
-            }
-            vol_buf.fill(0);
-            let next_ok =
-                unsafe { FindNextVolumeW(find_h, vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
-            if next_ok == 0 {
-                break;
-            }
-        }
-    }
-
-    let target_guid = preferred_guid.or(fallback_guid)?;
-    let target_w = wide_nul(&target_guid);
-    let mask = unsafe { GetLogicalDrives() };
-    for letter in free_drive_letters_from_mask(mask) {
-        let mount_point = format!(r"{letter}:\");
-        let mount_w = wide_nul(&mount_point);
-        let ok = unsafe { SetVolumeMountPointW(mount_w.as_ptr(), target_w.as_ptr()) };
-        if ok != 0 {
-            return Some(PathBuf::from(mount_point));
-        }
-    }
-    None
-}
-
-/// Ask Windows Partition Manager to re-enumerate partitions on an open `PhysicalDrive{N}` handle.
-pub(crate) fn update_disk_properties(file: &std::fs::File) -> Result<(), PlatformError> {
-    let handle = file.as_raw_handle() as HANDLE;
-    let mut returned = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_DISK_UPDATE_PROPERTIES,
-            std::ptr::null(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &raw mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        return Err(PlatformError::Win32 {
-            api: "IOCTL_DISK_UPDATE_PROPERTIES",
-            code,
-        });
-    }
-    Ok(())
-}
-
-/// Lock and dismount every volume backed by `disk_number` — first enumerating all system volume
-/// GUIDs via `FindFirstVolumeW` / `FindNextVolumeW` (catching letterless EFI System Partitions
-/// left behind by Etcher, Fedora Media Writer, Rufus, or Ventoy), deduplicating against
-/// `GetLogicalDrives()` (`A:`..=`Z:`), and returning the open locked volume handles so Windows
-/// cannot re-mount or write to those volumes during raw I/O.
-fn register_volume_if_on_disk(
-    disk_number: u32,
-    vol_dev: String,
-    display_name: String,
-    targets: &mut Vec<(String, String)>,
-    seen_devs: &mut Vec<String>,
-    seen_extents: &mut Vec<(u32, u64)>,
-) {
-    let key = vol_dev.to_ascii_lowercase();
-    if seen_devs.contains(&key) {
-        return;
-    }
-    let Some(meta) = open_metadata_handle(&vol_dev) else {
-        return;
-    };
-    let extents = volume_disk_extents(&meta);
-    if !extents.iter().any(|&(d, _)| d == disk_number) {
-        return;
-    }
-    if extents.iter().any(|e| seen_extents.contains(e)) {
-        return;
-    }
-    seen_devs.push(key);
-    seen_extents.extend(extents);
-    targets.push((vol_dev, display_name));
-}
-
-fn lock_and_dismount_usb_volumes(
-    disk_number: u32,
-    disk_id: &str,
-) -> Result<Vec<std::fs::File>, PlatformError> {
-    let mut targets: Vec<(String, String)> = Vec::new();
-    let mut seen_devs: Vec<String> = Vec::new();
-    let mut seen_extents: Vec<(u32, u64)> = Vec::new();
-
-    // 1. Enumerate every mounted or letterless volume GUID (`\\?\Volume{...}\`) on the system.
-    let mut vol_buf = [0u16; 260];
-    let find_h = unsafe { FindFirstVolumeW(vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
-    if find_h != INVALID_HANDLE_VALUE && !find_h.is_null() {
-        let _find_guard = VolumeFindGuard(find_h);
-        loop {
-            let end = vol_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(vol_buf.len());
-            let raw_vol = String::from_utf16_lossy(&vol_buf[..end]);
-            let vol_dev = raw_vol.trim_end_matches('\\').to_string();
-            if !vol_dev.is_empty() {
-                register_volume_if_on_disk(
-                    disk_number,
-                    vol_dev.clone(),
-                    vol_dev,
-                    &mut targets,
-                    &mut seen_devs,
-                    &mut seen_extents,
-                );
-            }
-            vol_buf.fill(0);
-            let next_ok =
-                unsafe { FindNextVolumeW(find_h, vol_buf.as_mut_ptr(), vol_buf.len() as u32) };
-            if next_ok == 0 {
-                break;
-            }
-        }
-    }
-
-    // 2. Also check logical drive letters (`A:`..=`Z:`), deduplicating against volume GUIDs & extents
-    //    so we never open a second conflicting handle to an already-discovered volume.
-    let mask = unsafe { GetLogicalDrives() };
-    for bit in 0..26u32 {
-        if (mask & (1 << bit)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + bit as u8) as char;
-        let mount_root = format!(r"{letter}:\");
-        let mount_w = wide_nul(&mount_root);
-        let mut guid_buf = [0u16; 260];
-        let guid_ok = unsafe {
-            GetVolumeNameForVolumeMountPointW(
-                mount_w.as_ptr(),
-                guid_buf.as_mut_ptr(),
-                guid_buf.len() as u32,
-            )
-        };
-        if guid_ok != 0 {
-            let end = guid_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(guid_buf.len());
-            let guid_dev = String::from_utf16_lossy(&guid_buf[..end])
-                .trim_end_matches('\\')
-                .to_string();
-            let key = guid_dev.to_ascii_lowercase();
-            if let Some(existing_idx) = seen_devs.iter().position(|k| k == &key) {
-                targets[existing_idx].1 = format!("{letter}:");
-                continue;
-            }
-        }
-
-        let vol_dev = format!(r"\\.\{letter}:");
-        register_volume_if_on_disk(
-            disk_number,
-            vol_dev,
-            format!("{letter}:"),
-            &mut targets,
-            &mut seen_devs,
-            &mut seen_extents,
-        );
-    }
-
-    // 3. Also enumerate `GUID_DEVINTERFACE_VOLUME` via SetupAPI to catch non-MountMgr GPT EFI
-    //    System Partitions (`GFLBOOT`, `GFLTOGOEFI`, `VTOYEFI`) and hidden volumes that
-    //    `FindFirstVolumeW` omits even though `volmgr.sys` created a `\Device\HarddiskVolumeX`.
-    let vol_guid = GUID_DEVINTERFACE_VOLUME;
-    let hdev = unsafe {
-        SetupDiGetClassDevsW(
-            &raw const vol_guid,
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
-        )
-    };
-    if hdev != -1 && hdev != 0 {
-        struct VolDevInfoGuard(windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
-        impl Drop for VolDevInfoGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    SetupDiDestroyDeviceInfoList(self.0);
-                }
-            }
-        }
-        let _vol_guard = VolDevInfoGuard(hdev);
-        let mut idx = 0u32;
-        loop {
-            let mut iface: SP_DEVICE_INTERFACE_DATA = unsafe { std::mem::zeroed() };
-            iface.cbSize = size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
-            if unsafe {
-                SetupDiEnumDeviceInterfaces(
-                    hdev,
-                    std::ptr::null(),
-                    &raw const vol_guid,
-                    idx,
-                    &raw mut iface,
-                )
-            } == 0
-            {
-                break;
-            }
-            idx += 1;
-
-            let mut required = 0u32;
-            unsafe {
-                SetupDiGetDeviceInterfaceDetailW(
-                    hdev,
-                    &raw const iface,
-                    std::ptr::null_mut(),
-                    0,
-                    &raw mut required,
-                    std::ptr::null_mut(),
-                );
-            }
-            if required == 0 || required > 65_536 {
-                continue;
-            }
-            let mut detail_buf = vec![0u8; required as usize];
-            let cb_size = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
-            detail_buf[0..4].copy_from_slice(&cb_size.to_ne_bytes());
-            if unsafe {
-                SetupDiGetDeviceInterfaceDetailW(
-                    hdev,
-                    &raw const iface,
-                    detail_buf.as_mut_ptr().cast(),
-                    required,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                continue;
-            }
-            let path_off = offset_of!(SP_DEVICE_INTERFACE_DETAIL_DATA_W, DevicePath);
-            if path_off >= detail_buf.len() {
-                continue;
-            }
-            let wide_slice: Vec<u16> = detail_buf[path_off..]
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| u16::from_ne_bytes(c))
-                .take_while(|&u| u != 0)
-                .collect();
-            let vol_dev = String::from_utf16_lossy(&wide_slice)
-                .trim_end_matches('\\')
-                .to_string();
-            if !vol_dev.is_empty() {
-                register_volume_if_on_disk(
-                    disk_number,
-                    vol_dev.clone(),
-                    vol_dev,
-                    &mut targets,
-                    &mut seen_devs,
-                    &mut seen_extents,
-                );
-            }
-        }
-    }
-
-    let mut locked_volumes = Vec::with_capacity(targets.len());
-    for (vol_dev, display_name) in targets {
-        let vol_w = wide_nul(&vol_dev);
-        let h = unsafe {
-            CreateFileW(
-                vol_w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                FILE_ATTRIBUTE_NORMAL,
-                std::ptr::null_mut(),
-            )
-        };
-        if h == INVALID_HANDLE_VALUE {
-            let code = unsafe { GetLastError() };
-            return Err(PlatformError::Win32 {
-                api: "CreateFileW(UsbVolume)",
-                code,
-            });
-        }
-        let vol_file = unsafe { std::fs::File::from_raw_handle(h as RawHandle) };
-        let vol_handle = vol_file.as_raw_handle() as HANDLE;
-
-        let try_lock = || -> Result<(), u32> {
-            let mut returned = 0u32;
-            let ok = unsafe {
-                DeviceIoControl(
-                    vol_handle,
-                    FSCTL_LOCK_VOLUME,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &raw mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 {
-                Ok(())
-            } else {
-                Err(unsafe { GetLastError() })
-            }
-        };
-        let try_dismount = || -> Result<(), u32> {
-            let mut returned = 0u32;
-            let ok = unsafe {
-                DeviceIoControl(
-                    vol_handle,
-                    FSCTL_DISMOUNT_VOLUME,
-                    std::ptr::null(),
-                    0,
-                    std::ptr::null_mut(),
-                    0,
-                    &raw mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 {
-                Ok(())
-            } else {
-                Err(unsafe { GetLastError() })
-            }
-        };
-
-        lock_and_dismount_volume_with_retries(
-            disk_id,
-            &display_name,
-            try_lock,
-            try_dismount,
-            std::thread::sleep,
-        )?;
-
-        locked_volumes.push(vol_file);
-    }
-
-    Ok(locked_volumes)
-}
-
-/// Query physical sector alignment via `IOCTL_STORAGE_QUERY_PROPERTY`, clamping to a safe
-/// power of two in `4096..=1_048_576` so buffer sizes satisfy both 512e and 4Kn USB storage
-/// bridges while rejecting bogus descriptors.
-/// Query `(logical_sector_bytes, clamped_io_align)` from `StorageAccessAlignmentProperty`,
-/// falling back to `IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` for `BytesPerSector` when needed.
-fn query_sector_geometry(handle: HANDLE) -> (usize, usize) {
-    let mut query: STORAGE_PROPERTY_QUERY = unsafe { std::mem::zeroed() };
-    query.PropertyId = StorageAccessAlignmentProperty;
-    query.QueryType = PropertyStandardQuery;
-    let mut desc: STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR = unsafe { std::mem::zeroed() };
-    let mut returned = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle,
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
-            (&raw mut desc).cast(),
-            size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() as u32,
-            &raw mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    let mut logical = 0usize;
-    let mut raw_align = 4096usize;
-    if ok != 0 && (returned as usize) >= size_of::<STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR>() {
-        logical = desc.BytesPerLogicalSector as usize;
-        raw_align = desc.BytesPerPhysicalSector.max(desc.BytesPerLogicalSector) as usize;
-    }
-    if logical == 0 {
-        #[repr(C, align(8))]
-        struct AlignedGeoBuf([u8; 256]);
-        let mut geo_buf = AlignedGeoBuf([0u8; 256]);
-        let mut geo_ret = 0u32;
-        let geo_ok = unsafe {
-            DeviceIoControl(
-                handle,
-                IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
-                std::ptr::null(),
-                0,
-                geo_buf.0.as_mut_ptr().cast(),
-                geo_buf.0.len() as u32,
-                &raw mut geo_ret,
-                std::ptr::null_mut(),
-            )
-        };
-        if geo_ok != 0 && (geo_ret as usize) >= size_of::<DISK_GEOMETRY_EX>() {
-            let geo =
-                unsafe { std::ptr::read_unaligned(geo_buf.0.as_ptr().cast::<DISK_GEOMETRY_EX>()) };
-            logical = geo.Geometry.BytesPerSector as usize;
-        }
-    }
-    // Never fabricate 512 when both IOCTLs fail: returning 0 makes `ensure_512b_logical_sector`
-    // fail closed instead of silently writing 512-byte GPT/FAT tables onto an unknown device.
-    (logical, clamp_sector_alignment(raw_align))
-}
-
-/// Win32 `FVE_E_LOCKED_VOLUME` (`0x80310000`) returned when querying a locked BitLocker volume.
-const ERROR_FVE_LOCKED_VOLUME_CODE: u32 = 0x8031_0000;
-
-fn read_i64_ne(buf: &[u8], offset: usize) -> i64 {
-    buf.get(offset..offset + 8)
-        .and_then(|s| s.try_into().ok())
-        .map(i64::from_ne_bytes)
-        .unwrap_or(0)
-}
-
-/// Read-only, unprivileged scan across internal (non-USB) physical disks to find the largest
-/// contiguous unallocated space available for a dual-boot Linux installation.
-pub(crate) fn probe_max_internal_unallocated_bytes() -> Option<u64> {
-    const ONE_MIB: u64 = 1024 * 1024;
-    let sys_disks = system_disk_numbers().unwrap_or_default();
-    let mut saw_internal = false;
-    let mut max_unalloc = 0u64;
-
-    for num in 0..64u32 {
-        let Some(disk) = probe_physical_disk(num, &sys_disks) else {
-            continue;
-        };
-        if matches!(
-            disk.bus,
-            StorageBus::Usb | StorageBus::Thunderbolt | StorageBus::Virtual
-        ) || disk.size_bytes == 0
-        {
-            continue;
-        }
-        let path = format!(r"\\.\PhysicalDrive{num}");
-        let Some(handle) = open_metadata_handle(&path) else {
-            continue;
-        };
-
-        // 128-partition GPT layouts require ~18.5 KiB; start at 32 KiB and retry up to 128 KiB
-        // on `ERROR_INSUFFICIENT_BUFFER` / `ERROR_MORE_DATA`.
-        let mut buf_size = 32 * 1024usize;
-        let mut buf = vec![0u8; buf_size];
-        let mut returned = 0u32;
-        let mut ok = 0;
-        for _ in 0..3 {
-            buf.resize(buf_size, 0);
-            returned = 0;
-            ok = unsafe {
-                DeviceIoControl(
-                    handle.0,
-                    IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-                    std::ptr::null(),
-                    0,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &raw mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 {
-                break;
-            }
-            let err = unsafe { GetLastError() };
-            if (err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) && buf_size < 128 * 1024
-            {
-                buf_size = (buf_size * 2).min(128 * 1024);
-            } else {
-                break;
-            }
-        }
-        if ok == 0 || (returned as usize) < offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
-        {
-            continue;
-        }
-        saw_internal = true;
-        let valid = &buf[..(returned as usize).min(buf.len())];
-        let part_style = read_u32_ne(
-            valid,
-            offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionStyle),
-        );
-        let part_count = read_u32_ne(
-            valid,
-            offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionCount),
-        ) as usize;
-
-        if part_style == PARTITION_STYLE_RAW as u32 || part_count == 0 {
-            max_unalloc = max_unalloc.max(disk.size_bytes);
-            continue;
-        }
-
-        let (usable_start, usable_end) = if part_style == PARTITION_STYLE_GPT as u32 {
-            let union_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, Anonymous);
-            let start = read_i64_ne(
-                valid,
-                union_off + offset_of!(DRIVE_LAYOUT_INFORMATION_GPT, StartingUsableOffset),
-            );
-            let len = read_i64_ne(
-                valid,
-                union_off + offset_of!(DRIVE_LAYOUT_INFORMATION_GPT, UsableLength),
-            );
-            if start >= 0 && len > 0 {
-                (start as u64, (start as u64).saturating_add(len as u64))
-            } else {
-                (ONE_MIB, disk.size_bytes.saturating_sub(ONE_MIB))
-            }
-        } else {
-            (ONE_MIB, disk.size_bytes)
-        };
-
-        let entries_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-        let entry_stride = size_of::<PARTITION_INFORMATION_EX>();
-        let mut occupied = Vec::new();
-        for idx in 0..part_count.min(128) {
-            let Some(base) = idx
-                .checked_mul(entry_stride)
-                .and_then(|o| entries_off.checked_add(o))
-            else {
-                break;
-            };
-            if base.saturating_add(entry_stride) > valid.len() {
-                break;
-            }
-            let start = read_i64_ne(
-                valid,
-                base + offset_of!(PARTITION_INFORMATION_EX, StartingOffset),
-            );
-            let len = read_i64_ne(
-                valid,
-                base + offset_of!(PARTITION_INFORMATION_EX, PartitionLength),
-            );
-            if start < 0 || len <= 0 {
-                continue;
-            }
-            let entry_union_off = base + offset_of!(PARTITION_INFORMATION_EX, Anonymous);
-            if part_style == PARTITION_STYLE_MBR as u32 {
-                let mbr_type = valid
-                    .get(entry_union_off + offset_of!(PARTITION_INFORMATION_MBR, PartitionType))
-                    .copied()
-                    .unwrap_or(0);
-                // Skip unused MBR slots (0x00) and extended container envelopes (0x05, 0x0F).
-                if matches!(mbr_type, 0x00 | 0x05 | 0x0F) {
-                    continue;
-                }
-            } else if part_style == PARTITION_STYLE_GPT as u32 {
-                let guid_off =
-                    entry_union_off + offset_of!(PARTITION_INFORMATION_GPT, PartitionType);
-                if let Some(guid_bytes) = valid.get(guid_off..guid_off + 16)
-                    && guid_bytes.iter().all(|&b| b == 0)
-                {
-                    continue;
-                }
-            }
-            occupied.push((start as u64, len as u64));
-        }
-
-        let gap = compute_largest_unallocated_extent(usable_start, usable_end, &occupied);
-        max_unalloc = max_unalloc.max(gap);
-    }
-
-    saw_internal.then_some(max_unalloc)
-}
-
-/// Detect whether any mounted fixed internal drive is a locked BitLocker volume.
-pub(crate) fn has_locked_bitlocker_fixed_volume() -> bool {
-    let sys_disks = system_disk_numbers().unwrap_or_default();
-    let mask = unsafe { GetLogicalDrives() };
-    for bit in 0..26u32 {
-        if (mask & (1 << bit)) == 0 {
-            continue;
-        }
-        let letter = (b'A' + bit as u8) as char;
-        let vol_dev = format!(r"\\.\{letter}:");
-        let is_internal = open_metadata_handle(&vol_dev)
-            .and_then(|h| volume_disk_numbers(&h).into_iter().next())
-            .and_then(|num| probe_physical_disk(num, &sys_disks))
-            .is_some_and(|d| !matches!(d.bus, StorageBus::Usb | StorageBus::Thunderbolt));
-        if !is_internal {
-            continue;
-        }
-        let root = format!(r"{letter}:\");
-        let root_w = wide_nul(&root);
-        let mut label_buf = [0u16; 64];
-        let ok = unsafe {
-            GetVolumeInformationW(
-                root_w.as_ptr(),
-                label_buf.as_mut_ptr(),
-                label_buf.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if ok == 0 && unsafe { GetLastError() } == ERROR_FVE_LOCKED_VOLUME_CODE {
-            return true;
-        }
-    }
-    false
 }
 
 impl DiskService for WindowsDiskService {
@@ -1906,7 +1143,8 @@ impl DiskService for WindowsDiskService {
 
         let dev_path = format!(r"\\.\PhysicalDrive{num}");
         let dev_w = wide_nul(&dev_path);
-        // Strictly read-only handle: NO volume dismount, NO write access, NO `IOCTL_DISK_CREATE_DISK`.
+        // Strictly read-only cache-bypassed handle (`FILE_FLAG_NO_BUFFERING`): reads directly
+        // from physical USB flash media rather than Windows RAM file cache (4K aligned buffers).
         let raw_h = unsafe {
             CreateFileW(
                 dev_w.as_ptr(),
@@ -1914,7 +1152,7 @@ impl DiskService for WindowsDiskService {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_NO_BUFFERING,
                 std::ptr::null_mut(),
             )
         };
@@ -2021,86 +1259,8 @@ fn classify_win_disk_is_ssd(
     }
 }
 
-const VOLUME_LOCK_MAX_ATTEMPTS: u32 = 25;
-const VOLUME_LOCK_RETRY_SLEEP: Duration = Duration::from_millis(200);
-
-fn is_benign_dismount_error(code: u32) -> bool {
-    matches!(
-        code,
-        ERROR_INVALID_FUNCTION | ERROR_NOT_READY | ERROR_UNRECOGNIZED_VOLUME
-    )
-}
-
-/// Acquire `FSCTL_LOCK_VOLUME` (retrying up to 5s: 25×200ms) and dismount the volume.
-/// If Explorer/Defender holds a transient read handle (`ERROR_ACCESS_DENIED`), attempt a forced
-/// `FSCTL_DISMOUNT_VOLUME` and re-lock before returning an actionable error.
-fn lock_and_dismount_volume_with_retries(
-    disk_id: &str,
-    display_name: &str,
-    mut try_lock: impl FnMut() -> Result<(), u32>,
-    mut try_dismount: impl FnMut() -> Result<(), u32>,
-    mut sleep_fn: impl FnMut(Duration),
-) -> Result<(), PlatformError> {
-    let mut locked = false;
-    let mut last_code = 0u32;
-    for attempt in 0..VOLUME_LOCK_MAX_ATTEMPTS {
-        match try_lock() {
-            Ok(()) => {
-                locked = true;
-                break;
-            }
-            Err(code) => {
-                last_code = code;
-                if attempt + 1 < VOLUME_LOCK_MAX_ATTEMPTS {
-                    sleep_fn(VOLUME_LOCK_RETRY_SLEEP);
-                }
-            }
-        }
-    }
-
-    if !locked {
-        // Forced dismount fallback when a light handle (Explorer thumbnailer / Defender scan)
-        // returned `ERROR_ACCESS_DENIED` on lock attempts.
-        if last_code == ERROR_ACCESS_DENIED {
-            let forced_ok = match try_dismount() {
-                Ok(()) => true,
-                Err(code) => is_benign_dismount_error(code),
-            };
-            if forced_ok {
-                sleep_fn(Duration::from_millis(150));
-                if try_lock().is_ok() {
-                    // Re-dismount while holding the lock in case Explorer triggered a transient
-                    // auto-remount during the 150ms sleep window.
-                    if let Err(code) = try_dismount()
-                        && !is_benign_dismount_error(code)
-                    {
-                        return Err(PlatformError::Win32 {
-                            api: "FSCTL_DISMOUNT_VOLUME",
-                            code,
-                        });
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        return Err(PlatformError::Command {
-            cmd: "FSCTL_LOCK_VOLUME",
-            detail: format!(
-                "volume {display_name} on {disk_id} is busy (Win32 error {last_code}); close Explorer windows, terminals, or antivirus scans accessing {display_name} and try again"
-            ),
-        });
-    }
-
-    if let Err(code) = try_dismount()
-        && !is_benign_dismount_error(code)
-    {
-        return Err(PlatformError::Win32 {
-            api: "FSCTL_DISMOUNT_VOLUME",
-            code,
-        });
-    }
-    Ok(())
-}
+pub(super) const VOLUME_LOCK_MAX_ATTEMPTS: u32 = 25;
+pub(super) const VOLUME_LOCK_RETRY_SLEEP: Duration = Duration::from_millis(200);
 
 #[cfg(test)]
 mod tests {

@@ -11,7 +11,7 @@ mod mirrors;
 mod ostree_http;
 mod pkg;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use gfl_schema::{ContainerRuntime, ImePreset, RegionProfile, TargetPlanMeta, TargetPlanSecrets};
@@ -44,7 +44,152 @@ use hardware::{setup_gaming, setup_gpu_drivers, sync_gamemode_group};
 use ime::setup_ime;
 use mirrors::setup_mirrors;
 
-const FIRSTBOOT_BUDGET_SECS: u64 = 900;
+const FIRSTBOOT_BUDGET_SECS: u64 = 280;
+const STAGING_DIR: &str = "/var/lib/gfl/staging";
+
+struct SquashfsLoopMount {
+    mountpoint: PathBuf,
+    mounted: bool,
+}
+
+impl SquashfsLoopMount {
+    fn mount_ro(sqfs_path: &Path, mountpoint: PathBuf) -> Option<Self> {
+        if !sqfs_path.is_file() {
+            return None;
+        }
+        let _ = std::fs::create_dir_all(&mountpoint);
+        let ok = std::process::Command::new("mount")
+            .args([
+                "-t",
+                "squashfs",
+                "-o",
+                "ro,loop,nosuid,nodev,noexec",
+                &sqfs_path.to_string_lossy(),
+                &mountpoint.to_string_lossy(),
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then_some(Self {
+            mountpoint,
+            mounted: true,
+        })
+    }
+}
+
+impl Drop for SquashfsLoopMount {
+    fn drop(&mut self) {
+        if self.mounted {
+            self.mounted = false;
+            let _ = std::process::Command::new("umount")
+                .arg(&self.mountpoint)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::fs::remove_dir(&self.mountpoint);
+        }
+    }
+}
+
+/// Loop-mount `/var/lib/gfl/staging/apt-local.sqfs` read-only, install local packages offline
+/// with zero network access, then unmount and remove the staged vault to reclaim disk space.
+fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
+    if paths.is_sandboxed() {
+        return;
+    }
+    let sqfs = paths.root_path(&format!("{STAGING_DIR}/apt-local.sqfs"));
+    let Some(guard) = SquashfsLoopMount::mount_ro(&sqfs, PathBuf::from("/run/gfl-sqfs-apt")) else {
+        return;
+    };
+    let packages_idx = guard.mountpoint.join("Packages");
+    if packages_idx.is_file() {
+        let mut pkgs: Vec<String> = Vec::new();
+        if let Ok(raw) = std::fs::read_to_string(&packages_idx) {
+            for line in raw.lines() {
+                if let Some(name) = line.strip_prefix("Package:") {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty()
+                        && trimmed != "gnome-software-plugin-snap"
+                        && !pkgs.iter().any(|p| p == trimmed)
+                    {
+                        pkgs.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        if !pkgs.is_empty() {
+            let list_path = PathBuf::from("/run/gfl-sqfs-apt.list");
+            let list_body = format!("deb [trusted=yes] file:{} ./\n", guard.mountpoint.display());
+            if std::fs::write(&list_path, list_body.as_bytes()).is_ok() {
+                paths.progress(&format!(
+                    "Installing {} pre-verified offline APT package(s) from apt-local.sqfs",
+                    pkgs.len()
+                ));
+                let sl_opt = format!("Dir::Etc::sourcelist={}", list_path.display());
+                let _ = crate::sys::run_logged(
+                    paths,
+                    "apt-get",
+                    &[
+                        "update",
+                        "-o",
+                        &sl_opt,
+                        "-o",
+                        "Dir::Etc::sourceparts=-",
+                        "-o",
+                        "APT::Get::List-Cleanup=0",
+                    ],
+                    &[("DEBIAN_FRONTEND", "noninteractive")],
+                );
+                let mut install_args: Vec<&str> = vec![
+                    "install",
+                    "-y",
+                    "--no-install-recommends",
+                    "-o",
+                    &sl_opt,
+                    "-o",
+                    "Dir::Etc::sourceparts=-",
+                    "-o",
+                    "Dpkg::Options::=--force-confdef",
+                    "-o",
+                    "Dpkg::Options::=--force-confold",
+                ];
+                let pkg_refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
+                install_args.extend(pkg_refs);
+                if crate::sys::run_logged(
+                    paths,
+                    "apt-get",
+                    &install_args,
+                    &[("DEBIAN_FRONTEND", "noninteractive")],
+                ) {
+                    paths.mark_done("offline-apt-sqfs-used");
+                    if !meta.flatpak_ids.is_empty() {
+                        paths.mark_done("step-flatpak-base");
+                    }
+                }
+                let _ = std::fs::remove_file(&list_path);
+            }
+        }
+    }
+    drop(guard);
+    let _ = std::fs::remove_file(&sqfs);
+}
+
+/// Loop-mount `/var/lib/gfl/staging/flatpak-repo.sqfs` read-only, sideload all `--system`
+/// Flatpaks offline, then unmount and remove the staged vault.
+fn consume_staged_flatpak_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
+    if paths.is_sandboxed() {
+        return;
+    }
+    let sqfs = paths.root_path(&format!("{STAGING_DIR}/flatpak-repo.sqfs"));
+    let Some(guard) = SquashfsLoopMount::mount_ro(&sqfs, PathBuf::from("/run/gfl-sqfs-flatpak"))
+    else {
+        return;
+    };
+    let _ = flatpak_offline_sideload(paths, meta, &guard.mountpoint);
+    drop(guard);
+    let _ = std::fs::remove_file(&sqfs);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyStage {
@@ -337,6 +482,11 @@ fn cmd_firstboot(
     paths.log("=== GoForLinux first boot (Stage 1) ===");
     let (sanitized_secrets, base_policy) = initial_offline_policy(raw_secrets);
     apply_wifi_regdom(paths, meta);
+
+    // Stage 1 offline vaults copied onto NVMe during install (USB-unplug safe!):
+    consume_staged_apt_squashfs(paths, meta);
+    consume_staged_flatpak_squashfs(paths, meta);
+
     offline_stage(paths, meta, &sanitized_secrets, &base_policy);
 
     let cache = OfflineCacheGuard::locate_or_mount(paths);
