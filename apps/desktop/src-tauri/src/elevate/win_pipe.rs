@@ -1409,38 +1409,55 @@ mod tests {
     }
 
     #[test]
-    fn multi_mib_togo_payload_roundtrips_over_windows_duplex_named_pipe() {
-        use crate::elevate::protocol::FlashToGoJob;
-        use gfl_schema::OverlayFile;
+    fn multi_mib_usb_payload_roundtrips_over_windows_duplex_named_pipe() {
+        use crate::elevate::protocol::FlashUsbJob;
+        use gfl_schema::{BootMenu, GeneratedPayload, OverlayFile};
 
         let (pipe_name, server_pipe) = create_test_duplex_pipe();
         let token = "11223344556677889900aabbccddeeff";
         let big_agent: Vec<u8> = (0u8..=255).cycle().take(3 * 1024 * 1024).collect();
         let expected_len = big_agent.len();
-        let job = FlashToGoJob {
+        let job = FlashUsbJob {
             disk_id: r"\\.\PhysicalDrive9".into(),
-            image_path: PathBuf::from(r"C:\test\bazzite.raw.zst"),
-            seed_files: vec![
-                OverlayFile::binary("gfl-togo/gfl-agent", big_agent),
-                OverlayFile::text("gfl-togo/plan-meta.json", "{}\n"),
-            ],
+            iso_path: PathBuf::from(r"C:\test\ubuntu-26.04.1-desktop-amd64.iso"),
+            payload: GeneratedPayload {
+                adapter_id: "ubuntu-subiquity-v2".into(),
+                distro_id: "ubuntu-26.04-lts-desktop".into(),
+                volume_label: "CIDATA".into(),
+                overlay_files: vec![
+                    OverlayFile::binary("gfl/payload/gfl-agent", big_agent),
+                    OverlayFile::text("gfl/payload/00-plan-meta.json", "{}\n"),
+                ],
+                boot_menu: BootMenu {
+                    grub_cfg_paths: vec!["EFI/ubuntu/grub.cfg".into()],
+                    timeout_secs: 10,
+                    default_kernel: "/casper/vmlinuz".into(),
+                    default_initrd: "/casper/initrd".into(),
+                    default_base_args: vec![],
+                    default_post_args: vec![],
+                    uses_triple_dash: true,
+                    entries: vec![],
+                },
+                vm_seed_label: "CIDATA".into(),
+                vm_seed_files: vec![],
+                vm_seed_kernel_args: vec![],
+            },
             allow_fixed_usb: true,
             expected_size: Some(36 * 1024 * 1024 * 1024),
             expected_serial: Some("GFL-WIN-PIPE-TEST".into()),
-            expected_compressed_sha256: None,
             offline_cache_dir: None,
-            expected_offline_direct_sha256: Default::default(),
+            expected_iso_sha256: None,
         };
 
         let mut req_bytes = serde_json::to_vec(&AuthenticatedStreamRequest {
             token: token.to_string(),
             job,
         })
-        .expect("serialize multi-MiB FlashToGoJob");
+        .expect("serialize multi-MiB FlashUsbJob");
         req_bytes.push(b'\n');
         assert!(
             (req_bytes.len() as u64) < MAX_FLASH_REQUEST_BYTES / 4,
-            "base64 FlashToGoJob should stay well under IPC cap, got {} bytes",
+            "base64 FlashUsbJob should stay well under IPC cap, got {} bytes",
             req_bytes.len()
         );
 
@@ -1448,15 +1465,16 @@ mod tests {
         let client_handle = std::thread::spawn(move || {
             let client_file = open_pipe_client_duplex_anonymous(Path::new(&client_pipe_name))
                 .expect("client connect duplex pipe");
-            run_authenticated_helper_stream_win::<FlashToGoJob, usize, _>(
+            run_authenticated_helper_stream_win::<FlashUsbJob, usize, _>(
                 client_file,
                 token,
-                "win_pipe_large_togo",
+                "win_pipe_large_usb",
                 |received_job, _cancel, _on_progress| {
                     let agent = received_job
-                        .seed_files
+                        .payload
+                        .overlay_files
                         .iter()
-                        .find(|f| f.path == "gfl-togo/gfl-agent")
+                        .find(|f| f.path == "gfl/payload/gfl-agent")
                         .ok_or_else(|| "missing gfl-agent".to_string())?;
                     Ok(agent.contents.len())
                 },

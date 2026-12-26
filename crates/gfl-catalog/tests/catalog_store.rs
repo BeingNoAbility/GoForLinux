@@ -24,10 +24,10 @@ fn sign(kp: &KeyPair, data: &[u8]) -> String {
 }
 
 fn newer_catalog_json() -> String {
-    BUNDLED_CATALOG_JSON.replace(
-        &gfl_catalog::bundled_catalog().generated_at,
-        "2099-01-01T00:00:00Z",
-    )
+    let mut cat: gfl_schema::RemoteCatalog = serde_json::from_str(BUNDLED_CATALOG_JSON).unwrap();
+    cat.generated_at = "2099-01-01T00:00:00Z".into();
+    cat.expires_at = Some("2099-07-01T00:00:00Z".into());
+    serde_json::to_string_pretty(&cat).unwrap()
 }
 
 fn older_catalog_json() -> String {
@@ -104,7 +104,7 @@ async fn store_prefers_verified_remote_then_cache_then_bundled() {
     // 3) Cache tampered on disk → ignored; bundled wins (remote still bad).
     std::fs::write(
         dir.path().join("catalog.v1.json"),
-        json.replace("Fedora", "Evil"),
+        json.replace("Ubuntu", "Evil"),
     )
     .unwrap();
     let loaded = store

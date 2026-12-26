@@ -1,7 +1,7 @@
 import { Monitor, Moon, Sun } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { ThemePreference } from "../../lib/theme";
-import { useEnvStore } from "../../stores/envStore";
+import { useAppStore } from "../../store/appStore";
 
 const THEME_CYCLE: ThemePreference[] = ["system", "light", "dark"];
 
@@ -13,12 +13,12 @@ export function ThemeToggle({
   className?: string;
 }) {
   const { themePreference, resolvedTheme, setThemePreference, themeCopy } =
-    useEnvStore(
+    useAppStore(
       useShallow((s) => ({
         themePreference: s.themePreference,
         resolvedTheme: s.resolvedTheme,
         setThemePreference: s.setThemePreference,
-        themeCopy: s.t.guided.theme,
+        themeCopy: s.t.theme,
       })),
     );
 

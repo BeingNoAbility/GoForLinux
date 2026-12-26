@@ -1,178 +1,42 @@
 {
   "schema_version": 1,
-  "generated_at": "2026-12-26T16:30:00Z",
+  "generated_at": "2026-12-27T02:30:00Z",
+  "expires_at": "2027-06-27T02:30:00Z",
   "distros": [
     {
       "id": "ubuntu-26.04-lts-desktop",
       "family": "ubuntu",
       "adapter": "ubuntu-subiquity-v1",
-      "name": "Ubuntu 26.04 LTS",
+      "name": "Ubuntu 26.04 LTS (Clean Flatpak Edition)",
       "version": "26.04.1",
       "codename": "resolute",
       "arch": "amd64",
       "scene_badge_i18n": {
-        "en": "Most Compatible · Rock-Solid Everyday Linux",
-        "zh-CN": "稳妥通用 · 硬件兼容性之王",
-        "ja-JP": "王道・高互換 · 迷ったらこれ",
-        "ko-KR": "최고의 호환성 · 가장 안정적인 표준 Linux"
+        "en": "Zero-Snap Feel · Linux 7.0 · 5-Year LTS · Pre-Signed NVIDIA",
+        "zh-CN": "零感 Snap · Linux 7.0 · 5 年长支持 · 免 MOK 签名 N 卡"
       },
       "summary_i18n": {
-        "en": "The best all-rounder for everyday work, coding and reviving older PCs, with 5 years of free security updates and the largest community.",
-        "zh-CN": "适合绝大多数办公、开发和老电脑翻新，5 年免费安全更新，社区与教程最全。",
-        "ja-JP": "普段使い・開発・古いPCの再生に最適。5年間の無償セキュリティ更新と最大の日本語・海外コミュニティを備えています。",
-        "ko-KR": "일상 업무, 개발, 구형 PC 부활에 가장 무난한 올라운더 배포판으로 5년 무료 보안 업데이트와 가장 큰 커뮤니티를 제공합니다."
+        "en": "Rock-solid Ubuntu 26.04 LTS configured with Flathub + GNOME Software, optional Windows-style bottom taskbar, native IBus CJK, and Canonical pre-signed NVIDIA drivers under Secure Boot.",
+        "zh-CN": "基于稳健的 Ubuntu 26.04 LTS，预配国内 Flathub 商店与纯净 Firefox、可选类 Windows 底部任务栏、原生中文输入法，以及开启安全启动即可直接生效的官方预签名 NVIDIA 驱动。"
       },
       "iso": {
         "filename": "ubuntu-26.04.1-desktop-amd64.iso",
         "size_bytes": 6482409472,
         "sha256": "601e30fbf5d97759367c632e2c33630665039b7e2158fd068403da3ccf1bda1f",
         "checksum_url": "https://releases.ubuntu.com/26.04/SHA256SUMS",
+        "checksum_sig_url": "https://releases.ubuntu.com/26.04/SHA256SUMS.gpg",
+        "gpg_fingerprint": "843938DF228D22F7B3742BC0D94AA3F0EFE21092",
         "relative_path": "26.04/ubuntu-26.04.1-desktop-amd64.iso"
+      },
+      "efi_apt": {
+        "component": "main",
+        "shim_package": "shim-signed",
+        "grub_package": "grub-efi-amd64-signed",
+        "archive_gpg_fingerprint": "F6ECB3762474EDA9D21B7022871920D1991BC93C"
       },
       "pools": {
         "iso": "ubuntu-releases",
         "pkg": "ubuntu-archive",
-        "flathub": "flathub"
-      },
-      "togo": {
-        "filename": "gfl-togo-ubuntu-26.04-amd64.raw.zst",
-        "compressed_bytes": 4187593113,
-        "uncompressed_bytes": 23622320128,
-        "sha256": null,
-        "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
-        "relative_path": "gfl-togo-ubuntu-26.04-amd64.raw.zst",
-        "pool": "gfl-togo-images",
-        "root_fs": "btrfs (compress=zstd:1, noatime, ssd) + zram"
-      }
-    },
-    {
-      "id": "fedora-kde-45",
-      "family": "fedora",
-      "adapter": "fedora-anaconda-live-v1",
-      "name": "Fedora KDE Plasma Desktop 45",
-      "version": "45",
-      "arch": "x86_64",
-      "scene_badge_i18n": {
-        "en": "Windows-Like · Modern & Great for Gaming",
-        "zh-CN": "类 Windows 体验 · 现代清爽且适合游戏",
-        "ja-JP": "Windows風の操作感 · 最新ドライバ＆ゲーム向き",
-        "ko-KR": "Windows와 친숙한 UI · 최신 드라이버 및 게이밍"
-      },
-      "summary_i18n": {
-        "en": "A familiar taskbar and start menu out of the box, fresh graphics drivers for gaming, and no Snap.",
-        "zh-CN": "开机就是熟悉的底部任务栏与开始菜单，图形驱动新、适合游戏，没有 Snap。",
-        "ja-JP": "最初から馴染みのある下部タスクバーとスタートメニューを搭載。最新グラフィックドライバでゲームに強く、Snapなし。",
-        "ko-KR": "설치 직후 익숙한 하단 작업 표시줄과 시작 메뉴를 제공하며, 최신 그래픽 드라이버와 Snap 없는 쾌적한 환경을 갖췄습니다."
-      },
-      "iso": {
-        "filename": "Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso",
-        "size_bytes": 3543603200,
-        "sha256": "79703d9f3b21a4f7873f2874ec129d6511cb00a08532d8f9b36daacaa96e97a5",
-        "checksum_url": "https://dl.fedoraproject.org/pub/fedora/linux/releases/45/KDE/x86_64/iso/Fedora-KDE-45-1.4-x86_64-CHECKSUM",
-        "relative_path": "releases/45/KDE/x86_64/iso/Fedora-KDE-Desktop-Live-45-1.4.x86_64.iso"
-      },
-      "pools": {
-        "iso": "fedora",
-        "pkg": "fedora",
-        "rpmfusion": "rpmfusion",
-        "flathub": "flathub"
-      },
-      "togo": {
-        "filename": "gfl-togo-fedora-kde-45-x86_64.raw.zst",
-        "compressed_bytes": 3543348019,
-        "uncompressed_bytes": 23622320128,
-        "sha256": null,
-        "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
-        "relative_path": "gfl-togo-fedora-kde-45-x86_64.raw.zst",
-        "pool": "gfl-togo-images",
-        "root_fs": "btrfs (compress=zstd:1, noatime, ssd) + zram"
-      }
-    },
-    {
-      "id": "bazzite-kde",
-      "family": "fedora",
-      "adapter": "fedora-atomic-v1",
-      "name": "Bazzite Desktop (KDE · AMD / Intel)",
-      "version": "45",
-      "codename": null,
-      "arch": "x86_64",
-      "scene_badge_i18n": {
-        "en": "Instant Gaming · Steam & Drivers Pre-Baked",
-        "zh-CN": "开箱即玩 · 预烘焙 Steam 与核显/A卡驱动",
-        "ja-JP": "即戦力ゲーミング · Steamとドライバ内蔵",
-        "ko-KR": "즉시 플레이 게이밍 · Steam 및 드라이버 내장"
-      },
-      "summary_i18n": {
-        "en": "Immutable Fedora Atomic gaming desktop with Steam, Proton, Lutris, MangoHud, GameMode, codecs, and AMD/Intel Mesa drivers pre-baked on the ISO — zero post-boot compilation wait.",
-        "zh-CN": "基于 Fedora Atomic 原子镜像的游戏与日常桌面：出厂已预装 Steam、Proton、MangoHud、GameMode、解码器与 AMD/Intel 驱动，配合离线包缓存开机零等待。",
-        "ja-JP": "Fedora Atomicベースの不変ゲーミングOS。Steam、Proton、MangoHud、GameMode、コーデック、AMD/IntelドライバがISOに統合済みで初回起動の待ち時間を解消します。",
-        "ko-KR": "Fedora Atomic 기반 불변 게이밍 데스크톱으로 Steam, Proton, MangoHud, GameMode, 코덱, AMD/Intel 드라이버가 ISO에 사전 내장되어 첫 부팅 대기 없이 바로 사용할 수 있습니다."
-      },
-      "iso": {
-        "filename": "bazzite-stable-amd64.iso",
-        "size_bytes": 7907770368,
-        "sha256": null,
-        "checksum_url": "https://download.bazzite.gg/bazzite-stable-amd64.iso-CHECKSUM",
-        "relative_path": "bazzite-stable-amd64.iso"
-      },
-      "togo": {
-        "filename": "gfl-togo-bazzite-kde-45-x86_64.raw.zst",
-        "compressed_bytes": 6442450944,
-        "uncompressed_bytes": 23622320128,
-        "sha256": null,
-        "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
-        "relative_path": "gfl-togo-bazzite-kde-45-x86_64.raw.zst",
-        "pool": "gfl-togo-images",
-        "root_fs": "btrfs (compress=zstd:1, noatime, ssd) + zram"
-      },
-      "pools": {
-        "iso": "bazzite-releases",
-        "pkg": "fedora",
-        "rpmfusion": null,
-        "flathub": "flathub"
-      }
-    },
-    {
-      "id": "bazzite-nvidia",
-      "family": "fedora",
-      "adapter": "fedora-atomic-v1",
-      "name": "Bazzite Desktop (KDE · NVIDIA RTX)",
-      "version": "45",
-      "codename": null,
-      "arch": "x86_64",
-      "scene_badge_i18n": {
-        "en": "Instant Gaming · Pre-Baked NVIDIA RTX Drivers",
-        "zh-CN": "N卡游戏直装 · 出厂自带 NVIDIA 独显驱动与 Steam",
-        "ja-JP": "NVIDIA RTX特化 · ドライバとSteamを事前統合",
-        "ko-KR": "NVIDIA RTX 최적화 · 드라이버 및 Steam 사전 내장"
-      },
-      "summary_i18n": {
-        "en": "Bazzite KDE edition for RTX 20/30/40/50 & GTX 16xx GPUs with pre-built NVIDIA Open kernel drivers, Steam, Proton, and Wayland VRR ready on first login.",
-        "zh-CN": "专为 NVIDIA RTX 20/30/40/50 与 GTX 16 系独显打造：镜像内已预编译好 NVIDIA 驱动、Steam、Proton 与 Wayland 高刷支持，无需开机后再等编译驱动。",
-        "ja-JP": "RTX 20/30/40/50およびGTX 16シリーズ向けにNVIDIA Openカーネルドライバ、Steam、Proton、Wayland VRRを事前ビルド済み。",
-        "ko-KR": "RTX 20/30/40/50 및 GTX 16 시리즈 전용 에디션으로 NVIDIA 오픈 커널 드라이버, Steam, Proton, Wayland VRR이 사전 빌드되어 있습니다."
-      },
-      "iso": {
-        "filename": "bazzite-nvidia-open-stable-amd64.iso",
-        "size_bytes": 8079671296,
-        "sha256": null,
-        "checksum_url": "https://download.bazzite.gg/bazzite-nvidia-open-stable-amd64.iso-CHECKSUM",
-        "relative_path": "bazzite-nvidia-open-stable-amd64.iso"
-      },
-      "togo": {
-        "filename": "gfl-togo-bazzite-nvidia-45-x86_64.raw.zst",
-        "compressed_bytes": 6979321856,
-        "uncompressed_bytes": 23622320128,
-        "sha256": null,
-        "checksum_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS",
-        "relative_path": "gfl-togo-bazzite-nvidia-45-x86_64.raw.zst",
-        "pool": "gfl-togo-images",
-        "root_fs": "btrfs (compress=zstd:1, noatime, ssd) + zram"
-      },
-      "pools": {
-        "iso": "bazzite-releases",
-        "pkg": "fedora",
-        "rpmfusion": null,
         "flathub": "flathub"
       }
     }
@@ -185,57 +49,38 @@
         {
           "id": "official",
           "name": "Ubuntu Releases (Official)",
-          "regions": [
-            "global"
-          ],
+          "regions": ["global"],
           "base_url": "https://releases.ubuntu.com",
           "official": true
         },
         {
           "id": "mit",
           "name": "MIT (US East)",
-          "regions": [
-            "na",
-            "sa",
-            "global"
-          ],
+          "regions": ["na", "sa", "global"],
           "base_url": "https://mirrors.mit.edu/ubuntu-releases"
         },
         {
           "id": "fau",
           "name": "FAU Erlangen (Germany)",
-          "regions": [
-            "eu",
-            "af",
-            "global"
-          ],
+          "regions": ["eu", "af", "global"],
           "base_url": "https://ftp.fau.de/ubuntu-releases"
         },
         {
           "id": "riken",
           "name": "RIKEN (Japan)",
-          "regions": [
-            "apac",
-            "jp",
-            "kr",
-            "oc"
-          ],
+          "regions": ["apac", "jp", "kr", "oc"],
           "base_url": "https://ftp.riken.jp/Linux/ubuntu-releases"
         },
         {
           "id": "tuna",
           "name": "Tsinghua TUNA (China)",
-          "regions": [
-            "cn"
-          ],
+          "regions": ["cn"],
           "base_url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-releases"
         },
         {
           "id": "ustc",
           "name": "USTC (China)",
-          "regions": [
-            "cn"
-          ],
+          "regions": ["cn"],
           "base_url": "https://mirrors.ustc.edu.cn/ubuntu-releases"
         }
       ]
@@ -247,151 +92,39 @@
         {
           "id": "official",
           "name": "Ubuntu Archive (Official)",
-          "regions": [
-            "global"
-          ],
+          "regions": ["global"],
           "base_url": "https://archive.ubuntu.com/ubuntu",
           "official": true
         },
         {
           "id": "mit",
           "name": "MIT (US East)",
-          "regions": [
-            "na",
-            "sa",
-            "global"
-          ],
+          "regions": ["na", "sa", "global"],
           "base_url": "https://mirrors.mit.edu/ubuntu"
         },
         {
           "id": "fau",
           "name": "FAU Erlangen (Germany)",
-          "regions": [
-            "eu",
-            "af",
-            "global"
-          ],
+          "regions": ["eu", "af", "global"],
           "base_url": "https://ftp.fau.de/ubuntu"
         },
         {
           "id": "riken",
           "name": "RIKEN (Japan)",
-          "regions": [
-            "apac",
-            "jp",
-            "kr",
-            "oc"
-          ],
+          "regions": ["apac", "jp", "kr", "oc"],
           "base_url": "https://ftp.riken.jp/Linux/ubuntu"
         },
         {
           "id": "tuna",
           "name": "Tsinghua TUNA (China)",
-          "regions": [
-            "cn"
-          ],
+          "regions": ["cn"],
           "base_url": "https://mirrors.tuna.tsinghua.edu.cn/ubuntu"
         },
         {
           "id": "ustc",
           "name": "USTC (China)",
-          "regions": [
-            "cn"
-          ],
+          "regions": ["cn"],
           "base_url": "https://mirrors.ustc.edu.cn/ubuntu"
-        }
-      ]
-    },
-    "fedora": {
-      "kind": "dnf",
-      "probe_path": "releases/45/Everything/x86_64/os/repodata/repomd.xml",
-      "mirrors": [
-        {
-          "id": "official",
-          "name": "Fedora MirrorManager (Official)",
-          "regions": [
-            "global"
-          ],
-          "base_url": "https://download.fedoraproject.org/pub/fedora/linux",
-          "official": true
-        },
-        {
-          "id": "mit",
-          "name": "MIT (US East)",
-          "regions": [
-            "na",
-            "sa",
-            "global"
-          ],
-          "base_url": "https://mirrors.mit.edu/fedora/linux"
-        },
-        {
-          "id": "fau",
-          "name": "FAU Erlangen (Germany)",
-          "regions": [
-            "eu",
-            "af",
-            "global"
-          ],
-          "base_url": "https://ftp.fau.de/fedora/linux"
-        },
-        {
-          "id": "riken",
-          "name": "RIKEN (Japan)",
-          "regions": [
-            "apac",
-            "jp",
-            "kr",
-            "oc"
-          ],
-          "base_url": "https://ftp.riken.jp/Linux/fedora"
-        },
-        {
-          "id": "tuna",
-          "name": "Tsinghua TUNA (China)",
-          "regions": [
-            "cn"
-          ],
-          "base_url": "https://mirrors.tuna.tsinghua.edu.cn/fedora"
-        },
-        {
-          "id": "ustc",
-          "name": "USTC (China)",
-          "regions": [
-            "cn"
-          ],
-          "base_url": "https://mirrors.ustc.edu.cn/fedora"
-        }
-      ]
-    },
-    "rpmfusion": {
-      "kind": "rpmfusion",
-      "probe_path": "free/fedora/rpmfusion-free-release-45.noarch.rpm",
-      "mirrors": [
-        {
-          "id": "official",
-          "name": "RPM Fusion (Official)",
-          "regions": [
-            "global"
-          ],
-          "base_url": "https://download1.rpmfusion.org",
-          "official": true
-        },
-        {
-          "id": "tuna",
-          "name": "Tsinghua TUNA (China)",
-          "regions": [
-            "cn"
-          ],
-          "base_url": "https://mirrors.tuna.tsinghua.edu.cn/rpmfusion"
-        },
-        {
-          "id": "ustc",
-          "name": "USTC (China)",
-          "regions": [
-            "cn"
-          ],
-          "base_url": "https://mirrors.ustc.edu.cn/rpmfusion"
         }
       ]
     },
@@ -402,84 +135,21 @@
         {
           "id": "official",
           "name": "Flathub (Official, Fastly CDN)",
-          "regions": [
-            "global",
-            "na",
-            "sa",
-            "eu",
-            "apac",
-            "jp",
-            "kr",
-            "oc",
-            "af"
-          ],
+          "regions": ["global", "na", "sa", "eu", "apac", "jp", "kr", "oc", "af"],
           "base_url": "https://dl.flathub.org/repo",
           "official": true
         },
         {
           "id": "ustc",
           "name": "USTC (China)",
-          "regions": [
-            "cn"
-          ],
+          "regions": ["cn"],
           "base_url": "https://mirrors.ustc.edu.cn/flathub"
         },
         {
           "id": "sjtu",
           "name": "SJTUG (Shanghai Jiao Tong Univ., China)",
-          "regions": [
-            "cn"
-          ],
-          "base_url": "https://mirror.sjtu.edu.cn/flathub",
-          "official": false
-        }
-      ]
-    },
-    "bazzite-releases": {
-      "kind": "iso",
-      "probe_path": "bazzite-stable-amd64.iso-CHECKSUM",
-      "mirrors": [
-        {
-          "id": "official",
-          "name": "Bazzite Official (Cloudflare Global CDN)",
-          "regions": [
-            "global",
-            "na",
-            "sa",
-            "eu",
-            "apac",
-            "cn",
-            "jp",
-            "kr",
-            "oc",
-            "af"
-          ],
-          "base_url": "https://download.bazzite.gg",
-          "official": true
-        }
-      ]
-    },
-    "gfl-togo-images": {
-      "kind": "iso",
-      "probe_path": "SHA256SUMS",
-      "mirrors": [
-        {
-          "id": "official",
-          "name": "GoForLinux Reproducible To-Go Images (GitHub Releases CDN)",
-          "regions": [
-            "global",
-            "na",
-            "sa",
-            "eu",
-            "apac",
-            "cn",
-            "jp",
-            "kr",
-            "oc",
-            "af"
-          ],
-          "base_url": "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1",
-          "official": true
+          "regions": ["cn"],
+          "base_url": "https://mirror.sjtu.edu.cn/flathub"
         }
       ]
     }
@@ -489,22 +159,14 @@
       "id": "everyday",
       "name_i18n": {
         "en": "Everyday Essentials",
-        "zh-CN": "日常办公影音",
-        "ja-JP": "日常オフィス＆メディア",
-        "ko-KR": "일상 오피스 & 미디어"
+        "zh-CN": "日常办公影音"
       },
       "description_i18n": {
-        "en": "Browser, media player, office suite and a password manager.",
-        "zh-CN": "浏览器、播放器、办公套件与密码管理器。",
-        "ja-JP": "ブラウザ、動画プレーヤー、オフィススイート、パスワード管理。",
-        "ko-KR": "브라우저, 미디어 플레이어, 오피스 제품군 및 비밀번호 관리자."
+        "en": "Clean Firefox (no Snap), VLC, LibreOffice, and Bitwarden — 100% offline-ready.",
+        "zh-CN": "纯净无 Snap 版 Firefox、VLC、LibreOffice 与 Bitwarden——支持 100% 离线装配。"
       },
-      "regions": [
-        "*"
-      ],
-      "curated_ids": [
-        "chrome"
-      ],
+      "regions": ["*"],
+      "curated_ids": ["firefox"],
       "flatpak_ids": [
         "org.videolan.VLC",
         "org.libreoffice.LibreOffice",
@@ -515,25 +177,16 @@
       "id": "gaming",
       "name_i18n": {
         "en": "PC Gaming Ready",
-        "zh-CN": "PC 游戏开箱套装",
-        "ja-JP": "PCゲーミング即戦力パック",
-        "ko-KR": "PC 게이밍 올인원 팩"
+        "zh-CN": "PC 游戏开箱套装"
       },
       "description_i18n": {
-        "en": "Steam with Proton, Discord, Heroic (Epic/GOG), ProtonUp-Qt, GameMode, MangoHud and GPU drivers.",
-        "zh-CN": "Steam (Proton)、Discord、Heroic (Epic/GOG)、ProtonUp-Qt、GameMode、MangoHud 与显卡驱动。",
-        "ja-JP": "Steam (Proton)、Discord、Heroic、ProtonUp-Qt、GameMode、MangoHud、GPUドライバ。",
-        "ko-KR": "Steam (Proton), Discord, Heroic, ProtonUp-Qt, GameMode, MangoHud 및 GPU 드라이버."
+        "en": "Steam with Proton, Heroic (Epic/GOG), ProtonUp-Qt, GameMode, MangoHud, GPU drivers, plus online-guided Discord.",
+        "zh-CN": "Steam (Proton)、Heroic (Epic/GOG)、ProtonUp-Qt、GameMode、MangoHud、签名显卡驱动，以及联网引导安装的 Discord。"
       },
-      "regions": [
-        "*"
-      ],
+      "regions": ["*"],
       "enables_gaming_ready": true,
-      "curated_ids": [
-        "steam"
-      ],
+      "curated_ids": ["steam", "discord"],
       "flatpak_ids": [
-        "com.discordapp.Discord",
         "com.heroicgameslauncher.hgl",
         "net.davidotek.pupgui2"
       ]
@@ -542,22 +195,14 @@
       "id": "creator",
       "name_i18n": {
         "en": "Creator & Developer",
-        "zh-CN": "创作与开发",
-        "ja-JP": "開発＆クリエイター",
-        "ko-KR": "크리에이터 & 개발자"
+        "zh-CN": "创作与开发"
       },
       "description_i18n": {
-        "en": "VS Code, OBS Studio, GIMP, Blender and Obsidian.",
-        "zh-CN": "VS Code、OBS Studio、GIMP、Blender 与 Obsidian。",
-        "ja-JP": "VS Code、OBS Studio、GIMP、Blender、Obsidian。",
-        "ko-KR": "VS Code, OBS Studio, GIMP, Blender 및 Obsidian."
+        "en": "VS Code (official Microsoft GPG APT repo), OBS Studio, GIMP, Blender, and Obsidian.",
+        "zh-CN": "VS Code（微软官方 GPG APT 源）、OBS Studio、GIMP、Blender 与 Obsidian。"
       },
-      "regions": [
-        "*"
-      ],
-      "curated_ids": [
-        "vscode"
-      ],
+      "regions": ["*"],
+      "curated_ids": ["vscode"],
       "flatpak_ids": [
         "com.obsproject.Studio",
         "org.gimp.GIMP",
@@ -568,168 +213,117 @@
     {
       "id": "cn_daily",
       "name_i18n": {
-        "en": "China Daily Pack",
-        "zh-CN": "国内日常刚需",
-        "ja-JP": "中国語圏定番アプリ",
-        "ko-KR": "중국권 필수 앱 세트"
+        "en": "China Daily Pack (Online-Guided)",
+        "zh-CN": "国内日常刚需（联网官方引导）"
       },
       "description_i18n": {
-        "en": "WeChat, QQ and WPS Office.",
-        "zh-CN": "微信、QQ 与 WPS Office。",
-        "ja-JP": "WeChat、QQ、WPS Office。",
-        "ko-KR": "WeChat, QQ 및 WPS Office."
+        "en": "WeChat, QQ, and WPS Office — guided cleanly via official channels once online (zero unsigned direct installs).",
+        "zh-CN": "微信、QQ 与 WPS Office——首次联网后通过官方渠道一键引导安装（绝不绕过 GPG 验签）。"
       },
-      "regions": [
-        "cn"
-      ],
-      "curated_ids": [
-        "wechat"
-      ],
-      "flatpak_ids": [
-        "com.qq.QQ",
-        "com.wps.Office"
-      ]
+      "regions": ["cn"],
+      "curated_ids": ["wechat", "qq", "wps"],
+      "flatpak_ids": []
     }
   ],
   "curated_apps": [
     {
-      "id": "chrome",
-      "name": "Google Chrome",
+      "id": "firefox",
+      "name": "Mozilla Firefox (No-Snap)",
       "category": "browser",
-      "regions": [
-        "*"
-      ],
+      "offline_tier": "offline_flatpak",
+      "regions": ["*"],
       "description_i18n": {
-        "en": "Google's web browser (adds Google's official update repository).",
-        "zh-CN": "Google 官方浏览器（自动添加官方更新源）。",
-        "ja-JP": "Google公式ブラウザ（公式アップデートリポジトリを自動登録）。",
-        "ko-KR": "Google 공식 웹 브라우저 (공식 업데이트 저장소 자동 등록)."
+        "en": "Fast, privacy-first Mozilla Firefox via official Flathub build with H.264 hardware codecs (no Snap lag).",
+        "zh-CN": "官方 Flathub 纯净无 Snap 版 Firefox（含 H.264 硬件解码，秒开无卡顿）。"
       },
       "installers": {
         "ubuntu": {
-          "kind": "direct_deb",
-          "url": "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
-        },
-        "fedora": {
-          "kind": "direct_rpm",
-          "url": "https://dl.google.com/linux/direct/google-chrome-stable_current_x86_64.rpm"
+          "kind": "flatpak",
+          "app_id": "org.mozilla.firefox",
+          "needs_ffmpeg_full": true
         }
+      }
+    },
+    {
+      "id": "chrome",
+      "name": "Google Chrome",
+      "category": "browser",
+      "offline_tier": "offline_gpg_vendor_apt",
+      "regions": ["*"],
+      "description_i18n": {
+        "en": "Google Chrome via Google's official GPG-signed APT repository.",
+        "zh-CN": "通过 Google 官方 GPG 签名 APT 源安装的 Chrome 浏览器。"
       },
-      "immutable_installer": {
-        "kind": "flatpak",
-        "app_id": "com.google.Chrome"
+      "installers": {
+        "ubuntu": {
+          "kind": "apt_vendor_repo",
+          "repo_url": "https://dl.google.com/linux/chrome/deb",
+          "suite": "stable",
+          "component": "main",
+          "gpg_fingerprint": "EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796",
+          "gpg_key_url": "https://dl.google.com/linux/linux_signing_key.pub",
+          "packages": ["google-chrome-stable"]
+        }
+      }
+    },
+    {
+      "id": "edge",
+      "name": "Microsoft Edge",
+      "category": "browser",
+      "offline_tier": "offline_gpg_vendor_apt",
+      "regions": ["*"],
+      "description_i18n": {
+        "en": "Microsoft Edge via Microsoft's official GPG-signed APT repository.",
+        "zh-CN": "通过微软官方 GPG 签名 APT 源安装的 Edge 浏览器。"
+      },
+      "installers": {
+        "ubuntu": {
+          "kind": "apt_vendor_repo",
+          "repo_url": "https://packages.microsoft.com/repos/edge",
+          "suite": "stable",
+          "component": "main",
+          "gpg_fingerprint": "BC528686B50D79E339D3721CEB3E94ADBE1229CF",
+          "gpg_key_url": "https://packages.microsoft.com/keys/microsoft.asc",
+          "packages": ["microsoft-edge-stable"]
+        }
       }
     },
     {
       "id": "vscode",
       "name": "Visual Studio Code",
       "category": "developer",
-      "regions": [
-        "*"
-      ],
+      "offline_tier": "offline_gpg_vendor_apt",
+      "regions": ["*"],
       "description_i18n": {
-        "en": "Microsoft's code editor (official package).",
-        "zh-CN": "微软代码编辑器（官方安装包）。",
-        "ja-JP": "Microsoft公式コードエディタパッケージ。",
-        "ko-KR": "Microsoft 공식 코드 에디터 패키지."
+        "en": "Visual Studio Code via Microsoft's official GPG-signed APT repository.",
+        "zh-CN": "通过微软官方 GPG 签名 APT 源安装的 VS Code 编辑器。"
       },
       "installers": {
         "ubuntu": {
-          "kind": "direct_deb",
-          "url": "https://code.visualstudio.com/sha/download?build=stable&os=linux-deb-x64"
-        },
-        "fedora": {
-          "kind": "direct_rpm",
-          "url": "https://code.visualstudio.com/sha/download?build=stable&os=linux-rpm-x64"
+          "kind": "apt_vendor_repo",
+          "repo_url": "https://packages.microsoft.com/repos/code",
+          "suite": "stable",
+          "component": "main",
+          "gpg_fingerprint": "BC528686B50D79E339D3721CEB3E94ADBE1229CF",
+          "gpg_key_url": "https://packages.microsoft.com/keys/microsoft.asc",
+          "packages": ["code"]
         }
-      },
-      "immutable_installer": {
-        "kind": "flatpak",
-        "app_id": "com.visualstudio.code"
       }
     },
     {
       "id": "steam",
       "name": "Steam",
       "category": "gaming",
-      "regions": [
-        "*"
-      ],
+      "offline_tier": "offline_gpg_vendor_apt",
+      "regions": ["*"],
       "description_i18n": {
         "en": "Valve's PC gaming platform with Proton for Windows games.",
-        "zh-CN": "Valve 游戏平台，支持 Proton 运行 Windows 游戏。",
-        "ja-JP": "ProtonでWindowsゲームも動くValveのPCゲームプラットフォーム。",
-        "ko-KR": "Proton으로 Windows 게임을 실행할 수 있는 Valve PC 게임 플랫폼."
+        "zh-CN": "Valve 游戏平台，支持 Proton 运行 Windows 游戏。"
       },
       "installers": {
         "ubuntu": {
           "kind": "apt",
-          "packages": [
-            "steam-installer"
-          ]
-        },
-        "fedora": {
-          "kind": "dnf",
-          "packages": [
-            "steam"
-          ],
-          "needs_rpmfusion": true
-        }
-      },
-      "immutable_installer": {
-        "kind": "pre_baked",
-        "enables_gaming_ready": true
-      }
-    },
-    {
-      "id": "wechat",
-      "name": "WeChat",
-      "category": "communication",
-      "regions": [
-        "cn"
-      ],
-      "description_i18n": {
-        "en": "Tencent's official native Linux client.",
-        "zh-CN": "腾讯官方原生 Linux 客户端。",
-        "ja-JP": "Tencent公式ネイティブLinuxクライアント。",
-        "ko-KR": "Tencent 공식 네이티브 Linux 클라이언트."
-      },
-      "installers": {
-        "ubuntu": {
-          "kind": "direct_deb",
-          "url": "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.deb"
-        },
-        "fedora": {
-          "kind": "direct_rpm",
-          "url": "https://dldir1v6.qq.com/weixin/Universal/Linux/WeChatLinux_x86_64.rpm"
-        }
-      },
-      "immutable_installer": {
-        "kind": "flatpak",
-        "app_id": "com.tencent.WeChat"
-      }
-    },
-    {
-      "id": "firefox",
-      "name": "Mozilla Firefox (No-Snap)",
-      "category": "browser",
-      "regions": [
-        "*"
-      ],
-      "description_i18n": {
-        "en": "Fast, privacy-first Mozilla Firefox via pure Flathub/native build (no Snap startup lag).",
-        "zh-CN": "纯净无 Snap 版 Mozilla Firefox 浏览器（秒开无卡顿，支持硬件视频加速）。",
-        "ja-JP": "Snapなし高速起動のMozilla Firefoxブラウザ（ハードウェア動画再生対応）。",
-        "ko-KR": "Snap 없는 빠른 실행의 Mozilla Firefox 브라우저 (하드웨어 비디오 가속 지원)."
-      },
-      "installers": {
-        "ubuntu": {
-          "kind": "flatpak",
-          "app_id": "org.mozilla.firefox"
-        },
-        "fedora": {
-          "kind": "flatpak",
-          "app_id": "org.mozilla.firefox"
+          "packages": ["steam-installer"]
         }
       }
     },
@@ -737,21 +331,14 @@
       "id": "lutris",
       "name": "Lutris",
       "category": "gaming",
-      "regions": [
-        "*"
-      ],
+      "offline_tier": "offline_flatpak",
+      "regions": ["*"],
       "description_i18n": {
-        "en": "Open gaming platform for Battle.net, EA App, Ubisoft Connect, and classic Windows games.",
-        "zh-CN": "全能 Linux 游戏管理器：一键运行暴雪战网、EA、育碧与经典单机 Windows 游戏。",
-        "ja-JP": "Battle.net、EA、Ubisoft、Windows名作ゲームを統合管理するオープンゲーミングランチャー。",
-        "ko-KR": "Battle.net, EA, Ubisoft 및 클래식 Windows 게임을 통합 실행하는 오픈 게이밍 런처."
+        "en": "Open gaming platform for Battle.net, EA App, Ubisoft Connect, and Windows games.",
+        "zh-CN": "全能开源游戏管理器，统一管理多平台 Windows 游戏。"
       },
       "installers": {
         "ubuntu": {
-          "kind": "flatpak",
-          "app_id": "net.lutris.Lutris"
-        },
-        "fedora": {
           "kind": "flatpak",
           "app_id": "net.lutris.Lutris"
         }
@@ -761,23 +348,84 @@
       "id": "bottles",
       "name": "Bottles",
       "category": "gaming",
-      "regions": [
-        "*"
-      ],
+      "offline_tier": "offline_flatpak",
+      "regions": ["*"],
       "description_i18n": {
-        "en": "Clean sandboxed Wine/Proton environments for running Windows apps and game launchers.",
-        "zh-CN": "清爽现代的 Wine/Proton 容器管理器，轻松隔离运行各类 Windows 独立软件与游戏。",
-        "ja-JP": "Windowsアプリやゲームをクリーンな独立環境で動かせるモダンなWine/Proton管理ツール。",
-        "ko-KR": "Windows 앱과 게임을 깔끔하게 격리된 Wine/Proton 환경에서 실행하는 관리 도구."
+        "en": "Clean sandboxed Wine/Proton environments for running Windows apps and launchers.",
+        "zh-CN": "清爽现代的 Wine/Proton 容器管理器，隔离运行 Windows 独立软件。"
       },
       "installers": {
         "ubuntu": {
           "kind": "flatpak",
           "app_id": "com.usebottles.bottles"
-        },
-        "fedora": {
-          "kind": "flatpak",
-          "app_id": "com.usebottles.bottles"
+        }
+      }
+    },
+    {
+      "id": "discord",
+      "name": "Discord",
+      "category": "communication",
+      "offline_tier": "online_guided",
+      "regions": ["*"],
+      "description_i18n": {
+        "en": "Voice and chat for gamers (guided online install once connected).",
+        "zh-CN": "游戏语音与社区聊天（首次联网后通过官方渠道一键引导安装）。"
+      },
+      "installers": {
+        "ubuntu": {
+          "kind": "online_guided",
+          "official_url": "https://discord.com/download"
+        }
+      }
+    },
+    {
+      "id": "wechat",
+      "name": "WeChat",
+      "category": "communication",
+      "offline_tier": "online_guided",
+      "regions": ["cn"],
+      "description_i18n": {
+        "en": "Tencent's native Linux client (guided official install once online).",
+        "zh-CN": "腾讯原生 Linux 客户端（首次联网后通过官网安全引导安装）。"
+      },
+      "installers": {
+        "ubuntu": {
+          "kind": "online_guided",
+          "official_url": "https://linux.weixin.qq.com/"
+        }
+      }
+    },
+    {
+      "id": "qq",
+      "name": "QQ",
+      "category": "communication",
+      "offline_tier": "online_guided",
+      "regions": ["cn"],
+      "description_i18n": {
+        "en": "Tencent QQ for Linux (guided official install once online).",
+        "zh-CN": "腾讯 QQ Linux 版（首次联网后通过官网安全引导安装）。"
+      },
+      "installers": {
+        "ubuntu": {
+          "kind": "online_guided",
+          "official_url": "https://im.qq.com/linuxqq/"
+        }
+      }
+    },
+    {
+      "id": "wps",
+      "name": "WPS Office",
+      "category": "office",
+      "offline_tier": "online_guided",
+      "regions": ["cn"],
+      "description_i18n": {
+        "en": "WPS Office for Linux (guided official install once online).",
+        "zh-CN": "WPS Office Linux 版（首次联网后通过官网安全引导安装）。"
+      },
+      "installers": {
+        "ubuntu": {
+          "kind": "online_guided",
+          "official_url": "https://linux.wps.cn/"
         }
       }
     }

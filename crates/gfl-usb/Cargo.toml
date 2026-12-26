@@ -1,6 +1,6 @@
 [package]
 name = "gfl-usb"
-description = "Pure-Rust ISO extraction, UEFI GPT/FAT32 image building, USB volume writing and VM/Ventoy exporters."
+description = "Pure-Rust GPT 3-partition raw ISO UEFI USB builder, Raw ISO pass-through writer, VM seed exporter, and FAT32/exFAT USB restore."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,7 +17,6 @@ hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-zstd = "0.13"
 thiserror.workspace = true
 tracing.workspace = true
 

@@ -20,6 +20,8 @@ fn spec(len: usize, checksum_url: String) -> IsoSpec {
         size_bytes: len as u64,
         sha256: None,
         checksum_url,
+        checksum_sig_url: None,
+        gpg_fingerprint: None,
         relative_path: "releases/test.iso".into(),
     }
 }
@@ -33,7 +35,6 @@ fn fast_opts() -> DownloadOptions {
         stall_timeout: Duration::from_millis(400),
         min_speed_bps: 1,
         attempts_per_mirror: 1,
-        ..DownloadOptions::default()
     }
 }
 
@@ -314,7 +315,6 @@ async fn cancellation_aborts_promptly_and_preserves_partial_file_for_resume() {
         stall_timeout: Duration::from_secs(10),
         min_speed_bps: 1,
         attempts_per_mirror: 1,
-        ..DownloadOptions::default()
     };
     let started = std::time::Instant::now();
     let iso_spec = spec(data.len(), String::new());

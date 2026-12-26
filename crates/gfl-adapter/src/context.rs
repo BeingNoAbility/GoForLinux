@@ -1,12 +1,9 @@
-//! Distro-independent provisioning context: resolved mirrors and software, typed JSON plans
-//! (`0644 plan-meta.json` + `0600 plan-secrets.json`), and the static pure-Rust `gfl-agent` binary.
-
-use std::collections::BTreeMap;
+//! Provisioning context: resolved mirrors & software, typed JSON plans (`0644 plan-meta.json` +
+//! `0600 plan-secrets.json`), and the static pure-Rust `gfl-agent` binary.
 
 use gfl_schema::{
-    AppInstaller, DirectPackagePlan, DistroFamily, DistroSpec, OutputMode, ProxyMode,
-    RegionProfile, RemoteCatalog, ResolvedSoftware, SafetyMode, TargetPlanMeta, TargetPlanSecrets,
-    UserIntent, region_tags,
+    DistroFamily, DistroSpec, ProxyMode, RemoteCatalog, ResolvedSoftware, SafetyMode,
+    TargetPlanMeta, TargetPlanSecrets, UserIntent, region_tags,
 };
 
 use crate::AdapterError;
@@ -24,7 +21,6 @@ pub const GFL_AGENT_EMBEDDED: bool = matches!(env!("GFL_AGENT_EMBEDDED").as_byte
 pub const GFL_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfl-agent.bin"));
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
 pub const FLATHUB_REPO: &str = include_str!("../assets/flathub.flatpakrepo");
-pub const TOGO_EARLY_UNIT: &str = include_str!("../assets/gfl-togo-early.service");
 
 pub const DOCTOR_WRAPPER: &str = "#!/bin/sh\nexec /usr/local/bin/gfl-agent doctor \"$@\"\n";
 pub const NTFS_STEAM_WRAPPER: &str = "#!/bin/sh\nexec /usr/local/bin/gfl-agent ntfs-steam \"$@\"\n";
@@ -48,17 +44,9 @@ impl InstalledFile {
             mode,
         }
     }
-
-    pub fn dir(&self) -> &str {
-        self.path
-            .rsplit_once('/')
-            .map(|(d, _)| d)
-            .filter(|d| !d.is_empty())
-            .unwrap_or("/")
-    }
 }
 
-/// Everything an adapter needs, resolved once.
+/// Everything the Ubuntu adapter needs, resolved once.
 #[derive(Debug, Clone)]
 pub struct ProvisionContext {
     pub intent: UserIntent,
@@ -66,17 +54,10 @@ pub struct ProvisionContext {
     pub family: DistroFamily,
     pub region_tags: Vec<String>,
     pub pkg_mirrors: Vec<String>,
-    pub rpmfusion_mirrors: Vec<String>,
     pub flathub_mirrors: Vec<String>,
     pub software: ResolvedSoftware,
-    /// Host-side SHA-256 hashes computed when pre-downloading direct `.deb`/`.rpm` packages
-    /// into `GFLCACHE/direct/`, pinned into `plan-meta.json` (`direct_packages[].sha256`).
-    pub pinned_direct_shas: BTreeMap<String, String>,
 }
 
-/// Use the speed-tested chain if present, else the catalog's regional order; always make
-/// sure the pool's official endpoint is the final fallback. When `use_mirrors == false`,
-/// strictly return ONLY the official upstream endpoint (zero third-party mirrors).
 fn chain(
     catalog: &RemoteCatalog,
     distro: &DistroSpec,
@@ -141,10 +122,6 @@ impl ProvisionContext {
             &tags,
             use_mirrors,
         )?;
-        let rpmfusion_mirrors = match &distro.pools.rpmfusion {
-            Some(p) => chain(catalog, distro, p, &m.rpmfusion, &tags, use_mirrors)?,
-            None => Vec::new(),
-        };
         let software = catalog.resolve_software_for_distro(intent, distro)?;
         Ok(Self {
             intent: intent.clone(),
@@ -152,31 +129,13 @@ impl ProvisionContext {
             family: distro.family,
             region_tags: tags,
             pkg_mirrors,
-            rpmfusion_mirrors,
             flathub_mirrors,
             software,
-            pinned_direct_shas: BTreeMap::new(),
         })
-    }
-
-    pub fn with_pinned_direct_shas(mut self, pinned_direct_shas: BTreeMap<String, String>) -> Self {
-        self.pinned_direct_shas = pinned_direct_shas;
-        self
-    }
-
-    pub fn is_atomic(&self) -> bool {
-        self.distro.adapter == "fedora-atomic-v1"
     }
 
     pub fn gaming(&self) -> bool {
         self.software.gaming_ready || self.intent.experience.gaming_ready
-    }
-
-    pub fn ventoy_profile_slug(&self) -> String {
-        compute_ventoy_profile_slug(
-            &self.intent.identity.username,
-            &self.intent.identity.hostname,
-        )
     }
 
     pub fn recipe_share_url(&self) -> String {
@@ -191,62 +150,26 @@ impl ProvisionContext {
     pub fn build_plan_meta(&self) -> TargetPlanMeta {
         let i = &self.intent;
         let x = &i.experience;
-        let is_togo = i.output.mode == OutputMode::LinuxToGo;
 
-        let mut apt_packages = Vec::new();
-        let mut dnf_packages = Vec::new();
-        let mut needs_rpmfusion = false;
-        let mut direct_packages = Vec::new();
-        for app in &self.software.native {
-            match &app.installer {
-                AppInstaller::Apt { packages } => apt_packages.extend(packages.iter().cloned()),
-                AppInstaller::Dnf {
-                    packages,
-                    needs_rpmfusion: rf,
-                } => {
-                    dnf_packages.extend(packages.iter().cloned());
-                    needs_rpmfusion |= *rf;
-                }
-                AppInstaller::DirectDeb { url, sha256 } => {
-                    let resolved = sha256
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| self.pinned_direct_shas.get(&app.id).cloned())
-                        .filter(|s| !s.is_empty());
-                    direct_packages.push(DirectPackagePlan {
-                        id: app.id.clone(),
-                        ext: "deb".into(),
-                        url: url.clone(),
-                        sha256: resolved,
-                    });
-                }
-                AppInstaller::DirectRpm { url, sha256 } => {
-                    let resolved = sha256
-                        .clone()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| self.pinned_direct_shas.get(&app.id).cloned())
-                        .filter(|s| !s.is_empty());
-                    direct_packages.push(DirectPackagePlan {
-                        id: app.id.clone(),
-                        ext: "rpm".into(),
-                        url: url.clone(),
-                        sha256: resolved,
-                    });
-                }
-                AppInstaller::Flatpak { .. } => {}
-            }
-        }
+        let apt_packages = self.software.apt_packages.clone();
+        let vendor_apt_repos = self.software.vendor_apt_repos.clone();
+        let online_guided = self.software.online_guided.clone();
+
+        let default_browser_desktop = if vendor_apt_repos.iter().any(|r| r.id == "chrome") {
+            "google-chrome.desktop".to_string()
+        } else if vendor_apt_repos.iter().any(|r| r.id == "edge") {
+            "microsoft-edge.desktop".to_string()
+        } else {
+            "org.mozilla.firefox.desktop".to_string()
+        };
 
         TargetPlanMeta {
-            schema_version: 1,
+            schema_version: 2,
             gfl_version: env!("CARGO_PKG_VERSION").to_string(),
             distro_id: self.distro.id.clone(),
             family: self.family,
-            is_atomic: self.is_atomic(),
-            is_togo,
-            dualboot_safe: !is_togo && i.target.safety_mode == SafetyMode::InteractiveStorage,
+            dualboot_safe: i.target.safety_mode == SafetyMode::InteractiveStorage,
             ubuntu_codename: self.distro.codename.clone(),
-            fedora_version: self.distro.version.clone(),
             region: i.localization.region_profile,
             username: i.identity.username.clone(),
             display_name: i.identity.display_name.clone(),
@@ -261,33 +184,28 @@ impl ProvisionContext {
             auto_gpu_driver: x.auto_gpu_driver,
             gaming_ready: self.gaming(),
             windows_like_desktop: x.windows_like_desktop,
+            zero_snap_experience: x.zero_snap_experience,
+            default_browser_desktop,
             dev_toolchain: x.dev_toolchain,
             container_runtime: x.container_runtime,
-            dotfiles_repo: x.dotfiles_repo.clone(),
             recipe_share_url: self.recipe_share_url(),
             auto_login: i.identity.auto_login,
             enable_ssh_server: i.identity.enable_ssh_server,
             ssh_authorized_keys: i.identity.ssh_authorized_keys.clone(),
             use_mirrors: i.mirrors.use_mirrors,
-            dnf_override: i.mirrors.use_mirrors
-                && !matches!(i.localization.region_profile, RegionProfile::Global),
             pkg_mirrors: self.pkg_mirrors.clone(),
-            rpmfusion_mirrors: self.rpmfusion_mirrors.clone(),
             flathub_mirrors: self.flathub_mirrors.clone(),
             apt_packages,
-            dnf_packages,
-            needs_rpmfusion,
-            direct_packages,
+            vendor_apt_repos,
             flatpak_ids: self.software.flatpak_ids.clone(),
+            needs_ffmpeg_full: self.software.needs_ffmpeg_full,
+            online_guided,
+            target_disk_serial: i.target.target_disk_serial.clone(),
         }
     }
 
     /// Build the root-only `0600` `TargetPlanSecrets` JSON contract.
-    ///
-    /// Target proxies are emitted ONLY when `mode == Manual && apply_to_target == true` AND the
-    /// URL passes `gfl_schema::is_routable_target_proxy_url` (fail-closed against loopback /
-    /// link-local host proxies).
-    pub fn build_plan_secrets(&self, include_togo_password: bool) -> TargetPlanSecrets {
+    pub fn build_plan_secrets(&self) -> TargetPlanSecrets {
         let p = &self.intent.network.proxy;
         let propagate = p.mode == ProxyMode::Manual && p.apply_to_target;
         let proxy_http = if propagate {
@@ -315,14 +233,10 @@ impl ProvisionContext {
             String::new()
         };
         TargetPlanSecrets {
+            wifi: self.intent.network.wifi.clone(),
             proxy_http,
             proxy_https,
             no_proxy,
-            password_sha512: if include_togo_password {
-                Some(self.intent.identity.password_sha512.clone())
-            } else {
-                None
-            },
         }
     }
 
@@ -330,37 +244,15 @@ impl ProvisionContext {
         serde_json::to_string_pretty(&self.build_plan_meta()).unwrap_or_else(|_| "{}".into()) + "\n"
     }
 
-    pub fn render_plan_secrets_json(&self, include_togo_password: bool) -> String {
-        serde_json::to_string_pretty(&self.build_plan_secrets(include_togo_password))
-            .unwrap_or_else(|_| "{}".into())
+    pub fn render_plan_secrets_json(&self) -> String {
+        serde_json::to_string_pretty(&self.build_plan_secrets()).unwrap_or_else(|_| "{}".into())
             + "\n"
     }
 
-    /// Small text/JSON config files written into the target system (excluding the static
-    /// `gfl-agent` binary, which is delivered directly via staged payload / `updates.img` /
-    /// Ventoy `injection` archive to keep YAML/Kickstart templates small).
     pub fn installed_config_files(&self) -> Vec<InstalledFile> {
-        let (receipt_html_path, receipt_desktop_path, receipt_desktop_body) = if self.is_atomic() {
-            let html = "/usr/local/share/goforlinux/setup-receipt.html";
-            (
-                html,
-                "/usr/local/share/applications/goforlinux-receipt.desktop",
-                crate::receipt::render_setup_receipt_desktop_for_path(html),
-            )
-        } else {
-            (
-                "/usr/share/goforlinux/setup-receipt.html",
-                "/usr/share/applications/goforlinux-receipt.desktop",
-                crate::receipt::render_setup_receipt_desktop().to_string(),
-            )
-        };
         let mut files = vec![
             InstalledFile::new(PLAN_META_PATH, self.render_plan_meta_json(), 0o644),
-            InstalledFile::new(
-                PLAN_SECRETS_PATH,
-                self.render_plan_secrets_json(false),
-                0o600,
-            ),
+            InstalledFile::new(PLAN_SECRETS_PATH, self.render_plan_secrets_json(), 0o600),
             InstalledFile::new(
                 format!("{LIB_DIR}/gfl-firstboot.service"),
                 FIRSTBOOT_UNIT,
@@ -383,11 +275,15 @@ impl ProvisionContext {
                 0o755,
             ),
             InstalledFile::new(
-                receipt_html_path,
+                "/usr/share/goforlinux/setup-receipt.html",
                 crate::receipt::render_setup_receipt_html(self),
                 0o644,
             ),
-            InstalledFile::new(receipt_desktop_path, receipt_desktop_body, 0o644),
+            InstalledFile::new(
+                "/usr/share/applications/goforlinux-receipt.desktop",
+                crate::receipt::render_setup_receipt_desktop(),
+                0o644,
+            ),
         ];
         if let Some(w) = &self.intent.network.wifi {
             files.push(InstalledFile::new(
@@ -399,7 +295,6 @@ impl ProvisionContext {
         files
     }
 
-    /// Full set of files installed into the target system, including the static `gfl-agent` binary.
     pub fn installed_files(&self) -> Vec<InstalledFile> {
         let mut files = self.installed_config_files();
         files.push(InstalledFile::new(GFL_AGENT_PATH, GFL_AGENT_BIN, 0o755));
@@ -413,13 +308,6 @@ impl ProvisionContext {
     }
 
     pub fn medium_readme(&self) -> String {
-        let wifi_note = if self.intent.network.wifi.is_some() {
-            "\nSECURITY NOTE: this USB stick contains your Wi-Fi password (inside the install\n\
-             configuration) so the new system can connect automatically. Re-format the stick\n\
-             or delete the gfl/ folder after installation if you lend it to someone.\n"
-        } else {
-            ""
-        };
         format!(
             "GoForLinux boot medium\n======================\n\n\
              Distribution : {name} ({id})\n\
@@ -428,67 +316,13 @@ impl ProvisionContext {
              on your PC brand) and pick one of the GoForLinux entries:\n\n\
              * Safe Preconfigured Install - everything is automatic except choosing the disk.\n\
              * Try Live Desktop           - test Linux without changing anything on this PC.\n\
-             * Full Unattended Wipe       - only present if you enabled it; ERASES THE DISK.\n\
-             {wifi_note}\n\
+             * Full Unattended Wipe       - only present if you enabled it; ERASES THE DISK.\n\n\
              Post-install utilities on your new Linux system:\n\
              - gfl-doctor                 : one-command health check for drivers, dual-boot & apps\n\
-             - gfl-ntfs-steam-helper      : link Steam Proton prefixes safely for Windows NTFS drives\n\n\
-             Files in this folder:\n\
-             - seed/, seed-wipe/ or ks-*.cfg + updates-*.img : unattended installer configuration\n\
-             - intent.redacted.json                          : your choices, secrets removed\n",
+             - gfl-ntfs-steam-helper      : link Steam Proton prefixes safely for Windows NTFS drives\n",
             name = self.distro.name,
             id = self.distro.id,
             ver = env!("CARGO_PKG_VERSION"),
         )
-    }
-}
-
-/// Pure helper computing the deterministic Ventoy `[a-z0-9-]` profile slug for `(username, hostname)`.
-pub fn compute_ventoy_profile_slug(username: &str, hostname: &str) -> String {
-    fn clean_token(raw: &str) -> String {
-        let mut out = String::new();
-        let mut prev_dash = false;
-        for c in raw.chars() {
-            let lc = c.to_ascii_lowercase();
-            if lc.is_ascii_alphanumeric() {
-                out.push(lc);
-                prev_dash = false;
-            } else if !prev_dash && !out.is_empty() {
-                out.push('-');
-                prev_dash = true;
-            }
-        }
-        out.trim_matches('-').to_string()
-    }
-
-    let u = clean_token(username);
-    let h = clean_token(hostname);
-    let base_u = if u.is_empty() {
-        "profile".to_string()
-    } else {
-        u
-    };
-    let default_hosts = [
-        format!("{base_u}-pc"),
-        format!("{base_u}-linux"),
-        format!("{base_u}-linux-pc"),
-        base_u.clone(),
-    ];
-    let combined = if h.is_empty() || default_hosts.contains(&h) {
-        base_u
-    } else if let Some(rest) = h.strip_prefix(&format!("{base_u}-")) {
-        format!("{base_u}-{rest}")
-    } else {
-        format!("{base_u}-{h}")
-    };
-    let clipped = if combined.len() <= 36 {
-        combined
-    } else {
-        combined[..36].trim_end_matches('-').to_string()
-    };
-    if clipped.is_empty() {
-        "profile".to_string()
-    } else {
-        clipped
     }
 }

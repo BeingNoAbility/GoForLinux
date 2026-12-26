@@ -42,11 +42,8 @@ pub fn parse_recipe_arg(raw_arg: &str, cat: &RemoteCatalog) -> Result<GflRecipe,
     }
 }
 
-/// Parameters for initializing a fresh [`UserIntent`] from host defaults + optional recipe +
-/// explicit CLI overrides.
 pub struct InitIntentParams<'a> {
     pub recipe_arg: Option<&'a str>,
-    pub allow_recipe_dotfiles: bool,
     pub distro_override: Option<&'a str>,
     pub user: &'a str,
     pub display_name: Option<&'a str>,
@@ -56,18 +53,13 @@ pub struct InitIntentParams<'a> {
     pub enable_ssh_server: bool,
     pub dev_toolchain: bool,
     pub container_runtime: Option<ContainerRuntime>,
-    pub dotfiles_repo: Option<&'a str>,
     pub region: Option<RegionProfile>,
     pub locale: Option<&'a str>,
     pub timezone: Option<&'a str>,
     pub keyboard: Option<&'a str>,
     pub use_mirrors: bool,
-    pub github_mirror: Option<&'a str>,
 }
 
-/// Build a validated [`UserIntent`] applying ALL explicit overrides BEFORE running `validate()`
-/// once at the end (prevents premature validation failure on unusual host defaults that the user
-/// explicitly overrode via `--locale` / `--timezone` / `--keyboard`).
 pub fn build_initialized_intent(
     cat: &RemoteCatalog,
     params: InitIntentParams<'_>,
@@ -97,6 +89,7 @@ pub fn build_initialized_intent(
             distro_id: default_distro_id,
             safety_mode: SafetyMode::InteractiveStorage,
             include_live_entry: true,
+            target_disk_serial: None,
         },
         identity: IdentityConfig {
             display_name: params
@@ -140,7 +133,7 @@ pub fn build_initialized_intent(
 
     if let Some(raw_recipe) = params.recipe_arg {
         let parsed = parse_recipe_arg(raw_recipe, cat)?;
-        parsed.apply_to_intent_with_options(&mut intent, params.allow_recipe_dotfiles);
+        parsed.apply_to_intent(&mut intent);
     }
     if let Some(d) = params.distro_override {
         cat.distro(d)?;
@@ -155,13 +148,6 @@ pub fn build_initialized_intent(
     if let Some(ct) = params.container_runtime {
         intent.experience.container_runtime = ct;
     }
-    if let Some(df) = params
-        .dotfiles_repo
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        intent.experience.dotfiles_repo = Some(df.to_string());
-    }
     if let Some(loc) = params.locale.map(str::trim).filter(|s| !s.is_empty()) {
         intent.localization.locale = loc.to_string();
     }
@@ -172,17 +158,6 @@ pub fn build_initialized_intent(
         intent.localization.keyboard_layout = kb.to_string();
     }
     intent.mirrors.use_mirrors = params.use_mirrors;
-    if let Some(gm) = params
-        .github_mirror
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        intent.network.github_mirror = Some(if gm.contains("{url}") {
-            gm.to_string()
-        } else {
-            gm.trim_end_matches('/').to_string()
-        });
-    }
 
     if let Err(errs) = intent.validate() {
         return Err(EngineError::Validation(
@@ -194,7 +169,6 @@ pub fn build_initialized_intent(
     Ok(intent)
 }
 
-/// Safely join a forward-slash relative path under `root`, rejecting traversal or drive prefixes.
 pub fn safe_join_rel(root: &Path, rel: &str) -> Result<PathBuf, EngineError> {
     let bad = rel.is_empty()
         || rel.starts_with('/')
@@ -220,49 +194,13 @@ mod tests {
     use gfl_schema::MirrorSelection;
 
     #[test]
-    fn verify_offline_cache_manifest_rejects_tampered_direct_package() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(d.path().join("direct")).unwrap();
-        let pkg_path = d.path().join("direct/vscode.rpm");
-        std::fs::write(&pkg_path, b"ORIGINAL_RPM").unwrap();
-        let good_sha = gfl_download::sha256_file(&pkg_path).unwrap();
-        let mf = gfl_download::OfflineCacheManifest {
-            schema_version: 1,
-            distro_id: "fedora-kde-45".into(),
-            direct_packages: vec![gfl_download::StagedDirectPackage {
-                app_id: "vscode".into(),
-                filename: "vscode.rpm".into(),
-                sha256: good_sha,
-                size_bytes: 12,
-            }],
-            flatpak_apps: vec![],
-            ostree_refs: vec![],
-            online_only_apps: vec![],
-            total_bytes: 12,
-        };
-        std::fs::write(
-            d.path().join("gfl-cache-manifest.json"),
-            serde_json::to_vec(&mf).unwrap(),
-        )
-        .unwrap();
-
-        assert!(crate::offline::verify_offline_cache_manifest_hashes(d.path()).is_ok());
-
-        // Tamper 1 byte -> must fail closed!
-        std::fs::write(&pkg_path, b"TAMPERED_RPM").unwrap();
-        let err = crate::offline::verify_offline_cache_manifest_hashes(d.path()).unwrap_err();
-        assert!(err.to_string().contains("SHA-256 mismatch"));
-    }
-
-    #[test]
     fn init_intent_applies_overrides_before_validating() {
         let cat = bundled_catalog();
         let intent = build_initialized_intent(
             &cat,
             InitIntentParams {
                 recipe_arg: None,
-                allow_recipe_dotfiles: false,
-                distro_override: Some("fedora-kde-45"),
+                distro_override: Some("ubuntu-26.04-lts-desktop"),
                 user: "alex",
                 display_name: Some("Alex"),
                 hostname: Some("alex-box"),
@@ -271,17 +209,15 @@ mod tests {
                 enable_ssh_server: true,
                 dev_toolchain: true,
                 container_runtime: Some(ContainerRuntime::Docker),
-                dotfiles_repo: Some("https://github.com/alex/dotfiles.git"),
                 region: Some(RegionProfile::Cn),
                 locale: Some("zh_CN.UTF-8"),
                 timezone: Some("Asia/Shanghai"),
                 keyboard: Some("us"),
                 use_mirrors: true,
-                github_mirror: None,
             },
         )
         .unwrap();
-        assert_eq!(intent.target.distro_id, "fedora-kde-45");
+        assert_eq!(intent.target.distro_id, "ubuntu-26.04-lts-desktop");
         assert_eq!(intent.localization.locale, "zh_CN.UTF-8");
         assert_eq!(intent.localization.timezone, "Asia/Shanghai");
         assert_eq!(
@@ -289,38 +225,5 @@ mod tests {
             ContainerRuntime::Docker
         );
         assert_eq!(intent.mirrors, MirrorSelection::default());
-    }
-
-    #[test]
-    fn init_intent_decouples_region_from_locale_ime_and_cjk_fonts() {
-        let cat = bundled_catalog();
-        let intent = build_initialized_intent(
-            &cat,
-            InitIntentParams {
-                recipe_arg: None,
-                allow_recipe_dotfiles: false,
-                distro_override: Some("bazzite-kde"),
-                user: "alex",
-                display_name: None,
-                hostname: None,
-                plain_password: "correct-horse-battery",
-                ssh_authorized_keys: vec![],
-                enable_ssh_server: false,
-                dev_toolchain: false,
-                container_runtime: None,
-                dotfiles_repo: None,
-                region: Some(RegionProfile::Jp),
-                locale: Some("zh_CN.UTF-8"),
-                timezone: Some("Asia/Shanghai"),
-                keyboard: Some("us"),
-                use_mirrors: true,
-                github_mirror: None,
-            },
-        )
-        .unwrap();
-        assert_eq!(intent.localization.region_profile, RegionProfile::Jp);
-        assert_eq!(intent.localization.locale, "zh_CN.UTF-8");
-        assert_eq!(intent.experience.ime_preset, gfl_schema::ImePreset::Pinyin);
-        assert!(intent.experience.cjk_font_tuning);
     }
 }

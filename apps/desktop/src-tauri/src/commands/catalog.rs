@@ -1,19 +1,17 @@
 //! Catalog, recipe import/export, mirror speedtest, Flathub search, validation, and payload preview.
 
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use gfl_adapter::grub::render_grub_cfg;
-use gfl_adapter::{generate_payload, generate_togo_seed_files};
+use gfl_adapter::generate_payload;
+use gfl_adapter::grub::render_gpt3_grub_cfg;
 use gfl_catalog::flathub::{FlathubAppCard, FlathubClient};
 use gfl_engine::speedtest::{DistroSpeedtestBundle, run_distro_speedtest_bundle_with_options};
 use gfl_mirror::ProbeConfig;
 use gfl_schema::{
-    DistroSpec, GflRecipe, OutputMode, ProxyConfig, RegionProfile, RemoteCatalog, UserIntent,
-    ValidationError, hash_password_sha512,
+    GflRecipe, ProxyConfig, RegionProfile, RemoteCatalog, UserIntent, ValidationError,
+    hash_password_sha512,
 };
-use gfl_usb::{TOGO_ROOT_LABEL, TOGO_SEED_LABEL};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -387,15 +385,8 @@ pub async fn ack_startup_recipe(state: State<'_, AppState>) -> Result<(), String
 }
 
 #[tauri::command]
-pub async fn get_catalog(
-    github_mirror: Option<String>,
-    state: State<'_, AppState>,
-) -> Result<CatalogResponse, String> {
-    let clean_gm = github_mirror
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let snap = state.refresh_catalog_with_mirror(clean_gm).await;
+pub async fn get_catalog(state: State<'_, AppState>) -> Result<CatalogResponse, String> {
+    let snap = state.refresh_catalog().await;
     Ok(CatalogResponse {
         catalog: snap.catalog,
         source: snap.source.to_string(),
@@ -508,66 +499,20 @@ pub fn validate_intent(intent: UserIntent) -> Result<(), Vec<FieldValidationErro
     })
 }
 
-pub fn render_togo_preview(
-    intent: &UserIntent,
-    spec: &DistroSpec,
-    cat: &RemoteCatalog,
-) -> Result<PayloadPreview, String> {
-    let seed_files =
-        generate_togo_seed_files(intent, spec, cat, &BTreeMap::new()).map_err(|e| e.to_string())?;
-    let primary = seed_files
-        .iter()
-        .find(|f| f.path == "plan-meta.json" || f.path.ends_with("/plan-meta.json"))
-        .and_then(|f| f.as_str().map(|txt| (f.path.clone(), txt.to_string())))
-        .or_else(|| {
-            seed_files
-                .iter()
-                .find_map(|f| f.as_str().map(|txt| (f.path.clone(), txt.to_string())))
-        })
-        .unwrap_or_default();
-    let img_note = spec
-        .togo
-        .as_ref()
-        .map(|tg| format!("{} ({})", tg.filename, tg.root_fs))
-        .unwrap_or_else(|| "Custom local .raw.zst portable image".to_string());
-    let boot_preview = format!(
-        "# GoForLinux — Linux To Go Portable SSD Workstation ({})\n\
-         # System Image : {}\n\
-         # Partition 1  : ESP (FAT32) -> /EFI/BOOT/BOOTX64.EFI (UEFI removable boot path)\n\
-         # Partition 2  : {} -> Expanded across full USB SSD capacity + Backup GPT relocated to end of disk\n\
-         # Partition 3  : {} (32 MiB FAT32) -> First-boot plan-meta.json + gfl-agent seed imported by gfl-togo-early.service\n\
-         # Partition 4  : GFLCACHE (optional FAT32) -> Offline Flatpak & package repository\n",
-        spec.name, img_note, TOGO_ROOT_LABEL, TOGO_SEED_LABEL
-    );
-    Ok(PayloadPreview {
-        adapter_id: format!("linux-togo ({})", spec.adapter),
-        distro_id: spec.id.clone(),
-        volume_label: TOGO_SEED_LABEL.to_string(),
-        overlay_paths: seed_files.iter().map(|f| f.path.clone()).collect(),
-        grub_cfg_preview: boot_preview,
-        primary_manifest_path: primary.0,
-        primary_manifest_preview: primary.1,
-    })
-}
-
 #[tauri::command]
 pub async fn preview_payload(
     intent: UserIntent,
     state: State<'_, AppState>,
 ) -> Result<PayloadPreview, String> {
     let cat = state.catalog.read().await.catalog.clone();
-    if intent.output.mode == OutputMode::LinuxToGo {
-        let spec = cat
-            .distro(&intent.target.distro_id)
-            .map_err(|e| e.to_string())?;
-        return render_togo_preview(&intent, spec, &cat);
-    }
     let payload = generate_payload(&intent, &cat).map_err(|e| e.to_string())?;
-    let grub_cfg_preview = render_grub_cfg(&payload.boot_menu, None, None);
+    let grub_cfg_preview = render_gpt3_grub_cfg(&payload.boot_menu);
     let primary = payload
         .overlay_files
         .iter()
-        .find_map(|f| f.as_str().map(|txt| (f.path.clone(), txt.to_string())))
+        .find(|f| f.path == "user-data")
+        .or_else(|| payload.overlay_files.first())
+        .and_then(|f| f.as_str().map(|txt| (f.path.clone(), txt.to_string())))
         .unwrap_or_default();
     Ok(PayloadPreview {
         adapter_id: payload.adapter_id,
@@ -590,11 +535,11 @@ mod tests {
     use gfl_catalog::bundled_catalog;
     use gfl_schema::{
         ExperienceConfig, IdentityConfig, IsoSource, IsoSourceKind, LocalizationConfig,
-        OutputConfig, SafetyMode, SoftwareSelection, TargetConfig,
+        OutputConfig, OutputMode, SafetyMode, SoftwareSelection, TargetConfig,
     };
 
     #[test]
-    fn render_togo_preview_generates_plan_meta_and_gfl_agent_seed_files() {
+    fn preview_payload_generates_cidata_user_data_and_gpt3_grub_cfg() {
         let cat = bundled_catalog();
         let spec = cat.distro("ubuntu-26.04-lts-desktop").unwrap();
         let intent = UserIntent {
@@ -603,13 +548,14 @@ mod tests {
                 distro_id: spec.id.clone(),
                 safety_mode: SafetyMode::InteractiveStorage,
                 include_live_entry: true,
+                target_disk_serial: None,
             },
             identity: IdentityConfig {
                 display_name: "Alex".into(),
                 username: "alex".into(),
                 password_sha512: hash_password_sha512("secret123").unwrap(),
-                hostname: "alex-togo".into(),
-                auto_login: true,
+                hostname: "alex-pc".into(),
+                auto_login: false,
                 ssh_authorized_keys: Vec::new(),
                 enable_ssh_server: false,
             },
@@ -625,7 +571,7 @@ mod tests {
             experience: ExperienceConfig::default(),
             software: SoftwareSelection::default(),
             output: OutputConfig {
-                mode: OutputMode::LinuxToGo,
+                mode: OutputMode::UsbUefi,
                 iso_source: IsoSource {
                     kind: IsoSourceKind::Download,
                     local_path: None,
@@ -634,25 +580,11 @@ mod tests {
                 bundle_offline_packages: false,
             },
         };
-        let preview = render_togo_preview(&intent, spec, &cat).unwrap();
-        assert_eq!(preview.volume_label, "GFLSEED");
-        assert_eq!(preview.primary_manifest_path, "gfl/togo/plan-meta.json");
-        assert!(
-            preview
-                .overlay_paths
-                .contains(&"gfl/togo/plan-meta.json".to_string())
-        );
-        assert!(
-            preview
-                .overlay_paths
-                .contains(&"gfl/togo/gfl-agent".to_string())
-        );
-        assert!(preview.grub_cfg_preview.contains("BOOTX64.EFI"));
-        assert!(
-            preview
-                .primary_manifest_preview
-                .contains("\"is_togo\": true")
-        );
+        let payload = generate_payload(&intent, &cat).unwrap();
+        let grub_cfg = render_gpt3_grub_cfg(&payload.boot_menu);
+        assert_eq!(payload.volume_label, "CIDATA");
+        assert!(payload.overlay_files.iter().any(|f| f.path == "user-data"));
+        assert!(grub_cfg.contains("search --no-floppy --set=isoroot --file /.disk/info"));
     }
 
     #[test]

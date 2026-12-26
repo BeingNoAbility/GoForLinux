@@ -1,11 +1,6 @@
 //! # gfl-engine
 //!
 //! Shared headless orchestration engine used by both `gfl-cli` and the Tauri desktop backend.
-//!
-//! Sits cleanly on top of the lower-level domain crates (`gfl-schema`, `gfl-http`, `gfl-catalog`,
-//! `gfl-mirror`, `gfl-download`, `gfl-adapter`, `gfl-usb`, `gfl-platform`) so neither frontend
-//! duplicates download, offline-cache, USB/To-Go flashing, pure-Rust restore, Ventoy, or catalog
-//! verification logic.
 
 pub mod catalog;
 pub mod download;
@@ -13,15 +8,10 @@ pub mod offline;
 pub mod recipe;
 pub mod speedtest;
 pub mod usb;
-pub mod ventoy;
 
 use std::path::PathBuf;
 
 use thiserror::Error;
-
-/// Maximum single FAT32 partition size (`32_000 MiB`) used in [`gfl_usb::UsbLayout::SingleFat32`]
-/// so Windows File Explorer and UEFI firmware both mount the volume reliably.
-pub const MAX_WIN_FAT32_PART_BYTES: u64 = 32_000 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum EngineError {

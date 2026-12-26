@@ -14,18 +14,7 @@ use crate::sys::{unescape_proc_mount_path, write_file_mode};
 
 const MIN_TARGET_SECTORS: u64 = 16_777_216; // 8 GiB in 512B sectors
 
-const PROTECTED_LABELS: &[&str] = &[
-    "GOFORLINUX",
-    "GFLBOOT",
-    "GFLCACHE",
-    "GFLSEED",
-    "GFLROOT",
-    "GFLTOGOEFI",
-    "CIDATA",
-    "OEMDRV",
-    "VENTOY",
-    "VTOYEFI",
-];
+const PROTECTED_LABELS: &[&str] = &["GOFORLINUX", "GFL_VAULT", "GFLBOOT", "GFLCACHE", "CIDATA"];
 
 const PROTECTED_MOUNT_PREFIXES: &[&str] = &[
     "/cdrom",
@@ -53,6 +42,7 @@ pub struct StorageGuardConfig {
     pub proc_swaps: PathBuf,
     pub by_label_dir: PathBuf,
     pub log_file: PathBuf,
+    pub expected_serial: Option<String>,
 }
 
 impl Default for StorageGuardConfig {
@@ -64,6 +54,7 @@ impl Default for StorageGuardConfig {
             proc_swaps: PathBuf::from("/proc/swaps"),
             by_label_dir: PathBuf::from("/dev/disk/by-label"),
             log_file: PathBuf::from("/var/log/goforlinux-storage-guard.log"),
+            expected_serial: None,
         }
     }
 }
@@ -560,11 +551,39 @@ pub fn apply_ubuntu_autoinstall(
 
     let selected = if disks.len() == 1 {
         let disk_path = format!("/dev/{}", disks[0]);
-        log_line(
-            cfg,
-            &format!("selected single internal disk {disk_path} for unattended wipe"),
-        );
-        Some(disk_path)
+        if let Some(ref exp_serial) = cfg.expected_serial
+            && !exp_serial.trim().is_empty()
+        {
+            let serial_path = cfg.sys_block_dir.join(&disks[0]).join("device/serial");
+            let actual = fs::read_to_string(&serial_path)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !actual.eq_ignore_ascii_case(exp_serial.trim()) {
+                log_line(
+                    cfg,
+                    &format!(
+                        "falling back to interactive storage: {disk_path} serial `{actual}` != expected `{}`",
+                        exp_serial.trim()
+                    ),
+                );
+                None
+            } else {
+                log_line(
+                    cfg,
+                    &format!(
+                        "selected single internal disk {disk_path} (serial matched) for unattended wipe"
+                    ),
+                );
+                Some(disk_path)
+            }
+        } else {
+            log_line(
+                cfg,
+                &format!("selected single internal disk {disk_path} for unattended wipe"),
+            );
+            Some(disk_path)
+        }
     } else {
         log_line(
             cfg,
@@ -578,49 +597,6 @@ pub fn apply_ubuntu_autoinstall(
 
     let out = rewrite_ubuntu_autoinstall_yaml(&raw, selected.as_deref())?;
     write_file_mode(autoinstall_path, out.as_bytes(), 0o600)?;
-    Ok(selected)
-}
-
-/// Apply the single-disk storage guard to Fedora / Bazzite Anaconda Kickstart (`/tmp/gfl-storage.ks`).
-pub fn apply_fedora_kickstart(
-    cfg: &StorageGuardConfig,
-    out_ks: &Path,
-) -> io::Result<Option<String>> {
-    let disks = discover_qualifying_internal_disks(cfg);
-    let (content, selected) = if disks.len() == 1 {
-        let d = &disks[0];
-        log_line(
-            cfg,
-            &format!("selected single internal disk /dev/{d} for unattended wipe"),
-        );
-        (
-            format!(
-                "zerombr\nignoredisk --only-use={d}\nclearpart --drives={d} --all --initlabel --disklabel=gpt\nautopart --type=btrfs\n"
-            ),
-            Some(format!("/dev/{d}")),
-        )
-    } else {
-        let list = if disks.is_empty() {
-            "none".to_string()
-        } else {
-            disks.join(", ")
-        };
-        log_line(
-            cfg,
-            &format!(
-                "falling back to interactive Installation Destination spoke: found {} qualifying internal disk(s) ({list})",
-                disks.len()
-            ),
-        );
-        (
-            format!(
-                "# Fallback to interactive storage selection: found {} internal disk(s) ({list})\n",
-                disks.len()
-            ),
-            None,
-        )
-    };
-    write_file_mode(out_ks, content.as_bytes(), 0o644)?;
     Ok(selected)
 }
 
@@ -659,6 +635,7 @@ mod tests {
             proc_swaps: tmp.path().join("swaps"),
             by_label_dir: by_label,
             log_file: tmp.path().join("guard.log"),
+            expected_serial: None,
         };
         fs::write(&cfg.proc_mounts, "").unwrap();
         fs::write(&cfg.proc_swaps, "Filename\tType\n").unwrap();
@@ -687,11 +664,11 @@ mod tests {
 
         // Case 3: 2 internal disks -> MUST fall back to interactive storage!
         mk_disk(&sys_block, "sdb", 1_000_000_000, 0, false);
-        let ks_out = tmp.path().join("gfl-storage.ks");
-        let res3 = apply_fedora_kickstart(&cfg, &ks_out).unwrap();
+        let res3 = apply_ubuntu_autoinstall(&cfg, &ai_path).unwrap();
         assert_eq!(res3, None);
-        let ks_txt = fs::read_to_string(&ks_out).unwrap();
-        assert!(!ks_txt.contains("clearpart"));
+        let txt3 = fs::read_to_string(&ai_path).unwrap();
+        assert!(txt3.contains("interactive-sections:"));
+        assert!(!txt3.contains("name: direct"));
 
         // Case 4: External Thunderbolt/USB4 NVMe with PCI ancestor `untrusted == 1` MUST be excluded!
         let pci_untrusted = tmp.path().join("devices/pci0000:00/0000:00:07.0");
@@ -789,6 +766,7 @@ mod tests {
             proc_swaps: tmp2.path().join("swaps"),
             by_label_dir: bl2,
             log_file: tmp2.path().join("guard2.log"),
+            expected_serial: None,
         };
         fs::write(&cfg2.proc_swaps, "Filename\tType\n").unwrap();
 

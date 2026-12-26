@@ -6,7 +6,7 @@ use gfl_catalog::flathub::FlathubClient;
 use gfl_download::{DownloadEvent, OfflineCacheEvent, prefetch_offline_bundle};
 use gfl_engine::default_cache_root;
 use gfl_engine::download::{
-    CatalogDownloadRequest, download_distro_iso, download_togo_image, verify_local_iso_detailed,
+    CatalogDownloadRequest, download_distro_iso, verify_local_iso_detailed,
 };
 use gfl_engine::offline::{OfflineCacheRequest, ResolvedOfflineCache, resolve_offline_cache};
 use gfl_engine::speedtest::run_distro_speedtest_with_options;
@@ -97,8 +97,7 @@ pub async fn resolve_cli_offline_cache(
     .await?;
     if let Some(ref mf) = resolved.manifest {
         eprintln!(
-            "OK prefetched GFLCACHE offline bundle ({} direct pkg(s), {} OSTree ref(s), {:.1} MiB)",
-            mf.direct_packages.len(),
+            "OK prefetched GFL_VAULT offline bundle ({} OSTree ref(s), {:.1} MiB)",
             mf.ostree_refs.len(),
             mf.total_bytes as f64 / (1024.0 * 1024.0)
         );
@@ -206,8 +205,7 @@ pub async fn cmd_prefetch_packages(
     })
     .await?;
     println!(
-        "Prefetched offline GFLCACHE ({} direct packages, {} OSTree refs, {:.1} MiB) -> {}",
-        manifest.direct_packages.len(),
+        "Prefetched offline GFL_VAULT ({} OSTree refs, {:.1} MiB) -> {}",
         manifest.ostree_refs.len(),
         manifest.total_bytes as f64 / (1024.0 * 1024.0),
         out.display()
@@ -222,7 +220,6 @@ pub async fn cmd_download_iso(
     region: RegionProfile,
     timezone: String,
     use_mirrors: bool,
-    github_mirror: Option<&str>,
 ) -> Result<(), CliError> {
     let client = build_client();
     let (path, _sha) = download_distro_iso(
@@ -235,7 +232,6 @@ pub async fn cmd_download_iso(
             timezone: &timezone,
             preferred_mirrors: &[],
             use_mirrors,
-            github_mirror,
             cancel: None,
         },
         make_cli_download_logger(),
@@ -245,45 +241,11 @@ pub async fn cmd_download_iso(
     Ok(())
 }
 
-pub async fn cmd_download_togo(
-    cat: &RemoteCatalog,
-    distro: String,
-    out: PathBuf,
-    region: RegionProfile,
-    timezone: String,
-    use_mirrors: bool,
-    github_mirror: Option<&str>,
-) -> Result<(), CliError> {
-    let client = build_client();
-    let (path, sha) = download_togo_image(
-        &client,
-        &CatalogDownloadRequest {
-            cat,
-            distro_id: &distro,
-            out: &out,
-            region,
-            timezone: &timezone,
-            preferred_mirrors: &[],
-            use_mirrors,
-            github_mirror,
-            cancel: None,
-        },
-        make_cli_download_logger(),
-    )
-    .await?;
-    println!(
-        "Saved verified Linux To Go golden image (sha256={sha}) -> {}",
-        path.display()
-    );
-    Ok(())
-}
-
 pub async fn cmd_verify_iso(
     cat: &RemoteCatalog,
     iso: PathBuf,
     distro: Option<String>,
     sha256: Option<String>,
-    github_mirror: Option<&str>,
     json: bool,
 ) -> Result<(), CliError> {
     let client = build_client();
@@ -294,7 +256,6 @@ pub async fn cmd_verify_iso(
         distro.as_deref(),
         sha256.as_deref(),
         json,
-        github_mirror,
     )
     .await?;
     if json {

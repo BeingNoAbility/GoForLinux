@@ -10,13 +10,12 @@ export type ImePreset = "none" | "pinyin" | "mozc" | "hangul";
 export type ContainerRuntime = "none" | "podman_rootless" | "docker";
 export type OutputMode =
   | "usb_uefi"
-  | "linux_to_go"
+  | "raw_iso_pass_through"
   | "virtual_usb_image"
-  | "vm_seed"
-  | "ventoy_bundle";
+  | "vm_seed";
 export type IsoSourceKind = "download" | "local";
-export type DistroFamily = "ubuntu" | "fedora";
-export type UsbLayout = "single_fat32" | "dual_esp_iso9660";
+export type DistroFamily = "ubuntu";
+export type UsbLayout = "gpt3_partition" | "raw_iso_pass_through";
 
 export type FirmwareMode = "uefi" | "legacy_bios" | "unknown";
 export type GpuVendor = "nvidia" | "amd" | "intel" | "other";
@@ -96,63 +95,11 @@ export interface IsoCacheStatus {
   entries: CachedIsoEntry[];
 }
 
-export interface VentoyTargetCandidate {
-  root_path: string;
-  volume_label: string;
-  free_bytes: number;
-  total_bytes: number;
-  matching_isos: string[];
-  existing_templates?: string[];
-}
-
-export interface VentoyInstalledRecipe {
-  image: string;
-  template_path: string;
-  distro_id: string | null;
-  safety_mode: string | null;
-  profile_label: string;
-  iso_exists_on_drive: boolean;
-}
-
-export interface OfflineCacheDirectEntry {
-  filename: string;
-  size_bytes: number;
-}
-
 export interface OfflineCacheStatus {
   cache_dir: string;
   total_bytes: number;
-  direct_packages: OfflineCacheDirectEntry[];
   ostree_objects_count: number;
   ostree_bytes: number;
-}
-
-export interface BenchmarkUsbRequest {
-  disk_id: string;
-  allow_fixed_usb: boolean;
-  expected_disk_size?: number | null;
-  expected_disk_serial?: string | null;
-}
-
-export type BenchmarkMethod =
-  | "temp_file_direct_io"
-  | "temp_file_buffered"
-  | "hardware_bus_probe"
-  | "post_wipe_raw_device";
-
-export interface UsbSpeedBenchmarkReport {
-  disk_id: string;
-  size_bytes: number;
-  random_4k_write_mbps: number;
-  iops_4k: number;
-  samples_written: number;
-  elapsed_ms: number;
-  method?: BenchmarkMethod;
-  is_usb_ssd_candidate: boolean;
-  passes_capacity_gate: boolean;
-  passes_speed_gate: boolean;
-  qualified_for_linux_to_go: boolean;
-  rejection_reason: string | null;
 }
 
 export interface RestoreUsbRequest {
@@ -181,6 +128,7 @@ export interface TargetConfig {
   distro_id: string;
   safety_mode: SafetyMode;
   include_live_entry: boolean;
+  target_disk_serial?: string | null;
 }
 
 export interface IdentityConfig {
@@ -220,13 +168,11 @@ export interface ProxyConfig {
 export interface NetworkConfig {
   wifi: WifiConfig | null;
   proxy: ProxyConfig;
-  github_mirror?: string | null;
 }
 
 export interface MirrorSelection {
   iso: string[];
   pkg: string[];
-  rpmfusion: string[];
   flathub: string[];
   use_mirrors?: boolean;
 }
@@ -238,9 +184,9 @@ export interface ExperienceConfig {
   multimedia_codecs: boolean;
   gaming_ready: boolean;
   windows_like_desktop: boolean;
+  zero_snap_experience: boolean;
   dev_toolchain?: boolean;
   container_runtime?: ContainerRuntime;
-  dotfiles_repo?: string | null;
 }
 
 export interface SoftwareSelection {
@@ -281,21 +227,9 @@ export interface IsoSpec {
   relative_path: string;
 }
 
-export interface ToGoImageSpec {
-  filename: string;
-  compressed_bytes: number;
-  uncompressed_bytes: number;
-  sha256?: string | null;
-  checksum_url: string;
-  relative_path: string;
-  pool: string;
-  root_fs: string;
-}
-
 export interface DistroPools {
   iso: string;
   pkg: string;
-  rpmfusion?: string | null;
   flathub: string;
 }
 
@@ -310,7 +244,6 @@ export interface DistroSpec {
   scene_badge_i18n: Record<string, string>;
   summary_i18n: Record<string, string>;
   iso: IsoSpec;
-  togo?: ToGoImageSpec | null;
   pools: DistroPools;
 }
 
@@ -323,7 +256,7 @@ export interface MirrorEntry {
 }
 
 export interface MirrorPool {
-  kind: "iso" | "apt" | "dnf" | "rpmfusion" | "flathub";
+  kind: "iso" | "apt" | "flathub";
   probe_path: string;
   mirrors: MirrorEntry[];
 }
@@ -340,20 +273,26 @@ export interface CuratedPreset {
 
 export type CuratedInstaller =
   | { kind: "apt"; packages: string[] }
-  | { kind: "dnf"; packages: string[]; needs_rpmfusion?: boolean }
-  | { kind: "direct_deb"; url: string; sha256?: string | null }
-  | { kind: "direct_rpm"; url: string; sha256?: string | null }
-  | { kind: "flatpak"; app_id: string }
-  | { kind: "pre_baked"; enables_gaming_ready?: boolean };
+  | {
+      kind: "apt_vendor_repo";
+      repo_url: string;
+      suite: string;
+      component: string;
+      gpg_key_url: string;
+      gpg_fingerprint: string;
+      packages: string[];
+    }
+  | { kind: "flatpak"; app_id: string; needs_ffmpeg_full?: boolean }
+  | { kind: "online_guided"; url: string; note_i18n?: Record<string, string> };
 
 export interface CuratedApp {
   id: string;
   name: string;
   category: string;
+  offline_tier?: "offline_flatpak" | "offline_gpg_vendor_apt" | "online_guided";
   regions: string[];
   description_i18n: Record<string, string>;
   installers: Partial<Record<DistroFamily, CuratedInstaller>>;
-  immutable_installer?: CuratedInstaller | null;
 }
 
 export interface RemoteCatalog {
@@ -435,7 +374,6 @@ export interface SpeedtestBundle {
   iso: MirrorSpeedReport;
   pkg: MirrorSpeedReport;
   flathub: MirrorSpeedReport;
-  rpmfusion: MirrorSpeedReport | null;
 }
 
 export interface FlathubAppCard {
@@ -471,29 +409,12 @@ export interface IsoInspectResult {
   file_count: number;
   total_file_bytes: number;
   has_uefi_x64_loader: boolean;
-  oversized_files: string[];
   usb_layout?: UsbLayout | null;
   layout_valid: boolean;
   layout_error: string | null;
   sha256: string | null;
   expected_sha256: string | null;
   checksum_matched: boolean | null;
-}
-
-export interface ToGoInspectResult {
-  path: string;
-  display_name: string;
-  is_multipart: boolean;
-  part_count: number;
-  total_bytes: number;
-  is_zstd: boolean;
-  base_partition_count: number;
-  layout_valid: boolean;
-  layout_error: string | null;
-  sha256: string | null;
-  expected_sha256: string | null;
-  checksum_matched: boolean | null;
-  checksum_error: string | null;
 }
 
 export interface BuildRequest {
@@ -503,10 +424,6 @@ export interface BuildRequest {
   expected_disk_size?: number | null;
   expected_disk_serial?: string | null;
   skip_local_checksum: boolean;
-  ventoy_image_path?: string | null;
-  copy_iso_to_ventoy?: boolean;
-  replace_ventoy_templates?: boolean;
-  allow_slow_togo_override?: boolean;
 }
 
 export interface BuildResult {

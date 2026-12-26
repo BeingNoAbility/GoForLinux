@@ -1,6 +1,5 @@
 //! Shared application state for the GoForLinux Tauri v2 backend.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -9,7 +8,6 @@ use gfl_catalog::{
     CatalogSource, CatalogStore, DEFAULT_CATALOG_URL, TRUSTED_CATALOG_PUBKEYS, bundled_catalog,
 };
 use gfl_mirror::build_client;
-use gfl_platform::UsbSpeedBenchmarkReport;
 use gfl_schema::{GflRecipe, RemoteCatalog};
 use tokio::sync::{Mutex, RwLock};
 
@@ -30,40 +28,16 @@ impl CatalogSnapshot {
     }
 }
 
-/// Composite cache key for `Linux To Go` 4K random-write qualification results so swapping two
-/// USB drives of identical capacity (or different hardware serials) NEVER reuses a stale report.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct BenchmarkCacheKey {
-    pub disk_id: String,
-    pub size_bytes: u64,
-    pub serial: Option<String>,
-}
-
-impl BenchmarkCacheKey {
-    pub fn new(disk_id: impl Into<String>, size_bytes: u64, serial: Option<&str>) -> Self {
-        Self {
-            disk_id: disk_id.into(),
-            size_bytes,
-            serial: serial
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        }
-    }
-}
-
 pub struct AppState {
     pub client: reqwest::Client,
     pub cache_dir: PathBuf,
     pub iso_cache_dir: PathBuf,
     pub offline_cache_dir: PathBuf,
     pub catalog: Arc<RwLock<CatalogSnapshot>>,
-    /// Serializes `execute_build`, `benchmark_usb_disk`, `restore_usb_disk`, `clear_offline_cache`,
-    /// and `delete_cached_iso` runs so concurrent IPC requests cannot race on `.part` downloads or
+    /// Serializes `execute_build`, `restore_usb_disk`, `clear_offline_cache`, and
+    /// `delete_cached_iso` runs so concurrent IPC requests cannot race on `.part` downloads or
     /// physical USB drive formatting/flashing.
     pub build_lock: Arc<Mutex<()>>,
-    /// Verified `Linux To Go` 4K random-write qualification results keyed by `(disk_id, size_bytes, serial)`.
-    pub togo_benchmarks: Mutex<HashMap<BenchmarkCacheKey, UsbSpeedBenchmarkReport>>,
     /// Atomic cancellation flag toggled by `cancel_build` to abort active downloads or flashing.
     pub cancel_flag: Arc<AtomicBool>,
     pub startup_recipe_consumed: AtomicBool,
@@ -123,7 +97,6 @@ impl AppState {
             offline_cache_dir,
             catalog: Arc::new(RwLock::new(CatalogSnapshot::bundled())),
             build_lock: Arc::new(Mutex::new(())),
-            togo_benchmarks: Mutex::new(HashMap::new()),
             cancel_flag: Arc::new(AtomicBool::new(false)),
             startup_recipe_consumed: AtomicBool::new(false),
             pending_deep_link_recipe: Mutex::new(None),
@@ -133,22 +106,11 @@ impl AppState {
     }
 
     pub async fn refresh_catalog(&self) -> CatalogSnapshot {
-        self.refresh_catalog_with_mirror(None).await
-    }
-
-    pub async fn refresh_catalog_with_mirror(
-        &self,
-        github_mirror: Option<&str>,
-    ) -> CatalogSnapshot {
         if self.trusted_public_keys.is_empty() {
             return self.catalog.read().await.clone();
         }
         let loaded = CatalogStore::with_keys(&self.cache_dir, self.trusted_public_keys.clone())
-            .load_with_mirror(
-                &self.client,
-                self.remote_catalog_url.as_deref(),
-                github_mirror,
-            )
+            .load(&self.client, self.remote_catalog_url.as_deref())
             .await;
         let source = match loaded.source {
             CatalogSource::Remote => "remote",
@@ -284,15 +246,6 @@ mod tests {
         assert!(state.remote_catalog_url.is_some());
         assert!(!state.trusted_public_keys.is_empty());
         assert!(state.offline_cache_dir.ends_with("offline-packages"));
-    }
-
-    #[test]
-    fn benchmark_cache_key_differentiates_serial_numbers_of_same_size_drives() {
-        let k1 = BenchmarkCacheKey::new("PhysicalDrive2", 64_000_000_000, Some("SSD-A"));
-        let k2 = BenchmarkCacheKey::new("PhysicalDrive2", 64_000_000_000, Some("SSD-B"));
-        assert_ne!(k1, k2);
-        let k1_trimmed = BenchmarkCacheKey::new("PhysicalDrive2", 64_000_000_000, Some("  SSD-A "));
-        assert_eq!(k1, k1_trimmed);
     }
 
     #[test]

@@ -1,29 +1,21 @@
 //! Thin streaming Tauri IPC build pipeline (`execute_build`, `cancel_build`) delegating core
-//! download, offline staging, disk verification, Ventoy export, and virtual image creation to
-//! `gfl-engine`, plus privileged OS elevation bridging via `elevate`.
+//! download, offline staging, disk verification, and virtual image creation to `gfl-engine`,
+//! plus privileged OS elevation bridging via `elevate`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gfl_adapter::{
-    generate_payload, generate_payload_with_pinned_hashes, generate_togo_seed_files,
-};
+use gfl_adapter::generate_payload;
 use gfl_download::{DownloadEvent, OfflineCacheEvent};
-use gfl_engine::download::{
-    MediaAcquireEvent, MediaAcquireRequest, acquire_verified_iso_stream,
-    acquire_verified_togo_image_stream,
-};
+use gfl_engine::EngineError;
+use gfl_engine::download::{MediaAcquireEvent, MediaAcquireRequest, acquire_verified_iso_stream};
 use gfl_engine::offline::{OfflineCacheRequest, resolve_offline_cache};
-use gfl_engine::usb::{
-    build_virtual_usb_image_cancellable, copy_file_cancellable, resolve_and_verify_target_disk,
-};
-use gfl_engine::ventoy::export_ventoy_bundle_full;
-use gfl_engine::{EngineError, MAX_WIN_FAT32_PART_BYTES};
-use gfl_platform::{MIN_LINUX_TO_GO_DISK_BYTES, PlatformError, native_disk_service};
-use gfl_schema::{OutputMode, UserIntent, VOLUME_LABEL};
-use gfl_usb::{TOGO_ROOT_LABEL, UsbLayout, export_vm_seed_iso, normalize_ventoy_image_path};
+use gfl_engine::usb::{build_virtual_usb_image_cancellable, resolve_and_verify_target_disk};
+use gfl_platform::{PlatformError, native_disk_service};
+use gfl_schema::{OutputMode, SEED_VOLUME_LABEL, UserIntent};
+use gfl_usb::{UsbLayout, UsbWriteOptions, export_vm_seed_iso};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::Channel;
@@ -32,10 +24,9 @@ use crate::commands::{
     BUILD_CANCELLED_MSG, ThroughputMeter, client_for_proxy, ensure_not_cancelled,
 };
 use crate::elevate::{
-    FlashToGoJob, FlashUsbJob, benchmark_usb_privileged, flash_togo_raw_privileged,
-    flash_usb_raw_privileged,
+    FlashRawIsoJob, FlashUsbJob, flash_raw_iso_privileged, flash_usb_raw_privileged,
 };
-use crate::state::{AppState, BenchmarkCacheKey};
+use crate::state::AppState;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuildRequest {
@@ -50,14 +41,6 @@ pub struct BuildRequest {
     pub expected_disk_serial: Option<String>,
     #[serde(default)]
     pub skip_local_checksum: bool,
-    #[serde(default)]
-    pub ventoy_image_path: Option<String>,
-    #[serde(default)]
-    pub copy_iso_to_ventoy: bool,
-    #[serde(default)]
-    pub replace_ventoy_templates: bool,
-    #[serde(default)]
-    pub allow_slow_togo_override: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -316,8 +299,13 @@ pub async fn execute_build(
     state.cancel_flag.store(false, Ordering::SeqCst);
     let mut drop_guard = CancelOnDrop::new(Arc::clone(&state.cancel_flag));
 
-    // Cheap upfront validation before touching network or disk (eliminates double payload builds).
-    if let Err(errs) = request.intent.validate() {
+    let mode = request.intent.output.mode;
+
+    // For Tier-2 Raw ISO Pass-Through, skip full UserIntent identity/account validation since no
+    // pre-configuration payload is injected.
+    if mode != OutputMode::RawIsoPassThrough
+        && let Err(errs) = request.intent.validate()
+    {
         let msg = errs
             .into_iter()
             .map(|e| e.to_string())
@@ -328,11 +316,6 @@ pub async fn execute_build(
 
     let http_client = client_for_proxy(&state.client, &request.intent.network.proxy)?;
     let cat = state.catalog.read().await.catalog.clone();
-    let spec = cat
-        .distro(&request.intent.target.distro_id)
-        .map_err(|e| e.to_string())?
-        .clone();
-    let mode = request.intent.output.mode;
     ensure_not_cancelled(&state.cancel_flag)?;
 
     if mode == OutputMode::VmSeed {
@@ -376,334 +359,64 @@ pub async fn execute_build(
         return Ok(result);
     }
 
-    if mode == OutputMode::VentoyBundle {
-        let out_dir = PathBuf::from(
-            request
-                .output_path
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .ok_or_else(|| {
-                    "Please choose a target folder for the Ventoy bundle.".to_string()
-                })?,
-        );
-        let mut custom_ventoy_image = request
-            .ventoy_image_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(normalize_ventoy_image_path)
-            .transpose()
-            .map_err(|e| e.to_string())?;
-
-        let mut copied_iso_bytes = 0u64;
-        let mut verified_sha: Option<String> = None;
-        if request.copy_iso_to_ventoy {
-            let mut mirror = String::new();
-            let (iso_src, sha) = acquire_verified_iso_stream(
-                &http_client,
-                &MediaAcquireRequest {
-                    cat: &cat,
-                    spec: &spec,
-                    iso_source: &request.intent.output.iso_source,
-                    skip_local_checksum: request.skip_local_checksum,
-                    iso_cache_dir: &state.iso_cache_dir,
-                    region: request.intent.localization.region_profile,
-                    timezone: &request.intent.localization.timezone,
-                    preferred_mirrors: &request.intent.mirrors.iso,
-                    use_mirrors: request.intent.mirrors.use_mirrors,
-                    github_mirror: request.intent.network.github_mirror.as_deref(),
-                    cancel: Some(Arc::clone(&state.cancel_flag)),
-                },
-                |ev| forward_media_event(&on_event, ev, spec.iso.size_bytes, &mut mirror),
-            )
-            .await
-            .map_err(map_engine_err)?;
-            verified_sha = sha;
-
-            let rel_target = custom_ventoy_image.clone().unwrap_or_else(|| {
-                if out_dir.join(&spec.iso.filename).is_file() {
-                    format!("/{}", spec.iso.filename)
-                } else {
-                    format!("/ISO/{}", spec.iso.filename)
-                }
-            });
-            custom_ventoy_image = Some(rel_target.clone());
-            let dest_iso = rel_target
-                .trim_start_matches('/')
-                .split('/')
-                .fold(out_dir.clone(), |acc, comp| acc.join(comp));
-            let display_name = rel_target.clone();
-            let cancel_for_copy = Arc::clone(&state.cancel_flag);
-            let ch = on_event.clone();
-            copied_iso_bytes = tokio::task::spawn_blocking(move || {
-                let mut meter = ThroughputMeter::new();
-                let mut last_emit = Instant::now() - Duration::from_secs(1);
-                copy_file_cancellable(
-                    &iso_src,
-                    &dest_iso,
-                    Some(cancel_for_copy.as_ref()),
-                    |done, total| {
-                        emit_write_progress(
-                            &ch,
-                            &mut meter,
-                            &mut last_emit,
-                            display_name.clone(),
-                            done,
-                            total,
-                        );
-                    },
-                )
-            })
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(map_engine_err)?;
-        }
-
-        let resolved_cache = resolve_offline_cache(
-            &http_client,
-            OfflineCacheRequest {
-                intent: &request.intent,
-                cat: &cat,
-                cache_root: &state.offline_cache_dir,
-                bundle_flag: false,
-                explicit_dir: None,
-                cancel: Some(state.cancel_flag.as_ref()),
-            },
-            make_offline_event_forwarder(on_event.clone()),
-        )
-        .await
-        .map_err(map_engine_err)?;
-
-        let payload = generate_payload_with_pinned_hashes(
-            &request.intent,
-            &cat,
-            &resolved_cache.pinned_direct_shas,
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = on_event.send(PipelineEvent::GeneratingPayload {
-            adapter_id: payload.adapter_id.clone(),
-        });
-
-        let p_clone = payload.clone();
-        let out_clone = out_dir.clone();
-        let img_override = custom_ventoy_image.clone();
-        let replace_tpls = request.replace_ventoy_templates;
-        let stage_dir = resolved_cache.stage_dir.clone();
-        let export_summary = tokio::task::spawn_blocking(move || {
-            export_ventoy_bundle_full(
-                &p_clone,
-                &out_clone,
-                img_override.as_deref(),
-                replace_tpls,
-                stage_dir.as_deref(),
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(map_engine_err)?;
-
-        let cfg_bytes: u64 = payload.ventoy_json.len() as u64
-            + payload
-                .ventoy_files
-                .iter()
-                .map(|f| f.contents.len() as u64)
-                .sum::<u64>();
-        let total_files = export_summary.bundle_files_written.len()
-            + export_summary.offline_cache_files_written
-            + usize::from(copied_iso_bytes > 0);
-        let summary = if copied_iso_bytes > 0 {
-            format!("Exported Ventoy auto-install bundle + official ISO ({total_files} files)")
-        } else {
-            format!("Exported Ventoy auto-install bundle ({total_files} files)")
-        };
-        let result = BuildResult {
-            mode,
-            output_location: out_dir.to_string_lossy().into_owned(),
-            files_written: total_files,
-            bytes_written: cfg_bytes
-                .saturating_add(copied_iso_bytes)
-                .saturating_add(export_summary.offline_cache_bytes_written),
-            sha256_verified: verified_sha,
-            usb_layout: None,
-            summary,
-        };
-        let _ = on_event.send(PipelineEvent::Completed {
-            result: result.clone(),
-        });
-        drop_guard.disarm();
-        return Ok(result);
-    }
-
-    if mode == OutputMode::LinuxToGo {
+    if mode == OutputMode::RawIsoPassThrough {
         let disk_id = request
             .intent
             .output
             .target_disk_id
             .clone()
             .filter(|d| !d.trim().is_empty())
-            .ok_or_else(|| "Please select a target USB 3.2 SSD / NVMe Portable SSD.".to_string())?;
+            .ok_or_else(|| "Please select a target USB drive.".to_string())?;
+        let raw_iso = request
+            .intent
+            .output
+            .iso_source
+            .local_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .ok_or_else(|| {
+                "Please choose a local ISO file for Raw ISO Pass-Through.".to_string()
+            })?;
+        let iso_path = PathBuf::from(raw_iso);
+        if !iso_path.is_file() {
+            return Err(format!("Local ISO file not found: {}", iso_path.display()));
+        }
+
         let allow_fixed = request.allow_fixed_usb;
         let expected_size = request.expected_disk_size;
         let expected_serial = request.expected_disk_serial.clone();
-
-        let disk_for_check = disk_id.clone();
-        let serial_for_check = expected_serial.clone();
-        let target = tokio::task::spawn_blocking(move || {
-            let svc = native_disk_service();
-            resolve_and_verify_target_disk(
-                svc.as_ref(),
-                &disk_for_check,
-                allow_fixed,
-                expected_size,
-                serial_for_check.as_deref(),
-                Some(MIN_LINUX_TO_GO_DISK_BYTES),
-            )
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(map_engine_err)?;
-
-        let bench_key = BenchmarkCacheKey::new(
-            target.disk_id.clone(),
-            target.size_bytes,
-            target.serial.as_deref(),
-        );
-        // Reuse a cached benchmark if it previously PASSED, OR if it failed the speed gate while
-        // the user explicitly enabled `allow_slow_togo_override` (avoiding a duplicate UAC prompt).
-        let cached_bench = state
-            .togo_benchmarks
-            .lock()
-            .await
-            .get(&bench_key)
-            .filter(|rep| {
-                rep.qualified_for_linux_to_go
-                    || (request.allow_slow_togo_override && rep.passes_capacity_gate)
-            })
-            .cloned();
-        let bench_report = match cached_bench {
-            Some(rep) => rep,
-            None => {
-                let d_id = target.disk_id.clone();
-                let p_ser = target.serial.clone();
-                let p_sz = target.size_bytes;
-                let fresh = tokio::task::spawn_blocking(move || {
-                    benchmark_usb_privileged(&d_id, allow_fixed, Some(p_sz), p_ser.as_deref())
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-                state
-                    .togo_benchmarks
-                    .lock()
-                    .await
-                    .insert(bench_key, fresh.clone());
-                fresh
-            }
-        };
-        ensure_not_cancelled(&state.cancel_flag)?;
-        if !bench_report.passes_capacity_gate {
-            return Err(bench_report.rejection_reason.unwrap_or_else(|| {
-                format!(
-                    "Target drive `{}` is below the 32 GB Linux To Go capacity minimum.",
-                    target.disk_id
-                )
-            }));
-        }
-        if !bench_report.qualified_for_linux_to_go && !request.allow_slow_togo_override {
-            return Err(bench_report.rejection_reason.unwrap_or_else(|| {
-                format!(
-                    "Target drive `{}` failed the Linux To Go 5.0 MB/s 4K random-write SSD qualification gate ({:.2} MB/s).",
-                    target.disk_id, bench_report.random_4k_write_mbps
-                )
-            }));
-        }
-
-        let fallback_total = spec.togo.as_ref().map(|t| t.compressed_bytes).unwrap_or(0);
-        let mut mirror = String::new();
-        let (togo_image_path, verified_sha) = acquire_verified_togo_image_stream(
-            &http_client,
-            &MediaAcquireRequest {
-                cat: &cat,
-                spec: &spec,
-                iso_source: &request.intent.output.iso_source,
-                skip_local_checksum: request.skip_local_checksum,
-                iso_cache_dir: &state.iso_cache_dir,
-                region: request.intent.localization.region_profile,
-                timezone: &request.intent.localization.timezone,
-                preferred_mirrors: &[],
-                use_mirrors: request.intent.mirrors.use_mirrors,
-                github_mirror: request.intent.network.github_mirror.as_deref(),
-                cancel: Some(Arc::clone(&state.cancel_flag)),
-            },
-            |ev| forward_media_event(&on_event, ev, fallback_total, &mut mirror),
-        )
-        .await
-        .map_err(map_engine_err)?;
-        ensure_not_cancelled(&state.cancel_flag)?;
-
-        let resolved_cache = resolve_offline_cache(
-            &http_client,
-            OfflineCacheRequest {
-                intent: &request.intent,
-                cat: &cat,
-                cache_root: &state.offline_cache_dir,
-                bundle_flag: false,
-                explicit_dir: None,
-                cancel: Some(state.cancel_flag.as_ref()),
-            },
-            make_offline_event_forwarder(on_event.clone()),
-        )
-        .await
-        .map_err(map_engine_err)?;
-        ensure_not_cancelled(&state.cancel_flag)?;
-
-        let seed_files = generate_togo_seed_files(
-            &request.intent,
-            &spec,
-            &cat,
-            &resolved_cache.pinned_direct_shas,
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = on_event.send(PipelineEvent::GeneratingPayload {
-            adapter_id: format!("linux-togo ({})", spec.adapter),
-        });
-
-        {
-            let img_for_pre = togo_image_path.clone();
-            let seeds_for_pre = seed_files.clone();
-            let stage_for_pre = resolved_cache.stage_dir.clone();
-            let cancel_for_pre = Arc::clone(&state.cancel_flag);
-            let target_sz = target.size_bytes;
-            tokio::task::spawn_blocking(move || {
-                gfl_usb::preflight_linux_togo_image(
-                    &img_for_pre,
-                    &seeds_for_pre,
-                    &gfl_usb::ToGoWriteOptions {
-                        offline_cache_dir: stage_for_pre,
-                        ..gfl_usb::ToGoWriteOptions::default()
-                    },
-                    Some(target_sz),
-                    Some(&cancel_for_pre),
-                    &mut |_| {},
-                )
+        let disk_for_pre = disk_id.clone();
+        let serial_for_pre = expected_serial.clone();
+        let (pinned_size, pinned_serial) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let svc = native_disk_service();
+                match resolve_and_verify_target_disk(
+                    svc.as_ref(),
+                    &disk_for_pre,
+                    allow_fixed,
+                    expected_size,
+                    serial_for_pre.as_deref(),
+                ) {
+                    Ok(t) => Ok((Some(t.size_bytes), t.serial)),
+                    Err(EngineError::Platform(PlatformError::Unsupported(_))) => {
+                        Ok((expected_size, serial_for_pre))
+                    }
+                    Err(e) => Err(map_engine_err(e)),
+                }
             })
             .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        }
+            .map_err(|e| e.to_string())??;
         ensure_not_cancelled(&state.cancel_flag)?;
 
-        let job = FlashToGoJob {
-            disk_id: target.disk_id.clone(),
-            image_path: togo_image_path,
-            seed_files,
+        let job = FlashRawIsoJob {
+            disk_id: disk_id.clone(),
+            iso_path,
             allow_fixed_usb: allow_fixed,
-            expected_size: Some(target.size_bytes),
-            expected_serial: target.serial,
-            expected_compressed_sha256: verified_sha.clone(),
-            offline_cache_dir: resolved_cache.stage_dir.clone(),
-            expected_offline_direct_sha256: resolved_cache.pinned_direct_shas.clone(),
+            expected_size: pinned_size,
+            expected_serial: pinned_serial,
+            expected_iso_sha256: None,
         };
-        let disk_id_for_fmt = target.disk_id.clone();
+        let disk_id_for_fmt = disk_id.clone();
         let ch = on_event.clone();
         let cancel_for_flash = Arc::clone(&state.cancel_flag);
         let flash_lock = build_guard.take();
@@ -712,12 +425,10 @@ pub async fn execute_build(
             let mut meter = ThroughputMeter::new();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut last_verify_emit = Instant::now() - Duration::from_secs(1);
-            // Emit FormattingUsb BEFORE entering the raw flash loop so the UI reflects
-            // volume locking & partition table formatting while it runs.
             let _ = ch.send(PipelineEvent::FormattingUsb {
                 disk_id: disk_id_for_fmt.clone(),
             });
-            flash_togo_raw_privileged(job, Some(cancel_for_flash), &mut |hp| {
+            flash_raw_iso_privileged(job, Some(cancel_for_flash), &mut |hp| {
                 let wp = hp.progress;
                 if hp.is_verify {
                     emit_verify_progress(
@@ -742,26 +453,18 @@ pub async fn execute_build(
         .await
         .map_err(|e| e.to_string())??;
 
-        let expanded_gib = outcome.report.expanded_root_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let summary = format!(
-            "Streamed Linux To Go Portable SSD on {} ({:.1} GiB Btrfs rootfs + {} seed files, 4K {:.1} MB/s)",
-            outcome.disk_id,
-            expanded_gib,
-            outcome.seed_files_written,
-            bench_report.random_4k_write_mbps
-        );
         let result = BuildResult {
             mode,
-            output_location: format!("{} ({})", outcome.disk_id, TOGO_ROOT_LABEL),
-            files_written: outcome.seed_files_written,
-            bytes_written: outcome
-                .report
-                .raw_image_bytes
-                .saturating_add(outcome.report.seed_partition_bytes)
-                .saturating_add(outcome.report.cache_partition_bytes),
-            sha256_verified: verified_sha,
-            usb_layout: None,
-            summary,
+            output_location: outcome.disk_id.clone(),
+            files_written: 1,
+            bytes_written: outcome.bytes_written,
+            sha256_verified: Some(outcome.iso_sha256.clone()),
+            usb_layout: Some(UsbLayout::RawIsoPassThrough),
+            summary: format!(
+                "Flashed & SHA-256 verified Raw ISO Pass-Through onto {} ({:.2} GiB)",
+                outcome.disk_id,
+                outcome.bytes_written as f64 / (1024.0 * 1024.0 * 1024.0)
+            ),
         };
         let _ = on_event.send(PipelineEvent::Completed {
             result: result.clone(),
@@ -769,6 +472,11 @@ pub async fn execute_build(
         drop_guard.disarm();
         return Ok(result);
     }
+
+    let spec = cat
+        .distro(&request.intent.target.distro_id)
+        .map_err(|e| e.to_string())?
+        .clone();
 
     let mut mirror = String::new();
     let (iso_path, verified_sha) = acquire_verified_iso_stream(
@@ -783,7 +491,6 @@ pub async fn execute_build(
             timezone: &request.intent.localization.timezone,
             preferred_mirrors: &request.intent.mirrors.iso,
             use_mirrors: request.intent.mirrors.use_mirrors,
-            github_mirror: request.intent.network.github_mirror.as_deref(),
             cancel: Some(Arc::clone(&state.cancel_flag)),
         },
         |ev| forward_media_event(&on_event, ev, spec.iso.size_bytes, &mut mirror),
@@ -808,12 +515,7 @@ pub async fn execute_build(
     .map_err(map_engine_err)?;
     ensure_not_cancelled(&state.cancel_flag)?;
 
-    let payload = generate_payload_with_pinned_hashes(
-        &request.intent,
-        &cat,
-        &resolved_cache.pinned_direct_shas,
-    )
-    .map_err(|e| e.to_string())?;
+    let payload = generate_payload(&request.intent, &cat).map_err(|e| e.to_string())?;
     let _ = on_event.send(PipelineEvent::GeneratingPayload {
         adapter_id: payload.adapter_id.clone(),
     });
@@ -842,7 +544,8 @@ pub async fn execute_build(
                     &iso_clone,
                     &payload_clone,
                     &out_clone,
-                    stage_clone.as_deref(),
+                    None,
+                    stage_clone,
                     Some(cancel_for_img),
                     &mut |wp| {
                         emit_write_progress(
@@ -860,24 +563,17 @@ pub async fn execute_build(
             .map_err(|e| e.to_string())?
             .map_err(map_engine_err)?;
 
-            let summary = match report.layout {
-                UsbLayout::SingleFat32 => format!(
-                    "Created & verified bootable GPT+FAT32 UEFI image ({} files)",
-                    report.files_written
-                ),
-                UsbLayout::DualEspIso9660 => format!(
-                    "Created & verified Dual-Partition (FAT32 ESP + ISO9660 >=4GiB) UEFI image ({} files)",
-                    report.files_written
-                ),
-            };
             let result = BuildResult {
                 mode,
                 output_location: out_img.to_string_lossy().into_owned(),
                 files_written: report.files_written,
                 bytes_written: report.bytes_written,
-                sha256_verified: verified_sha,
+                sha256_verified: verified_sha.or(Some(report.iso_sha256)),
                 usb_layout: Some(report.layout),
-                summary,
+                summary: format!(
+                    "Created & verified GPT 3-Partition UEFI image ({} files)",
+                    report.files_written
+                ),
             };
             let _ = on_event.send(PipelineEvent::Completed {
                 result: result.clone(),
@@ -899,7 +595,6 @@ pub async fn execute_build(
             let expected_serial = request.expected_disk_serial.clone();
 
             let iso_for_preflight = iso_path.clone();
-            let payload_for_preflight = payload.clone();
             let stage_for_preflight = resolved_cache.stage_dir.clone();
             let disk_for_preflight = disk_id.clone();
             let exp_serial_for_preflight = expected_serial.clone();
@@ -912,7 +607,6 @@ pub async fn execute_build(
                         allow_fixed,
                         expected_size,
                         exp_serial_for_preflight.as_deref(),
-                        None,
                     ) {
                         Ok(t) => (Some(t.size_bytes), t.serial),
                         Err(EngineError::Platform(PlatformError::Unsupported(_))) => {
@@ -920,14 +614,11 @@ pub async fn execute_build(
                         }
                         Err(e) => return Err(map_engine_err(e)),
                     };
-                    gfl_usb::preflight_iso_with_options(
+                    gfl_usb::preflight_gpt3_iso(
                         &iso_for_preflight,
-                        &payload_for_preflight,
                         pin_sz,
-                        &gfl_usb::UsbWriteOptions {
-                            max_single_fat32_bytes: Some(MAX_WIN_FAT32_PART_BYTES),
-                            force_layout: None,
-                            iso9660_max_extent_bytes: None,
+                        &UsbWriteOptions {
+                            efi_binaries: None,
                             offline_cache_dir: stage_for_preflight,
                             cancel: None,
                         },
@@ -947,10 +638,8 @@ pub async fn execute_build(
                 allow_fixed_usb: allow_fixed,
                 expected_size: pinned_size,
                 expected_serial: pinned_serial,
-                max_single_fat32_bytes: Some(MAX_WIN_FAT32_PART_BYTES),
                 offline_cache_dir: resolved_cache.stage_dir.clone(),
                 expected_iso_sha256: verified_sha.clone(),
-                expected_offline_direct_sha256: resolved_cache.pinned_direct_shas.clone(),
             };
             let disk_id_for_fmt = disk_id.clone();
             let ch = on_event.clone();
@@ -961,8 +650,6 @@ pub async fn execute_build(
                 let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
                 let mut last_verify_emit = Instant::now() - Duration::from_secs(1);
-                // Emit FormattingUsb BEFORE entering the raw flash loop so the UI reflects
-                // volume locking & partition table formatting while it runs.
                 let _ = ch.send(PipelineEvent::FormattingUsb {
                     disk_id: disk_id_for_fmt.clone(),
                 });
@@ -991,22 +678,16 @@ pub async fn execute_build(
             .await
             .map_err(|e| e.to_string())??;
 
-            let summary = match outcome.layout {
-                UsbLayout::SingleFat32 => format!(
-                    "Flashed & verified GPT+FAT32 UEFI USB on {} ({} files, {} verified)",
-                    outcome.disk_id, outcome.files_written, outcome.verified_files_count
-                ),
-                UsbLayout::DualEspIso9660 => format!(
-                    "Flashed & verified Dual-Partition (FAT32 ESP + ISO9660 >=4GiB) UEFI USB on {} ({} files, {} verified)",
-                    outcome.disk_id, outcome.files_written, outcome.verified_files_count
-                ),
-            };
+            let summary = format!(
+                "Flashed & verified GPT 3-Partition UEFI USB on {} ({} files, {} verified)",
+                outcome.disk_id, outcome.files_written, outcome.verified_files_count
+            );
             let result = BuildResult {
                 mode,
-                output_location: format!("{} ({})", outcome.disk_id, VOLUME_LABEL),
+                output_location: format!("{} ({})", outcome.disk_id, SEED_VOLUME_LABEL),
                 files_written: outcome.files_written,
                 bytes_written: outcome.bytes_written,
-                sha256_verified: verified_sha,
+                sha256_verified: verified_sha.or(Some(outcome.iso_sha256)),
                 usb_layout: Some(outcome.layout),
                 summary,
             };
@@ -1016,6 +697,6 @@ pub async fn execute_build(
             drop_guard.disarm();
             Ok(result)
         }
-        OutputMode::VmSeed | OutputMode::VentoyBundle | OutputMode::LinuxToGo => unreachable!(),
+        OutputMode::VmSeed | OutputMode::RawIsoPassThrough => unreachable!(),
     }
 }

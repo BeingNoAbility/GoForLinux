@@ -3,7 +3,6 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AppUpdateInfo,
-  BenchmarkUsbRequest,
   BuildRequest,
   BuildResult,
   CatalogResponse,
@@ -25,12 +24,7 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
-  ToGoInspectResult,
-  UsbSpeedBenchmarkReport,
   UserIntent,
-  VentoyInstalledRecipe,
-  VentoyTargetCandidate,
-  WifiConfig,
   WifiImportOutcome,
 } from "../types/gfl";
 
@@ -46,22 +40,15 @@ export function isTauriRuntime(): boolean {
 export async function subscribeDeepLinkRecipe(
   handler: (recipe: GflRecipe) => void,
 ): Promise<() => void> {
-  if (!isTauriRuntime()) {
-    return () => {};
-  }
-  const unlisten = await listen<GflRecipe>("gfl:deep-link-recipe", (ev) => {
-    if (ev.payload) {
-      handler(ev.payload);
-    }
+  if (!isTauriRuntime()) return () => {};
+  return listen<GflRecipe>("gfl:deep-link-recipe", (ev) => {
+    if (ev.payload) handler(ev.payload);
   });
-  return unlisten;
 }
 
 export const gflApi = {
-  async getCatalog(githubMirror?: string | null): Promise<CatalogResponse> {
-    return invoke<CatalogResponse>("get_catalog", {
-      githubMirror: githubMirror?.trim() || null,
-    });
+  async getCatalog(): Promise<CatalogResponse> {
+    return invoke<CatalogResponse>("get_catalog");
   },
 
   async getStartupRecipe(): Promise<GflRecipe | null> {
@@ -80,24 +67,12 @@ export const gflApi = {
     return invoke<HostPreflightReport>("get_host_preflight");
   },
 
-  async readCurrentWifi(): Promise<WifiConfig | null> {
-    return invoke<WifiConfig | null>("read_current_wifi");
-  },
-
   async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {
     return invoke<WifiImportOutcome>("read_current_wifi_detailed");
   },
 
   async listUsbDisks(includeFixedUsb: boolean): Promise<PhysicalDisk[]> {
     return invoke<PhysicalDisk[]>("list_usb_disks", { includeFixedUsb });
-  },
-
-  async benchmarkUsbForToGo(
-    req: BenchmarkUsbRequest,
-  ): Promise<UsbSpeedBenchmarkReport> {
-    return invoke<UsbSpeedBenchmarkReport>("benchmark_usb_disk", {
-      request: req,
-    });
   },
 
   async listIsoCache(): Promise<IsoCacheStatus> {
@@ -115,7 +90,6 @@ export const gflApi = {
       return {
         cache_dir: "",
         total_bytes: 0,
-        direct_packages: [],
         ostree_objects_count: 0,
         ostree_bytes: 0,
       };
@@ -124,38 +98,6 @@ export const gflApi = {
 
   async clearOfflineCache(): Promise<number> {
     return invoke<number>("clear_offline_cache");
-  },
-
-  async scanVentoyTargets(
-    distroId: string,
-    customDir?: string | null,
-  ): Promise<VentoyTargetCandidate[]> {
-    return invoke<VentoyTargetCandidate[]>("scan_ventoy_targets", {
-      distroId,
-      customDir: customDir ?? null,
-    });
-  },
-
-  async listVentoyRecipes(
-    ventoyRoot: string,
-  ): Promise<VentoyInstalledRecipe[]> {
-    try {
-      return await invoke<VentoyInstalledRecipe[]>("list_ventoy_recipes", {
-        ventoyRoot,
-      });
-    } catch {
-      return [];
-    }
-  },
-
-  async removeVentoyRecipe(
-    ventoyRoot: string,
-    templatePath: string,
-  ): Promise<VentoyInstalledRecipe[]> {
-    return invoke<VentoyInstalledRecipe[]>("remove_ventoy_recipe", {
-      ventoyRoot,
-      templatePath,
-    });
   },
 
   async openDiskManagement(): Promise<void> {
@@ -220,7 +162,7 @@ export const gflApi = {
 
   async flathubSearch(
     query: string,
-    limit = 12,
+    limit = 16,
     proxy?: ProxyConfig,
   ): Promise<FlathubAppCard[]> {
     return invoke<FlathubAppCard[]>("flathub_search", {
@@ -263,30 +205,12 @@ export const gflApi = {
     distroId: string,
     verifyChecksum = false,
     proxy?: ProxyConfig,
-    githubMirror?: string | null,
   ): Promise<IsoInspectResult> {
     return invoke<IsoInspectResult>("inspect_local_iso", {
       path,
       distroId,
       verifyChecksum,
       proxy: proxy ?? null,
-      githubMirror: githubMirror?.trim() || null,
-    });
-  },
-
-  async inspectLocalToGoImage(
-    path: string,
-    distroId: string,
-    verifyChecksum = false,
-    proxy?: ProxyConfig,
-    githubMirror?: string | null,
-  ): Promise<ToGoInspectResult> {
-    return invoke<ToGoInspectResult>("inspect_local_togo_image", {
-      path,
-      distroId,
-      verifyChecksum,
-      proxy: proxy ?? null,
-      githubMirror: githubMirror?.trim() || null,
     });
   },
 
@@ -296,10 +220,7 @@ export const gflApi = {
   ): Promise<BuildResult> {
     const channel = new Channel<PipelineEvent>();
     channel.onmessage = onEvent;
-    return invoke<BuildResult>("execute_build", {
-      request,
-      onEvent: channel,
-    });
+    return invoke<BuildResult>("execute_build", { request, onEvent: channel });
   },
 
   async pickIsoFile(): Promise<string | null> {
@@ -311,50 +232,10 @@ export const gflApi = {
     return typeof picked === "string" ? picked : null;
   },
 
-  async pickToGoImageFile(): Promise<string | null> {
-    const picked = await open({
-      multiple: false,
-      directory: false,
-      filters: [
-        {
-          name: "Linux To Go Disk Image (.raw.zst, .part00, .img.zst, .raw)",
-          extensions: [
-            "zst",
-            "raw",
-            "img",
-            "part00",
-            "part01",
-            "part02",
-            "part03",
-            "part04",
-            "part05",
-            "part06",
-            "part07",
-            "part08",
-            "part09",
-          ],
-        },
-        {
-          name: "All Files (*.*)",
-          extensions: ["*"],
-        },
-      ],
-    });
-    return typeof picked === "string" ? picked : null;
-  },
-
   async pickSavePath(defaultName: string, ext: string): Promise<string | null> {
     const picked = await save({
       defaultPath: defaultName,
       filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
-    });
-    return typeof picked === "string" ? picked : null;
-  },
-
-  async pickDirectory(): Promise<string | null> {
-    const picked = await open({
-      multiple: false,
-      directory: true,
     });
     return typeof picked === "string" ? picked : null;
   },

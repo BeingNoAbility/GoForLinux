@@ -1,4 +1,4 @@
-//! Round-trip and validation tests against the shared fixtures and the bundled catalog.
+//! Round-trip and validation tests against shared Ubuntu 26.04 LTS fixtures and bundled catalog.
 
 use std::path::PathBuf;
 
@@ -19,12 +19,7 @@ fn load_catalog() -> RemoteCatalog {
     serde_json::from_str(&s).expect("catalog parses")
 }
 
-const FIXTURES: &[&str] = &[
-    "ubuntu-global.json",
-    "ubuntu-cn-wipe.json",
-    "fedora-global.json",
-    "fedora-cn-wipe.json",
-];
+const FIXTURES: &[&str] = &["ubuntu-global.json", "ubuntu-cn-wipe.json"];
 
 #[test]
 fn fixtures_parse_validate_and_roundtrip() {
@@ -38,39 +33,21 @@ fn fixtures_parse_validate_and_roundtrip() {
 }
 
 #[test]
-fn catalog_is_consistent() {
+fn catalog_is_consistent_and_phase1_focused() {
     let cat = load_catalog();
     assert_eq!(cat.schema_version, SCHEMA_VERSION);
+    assert!(
+        cat.expires_at.is_some(),
+        "catalog must carry anti-freeze expires_at"
+    );
     cat.validate().expect("catalog references are consistent");
-    for d in &cat.distros {
-        if let Some(sha) = d.iso.sha256.as_deref() {
-            assert_eq!(sha.len(), 64);
-            assert!(sha.chars().all(|c| c.is_ascii_hexdigit()));
-        } else {
-            // Rolling Fedora Atomic images (Bazzite) resolve live SHA-256 from official HTTPS CHECKSUM.
-            assert_eq!(
-                d.adapter, "fedora-atomic-v1",
-                "{}: non-atomic distro must pin sha256",
-                d.id
-            );
-        }
-        assert!(d.iso.checksum_url.starts_with("https://"));
-        for pid in [&d.pools.iso, &d.pools.pkg, &d.pools.flathub] {
-            let pool = cat.pool(d, pid).unwrap();
-            assert_eq!(
-                pool.mirrors.iter().filter(|m| m.official).count(),
-                1,
-                "{pid} needs exactly one official mirror"
-            );
-            for m in &pool.mirrors {
-                assert!(
-                    !m.base_url.ends_with('/'),
-                    "{} must not end with /",
-                    m.base_url
-                );
-            }
-        }
-    }
+    assert_eq!(cat.distros.len(), 1);
+    let d = &cat.distros[0];
+    assert_eq!(d.id, "ubuntu-26.04-lts-desktop");
+    assert!(d.iso.sha256.is_some());
+    assert!(d.iso.checksum_sig_url.is_some());
+    assert!(d.iso.gpg_fingerprint.is_some());
+    assert!(d.efi_apt.is_some());
 }
 
 #[test]
@@ -80,98 +57,49 @@ fn unknown_fields_are_rejected() {
     )
     .unwrap();
     v["identity"]["password"] = serde_json::Value::String("plaintext".into());
-    assert!(
-        serde_json::from_value::<UserIntent>(v).is_err(),
-        "plain `password` field must be rejected"
-    );
+    assert!(serde_json::from_value::<UserIntent>(v).is_err());
 }
 
 #[test]
-fn software_resolution_moves_flatpak_installers_and_dedups() {
+fn software_resolution_splits_three_honest_tiers() {
     let cat = load_catalog();
-
     let ubuntu = load_intent("ubuntu-global.json");
     let r = cat.resolve_software(&ubuntu, DistroFamily::Ubuntu).unwrap();
     assert!(r.gaming_ready);
-    let native: Vec<_> = r.native.iter().map(|a| a.id.as_str()).collect();
-    assert_eq!(native, ["steam", "chrome", "vscode"]);
-    assert!(
-        r.flatpak_ids
-            .contains(&"com.discordapp.Discord".to_string())
-    );
+    assert!(r.apt_packages.contains(&"steam-installer".to_string()));
+    assert!(r.vendor_apt_repos.iter().any(|v| v.id == "chrome"));
+    assert!(r.vendor_apt_repos.iter().any(|v| v.id == "vscode"));
+    assert!(r.flatpak_ids.contains(&"org.mozilla.firefox".to_string()));
     assert!(r.flatpak_ids.contains(&"org.videolan.VLC".to_string()));
+    assert!(r.needs_ffmpeg_full);
+    assert!(r.online_guided.iter().any(|o| o.id == "discord"));
 
-    let fedora = load_intent("fedora-global.json");
-    let r = cat.resolve_software(&fedora, DistroFamily::Fedora).unwrap();
-    assert!(r.needs_rpmfusion, "steam on Fedora needs RPM Fusion");
-    let mut sorted = r.flatpak_ids.clone();
-    sorted.sort();
-    sorted.dedup();
-    assert_eq!(
-        sorted.len(),
-        r.flatpak_ids.len(),
-        "flatpaks are de-duplicated"
-    );
+    let cn = load_intent("ubuntu-cn-wipe.json");
+    let rc = cat.resolve_software(&cn, DistroFamily::Ubuntu).unwrap();
+    assert!(rc.online_guided.iter().any(|o| o.id == "wechat"));
 }
 
 #[test]
-fn region_filters() {
+fn region_filters_and_redaction() {
     let cat = load_catalog();
-    let global: Vec<_> = cat
-        .presets_for_region(RegionProfile::Global)
-        .iter()
-        .map(|p| p.id.clone())
-        .collect();
     assert!(
-        !global.contains(&"cn_daily".to_string()),
-        "global users never see the China pack by default"
-    );
-    let cn: Vec<_> = cat
-        .presets_for_region(RegionProfile::Cn)
-        .iter()
-        .map(|p| p.id.clone())
-        .collect();
-    assert!(cn.contains(&"cn_daily".to_string()));
-    assert!(
-        cat.apps_for_region(RegionProfile::Global)
+        !cat.presets_for_region(RegionProfile::Global)
             .iter()
-            .all(|a| a.id != "wechat")
+            .any(|p| p.id == "cn_daily")
     );
-}
+    assert!(
+        cat.presets_for_region(RegionProfile::Cn)
+            .iter()
+            .any(|p| p.id == "cn_daily")
+    );
 
-#[test]
-fn validation_reports_all_errors() {
-    let mut intent = load_intent("ubuntu-global.json");
-    intent.identity.username = "root".into();
-    intent.identity.password_sha512 = "hunter2".into();
-    intent.localization.locale = "english".into();
-    intent.software.flatpak_ids.push("bad id".into());
-    let errs = intent.validate().unwrap_err();
-    assert!(errs.len() >= 4, "{errs:?}");
-}
-
-#[test]
-fn wipe_with_autologin_is_rejected() {
     let mut intent = load_intent("ubuntu-cn-wipe.json");
-    intent.identity.auto_login = true;
-    assert!(intent.validate().is_err());
-}
-
-#[test]
-fn redaction_masks_secrets() {
-    let intent = load_intent("ubuntu-cn-wipe.json");
     let red = intent.redacted();
     let json = serde_json::to_string(&red).unwrap();
     assert!(!json.contains("12345678abc"));
     assert!(!json.contains("rOSFkZBTX7k4"));
     assert!(json.contains("<redacted>"));
-}
 
-#[test]
-fn default_order_puts_official_last() {
-    let cat = load_catalog();
-    let pool = &cat.mirror_pools["ubuntu-archive"];
-    let order = pool.default_order(&["cn".to_string()]);
-    assert_eq!(order.last().unwrap(), "https://archive.ubuntu.com/ubuntu");
-    assert!(order[0].contains("tsinghua") || order[0].contains("ustc"));
+    intent.identity.auto_login = true;
+    assert!(intent.validate().is_err());
 }

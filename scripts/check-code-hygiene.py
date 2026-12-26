@@ -18,19 +18,14 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Production-only LOC hard ceilings (post-v1.0-rc.1 ratchet; excludes #[cfg(test)] blocks).
-MAX_RUST_PROD_LOC = 2300
-MAX_TSX_PROD_LOC = 1400
-MAX_TS_PROD_LOC = 1400
+# Production-only LOC hard ceilings (excludes #[cfg(test)] blocks).
+MAX_RUST_PROD_LOC = 2000
+MAX_TSX_PROD_LOC = 600
+MAX_TS_PROD_LOC = 600
 
-# Explicitly tracked legacy ceilings (monotonically ratchet downward).
-RUST_PROD_LOC_ALLOWLIST: dict[str, int] = {
-    "crates/gfl-usb/src/togo.rs": 2400,
-}
-TS_PROD_LOC_ALLOWLIST: dict[str, int] = {
-    "apps/desktop/web/src/stores/intentStore.ts": 1550,
-    "apps/desktop/web/src/state/wizardStore.tsx": 1450,
-}
+# Zero frontend allowlist! Legacy Rust allowlist empty.
+RUST_PROD_LOC_ALLOWLIST: dict[str, int] = {}
+TS_PROD_LOC_ALLOWLIST: dict[str, int] = {}
 
 # Set to 0 after Workstream B2 removes all #[allow(clippy::too_many_arguments)].
 MAX_TOO_MANY_ARGUMENTS_ALLOWS = 0

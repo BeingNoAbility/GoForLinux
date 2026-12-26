@@ -10,7 +10,6 @@ rust-version.workspace = true
 gfl-http.workspace = true
 gfl-schema.workspace = true
 flate2.workspace = true
-minisign-verify.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -24,5 +23,4 @@ tracing.workspace = true
 
 [dev-dependencies]
 gfl-testkit.workspace = true
-minisign.workspace = true
 tempfile.workspace = true

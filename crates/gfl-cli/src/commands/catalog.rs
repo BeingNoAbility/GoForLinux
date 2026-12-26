@@ -27,13 +27,11 @@ pub fn cmd_catalog(
             .get("en")
             .map(String::as_str)
             .unwrap_or("");
-        let togo_tag = if d.togo.is_some() { " [To-Go]" } else { "" };
         println!(
-            "  - {:<26} {:<36} ({:.2} GiB){}  {}",
+            "  - {:<26} {:<36} ({:.2} GiB)  {}",
             d.id,
             d.name,
             d.iso.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-            togo_tag,
             badge
         );
     }

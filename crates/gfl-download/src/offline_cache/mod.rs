@@ -1,21 +1,19 @@
-//! Cross-platform host-side offline package & Flathub OSTree sideload prefetcher (`GFLCACHE`).
+//! Cross-platform host-side offline package & Flathub OSTree sideload prefetcher (`GFL_VAULT`).
 //!
 //! Modularized across:
-//! - [`apt`]: Debian / Ubuntu `.deb` verification & job collection
-//! - [`rpm`]: Fedora / RHEL `.rpm` verification & job collection
-//! - [`direct`]: Reusable verified HTTP/cache downloader, conditional revalidation & staging
+//! - [`apt`]: Debian / Ubuntu `.deb` verification (Wave 2 adds pure-Rust `resolvo` live APT solver)
+//! - [`direct`]: Reusable verified HTTP/cache downloader & conditional revalidation
 //! - [`flatpak_ostree`]: Pure-Rust Flathub OSTree `indexed-deltas` & `archive-z2` prefetcher
 
 mod apt;
 mod direct;
 mod flatpak_ostree;
-mod rpm;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use gfl_schema::{AppInstaller, RemoteCatalog, UserIntent};
+use gfl_schema::{RemoteCatalog, UserIntent};
 use serde::{Deserialize, Serialize};
 
 pub use crate::gvariant::is_safe_ostree_ref;
@@ -26,10 +24,8 @@ pub use flatpak_ostree::{
     ostree_arch_for_distro, verify_flatpak_ostree_refs_live,
 };
 
-use apt::collect_direct_deb_jobs;
-use direct::{is_internal_cache_file, stage_direct_packages};
+use direct::is_internal_cache_file;
 use flatpak_ostree::{OstreePrefetchRequest, prefetch_flatpak_ostree_repo};
-use rpm::collect_direct_rpm_jobs;
 
 use crate::{DownloadError, is_cancelled};
 
@@ -43,22 +39,14 @@ const MAX_ASSET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_FILEZ_HEADER_BYTES: usize = 1024 * 1024;
 /// Per-chunk stall timeout for offline cache downloads.
 const CACHE_STALL_TIMEOUT: Duration = Duration::from_secs(20);
-/// Default freshness TTL (24 hours) for unpinned vendor direct `.deb`/`.rpm` URLs.
+#[cfg(test)]
+/// Default freshness TTL (24 hours) for floating cache revalidation tests.
 const FLOATING_DIRECT_TTL_SECS: u64 = 24 * 60 * 60;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StagedDirectPackage {
-    pub app_id: String,
-    pub filename: String,
-    pub sha256: String,
-    pub size_bytes: u64,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineCacheManifest {
     pub schema_version: u32,
     pub distro_id: String,
-    pub direct_packages: Vec<StagedDirectPackage>,
     pub flatpak_apps: Vec<String>,
     pub ostree_refs: Vec<String>,
     #[serde(default)]
@@ -67,16 +55,9 @@ pub struct OfflineCacheManifest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OfflineCacheDirectEntry {
-    pub filename: String,
-    pub size_bytes: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfflineCacheStatus {
     pub cache_dir: String,
     pub total_bytes: u64,
-    pub direct_packages: Vec<OfflineCacheDirectEntry>,
     pub ostree_objects_count: usize,
     pub ostree_bytes: u64,
 }
@@ -108,7 +89,6 @@ pub fn inspect_offline_cache_dir(cache_root: &Path) -> std::io::Result<OfflineCa
             return Ok(OfflineCacheStatus {
                 cache_dir,
                 total_bytes: 0,
-                direct_packages: Vec::new(),
                 ostree_objects_count: 0,
                 ostree_bytes: 0,
             });
@@ -119,37 +99,9 @@ pub fn inspect_offline_cache_dir(cache_root: &Path) -> std::io::Result<OfflineCa
         return Ok(OfflineCacheStatus {
             cache_dir,
             total_bytes: 0,
-            direct_packages: Vec::new(),
             ostree_objects_count: 0,
             ostree_bytes: 0,
         });
-    }
-
-    let mut direct_packages = Vec::new();
-    let mut direct_bytes = 0u64;
-    let direct_dir = cache_root.join("direct");
-    if let Ok(dmeta) = std::fs::symlink_metadata(&direct_dir)
-        && !dmeta.file_type().is_symlink()
-        && dmeta.is_dir()
-    {
-        for entry in std::fs::read_dir(&direct_dir)? {
-            let entry = entry?;
-            let ft = entry.file_type()?;
-            if ft.is_symlink() || !ft.is_file() {
-                continue;
-            }
-            let filename = entry.file_name().to_string_lossy().into_owned();
-            if is_internal_cache_file(&filename) {
-                continue;
-            }
-            let sz = std::fs::symlink_metadata(entry.path())?.len();
-            direct_bytes = direct_bytes.saturating_add(sz);
-            direct_packages.push(OfflineCacheDirectEntry {
-                filename,
-                size_bytes: sz,
-            });
-        }
-        direct_packages.sort_by(|a, b| a.filename.cmp(&b.filename));
     }
 
     fn walk_ostree(dir: &Path, count: &mut usize, bytes: &mut u64) -> std::io::Result<()> {
@@ -188,8 +140,7 @@ pub fn inspect_offline_cache_dir(cache_root: &Path) -> std::io::Result<OfflineCa
 
     Ok(OfflineCacheStatus {
         cache_dir,
-        total_bytes: direct_bytes.saturating_add(ostree_bytes),
-        direct_packages,
+        total_bytes: ostree_bytes,
         ostree_objects_count,
         ostree_bytes,
     })
@@ -256,7 +207,7 @@ pub fn clear_offline_cache_dir(cache_root: &Path) -> std::io::Result<u64> {
     }
 
     let mut freed = 0u64;
-    for sub_name in ["direct", "ostree"] {
+    for sub_name in ["apt", "ostree", "direct"] {
         let sub = cache_root.join(sub_name);
         let meta = match std::fs::symlink_metadata(&sub) {
             Ok(m) => m,
@@ -273,8 +224,8 @@ pub fn clear_offline_cache_dir(cache_root: &Path) -> std::io::Result<u64> {
     Ok(freed)
 }
 
-/// Returns `true` when `intent` selects at least one direct `.deb`/`.rpm` package or Flatpak app
-/// eligible for host-side `GFLCACHE` pre-bundling.
+/// Returns `true` when `intent` selects at least one Flatpak app or GPG-verified offline package
+/// eligible for host-side `GFL_VAULT` pre-bundling.
 pub fn intent_has_offline_bundle_targets(
     intent: &UserIntent,
     catalog: &RemoteCatalog,
@@ -285,18 +236,12 @@ pub fn intent_has_offline_bundle_targets(
     let resolved = catalog
         .resolve_software_for_distro(intent, distro)
         .map_err(|e| DownloadError::Checksum(e.to_string()))?;
-    let has_direct = resolved.native.iter().any(|a| {
-        matches!(
-            a.installer,
-            AppInstaller::DirectDeb { .. } | AppInstaller::DirectRpm { .. }
-        )
-    });
-    Ok(has_direct || !resolved.flatpak_ids.is_empty())
+    Ok(!resolved.flatpak_ids.is_empty() || !resolved.vendor_apt_repos.is_empty())
 }
 
-/// Prefetch all direct `.deb`/`.rpm` vendor installers and Flathub OSTree static-delta sideload
-/// artifacts selected by `intent` into `cache_root` and materialize a clean per-build USB staging
-/// tree inside `stage_dir`.
+/// Prefetch Flathub OSTree static-delta sideload artifacts (and in Wave 2, GPG-verified APT
+/// `.deb` trees) selected by `intent` into `cache_root` and materialize a clean per-build USB
+/// staging tree inside `stage_dir`.
 pub async fn prefetch_offline_bundle(
     client: &reqwest::Client,
     intent: &UserIntent,
@@ -320,24 +265,6 @@ pub async fn prefetch_offline_bundle(
     tokio::fs::create_dir_all(cache_root).await?;
     tokio::fs::create_dir_all(stage_dir).await?;
 
-    let mut direct_jobs = collect_direct_deb_jobs(&resolved.native);
-    direct_jobs.extend(collect_direct_rpm_jobs(&resolved.native));
-    let approx_total = direct_jobs
-        .len()
-        .saturating_add(resolved.flatpak_ids.len().saturating_mul(4))
-        .max(1);
-
-    let (staged_direct, direct_bytes) = stage_direct_packages(
-        client,
-        &direct_jobs,
-        approx_total,
-        cache_root,
-        stage_dir,
-        cancel_flag,
-        &mut on_event,
-    )
-    .await?;
-
     let (staged_refs, online_only_apps, ostree_bytes) = prefetch_flatpak_ostree_repo(
         client,
         &OstreePrefetchRequest {
@@ -346,7 +273,8 @@ pub async fn prefetch_offline_bundle(
             distro,
             flatpak_ids: &resolved.flatpak_ids,
             gaming_ready: resolved.gaming_ready,
-            direct_job_count: direct_jobs.len(),
+            needs_ffmpeg_full: resolved.needs_ffmpeg_full,
+            direct_job_count: 0,
             cache_root,
             stage_dir,
             cancel_flag,
@@ -356,13 +284,12 @@ pub async fn prefetch_offline_bundle(
     .await?;
 
     let manifest = OfflineCacheManifest {
-        schema_version: 1,
+        schema_version: 2,
         distro_id: distro.id.clone(),
-        direct_packages: staged_direct,
         flatpak_apps: resolved.flatpak_ids,
         ostree_refs: staged_refs,
         online_only_apps,
-        total_bytes: direct_bytes.saturating_add(ostree_bytes),
+        total_bytes: ostree_bytes,
     };
 
     let manifest_json =
@@ -569,7 +496,7 @@ version = 1.4
     }
 
     #[tokio::test]
-    async fn prefetches_direct_deb_and_transitive_flathub_ostree_static_deltas() {
+    async fn prefetches_transitive_flathub_ostree_static_deltas() {
         let app_commit = b"OSTREE_COMMIT_APP_VLC_PAYLOAD_01";
         let rt_commit = b"OSTREE_COMMIT_FDO_RUNTIME_2408_1";
         let app_c_arr: [u8; 32] = Sha256::digest(app_commit).into();
@@ -594,8 +521,6 @@ version = 1.4
             ),
         ]);
         let arch_gz = gzip_bytes(&raw_summary);
-        // Per OSTree / Flatpak `summary.idx` spec, `summaries/<digest>.gz` is addressed by the
-        // SHA-256 of the *decompressed* GVariant sub-summary, not the compressed `.gz` bytes!
         let arch_raw_arr: [u8; 32] = Sha256::digest(&raw_summary).into();
         let arch_gz_arr: [u8; 32] = Sha256::digest(&arch_gz).into();
         assert_ne!(arch_raw_arr, arch_gz_arr);
@@ -622,11 +547,7 @@ version = 1.4
         let didx_app = build_delta_index(&app_c_hex, &sb_app_sha);
         let didx_rt = build_delta_index(&rt_c_hex, &sb_rt_sha);
 
-        let fake_deb =
-            b"!<arch>\ndebian-binary   1700000000  0     0     100644  4         `\n2.0\n".to_vec();
-
         let routes: Vec<(String, Route)> = vec![
-            ("/pkgs/chrome.deb".into(), Route::ok(fake_deb.clone())),
             ("/flathub/summary.idx".into(), Route::ok(summary_idx)),
             (
                 "/flathub/summary.idx.sig".into(),
@@ -687,17 +608,6 @@ version = 1.4
 
         let mut cat: RemoteCatalog =
             serde_json::from_str(include_str!("../../../../catalog/catalog.v1.json")).unwrap();
-        for app in &mut cat.curated_apps {
-            if app.id == "chrome" {
-                app.installers.insert(
-                    gfl_schema::DistroFamily::Ubuntu,
-                    AppInstaller::DirectDeb {
-                        url: srv.url("/pkgs/chrome.deb"),
-                        sha256: None,
-                    },
-                );
-            }
-        }
         let fh_pool = cat.mirror_pools.get_mut("flathub").unwrap();
         fh_pool.mirrors = vec![gfl_schema::MirrorEntry {
             id: "official".into(),
@@ -713,6 +623,7 @@ version = 1.4
                 distro_id: "ubuntu-26.04-lts-desktop".into(),
                 safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
                 include_live_entry: true,
+                target_disk_serial: None,
             },
             identity: gfl_schema::IdentityConfig {
                 display_name: "Alex".into(),
@@ -735,10 +646,13 @@ version = 1.4
                 flathub: vec![srv.url("/flathub")],
                 ..Default::default()
             },
-            experience: Default::default(),
+            experience: gfl_schema::ExperienceConfig {
+                zero_snap_experience: false,
+                ..Default::default()
+            },
             software: gfl_schema::SoftwareSelection {
                 preset_ids: Vec::new(),
-                curated_ids: vec!["chrome".into()],
+                curated_ids: Vec::new(),
                 flatpak_ids: vec!["org.videolan.VLC".into()],
             },
             output: gfl_schema::OutputConfig {
@@ -760,9 +674,6 @@ version = 1.4
             .await
             .unwrap();
 
-        assert_eq!(manifest.direct_packages.len(), 1);
-        assert_eq!(manifest.direct_packages[0].filename, "chrome.deb");
-        assert!(stage_dir.join("direct/chrome.deb").is_file());
         assert_eq!(
             manifest.ostree_refs,
             vec![
@@ -786,19 +697,13 @@ version = 1.4
         assert!(!events.is_empty());
 
         let status = inspect_offline_cache_dir(&cache_dir).unwrap();
-        assert_eq!(status.direct_packages.len(), 1);
-        assert!(status.direct_packages[0].filename.starts_with("chrome-"));
         assert!(status.ostree_objects_count >= 7);
-        assert_eq!(
-            status.total_bytes,
-            status.direct_packages[0].size_bytes + status.ostree_bytes
-        );
+        assert_eq!(status.total_bytes, status.ostree_bytes);
 
         let freed = clear_offline_cache_dir(&cache_dir).unwrap();
         assert_eq!(freed, status.total_bytes);
         let after = inspect_offline_cache_dir(&cache_dir).unwrap();
         assert_eq!(after.total_bytes, 0);
-        assert!(after.direct_packages.is_empty());
         assert_eq!(after.ostree_objects_count, 0);
     }
 
@@ -892,6 +797,7 @@ version = 1.4
                 distro_id: "ubuntu-26.04-lts-desktop".into(),
                 safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
                 include_live_entry: true,
+                target_disk_serial: None,
             },
             identity: gfl_schema::IdentityConfig {
                 display_name: "Alex".into(),
@@ -914,7 +820,10 @@ version = 1.4
                 flathub: vec![srv.url("/flathub")],
                 ..Default::default()
             },
-            experience: Default::default(),
+            experience: gfl_schema::ExperienceConfig {
+                zero_snap_experience: false,
+                ..Default::default()
+            },
             software: gfl_schema::SoftwareSelection {
                 preset_ids: Vec::new(),
                 curated_ids: Vec::new(),
@@ -952,23 +861,20 @@ version = 1.4
         let meta_err = read_bounded_meta_file(&oversized_meta, MAX_OSTREE_META_BYTES).unwrap_err();
         assert!(meta_err.to_string().contains("exceeds"), "{meta_err}");
 
-        let bad_cached_deb = tmp.path().join("cache/direct/pkg.deb");
+        let bad_cached_deb = tmp.path().join("cache/apt/pkg.deb");
         std::fs::create_dir_all(bad_cached_deb.parent().unwrap()).unwrap();
         std::fs::write(&bad_cached_deb, b"NOT_A_DEBIAN_ARCHIVE").unwrap();
         assert!(!verify_cached_file_magic_noalloc(&bad_cached_deb, None));
 
-        let valid_rpm = vec![0xED, 0xAB, 0xEE, 0xDB, 0x03, 0x00, 0x00, 0x00];
-        let bad_cached_rpm = tmp.path().join("cache/direct/pkg.rpm");
-        std::fs::write(&bad_cached_rpm, b"WRONG_RPM_MAGIC!").unwrap();
-        assert!(!verify_cached_file_magic_noalloc(&bad_cached_rpm, None));
-
-        let srv = MockServer::start([("/pkg.rpm", Route::ok(valid_rpm.clone()))]).await;
-        let rpm_urls = [srv.url("/pkg.rpm")];
+        let valid_deb =
+            b"!<arch>\ndebian-binary   1700000000  0     0     100644  4         `\n2.0\n".to_vec();
+        let srv = MockServer::start([("/pkg.deb", Route::ok(valid_deb.clone()))]).await;
+        let deb_urls = [srv.url("/pkg.deb")];
         let (sha, sz) = download_verified_file(
             &reqwest::Client::new(),
             &VerifiedFileRequest {
-                urls: &rpm_urls,
-                cache_dest: &bad_cached_rpm,
+                urls: &deb_urls,
+                cache_dest: &bad_cached_deb,
                 verify: VerifyMode::None,
                 freshness: CacheFreshness::FloatingDirect {
                     ttl_secs: FLOATING_DIRECT_TTL_SECS,
@@ -981,18 +887,18 @@ version = 1.4
         )
         .await
         .unwrap();
-        assert_eq!(sz, valid_rpm.len() as u64);
-        assert_eq!(srv.hits("/pkg.rpm"), 1);
-        assert!(verify_cached_file_magic_noalloc(&bad_cached_rpm, None));
+        assert_eq!(sz, valid_deb.len() as u64);
+        assert_eq!(srv.hits("/pkg.deb"), 1);
+        assert!(verify_cached_file_magic_noalloc(&bad_cached_deb, None));
 
         let (sha2, _) = download_verified_file(
             &reqwest::Client::new(),
             &VerifiedFileRequest {
-                urls: &rpm_urls,
-                cache_dest: &bad_cached_rpm,
+                urls: &deb_urls,
+                cache_dest: &bad_cached_deb,
                 verify: VerifyMode::RawSha256(&sha),
                 freshness: CacheFreshness::ContentAddressed,
-                magic_ext: Some("rpm"),
+                magic_ext: Some("deb"),
                 max_bytes: MAX_ASSET_BYTES,
                 cancel_flag: None,
             },
@@ -1001,7 +907,7 @@ version = 1.4
         .await
         .unwrap();
         assert_eq!(sha2, sha);
-        assert_eq!(srv.hits("/pkg.rpm"), 1);
+        assert_eq!(srv.hits("/pkg.deb"), 1);
 
         #[cfg(unix)]
         {
@@ -1176,6 +1082,7 @@ version = 1.4
                 distro_id: distro.id.clone(),
                 safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
                 include_live_entry: true,
+                target_disk_serial: None,
             },
             identity: gfl_schema::IdentityConfig {
                 display_name: "Alex".into(),
@@ -1198,7 +1105,10 @@ version = 1.4
                 flathub: vec![srv.url("/flathub")],
                 ..Default::default()
             },
-            experience: Default::default(),
+            experience: gfl_schema::ExperienceConfig {
+                zero_snap_experience: false,
+                ..Default::default()
+            },
             software: gfl_schema::SoftwareSelection {
                 preset_ids: Vec::new(),
                 curated_ids: Vec::new(),
@@ -1222,6 +1132,7 @@ version = 1.4
                 distro: &distro,
                 flatpak_ids: &flatpak_ids,
                 gaming_ready: false,
+                needs_ffmpeg_full: false,
                 direct_job_count: 0,
                 cache_root: &tmp0.path().join("cache"),
                 stage_dir: &tmp0.path().join("stage"),
@@ -1265,6 +1176,7 @@ version = 1.4
                 distro: &distro,
                 flatpak_ids: &flatpak_ids,
                 gaming_ready: false,
+                needs_ffmpeg_full: false,
                 direct_job_count: 2,
                 cache_root: &tmp2.path().join("cache"),
                 stage_dir: &tmp2.path().join("stage"),
@@ -1418,7 +1330,7 @@ version = 1.4
             "org.fcitx.Fcitx5.Addon.Hangul".to_string(),
         ];
         let (resolved, online_only) =
-            resolve_transitive_ostree_refs(&arch_refs, &requested, "x86_64", true).unwrap();
+            resolve_transitive_ostree_refs(&arch_refs, &requested, "x86_64", true, false).unwrap();
         let names: Vec<&str> = resolved.iter().map(|e| e.ref_name.as_str()).collect();
         assert!(online_only.is_empty());
         assert!(names.contains(&"app/org.fcitx.Fcitx5/x86_64/stable"));
@@ -1441,6 +1353,7 @@ version = 1.4
             &["org.nonexistent.App".to_string()],
             "x86_64",
             false,
+            false,
         )
         .unwrap_err();
         assert!(matches!(missing_err, DownloadError::OstreeResolution(_)));
@@ -1455,6 +1368,7 @@ version = 1.4
             &broken_refs,
             &["org.broken.App".to_string()],
             "x86_64",
+            false,
             false,
         )
         .unwrap_err();
@@ -1643,6 +1557,7 @@ version = 1.4
         intent.software.curated_ids.clear();
         intent.software.flatpak_ids = vec!["org.videolan.VLC".into()];
         intent.experience.ime_preset = gfl_schema::ImePreset::None;
+        intent.experience.zero_snap_experience = false;
         intent.output.bundle_offline_packages = true;
 
         let tmp = tempfile::tempdir().unwrap();

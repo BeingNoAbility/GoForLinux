@@ -8,7 +8,6 @@ use gfl_schema::TargetPlanMeta;
 use serde::Deserialize;
 
 use super::apps::setup_flatpak_base;
-use super::ime::effective_flatpak_ids;
 use super::ostree_http::LoopbackOstreeHttpServer;
 use crate::sys::{
     AgentPaths, ProxyPolicy, command_exists, probe_url_logged, run_logged, run_logged_net,
@@ -69,8 +68,8 @@ pub(super) fn flatpak_installed(app_id: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub(super) fn all_flatpaks_installed(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
-    let ids = effective_flatpak_ids(paths, meta);
+pub(super) fn all_flatpaks_installed(meta: &TargetPlanMeta) -> bool {
+    let ids = &meta.flatpak_ids;
     if ids.is_empty() {
         return true;
     }
@@ -392,11 +391,11 @@ pub(super) fn flatpak_offline_sideload(
     meta: &TargetPlanMeta,
     cache_dir: &Path,
 ) -> bool {
-    let ids = effective_flatpak_ids(paths, meta);
+    let ids = &meta.flatpak_ids;
     if ids.is_empty() || paths.is_sandboxed() {
         return true;
     }
-    if all_flatpaks_installed(paths, meta) {
+    if all_flatpaks_installed(meta) {
         return true;
     }
     let repo_dir = cache_dir.join(".ostree/repo");
@@ -466,7 +465,7 @@ pub(super) fn flatpak_offline_sideload(
 
     let (staged_refs, online_only_apps) = load_staged_flatpak_manifest(cache_dir, &repo_dir);
     let (pre_runtime_refs, requested_targets) =
-        plan_offline_sideload_targets(&ids, &staged_refs, &online_only_apps);
+        plan_offline_sideload_targets(ids, &staged_refs, &online_only_apps);
 
     for skipped in ids.iter().filter(|id| online_only_apps.contains(*id)) {
         paths.log(&format!(
@@ -565,7 +564,7 @@ pub(super) fn flatpak_offline_sideload(
     drop(http_server);
     // Do NOT trigger online MangoHud downloads during the offline sideload stage.
     apply_flatpak_gaming_overrides(paths, meta, false, &ProxyPolicy::DirectOnly);
-    all_flatpaks_installed(paths, meta)
+    all_flatpaks_installed(meta)
 }
 
 pub(super) fn flatpak_online_stage(
@@ -574,7 +573,7 @@ pub(super) fn flatpak_online_stage(
     policy: &ProxyPolicy,
     deadline: Instant,
 ) {
-    let ids = effective_flatpak_ids(paths, meta);
+    let ids = &meta.flatpak_ids;
     if ids.is_empty() || paths.is_sandboxed() {
         return;
     }
@@ -582,13 +581,13 @@ pub(super) fn flatpak_online_stage(
         let _ = setup_flatpak_base(paths, meta, policy);
     }
     if !command_exists("flatpak") {
-        for id in &ids {
+        for id in ids {
             paths.record_failure(&format!("flatpak:{id}"));
         }
         return;
     }
 
-    let (installed_ids, pending_ids) = partition_pending_flatpaks(&ids, flatpak_installed);
+    let (installed_ids, pending_ids) = partition_pending_flatpaks(ids, flatpak_installed);
     for id in &installed_ids {
         paths.clear_failure(&format!("flatpak:{id}"));
     }

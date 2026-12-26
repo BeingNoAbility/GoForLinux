@@ -615,7 +615,6 @@ mod tests {
     use super::*;
     use crate::fat32::Fat32Builder;
     use crate::gpt;
-    use crate::iso9660::Iso9660Builder;
 
     /// Mock Windows `\\.\PhysicalDriveN` handle that strictly rejects any `SeekFrom::End`,
     /// `SeekFrom::Current`, unaligned seek offset, or unaligned read/write transfer size.
@@ -862,24 +861,12 @@ mod tests {
             fat.finish().unwrap();
         }
 
-        // Format Partition 2 (ISO 9660 Level 3 + Rock Ridge) through 4K AlignedSectorDevice.
+        // Write raw data to Partition 2 through 4K AlignedSectorDevice and verify readback.
         let p2_off = parts[1].first_lba * gpt::LBA;
-        let p2_len = (parts[1].last_lba - parts[1].first_lba + 1) * gpt::LBA;
-        {
-            let mut iso = Iso9660Builder::new(&mut dev, p2_off, p2_len, "GOFORLINUX")
-                .unwrap()
-                .with_max_extent_bytes(16 * 1024)
-                .unwrap();
-            iso.create_dir_all("casper").unwrap();
-            let squash = vec![0x5Au8; 40_000];
-            iso.write_file(
-                "casper/filesystem.squashfs",
-                &mut squash.as_slice(),
-                squash.len() as u64,
-            )
-            .unwrap();
-            iso.finish().unwrap();
-        }
+        let payload = vec![0x5Au8; 40_000];
+        dev.seek(SeekFrom::Start(p2_off)).unwrap();
+        dev.write_all(&payload).unwrap();
+        dev.flush().unwrap();
 
         // Verify FAT32 readback directly through `AlignedSectorDevice` (before unwrapping).
         {
@@ -898,19 +885,12 @@ mod tests {
             assert_eq!(s, "search --label GOFORLINUX");
         }
 
-        // Verify ISO 9660 readback directly through `AlignedSectorDevice`.
+        // Verify Partition 2 raw readback directly through `AlignedSectorDevice`.
         {
-            let iso_img =
-                hadris_iso::read::IsoImage::open(PartitionSlice::new(&mut dev, p2_off, p2_len))
-                    .unwrap();
-            assert!(iso_img.supports_rrip());
-            let entry = iso_img
-                .find_path("casper/filesystem.squashfs")
-                .unwrap()
-                .unwrap();
-            assert!(entry.is_multi_extent());
-            assert_eq!(entry.total_size(), 40_000);
-            assert_eq!(iso_img.read_file(&entry).unwrap(), vec![0x5Au8; 40_000]);
+            let mut back = vec![0u8; 40_000];
+            dev.seek(SeekFrom::Start(p2_off)).unwrap();
+            dev.read_exact(&mut back).unwrap();
+            assert_eq!(back, payload);
         }
 
         let raw = dev.into_inner().unwrap();

@@ -94,8 +94,10 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
         .collect::<Vec<_>>()
         .join("");
 
-    let mut apps: Vec<String> = ctx.software.native.iter().map(|a| a.name.clone()).collect();
+    let mut apps: Vec<String> = ctx.software.apt_packages.clone();
+    apps.extend(ctx.software.vendor_apt_repos.iter().map(|r| r.name.clone()));
     apps.extend(ctx.software.flatpak_ids.iter().cloned());
+    apps.extend(ctx.software.online_guided.iter().map(|g| g.name.clone()));
     let app_list = if apps.is_empty() {
         "<span class=\"muted\">Clean base system (no extra third-party desktop apps) / 纯净基线（未额外勾选第三方桌面软件）</span>"
             .to_string()

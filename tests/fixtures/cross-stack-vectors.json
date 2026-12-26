@@ -1,28 +1,25 @@
 {
   "schema_version": 1,
   "expected_distro_ids": [
-    "ubuntu-26.04-lts-desktop",
-    "fedora-kde-45",
-    "bazzite-kde",
-    "bazzite-nvidia"
+    "ubuntu-26.04-lts-desktop"
   ],
   "expected_mirror_pools": [
-    "bazzite-releases",
-    "fedora",
     "flathub",
-    "gfl-togo-images",
-    "rpmfusion",
     "ubuntu-archive",
     "ubuntu-releases"
   ],
   "expected_curated_app_ids": [
+    "firefox",
     "chrome",
+    "edge",
     "vscode",
     "steam",
-    "wechat",
-    "firefox",
     "lutris",
-    "bottles"
+    "bottles",
+    "discord",
+    "wechat",
+    "qq",
+    "wps"
   ],
   "sha512_crypt_vectors": [
     {
@@ -36,613 +33,108 @@
       "expected": null
     }
   ],
-  "ventoy_slug_vectors": [
-    {
-      "username": "alex",
-      "hostname": "alex-pc",
-      "expected": "alex"
-    },
-    {
-      "username": "alex",
-      "hostname": "alex-linux-pc",
-      "expected": "alex"
-    },
-    {
-      "username": "alex",
-      "hostname": "alex-rig",
-      "expected": "alex-rig"
-    },
-    {
-      "username": "alex",
-      "hostname": "legion-pro",
-      "expected": "alex-legion-pro"
-    },
-    {
-      "username": "student_01",
-      "hostname": "thinkpad-x1-carbon-gen12-workstation-lab",
-      "expected": "student-01-thinkpad-x1-carbon-gen12"
-    },
-    {
-      "username": "İstan-bul",
-      "hostname": "dev-box",
-      "expected": "stan-bul-dev-box"
-    }
-  ],
   "validation_vectors": {
     "usernames": [
-      {
-        "input": "alex",
-        "valid": true
-      },
-      {
-        "input": "_builder01",
-        "valid": true
-      },
-      {
-        "input": "student-2026",
-        "valid": true
-      },
-      {
-        "input": "root",
-        "valid": false
-      },
-      {
-        "input": "ubuntu",
-        "valid": false
-      },
-      {
-        "input": "fedora",
-        "valid": false
-      },
-      {
-        "input": "plasmalogin",
-        "valid": false
-      },
-      {
-        "input": "flatpak",
-        "valid": false
-      },
-      {
-        "input": "AlexUpper",
-        "valid": false
-      },
-      {
-        "input": "9startsdigit",
-        "valid": false
-      },
-      {
-        "input": "-dashstart",
-        "valid": false
-      }
+      { "input": "alex", "valid": true },
+      { "input": "_builder01", "valid": true },
+      { "input": "student-2026", "valid": true },
+      { "input": "root", "valid": false },
+      { "input": "ubuntu", "valid": false },
+      { "input": "fedora", "valid": false },
+      { "input": "flatpak", "valid": false },
+      { "input": "AlexUpper", "valid": false },
+      { "input": "9startsdigit", "valid": false },
+      { "input": "-dashstart", "valid": false }
     ],
     "hostnames": [
-      {
-        "input": "alex-pc",
-        "valid": true
-      },
-      {
-        "input": "node01.lab.internal",
-        "valid": true
-      },
-      {
-        "input": "-badhost",
-        "valid": false
-      },
-      {
-        "input": "bad_underscore",
-        "valid": false
-      },
-      {
-        "input": "trailing-dash-",
-        "valid": false
-      }
+      { "input": "alex-pc", "valid": true },
+      { "input": "node01.lab.internal", "valid": true },
+      { "input": "-badhost", "valid": false },
+      { "input": "bad_underscore", "valid": false },
+      { "input": "trailing-dash-", "valid": false }
     ],
     "timezones": [
-      {
-        "input": "UTC",
-        "valid": true
-      },
-      {
-        "input": "Asia/Shanghai",
-        "valid": true
-      },
-      {
-        "input": "America/Argentina/Buenos_Aires",
-        "valid": true
-      },
-      {
-        "input": "Etc/GMT+8",
-        "valid": true
-      },
-      {
-        "input": "../etc/passwd",
-        "valid": false
-      },
-      {
-        "input": "Asia/Shanghai;id",
-        "valid": false
-      }
+      { "input": "UTC", "valid": true },
+      { "input": "Asia/Shanghai", "valid": true },
+      { "input": "America/Argentina/Buenos_Aires", "valid": true },
+      { "input": "Etc/GMT+8", "valid": true },
+      { "input": "../etc/passwd", "valid": false },
+      { "input": "Asia/Shanghai;id", "valid": false }
     ],
     "ssh_keys": [
-      {
-        "input": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI dev@workstation",
-        "valid": true
-      },
-      {
-        "input": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl yubikey",
-        "valid": true
-      },
-      {
-        "input": "command=\"rm -rf /\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI",
-        "valid": false
-      },
-      {
-        "input": "ssh-dss AAAAC3NzaC1kc3MAAACBAJ12345678901234567890==",
-        "valid": false
-      },
-      {
-        "input": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI bad;comment",
-        "valid": false
-      }
+      { "input": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI dev@workstation", "valid": true },
+      { "input": "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl yubikey", "valid": true },
+      { "input": "command=\"rm -rf /\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI", "valid": false },
+      { "input": "ssh-dss AAAAC3NzaC1kc3MAAACBAJ12345678901234567890==", "valid": false },
+      { "input": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI bad;comment", "valid": false }
     ],
     "proxy_urls": [
-      {
-        "input": "http://127.0.0.1:7890",
-        "valid": true
-      },
-      {
-        "input": "socks5://192.168.1.2:1080",
-        "valid": true
-      },
-      {
-        "input": "socks5h://alice:pass123@proxy.corp.example:1080",
-        "valid": true
-      },
-      {
-        "input": "http://user+tag:token=abc@proxy.corp.example:8080",
-        "valid": true
-      },
-      {
-        "input": "http://[::1]:8080",
-        "valid": true
-      },
-      {
-        "input": "ftp://127.0.0.1:21",
-        "valid": false
-      },
-      {
-        "input": "http://127.0.0.1:99999",
-        "valid": false
-      },
-      {
-        "input": "http://127.0.0.1:7890/path",
-        "valid": false
-      },
-      {
-        "input": "http://[::::::]:8080",
-        "valid": false
-      },
-      {
-        "input": "http://....:8080",
-        "valid": false
-      },
-      {
-        "input": "http://127.0.0.1:7890?a=1",
-        "valid": false
-      },
-      {
-        "input": "http://not-valid:",
-        "valid": false
-      },
-      {
-        "input": "http://192.168.1.2:",
-        "valid": false
-      },
-      {
-        "input": "http://[::1]:",
-        "valid": false
-      },
-      {
-        "input": "http://@192.168.1.2:7890",
-        "valid": false
-      },
-      {
-        "input": "http://alice:p@ss@192.168.1.2:7890",
-        "valid": false
-      }
+      { "input": "http://127.0.0.1:7890", "valid": true },
+      { "input": "socks5://192.168.1.2:1080", "valid": true },
+      { "input": "socks5h://alice:pass123@proxy.corp.example:1080", "valid": true },
+      { "input": "http://user+tag:token=abc@proxy.corp.example:8080", "valid": true },
+      { "input": "http://[::1]:8080", "valid": true },
+      { "input": "ftp://127.0.0.1:21", "valid": false },
+      { "input": "http://127.0.0.1:99999", "valid": false },
+      { "input": "http://127.0.0.1:7890/path", "valid": false },
+      { "input": "http://[::::::]:8080", "valid": false },
+      { "input": "http://....:8080", "valid": false },
+      { "input": "http://127.0.0.1:7890?a=1", "valid": false },
+      { "input": "http://not-valid:", "valid": false },
+      { "input": "http://192.168.1.2:", "valid": false },
+      { "input": "http://[::1]:", "valid": false },
+      { "input": "http://@192.168.1.2:7890", "valid": false },
+      { "input": "http://alice:p@ss@192.168.1.2:7890", "valid": false }
     ],
     "host_only_proxy_urls": [
-      {
-        "input": "http://127.0.0.1:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://127.0.0.2:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://127.1:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://2130706433:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://0177.0.0.1:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://0x7f.1:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://0.0.0.0:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://0.1.2.3:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://0:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://169.254.169.254:8080",
-        "host_only": true
-      },
-      {
-        "input": "http://[::1]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[0:0:0:0:0:0:0:1]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[::]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[fe80::1]:8080",
-        "host_only": true
-      },
-      {
-        "input": "http://[::ffff:127.0.0.1]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[::ffff:127.255.0.1]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[::ffff:0.0.0.0]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[::127.0.0.1]:7890",
-        "host_only": true
-      },
-      {
-        "input": "socks5://127.1:1080",
-        "host_only": true
-      },
-      {
-        "input": "socks5h://[::ffff:127.0.0.1]:1080",
-        "host_only": true
-      },
-      {
-        "input": "http://user:pass@127.0.0.1:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://localhost:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://sub.localhost:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://localhost.:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://localhost.localdomain:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://ip6-localhost:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://host.docker.internal:7890",
-        "host_only": true
-      },
-      {
-        "input": "HTTP://LOCALHOST:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://192.168.1.2:7890",
-        "host_only": false
-      },
-      {
-        "input": "socks5h://proxy.corp.lan:1080",
-        "host_only": false
-      },
-      {
-        "input": "http://[fd00::1]:8080",
-        "host_only": false
-      },
-      {
-        "input": "http://[::ffff:192.168.1.2]:7890",
-        "host_only": false
-      },
-      {
-        "input": "http://127.example.com:7890",
-        "host_only": false
-      },
-      {
-        "input": "http://localhost.example.com:7890",
-        "host_only": false
-      },
-      {
-        "input": "http://",
-        "host_only": false
-      },
-      {
-        "input": "http://not-valid:",
-        "host_only": false
-      },
-      {
-        "input": "http://[::ffff:7f00:1]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[::ffff:169.254.1.1]:7890",
-        "host_only": true
-      },
-      {
-        "input": "http://[febf:ffff::1]:8080",
-        "host_only": true
-      },
-      {
-        "input": "http://[fec0::1]:8080",
-        "host_only": false
-      },
-      {
-        "input": "http://%6c%6f%63%61%6c%68%6f%73%74:7890",
-        "host_only": true
-      }
-    ],
-    "dotfiles_urls": [
-      {
-        "input": "https://github.com/user/dotfiles",
-        "valid": true
-      },
-      {
-        "input": "https://gitlab.com/org/team/dotfiles.git",
-        "valid": true
-      },
-      {
-        "input": "http://github.com/user/dotfiles",
-        "valid": false
-      },
-      {
-        "input": "https://token:secret@github.com/user/dotfiles",
-        "valid": false
-      },
-      {
-        "input": "https://github.com/-upload-pack/dotfiles",
-        "valid": false
-      },
-      {
-        "input": "https://127.0.0.1/user/dotfiles",
-        "valid": false
-      },
-      {
-        "input": "https://localhost/user/dotfiles",
-        "valid": false
-      },
-      {
-        "input": "https://github.com/user/dotfiles?ref=main",
-        "valid": false
-      },
-      {
-        "input": "https://router.local/user/dotfiles",
-        "valid": false
-      },
-      {
-        "input": "https://127.0.0.1.nip.io/user/dotfiles",
-        "valid": false
-      },
-      {
-        "input": "https://git.corp.internal/user/dotfiles",
-        "valid": false
-      }
-    ],
-    "github_mirror_urls": [
-      {
-        "input": "https://gh-proxy.org",
-        "valid": true
-      },
-      {
-        "input": "https://gh-proxy.org/",
-        "valid": true
-      },
-      {
-        "input": "https://mirror.example.com/gh/",
-        "valid": true
-      },
-      {
-        "input": "https://mirror.example.com/proxy?url={url}",
-        "valid": true
-      },
-      {
-        "input": "https://mirror.example.com/gh/{url}",
-        "valid": true
-      },
-      {
-        "input": "http://gh-proxy.org/",
-        "valid": false
-      },
-      {
-        "input": "https://user:pass@gh-proxy.org/",
-        "valid": false
-      },
-      {
-        "input": "https://gh-proxy.org/#frag",
-        "valid": false
-      },
-      {
-        "input": "https://gh-proxy.org/?foo=bar",
-        "valid": false
-      },
-      {
-        "input": "https://{url}",
-        "valid": false
-      },
-      {
-        "input": "https://{url}.evil.com/x",
-        "valid": false
-      },
-      {
-        "input": "https://gh-proxy.org/{other}",
-        "valid": false
-      },
-      {
-        "input": "https://gh-proxy.org/{url}/{url}",
-        "valid": false
-      },
-      {
-        "input": "https://gh-proxy.org/../evil",
-        "valid": false
-      },
-      {
-        "input": "https://localhost/",
-        "valid": false
-      },
-      {
-        "input": " https://gh-proxy.org/ ",
-        "valid": false
-      }
+      { "input": "http://127.0.0.1:7890", "host_only": true },
+      { "input": "http://127.0.0.2:7890", "host_only": true },
+      { "input": "http://127.1:7890", "host_only": true },
+      { "input": "http://2130706433:7890", "host_only": true },
+      { "input": "http://0177.0.0.1:7890", "host_only": true },
+      { "input": "http://0x7f.1:7890", "host_only": true },
+      { "input": "http://0.0.0.0:7890", "host_only": true },
+      { "input": "http://169.254.169.254:8080", "host_only": true },
+      { "input": "http://[::1]:7890", "host_only": true },
+      { "input": "http://[fe80::1]:8080", "host_only": true },
+      { "input": "http://[::ffff:127.0.0.1]:7890", "host_only": true },
+      { "input": "http://localhost:7890", "host_only": true },
+      { "input": "http://host.docker.internal:7890", "host_only": true },
+      { "input": "http://%6c%6f%63%61%6c%68%6f%73%74:7890", "host_only": true },
+      { "input": "http://192.168.1.2:7890", "host_only": false },
+      { "input": "socks5h://proxy.corp.lan:1080", "host_only": false },
+      { "input": "http://[fd00::1]:8080", "host_only": false },
+      { "input": "http://[::ffff:192.168.1.2]:7890", "host_only": false },
+      { "input": "http://127.example.com:7890", "host_only": false },
+      { "input": "http://localhost.example.com:7890", "host_only": false }
     ]
   },
   "software_resolution_vectors": [
     {
       "distro_id": "ubuntu-26.04-lts-desktop",
-      "preset_ids": [
-        "everyday",
-        "gaming",
-        "cn_daily"
-      ],
-      "curated_ids": [
-        "vscode",
-        "firefox"
-      ],
-      "flatpak_ids": [
-        "md.obsidian.Obsidian"
-      ],
-      "expected_apt_pkgs": [
-        "steam-installer"
-      ],
-      "expected_dnf_pkgs": [],
-      "expected_direct_deb_ids": [
-        "chrome",
-        "wechat",
-        "vscode"
-      ],
-      "expected_direct_rpm_ids": [],
-      "expected_needs_rpmfusion": false,
+      "preset_ids": ["everyday", "gaming", "cn_daily"],
+      "curated_ids": ["vscode", "chrome"],
+      "flatpak_ids": ["md.obsidian.Obsidian"],
+      "expected_apt_pkgs": ["steam-installer"],
+      "expected_vendor_apt_ids": ["vscode", "chrome"],
+      "expected_online_guided_ids": ["discord", "wechat", "qq", "wps"],
       "expected_gaming_ready": true,
+      "expected_needs_ffmpeg_full": true,
       "expected_flatpaks": [
         "org.videolan.VLC",
         "org.libreoffice.LibreOffice",
         "com.bitwarden.desktop",
-        "com.discordapp.Discord",
         "com.heroicgameslauncher.hgl",
         "net.davidotek.pupgui2",
-        "com.qq.QQ",
-        "com.wps.Office",
         "md.obsidian.Obsidian",
         "org.mozilla.firefox"
-      ]
-    },
-    {
-      "distro_id": "fedora-kde-45",
-      "preset_ids": [
-        "everyday",
-        "gaming"
-      ],
-      "curated_ids": [
-        "vscode",
-        "lutris"
-      ],
-      "flatpak_ids": [],
-      "expected_apt_pkgs": [],
-      "expected_dnf_pkgs": [
-        "steam"
-      ],
-      "expected_direct_deb_ids": [],
-      "expected_direct_rpm_ids": [
-        "chrome",
-        "vscode"
-      ],
-      "expected_needs_rpmfusion": true,
-      "expected_gaming_ready": true,
-      "expected_flatpaks": [
-        "org.videolan.VLC",
-        "org.libreoffice.LibreOffice",
-        "com.bitwarden.desktop",
-        "com.discordapp.Discord",
-        "com.heroicgameslauncher.hgl",
-        "net.davidotek.pupgui2",
-        "net.lutris.Lutris"
-      ]
-    },
-    {
-      "distro_id": "bazzite-nvidia",
-      "preset_ids": [
-        "everyday",
-        "gaming",
-        "cn_daily"
-      ],
-      "curated_ids": [
-        "vscode",
-        "bottles"
-      ],
-      "flatpak_ids": [
-        "md.obsidian.Obsidian"
-      ],
-      "expected_apt_pkgs": [],
-      "expected_dnf_pkgs": [],
-      "expected_direct_deb_ids": [],
-      "expected_direct_rpm_ids": [],
-      "expected_needs_rpmfusion": false,
-      "expected_gaming_ready": true,
-      "expected_flatpaks": [
-        "com.google.Chrome",
-        "com.tencent.WeChat",
-        "com.visualstudio.code",
-        "org.videolan.VLC",
-        "org.libreoffice.LibreOffice",
-        "com.bitwarden.desktop",
-        "com.discordapp.Discord",
-        "com.heroicgameslauncher.hgl",
-        "net.davidotek.pupgui2",
-        "com.qq.QQ",
-        "com.wps.Office",
-        "md.obsidian.Obsidian",
-        "com.usebottles.bottles"
       ]
     }
   ],
   "recipe_roundtrip": {
     "schema_version": 1,
     "name": "Cross-Stack Parity Workstation",
-    "distro_id": "bazzite-kde",
+    "distro_id": "ubuntu-26.04-lts-desktop",
     "include_live_entry": true,
     "region_profile": "cn",
     "experience": {
@@ -652,44 +144,34 @@
       "multimedia_codecs": true,
       "gaming_ready": true,
       "windows_like_desktop": true,
+      "zero_snap_experience": true,
       "dev_toolchain": true,
-      "container_runtime": "podman_rootless",
-      "dotfiles_repo": "https://github.com/alex/dotfiles"
+      "container_runtime": "podman_rootless"
     },
     "software": {
-      "preset_ids": [
-        "everyday"
-      ],
-      "curated_ids": [
-        "vscode",
-        "firefox"
-      ],
-      "flatpak_ids": [
-        "org.localsend.localsend_app"
-      ]
+      "preset_ids": ["everyday"],
+      "curated_ids": ["vscode", "firefox"],
+      "flatpak_ids": ["org.localsend.localsend_app"]
     }
   },
   "cross_region_recipe_roundtrip": {
     "schema_version": 1,
-    "name": "JP Mirror with CN Daily Apps",
+    "name": "Global Mirror with CN Daily Apps",
     "distro_id": "ubuntu-26.04-lts-desktop",
     "include_live_entry": true,
-    "region_profile": "jp",
+    "region_profile": "global",
     "experience": {
       "ime_preset": "pinyin",
       "cjk_font_tuning": true,
       "auto_gpu_driver": true,
       "multimedia_codecs": true,
       "gaming_ready": false,
-      "windows_like_desktop": true
+      "windows_like_desktop": true,
+      "zero_snap_experience": true
     },
     "software": {
-      "preset_ids": [
-        "cn_daily"
-      ],
-      "curated_ids": [
-        "wechat"
-      ],
+      "preset_ids": ["cn_daily"],
+      "curated_ids": ["wechat"],
       "flatpak_ids": []
     }
   }

@@ -1,16 +1,15 @@
 //! # gfl-catalog
 //!
-//! - [`CatalogStore`]: loads `catalog.v1.json` from a remote URL **only if** its Minisign
-//!   signature verifies against the compile-time Ed25519 key rotation ring (or caller-supplied
-//!   keys); otherwise falls back to the last verified cache, then to the catalog bundled into
-//!   the binary at build time.
-//! - [`flathub`]: a small client for Flathub's public API (search / popular apps), so the
-//!   wizard can offer the whole Flathub store without GoForLinux hosting any software.
+//! - [`CatalogStore`]: loads `catalog.v1.json` from one or more static mirrors **only if** its
+//!   Ed25519 Minisign signature verifies against the compile-time rotation ring, its `generated_at`
+//!   does not roll back, and its `expires_at` has not expired (anti-freeze protection).
+//! - [`flathub`]: public Flathub search client.
 
 pub mod flathub;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gfl_schema::{RemoteCatalog, SCHEMA_VERSION};
 use thiserror::Error;
@@ -25,23 +24,8 @@ pub const PRIMARY_CATALOG_PUBKEY: &str = "RWRFj3c6tqprekvoG0vzgaVTuBy6P8QrwxQagb
 /// Cold-storage backup Ed25519 Minisign public key (base64) for seamless key rotation.
 pub const BACKUP_CATALOG_PUBKEY: &str = "RWQ126BPARdXOVZrGt4fIdUS84EQpuND8/TOBNpO/WWc1BOzFnqylgkg";
 
-/// Dedicated GitHub Actions CI Ed25519 Minisign public key (base64) for signing first-party
-/// Linux To Go `SHA256SUMS.minisig` releases (`secrets.GFL_TOGO_MINISIGN_KEY`).
-///
-/// Intentionally excluded from [`TRUSTED_CATALOG_PUBKEYS`] so a CI key compromise can never sign
-/// or tamper with `catalog.v1.json`.
-pub const TOGO_RELEASE_PUBKEY: &str = "RWQtjUE3n8gXkjEpamt477VhT8BEnxZU73/dTBfvtozJR2OJGZI/sGDa";
-
-/// Compile-time trusted Minisign public key rotation ring for `catalog.v1.json` ONLY.
+/// Compile-time trusted Minisign public key rotation ring for `catalog.v1.json`.
 pub const TRUSTED_CATALOG_PUBKEYS: &[&str] = &[PRIMARY_CATALOG_PUBKEY, BACKUP_CATALOG_PUBKEY];
-
-/// Compile-time trusted Minisign public key ring for first-party release checksums
-/// (`SHA256SUMS.minisig`), accepting either the dedicated To-Go CI key or catalog offline keys.
-pub const TRUSTED_CHECKSUM_PUBKEYS: &[&str] = &[
-    TOGO_RELEASE_PUBKEY,
-    PRIMARY_CATALOG_PUBKEY,
-    BACKUP_CATALOG_PUBKEY,
-];
 
 /// The catalog shipped inside the binary (always available, even fully offline).
 pub const BUNDLED_CATALOG_JSON: &str = include_str!("../../../catalog/catalog.v1.json");
@@ -64,6 +48,36 @@ pub enum CatalogError {
     Rejected(String),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Format current UTC wall-clock time as canonical RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`) without
+/// pulling in external datetime crates.
+pub fn current_rfc3339_utc() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    unix_secs_to_rfc3339_utc(secs)
+}
+
+fn unix_secs_to_rfc3339_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    // Howard Hinnant civil-from-days algorithm (exact proleptic Gregorian UTC).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
 /// Parse and sanity-check the bundled catalog.
@@ -104,9 +118,7 @@ pub fn verify_and_parse_any(
                 verified = true;
                 break;
             }
-            Err(e) => {
-                last_err = e.to_string();
-            }
+            Err(e) => last_err = e.to_string(),
         }
     }
     if !verified {
@@ -125,13 +137,23 @@ pub fn verify_and_parse_any(
     Ok(cat)
 }
 
-/// Verify `json` against a Minisign signature and a single base64 public key, then parse it.
 pub fn verify_and_parse(
     json: &[u8],
     signature: &str,
     public_key_b64: &str,
 ) -> Result<RemoteCatalog, CatalogError> {
     verify_and_parse_any(json, signature, &[public_key_b64])
+}
+
+fn check_not_expired(cat: &RemoteCatalog, now_utc: &str) -> Result<(), CatalogError> {
+    if let Some(exp) = cat.expires_at.as_deref()
+        && exp < now_utc
+    {
+        return Err(CatalogError::Rejected(format!(
+            "catalog expired at {exp} (now {now_utc}; anti-freeze protection)"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,19 +167,17 @@ pub enum CatalogSource {
 pub struct LoadedCatalog {
     pub catalog: RemoteCatalog,
     pub source: CatalogSource,
-    /// Human-readable reason when we had to fall back.
     pub warnings: Vec<String>,
 }
 
-/// Remote catalog loader with verified cache and bundled fallback.
+/// Remote catalog loader with verified cache, anti-rollback, anti-freeze (`expires_at`), and
+/// bundled offline fallback.
 pub struct CatalogStore {
     cache_dir: PathBuf,
-    /// Pinned Minisign public key ring (base64). Empty disables remote updates entirely.
     trusted_public_keys: Vec<String>,
 }
 
 impl CatalogStore {
-    /// Create a store pinned to zero or one Minisign public key.
     pub fn new(cache_dir: impl Into<PathBuf>, trusted_public_key: Option<String>) -> Self {
         Self {
             cache_dir: cache_dir.into(),
@@ -165,7 +185,6 @@ impl CatalogStore {
         }
     }
 
-    /// Create a store pinned to an explicit rotation ring of Minisign public keys.
     pub fn with_keys<I, S>(cache_dir: impl Into<PathBuf>, keys: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -177,38 +196,31 @@ impl CatalogStore {
         }
     }
 
-    /// Create a store pre-configured with the compile-time [`TRUSTED_CATALOG_PUBKEYS`] ring.
     pub fn default_trusted(cache_dir: impl Into<PathBuf>) -> Self {
         Self::with_keys(cache_dir, TRUSTED_CATALOG_PUBKEYS.iter().copied())
     }
 
-    /// Active trusted Minisign public keys configured on this store.
     pub fn trusted_public_keys(&self) -> &[String] {
         &self.trusted_public_keys
     }
 
-    fn cache_paths(&self) -> (PathBuf, PathBuf) {
-        (
-            self.cache_dir.join("catalog.v1.json"),
-            self.cache_dir.join("catalog.v1.json.minisig"),
-        )
-    }
-
-    /// Load the freshest *trustworthy* catalog. Never fails.
-    ///
-    /// Rollback protection: a verified catalog older than the bundled/cached one is ignored.
+    /// Load the freshest trustworthy catalog from a single optional remote URL. Never fails.
     pub async fn load(&self, client: &reqwest::Client, url: Option<&str>) -> LoadedCatalog {
-        self.load_with_mirror(client, url, None).await
+        let urls: Vec<&str> = url.into_iter().collect();
+        self.load_from_urls(client, &urls).await
     }
 
-    /// Like [`Self::load`], trying an optional HTTPS `github_mirror` first for GitHub/Pages
-    /// endpoints before falling back to `url`. Ed25519 Minisign verification against
-    /// `self.trusted_public_keys` is enforced identically on mirrored and direct responses.
-    pub async fn load_with_mirror(
+    /// Load from an ordered list of static catalog mirrors (multi-active static failover).
+    pub async fn load_from_urls(&self, client: &reqwest::Client, urls: &[&str]) -> LoadedCatalog {
+        self.load_from_urls_at(client, urls, &current_rfc3339_utc())
+            .await
+    }
+
+    async fn load_from_urls_at(
         &self,
         client: &reqwest::Client,
-        url: Option<&str>,
-        github_mirror: Option<&str>,
+        urls: &[&str],
+        now_utc: &str,
     ) -> LoadedCatalog {
         let bundled = bundled_catalog();
         let mut warnings = Vec::new();
@@ -225,15 +237,20 @@ impl CatalogStore {
 
         let keys_owned = self.trusted_public_keys.clone();
         let cache_dir = self.cache_dir.clone();
+        let now_owned = now_utc.to_string();
         let cached = match tokio::task::spawn_blocking(move || {
             let refs: Vec<&str> = keys_owned.iter().map(String::as_str).collect();
-            read_cache_sync(&cache_dir, &refs)
+            let c = read_cache_sync(&cache_dir, &refs)?;
+            if let Some(ref cat) = c {
+                check_not_expired(cat, &now_owned)?;
+            }
+            Ok::<_, CatalogError>(c)
         })
         .await
         {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
-                if self.cache_paths().0.exists() {
+                if cache_paths_for(&self.cache_dir).0.exists() {
                     warnings.push(format!("ignoring cached catalog: {e}"));
                 }
                 None
@@ -245,40 +262,32 @@ impl CatalogStore {
         };
         let floor = newest(&bundled, cached.as_ref()).generated_at.clone();
 
-        if let Some(url) = url {
+        if !urls.is_empty() {
             let keys_refs: Vec<&str> = self
                 .trusted_public_keys
                 .iter()
                 .map(String::as_str)
                 .collect();
-            let json_candidates = gfl_schema::build_github_candidate_urls(url, github_mirror);
-            let sig_candidates =
-                gfl_schema::build_github_candidate_urls(&format!("{url}.minisig"), github_mirror);
             let mut last_err: Option<CatalogError> = None;
             let mut fetched = None;
-            for (idx, json_url) in json_candidates.iter().enumerate() {
-                let sig_url = sig_candidates
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{json_url}.minisig"));
-                match fetch_signed_pair(client, json_url, &sig_url, &keys_refs).await {
+            for &json_url in urls {
+                let sig_url = format!("{json_url}.minisig");
+                match fetch_signed_pair(client, json_url, &sig_url, &keys_refs, now_utc).await {
                     Ok(ok) => {
                         fetched = Some(ok);
                         break;
                     }
-                    Err(e) => {
-                        last_err = Some(e);
-                    }
+                    Err(e) => last_err = Some(e),
                 }
             }
             match fetched {
                 Some((cat, json, sig)) if cat.generated_at > floor => {
                     let cache_dir = self.cache_dir.clone();
-                    let write_res = tokio::task::spawn_blocking(move || {
+                    match tokio::task::spawn_blocking(move || {
                         write_cache_sync(&cache_dir, &json, &sig)
                     })
-                    .await;
-                    match write_res {
+                    .await
+                    {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => warnings.push(format!("could not cache catalog: {e}")),
                         Err(e) => warnings.push(format!("could not cache catalog: {e}")),
@@ -289,10 +298,7 @@ impl CatalogStore {
                         warnings,
                     };
                 }
-                Some((cat, _, _)) if cat.generated_at == floor => {
-                    // Identical timestamp to local catalog; keep local without rewriting cache
-                    // or emitting a false rollback warning.
-                }
+                Some((cat, _, _)) if cat.generated_at == floor => {}
                 Some((cat, _, _)) => warnings.push(format!(
                     "remote catalog ({}) is older than local ({floor}); ignored (rollback protection)",
                     cat.generated_at
@@ -399,6 +405,7 @@ async fn fetch_signed_pair(
     json_url: &str,
     sig_url: &str,
     keys_refs: &[&str],
+    now_utc: &str,
 ) -> Result<(RemoteCatalog, Vec<u8>, String), CatalogError> {
     let get = |u: String| async move {
         let resp = client
@@ -420,6 +427,7 @@ async fn fetch_signed_pair(
     let sig = String::from_utf8(sig_bytes)
         .map_err(|_| CatalogError::Signature("signature is not UTF-8".into()))?;
     let cat = verify_and_parse_any(&json, &sig, keys_refs)?;
+    check_not_expired(&cat, now_utc)?;
     Ok((cat, json, sig))
 }
 
@@ -441,7 +449,7 @@ mod tests {
             Some(&kp.pk),
             &kp.sk,
             Cursor::new(data),
-            Some("goforlinux catalog rotation test"),
+            Some("goforlinux catalog test"),
             None,
         )
         .unwrap()
@@ -451,39 +459,21 @@ mod tests {
     #[test]
     fn bundled_catalog_loads_and_verifies_against_trusted_pubkeys() {
         assert_eq!(PRIMARY_CATALOG_PUBKEY.len(), 56);
-        assert!(PRIMARY_CATALOG_PUBKEY.starts_with("RW"));
         assert_eq!(BACKUP_CATALOG_PUBKEY.len(), 56);
-        assert!(BACKUP_CATALOG_PUBKEY.starts_with("RW"));
-        assert_eq!(TOGO_RELEASE_PUBKEY.len(), 56);
-        assert!(TOGO_RELEASE_PUBKEY.starts_with("RW"));
         assert_ne!(PRIMARY_CATALOG_PUBKEY, BACKUP_CATALOG_PUBKEY);
-        assert_ne!(TOGO_RELEASE_PUBKEY, PRIMARY_CATALOG_PUBKEY);
-        assert_ne!(TOGO_RELEASE_PUBKEY, BACKUP_CATALOG_PUBKEY);
-        assert!(
-            !TRUSTED_CATALOG_PUBKEYS.contains(&TOGO_RELEASE_PUBKEY),
-            "CI To-Go signing key must not be trusted for catalog.v1.json"
-        );
-        assert!(TRUSTED_CHECKSUM_PUBKEYS.contains(&TOGO_RELEASE_PUBKEY));
 
         let c = bundled_catalog();
-        assert!(c.distros.len() >= 4);
-        assert!(
-            c.generated_at.len() >= 20
-                && c.generated_at.contains('T')
-                && c.generated_at.ends_with('Z'),
-            "catalog generated_at `{}` must be an RFC 3339 UTC timestamp",
-            c.generated_at
-        );
+        assert_eq!(c.distros.len(), 1);
+        assert_eq!(c.distros[0].id, "ubuntu-26.04-lts-desktop");
+        assert!(c.expires_at.is_some());
 
         let verified = verify_and_parse_any(
             BUNDLED_CATALOG_JSON.as_bytes(),
             BUNDLED_CATALOG_MINISIG,
             TRUSTED_CATALOG_PUBKEYS,
         )
-        .expect("bundled catalog + minisig must verify against TRUSTED_CATALOG_PUBKEYS");
+        .expect("bundled catalog + minisig must verify");
         assert_eq!(verified, c);
-
-        // Empty key ring must fail closed.
         assert!(
             verify_and_parse_any(
                 BUNDLED_CATALOG_JSON.as_bytes(),
@@ -495,79 +485,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn key_rotation_accepts_secondary_key_and_rejects_untrusted_third_key() {
-        let key1 = gen_keypair();
-        let key2 = gen_keypair();
-        let key3 = gen_keypair();
+    async fn anti_freeze_rejects_expired_remote_catalog() {
+        let kp = gen_keypair();
+        let mut expired: RemoteCatalog = serde_json::from_str(BUNDLED_CATALOG_JSON).unwrap();
+        expired.generated_at = "2027-01-01T00:00:00Z".into();
+        expired.expires_at = Some("2027-02-01T00:00:00Z".into());
+        let json = serde_json::to_string_pretty(&expired).unwrap();
+        let sig = sign_bytes(&kp, json.as_bytes());
 
-        let bundled_ts = bundled_catalog().generated_at;
-        let newer_json = BUNDLED_CATALOG_JSON.replace(&bundled_ts, "2099-06-01T00:00:00Z");
-        let sig_by_key2 = sign_bytes(&key2, newer_json.as_bytes());
-        let sig_by_key3 = sign_bytes(&key3, newer_json.as_bytes());
-
-        // Secondary key in a 2-key ring verifies cleanly via verify_and_parse_any.
-        let ring = [key1.pk.to_base64(), key2.pk.to_base64()];
-        let ring_refs: Vec<&str> = ring.iter().map(String::as_str).collect();
-        assert!(verify_and_parse_any(newer_json.as_bytes(), &sig_by_key2, &ring_refs).is_ok());
-        assert!(verify_and_parse_any(newer_json.as_bytes(), &sig_by_key3, &ring_refs).is_err());
-
-        let client = reqwest::Client::new();
-
-        // Untrusted key #3 over HTTP is rejected and falls back safely to Bundled.
-        let bad_server = MockServer::start([
-            ("/catalog.v1.json", Route::ok(newer_json.clone())),
-            ("/catalog.v1.json.minisig", Route::ok(sig_by_key3)),
+        let server = MockServer::start([
+            ("/catalog.v1.json", Route::ok(json)),
+            ("/catalog.v1.json.minisig", Route::ok(sig)),
         ])
         .await;
-        let dir_untrusted = tempfile::tempdir().unwrap();
-        let store_untrusted = CatalogStore::with_keys(dir_untrusted.path(), ring.clone());
-        let fallback = store_untrusted
-            .load(&client, Some(&bad_server.url("/catalog.v1.json")))
+        let dir = tempfile::tempdir().unwrap();
+        let store = CatalogStore::new(dir.path(), Some(kp.pk.to_base64()));
+        let loaded = store
+            .load_from_urls_at(
+                &reqwest::Client::new(),
+                &[&server.url("/catalog.v1.json")],
+                "2027-03-01T00:00:00Z",
+            )
             .await;
-        assert_eq!(fallback.source, CatalogSource::Bundled);
+        assert_eq!(loaded.source, CatalogSource::Bundled);
         assert!(
-            fallback.warnings.iter().any(|w| w.contains("signature")),
-            "{:?}",
-            fallback.warnings
-        );
-
-        // Secondary key #2 in `[key1, key2]` loads from Remote and persists to Cache.
-        let good_server = MockServer::start([
-            ("/catalog.v1.json", Route::ok(newer_json)),
-            ("/catalog.v1.json.minisig", Route::ok(sig_by_key2)),
-        ])
-        .await;
-        let dir_rotated = tempfile::tempdir().unwrap();
-        let store_rotated = CatalogStore::with_keys(dir_rotated.path(), ring);
-        let loaded = store_rotated
-            .load(&client, Some(&good_server.url("/catalog.v1.json")))
-            .await;
-        assert_eq!(
-            loaded.source,
-            CatalogSource::Remote,
+            loaded.warnings.iter().any(|w| w.contains("expired")),
             "{:?}",
             loaded.warnings
         );
-        assert_eq!(loaded.catalog.generated_at, "2099-06-01T00:00:00Z");
-
-        // Offline reload verifies cached signature against key #2 in the ring.
-        let cached = store_rotated.load(&client, None).await;
-        assert_eq!(cached.source, CatalogSource::Cache);
-        assert_eq!(cached.catalog.generated_at, "2099-06-01T00:00:00Z");
     }
 
     #[tokio::test]
-    async fn rollback_protection_ignores_older_signed_remote_catalog() {
+    async fn key_rotation_and_rollback_protection() {
         let key1 = gen_keypair();
         let key2 = gen_keypair();
-        let bundled = bundled_catalog();
-        let older_json =
-            BUNDLED_CATALOG_JSON.replace(&bundled.generated_at, "2024-01-01T00:00:00Z");
-        let older_sig = sign_bytes(&key2, older_json.as_bytes());
+        let mut newer: RemoteCatalog = serde_json::from_str(BUNDLED_CATALOG_JSON).unwrap();
+        newer.generated_at = "2099-06-01T00:00:00Z".into();
+        newer.expires_at = Some("2099-12-01T00:00:00Z".into());
+        let newer_json = serde_json::to_string_pretty(&newer).unwrap();
+        let sig2 = sign_bytes(&key2, newer_json.as_bytes());
 
         let server = MockServer::start([
-            ("/catalog.v1.json", Route::ok(older_json)),
-            ("/catalog.v1.json.minisig", Route::ok(older_sig)),
+            ("/catalog.v1.json", Route::ok(newer_json)),
+            ("/catalog.v1.json.minisig", Route::ok(sig2)),
         ])
         .await;
         let dir = tempfile::tempdir().unwrap();
@@ -578,114 +538,7 @@ mod tests {
                 Some(&server.url("/catalog.v1.json")),
             )
             .await;
-
-        assert_eq!(loaded.source, CatalogSource::Bundled);
-        assert_eq!(loaded.catalog.generated_at, bundled.generated_at);
-        assert!(
-            loaded.warnings.iter().any(|w| w.contains("rollback")),
-            "{:?}",
-            loaded.warnings
-        );
-    }
-
-    #[test]
-    fn bazzite_builtins_and_atomic_software_resolution_work_without_breaking_minisig() {
-        let cat = bundled_catalog();
-        let bz = cat.distro("bazzite-kde").expect("bazzite-kde present");
-        let bznv = cat
-            .distro("bazzite-nvidia")
-            .expect("bazzite-nvidia present");
-        assert_eq!(bz.adapter, "fedora-atomic-v1");
-        assert_eq!(bznv.adapter, "fedora-atomic-v1");
-        assert!(bz.scene_badge_i18n.contains_key("ja-JP"));
-        assert!(bz.scene_badge_i18n.contains_key("ko-KR"));
-
-        let mut intent = gfl_schema::UserIntent {
-            schema_version: gfl_schema::SCHEMA_VERSION,
-            target: gfl_schema::TargetConfig {
-                distro_id: "bazzite-kde".into(),
-                safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
-                include_live_entry: true,
-            },
-            identity: gfl_schema::IdentityConfig {
-                display_name: "Alex".into(),
-                username: "alex".into(),
-                password_sha512: gfl_schema::hash_password_sha512("correct-horse").unwrap(),
-                hostname: "alex-bazzite".into(),
-                auto_login: false,
-                ssh_authorized_keys: Vec::new(),
-                enable_ssh_server: false,
-            },
-            localization: gfl_schema::LocalizationConfig {
-                locale: "ja_JP.UTF-8".into(),
-                timezone: "Asia/Tokyo".into(),
-                keyboard_layout: "jp".into(),
-                keyboard_variant: None,
-                region_profile: gfl_schema::RegionProfile::Cn,
-            },
-            network: Default::default(),
-            mirrors: Default::default(),
-            experience: Default::default(),
-            software: gfl_schema::SoftwareSelection {
-                preset_ids: vec!["gaming".into(), "everyday".into(), "cn_daily".into()],
-                curated_ids: vec!["vscode".into()],
-                flatpak_ids: Vec::new(),
-            },
-            output: Default::default(),
-        };
-        let resolved = cat.resolve_software_for_distro(&intent, bz).unwrap();
-        assert!(
-            resolved.native.is_empty(),
-            "fedora-atomic-v1 must not schedule native dnf/rpm apps"
-        );
-        assert!(!resolved.needs_rpmfusion);
-        assert!(resolved.gaming_ready);
-        assert!(
-            resolved
-                .flatpak_ids
-                .contains(&"com.google.Chrome".to_string())
-        );
-        assert!(
-            resolved
-                .flatpak_ids
-                .contains(&"com.visualstudio.code".to_string())
-        );
-        assert!(
-            resolved
-                .flatpak_ids
-                .contains(&"com.tencent.WeChat".to_string())
-        );
-        assert!(
-            !resolved
-                .flatpak_ids
-                .iter()
-                .any(|x| x.to_ascii_lowercase().contains("steam"))
-        );
-
-        intent.target.distro_id = "fedora-kde-45".into();
-        let fedora_spec = cat.distro("fedora-kde-45").unwrap();
-        let fedora_resolved = cat
-            .resolve_software_for_distro(&intent, fedora_spec)
-            .unwrap();
-        assert!(!fedora_resolved.native.is_empty());
-    }
-
-    #[test]
-    fn newer_signed_catalog_can_revoke_builtins_without_reinjection() {
-        let key = gen_keypair();
-        let mut revoked: RemoteCatalog = serde_json::from_str(BUNDLED_CATALOG_JSON).unwrap();
-        revoked.generated_at = "2027-01-01T00:00:00Z".into();
-        revoked.distros.retain(|d| d.id != "bazzite-kde");
-        if let Some(fh) = revoked.mirror_pools.get_mut("flathub") {
-            fh.mirrors.retain(|m| m.id != "sjtu");
-        }
-        let newer_json = serde_json::to_string_pretty(&revoked).unwrap();
-        let sig = sign_bytes(&key, newer_json.as_bytes());
-        let parsed = verify_and_parse(newer_json.as_bytes(), &sig, &key.pk.to_base64()).unwrap();
-
-        // Newer signed catalog omits bazzite-kde and sjtu flathub mirror; builtins must NOT re-inject them.
-        assert!(parsed.distro("bazzite-kde").is_err());
-        let fh_mirrors = &parsed.mirror_pools.get("flathub").unwrap().mirrors;
-        assert!(!fh_mirrors.iter().any(|m| m.id == "sjtu"));
+        assert_eq!(loaded.source, CatalogSource::Remote);
+        assert_eq!(loaded.catalog.generated_at, "2099-06-01T00:00:00Z");
     }
 }

@@ -398,7 +398,7 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
             bytes_total: spec
                 .grand_total
                 .max(spec.base_done.saturating_add(written_bytes)),
-            current: format!("GFLCACHE/{rel}"),
+            current: format!("{OFFLINE_CACHE_LABEL}/{rel}"),
         });
         let (mut f, meta) = open_staged_file_under_root(spec.cache_root, full_path)?;
         if meta.len() != *sz {
@@ -416,7 +416,7 @@ pub(crate) fn populate_offline_cache_partition<W: Read + Write + Seek>(
         {
             let mut tee = crate::verify::Sha256TeeReader::new(f);
             builder.write_file(rel, &mut tee, *sz)?;
-            digests.insert(format!("GFLCACHE/{rel}"), tee.finalize_hex());
+            digests.insert(format!("{OFFLINE_CACHE_LABEL}/{rel}"), tee.finalize_hex());
         } else {
             builder.write_file(rel, &mut f, *sz)?;
         }

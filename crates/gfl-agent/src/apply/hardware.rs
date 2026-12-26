@@ -1,3 +1,5 @@
+//! Ubuntu GPU drivers (Canonical pre-signed NVIDIA for Secure Boot) & gaming tuning.
+
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -5,14 +7,13 @@ use std::process::Command;
 
 use gfl_schema::TargetPlanMeta;
 
-use super::mirrors::ensure_rpmfusion;
-use super::pkg::{apt_install, apt_install_each, dnf_install_each, dnf_run, enable_i386_ubuntu};
-use super::{TargetOsKind, app_launcher_dir};
+use super::app_launcher_dir;
+use super::pkg::{apt_install, apt_install_each, enable_i386_ubuntu};
 use crate::sys::{
     AgentPaths, ProxyPolicy, SecureBootState, chown_recursive_if_root, command_exists,
-    current_euid, detect_secure_boot, ensure_etc_group_entry, group_exists, has_pci_vendor,
-    is_in_chroot, lookup_passwd_user, resolve_online_proxy_policy, resolve_user_desktop_dir,
-    run_logged, run_logged_net, verify_no_symlinks_under, write_file_mode, write_user_file,
+    current_euid, detect_secure_boot, group_exists, has_pci_vendor, is_in_chroot,
+    lookup_passwd_user, resolve_online_proxy_policy, resolve_user_desktop_dir, run_logged,
+    run_logged_net, verify_no_symlinks_under, write_file_mode, write_user_file,
 };
 
 pub fn sync_gamemode_group(paths: &AgentPaths, meta: &TargetPlanMeta) {
@@ -20,7 +21,6 @@ pub fn sync_gamemode_group(paths: &AgentPaths, meta: &TargetPlanMeta) {
         return;
     }
     if group_exists(&paths.root_prefix, "gamemode") {
-        let _ = ensure_etc_group_entry(&paths.root_prefix, "gamemode");
         let _ = run_logged(paths, "usermod", &["-aG", "gamemode", &meta.username], &[]);
     }
 }
@@ -29,7 +29,7 @@ pub fn install_ntfs_steam_shortcut(paths: &AgentPaths, meta: &TargetPlanMeta) {
     if !meta.gaming_ready {
         return;
     }
-    let app_dir = app_launcher_dir(paths, meta);
+    let app_dir = app_launcher_dir(paths);
     let body = "[Desktop Entry]\n\
 Type=Application\n\
 Name=Windows NTFS Steam Library Helper (GoForLinux)\n\
@@ -112,8 +112,6 @@ fn read_running_kernel_release() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Extract the Ubuntu kernel flavor suffix from `uname -r` (e.g. `"6.19.0-15-generic"` ->
-/// `"generic"`, `"6.14.0-24-lowlatency"` -> `"lowlatency"`).
 pub(super) fn ubuntu_kernel_flavor(kernel_release: &str) -> Option<&str> {
     let mut parts = kernel_release.splitn(3, '-');
     let _ver = parts.next()?;
@@ -150,9 +148,7 @@ fn query_available_ubuntu_signed_nvidia_modules(kernel_release: &str) -> Vec<Str
 }
 
 /// Under UEFI Secure Boot on Ubuntu, prefer Canonical's pre-signed `linux-modules-nvidia-*`
-/// kernel module package matching the running kernel (plus its flavor tracking metapackage, e.g.
-/// `linux-modules-nvidia-590-open-generic`, so future kernel security updates stay signed) over
-/// unsigned `nvidia-dkms-*` builds that would fail signature verification on reboot.
+/// kernel module package matching the running kernel (plus its flavor tracking metapackage).
 pub(super) fn select_ubuntu_signed_nvidia_pkgs(
     drivers_list_output: &str,
     kernel_release: &str,
@@ -166,8 +162,6 @@ pub(super) fn select_ubuntu_signed_nvidia_pkgs(
         .filter_map(|line| {
             let pkg = line.split([',', ' ', '\t']).next()?.trim();
             pkg.strip_prefix("nvidia-driver-")?;
-            // Real `ubuntu-drivers list` prints:
-            // `nvidia-driver-570-open, (kernel modules provided by linux-modules-nvidia-570-open-generic)`
             let hinted_meta = line
                 .split_once("provided by ")
                 .and_then(|(_, rest)| rest.split([')', ',', ' ', '\t']).next())
@@ -177,7 +171,6 @@ pub(super) fn select_ubuntu_signed_nvidia_pkgs(
             Some((pkg.to_string(), hinted_meta))
         })
         .collect();
-    // Prefer higher driver branch versions and `-open` variants when tied.
     candidates.sort_by(|(a, _), (b, _)| {
         let parse = |s: &str| -> (u32, bool) {
             let rest = s.strip_prefix("nvidia-driver-").unwrap_or("");
@@ -199,9 +192,6 @@ pub(super) fn select_ubuntu_signed_nvidia_pkgs(
         let exact_mod = format!("linux-modules-nvidia-{branch}-{kernel_release}");
         if available_signed_modules.iter().any(|m| m == &exact_mod) {
             let mut pkgs = vec![exact_mod];
-            // Include the flavor tracking metapackage (preferring ubuntu-drivers' own hint, e.g.
-            // `-generic-hwe-26.04`, then `linux-modules-nvidia-<branch>-<flavor>`) whenever
-            // available in APT so kernel security upgrades automatically pull signed modules.
             let fallback_meta = flavor.map(|f| format!("linux-modules-nvidia-{branch}-{f}"));
             let tracking_meta = hinted_meta
                 .filter(|m| available_signed_modules.iter().any(|a| a == m))
@@ -220,24 +210,19 @@ pub(super) fn select_ubuntu_signed_nvidia_pkgs(
     None
 }
 
-fn install_nvidia_mok_launcher(paths: &AgentPaths, meta: &TargetPlanMeta, is_ubuntu: bool) {
-    let comment_en = if is_ubuntu {
-        "Interactive MOK enrollment wizard for installing NVIDIA drivers on Ubuntu with Secure Boot"
-    } else {
-        "Interactive MOK enrollment wizard for installing NVIDIA drivers on Fedora with Secure Boot"
-    };
-    let desktop_entry = format!(
-        "[Desktop Entry]\n\
-Type=Application\n\
-Name=Setup NVIDIA Driver (Secure Boot Guide)\n\
-Name[zh_CN]=一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)\n\
-Comment={comment_en}\n\
-Comment[zh_CN]=在不关闭主板 Secure Boot 的前提下引导注册 MOK 密钥并安装 NVIDIA 独显驱动\n\
-Exec=/usr/local/bin/gfl-setup-nvidia-mok\n\
-Icon=dialog-information\n\
-Terminal=true\n\
-Categories=System;Settings;\n"
-    );
+fn install_nvidia_mok_launcher(paths: &AgentPaths, meta: &TargetPlanMeta) {
+    let desktop_entry = "\
+[Desktop Entry]
+Type=Application
+Name=Setup NVIDIA Driver (Secure Boot Guide)
+Name[zh_CN]=一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)
+Comment=Interactive MOK enrollment wizard for installing NVIDIA drivers on Ubuntu with Secure Boot
+Comment[zh_CN]=在不关闭主板 Secure Boot 的前提下引导注册 MOK 密钥并安装 NVIDIA 独显驱动
+Exec=/usr/local/bin/gfl-setup-nvidia-mok
+Icon=dialog-information
+Terminal=true
+Categories=System;Settings;
+";
     let _ = write_file_mode(
         &paths.root_path("/usr/share/applications/goforlinux-nvidia-sb.desktop"),
         desktop_entry.as_bytes(),
@@ -268,126 +253,80 @@ pub(super) fn setup_gpu_drivers(
     if paths.is_sandboxed() {
         return true;
     }
-    let kind = TargetOsKind::from_meta(meta);
-    if kind.is_atomic() {
-        return true;
-    }
-    // Pure sysfs PCI vendor check (0x10de = NVIDIA): zero `lspci | grep -q` SIGPIPE bug!
     if !has_pci_vendor(Path::new("/sys/bus/pci/devices"), "0x10de") {
         paths.log("no NVIDIA GPU detected; open-source drivers already active");
         return true;
     }
-    match kind {
-        TargetOsKind::FedoraAtomic => true,
-        TargetOsKind::Ubuntu => match detect_secure_boot(Path::new("/sys/firmware/efi")) {
-            SecureBootState::Unknown => {
-                paths.log("Secure Boot state undetectable in chroot; deferring Ubuntu NVIDIA check to first boot");
-                false
+    match detect_secure_boot(Path::new("/sys/firmware/efi")) {
+        SecureBootState::Unknown => {
+            paths.log("Secure Boot state undetectable in chroot; deferring Ubuntu NVIDIA check to first boot");
+            false
+        }
+        SecureBootState::Disabled | SecureBootState::LegacyBios => {
+            if !command_exists("ubuntu-drivers")
+                && !apt_install(paths, &["ubuntu-drivers-common"], policy)
+            {
+                return false;
             }
-            SecureBootState::Disabled | SecureBootState::LegacyBios => {
-                if !command_exists("ubuntu-drivers")
-                    && !apt_install(paths, &["ubuntu-drivers-common"], policy)
-                {
-                    return false;
-                }
-                let direct_apt_cfg = if matches!(policy, ProxyPolicy::DirectOnly) {
-                    let p = paths.state_dir.join("tmp-direct-apt.conf");
-                    let _ = write_file_mode(
-                        &p,
-                        b"Acquire::http::Proxy \"false\";\nAcquire::https::Proxy \"false\";\n",
-                        0o600,
-                    );
-                    Some(p)
-                } else {
-                    None
-                };
-                let direct_cfg_str = direct_apt_cfg
-                    .as_ref()
-                    .map(|p| p.to_string_lossy().into_owned());
-                let mut extra_env: Vec<(&str, &str)> = vec![("DEBIAN_FRONTEND", "noninteractive")];
-                if let Some(ref cfg) = direct_cfg_str {
-                    extra_env.push(("APT_CONFIG", cfg.as_str()));
-                }
-                let ok = run_logged_net(paths, "ubuntu-drivers", &["install"], &extra_env, policy);
-                if let Some(ref p) = direct_apt_cfg {
-                    let _ = fs::remove_file(p);
-                }
-                if !ok {
+            let direct_apt_cfg = if matches!(policy, ProxyPolicy::DirectOnly) {
+                let p = paths.state_dir.join("tmp-direct-apt.conf");
+                let _ = write_file_mode(
+                    &p,
+                    b"Acquire::http::Proxy \"false\";\nAcquire::https::Proxy \"false\";\n",
+                    0o600,
+                );
+                Some(p)
+            } else {
+                None
+            };
+            let direct_cfg_str = direct_apt_cfg
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            let mut extra_env: Vec<(&str, &str)> = vec![("DEBIAN_FRONTEND", "noninteractive")];
+            if let Some(ref cfg) = direct_cfg_str {
+                extra_env.push(("APT_CONFIG", cfg.as_str()));
+            }
+            let ok = run_logged_net(paths, "ubuntu-drivers", &["install"], &extra_env, policy);
+            if let Some(ref p) = direct_apt_cfg {
+                let _ = fs::remove_file(p);
+            }
+            if !ok {
+                return false;
+            }
+            let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
+            enable_nvidia_power_units(paths);
+            true
+        }
+        SecureBootState::Enabled => {
+            if !command_exists("ubuntu-drivers")
+                && !apt_install(paths, &["ubuntu-drivers-common"], policy)
+            {
+                return false;
+            }
+            let kernel_rel = read_running_kernel_release().unwrap_or_default();
+            let drivers_out = Command::new("ubuntu-drivers")
+                .arg("list")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let avail_signed = query_available_ubuntu_signed_nvidia_modules(&kernel_rel);
+            if let Some(pkgs) =
+                select_ubuntu_signed_nvidia_pkgs(&drivers_out, &kernel_rel, &avail_signed)
+            {
+                let pkg_refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
+                paths.log(&format!(
+                    "NVIDIA + Secure Boot ON (Ubuntu): installing Canonical pre-signed packages: {}",
+                    pkg_refs.join(" ")
+                ));
+                if !apt_install(paths, &pkg_refs, policy) {
                     return false;
                 }
                 let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
                 enable_nvidia_power_units(paths);
                 true
-            }
-            SecureBootState::Enabled => {
-                if !command_exists("ubuntu-drivers")
-                    && !apt_install(paths, &["ubuntu-drivers-common"], policy)
-                {
-                    return false;
-                }
-                let kernel_rel = read_running_kernel_release().unwrap_or_default();
-                let drivers_out = Command::new("ubuntu-drivers")
-                    .arg("list")
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-                    .unwrap_or_default();
-                let avail_signed = query_available_ubuntu_signed_nvidia_modules(&kernel_rel);
-                if let Some(pkgs) =
-                    select_ubuntu_signed_nvidia_pkgs(&drivers_out, &kernel_rel, &avail_signed)
-                {
-                    let pkg_refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
-                    paths.log(&format!(
-                        "NVIDIA + Secure Boot ON (Ubuntu): installing Canonical pre-signed packages: {}",
-                        pkg_refs.join(" ")
-                    ));
-                    if !apt_install(paths, &pkg_refs, policy) {
-                        return false;
-                    }
-                    let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
-                    enable_nvidia_power_units(paths);
-                    true
-                } else {
-                    if !command_exists("nvidia-smi") {
-                        let _ = fs::create_dir_all(&paths.state_dir);
-                        let _ = fs::write(paths.state_dir.join("nvidia-mok-pending"), b"");
-                    }
-                    let guide = paths.root_path("/usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt");
-                    let _ = write_file_mode(
-                        &guide,
-                        b"GoForLinux detected an NVIDIA GPU on Ubuntu with UEFI Secure Boot enabled,\nbut no pre-signed Canonical `linux-modules-nvidia-*` package matched the running kernel.\nTo avoid an unsigned DKMS black screen on reboot, run `gfl-setup-nvidia-mok` (or `sudo ubuntu-drivers install`) or click the Desktop shortcut to enroll a local MOK key interactively.\n",
-                        0o644,
-                    );
-                    install_nvidia_mok_launcher(paths, meta, true);
-                    paths.log("NVIDIA + Secure Boot ON (Ubuntu): no pre-signed linux-modules-nvidia-* matched running kernel; skipped unsigned DKMS fallback and wrote MOK wizard launcher & notice");
-                    true
-                }
-            }
-        },
-        TargetOsKind::FedoraMutable => match detect_secure_boot(Path::new("/sys/firmware/efi")) {
-            SecureBootState::Unknown => {
-                paths.log("Secure Boot state undetectable in chroot; deferring NVIDIA check to first boot");
-                false
-            }
-            SecureBootState::Disabled | SecureBootState::LegacyBios => {
-                if !ensure_rpmfusion(paths, meta, policy) {
-                    return false;
-                }
-                if !dnf_run(
-                    paths,
-                    &["install", "akmod-nvidia", "xorg-x11-drv-nvidia-cuda"],
-                    policy,
-                ) {
-                    return false;
-                }
-                let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
-                if !is_in_chroot() && command_exists("akmods") {
-                    let _ = run_logged(paths, "akmods", &["--force"], &[]);
-                }
-                true
-            }
-            SecureBootState::Enabled => {
+            } else {
                 if !command_exists("nvidia-smi") {
                     let _ = fs::create_dir_all(&paths.state_dir);
                     let _ = fs::write(paths.state_dir.join("nvidia-mok-pending"), b"");
@@ -395,14 +334,14 @@ pub(super) fn setup_gpu_drivers(
                 let guide = paths.root_path("/usr/share/goforlinux/NVIDIA-SECURE-BOOT.txt");
                 let _ = write_file_mode(
                     &guide,
-                    b"GoForLinux detected an NVIDIA GPU with UEFI Secure Boot enabled.\nRun `gfl-setup-nvidia-mok` (or click the Desktop shortcut) to enroll your local MOK key and activate akmod-nvidia.\n",
+                    b"GoForLinux detected an NVIDIA GPU on Ubuntu with UEFI Secure Boot enabled,\nbut no pre-signed Canonical `linux-modules-nvidia-*` package matched the running kernel.\nRun `gfl-setup-nvidia-mok` (or `sudo ubuntu-drivers install`) to enroll a local MOK key interactively.\n",
                     0o644,
                 );
-                install_nvidia_mok_launcher(paths, meta, false);
-                paths.log("NVIDIA + Secure Boot ON: wrote MOK wizard launcher & guide");
+                install_nvidia_mok_launcher(paths, meta);
+                paths.log("NVIDIA + Secure Boot ON: no pre-signed linux-modules-nvidia-* matched; wrote MOK wizard launcher");
                 true
             }
-        },
+        }
     }
 }
 
@@ -415,70 +354,27 @@ pub(super) fn setup_gaming(
         sync_gamemode_group(paths, meta);
         return true;
     }
-    match TargetOsKind::from_meta(meta) {
-        TargetOsKind::FedoraAtomic => {
-            sync_gamemode_group(paths, meta);
-            true
-        }
-        TargetOsKind::Ubuntu => {
-            if !enable_i386_ubuntu(paths, policy) {
-                return false;
-            }
-            if !apt_install(
-                paths,
-                &[
-                    "gamemode",
-                    "mesa-vulkan-drivers",
-                    "mesa-vulkan-drivers:i386",
-                    "libvulkan1:i386",
-                ],
-                policy,
-            ) {
-                return false;
-            }
-            let _ = apt_install_each(paths, &["mangohud", "steam-devices"], policy);
-            sync_gamemode_group(paths, meta);
-            true
-        }
-        TargetOsKind::FedoraMutable => {
-            // Sync 64-bit Vulkan packages before installing their `.i686` multilib siblings so
-            // DNF5 never triggers RPM multilib file conflicts (e.g. `vulkan-loader.i686` from
-            // `updates` colliding with an older `vulkan-loader.x86_64` baked into the Live ISO).
-            let _ = dnf_run(
-                paths,
-                &[
-                    "upgrade",
-                    "vulkan-loader.x86_64",
-                    "mesa-vulkan-drivers.x86_64",
-                ],
-                policy,
-            );
-            if !dnf_run(
-                paths,
-                &[
-                    "install",
-                    "gamemode",
-                    "mangohud",
-                    "vulkan-loader.x86_64",
-                    "vulkan-loader.i686",
-                    "mesa-vulkan-drivers.x86_64",
-                    "mesa-vulkan-drivers.i686",
-                ],
-                policy,
-            ) {
-                return false;
-            }
-            let _ = ensure_rpmfusion(paths, meta, policy);
-            let _ = dnf_install_each(paths, &["steam-devices"], policy);
-            sync_gamemode_group(paths, meta);
-            true
-        }
+    if !enable_i386_ubuntu(paths, policy) {
+        return false;
     }
+    if !apt_install(
+        paths,
+        &[
+            "gamemode",
+            "mesa-vulkan-drivers",
+            "mesa-vulkan-drivers:i386",
+            "libvulkan1:i386",
+        ],
+        policy,
+    ) {
+        return false;
+    }
+    let _ = apt_install_each(paths, &["mangohud", "steam-devices"], policy);
+    sync_gamemode_group(paths, meta);
+    true
 }
 
-/// Interactive NVIDIA + Secure Boot MOK enrollment wizard (`gfl-setup-nvidia-mok`),
-/// dispatched by distro family (`Ubuntu` -> `ubuntu-drivers install`, `Fedora` -> RPM Fusion +
-/// `kmodgenca`/`mokutil`/`akmods`).
+/// Interactive Ubuntu NVIDIA + Secure Boot MOK enrollment wizard (`gfl-setup-nvidia-mok`).
 pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
     if current_euid() != 0 {
         let exe = std::env::current_exe()
@@ -499,120 +395,37 @@ pub fn run_setup_nvidia_mok(paths: &AgentPaths) -> Result<(), String> {
     let secrets = paths.load_secrets_optional().unwrap_or_default();
     let policy = resolve_online_proxy_policy(paths, meta.as_ref(), &secrets);
 
-    let is_ubuntu = match meta.as_ref() {
-        Some(m) => TargetOsKind::from_meta(m) == TargetOsKind::Ubuntu,
-        None => {
-            paths.root_path("/etc/debian_version").is_file() || command_exists("ubuntu-drivers")
-        }
-    };
-    if is_ubuntu {
-        println!("============================================================");
-        println!(" GoForLinux — Ubuntu NVIDIA + Secure Boot MOK Setup Wizard");
-        println!("============================================================");
-        println!(
-            " [EN] Launching Ubuntu's interactive NVIDIA driver installer (`ubuntu-drivers install`)."
-        );
-        println!(
-            " [EN] When prompted, set a one-time MOK password, then reboot and choose 'Enroll MOK'."
-        );
-        println!(
-            " [中] 正在运行 Ubuntu 官方交互式 NVIDIA 驱动安装向导（ubuntu-drivers install）。"
-        );
-        println!(
-            " [中] 若提示设置一次性 MOK 密码，请牢记并在重启后的蓝色界面选择 Enroll MOK 完成注册。\n"
-        );
-        let _ = io::stdout().flush();
-
-        if !command_exists("ubuntu-drivers")
-            && !apt_install(paths, &["ubuntu-drivers-common"], &policy)
-        {
-            return Err("failed to install ubuntu-drivers-common".into());
-        }
-        let mut cmd = Command::new("ubuntu-drivers");
-        cmd.arg("install");
-        crate::sys::apply_proxy_policy(&mut cmd, &policy, true);
-        let st = cmd
-            .status()
-            .map_err(|e| format!("failed to run ubuntu-drivers install: {e}"))?;
-        if !st.success() {
-            return Err(format!("ubuntu-drivers install exited with status {st}"));
-        }
-        enable_nvidia_power_units(paths);
-        let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
-        println!("\n [OK] Ready! Reboot your PC now to enroll your MOK key and activate NVIDIA.");
-        let _ = io::stdout().flush();
-        return Ok(());
-    }
-
     println!("============================================================");
-    println!(" GoForLinux — Fedora NVIDIA + Secure Boot MOK Setup Wizard");
+    println!(" GoForLinux — Ubuntu NVIDIA + Secure Boot MOK Setup Wizard");
     println!("============================================================");
     println!(
-        " [EN] Step 1: Generating local akmods signing key & enabling GPG-verified RPM Fusion."
+        " [EN] Launching Ubuntu's interactive NVIDIA driver installer (`ubuntu-drivers install`)."
     );
     println!(
-        " [中] 第 1 步：自动安装签名工具、启用 GPG 校验的 RPM Fusion 源并生成本机签名密钥。\n"
+        " [EN] When prompted, set a one-time MOK password, then reboot and choose 'Enroll MOK'."
     );
+    println!(" [中] 正在运行 Ubuntu 官方交互式 NVIDIA 驱动安装向导（ubuntu-drivers install）。");
+    println!(
+        " [中] 若提示设置一次性 MOK 密码，请牢记并在重启后的蓝色界面选择 Enroll MOK 完成注册。\n"
+    );
+    let _ = io::stdout().flush();
 
-    if let Some(ref m) = meta {
-        let _ = ensure_rpmfusion(paths, m, &policy);
+    if !command_exists("ubuntu-drivers") && !apt_install(paths, &["ubuntu-drivers-common"], &policy)
+    {
+        return Err("failed to install ubuntu-drivers-common".into());
     }
-    if !dnf_run(
-        paths,
-        &["install", "kmodtool", "akmods", "mokutil", "openssl"],
-        &policy,
-    ) {
-        return Err("failed to install kmodtool/akmods/mokutil/openssl".into());
+    let mut cmd = Command::new("ubuntu-drivers");
+    cmd.arg("install");
+    crate::sys::apply_proxy_policy(&mut cmd, &policy, true);
+    let st = cmd
+        .status()
+        .map_err(|e| format!("failed to run ubuntu-drivers install: {e}"))?;
+    if !st.success() {
+        return Err(format!("ubuntu-drivers install exited with status {st}"));
     }
-
-    let cert = Path::new("/etc/pki/akmods/certs/public_key.der");
-    if !cert.is_file() && !run_logged(paths, "kmodgenca", &["-a"], &[]) {
-        return Err("kmodgenca -a failed".into());
-    }
-
-    let already_enrolled = Command::new("mokutil")
-        .env("LC_ALL", "C")
-        .env("LANG", "C")
-        .args(["--test-key", &cert.to_string_lossy()])
-        .output()
-        .ok()
-        .is_some_and(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .to_ascii_lowercase()
-                .contains("already enrolled")
-        });
-
-    if !already_enrolled {
-        println!(
-            "\n [EN] Set a one-time 8-digit password. After reboot, choose 'Enroll MOK' -> 'Continue' -> 'Yes'."
-        );
-        println!(
-            " [中] 请设置一个一次性 8 位密码（输入不显示星号），重启进入蓝色界面选 Enroll MOK -> Continue -> Yes。\n"
-        );
-        let st = Command::new("mokutil")
-            .args(["--import", &cert.to_string_lossy()])
-            .status()
-            .map_err(|e| format!("mokutil --import failed: {e}"))?;
-        if !st.success() {
-            return Err("mokutil --import exited with non-zero status".into());
-        }
-    } else {
-        println!(" [OK] MOK signing key is already enrolled in UEFI firmware!");
-    }
-
-    println!("\n [EN] Installing akmod-nvidia & compiling signed kernel module...");
-    if !dnf_run(
-        paths,
-        &["install", "akmod-nvidia", "xorg-x11-drv-nvidia-cuda"],
-        &policy,
-    ) {
-        return Err("failed to install akmod-nvidia".into());
-    }
-    if command_exists("akmods") {
-        let _ = run_logged(paths, "akmods", &["--force"], &[]);
-    }
+    enable_nvidia_power_units(paths);
     let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));
-    println!("\n [OK] Ready! Reboot your PC now to activate your signed NVIDIA driver.");
+    println!("\n [OK] Ready! Reboot your PC now to enroll your MOK key and activate NVIDIA.");
     let _ = io::stdout().flush();
     Ok(())
 }

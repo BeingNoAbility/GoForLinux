@@ -1,15 +1,16 @@
+//! First-boot service registration, SSH key/server setup, and desktop retry/welcome shortcuts.
+
 use std::fs;
 
 use gfl_schema::TargetPlanMeta;
 
+use super::app_launcher_dir;
 use super::flatpak::flatpak_installed;
-use super::ime::effective_flatpak_ids;
-use super::pkg::{apt_install, dnf_run};
-use super::{TargetOsKind, app_launcher_dir};
+use super::pkg::apt_install;
 use crate::sys::{
     AgentPaths, ProxyPolicy, chown_recursive_if_root, command_exists, is_in_chroot,
-    lookup_passwd_user, resolve_user_desktop_dir, restorecon_paths, run_logged,
-    verify_no_symlinks_under, write_file_mode,
+    lookup_passwd_user, resolve_user_desktop_dir, run_logged, verify_no_symlinks_under,
+    write_file_mode,
 };
 
 const FIRSTBOOT_SERVICE_UNIT: &str =
@@ -66,8 +67,6 @@ pub fn setup_ssh_keys(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     }
 
     if meta.enable_ssh_server && keys_written {
-        // Use `10-*` lexical priority so GoForLinux beats `50-cloud-init.conf` and `50-redhat.conf`
-        // under OpenSSH's first-match-wins semantics.
         let dropin = paths.root_path("/etc/ssh/sshd_config.d/10-goforlinux-keyonly.conf");
         let body = "# Managed by GoForLinux: SSH public keys pre-seeded; password login disabled.\n\
 PubkeyAuthentication yes\n\
@@ -75,7 +74,6 @@ PasswordAuthentication no\n\
 KbdInteractiveAuthentication no\n\
 PermitRootLogin no\n";
         let _ = write_file_mode(&dropin, body.as_bytes(), 0o644);
-        restorecon_paths(paths, &["/etc/ssh", "/home"]);
         if !paths.is_sandboxed() && !is_in_chroot() && command_exists("systemctl") {
             let _ = run_logged(
                 paths,
@@ -89,8 +87,6 @@ PermitRootLogin no\n";
                 &[],
             );
         }
-    } else if keys_written {
-        restorecon_paths(paths, &["/home"]);
     }
     true
 }
@@ -99,11 +95,7 @@ pub(super) fn sshd_is_installed(paths: &AgentPaths) -> bool {
     paths.root_path("/usr/sbin/sshd").is_file() || paths.root_path("/usr/bin/sshd").is_file()
 }
 
-pub(super) fn setup_ssh_server(
-    paths: &AgentPaths,
-    meta: &TargetPlanMeta,
-    policy: &ProxyPolicy,
-) -> bool {
+pub(super) fn setup_ssh_server(paths: &AgentPaths, policy: &ProxyPolicy) -> bool {
     if paths.is_sandboxed() {
         return true;
     }
@@ -114,33 +106,13 @@ pub(super) fn setup_ssh_server(
             run_logged(paths, "systemctl", &["enable", "--now", unit], &[])
         }
     };
-    match TargetOsKind::from_meta(meta) {
-        TargetOsKind::FedoraAtomic => {
-            if command_exists("systemctl") {
-                let _ = enable_unit("sshd.service");
-            }
-            true
-        }
-        TargetOsKind::Ubuntu => {
-            if !sshd_is_installed(paths) && !apt_install(paths, &["openssh-server"], policy) {
-                return false;
-            }
-            if command_exists("systemctl") {
-                let _ = enable_unit("ssh.service") || enable_unit("sshd.service");
-            }
-            true
-        }
-        TargetOsKind::FedoraMutable => {
-            if !sshd_is_installed(paths) && !dnf_run(paths, &["install", "openssh-server"], policy)
-            {
-                return false;
-            }
-            if command_exists("systemctl") {
-                let _ = enable_unit("sshd.service");
-            }
-            true
-        }
+    if !sshd_is_installed(paths) && !apt_install(paths, &["openssh-server"], policy) {
+        return false;
     }
+    if command_exists("systemctl") {
+        let _ = enable_unit("ssh.service") || enable_unit("sshd.service");
+    }
+    true
 }
 
 fn resolved_agent_bin(paths: &AgentPaths) -> &'static str {
@@ -191,7 +163,7 @@ Icon=system-software-install\n\
 Terminal=true\n\
 Categories=System;\n"
     );
-    let app_dir = app_launcher_dir(paths, meta);
+    let app_dir = app_launcher_dir(paths);
     let _ = write_file_mode(
         &app_dir.join("goforlinux-retry.desktop"),
         entry.as_bytes(),
@@ -279,11 +251,8 @@ pub(super) fn mark_deferred_items(paths: &AgentPaths, meta: &TargetPlanMeta) {
     if !paths.is_done("native") {
         paths.record_failure("step:native-incomplete");
     }
-    if meta.dotfiles_repo.as_deref().is_some_and(|s| !s.is_empty()) && !paths.is_done("dotfiles") {
-        paths.record_failure("step:dotfiles");
-    }
-    for id in effective_flatpak_ids(paths, meta) {
-        if command_exists("flatpak") && flatpak_installed(&id) {
+    for id in &meta.flatpak_ids {
+        if command_exists("flatpak") && flatpak_installed(id) {
             paths.clear_failure(&format!("flatpak:{id}"));
         } else {
             paths.record_failure(&format!("flatpak:{id}"));

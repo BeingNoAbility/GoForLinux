@@ -1,9 +1,9 @@
-//! The user's configuration intent, as collected by the wizard UI or a JSON file.
+//! User configuration intent and local-only secrets collected by the Desktop UI or CLI.
 
 use serde::{Deserialize, Serialize};
 
-/// Everything the wizard collects. Distro adapters translate this into
-/// distro-specific unattended-install manifests and provisioning scripts.
+/// Complete local configuration envelope. Shareable recipes use [`crate::GflRecipe`],
+/// which structurally excludes identity, Wi-Fi, proxy, output target, and safety mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserIntent {
@@ -23,16 +23,65 @@ pub struct UserIntent {
     pub output: OutputConfig,
 }
 
+/// Host-only transient secrets held strictly in memory during media generation so Wi-Fi/proxy
+/// credentials can be sealed into `secrets.age` derived from the user's login passphrase.
+#[derive(Clone, Default)]
+pub struct LocalSecrets {
+    /// Transient plaintext login passphrase used ONLY to derive the `secrets.age` key in memory.
+    pub login_passphrase: Option<String>,
+    pub wifi: Option<WifiConfig>,
+    pub proxy: ProxyConfig,
+}
+
+impl Drop for LocalSecrets {
+    fn drop(&mut self) {
+        if let Some(p) = self.login_passphrase.as_mut() {
+            // Best-effort volatile zeroing of heap buffer bytes before drop.
+            unsafe {
+                let bytes = p.as_bytes_mut();
+                for b in bytes.iter_mut() {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            p.clear();
+        }
+        if let Some(w) = self.wifi.as_mut()
+            && let Some(psk) = w.psk.as_mut()
+        {
+            unsafe {
+                let bytes = psk.as_bytes_mut();
+                for b in bytes.iter_mut() {
+                    std::ptr::write_volatile(b, 0);
+                }
+            }
+            psk.clear();
+        }
+    }
+}
+
+impl std::fmt::Debug for LocalSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalSecrets")
+            .field("has_login_passphrase", &self.login_passphrase.is_some())
+            .field("has_wifi", &self.wifi.is_some())
+            .field("proxy_mode", &self.proxy.mode)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetConfig {
-    /// Catalog distro id, e.g. `ubuntu-26.04-lts-desktop` or `fedora-kde-45`.
+    /// Catalog distro id (Phase 1: `ubuntu-26.04-lts-desktop`).
     pub distro_id: String,
     #[serde(default)]
     pub safety_mode: SafetyMode,
     /// Keep a "Try Live Desktop (No Changes)" boot entry. Defaults to `true`.
     #[serde(default = "default_true")]
     pub include_live_entry: bool,
+    /// Optional hardware serial/WWN anchor captured from host pre-flight checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_disk_serial: Option<String>,
 }
 
 /// Disk-safety policy for the installer.
@@ -43,7 +92,7 @@ pub enum SafetyMode {
     #[default]
     InteractiveStorage,
     /// Zero-touch install that erases the whole target disk. Requires explicit
-    /// double confirmation in the UI; the boot entry is clearly labelled.
+    /// double confirmation in the UI and serial/WWN match on target.
     FullWipeUnattended,
 }
 
@@ -52,17 +101,15 @@ pub enum SafetyMode {
 pub struct IdentityConfig {
     pub display_name: String,
     pub username: String,
-    /// SHA-512 crypt hash (`$6$...`). Plain-text passwords never enter this struct.
+    /// Crypt password hash (`$y$...` yescrypt or `$6$...` SHA-512). Plaintext never enters here.
     pub password_sha512: String,
     pub hostname: String,
     #[serde(default)]
     pub auto_login: bool,
     /// Optional local-only OpenSSH public keys installed to `~/.ssh/authorized_keys` (`0600`).
-    /// Strictly excluded from shareable [`crate::GflRecipe`] files and `#r=` links.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ssh_authorized_keys: Vec<String>,
     /// Optional local-only toggle to install & enable `openssh-server` (`sshd`).
-    /// When combined with `ssh_authorized_keys`, password SSH authentication is disabled.
     #[serde(default, skip_serializing_if = "is_false")]
     pub enable_ssh_server: bool,
 }
@@ -70,11 +117,11 @@ pub struct IdentityConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalizationConfig {
-    /// POSIX locale, e.g. `en_US.UTF-8`, `de_DE.UTF-8`, `zh_CN.UTF-8`.
+    /// POSIX locale, e.g. `en_US.UTF-8`, `zh_CN.UTF-8`.
     pub locale: String,
-    /// IANA timezone, e.g. `America/New_York`.
+    /// IANA timezone, e.g. `America/New_York`, `Asia/Shanghai`.
     pub timezone: String,
-    /// XKB layout, e.g. `us`, `gb`, `de`, `fr`, `jp`.
+    /// XKB layout, e.g. `us`, `gb`, `de`.
     pub keyboard_layout: String,
     #[serde(default)]
     pub keyboard_variant: Option<String>,
@@ -105,8 +152,7 @@ impl RegionProfile {
     }
 }
 
-/// Returns `true` when `locale` uses a CJK script (`zh_*`, `ja_*`, `ko_*`) and benefits from
-/// CJK font tuning even if the user disables an input method.
+/// Returns `true` when `locale` uses a CJK script (`zh_*`, `ja_*`, `ko_*`).
 pub fn is_cjk_locale(locale: &str) -> bool {
     let lower = locale.trim().to_ascii_lowercase();
     lower.starts_with("zh") || lower.starts_with("ja") || lower.starts_with("ko")
@@ -115,37 +161,27 @@ pub fn is_cjk_locale(locale: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConfig {
-    /// Wi-Fi profile pre-seeded into NetworkManager. `None` = wired / configure later.
+    /// Wi-Fi profile sealed into `secrets.age` (or `None` for wired / configure later).
     #[serde(default)]
     pub wifi: Option<WifiConfig>,
     #[serde(default)]
     pub proxy: ProxyConfig,
-    /// Optional HTTPS GitHub mirror accelerator prefix (e.g. `https://gh-proxy.com/`) or `{url}`
-    /// template used when fetching GitHub release assets, `SHA256SUMS`/`.minisig`, and remote
-    /// catalog updates. Ed25519 Minisign + SHA-256 verification remain strictly enforced.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub github_mirror: Option<String>,
 }
 
-/// Wi-Fi key management mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WifiSecurity {
     Open,
-    /// WPA / WPA2-Personal (and WPA2/WPA3 transition networks).
     WpaPsk,
-    /// Pure WPA3-Personal (SAE, required for 6 GHz / WPA3-only SSIDs).
     Wpa3Sae,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WifiConfig {
     pub ssid: String,
-    /// WPA/WPA2/WPA3-Personal passphrase. `None` means an open network.
     #[serde(default)]
     pub psk: Option<String>,
-    /// Optional explicit key-management mode (inferred from `psk` when omitted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security: Option<WifiSecurity>,
     #[serde(default)]
@@ -175,9 +211,7 @@ pub struct ProxyConfig {
     pub https_url: Option<String>,
     #[serde(default = "default_no_proxy")]
     pub no_proxy: String,
-    /// When `false` (default), the manual proxy is used ONLY on the host PC to download images,
-    /// mirror probes, and offline packages, and is NEVER written into the target Linux OS.
-    /// Host loopback / link-local proxy addresses are forbidden when `apply_to_target` is `true`.
+    /// When `false` (default), proxy applies ONLY on host PC and is NEVER written into target OS.
     #[serde(default)]
     pub apply_to_target: bool,
 }
@@ -203,20 +237,16 @@ pub enum ProxyMode {
 }
 
 /// Ordered mirror fallback chains (fastest first) produced by the speed test.
-/// Empty lists mean "use the catalog's default order for my region".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MirrorSelection {
-    /// Whether to use regional third-party mirrors (ISO, APT/DNF, RPM Fusion, Flathub, CN dev).
-    /// Defaults to `true`. When `false`, only upstream official endpoints are used end-to-end.
+    /// When `false`, only upstream official endpoints are used end-to-end.
     #[serde(default = "default_true")]
     pub use_mirrors: bool,
     #[serde(default)]
     pub iso: Vec<String>,
     #[serde(default)]
     pub pkg: Vec<String>,
-    #[serde(default)]
-    pub rpmfusion: Vec<String>,
     #[serde(default)]
     pub flathub: Vec<String>,
 }
@@ -227,7 +257,6 @@ impl Default for MirrorSelection {
             use_mirrors: true,
             iso: Vec::new(),
             pkg: Vec::new(),
-            rpmfusion: Vec::new(),
             flathub: Vec::new(),
         }
     }
@@ -240,7 +269,7 @@ pub struct ExperienceConfig {
     pub ime_preset: ImePreset,
     #[serde(default)]
     pub cjk_font_tuning: bool,
-    /// Detect GPUs on the *target* machine (lspci) and install proprietary drivers if needed.
+    /// Detect GPUs on the target machine and install Canonical pre-signed NVIDIA drivers if needed.
     #[serde(default = "default_true")]
     pub auto_gpu_driver: bool,
     #[serde(default = "default_true")]
@@ -248,20 +277,19 @@ pub struct ExperienceConfig {
     /// Steam-ready: 32-bit libs, Vulkan, GameMode, MangoHud, VRR & controller udev rules.
     #[serde(default)]
     pub gaming_ready: bool,
-    /// Bottom taskbar / minimize-on-click defaults for Windows switchers.
+    /// Bottom taskbar / minimize-on-click defaults via native `ubuntu-dock` dconf keys.
     #[serde(default)]
     pub windows_like_desktop: bool,
-    /// Developer CLI & compiler toolchain (`git`, C/C++ toolchain, `cmake`, `pkg-config`,
-    /// `python3-venv`, `ripgrep`, `tmux`, JetBrains Mono font, plus CN PyPI/Cargo mirrors).
+    /// Developer CLI & compiler toolchain (`git`, C/C++, `cmake`, `python3-venv`, `ripgrep`, `tmux`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev_toolchain: bool,
     /// Optional controlled container engine (`none`, `podman_rootless`, `docker`).
     #[serde(default, skip_serializing_if = "ContainerRuntime::is_none")]
     pub container_runtime: ContainerRuntime,
-    /// Optional HTTPS-only Git repository cloned shallowly into `~/dotfiles` with hooks,
-    /// submodules, and smudge filters disabled (Zero-RCE: never executes install scripts).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dotfiles_repo: Option<String>,
+    /// Zero-Snap Experience: pin Flathub Firefox + GNOME Software (Flathub) to Dock,
+    /// bind `/etc/xdg/mimeapps.list`, and mask Snap Store / Snap Firefox icons (`NoDisplay=true`).
+    #[serde(default = "default_true")]
+    pub zero_snap_experience: bool,
 }
 
 impl Default for ExperienceConfig {
@@ -275,13 +303,12 @@ impl Default for ExperienceConfig {
             windows_like_desktop: false,
             dev_toolchain: false,
             container_runtime: ContainerRuntime::None,
-            dotfiles_repo: None,
+            zero_snap_experience: true,
         }
     }
 }
 
 impl ExperienceConfig {
-    /// Sensible defaults for a system locale (IME + CJK fonts), decoupled from download mirror region.
     pub fn for_locale(locale: &str) -> Self {
         let ime = ImePreset::default_for_locale(locale);
         Self {
@@ -292,18 +319,13 @@ impl ExperienceConfig {
     }
 }
 
-/// Input method for non-Latin scripts. Each distro adapter picks the desktop's native
-/// framework: IBus on GNOME (Ubuntu), Fcitx 5 on KDE Plasma (Fedora).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ImePreset {
     #[default]
     None,
-    /// Simplified Chinese Pinyin.
     Pinyin,
-    /// Japanese (Mozc).
     Mozc,
-    /// Korean (Hangul).
     Hangul,
 }
 
@@ -317,8 +339,6 @@ impl ImePreset {
         }
     }
 
-    /// Derive the default input method preset from a POSIX locale (`zh_*` -> Pinyin,
-    /// `ja_*` -> Mozc, `ko_*` -> Hangul, all others -> None).
     pub fn default_for_locale(locale: &str) -> Self {
         let lower = locale.trim().to_ascii_lowercase();
         if lower.starts_with("zh") {
@@ -333,15 +353,12 @@ impl ImePreset {
     }
 }
 
-/// Controlled container runtime choice provisioned on the installed system (Zero-RCE enum).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContainerRuntime {
     #[default]
     None,
-    /// Rootless Podman (`podman` + subuid/subgid + compose CLI, zero root daemon).
     PodmanRootless,
-    /// Native Docker Engine (`docker.io` / `moby-engine` + compose, user added to `docker` group).
     Docker,
 }
 
@@ -362,13 +379,10 @@ impl ContainerRuntime {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SoftwareSelection {
-    /// Curated preset bundles (e.g. `everyday`, `gaming`). Expanded by the adapter.
     #[serde(default)]
     pub preset_ids: Vec<String>,
-    /// Curated native apps from the catalog (installed during the OS install phase).
     #[serde(default)]
     pub curated_ids: Vec<String>,
-    /// Flathub application ids (installed in the desktop/background phase).
     #[serde(default)]
     pub flatpak_ids: Vec<String>,
 }
@@ -380,13 +394,11 @@ pub struct OutputConfig {
     pub mode: OutputMode,
     #[serde(default)]
     pub iso_source: IsoSource,
-    /// Platform disk identifier (e.g. `PhysicalDrive2` on Windows, `/dev/sdb` on Linux,
-    /// `/dev/disk4` on macOS). Only for `usb_uefi`.
+    /// Platform disk identifier (`PhysicalDrive2`, `/dev/sdb`, `/dev/disk4`).
     #[serde(default)]
     pub target_disk_id: Option<String>,
-    /// Pre-download selected Flatpaks (Flathub OSTree static deltas) and direct `.deb`/`.rpm`
-    /// vendor packages on the host PC and stage them onto the USB medium (`GFLCACHE` / `gfl/cache`)
-    /// so installation completes offline before first boot.
+    /// Pre-download Tier-0 `.deb`s, GPG-verified vendor APT packages, and Flathub OSTree deltas
+    /// into single-file `-noD` SquashFS archives on `P3 (GFL_VAULT)` for 100% offline install.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bundle_offline_packages: bool,
 }
@@ -405,17 +417,15 @@ impl Default for OutputConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutputMode {
-    /// Write a real USB stick (GPT + FAT32, UEFI).
+    /// Write a GPT 3-partition UEFI installer USB (`P1 CIDATA + P2 Raw ISO + P3 GFL_VAULT`).
     #[default]
     UsbUefi,
-    /// Stream a pre-installed `.raw.zst` Linux To Go portable workstation directly onto an external USB SSD / PSSD.
-    LinuxToGo,
-    /// Build a GPT + FAT32 disk image file (for QEMU / testing / dd).
+    /// Tier-2 verified pass-through write of any user-supplied official ISO (no auto-provisioning).
+    RawIsoPassThrough,
+    /// Build a GPT 3-partition virtual USB disk image file (for QEMU/Hyper-V testing & CI).
     VirtualUsbImage,
-    /// Tiny CIDATA / OEMDRV seed ISO to pair with the official ISO in a VM.
+    /// Tiny `CIDATA` VM seed ISO to pair with the official ISO in a hypervisor.
     VmSeed,
-    /// `ventoy.json` + configs for existing Ventoy sticks (legacy BIOS fallback).
-    VentoyBundle,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

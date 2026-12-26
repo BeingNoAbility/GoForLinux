@@ -1,16 +1,12 @@
 /**
  * Focused browser-mode bridge (`VITE_APP_MODE=web`) for the 3-step Online Recipe Studio.
- *
- * Strictly zero-secret and hardware-free: never mimics USB flashing, never hashes passwords
- * in the browser, and is build-time excluded from Tauri Desktop bundles via Vite alias.
+ * Zero secrets, zero hardware calls, build-time excluded from Tauri Desktop bundles via Vite alias.
  */
 
 import rawCatalog from "../../../../../catalog/catalog.v1.json" with { type: "json" };
 import rawFlathubTop from "../../../../../catalog/flathub-top.json" with { type: "json" };
-import { PRESET_FLATPAK_SEEDS } from "../data/presetFlatpakSeeds.ts";
 import type {
   AppUpdateInfo,
-  BenchmarkUsbRequest,
   BuildRequest,
   BuildResult,
   CatalogResponse,
@@ -35,12 +31,7 @@ import type {
   RestoreUsbRequest,
   RestoredUsb,
   SpeedtestBundle,
-  ToGoInspectResult,
-  UsbSpeedBenchmarkReport,
   UserIntent,
-  VentoyInstalledRecipe,
-  VentoyTargetCandidate,
-  WifiConfig,
   WifiImportOutcome,
 } from "../types/gfl.ts";
 import {
@@ -57,13 +48,12 @@ export const APP_MODE: "desktop" | "web" = "web";
 const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
 
 const WEB_FLATHUB_CATALOG: FlathubAppCard[] = (() => {
-  const byId = new Map<string, FlathubAppCard>();
   const topApps = Array.isArray(
     (rawFlathubTop as unknown as { apps?: FlathubAppCard[] })?.apps,
   )
-    ? ((rawFlathubTop as unknown as { apps: FlathubAppCard[] }).apps)
+    ? (rawFlathubTop as unknown as { apps: FlathubAppCard[] }).apps
     : [];
-
+  const byId = new Map<string, FlathubAppCard>();
   for (const app of topApps) {
     if (app && typeof app.app_id === "string" && !byId.has(app.app_id)) {
       byId.set(app.app_id, {
@@ -79,23 +69,6 @@ const WEB_FLATHUB_CATALOG: FlathubAppCard[] = (() => {
       });
     }
   }
-
-  for (const seed of Object.values(PRESET_FLATPAK_SEEDS)) {
-    if (!byId.has(seed.app_id)) {
-      byId.set(seed.app_id, {
-        app_id: seed.app_id,
-        name: seed.name,
-        summary: seed.summary.en,
-        icon_url: null,
-        category: seed.flathubCategory,
-        developer: seed.developer,
-        verified: seed.verified,
-        installs_last_month: null,
-        is_free_license: null,
-      });
-    }
-  }
-
   return Array.from(byId.values());
 })();
 
@@ -130,44 +103,26 @@ function rankRegionMirrors(
       ordered_fallback_urls: official ? [official.base_url] : [],
     };
   }
-  const regionTags =
-    region === "jp"
-      ? ["jp", "apac", "global"]
-      : region === "kr"
-        ? ["kr", "apac", "global"]
-        : region === "cn"
-          ? ["cn", "global"]
-          : ["global"];
   const results = pool.mirrors
-    .map((m, idx) => {
-      const matches =
-        m.regions.includes(region) ||
-        (region === "global" && m.regions.includes("global"));
-      return {
-        mirror_id: m.id,
-        name: m.name,
-        base_url: m.base_url,
-        official: Boolean(m.official),
-        reachable: true,
-        http_status: null,
-        ttfb_ms: null,
-        throughput_kbps: null,
-        score: (matches ? 100 : 20) - idx,
-        error: null,
-      };
-    })
+    .map((m, idx) => ({
+      mirror_id: m.id,
+      name: m.name,
+      base_url: m.base_url,
+      official: Boolean(m.official),
+      reachable: true,
+      http_status: null,
+      ttfb_ms: null,
+      throughput_kbps: null,
+      score: (m.regions.includes(region) ? 100 : 20) - idx,
+      error: null,
+    }))
     .sort((a, b) => b.score - a.score);
-  const ordered = results.map((r) => r.base_url);
-  const official = pool.mirrors.find((m) => m.official);
-  if (official && !ordered.includes(official.base_url)) {
-    ordered.push(official.base_url);
-  }
   return {
     pool_id: poolId,
-    region_tags: regionTags,
+    region_tags: [region],
     tested_at: Math.floor(Date.now() / 1000),
     results,
-    ordered_fallback_urls: ordered,
+    ordered_fallback_urls: results.map((r) => r.base_url),
   };
 }
 
@@ -182,159 +137,74 @@ export async function subscribeDeepLinkRecipe(
 }
 
 export const gflApi = {
-  async getCatalog(_githubMirror?: string | null): Promise<CatalogResponse> {
-    return {
-      catalog: BUNDLED_CATALOG,
-      source: "bundled",
-      warnings: [],
-    };
+  async getCatalog(): Promise<CatalogResponse> {
+    return { catalog: BUNDLED_CATALOG, source: "bundled", warnings: [] };
   },
-
   async getStartupRecipe(): Promise<GflRecipe | null> {
     return null;
   },
-
   async ackStartupRecipe(): Promise<void> {},
-
   async getHostDefaults(): Promise<HostInfoResponse> {
     const navLang =
       typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
-    const rawTz =
-      Intl.DateTimeFormat().resolvedOptions().timeZone || "America/Los_Angeles";
+    const rawTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     const tz = isValidTimezone(rawTz) ? rawTz : "UTC";
-    const lower = navLang.toLowerCase();
-    let region_profile: RegionProfile = "global";
-    let posix_locale = "en_US.UTF-8";
-    if (lower === "zh-cn" || lower === "zh-hans-cn" || lower === "zh-hans") {
-      region_profile = "cn";
-      posix_locale = "zh_CN.UTF-8";
-    } else if (lower.startsWith("ja")) {
-      region_profile = "jp";
-      posix_locale = "ja_JP.UTF-8";
-    } else if (lower.startsWith("ko")) {
-      region_profile = "kr";
-      posix_locale = "ko_KR.UTF-8";
-    }
+    const isZh = navLang.toLowerCase().startsWith("zh");
     return {
       os_locale: navLang,
-      posix_locale,
+      posix_locale: isZh ? "zh_CN.UTF-8" : "en_US.UTF-8",
       timezone: tz,
       keyboard_layout: "us",
       keyboard_variant: null,
-      region_profile,
+      region_profile: isZh ? "cn" : "global",
       host_os: "web-recipe-studio",
       supports_usb_flashing: false,
       supports_wifi_import: false,
     };
   },
-
   async getHostPreflight(): Promise<HostPreflightReport | null> {
     return null;
   },
-
-  async readCurrentWifi(): Promise<WifiConfig | null> {
-    return null;
-  },
-
   async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {
     return { status: "no_active_wifi" };
   },
-
   async listUsbDisks(_includeFixedUsb: boolean): Promise<PhysicalDisk[]> {
     return [];
   },
-
-  async benchmarkUsbForToGo(
-    _req: BenchmarkUsbRequest,
-  ): Promise<UsbSpeedBenchmarkReport> {
-    throw new Error("USB SSD benchmarking requires the GoForLinux Desktop App.");
-  },
-
   async listIsoCache(): Promise<IsoCacheStatus> {
     return { cache_dir: "", total_bytes: 0, entries: [] };
   },
-
   async deleteCachedIso(_filename: string): Promise<IsoCacheStatus> {
     return { cache_dir: "", total_bytes: 0, entries: [] };
   },
-
   async inspectOfflineCache(): Promise<OfflineCacheStatus> {
-    return {
-      cache_dir: "",
-      total_bytes: 0,
-      direct_packages: [],
-      ostree_objects_count: 0,
-      ostree_bytes: 0,
-    };
+    return { cache_dir: "", total_bytes: 0, ostree_objects_count: 0, ostree_bytes: 0 };
   },
-
   async clearOfflineCache(): Promise<number> {
     return 0;
   },
-
-  async scanVentoyTargets(
-    _distroId: string,
-    _customDir?: string | null,
-  ): Promise<VentoyTargetCandidate[]> {
-    return [];
-  },
-
-  async listVentoyRecipes(
-    _ventoyRoot: string,
-  ): Promise<VentoyInstalledRecipe[]> {
-    return [];
-  },
-
-  async removeVentoyRecipe(
-    _ventoyRoot: string,
-    _templatePath: string,
-  ): Promise<VentoyInstalledRecipe[]> {
-    return [];
-  },
-
-  async openDiskManagement(): Promise<void> {
-    throw new Error("Disk Management requires the Windows Desktop App.");
-  },
-
-  async openPowerOptions(): Promise<void> {
-    throw new Error("Power Options requires the Windows Desktop App.");
-  },
-
+  async openDiskManagement(): Promise<void> {},
+  async openPowerOptions(): Promise<void> {},
   async openReleasePage(url: string): Promise<void> {
     if (typeof window !== "undefined" && isValidOfficialReleaseUrl(url)) {
       window.open(url.trim(), "_blank", "noopener,noreferrer");
     }
   },
-
   async getDiagnosticLogInfo(): Promise<DiagnosticLogInfo> {
-    return {
-      app_version: "web",
-      host_os: "browser",
-      host_arch: "web",
-      log_path: "",
-      log_tail: "",
-    };
+    return { app_version: "web", host_os: "browser", host_arch: "web", log_path: "", log_tail: "" };
   },
-
-  async exportDiagnosticBundle(
-    _destPath: string,
-    _frontendContext?: Record<string, unknown> | null,
-  ): Promise<DiagnosticBundleResult> {
-    throw new Error("Diagnostic bundle export requires the GoForLinux Desktop App.");
+  async exportDiagnosticBundle(): Promise<DiagnosticBundleResult> {
+    throw new Error("Requires GoForLinux Desktop App.");
   },
-
-  async checkAppUpdate(_proxy?: ProxyConfig): Promise<AppUpdateInfo | null> {
+  async checkAppUpdate(): Promise<AppUpdateInfo | null> {
     return null;
   },
-
   async cancelBuild(): Promise<boolean> {
     return false;
   },
-
-  async restoreUsbDisk(_request: RestoreUsbRequest): Promise<RestoredUsb> {
-    throw new Error("Physical USB formatting requires the GoForLinux Desktop App.");
+  async restoreUsbDisk(_req: RestoreUsbRequest): Promise<RestoredUsb> {
+    throw new Error("Requires GoForLinux Desktop App.");
   },
-
   async runSpeedtest(
     distroId: string,
     region: RegionProfile,
@@ -347,74 +217,30 @@ export const gflApi = {
       BUNDLED_CATALOG.distros[0];
     return {
       distro_id: spec.id,
-      iso: rankRegionMirrors(
-        spec.pools.iso,
-        BUNDLED_CATALOG.mirror_pools[spec.pools.iso],
-        region,
-        useMirrors,
-      ),
-      pkg: rankRegionMirrors(
-        spec.pools.pkg,
-        BUNDLED_CATALOG.mirror_pools[spec.pools.pkg],
-        region,
-        useMirrors,
-      ),
-      flathub: rankRegionMirrors(
-        spec.pools.flathub,
-        BUNDLED_CATALOG.mirror_pools[spec.pools.flathub],
-        region,
-        useMirrors,
-      ),
-      rpmfusion: spec.pools.rpmfusion
-        ? rankRegionMirrors(
-            spec.pools.rpmfusion,
-            BUNDLED_CATALOG.mirror_pools[spec.pools.rpmfusion],
-            region,
-            useMirrors,
-          )
-        : null,
+      iso: rankRegionMirrors(spec.pools.iso, BUNDLED_CATALOG.mirror_pools[spec.pools.iso], region, useMirrors),
+      pkg: rankRegionMirrors(spec.pools.pkg, BUNDLED_CATALOG.mirror_pools[spec.pools.pkg], region, useMirrors),
+      flathub: rankRegionMirrors(spec.pools.flathub, BUNDLED_CATALOG.mirror_pools[spec.pools.flathub], region, useMirrors),
     };
   },
-
-  async flathubSearch(
-    query: string,
-    limit = 24,
-    _proxy?: ProxyConfig,
-  ): Promise<FlathubAppCard[]> {
+  async flathubSearch(query: string, limit = 20): Promise<FlathubAppCard[]> {
     const q = query.trim().toLowerCase();
     if (!q) return WEB_FLATHUB_CATALOG.slice(0, limit);
     const tokens = q.split(/\s+/).filter(Boolean);
     const scored: { card: FlathubAppCard; score: number }[] = [];
     for (const card of WEB_FLATHUB_CATALOG) {
-      const nameL = card.name.toLowerCase();
-      const idL = card.app_id.toLowerCase();
-      const sumL = card.summary.toLowerCase();
-      const catL = (card.category ?? "").toLowerCase();
-      const devL = (card.developer ?? "").toLowerCase();
-      const hay = `${nameL} ${idL} ${sumL} ${catL} ${devL}`;
+      const hay = `${card.name} ${card.app_id} ${card.summary} ${card.category ?? ""}`.toLowerCase();
       if (!tokens.every((tok) => hay.includes(tok))) continue;
-      let score = 0;
-      if (nameL === q || idL === q) score += 100;
-      else if (nameL.startsWith(q)) score += 60;
-      else if (nameL.includes(q)) score += 35;
-      else if (idL.includes(q)) score += 25;
-      else score += 10;
-      if (card.verified) score += 5;
-      score += Math.min(20, Math.log10(Math.max(10, card.installs_last_month ?? 10)) * 3);
+      let score = card.name.toLowerCase().startsWith(q) ? 60 : 20;
+      if (card.verified) score += 10;
       scored.push({ card, score });
     }
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, limit).map((x) => x.card);
   },
-
-  async hashPassword(_plain: string): Promise<string> {
-    throw new Error(
-      "Password hashing and media flashing are handled locally in the GoForLinux Desktop App or CLI.",
-    );
+  async hashPassword(): Promise<string> {
+    throw new Error("Password hashing requires GoForLinux Desktop App.");
   },
-
-  async validateIntent(_intent: UserIntent): Promise<void> {},
-
+  async validateIntent(): Promise<void> {},
   async previewPayload(intent: UserIntent): Promise<PayloadPreview> {
     const distro =
       BUNDLED_CATALOG.distros.find((d) => d.id === intent.target.distro_id) ??
@@ -423,6 +249,7 @@ export const gflApi = {
       BUNDLED_CATALOG,
       distro,
       intent.software,
+      intent.experience.zero_snap_experience,
     );
     const recipe = validateRecipe(
       {
@@ -435,96 +262,53 @@ export const gflApi = {
       },
       BUNDLED_CATALOG,
     );
-    const summaryPlan = {
-      recipe,
-      resolved_packages: resolved,
-      note: "Zero-secret Recipe Studio preview. Open in GoForLinux Desktop App or gfl-cli to generate full boot media and gfl-agent provisioning plans.",
-    };
     return {
       adapter_id: `${distro.adapter} (recipe-preview)`,
       distro_id: distro.id,
-      volume_label: "GFL_RECIPE",
-      overlay_paths: [
-        "recipe.gfl.json",
-        "gfl/payload/gfl-agent (embedded by Desktop App / CLI)",
-        "gfl/payload/00-plan-meta.json (generated by Desktop App / CLI)",
-      ],
-      grub_cfg_preview: [
-        `# GoForLinux Recipe Studio — ${distro.name}`,
-        "# Download the GoForLinux Desktop App or CLI to materialize signed boot media.",
-        `# Share hash: ${encodeRecipeShareHash(recipe)}`,
-      ].join("\n"),
+      volume_label: "CIDATA",
+      overlay_paths: ["user-data", "meta-data", "gfl/payload/00-plan-meta.json", "gfl/payload/gfl-agent"],
+      grub_cfg_preview: `# GoForLinux Recipe Studio — ${distro.name}\n# Share hash: ${encodeRecipeShareHash(recipe)}`,
       primary_manifest_path: "recipe.gfl.json",
-      primary_manifest_preview: `${JSON.stringify(summaryPlan, null, 2)}\n`,
+      primary_manifest_preview: `${JSON.stringify({ recipe, resolved }, null, 2)}\n`,
     };
   },
-
   async exportRecipe(
     intent: UserIntent,
     name?: string | null,
     description?: string | null,
   ): Promise<RecipeExportResponse> {
-    const rawPayload: Record<string, unknown> = {
-      ...intent,
-      ...(name ? { name } : {}),
-      ...(description ? { description } : {}),
-    };
-    const recipe = validateRecipe(rawPayload, BUNDLED_CATALOG);
+    const recipe = validateRecipe(
+      {
+        schema_version: 1,
+        ...(name ? { name } : {}),
+        ...(description ? { description } : {}),
+        distro_id: intent.target.distro_id,
+        include_live_entry: intent.target.include_live_entry,
+        region_profile: intent.localization.region_profile,
+        experience: intent.experience,
+        software: intent.software,
+      },
+      BUNDLED_CATALOG,
+    );
     return {
       recipe,
       json: serializeRecipeJson(recipe),
       share_code: encodeRecipeShareHash(recipe),
     };
   },
-
   async importRecipe(input: string): Promise<GflRecipe> {
     return importRecipeTextOrShare(input, BUNDLED_CATALOG);
   },
-
-  async inspectLocalIso(
-    _path: string,
-    _distroId: string,
-    _verifyChecksum = false,
-    _proxy?: ProxyConfig,
-    _githubMirror?: string | null,
-  ): Promise<IsoInspectResult> {
-    throw new Error("Local ISO inspection requires the GoForLinux Desktop App.");
+  async inspectLocalIso(): Promise<IsoInspectResult> {
+    throw new Error("Local ISO inspection requires GoForLinux Desktop App.");
   },
-
-  async inspectLocalToGoImage(
-    _path: string,
-    _distroId: string,
-    _verifyChecksum = false,
-    _proxy?: ProxyConfig,
-    _githubMirror?: string | null,
-  ): Promise<ToGoInspectResult> {
-    throw new Error(
-      "Local Linux To Go image inspection requires the GoForLinux Desktop App.",
-    );
+  async executeBuild(_req: BuildRequest, _onEvent: (ev: PipelineEvent) => void): Promise<BuildResult> {
+    throw new Error("Media flashing requires GoForLinux Desktop App.");
   },
-
-  async executeBuild(
-    _request: BuildRequest,
-    _onEvent: (ev: PipelineEvent) => void,
-  ): Promise<BuildResult> {
-    throw new Error(
-      "Media flashing requires the GoForLinux Desktop App or gfl-cli.",
-    );
-  },
-
   async pickIsoFile(): Promise<string | null> {
     return null;
   },
-
-  async pickToGoImageFile(): Promise<string | null> {
-    return null;
-  },
-
-  async pickSavePath(_defaultName: string, _ext: string): Promise<string | null> {
-    return null;
-  },
-
-  async pickDirectory(): Promise<string | null> {
+  async pickSavePath(): Promise<string | null> {
     return null;
   },
 };

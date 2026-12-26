@@ -4,7 +4,6 @@ pub mod build;
 pub mod catalog;
 pub mod disk;
 pub mod host;
-pub mod ventoy;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,17 +19,14 @@ pub use catalog::{
     validate_intent,
 };
 pub use disk::{
-    BenchmarkUsbRequest, CachedIsoEntry, IsoCacheStatus, IsoInspectResult, RestoreUsbRequest,
-    benchmark_usb_disk, clear_offline_cache, delete_cached_iso, inspect_local_iso,
-    inspect_offline_cache, list_iso_cache, list_usb_disks, restore_usb_disk,
+    CachedIsoEntry, IsoCacheStatus, IsoInspectResult, RestoreUsbRequest, clear_offline_cache,
+    delete_cached_iso, inspect_local_iso, inspect_offline_cache, list_iso_cache, list_usb_disks,
+    restore_usb_disk,
 };
 pub use host::{
     DiagnosticBundleResult, DiagnosticLogInfo, HostInfoResponse, export_diagnostic_bundle,
     get_diagnostic_log_info, get_host_defaults, get_host_preflight, open_disk_management,
     open_power_options, open_release_page, read_current_wifi, read_current_wifi_detailed,
-};
-pub use ventoy::{
-    VentoyTargetCandidate, list_ventoy_recipes, remove_ventoy_recipe, scan_ventoy_targets,
 };
 
 pub(crate) const BUILD_CANCELLED_MSG: &str = "Build cancelled.";

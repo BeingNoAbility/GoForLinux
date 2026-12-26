@@ -8,11 +8,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use gfl_schema::{ContainerRuntime, DistroFamily, TargetPlanMeta};
+use gfl_schema::{ContainerRuntime, TargetPlanMeta};
 use serde::Serialize;
 
 use crate::sys::{
-    AgentPaths, PciGpuInfo, SecureBootState, command_exists, detect_pci_gpus, detect_secure_boot,
+    AgentPaths, PciGpuInfo, command_exists, detect_pci_gpus, detect_secure_boot,
     resolve_user_desktop_dir,
 };
 
@@ -178,10 +178,7 @@ pub fn run_desktop_check(paths: &AgentPaths) {
         if !mok_seen_file.is_file() {
             let _ = fs::create_dir_all(&cache_dir);
             let _ = fs::write(&mok_seen_file, b"");
-            let is_ubuntu = meta
-                .as_ref()
-                .is_some_and(|m| m.family == DistroFamily::Ubuntu);
-            let (title, body) = format_nvidia_mok_desktop_notice(is_zh, is_ubuntu);
+            let (title, body) = format_nvidia_mok_desktop_notice(is_zh);
             send_desktop_notify(Some("critical"), "dialog-information", title, body);
         }
         return;
@@ -206,34 +203,22 @@ pub fn run_desktop_check(paths: &AgentPaths) {
     }
 }
 
-fn format_nvidia_mok_desktop_notice(is_zh: bool, is_ubuntu: bool) -> (&'static str, &'static str) {
-    match (is_zh, is_ubuntu) {
-        (true, true) => (
+fn format_nvidia_mok_desktop_notice(is_zh: bool) -> (&'static str, &'static str) {
+    if is_zh {
+        (
             "软件与输入法已就绪 · NVIDIA 独显待签名启用",
             "主板已开启 Secure Boot：请双击桌面上的「一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)」或在终端运行 gfl-setup-nvidia-mok（底层调用 ubuntu-drivers install）完成一次蓝屏密钥注册。",
-        ),
-        (true, false) => (
-            "软件与输入法已就绪 · NVIDIA 独显待签名启用",
-            "主板已开启 Secure Boot：请双击桌面上的「一键配置 NVIDIA 独显驱动 (Secure Boot MOK 向导)」或在终端运行 gfl-setup-nvidia-mok 完成一次蓝屏密钥注册。",
-        ),
-        (false, true) => (
+        )
+    } else {
+        (
             "Apps Ready · NVIDIA Driver Needs Secure Boot MOK",
             "UEFI Secure Boot is enabled: launch 'Setup NVIDIA Driver (Secure Boot Guide)' on your Desktop or run 'gfl-setup-nvidia-mok' (runs ubuntu-drivers install) to enroll your local MOK key.",
-        ),
-        (false, false) => (
-            "Apps Ready · NVIDIA Driver Needs Secure Boot MOK",
-            "UEFI Secure Boot is enabled: launch 'Setup NVIDIA Driver (Secure Boot Guide)' on your Desktop or run 'gfl-setup-nvidia-mok' to enroll your local signing key.",
-        ),
+        )
     }
 }
 
-fn format_nvidia_mok_doctor_tip(family: Option<DistroFamily>) -> &'static str {
-    match family {
-        Some(DistroFamily::Ubuntu) => {
-            "Secure Boot is ON. Run 'gfl-setup-nvidia-mok' (or 'sudo ubuntu-drivers install') to enroll MOK & enable NVIDIA driver."
-        }
-        _ => "Secure Boot is ON. Run 'gfl-setup-nvidia-mok' to enroll MOK & enable NVIDIA driver.",
-    }
+fn format_nvidia_mok_doctor_tip() -> &'static str {
+    "Secure Boot is ON. Run 'gfl-setup-nvidia-mok' (or 'sudo ubuntu-drivers install') to enroll MOK & enable NVIDIA driver."
 }
 
 #[derive(Debug, Serialize)]
@@ -263,9 +248,7 @@ pub struct DoctorReport {
     pub flatpak_apps_installed: usize,
     pub failed_count: usize,
     pub failed_items: String,
-    pub atomic_immutable: bool,
     pub offline_cache_used: bool,
-    pub dotfiles_cloned: bool,
     pub receipt_present: bool,
     pub receipt_path: String,
     pub recipe_share_url: String,
@@ -378,12 +361,9 @@ fn detect_container_ready(paths: &AgentPaths, meta: Option<&TargetPlanMeta>) -> 
                             .status()
                             .is_ok_and(|s| s.success())
                 };
-                let native_docker_ok = command_exists("docker")
+                command_exists("docker")
                     && user_in_group(&m.username, "docker")
-                    && (is_active("docker.service") || is_active("docker.socket"));
-                let atomic_podman_docker_ok =
-                    m.is_atomic && command_exists("docker") && is_active("podman.socket");
-                native_docker_ok || atomic_podman_docker_ok
+                    && (is_active("docker.service") || is_active("docker.socket"))
             }
         }
     }
@@ -441,30 +421,16 @@ pub fn build_doctor_report(
         .map(|m| m.container_runtime.as_str().to_string())
         .unwrap_or_else(|| "none".into());
     let container_ready = detect_container_ready(paths, meta.as_ref());
-    let atomic_immutable = meta.as_ref().is_some_and(|m| m.is_atomic);
-
-    let receipt_local = paths.root_path("/usr/local/share/goforlinux/setup-receipt.html");
     let receipt_usr = paths.root_path("/usr/share/goforlinux/setup-receipt.html");
-    let (receipt_present, receipt_path) =
-        if receipt_local.is_file() && (atomic_immutable || !receipt_usr.is_file()) {
-            (
-                true,
-                "/usr/local/share/goforlinux/setup-receipt.html".into(),
-            )
-        } else if receipt_usr.is_file() {
-            (true, "/usr/share/goforlinux/setup-receipt.html".into())
-        } else {
-            (false, String::new())
-        };
+    let (receipt_present, receipt_path) = if receipt_usr.is_file() {
+        (true, "/usr/share/goforlinux/setup-receipt.html".into())
+    } else {
+        (false, String::new())
+    };
 
     let native_done = paths.is_done("native");
     let firstboot_done = paths.is_done("firstboot");
     let offline_cache_used = paths.is_done("offline-cache-used");
-    let dotfiles_cloned = paths.is_done("dotfiles")
-        || (!username.is_empty()
-            && paths
-                .root_path(&format!("/home/{username}/dotfiles/.git"))
-                .is_dir());
 
     let nvidia_mok_pending = paths.state_dir.join("nvidia-mok-pending").exists()
         && (paths.is_sandboxed() || !command_exists("nvidia-smi"));
@@ -528,9 +494,7 @@ pub fn build_doctor_report(
         flatpak_apps_installed,
         failed_count,
         failed_items,
-        atomic_immutable,
         offline_cache_used,
-        dotfiles_cloned,
         receipt_present,
         receipt_path,
         recipe_share_url: meta
@@ -658,19 +622,8 @@ pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_p
             " Status            : [IN PROGRESS] Background provisioning has not completed yet."
         );
     }
-    let is_fedora = meta
-        .as_ref()
-        .is_some_and(|m| m.family == DistroFamily::Fedora);
-    if rep.nvidia_mok_pending
-        || (is_fedora
-            && rep.secure_boot == SecureBootState::Enabled.as_str()
-            && rep.gpus.iter().any(|g| g.vendor == "0x10de")
-            && !command_exists("nvidia-smi"))
-    {
-        println!(
-            " NVIDIA Tip        : {}",
-            format_nvidia_mok_doctor_tip(meta.as_ref().map(|m| m.family))
-        );
+    if rep.nvidia_mok_pending {
+        println!(" NVIDIA Tip        : {}", format_nvidia_mok_doctor_tip());
     }
     if let Some(proxy_tip) =
         detect_host_only_proxy_tip_with_env(paths, rep.failed_count > 0 || !rep.native_done, |k| {
@@ -694,22 +647,19 @@ pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_p
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use gfl_schema::{ImePreset, RegionProfile};
+    use gfl_schema::{DistroFamily, ImePreset, RegionProfile};
 
     #[test]
     fn doctor_and_desktop_check_work_with_only_0644_plan_meta_without_secrets() {
         let d = tempfile::tempdir().unwrap();
         let paths = AgentPaths::resolve(Some(d.path().to_path_buf()), None, None);
         let meta = TargetPlanMeta {
-            schema_version: 1,
-            gfl_version: "0.4.0".into(),
+            schema_version: 2,
+            gfl_version: "2.0.0".into(),
             distro_id: "ubuntu-26.04-lts-desktop".into(),
             family: DistroFamily::Ubuntu,
-            is_atomic: false,
-            is_togo: false,
             dualboot_safe: true,
-            ubuntu_codename: Some("resolute".into()),
-            fedora_version: "45".into(),
+            ubuntu_codename: "resolute".into(),
             region: RegionProfile::Cn,
             username: "alex".into(),
             display_name: "Alex".into(),
@@ -724,23 +674,23 @@ mod tests {
             auto_gpu_driver: true,
             gaming_ready: true,
             windows_like_desktop: true,
+            zero_snap_experience: true,
+            default_browser_desktop: "org.mozilla.firefox.desktop".into(),
             dev_toolchain: true,
             container_runtime: ContainerRuntime::PodmanRootless,
-            dotfiles_repo: None,
             recipe_share_url: "https://beingnoability.github.io/GoForLinux/#r=demo".into(),
             auto_login: false,
             enable_ssh_server: true,
             ssh_authorized_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest alex@pc".into()],
             use_mirrors: true,
-            dnf_override: false,
             pkg_mirrors: vec![],
-            rpmfusion_mirrors: vec![],
             flathub_mirrors: vec![],
             apt_packages: vec![],
-            dnf_packages: vec![],
-            needs_rpmfusion: false,
-            direct_packages: vec![],
+            vendor_apt_repos: vec![],
             flatpak_ids: vec![],
+            needs_ffmpeg_full: false,
+            online_guided: vec![],
+            target_disk_serial: None,
         };
         crate::sys::write_file_mode(
             &paths.plan_meta_path(),

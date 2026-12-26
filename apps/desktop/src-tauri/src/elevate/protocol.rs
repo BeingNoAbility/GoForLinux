@@ -3,8 +3,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use gfl_schema::{GeneratedPayload, OverlayFile};
-use gfl_usb::{LinuxToGoWriteReport, UsbLayout, WriteProgress};
+use gfl_schema::GeneratedPayload;
+use gfl_usb::{UsbLayout, WriteProgress};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -63,19 +63,17 @@ pub struct FlashUsbJob {
     pub allow_fixed_usb: bool,
     pub expected_size: Option<u64>,
     pub expected_serial: Option<String>,
-    pub max_single_fat32_bytes: Option<u64>,
     #[serde(default)]
     pub offline_cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub expected_iso_sha256: Option<String>,
-    #[serde(default)]
-    pub expected_offline_direct_sha256: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FlashUsbOutcome {
     pub disk_id: String,
     pub layout: UsbLayout,
+    pub iso_sha256: String,
     pub files_written: usize,
     pub bytes_written: u64,
     pub grub_cfgs_written: Vec<String>,
@@ -86,26 +84,21 @@ pub struct FlashUsbOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FlashToGoJob {
+pub struct FlashRawIsoJob {
     pub disk_id: String,
-    pub image_path: PathBuf,
-    pub seed_files: Vec<OverlayFile>,
+    pub iso_path: PathBuf,
     pub allow_fixed_usb: bool,
     pub expected_size: Option<u64>,
     pub expected_serial: Option<String>,
     #[serde(default)]
-    pub expected_compressed_sha256: Option<String>,
-    #[serde(default)]
-    pub offline_cache_dir: Option<PathBuf>,
-    #[serde(default)]
-    pub expected_offline_direct_sha256: std::collections::BTreeMap<String, String>,
+    pub expected_iso_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FlashToGoOutcome {
+pub struct FlashRawIsoOutcome {
     pub disk_id: String,
-    pub report: LinuxToGoWriteReport,
-    pub seed_files_written: usize,
+    pub bytes_written: u64,
+    pub iso_sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

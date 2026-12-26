@@ -1,4 +1,4 @@
-//! Reusable verified HTTP asset downloader, conditional cache revalidator, and direct `.deb`/`.rpm` stager.
+//! Reusable verified HTTP asset downloader and conditional cache revalidator.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -11,29 +11,18 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
+use super::CACHE_STALL_TIMEOUT;
 use super::apt::verify_deb_magic;
 use super::flatpak_ostree::verify_archive_z2_filez;
-use super::rpm::verify_rpm_magic;
-use super::{
-    CACHE_STALL_TIMEOUT, FLOATING_DIRECT_TTL_SECS, MAX_ASSET_BYTES, OfflineCacheEvent,
-    StagedDirectPackage,
-};
 use crate::gvariant::{parse_delta_index_from_scratch, validate_ostree_commitmeta};
 use crate::{
     DownloadError, await_with_stall_and_cancel, is_cancelled, is_fatal_io_error,
     parse_content_range, sha256_file,
 };
 
-#[derive(Debug, Clone)]
-pub(super) struct DirectPackageJob {
-    pub(super) app_id: String,
-    pub(super) url: String,
-    pub(super) ext: &'static str,
-    pub(super) sha256: Option<String>,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(super) enum VerifyMode<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     None,
     RawSha256(&'a str),
     GzipDecompressedSha256 {
@@ -127,7 +116,10 @@ pub(super) fn verify_gzip_decompressed_sha256(
 #[derive(Debug, Clone, Copy)]
 pub(super) enum CacheFreshness {
     ContentAddressed,
-    FloatingDirect { ttl_secs: u64 },
+    #[cfg_attr(not(test), allow(dead_code))]
+    FloatingDirect {
+        ttl_secs: u64,
+    },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -182,15 +174,13 @@ pub(super) fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
 pub(super) fn verify_pkg_magic(ext: &str, prefix: &[u8]) -> Result<(), String> {
     if ext.eq_ignore_ascii_case("deb") {
         verify_deb_magic(prefix)
-    } else if ext.eq_ignore_ascii_case("rpm") {
-        verify_rpm_magic(prefix)
     } else {
         Ok(())
     }
 }
 
 /// Zero-allocation stack-buffer (`[0u8; 16]`) header check for cached artifacts.
-/// Verifies `.deb` (`!<arch>\n`) / `.rpm` (`0xEDABEEDB`) magic bytes when expected by `magic_ext`
+/// Verifies `.deb` (`!<arch>\n`) magic bytes when expected by `magic_ext`
 /// or by `cache_dest` filename extension, and rejects HTML captive-portal bodies.
 pub(super) fn verify_cached_file_magic_noalloc(cache_dest: &Path, magic_ext: Option<&str>) -> bool {
     let mut f = match std::fs::File::open(cache_dest) {
@@ -215,7 +205,7 @@ pub(super) fn verify_cached_file_magic_noalloc(cache_dest: &Path, magic_ext: Opt
         cache_dest
             .extension()
             .and_then(|e| e.to_str())
-            .filter(|e| e.eq_ignore_ascii_case("deb") || e.eq_ignore_ascii_case("rpm"))
+            .filter(|e| e.eq_ignore_ascii_case("deb"))
     });
     match inferred_ext {
         Some(ext) => verify_pkg_magic(ext, slice).is_ok(),
@@ -636,7 +626,7 @@ pub(super) async fn download_verified_file(
             cache_dest
                 .extension()
                 .and_then(|e| e.to_str())
-                .filter(|e| e.eq_ignore_ascii_case("deb") || e.eq_ignore_ascii_case("rpm"))
+                .filter(|e| e.eq_ignore_ascii_case("deb"))
         });
         if offset == 0 {
             if let Some(ext) = effective_ext
@@ -777,82 +767,4 @@ pub(super) async fn download_verified_file(
         return Err(DownloadError::ChecksumMismatch { expected, actual });
     }
     Err(DownloadError::AllMirrorsFailed(errors.join("; ")))
-}
-
-fn sanitized_app_id(id: &str) -> String {
-    id.chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect()
-}
-
-/// Download & verify all direct `.deb`/`.rpm` vendor installers into `cache_root/direct/`
-/// and hard-link/copy them into `stage_dir/direct/`.
-pub(super) async fn stage_direct_packages(
-    client: &reqwest::Client,
-    direct_jobs: &[DirectPackageJob],
-    approx_total: usize,
-    cache_root: &Path,
-    stage_dir: &Path,
-    cancel_flag: Option<&AtomicBool>,
-    on_event: &mut impl FnMut(OfflineCacheEvent),
-) -> Result<(Vec<StagedDirectPackage>, u64), DownloadError> {
-    let mut staged = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for (idx, job) in direct_jobs.iter().enumerate() {
-        let safe_id = sanitized_app_id(&job.app_id);
-        let url_tag = hex::encode(&Sha256::digest(job.url.as_bytes())[..6]);
-        let cache_file = cache_root
-            .join("direct")
-            .join(format!("{safe_id}-{url_tag}.{}", job.ext));
-        let filename = format!("{safe_id}.{}", job.ext);
-        let stage_file = stage_dir.join("direct").join(&filename);
-
-        let verify = match job.sha256.as_deref() {
-            Some(sha) => VerifyMode::RawSha256(sha),
-            None => VerifyMode::None,
-        };
-        let freshness = if job.sha256.is_some() {
-            CacheFreshness::ContentAddressed
-        } else {
-            CacheFreshness::FloatingDirect {
-                ttl_secs: FLOATING_DIRECT_TTL_SECS,
-            }
-        };
-
-        let label = format!("direct:{filename}");
-        let (verified_sha, _) = download_verified_file(
-            client,
-            &VerifiedFileRequest {
-                urls: std::slice::from_ref(&job.url),
-                cache_dest: &cache_file,
-                verify,
-                freshness,
-                magic_ext: Some(job.ext),
-                max_bytes: MAX_ASSET_BYTES,
-                cancel_flag,
-            },
-            |done, tot| {
-                on_event(OfflineCacheEvent::DownloadingAsset {
-                    label: label.clone(),
-                    item_index: idx + 1,
-                    item_total: approx_total,
-                    bytes_done: done,
-                    bytes_total: tot,
-                });
-            },
-        )
-        .await?;
-
-        let sz = link_or_copy(&cache_file, &stage_file)?;
-        total_bytes = total_bytes.saturating_add(sz);
-        staged.push(StagedDirectPackage {
-            app_id: job.app_id.clone(),
-            filename,
-            sha256: verified_sha,
-            size_bytes: sz,
-        });
-    }
-
-    Ok((staged, total_bytes))
 }

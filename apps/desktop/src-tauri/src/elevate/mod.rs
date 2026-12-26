@@ -1,5 +1,5 @@
 //! On-demand privilege elevation orchestrator for raw USB actions
-//! (`flash-usb-raw`, `flash-togo-raw`, `benchmark-usb`, `restore-usb`, `read-wifi`).
+//! (`flash-usb-raw`, `flash-raw-iso`, `restore-usb`, `read-wifi`).
 
 pub mod protocol;
 #[cfg(unix)]
@@ -11,11 +11,11 @@ pub mod worker;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use gfl_platform::{RestoredUsb, UsbSpeedBenchmarkReport, WifiImportOutcome, native_host_service};
+use gfl_platform::{RestoredUsb, WifiImportOutcome, native_host_service};
 use gfl_schema::WifiConfig;
 
 pub use protocol::{
-    FlashToGoJob, FlashToGoOutcome, FlashUsbJob, FlashUsbOutcome, HelperProgress,
+    FlashRawIsoJob, FlashRawIsoOutcome, FlashUsbJob, FlashUsbOutcome, HelperProgress,
     is_valid_elev_pipe_name, is_valid_elev_token_file_path, is_valid_hex_128,
     quote_posix_shell_arg, quote_windows_arg,
 };
@@ -46,15 +46,6 @@ pub fn should_fallback_to_pkexec_on_linux(err: &str) -> bool {
         || err.contains("ServiceUnknown")
         || err.contains("NameHasNoOwner")
         || err.contains("AccessDenied")
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-fn should_skip_benchmark_elevation(err: &str) -> bool {
-    err.contains("refused by safety guard")
-        || err.contains("disk not found")
-        || err.contains("DiskNotFound")
-        || err.contains("smaller than minimum")
-        || err.contains("below the 32 GB")
 }
 
 pub fn read_wifi_detailed_privileged() -> Result<WifiImportOutcome, String> {
@@ -184,71 +175,6 @@ pub fn restore_usb_privileged(
     }
 }
 
-pub fn benchmark_usb_privileged(
-    disk_id: &str,
-    allow_fixed_usb: bool,
-    expected_size: Option<u64>,
-    expected_serial: Option<&str>,
-) -> Result<UsbSpeedBenchmarkReport, String> {
-    // Non-destructive temp-file / hardware-bus benchmark runs completely unprivileged on all OSes,
-    // falling back to elevation only if OS disk access unexpectedly requires it.
-    match worker::benchmark_usb_checked(disk_id, allow_fixed_usb, expected_size, expected_serial) {
-        Ok(rep) => Ok(rep),
-        Err(err) => {
-            #[cfg(windows)]
-            {
-                if win_pipe::is_current_process_elevated() || should_skip_benchmark_elevation(&err)
-                {
-                    return Err(err);
-                }
-                let args = protocol::build_disk_helper_args(
-                    "benchmark-usb",
-                    disk_id,
-                    None,
-                    allow_fixed_usb,
-                    expected_size,
-                    expected_serial,
-                );
-                win_pipe::invoke_elevated_helper(&args)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                if unix_sock::is_unix_root() || should_skip_benchmark_elevation(&err) {
-                    return Err(err);
-                }
-                let args = protocol::build_disk_helper_args(
-                    "benchmark-usb",
-                    disk_id,
-                    None,
-                    allow_fixed_usb,
-                    expected_size,
-                    expected_serial,
-                );
-                unix_sock::invoke_unix_elevated_helper(&args)
-            }
-            #[cfg(target_os = "linux")]
-            {
-                if !unix_sock::is_unix_root() && should_fallback_to_pkexec_on_linux(&err) {
-                    let args = protocol::build_disk_helper_args(
-                        "benchmark-usb",
-                        disk_id,
-                        None,
-                        allow_fixed_usb,
-                        expected_size,
-                        expected_serial,
-                    );
-                    return unix_sock::invoke_unix_elevated_helper(&args);
-                }
-                Err(err)
-            }
-            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-            {
-                Err(err)
-            }
-        }
-    }
-}
-
 pub fn flash_usb_raw_privileged(
     mut req: FlashUsbJob,
     cancel: Option<Arc<AtomicBool>>,
@@ -300,40 +226,40 @@ pub fn flash_usb_raw_privileged(
     }
 }
 
-pub fn flash_togo_raw_privileged(
-    req: FlashToGoJob,
+pub fn flash_raw_iso_privileged(
+    req: FlashRawIsoJob,
     cancel: Option<Arc<AtomicBool>>,
     on_progress: &mut dyn FnMut(HelperProgress),
-) -> Result<FlashToGoOutcome, String> {
+) -> Result<FlashRawIsoOutcome, String> {
     #[cfg(windows)]
     {
         if win_pipe::is_current_process_elevated() {
-            return worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress);
+            return worker::execute_raw_iso_job_in_process(&req, cancel, on_progress);
         }
-        win_pipe::invoke_elevated_stream_helper("flash-togo-raw", req, cancel, on_progress)
+        win_pipe::invoke_elevated_stream_helper("flash-raw-iso", req, cancel, on_progress)
     }
     #[cfg(target_os = "macos")]
     {
         if unix_sock::is_unix_root() {
-            return worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress);
+            return worker::execute_raw_iso_job_in_process(&req, cancel, on_progress);
         }
-        unix_sock::invoke_unix_elevated_stream_helper("flash-togo-raw", req, cancel, on_progress)
+        unix_sock::invoke_unix_elevated_stream_helper("flash-raw-iso", req, cancel, on_progress)
     }
     #[cfg(target_os = "linux")]
     {
         if !unix_sock::is_unix_root() && !gfl_platform::linux_udisks2_available() {
             return unix_sock::invoke_unix_elevated_stream_helper(
-                "flash-togo-raw",
+                "flash-raw-iso",
                 req,
                 cancel,
                 on_progress,
             );
         }
-        match worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress) {
+        match worker::execute_raw_iso_job_in_process(&req, cancel.clone(), on_progress) {
             Ok(res) => Ok(res),
             Err(err) if !unix_sock::is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
                 unix_sock::invoke_unix_elevated_stream_helper(
-                    "flash-togo-raw",
+                    "flash-raw-iso",
                     req,
                     cancel,
                     on_progress,
@@ -344,7 +270,7 @@ pub fn flash_togo_raw_privileged(
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
-        worker::execute_raw_togo_job_in_process(&req, cancel.as_deref(), on_progress)
+        worker::execute_raw_iso_job_in_process(&req, cancel, on_progress)
     }
 }
 
@@ -430,17 +356,17 @@ mod tests {
     }
 
     #[test]
-    fn execute_raw_flash_and_togo_jobs_preflight_images_before_touching_usb() {
+    fn execute_raw_flash_and_passthrough_jobs_preflight_images_before_touching_usb() {
         let job = FlashUsbJob {
             disk_id: "PhysicalDrive2".into(),
             iso_path: PathBuf::from("/nonexistent/mapped-smb-drive/ubuntu.iso"),
             payload: GeneratedPayload {
-                adapter_id: "ubuntu-subiquity-v1".into(),
+                adapter_id: "ubuntu-subiquity-v2".into(),
                 distro_id: "ubuntu-26.04-lts-desktop".into(),
-                volume_label: "GOFORLINUX".into(),
+                volume_label: "CIDATA".into(),
                 overlay_files: vec![],
                 boot_menu: gfl_schema::BootMenu {
-                    grub_cfg_paths: vec!["boot/grub/grub.cfg".into()],
+                    grub_cfg_paths: vec!["EFI/ubuntu/grub.cfg".into()],
                     timeout_secs: 10,
                     default_kernel: "/casper/vmlinuz".into(),
                     default_initrd: "/casper/initrd".into(),
@@ -452,36 +378,26 @@ mod tests {
                 vm_seed_label: "CIDATA".into(),
                 vm_seed_files: vec![],
                 vm_seed_kernel_args: vec![],
-                ventoy_json: "{}".into(),
-                ventoy_files: vec![],
             },
             allow_fixed_usb: false,
             expected_size: None,
             expected_serial: None,
-            max_single_fat32_bytes: None,
             offline_cache_dir: None,
             expected_iso_sha256: None,
-            expected_offline_direct_sha256: Default::default(),
         };
         let err = execute_raw_flash_job(&job, None, &mut |_| {}).unwrap_err();
         assert!(err.contains("Cannot open ISO"), "{err}");
 
-        let togo_job = FlashToGoJob {
+        let raw_job = FlashRawIsoJob {
             disk_id: "PhysicalDrive2".into(),
-            image_path: PathBuf::from("/nonexistent/mapped-smb-drive/togo.raw.zst"),
-            seed_files: vec![],
-            allow_fixed_usb: true,
-            expected_size: Some(64_000_000_000),
+            iso_path: PathBuf::from("/nonexistent/mapped-smb-drive/custom.iso"),
+            allow_fixed_usb: false,
+            expected_size: None,
             expected_serial: None,
-            expected_compressed_sha256: None,
-            offline_cache_dir: None,
-            expected_offline_direct_sha256: Default::default(),
+            expected_iso_sha256: None,
         };
-        let togo_err = execute_raw_togo_job(&togo_job, None, &mut |_| {}).unwrap_err();
-        assert!(
-            togo_err.contains("Cannot open Linux To Go image"),
-            "{togo_err}"
-        );
+        let raw_err = execute_raw_iso_job(&raw_job, None, &mut |_| {}).unwrap_err();
+        assert!(raw_err.contains("Cannot open ISO"), "{raw_err}");
     }
 
     #[cfg(unix)]
@@ -501,12 +417,12 @@ mod tests {
             disk_id: "/dev/sdb".into(),
             iso_path: PathBuf::from("/nonexistent/test-unix-ipc.iso"),
             payload: GeneratedPayload {
-                adapter_id: "ubuntu-subiquity-v1".into(),
+                adapter_id: "ubuntu-subiquity-v2".into(),
                 distro_id: "ubuntu-26.04-lts-desktop".into(),
-                volume_label: "GOFORLINUX".into(),
+                volume_label: "CIDATA".into(),
                 overlay_files: vec![],
                 boot_menu: gfl_schema::BootMenu {
-                    grub_cfg_paths: vec!["boot/grub/grub.cfg".into()],
+                    grub_cfg_paths: vec!["EFI/ubuntu/grub.cfg".into()],
                     timeout_secs: 10,
                     default_kernel: "/casper/vmlinuz".into(),
                     default_initrd: "/casper/initrd".into(),
@@ -518,16 +434,12 @@ mod tests {
                 vm_seed_label: "CIDATA".into(),
                 vm_seed_files: vec![],
                 vm_seed_kernel_args: vec![],
-                ventoy_json: "{}".into(),
-                ventoy_files: vec![],
             },
             allow_fixed_usb: false,
             expected_size: None,
             expected_serial: None,
-            max_single_fat32_bytes: None,
             offline_cache_dir: None,
             expected_iso_sha256: None,
-            expected_offline_direct_sha256: Default::default(),
         };
 
         let tok_for_client = token.clone();
@@ -562,7 +474,7 @@ mod tests {
         client_thread.join().unwrap();
         drop(guard);
         assert!(!dir_path.exists());
-        let _ = UsbLayout::SingleFat32;
+        let _ = UsbLayout::Gpt3Partition;
     }
 
     #[cfg(unix)]
@@ -685,13 +597,12 @@ mod tests {
     }
 
     #[test]
-    fn all_real_catalog_distros_usb_and_togo_ipc_requests_stay_well_under_safety_cap() {
+    fn all_real_catalog_distros_usb_ipc_requests_stay_well_under_safety_cap() {
         use gfl_schema::{
             ExperienceConfig, IdentityConfig, ImePreset, IsoSource, LocalizationConfig,
             MirrorSelection, NetworkConfig, OutputConfig, OutputMode, ProxyConfig, RegionProfile,
             SafetyMode, SoftwareSelection, TargetConfig, UserIntent, hash_password_sha512,
         };
-        use std::collections::BTreeMap;
         use std::path::PathBuf;
 
         let catalog = gfl_catalog::bundled_catalog();
@@ -699,12 +610,13 @@ mod tests {
         let token = "0123456789abcdef0123456789abcdef".to_string();
 
         for distro in &catalog.distros {
-            let mut intent = UserIntent {
+            let intent = UserIntent {
                 schema_version: 1,
                 target: TargetConfig {
                     distro_id: distro.id.clone(),
                     safety_mode: SafetyMode::FullWipeUnattended,
                     include_live_entry: true,
+                    target_disk_serial: None,
                 },
                 identity: IdentityConfig {
                     display_name: "Test User".into(),
@@ -725,7 +637,6 @@ mod tests {
                 network: NetworkConfig {
                     wifi: None,
                     proxy: ProxyConfig::default(),
-                    github_mirror: None,
                 },
                 mirrors: MirrorSelection::default(),
                 experience: ExperienceConfig {
@@ -735,9 +646,9 @@ mod tests {
                     multimedia_codecs: true,
                     gaming_ready: true,
                     windows_like_desktop: true,
+                    zero_snap_experience: true,
                     dev_toolchain: true,
                     container_runtime: gfl_schema::ContainerRuntime::Docker,
-                    dotfiles_repo: None,
                 },
                 software: SoftwareSelection::default(),
                 output: OutputConfig {
@@ -748,11 +659,9 @@ mod tests {
                 },
             };
 
-            // 1. Real UEFI USB payload (worst-case FullWipeUnattended -> BOTH safe + wipe overlays!)
             let full_payload =
                 gfl_adapter::generate_payload(&intent, &catalog).expect("generate USB payload");
             let slim_payload = full_payload.for_usb_flash();
-            assert!(slim_payload.ventoy_files.is_empty());
             assert!(slim_payload.vm_seed_files.is_empty());
             let usb_req = AuthenticatedStreamRequest {
                 token: token.clone(),
@@ -763,10 +672,8 @@ mod tests {
                     allow_fixed_usb: false,
                     expected_size: Some(16 * 1024 * 1024 * 1024),
                     expected_serial: Some("SERIAL-USB".into()),
-                    max_single_fat32_bytes: None,
                     offline_cache_dir: None,
                     expected_iso_sha256: None,
-                    expected_offline_direct_sha256: Default::default(),
                 },
             };
             let usb_bytes = serde_json::to_vec(&usb_req).expect("serialize real FlashUsbJob");
@@ -783,45 +690,6 @@ mod tests {
                 usb_decoded.job.payload.overlay_files,
                 full_payload.overlay_files
             );
-
-            // 2. Real Linux To Go seed files (embeds full static musl gfl-agent binary!)
-            intent.output.mode = OutputMode::LinuxToGo;
-            intent.target.safety_mode = SafetyMode::InteractiveStorage;
-            let seed_files =
-                gfl_adapter::generate_togo_seed_files(&intent, distro, &catalog, &BTreeMap::new())
-                    .expect("generate real To-Go seed files");
-            assert!(
-                seed_files
-                    .iter()
-                    .any(|f| f.path.ends_with("gfl-agent") && f.contents.starts_with(b"\x7fELF")),
-                "To-Go seed files for `{}` must contain real static ELF gfl-agent",
-                distro.id
-            );
-            let togo_req = AuthenticatedStreamRequest {
-                token: token.clone(),
-                job: FlashToGoJob {
-                    disk_id: "/dev/sdc".into(),
-                    image_path: PathBuf::from("/tmp/togo.raw.zst"),
-                    seed_files: seed_files.clone(),
-                    allow_fixed_usb: true,
-                    expected_size: Some(36 * 1024 * 1024 * 1024),
-                    expected_serial: Some("SERIAL-TOGO".into()),
-                    expected_compressed_sha256: None,
-                    offline_cache_dir: None,
-                    expected_offline_direct_sha256: Default::default(),
-                },
-            };
-            let togo_bytes = serde_json::to_vec(&togo_req).expect("serialize real FlashToGoJob");
-            assert!(
-                (togo_bytes.len() as u64) < MAX_FLASH_REQUEST_BYTES / 2,
-                "distro `{}` real FlashToGoJob ({} bytes) exceeded half of {} MiB IPC cap",
-                distro.id,
-                togo_bytes.len(),
-                MAX_FLASH_REQUEST_BYTES / (1024 * 1024)
-            );
-            let togo_decoded: AuthenticatedStreamRequest<FlashToGoJob> =
-                serde_json::from_slice(&togo_bytes).expect("roundtrip real FlashToGoJob");
-            assert_eq!(togo_decoded.job.seed_files, seed_files);
         }
     }
 }

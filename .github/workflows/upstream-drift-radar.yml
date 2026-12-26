@@ -92,16 +92,8 @@ jobs:
             ./target/release/gfl verify-catalog --catalog catalog/catalog.v1.json --live
           run_probe "L0 Generated Contracts" \
             python3 scripts/verify-upstream-contracts.py --json-out "${RUNNER_TEMP}/l0-generated.json" generated --gfl ./target/release/gfl
-          run_probe "L0 Live OCI Manifests" \
-            python3 scripts/verify-upstream-contracts.py --json-out "${RUNNER_TEMP}/l0-oci.json" oci
-          run_probe "L1 Target-Matched Containers + Fedora Deep Desktop ABI + Offline Flatpak (--deep-desktop --offline-flatpak)" \
-            ./tests/e2e-docker/run-agent-tests.sh --deep-desktop --offline-flatpak
-
-          run_probe "Upstream Ventoy Release Probe (authenticated)" bash -c '
-            TAG="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" https://api.github.com/repos/ventoy/Ventoy/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin).get(\"tag_name\",\"\"))")"
-            echo "Upstream Ventoy latest release: ${TAG}"
-            test -n "${TAG}" && echo "${TAG}" | grep -qE "^v[0-9]+\.[0-9]+\.[0-9]+"
-          '
+          run_probe "L1 Target-Matched Ubuntu 26.04 Container E2E" \
+            ./tests/e2e-docker/run-agent-tests.sh
 
           echo "failed=${FAILED}" >> "$GITHUB_OUTPUT"
           echo "report_path=${DRIFT_LOG}" >> "$GITHUB_OUTPUT"

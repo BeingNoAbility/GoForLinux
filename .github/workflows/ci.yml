@@ -86,7 +86,7 @@ jobs:
 
       - name: Lint shell & Python verification scripts
         run: |
-          shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+          shellcheck scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
           python3 -m py_compile scripts/*.py
 
       - name: Check production-only LOC & zero too_many_arguments hygiene gate
@@ -124,18 +124,18 @@ jobs:
           cargo test --locked -p gfl-cli --features maintainer-tools
           cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
-      - name: Run L0 static generated contract gate (`grub-script-check`, cpio, Ventoy symlink safety)
+      - name: Run L0 static generated contract gate (`grub-script-check`, safe user-data, secret isolation)
         run: |
           cargo build --locked -p gfl-cli
           python3 scripts/verify-upstream-contracts.py generated \
             --gfl target/debug/gfl \
             --agent-bin "${GFL_AGENT_BIN}"
 
-      - name: Run L1 catalog-derived target container E2E suite (Ubuntu 26.04 + Fedora 45)
+      - name: Run L1 catalog-derived target container E2E suite (Ubuntu 26.04)
         run: ./tests/e2e-docker/run-agent-tests.sh
 
   qemu-uefi-secure-boot:
-    name: QEMU + OVMF Microsoft UEFI Secure Boot (FAT32 & Dual ISO9660)
+    name: QEMU + OVMF Microsoft UEFI Secure Boot (GPT 3-Partition Raw ISO)
     needs: [build-gfl-agent]
     runs-on: ubuntu-latest
     steps:

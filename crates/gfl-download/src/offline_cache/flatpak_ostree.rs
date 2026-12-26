@@ -337,6 +337,7 @@ pub(super) fn resolve_transitive_ostree_refs(
     app_ids: &[String],
     arch: &str,
     include_mangohud: bool,
+    include_ffmpeg_full: bool,
 ) -> Result<(Vec<SummaryRefEntry>, Vec<String>), DownloadError> {
     let mut visited = BTreeSet::new();
     let mut ordered = Vec::new();
@@ -454,6 +455,18 @@ pub(super) fn resolve_transitive_ostree_refs(
         }
 
         ordered.push(cur);
+    }
+
+    if include_ffmpeg_full {
+        for br in &fdo_branches {
+            let ff_ref = format!("runtime/org.freedesktop.Platform.ffmpeg-full/{arch}/{br}");
+            if is_safe_ostree_ref(&ff_ref)
+                && let Some(ff_entry) = arch_refs.get(&ff_ref)
+                && visited.insert(ff_entry.ref_name.clone())
+            {
+                ordered.push(ff_entry.clone());
+            }
+        }
     }
 
     if include_mangohud {
@@ -600,6 +613,7 @@ pub(super) struct OstreePrefetchRequest<'a> {
     pub distro: &'a DistroSpec,
     pub flatpak_ids: &'a [String],
     pub gaming_ready: bool,
+    pub needs_ffmpeg_full: bool,
     pub direct_job_count: usize,
     pub cache_root: &'a Path,
     pub stage_dir: &'a Path,
@@ -619,6 +633,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         distro,
         flatpak_ids,
         gaming_ready,
+        needs_ffmpeg_full,
         direct_job_count,
         cache_root,
         stage_dir,
@@ -775,8 +790,13 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
 
     let arch_refs = decode_and_parse_arch_summary_gz(sub_gz_bytes, &sub_sha, arch).await?;
 
-    let (resolved_refs, online_only_apps) =
-        resolve_transitive_ostree_refs(&arch_refs, flatpak_ids, arch, gaming_ready)?;
+    let (resolved_refs, online_only_apps) = resolve_transitive_ostree_refs(
+        &arch_refs,
+        flatpak_ids,
+        arch,
+        gaming_ready,
+        needs_ffmpeg_full,
+    )?;
 
     let total_items = direct_job_count + resolved_refs.len();
 
@@ -1259,7 +1279,7 @@ pub async fn verify_flatpak_ostree_refs_live(
     let total_summary_refs = arch_refs.len();
 
     let (resolved_refs, online_only_apps) =
-        resolve_transitive_ostree_refs(&arch_refs, req.app_ids, arch, req.include_mangohud)?;
+        resolve_transitive_ostree_refs(&arch_refs, req.app_ids, arch, req.include_mangohud, true)?;
 
     let concurrency = if req.max_concurrency == 0 {
         8
