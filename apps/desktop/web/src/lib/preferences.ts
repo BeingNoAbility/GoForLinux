@@ -94,22 +94,87 @@ export function sanitizeProxyForStorage(proxy: ProxyConfig): ProxyConfig {
   };
 }
 
+const VALID_REGION_PROFILES = new Set<string>(["global", "cn", "jp", "kr"]);
+const VALID_IME_PRESETS = new Set<string>(["none", "pinyin", "mozc", "hangul"]);
+const VALID_CONTAINER_RUNTIMES = new Set<string>([
+  "none",
+  "podman_rootless",
+  "docker",
+]);
+
+function sanitizeLocalizationForStorage(
+  raw: unknown,
+): LocalizationConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.locale !== "string" ||
+    obj.locale.trim().length === 0 ||
+    obj.locale.length > 64 ||
+    typeof obj.timezone !== "string" ||
+    obj.timezone.trim().length === 0 ||
+    obj.timezone.length > 64 ||
+    typeof obj.keyboard_layout !== "string" ||
+    obj.keyboard_layout.trim().length === 0 ||
+    obj.keyboard_layout.length > 32 ||
+    typeof obj.region_profile !== "string" ||
+    !VALID_REGION_PROFILES.has(obj.region_profile)
+  ) {
+    return undefined;
+  }
+  const kbVar =
+    typeof obj.keyboard_variant === "string" && obj.keyboard_variant.length <= 32
+      ? obj.keyboard_variant
+      : null;
+  return {
+    locale: obj.locale,
+    timezone: obj.timezone,
+    keyboard_layout: obj.keyboard_layout,
+    keyboard_variant: kbVar,
+    region_profile: obj.region_profile as LocalizationConfig["region_profile"],
+  };
+}
+
 function sanitizeExperienceForStorage(
-  exp: ExperienceConfig | undefined,
+  raw: unknown,
 ): ExperienceConfig | undefined {
-  if (!exp) return undefined;
-  const repo = exp.dotfiles_repo?.trim() || "";
-  if (!repo) {
-    const rest = { ...exp };
-    delete rest.dotfiles_repo;
-    return rest;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const ime_preset =
+    typeof obj.ime_preset === "string" && VALID_IME_PRESETS.has(obj.ime_preset)
+      ? (obj.ime_preset as ExperienceConfig["ime_preset"])
+      : "none";
+  const container_runtime =
+    typeof obj.container_runtime === "string" &&
+    VALID_CONTAINER_RUNTIMES.has(obj.container_runtime)
+      ? (obj.container_runtime as ExperienceConfig["container_runtime"])
+      : undefined;
+  const base: ExperienceConfig = {
+    ime_preset,
+    cjk_font_tuning:
+      typeof obj.cjk_font_tuning === "boolean" ? obj.cjk_font_tuning : false,
+    auto_gpu_driver:
+      typeof obj.auto_gpu_driver === "boolean" ? obj.auto_gpu_driver : true,
+    multimedia_codecs:
+      typeof obj.multimedia_codecs === "boolean" ? obj.multimedia_codecs : true,
+    gaming_ready:
+      typeof obj.gaming_ready === "boolean" ? obj.gaming_ready : false,
+    windows_like_desktop:
+      typeof obj.windows_like_desktop === "boolean"
+        ? obj.windows_like_desktop
+        : false,
+    ...(typeof obj.dev_toolchain === "boolean"
+      ? { dev_toolchain: obj.dev_toolchain }
+      : {}),
+    ...(container_runtime && container_runtime !== "none"
+      ? { container_runtime }
+      : {}),
+  };
+  const repo = typeof obj.dotfiles_repo === "string" ? obj.dotfiles_repo.trim() : "";
+  if (repo && isValidDotfilesRepoUrl(repo)) {
+    base.dotfiles_repo = repo;
   }
-  if (!isValidDotfilesRepoUrl(repo)) {
-    const rest = { ...exp };
-    delete rest.dotfiles_repo;
-    return rest;
-  }
-  return { ...exp, dotfiles_repo: repo };
+  return base;
 }
 
 function sanitizeGithubMirrorForStorage(
@@ -300,10 +365,7 @@ export function parseWorkbenchPreferences(
         typeof parsed.preferredAutoLogin === "boolean"
           ? parsed.preferredAutoLogin
           : undefined,
-      localization:
-        parsed.localization && typeof parsed.localization === "object"
-          ? (parsed.localization as LocalizationConfig)
-          : undefined,
+      localization: sanitizeLocalizationForStorage(parsed.localization),
       regionTouched:
         typeof parsed.regionTouched === "boolean"
           ? parsed.regionTouched
@@ -322,10 +384,7 @@ export function parseWorkbenchPreferences(
         typeof parsed.keyboardTouched === "boolean"
           ? parsed.keyboardTouched
           : undefined,
-      experience:
-        parsed.experience && typeof parsed.experience === "object"
-          ? sanitizeExperienceForStorage(parsed.experience as ExperienceConfig)
-          : undefined,
+      experience: sanitizeExperienceForStorage(parsed.experience),
       software,
       proxy,
       useMirrors:

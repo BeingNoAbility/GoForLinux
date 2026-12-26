@@ -1226,11 +1226,26 @@ export function WizardProvider({ children }: { children: ReactNode }) {
     let unlisten: (() => void) | null = null;
     void subscribeDeepLinkRecipe((recipe) => {
       if (!active) return;
+      const busy =
+        useBuildStore.getState().building ||
+        useBuildStore.getState().restoringUsb ||
+        useHardwareStore.getState().speedtesting ||
+        useHardwareStore.getState().benchmarkingDiskId !== null;
+      if (busy) {
+        // Never mutate recipe flags or silently drop an incoming deep link while a build is active.
+        void gflApi.ackStartupRecipe().catch(() => {});
+        useBuildStore.setState({
+          buildError:
+            "Busy: finish or cancel the current operation before importing a recipe link.",
+        });
+        return;
+      }
       try {
         const cat = useEnvStore.getState().catalog;
         const validated = validateRecipe(recipe, cat);
         useEnvStore.getState().setHasStartupRecipeLink(true);
         useIntentStore.getState().applyRecipe(validated, cat);
+        void gflApi.ackStartupRecipe().catch(() => {});
       } catch {
         // Ignore malformed deep link payloads
       }

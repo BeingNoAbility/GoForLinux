@@ -42,33 +42,28 @@ const VALID_CONTAINER_RUNTIMES: ContainerRuntime[] = [
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
-const ALLOWED_RECIPE_KEYS = new Set([
-  "schema_version",
-  "name",
-  "description",
-  "distro_id",
-  "include_live_entry",
-  "region_profile",
-  "experience",
-  "software",
-]);
-
-const ALLOWED_EXPERIENCE_KEYS = new Set([
-  "ime_preset",
-  "cjk_font_tuning",
-  "auto_gpu_driver",
-  "multimedia_codecs",
-  "gaming_ready",
-  "windows_like_desktop",
-  "dev_toolchain",
-  "container_runtime",
-  "dotfiles_repo",
-]);
-
-const ALLOWED_SOFTWARE_KEYS = new Set([
-  "preset_ids",
-  "curated_ids",
-  "flatpak_ids",
+/**
+ * Security denylist matching Rust `crates/gfl-schema/src/recipe.rs` (`FORBIDDEN_RECIPE_KEYS`):
+ * strictly reject secret, destructive, or host-local keys while ignoring benign future additive
+ * fields for forward compatibility across versions.
+ */
+const FORBIDDEN_RECIPE_KEYS = new Set([
+  "identity",
+  "network",
+  "mirrors",
+  "output",
+  "safety_mode",
+  "password",
+  "password_sha512",
+  "wifi",
+  "proxy",
+  "github_mirror",
+  "ssh_authorized_keys",
+  "enable_ssh_server",
+  "target_disk_id",
+  "__proto__",
+  "constructor",
+  "prototype",
 ]);
 
 export function isValidFlatpakId(id: string): boolean {
@@ -244,8 +239,8 @@ export function validateRecipe(
     }
   } else {
     for (const key of Object.keys(obj)) {
-      if (!ALLOWED_RECIPE_KEYS.has(key)) {
-        throw new Error(`Unknown or disallowed field \`${key}\` in recipe.`);
+      if (FORBIDDEN_RECIPE_KEYS.has(key)) {
+        throw new Error(`Disallowed field \`${key}\` in recipe.`);
       }
     }
     distroId = obj.distro_id;
@@ -310,8 +305,8 @@ export function validateRecipe(
   const rawExp = (obj.experience as Record<string, unknown> | undefined) ?? {};
   if (!isIntentShape) {
     for (const key of Object.keys(rawExp)) {
-      if (!ALLOWED_EXPERIENCE_KEYS.has(key)) {
-        throw new Error(`Unknown field \`experience.${key}\` in recipe.`);
+      if (FORBIDDEN_RECIPE_KEYS.has(key)) {
+        throw new Error(`Disallowed field \`experience.${key}\` in recipe.`);
       }
     }
   }
@@ -394,8 +389,8 @@ export function validateRecipe(
   const rawSw = (obj.software as Record<string, unknown> | undefined) ?? {};
   if (!isIntentShape) {
     for (const key of Object.keys(rawSw)) {
-      if (!ALLOWED_SOFTWARE_KEYS.has(key)) {
-        throw new Error(`Unknown field \`software.${key}\` in recipe.`);
+      if (FORBIDDEN_RECIPE_KEYS.has(key)) {
+        throw new Error(`Disallowed field \`software.${key}\` in recipe.`);
       }
     }
   }

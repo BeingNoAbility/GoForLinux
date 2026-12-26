@@ -27,13 +27,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install L0/L1 verification tools
         run: |
@@ -46,9 +46,11 @@ jobs:
           cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
           cargo build --locked --release -p gfl-cli
 
-      - name: Run upstream drift checks (Catalog + Flathub OSTree live, L0 generated, L0 OCI, Ventoy release, L1 --deep-desktop)
+      - name: Run upstream drift checks (Catalog + Flathub OSTree live, L0 generated, L0 OCI, Ventoy release, L1 --deep-desktop --offline-flatpak)
         id: radar
         continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
           DRIFT_LOG="${RUNNER_TEMP}/drift-report.md"
@@ -92,11 +94,14 @@ jobs:
             python3 scripts/verify-upstream-contracts.py --json-out "${RUNNER_TEMP}/l0-generated.json" generated --gfl ./target/release/gfl
           run_probe "L0 Live OCI Manifests" \
             python3 scripts/verify-upstream-contracts.py --json-out "${RUNNER_TEMP}/l0-oci.json" oci
-          run_probe "L1 Target-Matched Containers + Fedora Deep Desktop ABI (--deep-desktop)" \
-            ./tests/e2e-docker/run-agent-tests.sh --deep-desktop
+          run_probe "L1 Target-Matched Containers + Fedora Deep Desktop ABI + Offline Flatpak (--deep-desktop --offline-flatpak)" \
+            ./tests/e2e-docker/run-agent-tests.sh --deep-desktop --offline-flatpak
 
-          VENTOY_TAG="$(curl -fsSL https://api.github.com/repos/ventoy/Ventoy/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name","unknown"))' 2>/dev/null || echo unknown)"
-          echo "- Upstream Ventoy latest release: \`${VENTOY_TAG}\`" >> "$DRIFT_LOG"
+          run_probe "Upstream Ventoy Release Probe (authenticated)" bash -c '
+            TAG="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github+json" https://api.github.com/repos/ventoy/Ventoy/releases/latest | python3 -c "import json,sys; print(json.load(sys.stdin).get(\"tag_name\",\"\"))")"
+            echo "Upstream Ventoy latest release: ${TAG}"
+            test -n "${TAG}" && echo "${TAG}" | grep -qE "^v[0-9]+\.[0-9]+\.[0-9]+"
+          '
 
           echo "failed=${FAILED}" >> "$GITHUB_OUTPUT"
           echo "report_path=${DRIFT_LOG}" >> "$GITHUB_OUTPUT"

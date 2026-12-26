@@ -1022,9 +1022,9 @@ export const useIntentStore = create<IntentState>((set, get) => ({
     // Side effects cleanly sequenced after state update
     if (modeChanged) {
       useBuildStore.getState().clearPipelineEvents();
-      useHardwareStore.getState().setBenchmarkError(null);
     }
     if (modeChanged || diskChanged) {
+      useHardwareStore.getState().setBenchmarkError(null);
       useBuildStore.getState().clearRestoreUsbStatus();
     }
     useBuildStore.setState({ buildResult: null, buildError: null });
@@ -1147,19 +1147,31 @@ export const useIntentStore = create<IntentState>((set, get) => ({
 
     // Security invariant: strip external `dotfiles_repo` by default until user explicitly opts in!
     const extDotfiles = recipe.experience.dotfiles_repo?.trim() || null;
+    // Preserve the recipient's local CJK IME & font tuning (matching `region_profile` and
+    // `locale` preservation) so importing a recipe authored in English never silently strips
+    // Pinyin / Mozc / Hangul from a CJK user's system.
+    const preserveRecipientIme =
+      prev.experience.ime_preset !== "none" ||
+      recipe.experience.ime_preset === "none";
     const safeExp: ExperienceConfig = {
       ...recipe.experience,
+      ime_preset: preserveRecipientIme
+        ? prev.experience.ime_preset
+        : recipe.experience.ime_preset,
+      cjk_font_tuning: preserveRecipientIme
+        ? prev.experience.cjk_font_tuning
+        : recipe.experience.cjk_font_tuning,
       gaming_ready: materialized.gamingReady,
     };
     delete safeExp.dotfiles_repo;
 
     useEnvStore.getState().setGuidedPurpose(null);
 
-    // Preserve the recipient's local download mirror region (`region_profile`) and system locale
-    // so importing a recipe created elsewhere never hijacks mirrors, language, or keyboard.
+    // Preserve the recipient's local download mirror region (`region_profile`), system locale,
+    // and CJK input method so importing a recipe created elsewhere never hijacks local ergonomics.
     set({
       distroTouched: true,
-      imeTouched: true,
+      imeTouched: preserveRecipientIme ? prev.imeTouched : true,
       distroId: recipe.distro_id,
       includeLiveEntry: recipe.include_live_entry,
       // Security invariant: imported recipes ALWAYS enforce Safe Mode.

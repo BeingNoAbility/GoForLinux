@@ -44,6 +44,9 @@
         "languages": ["English", "SimpChinese", "Japanese", "Korean"],
         "displayLanguageSelector": true,
         "installMode": "currentUser"
+      },
+      "wix": {
+        "language": "en-US"
       }
     },
     "linux": {

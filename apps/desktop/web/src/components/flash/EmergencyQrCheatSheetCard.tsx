@@ -14,7 +14,11 @@ import {
   getInstallerDiskStepGuidance,
   renderQrSvgPath,
 } from "../../lib/qr";
-import type { HostPreflightReport, SafetyMode } from "../../types/gfl";
+import type {
+  HostPreflightReport,
+  OutputMode,
+  SafetyMode,
+} from "../../types/gfl";
 
 export function EmergencyQrCheatSheetCard({
   distroId,
@@ -24,6 +28,8 @@ export function EmergencyQrCheatSheetCard({
   targetLocale,
   safetyMode,
   isLinuxToGo,
+  outputMode,
+  showWindowsFormatPopupWarning,
   hostPreflight,
   uiLang,
   t,
@@ -35,11 +41,15 @@ export function EmergencyQrCheatSheetCard({
   targetLocale?: string;
   safetyMode: SafetyMode;
   isLinuxToGo: boolean;
+  outputMode?: OutputMode;
+  showWindowsFormatPopupWarning?: boolean;
   hostPreflight: HostPreflightReport | null;
   uiLang: UiLang;
   t: Dictionary;
 }) {
   const [selectedBrand, setSelectedBrand] = useState<OemBrandId>("auto");
+  const effectiveMode: OutputMode =
+    outputMode ?? (isLinuxToGo ? "linux_to_go" : "usb_uefi");
 
   const resolvedOem = useMemo(
     () => resolveTargetOemGuidance(selectedBrand, hostPreflight, uiLang),
@@ -55,6 +65,8 @@ export function EmergencyQrCheatSheetCard({
       targetLocale,
       safetyMode,
       isLinuxToGo,
+      outputMode: effectiveMode,
+      showWindowsFormatPopupWarning,
       oemBrand: resolvedOem.brandName,
       bootHotkey: resolvedOem.bootMenuKey,
       biosSetupKey: resolvedOem.biosSetupKey,
@@ -66,6 +78,7 @@ export function EmergencyQrCheatSheetCard({
   }, [
     distroId,
     distroName,
+    effectiveMode,
     hostname,
     isLinuxToGo,
     resolvedOem.biosSetupKey,
@@ -73,6 +86,7 @@ export function EmergencyQrCheatSheetCard({
     resolvedOem.brandName,
     resolvedOem.qrVmdHint,
     safetyMode,
+    showWindowsFormatPopupWarning,
     targetLocale,
     uiLang,
     username,
@@ -182,9 +196,13 @@ export function EmergencyQrCheatSheetCard({
                     {t.flashExtras.cheatSheetEntryLabel}
                   </div>
                   <div className="text-fg-primary font-medium mt-0.5 break-words">
-                    {isArmed
-                      ? t.v05.flash.completionEntryWipe
-                      : t.v05.flash.completionEntrySafe}
+                    {effectiveMode === "ventoy_bundle"
+                      ? isArmed
+                        ? "Ventoy → ISO → Full Wipe YAML"
+                        : "Ventoy → ISO → Safe Install YAML"
+                      : isArmed
+                        ? t.v05.flash.completionEntryWipe
+                        : t.v05.flash.completionEntrySafe}
                   </div>
                 </div>
 

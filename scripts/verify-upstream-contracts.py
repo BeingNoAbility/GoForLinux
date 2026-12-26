@@ -87,7 +87,7 @@ def run_cmd(
 
 
 def sudo_prefix() -> list[str]:
-    if os.geteuid() == 0:
+    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
         return []
     return ["sudo", "-n"]
 
@@ -103,9 +103,10 @@ def find_gfl_binary(explicit: str | None) -> Path:
         if p.is_file():
             return p
         raise FileNotFoundError(f"gfl binary not found at {p}")
+    exe = "gfl.exe" if os.name == "nt" else "gfl"
     for cand in [
-        REPO_ROOT / "target" / "release" / "gfl",
-        REPO_ROOT / "target" / "debug" / "gfl",
+        REPO_ROOT / "target" / "release" / exe,
+        REPO_ROOT / "target" / "debug" / exe,
     ]:
         if cand.is_file():
             return cand
@@ -940,7 +941,25 @@ out["togo_early_enabled"] = os.path.islink(p("etc/systemd/system/sysinit.target.
 out["dracut_universal"] = os.path.isfile(p("etc/dracut.conf.d/90-gfl-togo-universal.conf"))
 out["udev_protect"] = os.path.isfile(p("etc/udev/rules.d/90-gfl-togo-protect-host-disks.rules"))
 agent_cands = [p("usr/bin/gfl-agent"), p("usr/local/bin/gfl-agent")]
-out["agent_path"] = next((c for c in agent_cands if os.path.isfile(c)), None)
+agent_p = next((c for c in agent_cands if os.path.isfile(c)), None)
+out["agent_path"] = agent_p
+out["agent_static_elf"] = False
+if agent_p:
+    try:
+        import struct
+        data = open(agent_p, "rb").read()
+        if len(data) >= 64 and data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1:
+            e_type, e_machine = struct.unpack_from("<HH", data, 16)
+            e_phoff = struct.unpack_from("<Q", data, 32)[0]
+            e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+            if e_type in (2, 3) and e_machine == 0x3E and e_phentsize >= 56 and e_phnum > 0 and e_phoff + e_phnum * e_phentsize <= len(data):
+                has_interp = any(
+                    struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0] == 3
+                    for i in range(e_phnum)
+                )
+                out["agent_static_elf"] = not has_interp
+    except Exception:
+        out["agent_static_elf"] = False
 ssh_dir = p("etc/ssh")
 out["ssh_host_keys"] = [n for n in (os.listdir(ssh_dir) if os.path.isdir(ssh_dir) else []) if n.startswith("ssh_host_") and n.endswith("_key")]
 if family == "fedora" and not is_atomic:
@@ -987,8 +1006,8 @@ print(json.dumps(out))
         rec.check(
             "TOGO-02",
             f"{did}:gfl-togo-early",
-            bool(aud["togo_early_unit"] and aud["togo_early_enabled"] and aud["agent_path"]),
-            f"unit={aud['togo_early_unit']}, enabled={aud['togo_early_enabled']}, agent={aud['agent_path']}",
+            bool(aud["togo_early_unit"] and aud["togo_early_enabled"] and aud["agent_path"] and aud.get("agent_static_elf")),
+            f"unit={aud['togo_early_unit']}, enabled={aud['togo_early_enabled']}, agent={aud['agent_path']}, static_elf={aud.get('agent_static_elf')}",
         )
         rec.check(
             "TOGO-02",
@@ -1102,6 +1121,8 @@ def cmd_oci(args: argparse.Namespace, rec: ContractRecorder) -> None:
             refs.append((d["id"], f"fedora:{d['version']}"))
         elif d["id"] == "bazzite-kde":
             refs.append((d["id"], "ghcr.io/ublue-os/bazzite:stable"))
+        elif d["id"] == "bazzite-nvidia":
+            refs.append((d["id"], "ghcr.io/ublue-os/bazzite-nvidia-open:stable"))
 
     if shutil.which("docker"):
         for did, ref in refs:

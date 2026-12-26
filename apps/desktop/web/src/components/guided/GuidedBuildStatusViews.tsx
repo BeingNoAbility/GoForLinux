@@ -110,18 +110,26 @@ export function GuidedCompletionView({
             )}
         </div>
 
-        <EmergencyQrCheatSheetCard
-          distroId={distroId}
-          distroName={distroName}
-          username={username}
-          hostname={hostname}
-          targetLocale={targetLocale}
-          safetyMode={safetyMode}
-          isLinuxToGo={buildResult.mode === "linux_to_go"}
-          hostPreflight={hostPreflight}
-          uiLang={uiLang}
-          t={t}
-        />
+        {(buildResult.mode === "usb_uefi" ||
+          buildResult.mode === "linux_to_go" ||
+          buildResult.mode === "ventoy_bundle") && (
+          <EmergencyQrCheatSheetCard
+            distroId={distroId}
+            distroName={distroName}
+            username={username}
+            hostname={hostname}
+            targetLocale={targetLocale}
+            safetyMode={safetyMode}
+            isLinuxToGo={buildResult.mode === "linux_to_go"}
+            outputMode={buildResult.mode}
+            showWindowsFormatPopupWarning={
+              hostFlashCaps.showWindowsFormatPopupWarning
+            }
+            hostPreflight={hostPreflight}
+            uiLang={uiLang}
+            t={t}
+          />
+        )}
 
         <div className="flex justify-end pt-1">
           <Button

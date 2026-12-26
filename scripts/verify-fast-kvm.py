@@ -442,26 +442,30 @@ def create_decoy_host_disk(path: Path, tmp_dir: Path) -> str:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    if shutil.which("mmd") and shutil.which("mcopy"):
-        decoy_meta = tmp_dir / "decoy-plan-meta.json"
-        decoy_meta.write_text(
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "username": "decoyuser",
-                    "display_name": "Decoy Host",
-                    "hostname": "decoy-host",
-                    "locale": "fr_FR.UTF-8",
-                    "timezone": "Europe/Paris",
-                }
-            ),
-            encoding="utf-8",
+    if not (shutil.which("mmd") and shutil.which("mcopy")):
+        raise RuntimeError(
+            "mtools (`mmd` and `mcopy`) are required to populate the decoy host GFLSEED partition "
+            "(install `mtools` so the decoy-host security gate cannot be silently bypassed)"
         )
-        subprocess.run(["mmd", "-i", str(fat_img), "::/gfl", "::/gfl/togo"], check=True)
-        subprocess.run(
-            ["mcopy", "-i", str(fat_img), str(decoy_meta), "::/gfl/togo/plan-meta.json"],
-            check=True,
-        )
+    decoy_meta = tmp_dir / "decoy-plan-meta.json"
+    decoy_meta.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "username": "decoyuser",
+                "display_name": "Decoy Host",
+                "hostname": "decoy-host",
+                "locale": "fr_FR.UTF-8",
+                "timezone": "Europe/Paris",
+            }
+        ),
+        encoding="utf-8",
+    )
+    subprocess.run(["mmd", "-i", str(fat_img), "::/gfl", "::/gfl/togo"], check=True)
+    subprocess.run(
+        ["mcopy", "-i", str(fat_img), str(decoy_meta), "::/gfl/togo/plan-meta.json"],
+        check=True,
+    )
     with path.open("r+b") as dst, fat_img.open("rb") as src:
         dst.seek(part_start_lba * 512)
         shutil.copyfileobj(src, dst)
@@ -690,7 +694,7 @@ def cmd_togo_gate(args: argparse.Namespace) -> int:
                 "-machine", "q35,smm=on",
                 "-global", "driver=cfi.pflash01,property=secure,value=on",
                 "-m", "2048",
-                "-smp", "2",
+                "-smp", "1",
                 "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={OVMF_SB_CODE}",
                 "-drive", f"if=pflash,format=raw,unit=1,file={ovmf_vars}",
                 "-display", "none",

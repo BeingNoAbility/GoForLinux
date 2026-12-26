@@ -1893,7 +1893,7 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
       },
     });
 
-    // 1. Guided Step 4 shows DualBootChecklist, DotfilesTrustBanner, 8GB Bazzite block, & Timezone fallback
+    // 1. Guided Step 4 shows DualBootChecklist, This PC / Another PC scope toggle, DotfilesTrustBanner, 8GB Bazzite block
     render(<GuidedSetupAndStartStep />);
     expect(screen.getByTestId("dualboot-preflight-checklist")).toBeInTheDocument();
     expect(screen.getByText("BitLocker Enabled")).toBeInTheDocument();
@@ -1904,6 +1904,46 @@ describe("Welcome Choice Screen, Guided Setup Wizard & Dual-Theme Hygiene", () =
     expect(
       screen.getAllByText(en.flashExtras.readinessMsgs.usbDiskTooSmall).length,
     ).toBeGreaterThan(0);
+
+    // P1-23: Switching to "Another PC" in Guided Step 4 hides host-only BitLocker/VMD checklist.
+    await user.click(
+      screen.getByRole("radio", { name: en.v05.flash.targetScopeOtherPc }),
+    );
+    expect(screen.queryByTestId("dualboot-preflight-checklist")).toBeNull();
+    expect(screen.getByText(en.v05.flash.targetScopeOtherPcNote)).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("radio", { name: en.v05.flash.targetScopeThisPc }),
+    );
+    expect(screen.getByTestId("dualboot-preflight-checklist")).toBeInTheDocument();
+
+    // P1-22 & P2-05: Importing an English recipe preserves CJK recipient's IME & font tuning,
+    // and switching target_disk_id clears stale benchmarkError from the previous drive.
+    useIntentStore.setState((s) => ({
+      experience: { ...s.experience, ime_preset: "pinyin", cjk_font_tuning: true },
+    }));
+    useIntentStore.getState().applyRecipe({
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: true,
+        windows_like_desktop: false,
+      },
+      software: { preset_ids: [], curated_ids: ["firefox"], flatpak_ids: [] },
+    });
+    expect(useIntentStore.getState().experience.ime_preset).toBe("pinyin");
+    expect(useIntentStore.getState().experience.cjk_font_tuning).toBe(true);
+
+    useHardwareStore.getState().setBenchmarkError("Disk A failed speed gate");
+    useIntentStore.getState().setOutput({ target_disk_id: "\\\\.\\PhysicalDrive2" });
+    expect(useHardwareStore.getState().benchmarkError).toBeNull();
+    // Restore bazzite-nvidia state for the subsequent GuidedPurposeStep assertions.
+    useIntentStore.setState({ distroId: "bazzite-nvidia" });
 
     // Verify timezone search inside LocalizationInputCard keeps selected timezone option
     cleanup();

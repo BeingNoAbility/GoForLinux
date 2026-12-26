@@ -1446,4 +1446,95 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(badCredErrs["network.proxy"]).not.toContain("SuperSecretInvalid99");
     expect(badCredErrs["network.proxy"]).toContain("***:***@127.0.0.1:99999");
   });
+
+  it("preserves recipient CJK IME on recipe import, supports forward-compatible recipe fields, includes QR vmdTip, and sanitizes corrupted localStorage", () => {
+    // 1. P1-24: forward-compatible additive fields accepted; forbidden secret/destructive keys rejected.
+    const futureRecipe = validateRecipe(
+      {
+        schema_version: 1,
+        distro_id: "ubuntu-26.04-lts-desktop",
+        include_live_entry: true,
+        region_profile: "global",
+        future_v2_badge: "creator-pack",
+        experience: {
+          ime_preset: "none",
+          cjk_font_tuning: false,
+          auto_gpu_driver: true,
+          multimedia_codecs: true,
+          gaming_ready: true,
+          windows_like_desktop: false,
+          future_gpu_hint: "auto",
+        },
+        software: {
+          preset_ids: [],
+          curated_ids: ["firefox"],
+          flatpak_ids: [],
+          future_tags: ["gaming"],
+        },
+      },
+      BUNDLED_CATALOG,
+    );
+    expect(futureRecipe.distro_id).toBe("ubuntu-26.04-lts-desktop");
+    expect(() =>
+      validateRecipe(
+        {
+          schema_version: 1,
+          distro_id: "ubuntu-26.04-lts-desktop",
+          safety_mode: "full_wipe_unattended",
+        },
+        BUNDLED_CATALOG,
+      ),
+    ).toThrow(/Disallowed field/i);
+
+    // 2. P1-25: QR cheat-sheet includes vmdTip, adapts Ventoy menu, and respects non-Windows hosts.
+    const qrWithVmd = buildOfflineCheatSheetText({
+      distroId: "ubuntu-26.04-lts-desktop",
+      distroName: "Ubuntu 26.04 LTS",
+      username: "alex",
+      hostname: "alex-pc",
+      safetyMode: "interactive_storage",
+      outputMode: "usb_uefi",
+      showWindowsFormatPopupWarning: false,
+      oemBrand: "ASUS",
+      bootHotkey: "F8",
+      biosSetupKey: "F2",
+      vmdTip: "F2->F7->VMD Off",
+      uiLang: "en",
+    });
+    expect(qrWithVmd).toContain("VMD: F2->F7->VMD Off");
+    expect(qrWithVmd).not.toContain("Win Format");
+    expect(new TextEncoder().encode(qrWithVmd).length).toBeLessThanOrEqual(
+      QR_MAX_UTF8_BYTES,
+    );
+
+    const qrVentoy = buildOfflineCheatSheetText({
+      distroId: "fedora-kde-45",
+      distroName: "Fedora KDE 45",
+      username: "alex",
+      hostname: "alex-pc",
+      safetyMode: "interactive_storage",
+      outputMode: "ventoy_bundle",
+      showWindowsFormatPopupWarning: true,
+      uiLang: "en",
+    });
+    expect(qrVentoy).toContain("Ventoy -> ISO");
+    expect(qrVentoy).not.toContain("Win Format");
+
+    // 3. P2-05: corrupted array/partial localization & experience in localStorage safely sanitize.
+    const corruptPrefs = parseWorkbenchPreferences(
+      JSON.stringify({
+        schema_version: 2,
+        localization: ["broken"],
+        experience: {
+          ime_preset: "evil-ime",
+          cjk_font_tuning: "yes",
+          dotfiles_repo: "http://evil.example/repo",
+        },
+      }),
+    );
+    expect(corruptPrefs?.localization).toBeUndefined();
+    expect(corruptPrefs?.experience?.ime_preset).toBe("none");
+    expect(corruptPrefs?.experience?.cjk_font_tuning).toBe(false);
+    expect(corruptPrefs?.experience?.dotfiles_repo).toBeUndefined();
+  });
 });

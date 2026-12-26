@@ -27,15 +27,15 @@ jobs:
       startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     outputs:
       should_release: ${{ steps.gate.outputs.should_release }}
       version: ${{ steps.gate.outputs.version }}
       tag_name: ${{ steps.gate.outputs.tag_name }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Verify Cargo/Tauri versions and decide whether 3-OS release build is needed
+      - name: Verify Cargo/Tauri/Node versions and decide whether 3-OS release build is needed
         id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -63,10 +63,17 @@ jobs:
           tauri_conf = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
           tauri_conf_ver = tauri_conf.get("version", "")
 
-          if not (cargo_ver == tauri_cargo_ver == tauri_conf_ver):
+          desktop_pkg = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))
+          desktop_pkg_ver = desktop_pkg.get("version", "")
+
+          web_pkg = json.loads(pathlib.Path("apps/desktop/web/package.json").read_text(encoding="utf-8"))
+          web_pkg_ver = web_pkg.get("version", "")
+
+          if not (cargo_ver == tauri_cargo_ver == tauri_conf_ver == desktop_pkg_ver == web_pkg_ver):
               sys.exit(
                   f"Version mismatch: Cargo.toml={cargo_ver}, "
-                  f"src-tauri/Cargo.toml={tauri_cargo_ver}, tauri.conf.json={tauri_conf_ver}"
+                  f"src-tauri/Cargo.toml={tauri_cargo_ver}, tauri.conf.json={tauri_conf_ver}, "
+                  f"apps/desktop/package.json={desktop_pkg_ver}, apps/desktop/web/package.json={web_pkg_ver}"
               )
           print(cargo_ver)
           PY
@@ -110,13 +117,13 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build static PIE musl `gfl-agent` binary
         run: |
@@ -125,7 +132,7 @@ jobs:
           file target/x86_64-unknown-linux-musl/release-agent/gfl-agent | grep -qiE "statically linked|static-pie linked"
 
       - name: Upload static `gfl-agent` artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: gfl-agent-linux-musl
           path: target/x86_64-unknown-linux-musl/release-agent/gfl-agent
@@ -141,11 +148,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify signed catalog, live mirrors, direct installers & full-matrix Flathub OSTree static deltas
         run: >-
@@ -169,10 +176,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download prebuilt static `gfl-agent`
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: gfl-agent-linux-musl
           path: gfl-agent-bin
@@ -183,15 +190,15 @@ jobs:
           $agentPath = Join-Path $env:GITHUB_WORKSPACE "gfl-agent-bin\gfl-agent"
           "GFL_AGENT_BIN=$agentPath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -212,7 +219,7 @@ jobs:
 
       - name: Authenticate Azure OIDC for Trusted Signing
         if: ${{ vars.GFL_SIGNING_ENABLED == 'true' && vars.AZURE_CLIENT_ID != '' }}
-        uses: azure/login@v2
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -250,7 +257,7 @@ jobs:
               Select-Object -First 1 -ExpandProperty FullName
             if (-not $dlib) {
               $pkgDir = Join-Path $env:RUNNER_TEMP "az-codesign-dlib"
-              nuget install Microsoft.Trusted.Signing.Client -OutputDirectory $pkgDir -NonInteractive | Out-Null
+              nuget install Microsoft.Trusted.Signing.Client -Version 1.0.95 -OutputDirectory $pkgDir -NonInteractive | Out-Null
               $dlib = Get-ChildItem $pkgDir -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
                 Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
             }
@@ -265,7 +272,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Azure Trusted Signing failed for $FilePath" }
           } elseif ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORG_ID) {
             if (-not (Get-Command Submit-SigningRequest -ErrorAction SilentlyContinue)) {
-              Install-Module -Name SignPath -Force -Scope CurrentUser
+              Install-Module -Name SignPath -RequiredVersion 4.4.6 -Force -Scope CurrentUser
             }
             Submit-SigningRequest `
               -OrganizationId $env:SIGNPATH_ORG_ID `
@@ -328,6 +335,12 @@ jobs:
               throw "tauri NSIS build failed with exit code $LASTEXITCODE"
             }
 
+            # Preserve the exact SemVer portable EXE BEFORE the WiX MSI pass overwrites
+            # `src-tauri/target/release/goforlinux-desktop.exe` with the numeric `$msiVer`.
+            New-Item -ItemType Directory -Force -Path "..\..\dist-release" | Out-Null
+            Copy-Item -Path "src-tauri/target/release/goforlinux-desktop.exe" `
+              -Destination "..\..\dist-release\GoForLinux-portable-x64.exe" -Force
+
             $msiConf = @{ version = $msiVer }
             if ($env:GFL_SIGN_OVERRIDE_PATH -and (Test-Path $env:GFL_SIGN_OVERRIDE_PATH)) {
               $signObj = Get-Content $env:GFL_SIGN_OVERRIDE_PATH -Raw | ConvertFrom-Json -AsHashtable
@@ -351,14 +364,19 @@ jobs:
             }
           }
 
-      - name: Verify static MSVC CRT linkage (zero VCRUNTIME140/MSVCP140 DLL imports)
+      - name: Verify static MSVC CRT linkage (zero VCRUNTIME140/MSVCP140/WebView2Loader DLL imports)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          python scripts/check-windows-pe-imports.py `
-            "target/release/gfl.exe" `
+          $peTargets = @(
+            "target/release/gfl.exe",
             "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe"
+          )
+          if (Test-Path "dist-release/GoForLinux-portable-x64.exe") {
+            $peTargets += "dist-release/GoForLinux-portable-x64.exe"
+          }
+          python scripts/check-windows-pe-imports.py @peTargets
 
       - name: Stage Windows release assets & stable aliases
         shell: pwsh
@@ -382,15 +400,17 @@ jobs:
           }
           Copy-Item -Path $msiFiles[0].FullName -Destination "dist-release/GoForLinux-x64.msi" -Force
 
-          Copy-Item -Path "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe" `
-            -Destination "dist-release/GoForLinux-portable-x64.exe" -Force
+          if (-not (Test-Path "dist-release/GoForLinux-portable-x64.exe")) {
+            Copy-Item -Path "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe" `
+              -Destination "dist-release/GoForLinux-portable-x64.exe" -Force
+          }
           Copy-Item -Path "target/release/gfl.exe" `
             -Destination "dist-release/gfl.exe" -Force
 
           Get-ChildItem "dist-release" | Format-Table Name, Length -AutoSize
 
       - name: Upload Windows x64 release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-windows-x64
           path: dist-release/*
@@ -410,10 +430,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download prebuilt static `gfl-agent`
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: gfl-agent-linux-musl
           path: gfl-agent-bin
@@ -430,15 +450,15 @@ jobs:
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
             libxdo-dev libssl-dev pkg-config patchelf rpm file
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -506,7 +526,7 @@ jobs:
           ls -lh dist-release
 
       - name: Upload Linux x86_64 release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-linux-x64
           path: dist-release/*
@@ -526,10 +546,10 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Download prebuilt static `gfl-agent`
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: gfl-agent-linux-musl
           path: gfl-agent-bin
@@ -539,15 +559,15 @@ jobs:
           chmod +x "${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent"
           echo "GFL_AGENT_BIN=${GITHUB_WORKSPACE}/gfl-agent-bin/gfl-agent" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target
             apps/desktop/src-tauri -> target
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
 
@@ -574,6 +594,8 @@ jobs:
         env:
           VER: ${{ needs.check-release-needed.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -581,15 +603,66 @@ jobs:
           set -euo pipefail
           mkdir -p dist-release
 
+          KEYCHAIN_PATH=""
+          CERT_P12=""
+          NOTARY_ZIP=""
+          DMG_STAGE=""
+          ORIG_KEYCHAINS=()
+          cleanup() {
+            rm -f "${CERT_P12}" "${NOTARY_ZIP}"
+            rm -rf "${DMG_STAGE}"
+            if [[ -n "${KEYCHAIN_PATH}" ]]; then
+              security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+              if (( ${#ORIG_KEYCHAINS[@]} > 0 )); then
+                security list-keychains -d user -s "${ORIG_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+              fi
+            fi
+          }
+          trap cleanup EXIT
+
           APP_BUNDLE="apps/desktop/src-tauri/target/release/bundle/macos/GoForLinux.app"
           if [[ ! -d "$APP_BUNDLE" ]]; then
             echo "::error::Expected macOS GoForLinux.app bundle was not produced"
             exit 1
           fi
 
+          SIGN_KEYCHAIN_ARGS=()
           if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "target/release/gfl"
-            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+            if [[ -z "${APPLE_CERTIFICATE_BASE64:-}" || -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]]; then
+              echo "::error::APPLE_SIGNING_IDENTITY requires both APPLE_CERTIFICATE_BASE64 and APPLE_CERTIFICATE_PASSWORD secrets"
+              exit 1
+            fi
+            while IFS= read -r kc; do
+              kc="${kc#\"}"
+              kc="${kc%\"}"
+              kc="${kc#"${kc%%[![:space:]]*}"}"
+              kc="${kc#\"}"
+              kc="${kc%\"}"
+              [[ -n "$kc" ]] && ORIG_KEYCHAINS+=("$kc")
+            done < <(security list-keychains -d user)
+
+            KEYCHAIN_PATH="$(mktemp -u /tmp/goforlinux-signing-XXXXXX.keychain-db)"
+            KEYCHAIN_PASS="$(openssl rand -hex 24)"
+            CERT_P12="$(mktemp /tmp/goforlinux-cert-XXXXXX.p12)"
+            chmod 600 "$CERT_P12"
+            printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$CERT_P12"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_P12" \
+              -k "$KEYCHAIN_PATH" \
+              -P "$APPLE_CERTIFICATE_PASSWORD" \
+              -T /usr/bin/codesign \
+              -T /usr/bin/security
+            security set-key-partition-list \
+              -S apple-tool:,apple:,codesign: \
+              -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${ORIG_KEYCHAINS[@]}"
+            SIGN_KEYCHAIN_ARGS=(--keychain "$KEYCHAIN_PATH")
+
+            codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "target/release/gfl"
+            codesign --force --deep --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
           else
             codesign --force --deep --sign - "$APP_BUNDLE"
             codesign --force --sign - "target/release/gfl"
@@ -605,6 +678,7 @@ jobs:
               --team-id "$APPLE_TEAM_ID" \
               --wait
             rm -f "$NOTARY_ZIP"
+            NOTARY_ZIP=""
             xcrun stapler staple "$APP_BUNDLE"
             xcrun stapler validate "$APP_BUNDLE"
           fi
@@ -620,8 +694,9 @@ jobs:
           hdiutil create -volname "GoForLinux" -srcfolder "$DMG_STAGE" \
             -ov -format UDZO "dist-release/GoForLinux_${VER}_aarch64.dmg"
           rm -rf "$DMG_STAGE"
+          DMG_STAGE=""
           if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-            codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "dist-release/GoForLinux_${VER}_aarch64.dmg"
+            codesign --force --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "dist-release/GoForLinux_${VER}_aarch64.dmg"
             if [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
               xcrun notarytool submit "dist-release/GoForLinux_${VER}_aarch64.dmg" \
                 --apple-id "$APPLE_ID" \
@@ -638,7 +713,7 @@ jobs:
           ls -lh dist-release
 
       - name: Upload macOS arm64 release bundle
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-macos-arm64
           path: dist-release/*
@@ -659,19 +734,19 @@ jobs:
       attestations: write
     steps:
       - name: Download Windows x64 artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-windows-x64
           path: release-assets
 
       - name: Download Linux x86_64 artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-linux-x64
           path: release-assets
 
       - name: Download macOS arm64 artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: release-macos-arm64
           path: release-assets
@@ -730,8 +805,7 @@ jobs:
           )
 
       - name: Attest SLSA Build Provenance for all release binaries
-        uses: actions/attest-build-provenance@v2
-        continue-on-error: true
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "release-assets/*"
 
@@ -791,7 +865,17 @@ jobs:
               --repo "$REPO" \
               --draft=false
           else
-            gh release upload "$TAG_NAME" release-assets/* \
+            # Upload binaries FIRST, then publish SHA256SUMS.txt strictly LAST so live clients
+            # never observe a checksum manifest pointing at not-yet-overwritten release binaries.
+            BINARY_ASSETS=()
+            for f in release-assets/*; do
+              [[ "$(basename "$f")" == "SHA256SUMS.txt" ]] && continue
+              BINARY_ASSETS+=("$f")
+            done
+            gh release upload "$TAG_NAME" "${BINARY_ASSETS[@]}" \
+              --repo "$REPO" \
+              --clobber
+            gh release upload "$TAG_NAME" release-assets/SHA256SUMS.txt \
               --repo "$REPO" \
               --clobber
             gh release edit "$TAG_NAME" \

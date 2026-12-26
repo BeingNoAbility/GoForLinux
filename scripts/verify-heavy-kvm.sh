@@ -159,8 +159,8 @@ trap cleanup EXIT
 echo "==> [1/6] Building fresh static musl gfl-agent & release gfl-cli..."
 (
     cd "$REPO_ROOT"
-    cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
-    cargo build -p gfl-cli --release
+    cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+    cargo build --locked -p gfl-cli --release
 )
 GFL_BIN="${REPO_ROOT}/target/release/gfl"
 AGENT_BIN="${REPO_ROOT}/target/x86_64-unknown-linux-musl/release-agent/gfl-agent"
@@ -168,15 +168,9 @@ file "$AGENT_BIN" | grep -qiE "statically linked|static-pie linked"
 
 CACHED_ZST="${CACHE_DIR}/${ZST_NAME}"
 echo "==> [2/6] Acquiring real published GitHub Actions To-Go golden image (${ZST_NAME})..."
-SIG_HTTP="$(curl -s -o /dev/null -w '%{http_code}' -L "https://github.com/BeingNoAbility/GoForLinux/releases/download/togo-images-v1/SHA256SUMS.minisig" || echo "000")"
-DL_ENV=()
-if [[ "$SIG_HTTP" != "200" ]]; then
-    echo "WARN: togo-images-v1/SHA256SUMS.minisig returned HTTP ${SIG_HTTP} (GFL_TOGO_MINISIGN_KEY not yet configured on GitHub Secrets); using explicit ${ALLOW_ENV_NAME:-GFL_ALLOW_UNSIGNED_FIRST_PARTY_CHECKSUM=1} for local heavy KVM verification."
-    DL_ENV=(env GFL_ALLOW_UNSIGNED_FIRST_PARTY_CHECKSUM=1)
-else
-    echo "OK: togo-images-v1/SHA256SUMS.minisig published — enforcing cryptographic Minisign verification!"
-fi
-"${DL_ENV[@]}" "$GFL_BIN" download-togo \
+# Release `gfl` strictly enforces cryptographic Minisign verification against TOGO_RELEASE_PUBKEY
+# (fail closed if `togo-images-v1/SHA256SUMS.minisig` is missing or invalid).
+"$GFL_BIN" download-togo \
     --distro "$DISTRO" \
     --out "$CACHED_ZST" \
     --region global \

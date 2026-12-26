@@ -40,12 +40,24 @@ const CHROME_CANDIDATES = [
   "/usr/bin/google-chrome",
   "/usr/bin/chromium",
   "/usr/bin/chromium-browser",
+  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+  "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 ].filter(Boolean);
 const CHROME_BIN = CHROME_CANDIDATES.find((p) => fs.existsSync(p));
 if (!CHROME_BIN) {
-  console.error("ERROR: No Chromium/Chrome binary found. Set CHROME_PATH.");
+  console.error("ERROR: No Chromium/Chrome/Edge binary found. Set CHROME_PATH.");
   process.exit(1);
 }
+
+const WORKSPACE_VERSION = (() => {
+  const toml = fs.readFileSync(path.join(repoRoot, "Cargo.toml"), "utf8");
+  const m = toml.match(/^version\s*=\s*"([^"]+)"/m);
+  return m ? m[1] : "1.0.0";
+})();
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -235,7 +247,7 @@ async function auditDesktopWorkbench(browser) {
       });
 
       // Inject exact Tauri v2 invoke bridge stub so real build:desktop bundle runs in Chromium.
-      await page.addInitScript((catalog) => {
+      await page.addInitScript(({ catalog, appVersion }) => {
         window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
           unregisterListener: () => {},
         };
@@ -339,7 +351,7 @@ async function auditDesktopWorkbench(browser) {
                 return {
                   log_path: "/tmp/goforlinux.log",
                   log_tail: "INFO goforlinux_desktop: GoForLinux Desktop started",
-                  app_version: "1.0.0-rc.1",
+                  app_version: appVersion,
                   host_os: "windows",
                   host_arch: "x86_64",
                 };
@@ -350,7 +362,7 @@ async function auditDesktopWorkbench(browser) {
             }
           },
         };
-      }, catalogFixture);
+      }, { catalog: catalogFixture, appVersion: WORKSPACE_VERSION });
 
       await page.goto(url, { waitUntil: "networkidle" });
       await page.waitForSelector("nav", { timeout: 10000 });

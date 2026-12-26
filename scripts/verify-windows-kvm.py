@@ -1337,22 +1337,31 @@ def cmd_test(args: argparse.Namespace) -> int:
         return 2
 
     suites = (
-        {"w1", "w2", "w3", "w4", "w5", "w6", "w7"}
+        {"w1", "w2", "w3", "w4", "w5", "w6", "w7", "w8"}
         if args.suite.strip().lower() == "all"
         else {s.strip().lower() for s in args.suite.split(",") if s.strip()}
     )
     out_dir = Path(args.out_dir).resolve() if args.out_dir else (WIN_ROOT / "results")
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Locate host artifacts to tunnel into strictly offline Windows VM
-    gfl_exe = Path(args.gfl_exe) if args.gfl_exe else (REPO_ROOT / "target" / "x86_64-pc-windows-gnu" / "release" / "gfl.exe")
+    # Prefer shipped x86_64-pc-windows-msvc release artifacts when present; fall back to
+    # Linux cross-compiled x86_64-pc-windows-gnu binaries.
+    msvc_gfl = REPO_ROOT / "target" / "release" / "gfl.exe"
+    gnu_gfl = REPO_ROOT / "target" / "x86_64-pc-windows-gnu" / "release" / "gfl.exe"
+    gfl_exe = (
+        Path(args.gfl_exe)
+        if args.gfl_exe
+        else (msvc_gfl if msvc_gfl.is_file() else gnu_gfl)
+    )
     if not gfl_exe.is_file():
         log(f"ERROR: Windows gfl.exe not found at {gfl_exe}")
         return 2
 
     platform_test_exe = find_latest_exe(REPO_ROOT / "target" / "x86_64-pc-windows-gnu", "gfl_platform-")
     tauri_test_exe = find_latest_exe(REPO_ROOT / "apps" / "desktop" / "src-tauri" / "target" / "x86_64-pc-windows-gnu", "goforlinux_desktop_lib-")
-    default_desktop_exe = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "target" / "x86_64-pc-windows-gnu" / "release" / "goforlinux-desktop.exe"
+    msvc_desktop = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "target" / "release" / "goforlinux-desktop.exe"
+    gnu_desktop = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "target" / "x86_64-pc-windows-gnu" / "release" / "goforlinux-desktop.exe"
+    default_desktop_exe = msvc_desktop if msvc_desktop.is_file() else gnu_desktop
     desktop_exe = Path(args.desktop_exe).resolve() if args.desktop_exe else (default_desktop_exe if default_desktop_exe.is_file() else None)
     wv2_loader_cands = sorted(
         (

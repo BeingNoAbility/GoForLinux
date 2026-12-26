@@ -252,18 +252,54 @@ function setCheckboxButton(btn, wantChecked) {
 """
 
 
-def _find_uac_yes_button_px(shot_path: Path) -> tuple[int, int, int, int]:
-    """Locate the center (cx, cy) of the Windows 10 UAC 'Yes / 是' button from the captured screenshot."""
-    try:
-        from PIL import Image  # type: ignore[import-untyped]
+def _read_ppm_rgb(shot_path: Path) -> tuple[int, int, bytes] | None:
+    """Pure-stdlib binary P6 PPM parser (QEMU `screendump` outputs P6 PPM natively)."""
+    raw = shot_path.read_bytes()
+    if not raw.startswith(b"P6"):
+        return None
+    i = 2
+    tokens: list[bytes] = []
+    n = len(raw)
+    while len(tokens) < 3 and i < n:
+        while i < n and raw[i] in b" \t\r\n":
+            i += 1
+        if i < n and raw[i] == ord("#"):
+            while i < n and raw[i] != ord("\n"):
+                i += 1
+            continue
+        start = i
+        while i < n and raw[i] not in b" \t\r\n":
+            i += 1
+        if i > start:
+            tokens.append(raw[start:i])
+    if len(tokens) != 3 or i >= n:
+        return None
+    w, h, maxval = int(tokens[0]), int(tokens[1]), int(tokens[2])
+    if maxval != 255:
+        return None
+    pixels = raw[i + 1 :]
+    if len(pixels) < w * h * 3:
+        return None
+    return w, h, pixels
 
-        im = Image.open(shot_path)
-        w, h = im.size
+
+def _find_uac_yes_button_px(shot_path: Path) -> tuple[int, int, int, int]:
+    """Locate the center (cx, cy) of the Windows 10 UAC 'Yes / 是' button (pure stdlib, zero PIL)."""
+    try:
+        parsed = _read_ppm_rgb(shot_path)
+        if parsed is None:
+            return 535, 517, 1280, 800
+        w, h, pixels = parsed
+
+        def px(x: int, y: int) -> tuple[int, int, int]:
+            off = (y * w + x) * 3
+            return pixels[off], pixels[off + 1], pixels[off + 2]
+
         banner_rows: list[tuple[int, int, int]] = []
         for y in range(h):
             run_start: int | None = None
             for x in range(w):
-                r, g, b = im.getpixel((x, y))[:3]
+                r, g, b = px(x, y)
                 if 235 <= r <= 255 and 195 <= g <= 230 and 65 <= b <= 115:
                     if run_start is None:
                         run_start = x
@@ -279,7 +315,7 @@ def _find_uac_yes_button_px(shot_path: Path) -> tuple[int, int, int, int]:
             x1 = max(row[2] for row in banner_rows)
             body_y1 = y1
             for y in range(y1 + 1, h):
-                r, g, b = im.getpixel((x0 + 20, y))[:3]
+                r, g, b = px(x0 + 20, y)
                 if 215 <= r <= 240 and 215 <= g <= 240 and 215 <= b <= 240:
                     body_y1 = y
                 elif y > y1 + 40 and not (170 <= r <= 245 and 170 <= g <= 245 and 170 <= b <= 245):
@@ -289,7 +325,7 @@ def _find_uac_yes_button_px(shot_path: Path) -> tuple[int, int, int, int]:
             btn_ys: list[int] = []
             for y in range(max(y1, body_y1 - 80), min(h, body_y1 + 1)):
                 for x in range(x0 + 10, max(x0 + 11, mid_x - 5)):
-                    r, g, b = im.getpixel((x, y))[:3]
+                    r, g, b = px(x, y)
                     if 170 <= r <= 198 and 170 <= g <= 198 and 170 <= b <= 198 and abs(r - g) <= 3 and abs(g - b) <= 3:
                         btn_xs.append(x)
                         btn_ys.append(y)

@@ -87,6 +87,13 @@ export interface OfflineCheatSheetParams {
   hostname: string;
   safetyMode: "interactive_storage" | "full_wipe_unattended";
   isLinuxToGo?: boolean;
+  outputMode?:
+    | "usb_uefi"
+    | "linux_to_go"
+    | "ventoy_bundle"
+    | "virtual_usb_image"
+    | "vm_seed";
+  showWindowsFormatPopupWarning?: boolean;
   oemBrand?: string | null;
   bootHotkey?: string | null;
   biosSetupKey?: string | null;
@@ -187,6 +194,15 @@ export function getInstallerDiskStepGuidance(
  * into the ECC Level M QR code. Never includes passwords, Wi-Fi keys, or proxy credentials.
  */
 export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
+  const effectiveMode =
+    p.outputMode ?? (p.isLinuxToGo ? "linux_to_go" : "usb_uefi");
+  const isToGo = Boolean(p.isLinuxToGo) || effectiveMode === "linux_to_go";
+  const isVentoy = effectiveMode === "ventoy_bundle";
+  const showWinFormatTip =
+    p.showWindowsFormatPopupWarning !== false &&
+    (effectiveMode === "usb_uefi" || effectiveMode === "linux_to_go");
+  const cleanVmd = !isToGo ? p.vmdTip?.trim() || "" : "";
+
   const keyHint = p.bootHotkey
     ? `${p.oemBrand ? `${p.oemBrand} ` : ""}${p.bootHotkey}`
     : "F12/F11/F8/F9";
@@ -194,12 +210,15 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
     p.distroId ?? p.distroName,
     p.safetyMode,
     p.uiLang,
-    Boolean(p.isLinuxToGo),
+    isToGo,
     p.targetLocale,
   );
   const shortDistro = p.distroName.replace(" Plasma Desktop", "");
-  const menuEntry =
-    p.safetyMode === "full_wipe_unattended"
+  const menuEntry = isVentoy
+    ? p.safetyMode === "full_wipe_unattended"
+      ? "Ventoy -> ISO -> Full Wipe YAML"
+      : "Ventoy -> ISO -> Safe Install YAML"
+    : p.safetyMode === "full_wipe_unattended"
       ? "Full Unattended Wipe"
       : "Safe Preconfigured Install";
 
@@ -208,41 +227,46 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
       ? [
           `GoForLinux: ${shortDistro}`,
           `启动键: ${keyHint}${p.biosSetupKey ? ` / BIOS:${p.biosSetupKey}` : ""}`,
-          ...(p.isLinuxToGo ? [] : [`菜单: ${menuEntry}`]),
+          ...(isToGo ? [] : [`菜单: ${menuEntry}`]),
           `选盘: ${diskStep}`,
           `账号: ${p.username}@${p.hostname}`,
-          `注意: Win弹格式化点取消!`,
+          ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
+          ...(showWinFormatTip ? [`注意: Win弹格式化点取消!`] : []),
         ]
       : p.uiLang === "ja-JP"
         ? [
             `GoForLinux: ${shortDistro}`,
             `起動キー: ${keyHint}${p.biosSetupKey ? ` / BIOS:${p.biosSetupKey}` : ""}`,
-            ...(p.isLinuxToGo ? [] : [`メニュー: ${menuEntry}`]),
+            ...(isToGo ? [] : [`メニュー: ${menuEntry}`]),
             `手順: ${diskStep}`,
             `ID: ${p.username}@${p.hostname}`,
-            `注意: フォーマット通知はキャンセル`,
+            ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
+            ...(showWinFormatTip ? [`注意: フォーマット通知はキャンセル`] : []),
           ]
         : p.uiLang === "ko-KR"
           ? [
               `GoForLinux: ${shortDistro}`,
               `부팅키: ${keyHint}${p.biosSetupKey ? ` / BIOS:${p.biosSetupKey}` : ""}`,
-              ...(p.isLinuxToGo ? [] : [`메뉴: ${menuEntry}`]),
+              ...(isToGo ? [] : [`메뉴: ${menuEntry}`]),
               `디스크: ${diskStep}`,
               `계정: ${p.username}@${p.hostname}`,
-              `주의: 포맷 팝업 취소!`,
+              ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
+              ...(showWinFormatTip ? [`주의: 포맷 팝업 취소!`] : []),
             ]
           : [
               `GoForLinux: ${shortDistro}`,
               `Boot: ${keyHint}${p.biosSetupKey ? ` / BIOS:${p.biosSetupKey}` : ""}`,
-              ...(p.isLinuxToGo ? [] : [`Menu: ${menuEntry}`]),
+              ...(isToGo ? [] : [`Menu: ${menuEntry}`]),
               `Disk: ${diskStep}`,
               `User: ${p.username}@${p.hostname}`,
-              `Tip: Cancel any Win Format popup!`,
+              ...(cleanVmd ? [`VMD: ${cleanVmd}`] : []),
+              ...(showWinFormatTip ? [`Tip: Cancel Win Format popup!`] : []),
             ];
 
   let out = lines.join("\n");
   while (utf8Encoder.encode(out).length > QR_MAX_UTF8_BYTES && lines.length > 3) {
-    // Drop least-critical trailing line first so essential boot key + account stay intact.
+    // Drop least-critical trailing line first (format tip before VMD) so boot key, account,
+    // and OEM VMD guidance stay intact inside the 220-byte QR budget.
     lines.pop();
     out = lines.join("\n");
   }

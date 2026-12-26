@@ -37,22 +37,50 @@ jobs:
   verify-catalog:
     name: Verify Catalog Schema, Minisign Signature & Live Endpoints
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run schema, mirror, catalog, download, engine & CLI verification unit tests
-        run: cargo test -p gfl-schema -p gfl-mirror -p gfl-catalog -p gfl-download -p gfl-engine -p gfl-cli
+        run: cargo test --locked -p gfl-schema -p gfl-mirror -p gfl-catalog -p gfl-download -p gfl-engine -p gfl-cli
 
       - name: Verify signed catalog & probe live mirror/checksum/package URLs
+        id: live_probe
+        continue-on-error: true
         run: >-
-          cargo run -p gfl-cli -- verify-catalog
+          cargo run --locked -p gfl-cli -- verify-catalog
           --catalog catalog/catalog.v1.json
           --sig catalog/catalog.v1.json.minisig
           --live
+
+      - name: Create or update deduplicated `catalog-health` Issue on scheduled failure
+        if: ${{ steps.live_probe.outcome == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh label create "catalog-health" --repo "$REPO" --color "B60205" --description "Automated catalog mirror/checksum health alert" --force || true
+          BODY="Scheduled live catalog verification failed on \`${GITHUB_SHA}\`. Inspect run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          EXISTING="$(gh issue list --repo "$REPO" --label "catalog-health" --state open --json number --jq '.[0].number' || true)"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$REPO" --body "$BODY"
+          else
+            gh issue create --repo "$REPO" \
+              --title "[Catalog Health] Live mirror / checksum / Flathub OSTree probe failed" \
+              --label "catalog-health" \
+              --body "$BODY"
+          fi
+
+      - name: Enforce live catalog probe outcome
+        if: ${{ steps.live_probe.outcome == 'failure' }}
+        run: exit 1
 
       - name: Validate static Web Flathub top-500 index integrity
         run: |

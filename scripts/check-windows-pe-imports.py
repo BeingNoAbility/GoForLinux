@@ -23,6 +23,7 @@ FORBIDDEN_PREFIXES = (
     "libgcc_s",
     "libwinpthread",
     "libstdc++",
+    "webview2loader",
 )
 
 
@@ -39,16 +40,15 @@ def parse_pe_imports(path: pathlib.Path) -> list[str]:
     opt_off = pe_off + 24
     magic = struct.unpack_from("<H", data, opt_off)[0]
     if magic == 0x20B:  # PE32+
+        image_base = struct.unpack_from("<Q", data, opt_off + 24)[0]
+        num_dirs = struct.unpack_from("<I", data, opt_off + 108)[0]
         data_dir_off = opt_off + 112
     elif magic == 0x10B:  # PE32
+        image_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+        num_dirs = struct.unpack_from("<I", data, opt_off + 92)[0]
         data_dir_off = opt_off + 96
     else:
         raise ValueError(f"{path}: unknown PE optional header magic 0x{magic:x}")
-
-    # Import Table is DataDirectory[1] (offset +8 from data_dir_off)
-    import_rva, import_size = struct.unpack_from("<II", data, data_dir_off + 8)
-    if import_rva == 0 or import_size == 0:
-        return []
 
     sec_off = opt_off + opt_hdr_size
     sections: list[tuple[int, int, int, int]] = []
@@ -66,18 +66,52 @@ def parse_pe_imports(path: pathlib.Path) -> list[str]:
                 return rptr + delta
         raise ValueError(f"{path}: RVA 0x{rva:x} not mapped in any PE section")
 
+    def read_cstr_rva(rva: int) -> str | None:
+        if rva == 0:
+            return None
+        name_off = rva_to_offset(rva)
+        end = data.find(b"\x00", name_off)
+        if end == -1:
+            return None
+        return data[name_off:end].decode("ascii", errors="replace")
+
     dlls: list[str] = []
-    cur = rva_to_offset(import_rva)
-    while cur + 20 <= len(data):
-        orig_first_thunk, _ts, _fwd, name_rva, first_thunk = struct.unpack_from("<IIIII", data, cur)
-        if orig_first_thunk == 0 and name_rva == 0 and first_thunk == 0:
-            break
-        if name_rva != 0:
-            name_off = rva_to_offset(name_rva)
-            end = data.find(b"\x00", name_off)
-            if end != -1:
-                dlls.append(data[name_off:end].decode("ascii", errors="replace"))
-        cur += 20
+
+    # 1. Standard Import Directory Table: DataDirectory[1] (offset +8)
+    if num_dirs > 1:
+        import_rva, import_size = struct.unpack_from("<II", data, data_dir_off + 8)
+        if import_rva != 0 and import_size != 0:
+            cur = rva_to_offset(import_rva)
+            while cur + 20 <= len(data):
+                orig_first_thunk, _ts, _fwd, name_rva, first_thunk = struct.unpack_from(
+                    "<IIIII", data, cur
+                )
+                if orig_first_thunk == 0 and name_rva == 0 and first_thunk == 0:
+                    break
+                name = read_cstr_rva(name_rva)
+                if name:
+                    dlls.append(name)
+                cur += 20
+
+    # 2. Delay-Load Import Directory Table: DataDirectory[13] (offset +104)
+    if num_dirs > 13:
+        delay_rva, delay_size = struct.unpack_from("<II", data, data_dir_off + 13 * 8)
+        if delay_rva != 0 and delay_size != 0:
+            cur = rva_to_offset(delay_rva)
+            while cur + 32 <= len(data):
+                attrs, name_val, hmod, iat, int_rva, biat, uiat, _ts = struct.unpack_from(
+                    "<IIIIIIII", data, cur
+                )
+                if attrs == 0 and name_val == 0 and hmod == 0 and iat == 0 and int_rva == 0 and biat == 0 and uiat == 0:
+                    break
+                if name_val != 0:
+                    # attrs bit 0 == 1 => RVA-based (modern MSVC); 0 => VA-based (legacy VC6)
+                    rva = name_val if (attrs & 1) else (name_val - image_base)
+                    name = read_cstr_rva(rva)
+                    if name:
+                        dlls.append(name)
+                cur += 32
+
     return dlls
 
 

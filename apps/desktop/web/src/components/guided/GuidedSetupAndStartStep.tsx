@@ -41,6 +41,8 @@ export function GuidedSetupAndStartStep() {
     distroId,
     safetyMode,
     setSafetyMode,
+    targetPcScope,
+    setTargetPcScope,
     username,
     hostname,
     autoLogin,
@@ -230,25 +232,68 @@ export function GuidedSetupAndStartStep() {
         </p>
       </div>
 
-      {/* Host Dual-Boot & Hardware Safety Checklist (BitLocker, Intel VMD, Fast Startup, Unallocated Space, NVIDIA MOK, Wi-Fi) */}
+      {/* Host Dual-Boot & Hardware Safety Checklist with This PC / Another PC Scope Toggle */}
       {preflight.advisories.length > 0 && (
-        <section className="rounded-2xl bg-surface-2 border border-warning-border shadow-card p-4 sm:p-5">
-          <DualBootChecklist
-            advisories={preflight.advisories}
-            checkedAdvisories={preflight.checkedAdvisories}
-            onToggleChecked={preflight.toggleChecked}
-            refreshingPreflight={preflight.refreshingPreflight}
-            onRefreshPreflight={preflight.refreshHostPreflight}
-            showDiskMgmtShortcut={preflight.showDiskMgmtShortcut}
-            showPowerCfgShortcut={preflight.showPowerCfgShortcut}
-            onOpenDiskMgmt={preflight.handleOpenDiskMgmt}
-            onOpenPowerCfg={preflight.handleOpenPowerCfg}
-            vmdCopied={preflight.vmdCopied}
-            onCopyVmdCommand={preflight.handleCopyVmdCommand}
-            actionError={preflight.actionError}
-            uiLang={uiLang}
-            t={t}
-          />
+        <section className="rounded-2xl bg-surface-2 border border-warning-border shadow-card p-4 sm:p-5 space-y-3">
+          {!flash.isToGo && output.mode !== "vm_seed" && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2.5 border-b border-border-subtle">
+              <span className="text-[13px] font-semibold text-fg-primary">
+                {t.v05.flash.targetScopeTitle}
+              </span>
+              <div
+                role="radiogroup"
+                aria-label={t.v05.flash.targetScopeTitle}
+                className="inline-flex rounded-lg bg-surface-well p-1 border border-border-subtle self-start"
+              >
+                {(["this_pc", "other_pc"] as const).map((scope) => {
+                  const active = targetPcScope === scope;
+                  return (
+                    <button
+                      key={scope}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      onClick={() => setTargetPcScope(scope)}
+                      className={`gfl-touch-target px-3 h-8 rounded-md text-xs font-medium transition cursor-pointer select-none ${
+                        active
+                          ? "bg-accent-solid text-accent-on font-semibold"
+                          : "text-fg-muted hover:text-fg-primary"
+                      }`}
+                    >
+                      {scope === "this_pc"
+                        ? t.v05.flash.targetScopeThisPc
+                        : t.v05.flash.targetScopeOtherPc}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {!flash.isToGo &&
+          output.mode !== "vm_seed" &&
+          targetPcScope === "other_pc" ? (
+            <p className="text-xs text-fg-muted leading-relaxed">
+              {t.v05.flash.targetScopeOtherPcNote}
+            </p>
+          ) : (
+            <DualBootChecklist
+              advisories={preflight.advisories}
+              checkedAdvisories={preflight.checkedAdvisories}
+              onToggleChecked={preflight.toggleChecked}
+              refreshingPreflight={preflight.refreshingPreflight}
+              onRefreshPreflight={preflight.refreshHostPreflight}
+              showDiskMgmtShortcut={preflight.showDiskMgmtShortcut}
+              showPowerCfgShortcut={preflight.showPowerCfgShortcut}
+              onOpenDiskMgmt={preflight.handleOpenDiskMgmt}
+              onOpenPowerCfg={preflight.handleOpenPowerCfg}
+              vmdCopied={preflight.vmdCopied}
+              onCopyVmdCommand={preflight.handleCopyVmdCommand}
+              actionError={preflight.actionError}
+              uiLang={uiLang}
+              t={t}
+            />
+          )}
         </section>
       )}
 

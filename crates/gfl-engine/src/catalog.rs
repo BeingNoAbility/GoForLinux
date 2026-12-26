@@ -4,15 +4,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gfl_catalog::{TRUSTED_CATALOG_PUBKEYS, verify_and_parse_any};
+use gfl_catalog::{TOGO_RELEASE_PUBKEY, TRUSTED_CATALOG_PUBKEYS, verify_and_parse_any};
 use gfl_download::{
-    FlatpakLiveVerifyRequest, ostree_arch_for_distro, verify_flatpak_ostree_refs_live,
+    FlatpakLiveVerifyRequest, ostree_arch_for_distro, resolve_expected_checksum_verified,
+    verify_flatpak_ostree_refs_live,
 };
 use gfl_http::{is_captive_html, response_content_type};
 use gfl_mirror::{ProbeConfig, build_client, rank_pool};
 use gfl_schema::{
-    AppInstaller, ExperienceConfig, IdentityConfig, ImePreset, LocalizationConfig, MirrorPool,
-    RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig, UserIntent,
+    AppInstaller, ExperienceConfig, IdentityConfig, ImePreset, IsoSpec, LocalizationConfig,
+    MirrorPool, RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig,
+    UserIntent,
 };
 
 use crate::EngineError;
@@ -214,16 +216,6 @@ pub async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), EngineError>
                 "OK",
                 best
             );
-        } else if pool_id == "gfl-togo-images" {
-            // Probe `gfl-togo-images` transparently instead of silently skipping: report WARN if
-            // the `togo-images-v1` release tag has not been published yet, without hiding status.
-            println!(
-                "  {:<18} {:<10} {:<12} {:<10} togo release tag not yet published (run build-togo-images.yml)",
-                pool_id,
-                "WARN",
-                format!("{reachable_count}/{total_count}"),
-                if official_ok { "OK" } else { "WARN" }
-            );
         } else {
             let official_label = if official_ok { "OK" } else { "FAIL" };
             println!(
@@ -306,6 +298,97 @@ pub async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), EngineError>
                     "distro `{}` ISO `{}` unreachable on official mirror in pool `{}`",
                     distro.id, distro.iso.relative_path, distro.pools.iso
                 ));
+            }
+        }
+    }
+
+    println!("\nLive Distro Checksums & Signed To-Go Manifests:");
+    println!("  {:<26} {:<10} DETAIL", "DISTRO / ARTIFACT", "STATUS");
+    for distro in &cat.distros {
+        // Always fetch `iso.checksum_url` even when `iso.sha256` is pinned so silent upstream
+        // respins or 404 checksum URLs are caught immediately.
+        let mut probe_iso = distro.iso.clone();
+        probe_iso.sha256 = None;
+        match resolve_expected_checksum_verified(&client, &probe_iso, &[], false).await {
+            Ok(resolved) => {
+                if let Some(pinned) = distro.iso.sha256.as_deref() {
+                    if resolved.sha256.eq_ignore_ascii_case(pinned) {
+                        println!(
+                            "  {:<26} {:<10} pinned SHA-256 matches ({}..)",
+                            format!("{}:iso", distro.id),
+                            "OK",
+                            &resolved.sha256[..12]
+                        );
+                    } else {
+                        let msg = format!(
+                            "pinned SHA-256 drift (catalog={pinned}, upstream={})",
+                            resolved.sha256
+                        );
+                        println!(
+                            "  {:<26} {:<10} {msg}",
+                            format!("{}:iso", distro.id),
+                            "FAIL"
+                        );
+                        failures.push(format!("distro `{}` ISO checksum: {msg}", distro.id));
+                    }
+                } else {
+                    println!(
+                        "  {:<26} {:<10} rolling SHA-256 resolved ({}..)",
+                        format!("{}:iso", distro.id),
+                        "OK",
+                        &resolved.sha256[..12]
+                    );
+                }
+            }
+            Err(err) => {
+                println!(
+                    "  {:<26} {:<10} {err}",
+                    format!("{}:iso", distro.id),
+                    "FAIL"
+                );
+                failures.push(format!(
+                    "distro `{}` ISO checksum_url `{}` failed: {err}",
+                    distro.id, distro.iso.checksum_url
+                ));
+            }
+        }
+
+        if let Some(togo) = &distro.togo {
+            let probe_togo = IsoSpec {
+                filename: togo.filename.clone(),
+                size_bytes: 0,
+                sha256: None,
+                checksum_url: togo.checksum_url.clone(),
+                relative_path: togo.relative_path.clone(),
+            };
+            match resolve_expected_checksum_verified(
+                &client,
+                &probe_togo,
+                &[TOGO_RELEASE_PUBKEY],
+                true,
+            )
+            .await
+            {
+                Ok(resolved) => {
+                    println!(
+                        "  {:<26} {:<10} minisig verified ({}.., {} part(s))",
+                        format!("{}:togo", distro.id),
+                        "OK",
+                        &resolved.sha256[..12],
+                        resolved.multipart_parts.len()
+                    );
+                }
+                Err(err) => {
+                    println!(
+                        "  {:<26} {:<10} {err}",
+                        format!("{}:togo", distro.id),
+                        "FAIL"
+                    );
+                    failures.push(format!(
+                        "distro `{}` signed To-Go checksum `{}` failed: {err}",
+                        distro.id, togo.checksum_url
+                    ));
+                }
             }
         }
     }
