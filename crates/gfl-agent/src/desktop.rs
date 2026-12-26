@@ -788,16 +788,13 @@ mod tests {
     }
 
     #[test]
-    fn nvidia_mok_guidance_dispatches_by_distro_family() {
-        let (_, ubuntu_en) = format_nvidia_mok_desktop_notice(false, true);
-        let (_, fedora_en) = format_nvidia_mok_desktop_notice(false, false);
+    fn nvidia_mok_guidance_uses_ubuntu_drivers_contract() {
+        let (_, ubuntu_en) = format_nvidia_mok_desktop_notice(false);
+        let (_, ubuntu_zh) = format_nvidia_mok_desktop_notice(true);
         assert!(ubuntu_en.contains("ubuntu-drivers install"));
-        assert!(!fedora_en.contains("ubuntu-drivers"));
+        assert!(ubuntu_zh.contains("ubuntu-drivers install"));
 
-        let ub_tip = format_nvidia_mok_doctor_tip(Some(DistroFamily::Ubuntu));
-        let fed_tip = format_nvidia_mok_doctor_tip(Some(DistroFamily::Fedora));
+        let ub_tip = format_nvidia_mok_doctor_tip();
         assert!(ub_tip.contains("ubuntu-drivers install"));
-        assert!(fed_tip.contains("gfl-setup-nvidia-mok"));
-        assert!(!fed_tip.contains("ubuntu-drivers"));
     }
 }

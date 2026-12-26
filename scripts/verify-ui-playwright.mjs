@@ -31,7 +31,7 @@ const repoRoot = path.resolve(__dirname, "..");
 const webDir = path.join(repoRoot, "apps/desktop/web");
 const distDir = path.join(webDir, "dist");
 
-const require = createRequire(import.meta.url);
+const require = createRequire(path.join(webDir, "package.json"));
 const { chromium } = require("playwright-core");
 const axeSource = fs.readFileSync(require.resolve("axe-core/axe.min.js"), "utf8");
 
@@ -136,7 +136,7 @@ function buildDesktopCatalogFixture() {
 
 async function auditWebStudio(browser) {
   console.log("\n=== [1/2] Auditing Web Recipe Studio (`build:web`) ===");
-  execSync("npm --prefix apps/desktop run build:web", { cwd: repoRoot, stdio: "inherit" });
+  execSync("npm --prefix apps/desktop/web run build:web", { cwd: repoRoot, stdio: "inherit" });
   const { server, url } = await startStaticServer(distDir);
   let failures = 0;
 
@@ -223,7 +223,7 @@ async function auditWebStudio(browser) {
 
 async function auditDesktopWorkbench(browser) {
   console.log("\n=== [2/2] Auditing Desktop 4-Step Workbench (`build:desktop`) ===");
-  execSync("npm --prefix apps/desktop run build:desktop", { cwd: repoRoot, stdio: "inherit" });
+  execSync("npm --prefix apps/desktop/web run build:desktop", { cwd: repoRoot, stdio: "inherit" });
   const { server, url } = await startStaticServer(distDir);
   const catalogFixture = buildDesktopCatalogFixture();
   let failures = 0;
@@ -291,9 +291,30 @@ async function auditDesktopWorkbench(browser) {
                   system_manufacturer: "Lenovo",
                   boot_menu_hotkey: "F12",
                   max_internal_unallocated_bytes: 120 * 1024 * 1024 * 1024,
+                  esp_free_bytes: 28 * 1024 * 1024,
+                  esp_total_bytes: 100 * 1024 * 1024,
+                  internal_disks: [
+                    {
+                      disk_number: 0,
+                      model: "Samsung PM9A1 NVMe",
+                      serial: "S64XNE0R123456",
+                      size_bytes: 1024 * 1024 * 1024 * 1024,
+                      unallocated_bytes: 120 * 1024 * 1024 * 1024,
+                      has_esp: true,
+                    },
+                  ],
                   host_arch: "x86_64",
                   total_ram_bytes: 16 * 1024 * 1024 * 1024,
                   cache_free_bytes: 80 * 1024 * 1024 * 1024,
+                };
+              case "set_fast_startup":
+                return { previous_enabled: true, now_enabled: Boolean(args?.enabled), detail: "Updated HiberbootEnabled" };
+              case "fix_uefi_boot_order":
+                return {
+                  ubuntu_entry_id: "{ubuntu-0001}",
+                  windows_entry_id: "{bootmgr}",
+                  reordered: true,
+                  summary: "Ubuntu prioritized first in UEFI firmware boot order.",
                 };
               case "list_usb_disks":
                 return [
@@ -401,6 +422,15 @@ async function auditDesktopWorkbench(browser) {
         failures++;
       } else {
         console.log("  [DISK OK] Drive volume label 'E: MY_USB (FAT32)' rendered clearly.");
+      }
+
+      // Verify DualBootDoctor rendered ESP Free Space & Fast Startup remediation action!
+      const espVisible = await page.getByText(/28\s*MiB|EFI System Partition/i).first().isVisible().catch(() => false);
+      if (!espVisible) {
+        console.error(`[FAIL] Desktop ${vp.name} Step 4 did not render DualBootDoctor ESP Free Space info!`);
+        failures++;
+      } else {
+        console.log("  [DOCTOR OK] DualBootDoctor rendered ESP free space & dual-boot remediation controls.");
       }
 
       // Test ToolsModal (Radix Dialog) & Erase Confirm Modal on 1080x740 (hard-asserted, never silently skipped!)

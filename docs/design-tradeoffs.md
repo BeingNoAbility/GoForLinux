@@ -1,105 +1,54 @@
-# GoForLinux — 架构权衡与决策记录（Design Tradeoffs）
+# GoForLinux — 架构权衡与决策记录（Design Tradeoffs · v2 Clean Core）
 
-> 本文档客观记录当前实现所做的主要工程权衡，包括备选方案、收益、代价/局限，以及**未来应当重新评估并替换当前方案的触发条件**。
-> 这里的决策是当下约束条件下的选择，并非不可动摇的教条；所有演进只受 [AGENTS.md](../AGENTS.md) 中的基本原则约束。
->
-> **关联文档**：[AGENTS.md](../AGENTS.md)（工程宪法）、[architecture-and-mvp.md](./architecture-and-mvp.md)（当下架构）、[distro-adapters.md](./distro-adapters.md)（实现细节）、[case-studies.md](./case-studies.md)（故障模式案例）
+> 本文档客观记录 **v2 Clean Core** 所做的关键工程权衡、备选方案、收益、代价以及**未来重新评估的触发条件**。
+> 所有演进只受 [AGENTS.md](../AGENTS.md) 工程宪法约束。
 
 ---
 
-## 权衡 1：目标端逻辑收敛进静态 musl Rust 二进制 vs. 适配器内联脚本
+## 权衡 1：单一旗舰深度托管（Ubuntu 26.04 Clean Flatpak）+ 通用 ISO 直刷 vs. 多发行版重度适配矩阵
 
-- **当前选择**：适配器（`crates/gfl-adapter/`）保持薄声明式生成；目标机端装机前/后逻辑集中在静态链接的 `x86_64-unknown-linux-musl` 二进制 `gfl-agent`（`crates/gfl-agent/`）中，编译期嵌入 `gfl-adapter`。
-- **备选方案**：在 Kickstart / cloud-init `user-data` / Dracut 钩子中内联 POSIX shell 或 Python 脚本。
-- **收益**：
-  - 不依赖目标 Live 环境或安装器的 glibc、Python 版本或核心工具差异；
-  - 可以在宿主机直接编写单元测试覆盖边界条件（路径穿越、`umask` 权限、磁盘过滤、Kickstart 过滤）；
-  - 减少多层引号转义、heredoc 嵌套与 shell 注入风险。
-- **代价与局限**：
-  - 增加约 1.3 MiB 二进制体积（随每个生成介质/overlay 携带）；
-  - 修改 `gfl-agent` 或 `gfl-schema` 后需要两步构建（先编 musl 目标再编宿主端 CLI/Desktop），若遗漏会导致嵌入旧二进制；
-  - 目标机现场排障不如纯文本脚本直观，需要依赖清晰的日志和子命令诊断输出。
-- **何时值得推翻或调整**：
-  - 若未来需要支持多架构目标机（如 `aarch64`），需同步引入按目标架构多路交叉编译与选择机制；
-  - 若上游安装器自身提供完整、声明式且免脚本的等价配置能力，应优先使用上游原生声明而不是继续在 `gfl-agent` 中扩写逻辑。
+- **当前选择**：Phase 1 聚焦 **Ubuntu 26.04 LTS (Clean Flatpak Edition)** 作为唯一 Tier-1 深度托管旗舰；其余发行版通过 **Tier-2 `RawIsoPassThrough`** 原样直刷 + 写后校验零维护覆盖；移除高维护熵的 Linux To Go / Ventoy / Fedora / Bazzite 与日语/韩语分支（净减 `63,600+` 行代码）。
+- **收益**：彻底消除多发行版安装器私有钩子（Anaconda Live / Dracut / bootc / To-Go 黄金镜像构建）带来的脆弱漂移，将全部工程精力集中于安全供应链、离线求解、零明文凭据与双系统零事故体验。
+- **代价与局限**：Fedora / Bazzite 用户在 Phase 1 仅获原样直刷而非自动装机编排。
+- **何时重新评估**：当 Ubuntu 26.04 Clean Flatpak 在大规模真实硬件上达成稳定零回归，且有明确社区贡献者维护第二旗舰的端到端自动化验收矩阵时，可按同样 GPT 3-Partition + 声明式隔离标准新增 Tier-1 适配器。
 
 ---
 
-## 权衡 2：GRUB 多 Initrd + 原生 systemd 单元 vs. 安装器内部钩子
+## 权衡 2：GPT 三分区原样未修改 ISO vs. 解包重打包 ISO / 双分区 ISO9660
 
-- **当前选择**：在可重写引导介质的场景下（如 Fedora Live 启动 U 盘 / 虚拟 UEFI 盘），使用 GRUB 多 Initrd（`initrd <base> <overlay>`）将配置文件与 systemd 单元（含高优先级 `.preset`）通过 Dracut `/updates` 合并进目标根文件系统，由标准 `systemd` 在显示管理器之前调度；仅在无法改动原版 ISO 引导文件的模式（如未修改原版 ISO 的虚拟机种子盘）中保留最小化转发入口。
-- **备选方案**：
-  1. 继续耦合发行版内部脚本（如 `livesys-late`、`liveinst` 内部行为或 `inst.updates=` 网络/设备拉取流程）；
-  2. 直接重构/重打包整张官方 ISO（re-spin）。
+- **当前选择**：`P1 (96 MiB EF00 FAT32 CIDATA)` 承载配对 Ubuntu 26.04 APT 签名 `shim`/`grubx64.efi` 与声明式种子，`P2` 100% 逐字节原样写入官方 ISO，`P3 (exFAT GFL_VAULT)` 承载离线 `.sqfs` 仓库。
 - **收益**：
-  - 避免依赖发行版随时可能变更或移除的 Live 会话私有脚本；
-  - 完整保留上游微软/发行版签名的 `shim` / `grubx64.efi` 与原版内核，不破坏 UEFI Secure Boot 签名链；
-  - `Try Live` 菜单项不加载额外 initrd，与原版体验完全隔离。
-- **代价与局限**：
-  - 仍依赖上游 Dracut 保留 `/updates` 合并逻辑，以及 GRUB 支持多参数 `initrd`；
-  - 需要额外处理 Live 首次启动的 `systemd preset-all` 与 SELinux 文件上下文（`restorecon`）；
-  - 未修改官方 ISO 的模式无法走多 Initrd，因此仍存在一套独立的种子注入路径需要维护。
-- **何时值得推翻或调整**：
-  - 若上游发行版全面转向 UKI（Unified Kernel Image，不再允许外部拼接独立 initrd）或原生 `bootc` 声明式安装器，需要迁移至上游提供的对应标准接口（如 `systemd-sysext`、UKI 附加凭证 `systemd.credential` 或官方声明式配置介质）。
+  - 完整保留官方 ISO 原始字节（写后直接核对上游 OpenPGP 验签的 `SHA256SUMS`）；
+  - 彻底绕开 FAT32 4 GiB 单文件限制与 ISO 重打包破坏签名/校验和的风险；
+  - `P1`（EF00）与 `P2`（Linux Data）对 Windows Explorer 自动隐藏，消除“格式化磁盘”误触弹窗。
+- **代价与局限**：依赖宿主机从 GPG 验签的 Ubuntu APT 仓库拉取并缓存配对的磁盘版 `shim-signed` + `grub-efi-amd64-signed`（因为官方 ISO 内自带的 `grubx64.efi` 仅内嵌 `CD001` 光盘搜索逻辑）。
+- **何时重新评估**：若未来上游 Ubuntu 官方 ISO 自带的 `grubx64.efi` 原生支持从独立 GPT 分区动态加载 `CIDATA` 种子，可省略宿主机 APT EFI 提取步骤。
 
 ---
 
-## 权衡 3：纯现在时契约 + 构建期门禁阻断 vs. 运行时自愈与历史兼容垫片
+## 权衡 3：纯 Rust `GFLSEC01` (`secrets.age`) + 自毁式 PAM 解锁 vs. U 盘明文凭据
 
-- **当前选择**：以 [catalog/catalog.v1.json](../catalog/catalog.v1.json) 定义的当前目标矩阵作为唯一契约。To-Go 镜像构建缺陷在构建阶段修复并通过 L0/L2 门禁在压缩和发布前直接拦截；不在写盘工具或 `gfl-agent` 中保留面向旧版损坏镜像的运行时 GRUB 正则改写或补丁式自愈逻辑。
-- **备选方案**：在 `gfl-usb` 写盘阶段或 `gfl-agent` 首启阶段保留兼容层，动态修补历史镜像的 GRUB 配置、缺失的 SELinux 标签或缺失软件包。
-- **收益**：
-  - 写盘端永不篡改上游或黄金镜像内的标准 ESP `grub.cfg`，降低引导阶段引入隐蔽语法/UUID 损坏的风险；
-  - 代码面更小、状态机更少，排障时不必猜测“是镜像本身有问题还是运行时补丁改坏了什么”。
-- **代价与局限**：
-  - 在新门禁之前发布的旧版 To-Go 缓存镜像无法被新代码自动“兜底救活”，必须按新构建脚本重新产出镜像；
-  - 对发布流水线的门禁可靠性要求更高——若构建门禁遗漏，已发布镜像就无法靠客户端静默兜底。
-- **何时值得推翻或调整**：
-  - 仅当产品明确需要长期支持多代已分发且无法重建的只读历史镜像时，才应为特定版本引入受控、带明确退场时间表的迁移层。
+- **当前选择**：使用 Argon2id (64 MiB) + ChaCha20-Poly1305 将 Wi-Fi 与目标代理凭据封装为 `secrets.age`，首次 GDM 登录时由 `gfl-agent pam-unlock` 在 `mlock` 内存内一次性解密落盘并即刻粉碎密文与 PAM 钩子，且恒返回退出码 `0` 不阻塞登录。
+- **收益**：U 盘丢失或安装器日志转储（Subiquity `/var/log/installer/*`）均零明文凭据泄露。
+- **代价与局限**：自动登录（`auto_login = true`）场景下 GDM 不经过密码输入，需要登录后在桌面提示下手动执行一次解锁；若用户装机后在首启前改了登录密码，也需通过 `sudo gfl-agent unlock-secrets` 使用制盘口令手动解锁。
+- **何时重新评估**：若未来 systemd / Subiquity 原生提供 TPM2 绑定的一次性加密凭证导入且跨双系统稳定兼容，可升级为硬件级密文解封。
 
 ---
 
-## 权衡 4：离线 Flatpak 回环 HTTP OSTree 服务 vs. `file://` 或解压散文件
+## 权衡 4：无压缩数据块 GZIP SquashFS 4.0 + 纯 Rust exFAT `GFL_VAULT` vs. FAT32 散文件
 
-- **当前选择**：`gfl-agent` 在纯断网离线侧载 `GFLCACHE` 时，临时拉起仅监听 `127.0.0.1` 随机端口的进程内 HTTP/1.1 服务，将只读 FAT32 分区上的 OSTree 静态增量仓库提供给 `flatpak` 安装（保留 Flathub GPG 验签）。
-- **备选方案**：
-  1. 使用 `file://` 本地仓库路径直接安装；
-  2. 将 Flatpak 全部解包为普通 OSTree 散文件对象或导出为单文件 `.flatpak` bundle。
+- **当前选择**：离线 APT 包与 Flathub OSTree 仓库经纯 Rust `backhand`（SuperBlock `compressor = GZIP (1)` + 零压缩存储块）打包为单个 `.sqfs`，流式连续写入纯 Rust 微软 exFAT（`NoFatChain=1`）`P3` 分区。
 - **收益**：
-  - 绕开上游 `libostree` 在 `file://` 协议下跳过 `deltas/` 静态增量且需要可写 `tmp/` 的限制；
-  - 兼容 FAT32 单文件 `< 4 GiB`、无软链且只读挂载的离线分区约束，同时不牺牲 GPG 校验。
-- **代价与局限**：
-  - 需要在 `gfl-agent` 内维护一个小型 HTTP 服务器实现（含路径穿越防护与生命周期回收）；
-  - 依赖目标机回环网络接口 `127.0.0.1` 可用。
-- **何时值得推翻或调整**：
-  - 若上游 `libostree` / `flatpak` 原生支持在只读 `file://` 上消费静态增量且无需可写目录，或改用支持只读直接导入且无单文件体积瓶颈的格式，可直接移除回环 HTTP 层。
+  - 突破 FAT32 4 GiB 上限，且把数千个小文件/OSTree 对象坍缩为 1–2 个连续文件，顺序写盘与 USB 读盘速度提升数倍；
+  - `.deb` / OSTree 载荷本身已压缩，零二次压缩既极速打包又 100% 兼容所有主线 Linux 内核 `mount -t squashfs -o ro,loop`（无需内核编译非标无压缩模块）。
+- **代价与局限**：`P3` 校验与内核挂载均需依赖 `exfatprogs` / Linux 内核 `exfat` 与 `squashfs` 驱动（Ubuntu 26.04 Linux 7.0 均原生内置）。
+- **何时重新评估**：若上游 `flatpak` 推出原生单文件只读零解压安装归档且支持多应用共享运行时去重，可简化 OSTree 打包层。
 
 ---
 
-## 权衡 5：分层验证金字塔（L0–L3）vs. 单一全量 GUI 虚拟机验收
+## 权衡 5：独立极简 `gfl-helper` vs. Tauri 主程序 `--gfl-helper` 自调用
 
-- **当前选择**：将验证拆分为 L0（静态契约/制品解析，秒级）、L1（目标版本容器断网仿真，数十秒）、L2（无头遥测微 KVM，秒级至数分钟）与 L3（完整矩阵 KVM + 周期性上游漂移巡检）。
-- **备选方案**：只维护单元测试 + 完整图形界面虚拟机端到端测试。
-- **收益**：
-  - 语法、签名、路径/软链冲突、凭据泄露、包依赖和库 ABI 漂移可在数秒至一分钟内暴露，无需等待十几分钟装机；
-  - 多数回归问题可以在没有 KVM 权限的普通 CI 或本地容器环境先行拦截。
-- **代价与局限**：
-  - 每一层越快，对真实运行环境的保真度越低：L0 看不到 PID 1 运行时事务，L1 共享宿主机内核且覆盖不到 UEFI/Secure Boot/真实块设备，L2 覆盖不到图形桌面渲染；
-  - 需要维护多套测试脚本，且容易产生“低层过了就以为实机一定过”的错觉——因此低层检查只能作为快速前置过滤器，不能完全替代关键路径的实机/完整 KVM 验收。
-- **何时值得推翻或调整**：
-  - 若未来出现能够以接近容器速度启动真实内核与 UEFI 固件的轻量虚拟化方案（例如具备标准 UEFI/Secure Boot 支持的微虚拟机），可将 L1 与 L2 合并以减少分层维护成本。
-
----
-
-## 权衡 6：签名静态目录（`catalog.v1.json`）vs. 运行时动态抓取上游
-
-- **当前选择**：所有支持的发行版版本、ISO 文件名、校验和、镜像源池与预设应用列表集中维护在经 Minisign 签名的 `catalog/catalog.v1.json` 中，配合周期性自动巡检发现上游变更，经审核签名后更新。
-- **备选方案**：客户端或测试脚本在运行时直接抓取各发行版官网/镜像站索引页动态发现最新版。
-- **收益**：
-  - 构建、写盘、下载与测试完全可复现，离线可用；
-  - 避免上游网站改版、镜像站劫持或突然推送不兼容新版本导致客户端大面积无预警失效。
-- **代价与局限**：
-  - 上游发版或滚动更新（如 Bazzite 或新点版本 ISO）后，若未及时刷新并重签目录，会出现目录滞后或 404；
-  - 需要维护签名密钥轮换与自动化漂移告警机制。
-- **何时值得推翻或调整**：
-  - 若上游发行版普遍提供带长期签名保证的标准化机器可读发布清单，可将巡检与候选目录生成进一步自动化，但仍应保留发布前签名确认边界。
+- **当前选择**：将全部特权操作抽离至独立的最小化二进制 `crates/gfl-helper`（严格 5 项原语，零 UI/WebView/网络目录依赖），Windows 端使用无 `OW` 继承的 `D:P(A;;GA;;;SY)(A;;GA;;;BA)` 命名管道 + 对端 PID/Session/同目录镜像与 `WinVerifyTrust` 鉴权，Linux 端配套最小权限 Polkit `.policy`。
+- **收益**：显著缩小特权二进制攻击面（Release `gfl-helper.exe` 仅依赖 13 个 Windows 收件箱系统 DLL，零外部运行库），符合最小权限与纵深防御原则。
+- **代价与局限**：安装包需随主程序同目录分发并同步签名 `gfl-helper` 二进制。
+- **何时重新评估**：仅当操作系统提供全平台统一且免自建 IPC 的用户态安全块设备写入托管服务（如 Windows 提供类似 Linux UDisks2 的官方带 UI 确认块设备 Broker）时，可缩减或退役对应平台 helper。

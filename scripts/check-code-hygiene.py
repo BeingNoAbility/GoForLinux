@@ -19,7 +19,7 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 # Production-only LOC hard ceilings (excludes #[cfg(test)] blocks).
-MAX_RUST_PROD_LOC = 2000
+MAX_RUST_PROD_LOC = 1000
 MAX_TSX_PROD_LOC = 600
 MAX_TS_PROD_LOC = 600
 

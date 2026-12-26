@@ -1282,6 +1282,7 @@ mod tests {
             bitlocker_active: None,
             wifi_adapters: &wifi,
             max_internal_unallocated_bytes: Some(unalloc),
+            esp_free_bytes: None,
             total_ram_bytes: Some(2 * 1024 * 1024 * 1024),
             is_apple_silicon_mac: false,
         });

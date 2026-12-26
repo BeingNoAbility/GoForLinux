@@ -184,7 +184,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               variant="secondary"
               size="sm"
               onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
-              aria-label="Toggle language"
+              aria-label={`${UI_LANG_LABELS[uiLang].short} — ${uiLang === "en" ? "Switch to Simplified Chinese" : "切换为 English"}`}
             >
               {UI_LANG_LABELS[uiLang].short}
             </Button>

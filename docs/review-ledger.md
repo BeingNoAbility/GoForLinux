@@ -1,10 +1,21 @@
-# GoForLinux v1.0 GA 全面架构、安全、产品与工程评审台账
+# GoForLinux 工程评审与重构演进台账
 
-> **评审日期**：2026-12-26  
+> **最新里程碑 — v2 Clean Core 架构手术级重置（2026-12-27 · 分支 `refactor/v2-clean-core`）**：
+> 在 v1.0 GA 全部 69 项评审问题闭环后，团队开展了完全隔离的 Clean-Room 三架构师联合重设计，并正式落地 **v2 Clean Core** 架构重置（Wave 0 – Wave 3）：
+> - **Wave 0 实证**：在真实 Windows 11 Hyper-V Gen 2（`MicrosoftUEFICertificateAuthority` UEFI Secure Boot + vTPM）上实证 **GPT 3-Partition 原样 ISO**（`P1 96 MiB EF00 CIDATA` + `P2` 原样未改官方 ISO + `P3 exFAT GFL_VAULT`）引导链可行。
+> - **Wave 1 架构收敛（`878cc0b`）**：184 文件变更、净减 **-63,603 LOC**，收口为单一旗舰 **Ubuntu 26.04 LTS (Clean Flatpak Edition)** + Tier-2 `RawIsoPassThrough` + `en`/`zh-CN` 双语 4 步极简工作台。
+> - **Wave 2 安全供应链、离线仓、独立提权与存储加固（`08165c9`）**：内置固定指纹 OpenPGP 钥匙环（Ubuntu/Microsoft/Google/Flathub）、纯 Rust `.deb` 配对 EFI 提取、`resolvo` APT 求解 + 无压缩数据块 GZIP SquashFS 4.0 + 连续 exFAT `GFL_VAULT`、`GFLSEC01` 加密 `secrets.age` + 自毁式 `pam-unlock`、假容量 U 盘探针 + 4K 对齐绕页缓存回读、Windows Restart Manager 占锁诊断、只读 ESP 空间 + `DualBootDoctor`（Fast Startup & UEFI 启动顺序修复）及独立极简 5 原语 `gfl-helper` + Linux Polkit 策略。
+> - **Wave 3 零豁免代码锁与双端全栈实测验证**：
+>   - `scripts/check-code-hygiene.py` 锁定 **Rust `<= 1,000 LOC` / TS & TSX `<= 600 LOC` / 零豁免清单 / 0 `too_many_arguments`**，双工作区（根 + Tauri）在 Windows 11 MSVC 与 Linux Ubuntu 26.04 (`Linux 7.0.0-48-generic`) 均达成 `cargo clippy --all-targets -- -D warnings` 零警告与全量单测通过；
+>   - 真实无头 Chromium + Playwright + `axe-core` WCAG 2.1 AA 审计覆盖 Web Studio（3 视口）与 Desktop Workbench（含 `DualBootDoctor`、`ToolsModal`、`EraseConfirmModal`）：**0 水平溢出、0 WCAG 违规**（顺手修复了语言切换按钮 WCAG 2.1 SC 2.5.3 `label-content-name-mismatch`），并接入 CI；
+>   - Windows 11 Release MSVC PE 门禁全绿：`gfl.exe`（17 inbox DLL）、`gfl-helper.exe`（13 inbox DLL）、`goforlinux-desktop.exe`（20 inbox DLL），**0 禁用外部运行库 DLL**；实机运行 `gfl-helper probe-preflight` 零改盘读出真实 ESP 剩余空间（311 MiB）与双 NVMe 锚点；
+>   - 真实 6.48 GB `ubuntu-26.04.1-desktop-amd64.iso` `casper/minimal.manifest.full` 解析实测（1,538 基础包）、`exfatprogs 1.3.2 fsck.exfat -n` 零错、独立 7-Zip SquashFS 4.0 / exFAT 校验通过、Linux L0 13/13 `[PASS]`、L1 真实 `ubuntu:26.04` 容器 E2E 通过，以及真实 **Hyper-V Gen 2 Microsoft UEFI Secure Boot + vTPM** 启动 Wave-2 6.69 GB 加密 `secrets.age` + `apt-local.sqfs` 虚拟盘完整进入 GRUB 2.14 → Linux 7.0 Ubuntu Plymouth 启动画面（视频帧实证）。
+>
+> ---
+>
+> **历史归档 — v1.0 GA 评审基线（2026-12-26）**：
 > **评审基线**：`main` @ `4840e36`（`1.0.0-rc.6`）  
-> **战略优先级**：**主攻 Windows 10/11 (MSVC) 与 Linux（Ubuntu 26.04 / Fedora 45 / Bazzite）**；macOS 尽力而为、保持 GitHub Actions 流水线通过。  
-> **评审范围**：全仓库 12 个 Rust Crate（`crates/*`）、Tauri v2 桌面后端与提权子系统（`apps/desktop/src-tauri`）、React 19 桌面端与在线配方工坊（`apps/desktop/web`）、签名目录（`catalog/*`）、7 条 CI/CD 流水线（`.github/workflows/*`）、验证脚本与容器/KVM 套件（`scripts/*`, `tests/*`）、全部技术文档（`docs/*`, `README*`）以及当前 Windows 11 Pro + Hyper-V 实机环境基线。  
-> **状态说明**：本台账持续跟踪 v1.0 GA 全量修复进度（`OPEN` → `IN_PROGRESS` → `VERIFIED` → `CLOSED`）。**截至 2026-12-27，台账中全部 69 项问题（4 项 P0 + 30 项 P1 + 25 项 P2 + 10 项 P3 = 69/69 100% 闭环）均已完成修复，包含 `catalog/catalog.v1.json` 22 GiB 对齐与 Ed25519 Minisign 重签及 `catalog/flathub-top.json` 动态去重刷新，并通过 Windows 11 MSVC 与 Hyper-V Gen 2 `GFL-Ubuntu-Dev` 双端实测验收及 GitHub Actions 全流水线验证。**
+> **状态说明**：本台账历史部分完整保留 v1.0 GA 全部 69 项问题（4 项 P0 + 30 项 P1 + 25 项 P2 + 10 项 P3 = 69/69 100% 闭环）的审计与回归记录。
 
 ---
 

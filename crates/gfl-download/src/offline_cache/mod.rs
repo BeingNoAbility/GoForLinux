@@ -8,6 +8,7 @@
 mod apt;
 mod direct;
 mod flatpak_ostree;
+mod flatpak_verify;
 
 use std::path::Path;
 use std::sync::atomic::AtomicBool;

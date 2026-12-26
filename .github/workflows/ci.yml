@@ -210,6 +210,10 @@ jobs:
       - name: Build Web Recipe Studio bundle
         run: npm run build:web
 
+      - name: Run headless Chromium Playwright + axe-core WCAG 2.1 AA audit
+        working-directory: .
+        run: node scripts/verify-ui-playwright.mjs
+
   desktop-macos-check:
     name: Tauri v2 Desktop & macOS USB Engine (Apple Silicon)
     needs: [build-gfl-agent]
@@ -377,14 +381,14 @@ jobs:
       - name: Verify static MSVC CRT linkage (zero VCRUNTIME140/MSVCP140/WebView2Loader DLL imports)
         shell: pwsh
         run: |
-          cargo build --locked -p gfl-cli
+          cargo build --locked -p gfl-cli -p gfl-helper
           cargo build --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --bin goforlinux-desktop
-          python scripts/check-windows-pe-imports.py target/debug/gfl.exe apps/desktop/src-tauri/target/debug/goforlinux-desktop.exe
+          python scripts/check-windows-pe-imports.py target/debug/gfl.exe target/debug/gfl-helper.exe apps/desktop/src-tauri/target/debug/goforlinux-desktop.exe
 
       - name: Verify Release MSVC PE imports on main branch
         if: github.ref == 'refs/heads/main'
         shell: pwsh
         run: |
-          cargo build --locked --release -p gfl-cli
+          cargo build --locked --release -p gfl-cli -p gfl-helper
           cargo build --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol --bin goforlinux-desktop
-          python scripts/check-windows-pe-imports.py target/release/gfl.exe apps/desktop/src-tauri/target/release/goforlinux-desktop.exe
+          python scripts/check-windows-pe-imports.py target/release/gfl.exe target/release/gfl-helper.exe apps/desktop/src-tauri/target/release/goforlinux-desktop.exe

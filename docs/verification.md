@@ -1,112 +1,73 @@
-# GoForLinux — 当前构建与验证实现指南
+# GoForLinux — 构建与分层验证实现指南（v2 Clean Core）
 
-> 本文档记录**当前版本**的构建顺序、分层验证工具、本地执行命令与提交前检查清单。
-> 这些脚本与流程属于当下工程实现，可在遵守 [AGENTS.md](../AGENTS.md) 基本原则的前提下随时替换为更简洁、更快速或更可靠的方案。
->
-> **关联文档**：[architecture-and-mvp.md](./architecture-and-mvp.md)（当下架构）、[UPSTREAM_CONTRACTS.md](./UPSTREAM_CONTRACTS.md)（上游契约快照）、[design-tradeoffs.md](./design-tradeoffs.md)（架构权衡）
+> 本文档记录 **v2 Clean Core** 的构建顺序、分层验证体系、本地验收命令与 CI 质量门禁。
+> 核心原则见 [AGENTS.md](../AGENTS.md)，系统架构见 [architecture-and-mvp.md](./architecture-and-mvp.md)，上游实测契约见 [UPSTREAM_CONTRACTS.md](./UPSTREAM_CONTRACTS.md)。
 
 ---
 
-## 1. 嵌入二进制的构建顺序
+## 1. 硬性构建与新鲜度顺序
 
-当前实现中，`crates/gfl-adapter/build.rs` 在编译期直接嵌入静态链接的目标机端二进制：
-`target/x86_64-unknown-linux-musl/release-agent/gfl-agent`。
-
-凡改动 `crates/gfl-agent/` 或 `crates/gfl-schema/`，在运行适配器测试、CLI 产物生成或虚拟机验证之前，需按以下顺序构建，确保 `gfl-adapter` 与 `gfl` 嵌入的是最新二进制：
-
-```bash
-cargo build --locked --profile release-agent --target x86_64-unknown-linux-musl -p gfl-agent
-cargo build --locked --release -p gfl-cli
-```
+1. **先编静态 musl `gfl-agent`**（凡改动 `crates/gfl-agent/`、`crates/gfl-schema/` 或 `crates/gfl-adapter/assets/` 必先执行，Windows MSVC 本机通过 `rust-lld` + `link-self-contained=yes` 原生直编，零 C 交叉编译器依赖）：
+   ```powershell
+   cargo build --locked --profile release-agent --target x86_64-unknown-linux-musl -p gfl-agent
+   ```
+   `crates/gfl-adapter/build.rs` 强检 ELF64 静态无 `PT_INTERP` 与源码新鲜度（Release 模式下陈旧即阻断构建）。
+2. **生成 gitignored Tauri 图标**（Windows `src-tauri` 构建/测试前必跑）：
+   ```powershell
+   node apps/desktop/scripts/ensure-icons.mjs
+   ```
+3. **双工作区格式化与零警告 Clippy**：根目录 `Cargo.toml` 排除了 `apps/desktop/src-tauri`，务必双工作区同步检查。
 
 ---
 
-## 2. 当前分层验证体系（L0–L3）
+## 2. 分层验证矩阵（L0 – L3）
 
-各层测试脚本均从单一事实源 [catalog/catalog.v1.json](../catalog/catalog.v1.json) 动态读取当前发行版版本、代号、文件名与镜像配置，不在脚本内硬编码发行版版本号。
+所有验证脚本动态读取单一事实源 [catalog/catalog.v1.json](../catalog/catalog.v1.json)。
 
-| 层级 | 当前工具 / 入口 | 典型耗时 | 验证边界（能测什么 / 不能测什么） |
+| 层级 | 工具 / 入口 | 典型耗时 | 验证边界 |
 | :--- | :--- | :--- | :--- |
-| **L0 静态契约检查** | `python3 scripts/verify-upstream-contracts.py {generated,iso,togo,oci}`<br>`gfl verify-catalog --live` | 5–30 s | **能测**：GRUB 语法（`grub-script-check`）、UEFI PE 签名（`sbverify`）、静态 musl ELF（无 `PT_INTERP`）、脱敏与凭据隔离、initrd cpio/软链结构、Dracut 钩子路径、To-Go 离线镜像分区/preset/SELinux xattr/文件完整性、上游 OCI digest、以及通过生产级 `gfl-download` OSTree 解析器验证全组合 Flathub `app/`+`runtime/` ref 与 from-scratch static delta。<br>**不能测**：内核运行时行为、PID 1 事务、真实硬件/固件交互。 |
-| **L1 目标版本容器仿真** | `./tests/e2e-docker/run-agent-tests.sh [--deep-desktop] [--offline-flatpak]` | 25–120 s | **能测**：在真实目标版本容器（按 catalog 解析）下断网（`--network=none`）验证 `gfl-agent` 安装/配置子命令、离线 `GFLCACHE`（直装包校验、回环 OSTree HTTP）、代理零泄露、systemd preset、`--deep-desktop` 动态库符号解析（`ldd -r`）与多架构包版本同步，以及 `--offline-flatpak` 真实 `gfl prefetch-packages` + `gfl-agent` 断网安装 `org.fcitx.Fcitx5` 与 `ChineseAddons` 闭环。<br>**不能测**：独立内核、UEFI 固件、Secure Boot 验签、真实安装器 UI 与块设备分区。 |
-| **L2 无头遥测微 KVM** | `python3 scripts/verify-fast-kvm.py {direct-initrd,togo-gate}` | 5–230 s | **能测**：`direct-initrd` 直接用 `-kernel`/`-initrd` 启动真实目标内核与多段 initrd，验证 Dracut pre-pivot 合并与 `storage-guard`；`togo-gate` 先跑 L0，再在 OVMF Microsoft Secure Boot 下完成 Boot #1 → Boot #2，采集结构化 JSON 遥测（`SecureBoot`、`getenforce`、`systemctl --failed`、`coredumpctl`、AVC、`gfl-doctor`）。<br>**不能测**：图形桌面渲染细节与完整交互式 GUI 安装流程。 |
-| **L3 完整 KVM 与上游漂移雷达** | `scripts/verify-full-matrix-kvm.py`<br>`.github/workflows/upstream-drift-radar.yml` | 数分钟至数十分钟 / 定时调度 | **能测**：完整无人值守与安全模式安装、多模式介质（U 盘 / To-Go / Ventoy / 种子 ISO / 虚拟磁盘）、周期性巡检上游 ISO 校验和、Ventoy 版本、OCI digest、全组合 Flathub OSTree static delta 与 `--deep-desktop` ABI 漂移。 |
+| **静态卫生与供应链门禁** | `python3 scripts/check-code-hygiene.py`<br>`python3 scripts/check-windows-pe-imports.py` | 2–5 s | **零豁免代码规模锁**：全部 Rust 生产文件 `<= 1,000 LOC`、TS/TSX `<= 600 LOC`、`0` 个 `clippy::too_many_arguments`；Windows MSVC Release 产物（`gfl.exe`、`gfl-helper.exe`、`goforlinux-desktop.exe`）零 `VCRUNTIME140`/`MSVCP140`/`WebView2Loader` 动态导入。 |
+| **前端真实浏览器 WCAG 审计** | `node scripts/verify-ui-playwright.mjs` | ~18 s | 真实无头 Chromium/Edge + `playwright-core` + `axe-core`，覆盖 Web Studio（`1080×740` / `920×640` / `375×812`）与 Desktop 4 步工作台（含 `DualBootDoctor` ESP 诊断、`ToolsModal`、`EraseConfirmModal`），硬断言 `0` 水平溢出与 `0` WCAG 2.1 A+AA 违规。 |
+| **L0 静态契约与文件系统核验** | `python3 scripts/verify-upstream-contracts.py {generated,iso}`<br>`cargo test -p gfl-engine --test linux_kernel_e2e` | 5–20 s | `grub-script-check`、UEFI PE `sbverify`、静态 musl ELF、安全默认 `user-data` 与凭据隔离、`export-vm` ISO9660、代理回环拒绝；Linux 上自动对纯 Rust 生成的 `GFL_VAULT` exFAT 镜像执行真实 `exfatprogs fsck.exfat -n` 核验，Windows 上同步执行独立 7-Zip SquashFS 4.0 & exFAT 解析校验。 |
+| **L1 目标版本容器仿真** | `./tests/e2e-docker/run-agent-tests.sh` | ~15 s | 在真实 `ubuntu:26.04` 容器（`--network=none`）内验证静态 musl `gfl-agent`：`stage-payload`（`umask 077`）、`gfl-doctor` 权限隔离、symlink 防提权、Zero-Snap 6 重护栏、离线 Flatpak 回环静态增量侧载、单盘与 `--expected-serial` 序列号 `storage-guard`。 |
+| **L2 真固件 UEFI Secure Boot** | `cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture`<br>Hyper-V Gen 2 (`MicrosoftUEFICertificateAuthority` + vTPM) | 30–120 s | 在真实 OVMF 与真实 Windows 11 Hyper-V Gen 2 Microsoft UEFI Secure Boot + vTPM 下启动 GPT 3-Partition 原样 Ubuntu 26.04.1 ISO 虚拟盘（含加密 `secrets.age` + exFAT `GFL_VAULT` `apt-local.sqfs`），核验 `shimx64` → `grubx64` → `P2 /.disk/info` → `casper/vmlinuz`（Linux 7.0）完整引导链。 |
 
 ---
 
-## 3. 常用本地验证命令
+## 3. 常用本地验收命令
 
-```bash
-# L0：验证生成产物、Ventoy 归档与种子 ISO
+```powershell
+# 1. 静态 musl gfl-agent + 双工作区格式/Clippy/单测 + 1,000/600 LOC 零豁免门禁
+cargo build --locked --profile release-agent --target x86_64-unknown-linux-musl -p gfl-agent
+node apps/desktop/scripts/ensure-icons.mjs
+cargo fmt --all -- --check
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+python scripts/check-code-hygiene.py
+
+# 2. Windows 11 Release MSVC + 零外部 DLL PE 导入表门禁 + gfl-helper 只读实机探针
+cargo build --locked --release -p gfl-cli -p gfl-helper
+cargo build --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol --bin goforlinux-desktop
+python scripts/check-windows-pe-imports.py target/release/gfl.exe target/release/gfl-helper.exe apps/desktop/src-tauri/target/release/goforlinux-desktop.exe
+cargo run -p gfl-helper -- probe-preflight
+
+# 3. 前端类型检查、Vitest、桌面/网页双产物与真实 Chromium WCAG 2.1 AA 审计
+npm --prefix apps/desktop/web run typecheck
+npm --prefix apps/desktop/web test
+node scripts/verify-ui-playwright.mjs
+
+# 4. Linux 宿主机 / GFL-Ubuntu-Dev (Ubuntu 26.04 LTS · Linux 7.0) L0 / L1 / QEMU Secure Boot
 python3 scripts/verify-upstream-contracts.py generated
-
-# L0：验证本地缓存的官方 ISO（显式传入缓存目录）
-python3 scripts/verify-upstream-contracts.py iso --cache-dir ~/.cache/goforlinux-e2e/iso
-
-# L0：离线审计单个 To-Go 镜像（.raw 或 .raw.zst）
-python3 scripts/verify-upstream-contracts.py togo --image <path> --distro <distro-id>
-
-# L0：在线检查上游 OCI 镜像契约（覆盖 bazzite & bazzite-nvidia-open）
-python3 scripts/verify-upstream-contracts.py oci
-
-# L0：在线验证已签名目录、镜像池、全部发行版 checksum_url、签名 To-Go 清单、直链安装包及全组合 Flathub OSTree Static-Delta 解析
-cargo run --locked -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig --live
-
-# Windows 11 实机：原生 MSVC Release PE 导入表（标准+延迟加载）+ Manifest + 4 路 Clippy + 全量测试 + 可选 Hyper-V Gen 2 Linux 双端验证
-.\scripts\verify-windows-hyperv.ps1 -RunLiveCatalog -RunLinuxHyperV
-
-# L1：在目标版本容器内断网测试 gfl-agent（附加 --deep-desktop 检查桌面库 ABI，--offline-flatpak 实测真实离线 Flatpak 闭环）
-./tests/e2e-docker/run-agent-tests.sh --deep-desktop --offline-flatpak
-
-# L2：真实内核多 Initrd 快速验证（约 5–10 秒）
-python3 scripts/verify-fast-kvm.py direct-initrd
-
-# L2：To-Go 镜像完整门禁（L0 离线审计 + OVMF Secure Boot Boot #1 -> Boot #2 遥测）
-python3 scripts/verify-fast-kvm.py togo-gate --image <path> --distro <distro-id>
+./tests/e2e-docker/run-agent-tests.sh
+cargo test --locked -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 ```
 
-> **KVM 宿主环境说明**：在嵌套 KVM 环境下，当前 QEMU `q35,smm=on` 与 OVMF Secure Boot 组合在 `-m 2048 -smp 1` 下表现稳定；重度无人值守安装阶段可单独使用 `-m 4096 -smp 4`（关闭 `smm`），安装结束后再切回 OVMF Secure Boot 启动验证。对于虚拟化 CPU 缺少物理 MCE 硬件导致的 `mcelog.service`（以及原子不可变系统只读 `/sysroot` 下的 `systemd-remount-fs.service`），遥测脚本会完整保留原始 `failed_units` 并在判定项中单独剔除这两类已知虚拟化环境项。
-
 ---
 
-## 4. 提交前常规质量检查
+## 4. CI 流水线映射
 
-在提交或推送变更前，当前仓库通过以下检查保证跨平台编译与脚本质量：
-
-1. **格式检查**：
-   ```bash
-   cargo fmt --all -- --check
-   cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml -- --check
-   ```
-2. **Rust 测试**：
-   ```bash
-   cargo test --locked --workspace
-   ```
-3. **多目标 Clippy（零警告）**：
-   ```bash
-   cargo clippy --locked --workspace --all-targets -- -D warnings
-   cargo clippy --locked -p gfl-cli --features maintainer-tools --all-targets -- -D warnings
-   cargo clippy --locked --target x86_64-unknown-linux-musl -p gfl-agent -- -D warnings
-   cargo clippy --locked --target x86_64-pc-windows-gnu -p gfl-cli -- -D warnings
-   cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
-   ```
-4. **L0 产物门禁、代码卫生与脚本静态检查**：
-   ```bash
-   python3 scripts/verify-upstream-contracts.py generated
-   python3 scripts/check-code-hygiene.py
-   shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
-   python3 -m py_compile scripts/*.py
-   ```
-5. **桌面前端（涉及 `apps/desktop/web/` 变更时）**：
-   ```bash
-   cd apps/desktop/web && npx tsc --noEmit && npm test
-   ```
-
----
-
-## 5. CI 流水线映射
-
-- [ci.yml](../.github/workflows/ci.yml)：PR 与主分支门禁，运行三端编译/测试、`gfl-agent` musl Clippy、代码卫生门禁、L0 `generated`、L1 目标容器测试、QEMU Secure Boot 启动测试与 Windows PE 导入门禁（`main` 分支加测 Release MSVC）。
-- [build-togo-images.yml](../.github/workflows/build-togo-images.yml)：构建 To-Go 镜像时在 [build-togo-image.sh](../scripts/build-togo-image.sh) 压缩前执行强制 L0 检查；定时与发版流程强制执行 L2 `togo-gate`，并在隔离的发布作业中执行 Minisign 签名与 SLSA 证明。
-- [nightly-real-kvm.yml](../.github/workflows/nightly-real-kvm.yml)：定时深度集成回归，覆盖 QEMU OVMF Microsoft Secure Boot 双分区启动与真实 L1 `--offline-flatpak` 断网 Flatpak 侧载闭环。
-- [upstream-drift-radar.yml](../.github/workflows/upstream-drift-radar.yml)：周期性检查上游 ISO 校验和、签名的 To-Go 清单、Ventoy 版本、OCI 镜像（含 `bazzite-nvidia`）、全组合 Flathub OSTree Static Delta、`--deep-desktop` ABI 与 `--offline-flatpak` 漂移。
+- [ci.yml](../.github/workflows/ci.yml)：覆盖静态 musl `gfl-agent` 构建、Linux/Windows/macOS 三端零警告 Clippy 与全量单测、`1,000/600 LOC` 零豁免代码卫生门禁、L0 `generated`、L1 `ubuntu:26.04` 容器 E2E、QEMU OVMF Microsoft Secure Boot 启动测试、前端 Chromium Playwright + axe-core WCAG 2.1 AA 审计与 Windows MSVC PE 静态导入表门禁（含 `gfl-helper.exe`）。
+- [nightly-real-kvm.yml](../.github/workflows/nightly-real-kvm.yml) 与 [upstream-drift-radar.yml](../.github/workflows/upstream-drift-radar.yml)：定时深度集成回归与 Ubuntu 26.04 LTS / Flathub 上游漂移巡检。
