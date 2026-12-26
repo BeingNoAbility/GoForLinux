@@ -467,7 +467,13 @@ mod tests {
 
         let c = bundled_catalog();
         assert!(c.distros.len() >= 4);
-        assert_eq!(c.generated_at, "2026-12-14T09:00:00Z");
+        assert!(
+            c.generated_at.len() >= 20
+                && c.generated_at.contains('T')
+                && c.generated_at.ends_with('Z'),
+            "catalog generated_at `{}` must be an RFC 3339 UTC timestamp",
+            c.generated_at
+        );
 
         let verified = verify_and_parse_any(
             BUNDLED_CATALOG_JSON.as_bytes(),

@@ -48,7 +48,10 @@ pub fn default_log_dir() -> PathBuf {
                 .join("Logs")
                 .join("GoForLinux");
         }
-        std::env::temp_dir().join("GoForLinux").join("logs")
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir()
+            .join(format!("goforlinux-{uid}"))
+            .join("logs")
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
@@ -62,7 +65,10 @@ pub fn default_log_dir() -> PathBuf {
                 .join("goforlinux")
                 .join("logs");
         }
-        std::env::temp_dir().join("goforlinux").join("logs")
+        let uid = unsafe { libc::geteuid() };
+        std::env::temp_dir()
+            .join(format!("goforlinux-{uid}"))
+            .join("logs")
     }
 }
 
@@ -86,7 +92,37 @@ pub fn redact_secrets(input: &str) -> String {
     let step1 = redact_url_credentials(input);
     let step2 = redact_crypt_hashes(&step1);
     let step3 = redact_bearer_tokens(&step2);
-    redact_kv_secrets(&step3)
+    let step4 = redact_xml_secret_tags(&step3);
+    redact_kv_secrets(&step4)
+}
+
+fn redact_xml_secret_tags(s: &str) -> String {
+    let mut current = s.to_string();
+    for tag in ["keyMaterial", "password", "passphrase", "sharedKey"] {
+        let open_lc = format!("<{}>", tag.to_ascii_lowercase());
+        let close_lc = format!("</{}>", tag.to_ascii_lowercase());
+        let mut out = String::with_capacity(current.len());
+        let lower = current.to_ascii_lowercase();
+        let mut cursor = 0usize;
+        while let Some(rel) = lower[cursor..].find(&open_lc) {
+            let open_start = cursor + rel;
+            let val_start = open_start + open_lc.len();
+            out.push_str(&current[cursor..val_start]);
+            if let Some(end_rel) = lower[val_start..].find(&close_lc) {
+                let close_start = val_start + end_rel;
+                out.push_str("[REDACTED]");
+                out.push_str(&current[close_start..close_start + close_lc.len()]);
+                cursor = close_start + close_lc.len();
+            } else {
+                out.push_str("[REDACTED]");
+                cursor = current.len();
+                break;
+            }
+        }
+        out.push_str(&current[cursor..]);
+        current = out;
+    }
+    current
 }
 
 fn redact_url_credentials(s: &str) -> String {
@@ -96,21 +132,26 @@ fn redact_url_credentials(s: &str) -> String {
         let scheme_end = pos + 3;
         out.push_str(&rest[..scheme_end]);
         let after = &rest[scheme_end..];
-        // Find end of authority component (whitespace, quotes, `/`, `?`, `#`, `,`, `)`, `]`, `}`)
-        let auth_end = after
-            .find(|c: char| {
-                c.is_whitespace()
-                    || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ')' | ']' | '}')
-            })
+        // Scan up to the end of the URL token (whitespace, quotes, angle brackets, or query/fragment)
+        // so passwords containing `/`, `]`, or `)` are still caught before the `@host` delimiter.
+        let tok_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '?' | '#'))
             .unwrap_or(after.len());
-        let authority = &after[..auth_end];
-        if let Some(at) = authority.rfind('@') {
+        let candidate = &after[..tok_end];
+        if let Some(at) = candidate.rfind('@') {
             out.push_str("***:***@");
-            out.push_str(&authority[at + 1..]);
+            out.push_str(&candidate[at + 1..]);
+            rest = &after[tok_end..];
         } else {
-            out.push_str(authority);
+            let auth_end = after
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '/' | '?' | '#' | '"' | '\'' | ',' | ')' | ']' | '}')
+                })
+                .unwrap_or(after.len());
+            out.push_str(&after[..auth_end]);
+            rest = &after[auth_end..];
         }
-        rest = &after[auth_end..];
     }
     out.push_str(rest);
     out
@@ -226,6 +267,11 @@ fn redact_kv_secrets(s: &str) -> String {
                     j += 1;
                 }
                 if j < bytes.len() {
+                    // Handle Rust Debug `Some("multi word secret")` / `Some('...')` wrappers so
+                    // multi-word values inside `Some(...)` are completely scrubbed.
+                    if s[j..].starts_with("Some(\"") || s[j..].starts_with("Some('") {
+                        j += 5;
+                    }
                     if bytes[j] == b'"' || bytes[j] == b'\'' {
                         let quote = bytes[j];
                         let mut k = j + 1;
@@ -360,11 +406,38 @@ struct RollingState {
 const MAX_PENDING_LINE_BYTES: usize = 64 * 1024;
 
 impl RollingState {
+    fn open_private_log_file(path: &Path, append: bool) -> io::Result<File> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        if append {
+            opts.append(true);
+        } else {
+            opts.truncate(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+        Ok(file)
+    }
+
     fn open(path: PathBuf, max_bytes: u64, max_backups: usize) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
-        let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let file = Self::open_private_log_file(&path, true)?;
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             path,
@@ -397,11 +470,7 @@ impl RollingState {
         } else {
             let _ = fs::remove_file(&self.path);
         }
-        let fresh = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)?;
+        let fresh = Self::open_private_log_file(&self.path, false)?;
         self.file = Some(fresh);
         self.written = 0;
         Ok(())
@@ -789,5 +858,35 @@ mod tests {
             "split secret leaked across concurrent writes: {body}"
         );
         assert_eq!(body.lines().count(), 8 * 25);
+    }
+
+    #[test]
+    fn redacts_multiword_some_xml_keymaterial_and_slash_url_credentials() {
+        let sample = concat!(
+            "WifiConfig { psk: Some(\"my multi word wifi secret\"), ssid: \"Home\" } ",
+            "<sharedKey><keyMaterial>XmlSecretPass 2026!</keyMaterial></sharedKey> ",
+            "proxy=http://alice:p/a]s)s@proxy.corp.example:8080/api"
+        );
+        let out = redact_secrets(sample);
+        assert!(
+            !out.contains("multi word"),
+            "leaked Some(...) secret: {out}"
+        );
+        assert!(
+            !out.contains("wifi secret"),
+            "leaked Some(...) secret: {out}"
+        );
+        assert!(
+            !out.contains("XmlSecretPass"),
+            "leaked XML keyMaterial secret: {out}"
+        );
+        assert!(
+            !out.contains("p/a]s)s"),
+            "leaked URL password with /]): {out}"
+        );
+        assert!(
+            out.contains("***:***@proxy.corp.example:8080/api"),
+            "URL host/path should stay intact: {out}"
+        );
     }
 }

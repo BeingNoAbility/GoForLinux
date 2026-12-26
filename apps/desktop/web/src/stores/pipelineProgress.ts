@@ -59,6 +59,35 @@ export function computeOfflinePackageRatio(
 }
 
 /**
+ * Compute monotonic stage index (`0..5`) for a `PipelineEvent`, recognizing post-write
+ * verification (`verifying_checksum` emitted after `writing_files`) as final verification stage `5`.
+ */
+export function computeRawEventStageIdx(
+  ev: PipelineEvent,
+  prevStageIdx = 0,
+): number {
+  switch (ev.phase) {
+    case "generating_payload":
+      return 0;
+    case "resolving_checksum":
+    case "downloading_iso":
+    case "downloading_offline_packages":
+    case "mirror_switched":
+      return 1;
+    case "verifying_checksum":
+      return prevStageIdx >= 4 ? 5 : 2;
+    case "checksum_verified":
+      return 2;
+    case "formatting_usb":
+      return 3;
+    case "writing_files":
+      return 4;
+    case "completed":
+      return 5;
+  }
+}
+
+/**
  * Compute raw progress percentage for a single `PipelineEvent`.
  */
 export function computeRawEventProgress(ev: PipelineEvent): number {

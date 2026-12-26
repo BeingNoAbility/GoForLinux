@@ -40,17 +40,20 @@ cargo build --locked --release -p gfl-cli
 # L0：验证生成产物、Ventoy 归档与种子 ISO
 python3 scripts/verify-upstream-contracts.py generated
 
-# L0：验证本地缓存的官方 ISO（默认读取 ~/.cache/goforlinux-e2e/iso）
-python3 scripts/verify-upstream-contracts.py iso
+# L0：验证本地缓存的官方 ISO（显式传入缓存目录）
+python3 scripts/verify-upstream-contracts.py iso --cache-dir ~/.cache/goforlinux-e2e/iso
 
 # L0：离线审计单个 To-Go 镜像（.raw 或 .raw.zst）
 python3 scripts/verify-upstream-contracts.py togo --image <path> --distro <distro-id>
 
-# L0：在线检查上游 OCI 镜像契约
+# L0：在线检查上游 OCI 镜像契约（覆盖 bazzite & bazzite-nvidia-open）
 python3 scripts/verify-upstream-contracts.py oci
 
-# L0：在线验证已签名目录、镜像池、直链安装包及全组合 Flathub OSTree Static-Delta 解析
-cargo run -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig --live
+# L0：在线验证已签名目录、镜像池、全部发行版 checksum_url、签名 To-Go 清单、直链安装包及全组合 Flathub OSTree Static-Delta 解析
+cargo run --locked -p gfl-cli -- verify-catalog --catalog catalog/catalog.v1.json --sig catalog/catalog.v1.json.minisig --live
+
+# Windows 11 实机：原生 MSVC Release PE 导入表（标准+延迟加载）+ Manifest + 4 路 Clippy + 全量测试 + 可选 Hyper-V Gen 2 Linux 双端验证
+.\scripts\verify-windows-hyperv.ps1 -RunLiveCatalog -RunLinuxHyperV
 
 # L1：在目标版本容器内断网测试 gfl-agent（附加 --deep-desktop 检查桌面库 ABI，--offline-flatpak 实测真实离线 Flatpak 闭环）
 ./tests/e2e-docker/run-agent-tests.sh --deep-desktop --offline-flatpak
@@ -87,11 +90,12 @@ python3 scripts/verify-fast-kvm.py togo-gate --image <path> --distro <distro-id>
    cargo clippy --locked --target x86_64-pc-windows-gnu -p gfl-cli -- -D warnings
    cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
    ```
-4. **L0 产物门禁与脚本静态检查**：
+4. **L0 产物门禁、代码卫生与脚本静态检查**：
    ```bash
    python3 scripts/verify-upstream-contracts.py generated
-   shellcheck scripts/build-togo-image.sh tests/e2e-docker/run-agent-tests.sh
-   python3 -m py_compile scripts/verify-upstream-contracts.py scripts/verify-fast-kvm.py scripts/verify-full-matrix-kvm.py
+   python3 scripts/check-code-hygiene.py
+   shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+   python3 -m py_compile scripts/*.py
    ```
 5. **桌面前端（涉及 `apps/desktop/web/` 变更时）**：
    ```bash
@@ -102,7 +106,7 @@ python3 scripts/verify-fast-kvm.py togo-gate --image <path> --distro <distro-id>
 
 ## 5. CI 流水线映射
 
-- [ci.yml](../.github/workflows/ci.yml)：PR 与主分支门禁，运行三端编译/测试、L0 `generated`、L1 目标容器测试与 QEMU Secure Boot 启动测试。
-- [build-togo-images.yml](../.github/workflows/build-togo-images.yml)：构建 To-Go 镜像时在 [build-togo-image.sh](../scripts/build-togo-image.sh) 压缩前执行强制 L0 检查，并在发布前执行 L2 `togo-gate`。
-- [nightly-real-kvm.yml](../.github/workflows/nightly-real-kvm.yml)：定时真实 KVM 回归，包含 `direct-initrd` 与完整安装审计。
-- [upstream-drift-radar.yml](../.github/workflows/upstream-drift-radar.yml)：周期性检查上游 ISO、Ventoy、OCI 镜像、全组合 Flathub OSTree Static Delta 与桌面 ABI 漂移。
+- [ci.yml](../.github/workflows/ci.yml)：PR 与主分支门禁，运行三端编译/测试、`gfl-agent` musl Clippy、代码卫生门禁、L0 `generated`、L1 目标容器测试、QEMU Secure Boot 启动测试与 Windows PE 导入门禁（`main` 分支加测 Release MSVC）。
+- [build-togo-images.yml](../.github/workflows/build-togo-images.yml)：构建 To-Go 镜像时在 [build-togo-image.sh](../scripts/build-togo-image.sh) 压缩前执行强制 L0 检查；定时与发版流程强制执行 L2 `togo-gate`，并在隔离的发布作业中执行 Minisign 签名与 SLSA 证明。
+- [nightly-real-kvm.yml](../.github/workflows/nightly-real-kvm.yml)：定时深度集成回归，覆盖 QEMU OVMF Microsoft Secure Boot 双分区启动与真实 L1 `--offline-flatpak` 断网 Flatpak 侧载闭环。
+- [upstream-drift-radar.yml](../.github/workflows/upstream-drift-radar.yml)：周期性检查上游 ISO 校验和、签名的 To-Go 清单、Ventoy 版本、OCI 镜像（含 `bazzite-nvidia`）、全组合 Flathub OSTree Static Delta、`--deep-desktop` ABI 与 `--offline-flatpak` 漂移。

@@ -202,6 +202,7 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
     ks.push_str("%end\n\n");
 
     ks.push_str("%post --log=/var/log/goforlinux-ks-post.log\n");
+    ks.push_str("umask 077\n");
     ks.push_str(&format!("mkdir -p {LIB_DIR} /var/lib/goforlinux\n"));
     for f in ctx.installed_config_files() {
         ks.push_str(&format!("mkdir -p {}\n", f.dir()));
@@ -209,7 +210,6 @@ pub fn render_kickstart(ctx: &ProvisionContext, wipe: bool) -> String {
             ks.push_str(&format!("chmod 0755 {}\n", f.dir()));
         }
     }
-    ks.push_str("umask 077\n");
     for f in ctx.installed_config_files() {
         ks.push_str(&format!("base64 -d > {} <<'GFL_B64_EOF'\n", f.path));
         ks.push_str(&encode_b64_wrapped(&f.contents));
@@ -429,7 +429,10 @@ pub fn build_anaconda_updates_img(kickstart: &str) -> Vec<u8> {
 }
 
 fn push_tar_ustar_entry(out: &mut Vec<u8>, path: &str, mode: u32, typeflag: u8, data: &[u8]) {
-    debug_assert!(path.len() <= 99, "tar entry path fits in 100-byte name");
+    assert!(
+        path.len() <= 99,
+        "tar entry path `{path}` exceeds 99-byte ustar name field"
+    );
     let mut hdr = [0u8; 512];
     hdr[..path.len()].copy_from_slice(path.as_bytes());
     hdr[100..107].copy_from_slice(format!("{mode:07o}").as_bytes());

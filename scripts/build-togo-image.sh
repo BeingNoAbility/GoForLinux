@@ -69,45 +69,42 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ASSETS_DIR="$REPO_ROOT/crates/gfl-adapter/assets"
+CATALOG_JSON="$REPO_ROOT/catalog/catalog.v1.json"
 if [ -z "$AGENT_BIN" ]; then
     AGENT_BIN="$REPO_ROOT/target/x86_64-unknown-linux-musl/release-agent/gfl-agent"
 fi
-if [ ! -x "$AGENT_BIN" ]; then
-    if command -v cargo >/dev/null 2>&1; then
-        echo "[gfl-togo] Building static musl gfl-agent binary..."
-        (cd "$REPO_ROOT" && cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl)
-    fi
-fi
-if [ ! -s "$AGENT_BIN" ]; then
-    echo "error: static gfl-agent binary not found at '$AGENT_BIN' (pass --agent-bin or build with: cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl)" >&2
+if [ ! -x "$AGENT_BIN" ] || [ ! -s "$AGENT_BIN" ]; then
+    echo "error: static gfl-agent binary not found at '$AGENT_BIN'." >&2
+    echo "Build it first as an unprivileged user (never run cargo as root):" >&2
+    echo "  cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl" >&2
     exit 1
 fi
 
 mkdir -p "$OUT_DIR"
 OUT_DIR_ABS="$(cd "$OUT_DIR" && pwd)"
 
+# Single source of truth (Article IV): derive OUT_NAME and FAMILY dynamically from catalog/catalog.v1.json.
+META_LINE="$(python3 - "$CATALOG_JSON" "$DISTRO_ID" <<'PY'
+import json, sys
+cat = json.load(open(sys.argv[1], encoding="utf-8"))
+did = sys.argv[2]
+d = next((x for x in cat.get("distros", []) if x.get("id") == did), None)
+if not d or not d.get("togo"):
+    sys.exit(f"unsupported --distro '{did}' (not found with togo spec in catalog)")
+zst = d["togo"]["filename"]
+raw = zst[:-4] if zst.endswith(".zst") else zst
+fam = "fedora-atomic" if d.get("adapter") == "fedora-atomic-v1" else d.get("family", "")
+print(f"{raw}\t{fam}")
+PY
+)"
+IFS=$'\t' read -r OUT_NAME FAMILY <<< "$META_LINE"
+OCI_REF=""
 case "$DISTRO_ID" in
-    ubuntu-26.04-lts-desktop)
-        OUT_NAME="gfl-togo-ubuntu-26.04-amd64.raw"
-        FAMILY="ubuntu"
-        ;;
-    fedora-kde-45)
-        OUT_NAME="gfl-togo-fedora-kde-45-x86_64.raw"
-        FAMILY="fedora"
-        ;;
     bazzite-kde)
-        OUT_NAME="gfl-togo-bazzite-kde-45-x86_64.raw"
-        FAMILY="fedora-atomic"
         OCI_REF="ghcr.io/ublue-os/bazzite:stable"
         ;;
     bazzite-nvidia)
-        OUT_NAME="gfl-togo-bazzite-nvidia-45-x86_64.raw"
-        FAMILY="fedora-atomic"
         OCI_REF="ghcr.io/ublue-os/bazzite-nvidia-open:stable"
-        ;;
-    *)
-        echo "error: unsupported --distro '$DISTRO_ID'" >&2
-        exit 2
         ;;
 esac
 

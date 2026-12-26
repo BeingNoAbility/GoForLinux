@@ -1,10 +1,14 @@
 use std::path::PathBuf;
 
 use gfl_adapter::generate_togo_seed_files;
-use gfl_engine::default_cache_root;
-use gfl_engine::download::{CatalogDownloadRequest, download_togo_image};
+use gfl_catalog::TRUSTED_CHECKSUM_PUBKEYS;
+use gfl_download::resolve_expected_sha256_verified_with_mirror;
+use gfl_engine::download::{
+    CatalogDownloadRequest, download_togo_image, should_require_checksum_signature,
+    togo_as_iso_spec,
+};
 use gfl_engine::usb::{ToGoFlashSpec, build_virtual_togo_image, flash_togo_direct};
-use gfl_mirror::build_client;
+use gfl_engine::{build_http_client_for_proxy, default_cache_root};
 use gfl_platform::native_disk_service;
 use gfl_schema::RemoteCatalog;
 use gfl_usb::TOGO_ROOT_LABEL;
@@ -32,6 +36,7 @@ pub struct FlashTogoCliArgs<'a> {
     pub expected_serial: Option<String>,
     pub bundle_packages: bool,
     pub offline_cache_dir: Option<PathBuf>,
+    pub skip_checksum: bool,
     pub skip_speed_gate: bool,
     pub use_mirrors: bool,
     pub github_mirror: Option<&'a str>,
@@ -100,6 +105,7 @@ pub async fn cmd_flash_togo(
         expected_serial,
         bundle_packages,
         offline_cache_dir,
+        skip_checksum,
         skip_speed_gate,
         use_mirrors,
         github_mirror,
@@ -122,6 +128,7 @@ pub async fn cmd_flash_togo(
                 .join("; "),
         ));
     }
+    let client = build_http_client_for_proxy(&intent.network.proxy)?;
     let spec = cat.distro(&intent.target.distro_id)?.clone();
     let effective_gm = github_mirror.or(intent.network.github_mirror.as_deref());
 
@@ -133,7 +140,29 @@ pub async fn cmd_flash_togo(
                     local_p.display()
                 )));
             }
-            (local_p, None)
+            let expected = if !skip_checksum
+                && let Some(tg) = spec.togo.as_ref()
+                && local_p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".zst") || n.contains(".raw.zst.part"))
+            {
+                let iso_spec = togo_as_iso_spec(tg);
+                let require_sig = should_require_checksum_signature(&iso_spec);
+                Some(
+                    resolve_expected_sha256_verified_with_mirror(
+                        &client,
+                        &iso_spec,
+                        TRUSTED_CHECKSUM_PUBKEYS,
+                        require_sig,
+                        effective_gm,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            (local_p, expected)
         }
         None => {
             let tg = spec.togo.as_ref().ok_or_else(|| {
@@ -143,7 +172,6 @@ pub async fn cmd_flash_togo(
                 ))
             })?;
             let cache_dest = default_cache_root().join("isos").join(&tg.filename);
-            let client = build_client();
             let (dl_path, sha) = download_togo_image(
                 &client,
                 &CatalogDownloadRequest {

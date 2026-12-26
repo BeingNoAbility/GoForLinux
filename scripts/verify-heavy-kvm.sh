@@ -15,7 +15,7 @@
 #   6. Verifies via serial log + post-boot read-only forensic inspection:
 #      - UEFI Microsoft Secure Boot enabled in Linux kernel boot log
 #      - `gfl-togo-early.service` succeeded (`togo-seeded.done` present)
-#      - `GFLROOT` Btrfs filesystem expanded from ~14 GiB to >35 GiB
+#      - `GFLROOT` Btrfs filesystem expanded from ~22 GiB to >35 GiB
 #      - User `gfltest` created in `sudo` (Ubuntu) or `wheel` (Fedora/Bazzite) with SHA-512 hash
 #      - `plan-secrets.json` is `0600` with ephemeral `password_sha512` stripped
 #      - `GFLSEED` partition wiped clean (zeroed / no FAT secret payload remaining)
@@ -107,28 +107,19 @@ if [[ -z "$OVMF_CODE" || -z "$OVMF_VARS" ]]; then
     exit 1
 fi
 
-case "$DISTRO" in
-    ubuntu-26.04-lts-desktop)
-        ZST_NAME="gfl-togo-ubuntu-26.04-amd64.raw.zst"
-        ADMIN_GROUP="sudo"
-        ;;
-    fedora-kde-45)
-        ZST_NAME="gfl-togo-fedora-kde-45-x86_64.raw.zst"
-        ADMIN_GROUP="wheel"
-        ;;
-    bazzite-kde)
-        ZST_NAME="gfl-togo-bazzite-kde-45-x86_64.raw.zst"
-        ADMIN_GROUP="wheel"
-        ;;
-    bazzite-nvidia)
-        ZST_NAME="gfl-togo-bazzite-nvidia-45-x86_64.raw.zst"
-        ADMIN_GROUP="wheel"
-        ;;
-    *)
-        echo "ERROR: unsupported distro '$DISTRO'" >&2
-        exit 2
-        ;;
-esac
+CATALOG_JSON="${REPO_ROOT}/catalog/catalog.v1.json"
+META_LINE="$(python3 - "$CATALOG_JSON" "$DISTRO" <<'PY'
+import json, sys
+cat = json.load(open(sys.argv[1], encoding="utf-8"))
+did = sys.argv[2]
+d = next((x for x in cat.get("distros", []) if x.get("id") == did), None)
+if not d or not d.get("togo"):
+    sys.exit(f"ERROR: unsupported distro '{did}' (not found with togo spec in catalog)")
+admin_group = "sudo" if d.get("family") == "ubuntu" else "wheel"
+print(f"{d['togo']['filename']}\t{admin_group}")
+PY
+)"
+IFS=$'\t' read -r ZST_NAME ADMIN_GROUP <<< "$META_LINE"
 
 mkdir -p "$CACHE_DIR"
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gfl-heavy-kvm-XXXXXX")"

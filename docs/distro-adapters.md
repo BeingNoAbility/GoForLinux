@@ -75,23 +75,23 @@ Subiquity 会将 `user-data` 原文及每一条 `late-commands` 完整写入目�
   - `updates/etc/systemd/system-preset/00-gfl-live-boot.preset`（`enable gfl-live-boot.service`，确保空 `machine-id` 下 `preset-all` 保留启用态）
 - `Try Live` 菜单项不附加额外 initrd；未修改官方 ISO 的虚拟机种子盘模式（`vm_seed`）继续使用标准 `updates.img` 经 1 行 `livesys-session-late-extra` 转发至 `gfl-agent live-boot`；Ventoy 注入归档使用 `var/lib/dracut/hooks/pre-pivot/99-gfl-ventoy-live.sh` 并同步写入 `00-gfl-live-boot.preset`。
 - Kickstart 保持薄声明式：%pre 调用 1 行 `gfl-agent ks-pre --mode live [--wipe]` 生成 `/tmp/gfl-upstream-defaults.ks` 与 `/tmp/gfl-storage.ks`，%post `--nochroot` 调用 1 行 `gfl-agent cache-mount --copy-agent` / `cache-umount`。
-- **Chroot 感知的 NVIDIA + Secure Boot 三态决策与诚实桌面提醒（`gfl_secure_boot_state`）**：
-  - 优先直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `disabled`、`enabled` 或 `unknown`。
-  - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
-    - `disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
-    - `enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
-- `gfl_gaming` 在安装 `steam-devices` 手柄规则包前强制先确保 `gfl_rpmfusion` 就绪；代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`；`ProxyPolicy::DirectOnly` 下自动前置 `--setopt=proxy= --setopt=*.proxy=` 并剥离环境变量以覆盖本地配置）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 与 KWin VRR（可变刷新率）配置均幂等落盘。
+- **Chroot 感知的 NVIDIA + Secure Boot 三态决策与诚实桌面提醒（`gfl-agent::apply::hardware`）**：
+  - `detect_secure_boot` 直接读取内核 `/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c` 第 5 字节，精确返回 `Disabled`、`Enabled` 或 `Unknown`。
+  - 在 Anaconda `%post` chroot 内 `efivars` 未挂载时返回 `Unknown`，延后至首次启动真实内核下的 `gfl-firstboot.service` 复检：
+    - `Disabled` 时通过 RPM Fusion 安装 `akmod-nvidia xorg-x11-drv-nvidia-cuda` 并主动触发 `akmods --force` 立即为当前运行内核构建模块；
+    - `Enabled` 时跳过未签名内核模块安装，写入 `/var/lib/goforlinux/nvidia-mok-pending` 状态标记并生成桌面向导 `Setup NVIDIA Driver (Secure Boot Guide)`（Ubuntu/Fedora 按 `meta.family` 分发）；首次登录图形桌面时由 `desktop-check` 提示用户通过 MOK 签名向导启用 NVIDIA 独显。
+- `setup_gaming` 在安装 `steam-devices` 手柄规则包前强制先确保 `setup_rpmfusion` 就绪；代理凭据隔离（`/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf` `0600`；`ProxyPolicy::DirectOnly` 下自动前置 `--setopt=proxy= --setopt=*.proxy=`、清理陈旧代理配置并剥离环境变量以覆盖本地配置）、SDDM + `plasmalogin` 双兼容自动登录、Wayland 原生 `fcitx5` 与 KWin VRR（可变刷新率）配置均幂等落盘。
 
 ## 4. 非阻塞首次开机收尾、游戏沙箱连通与预装辅助工具
 
 1. **后台异步运行与休眠防中断**：
    - `gfl-firstboot.service` 仅声明 `After=NetworkManager.service network-online.target ...`，**严禁声明 `Before=display-manager.service`**，确保用户首次开机秒进图形登录界面与桌面，后台异步完成 Flatpak 下载与收尾。
-   - `gfl-agent apply --stage firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:idle` 保护安装过程不被笔记本合盖休眠打断；硬超时 `TimeoutStartSec=1200` + `ExecStopPost` 收尾确保永不死循环，超时未完成项自动生成 `Finish GoForLinux Setup` 一键补装快捷方式。
+   - `gfl-agent apply --stage firstboot` 自动通过 `systemd-inhibit --what=sleep:handle-lid-switch:idle` 保护安装过程不被笔记本合盖休眠打断；硬超时 `TimeoutStartSec=900` + `ExecStopPost` 收尾确保永不死循环，超时未完成项自动生成 `Finish GoForLinux Setup` 一键补装快捷方式。
 2. **本地化桌面目录自动同步**：
    - 安装期与 root 首次开机时尚未运行 `xdg-user-dirs-update`，中文等语言用户首次登录图形会话后才会生成 `~/桌面`。`/etc/xdg/autostart/goforlinux-desktop-check.desktop` 在用户登录后运行 `gfl-agent apply --stage desktop-check`，自动解析 `xdg-user-dir DESKTOP` 并将 `~/Desktop/goforlinux-*.desktop` 待办向导无缝迁移至真实本地化桌面目录（如 `~/桌面`），在 KDE / GNOME 下自动标记可执行与 `metadata::trusted`。
 3. **游戏栈多分支自适应与 `gamemode` 后置加组**：
-   - **动态 Flatpak MangoHud 分支匹配**：`gfl_flatpak_stage` 安装完游戏应用后，动态查询已安装的 `org.freedesktop.Platform` 运行时分支（如 `24.08`、`25.08` 等，默认兜底 `24.08`），按实际分支逐一安装 `org.freedesktop.Platform.VulkanLayer.MangoHud//<branch>`，并为 Flatpak Steam / Heroic / Lutris 注入 `--filesystem=xdg-config/MangoHud:ro`，为 ProtonUp-Qt（`net.davidotek.pupgui2`）打通 Steam（原生 + Flatpak）、Heroic 与 Lutris 的 `compatibilitytools.d` 沙箱目录权限。
-   - **`gamemode` 组时序保障**：在 `gfl_native_stage` 安装完 `gamemode` 软件包后再次无锁执行 `gfl_sync_gamemode_group`，确保安装前尚不存在 `gamemode` 系统组时也能把目标用户可靠加入 `gamemode` 组。
+   - **动态 Flatpak MangoHud 分支匹配**：`flatpak_online_stage` 安装完游戏应用后，动态查询已安装的 `org.freedesktop.Platform` 运行时分支（如 `24.08`、`25.08` 等，默认兜底 `24.08`），按实际分支逐一安装 `org.freedesktop.Platform.VulkanLayer.MangoHud//<branch>`，并为 Flatpak Steam / Heroic / Lutris 注入 `--filesystem=xdg-config/MangoHud:ro`，为 ProtonUp-Qt（`net.davidotek.pupgui2`）打通 Steam（原生 + Flatpak）、Heroic 与 Lutris 的 `compatibilitytools.d` 沙箱目录权限。
+   - **`gamemode` 组时序保障**：在 `native_stage` 安装完 `gamemode` 软件包后再次无锁执行 `sync_gamemode_group`，确保安装前尚不存在 `gamemode` 系统组时也能把目标用户可靠加入 `gamemode` 组。
 4. **预装系统自检与双系统游戏库助手**：
    - **`/usr/share/goforlinux/setup-receipt.html`（离线装机成绩单与同款 `#r=` 二维码）**：构建期离线生成内嵌 ISO/IEC 18004 SVG 二维码的装机配置摘要页与应用菜单快捷方式（`goforlinux-receipt.desktop`），扫码即可在在线配方工坊打开同款软件与驱动配置。
    - **`/usr/local/bin/gfl-doctor`**：支持终端可读输出与 `--json` 自动化验收输出（涵盖 `firstboot_done`、`nvidia_mok_pending`、`gamemode_group_member`、`dev_toolchain`、`container_runtime`、`container_ready`、`ssh_server_enabled`、`receipt_present` 与 `recipe_share_url`）。

@@ -254,10 +254,11 @@ fn detect_unix_efi_and_secure_boot() -> (FirmwareMode, Option<bool>) {
 
         let efivars = efi_dir.join("efivars");
         let mut secure_boot = None;
+        const EFI_SECURE_BOOT_VAR: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
         if let Ok(entries) = std::fs::read_dir(efivars) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                if name.to_string_lossy().starts_with("SecureBoot-")
+                if name.to_string_lossy() == EFI_SECURE_BOOT_VAR
                     && let Ok(bytes) = std::fs::read(entry.path())
                     && bytes.len() >= 5
                 {
@@ -579,7 +580,7 @@ pub(crate) fn detect_linux_dmi_oem_hotkey_at(dmi_dir: &Path) -> (Option<String>,
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn sysfs_device_is_usb_bus(disk_dir: &Path) -> bool {
+fn sysfs_device_is_external_bus(disk_dir: &Path) -> bool {
     let dev_link = disk_dir.join("device");
     let resolved = std::fs::canonicalize(&dev_link).or_else(|_| {
         let target = std::fs::read_link(&dev_link)?;
@@ -592,14 +593,29 @@ fn sysfs_device_is_usb_bus(disk_dir: &Path) -> bool {
     let Ok(path) = resolved else {
         return false;
     };
-    path.components().any(|c| {
+    // Exclude USB buses as well as external Thunderbolt / USB4 PCIe enclosures (`untrusted=1`).
+    if path.components().any(|c| {
         let s = c.as_os_str().to_string_lossy();
-        s.starts_with("usb") && s.len() >= 4 && s.as_bytes().get(3).is_some_and(u8::is_ascii_digit)
-    })
+        (s.starts_with("usb")
+            && s.len() >= 4
+            && s.as_bytes().get(3).is_some_and(u8::is_ascii_digit))
+            || s.contains("thunderbolt")
+    }) {
+        return true;
+    }
+    let mut cur = path.as_path();
+    for _ in 0..8 {
+        if read_trimmed(&cur.join("untrusted")).as_deref() == Some("1") {
+            return true;
+        }
+        let Some(p) = cur.parent() else { break };
+        cur = p;
+    }
+    false
 }
 
-/// Scan non-USB internal whole disks under `sys_root.join("block")` (`/sys/block/*`) and compute
-/// the largest contiguous unallocated byte gap across all internal drives.
+/// Scan non-USB/non-Thunderbolt internal whole disks under `sys_root.join("block")` (`/sys/block/*`)
+/// and compute the largest contiguous unallocated byte gap across all internal drives.
 #[cfg(any(not(target_os = "macos"), test))]
 pub(crate) fn scan_linux_max_internal_unallocated_at(sys_root: &Path) -> Option<u64> {
     const ONE_MIB: u64 = 1024 * 1024;
@@ -628,7 +644,7 @@ pub(crate) fn scan_linux_max_internal_unallocated_at(sys_root: &Path) -> Option<
         {
             continue;
         }
-        if sysfs_device_is_usb_bus(&disk_dir) {
+        if sysfs_device_is_external_bus(&disk_dir) {
             continue;
         }
 

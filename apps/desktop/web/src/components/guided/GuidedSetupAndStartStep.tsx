@@ -101,6 +101,7 @@ export function GuidedSetupAndStartStep() {
     isBusy,
     pipelineEvents,
     maxProgressPct,
+    maxStageIdx,
     buildError,
     buildResult,
     clearBuildFeedback,
@@ -179,6 +180,7 @@ export function GuidedSetupAndStartStep() {
           buildError={buildError}
           pipelineEvents={pipelineEvents}
           maxProgressPct={maxProgressPct}
+          maxStageIdx={maxStageIdx}
           distroName={distroName}
           goalLabel={goalLabel}
           isToGo={flash.isToGo}

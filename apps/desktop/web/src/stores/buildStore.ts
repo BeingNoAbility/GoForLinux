@@ -6,7 +6,7 @@ import type {
   PipelineEvent,
   RestoredUsb,
 } from "../types/gfl";
-import { computeRawEventProgress } from "./pipelineProgress";
+import { computeRawEventProgress, computeRawEventStageIdx } from "./pipelineProgress";
 
 export interface BuildState {
   building: boolean;
@@ -14,6 +14,7 @@ export interface BuildState {
   restoringUsb: boolean;
   pipelineEvents: PipelineEvent[];
   maxProgressPct: number;
+  maxStageIdx: number;
   buildError: string | null;
   buildResult: BuildResult | null;
   restoreUsbError: string | null;
@@ -44,6 +45,7 @@ export const useBuildStore = create<BuildState>((set, get) => ({
   restoringUsb: false,
   pipelineEvents: [],
   maxProgressPct: 0,
+  maxStageIdx: 0,
   buildError: null,
   buildResult: null,
   restoreUsbError: null,
@@ -55,18 +57,31 @@ export const useBuildStore = create<BuildState>((set, get) => ({
       buildError: null,
       pipelineEvents: [],
       maxProgressPct: 0,
+      maxStageIdx: 0,
     }),
 
-  clearPipelineEvents: () => set({ pipelineEvents: [], maxProgressPct: 0 }),
+  clearPipelineEvents: () =>
+    set({ pipelineEvents: [], maxProgressPct: 0, maxStageIdx: 0 }),
 
   clearRestoreUsbStatus: () =>
     set({ restoreUsbError: null, restoreUsbResult: null }),
 
   pushPipelineEvent: (ev) =>
-    set((prev) => ({
-      pipelineEvents: [...prev.pipelineEvents.slice(-29), ev],
-      maxProgressPct: Math.max(prev.maxProgressPct, computeRawEventProgress(ev)),
-    })),
+    set((prev) => {
+      const nextStage = computeRawEventStageIdx(ev, prev.maxStageIdx);
+      const rawPct = computeRawEventProgress(ev);
+      const postWriteVerifyPct =
+        ev.phase === "verifying_checksum" && prev.maxStageIdx >= 4
+          ? ev.bytes_total && ev.bytes_total > 0 && typeof ev.bytes_done === "number"
+            ? Math.min(99, 95 + Math.round((ev.bytes_done / ev.bytes_total) * 4))
+            : 96
+          : rawPct;
+      return {
+        pipelineEvents: [...prev.pipelineEvents.slice(-29), ev],
+        maxProgressPct: Math.max(prev.maxProgressPct, postWriteVerifyPct),
+        maxStageIdx: Math.max(prev.maxStageIdx, nextStage),
+      };
+    }),
 
   cancelActiveBuild: async () => {
     const { building, cancellingBuild } = get();
@@ -89,12 +104,13 @@ export const useBuildStore = create<BuildState>((set, get) => ({
       restoreUsbResult: null,
       pipelineEvents: [],
       maxProgressPct: 0,
+      maxStageIdx: 0,
     });
     try {
       const res = await gflApi.executeBuild(request, (ev) => {
         get().pushPipelineEvent(ev);
       });
-      set({ buildResult: res, maxProgressPct: 100 });
+      set({ buildResult: res, maxProgressPct: 100, maxStageIdx: 5 });
       return res;
     } catch (err: unknown) {
       if (err instanceof Error) {

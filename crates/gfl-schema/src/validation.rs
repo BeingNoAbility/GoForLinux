@@ -171,6 +171,21 @@ pub fn is_valid_ssh_public_key(line: &str) -> bool {
     true
 }
 
+fn is_local_or_rebinding_domain(host: &str) -> bool {
+    let lower_host = host.to_ascii_lowercase();
+    matches!(
+        lower_host.as_str(),
+        "localhost" | "local" | "internal" | "localdomain"
+    ) || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".localdomain")
+        || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".home.arpa")
+        || lower_host.ends_with(".nip.io")
+        || lower_host.ends_with(".xip.io")
+        || lower_host.ends_with(".sslip.io")
+}
+
 /// Strictly validate an HTTPS-only public Git repository URL for sandboxed read-only `~/dotfiles`
 /// cloning (e.g. `https://github.com/user/dotfiles` or `https://gitlab.com/group/dotfiles.git`).
 ///
@@ -210,19 +225,7 @@ pub fn is_valid_dotfiles_repo_url(u: &str) -> bool {
     {
         return false;
     }
-    let lower_host = host.to_ascii_lowercase();
-    if matches!(
-        lower_host.as_str(),
-        "localhost" | "local" | "internal" | "localdomain"
-    ) || lower_host.ends_with(".localhost")
-        || lower_host.ends_with(".local")
-        || lower_host.ends_with(".localdomain")
-        || lower_host.ends_with(".internal")
-        || lower_host.ends_with(".home.arpa")
-        || lower_host.ends_with(".nip.io")
-        || lower_host.ends_with(".xip.io")
-        || lower_host.ends_with(".sslip.io")
-    {
+    if is_local_or_rebinding_domain(host) {
         return false;
     }
     let raw_path = parsed.path().trim_start_matches('/').trim_end_matches('/');
@@ -300,6 +303,9 @@ pub fn is_valid_github_mirror_url(raw: &str) -> bool {
     let Some(Host::Domain(host)) = parsed.host() else {
         return false;
     };
+    if is_local_or_rebinding_domain(host) || is_host_only_url(&expanded) {
+        return false;
+    }
     let labels: Vec<&str> = host.split('.').collect();
     labels.len() >= 2
         && labels.iter().all(|l| HOSTNAME_LABEL_RE.is_match(l))
@@ -461,7 +467,7 @@ pub fn is_routable_target_proxy_url(u: &str) -> bool {
     is_valid_proxy_url(u) && !is_host_only_proxy_url(u)
 }
 
-fn redact_proxy_url_credentials(u: &str) -> String {
+pub fn redact_proxy_url_credentials(u: &str) -> String {
     if let Some((scheme, rest)) = u.split_once("://") {
         if let Some((_, host)) = rest.rsplit_once('@') {
             return format!("{scheme}://***:***@{host}");

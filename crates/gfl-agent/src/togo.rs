@@ -139,6 +139,13 @@ fn expand_rootfs(paths: &AgentPaths) {
     }
 }
 
+fn write_file_mode_if_changed(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    if fs::read(path).ok().as_deref() == Some(data) {
+        return Ok(());
+    }
+    write_file_mode(path, data, mode)
+}
+
 /// 2. Iron Law 1 — Flash Wear Protection (64M journald cap, zero disk swap, zram, btrfs zstd:1/noatime/ssd).
 pub fn apply_wear_protection(paths: &AgentPaths) {
     let journal = "# Managed by GoForLinux (Linux To Go Iron Law 1: Flash Wear Protection)\n\
@@ -146,7 +153,7 @@ pub fn apply_wear_protection(paths: &AgentPaths) {
 SystemMaxUse=64M\n\
 RuntimeMaxUse=32M\n\
 SystemMaxFileSize=16M\n";
-    let _ = write_file_mode(
+    let _ = write_file_mode_if_changed(
         &paths.root_path("/etc/systemd/journald.conf.d/90-gfl-togo.conf"),
         journal.as_bytes(),
         0o644,
@@ -206,7 +213,8 @@ SystemMaxFileSize=16M\n";
             }
             out_lines.push(cols.join(" "));
         }
-        let _ = write_file_mode(&fstab, (out_lines.join("\n") + "\n").as_bytes(), 0o644);
+        let rendered_fstab = out_lines.join("\n") + "\n";
+        let _ = write_file_mode_if_changed(&fstab, rendered_fstab.as_bytes(), 0o644);
     }
 
     let mut remounted_btrfs = false;
@@ -264,15 +272,17 @@ ExecStart={exec_bin} togo-init --action wear-protect\n\
 WantedBy=local-fs.target multi-user.target\n"
         );
         let unit_path = paths.root_path("/etc/systemd/system/gfl-togo-wear.service");
-        if write_file_mode(&unit_path, wear_unit.as_bytes(), 0o644).is_ok() {
+        if write_file_mode_if_changed(&unit_path, wear_unit.as_bytes(), 0o644).is_ok() {
             #[cfg(unix)]
             for target_wants in ["local-fs.target.wants", "multi-user.target.wants"] {
                 let wants_dir = paths.root_path(&format!("/etc/systemd/system/{target_wants}"));
                 let _ = fs::create_dir_all(&wants_dir);
                 let link = wants_dir.join("gfl-togo-wear.service");
-                let _ = fs::remove_file(&link);
-                let _ =
-                    std::os::unix::fs::symlink("/etc/systemd/system/gfl-togo-wear.service", &link);
+                let target_str = Path::new("/etc/systemd/system/gfl-togo-wear.service");
+                if fs::read_link(&link).ok().as_deref() != Some(target_str) {
+                    let _ = fs::remove_file(&link);
+                    let _ = std::os::unix::fs::symlink(target_str, &link);
+                }
             }
         }
     }

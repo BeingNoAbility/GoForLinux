@@ -184,7 +184,18 @@ async fn resolve_pool_fallback_urls(
             .unwrap_or_default();
     }
     if !req.preferred_mirrors.is_empty() {
-        return req.preferred_mirrors.to_vec();
+        let mut urls = req.preferred_mirrors.to_vec();
+        // Always append the official upstream mirror as final fallback if not already listed.
+        if let Some(official) = req.pool.official() {
+            let norm_official = official.base_url.trim_end_matches('/');
+            let has_official = urls
+                .iter()
+                .any(|u| u.trim_end_matches('/').eq_ignore_ascii_case(norm_official));
+            if !has_official {
+                urls.push(official.base_url.clone());
+            }
+        }
+        return urls;
     }
     if req.pool.mirrors.len() <= 1 {
         return req
@@ -720,9 +731,16 @@ pub async fn verify_local_iso_detailed(
     always_compute_sha256: bool,
     github_mirror: Option<&str>,
 ) -> Result<IsoVerificationSummary, EngineError> {
-    let (analysis, _) = analyze(iso)?;
-    check_layout(&analysis)?;
-    let layout = select_usb_layout(&analysis)?;
+    let iso_owned = iso.to_path_buf();
+    let (analysis, layout) = tokio::task::spawn_blocking(move || -> Result<_, EngineError> {
+        let (analysis, _) = analyze(&iso_owned)?;
+        check_layout(&analysis)?;
+        let layout = select_usb_layout(&analysis)?;
+        Ok((analysis, layout))
+    })
+    .await
+    .map_err(|e| EngineError::Msg(e.to_string()))??;
+
     let expected = match (explicit_sha256, distro) {
         (Some(explicit), _) => Some(explicit.trim().to_ascii_lowercase()),
         (None, Some(d_id)) => {
@@ -742,7 +760,11 @@ pub async fn verify_local_iso_detailed(
         (None, None) => None,
     };
     let actual = if expected.is_some() || always_compute_sha256 {
-        Some(sha256_file(iso)?)
+        let iso_for_hash = iso.to_path_buf();
+        let digest = tokio::task::spawn_blocking(move || sha256_file(&iso_for_hash))
+            .await
+            .map_err(|e| EngineError::Msg(e.to_string()))??;
+        Some(digest)
     } else {
         None
     };

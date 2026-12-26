@@ -218,19 +218,38 @@ fn ensure_dir_0755(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn ensure_parent_chain_0755(_root: &Path, dest_path: &Path) -> std::io::Result<()> {
+fn ensure_parent_chain_0755(root: &Path, dest_path: &Path) -> std::io::Result<()> {
+    ensure_parent_chain_for_file(root, dest_path, 0o644)
+}
+
+fn ensure_parent_chain_for_file(
+    _root: &Path,
+    dest_path: &Path,
+    _entry_mode: u32,
+) -> std::io::Result<()> {
     if let Some(parent) = dest_path.parent() {
-        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        let mut missing_dirs: Vec<PathBuf> = Vec::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
             let mut cur = parent;
-            while cur != _root && cur.starts_with(_root) {
-                let _ = fs::set_permissions(cur, fs::Permissions::from_mode(0o755));
+            while cur != _root && cur.starts_with(_root) && !cur.exists() {
+                missing_dirs.push(cur.to_path_buf());
                 match cur.parent() {
                     Some(p) => cur = p,
                     None => break,
                 }
+            }
+        }
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if _entry_mode & 0o004 != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            // Only set 0755 on directories we just created (countering `umask 077` during
+            // installer staging), never widening pre-existing restricted directories such as
+            // `0700 /etc/NetworkManager/system-connections`.
+            for dir in &missing_dirs {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
             }
         }
     }
@@ -1103,7 +1122,7 @@ pub fn run_stage_payload(opts: &StagePayloadOptions) -> Result<(), String> {
         let bytes = fs::read(&src_file)
             .map_err(|e| format!("read staged file {}: {e}", src_file.display()))?;
         let dst_file = join_root(&opts.target_root, &entry.dest);
-        ensure_parent_chain_0755(&opts.target_root, &dst_file)
+        ensure_parent_chain_for_file(&opts.target_root, &dst_file, entry.mode)
             .map_err(|e| format!("create parent dirs for {}: {e}", dst_file.display()))?;
         write_file_mode(&dst_file, &bytes, entry.mode)
             .map_err(|e| format!("install {}: {e}", dst_file.display()))?;

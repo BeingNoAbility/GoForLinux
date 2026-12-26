@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "target": {
+    "distro_id": "ubuntu-26.04-lts-desktop",
+    "safety_mode": "interactive_storage",
+    "include_live_entry": false
+  },
+  "identity": {
+    "display_name": "Lin Portable",
+    "username": "lin",
+    "password_sha512": "$6$GoForLinuxSalt1$rOSFkZBTX7k4.ssVoQE3FW2fg58Pfc.QY7fbcwIoUOQ35p3vDkb1PnByix4kGGmax3oj7EtbCZ1QKHnlo/oeC0",
+    "hostname": "lin-togo"
+  },
+  "localization": {
+    "locale": "zh_CN.UTF-8",
+    "timezone": "Asia/Shanghai",
+    "keyboard_layout": "us",
+    "region_profile": "cn"
+  },
+  "network": {},
+  "mirrors": {
+    "iso": ["https://releases.ubuntu.com"],
+    "pkg": ["https://mirrors.tuna.tsinghua.edu.cn/ubuntu", "https://archive.ubuntu.com/ubuntu"],
+    "rpmfusion": [],
+    "flathub": ["https://mirrors.ustc.edu.cn/flathub", "https://dl.flathub.org/repo"]
+  },
+  "experience": {
+    "ime_preset": "fcitx5_pinyin",
+    "cjk_font_tuning": true,
+    "auto_gpu_driver": true,
+    "multimedia_codecs": true,
+    "gaming_ready": false,
+    "windows_like_desktop": true
+  },
+  "software": {
+    "preset_ids": ["everyday"],
+    "curated_ids": ["vscode"],
+    "flatpak_ids": ["org.mozilla.firefox"]
+  },
+  "output": {
+    "mode": "linux_to_go"
+  }
+}

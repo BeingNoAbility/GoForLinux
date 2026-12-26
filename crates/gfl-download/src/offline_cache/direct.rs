@@ -429,6 +429,7 @@ pub(super) async fn download_verified_file(
     }
 
     let tmp_dest = temp_part_path(cache_dest);
+    let allow_range_resume = !matches!(verify, VerifyMode::None);
     let mut errors = Vec::new();
     let mut last_mismatch: Option<(String, String)> = None;
 
@@ -437,12 +438,21 @@ pub(super) async fn download_verified_file(
             return Err(DownloadError::Cancelled);
         }
 
-        let have = tokio::fs::metadata(&tmp_dest)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        // Never issue unguarded HTTP `Range` resumes on floating unverified direct packages
+        // (`VerifyMode::None`, e.g. Chrome/VS Code/WeChat) without `If-Range`: splicing a newer
+        // upstream release onto an older `.part` prefix can pass the 8-byte magic check while
+        // silently corrupting the `.deb`/`.rpm` payload.
+        let have = if allow_range_resume {
+            tokio::fs::metadata(&tmp_dest)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0)
+        } else {
+            let _ = tokio::fs::remove_file(&tmp_dest).await;
+            0
+        };
         let mut req = client.get(url);
-        if have > 0 && have < max_bytes {
+        if allow_range_resume && have > 0 && have < max_bytes {
             req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
         } else if cached_candidate.is_some()
             && let Some(meta) = &existing_meta
@@ -522,8 +532,10 @@ pub(super) async fn download_verified_file(
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
 
-        let total = offset.saturating_add(resp.content_length().unwrap_or(0));
-        if total > max_bytes {
+        let known_total = resp.content_length().map(|cl| offset.saturating_add(cl));
+        if let Some(total) = known_total
+            && total > max_bytes
+        {
             errors.push(format!(
                 "{url}: asset size {total} exceeds {max_bytes}-byte cap"
             ));
@@ -551,6 +563,10 @@ pub(super) async fn download_verified_file(
             let item = match next_res {
                 Err(()) => {
                     let _ = file.flush().await;
+                    drop(file);
+                    if !allow_range_resume {
+                        let _ = tokio::fs::remove_file(&tmp_dest).await;
+                    }
                     return Err(DownloadError::Cancelled);
                 }
                 Ok(Err(())) => {
@@ -582,7 +598,9 @@ pub(super) async fn download_verified_file(
                         stream_err = Some(format!("{url}: write error: {e}"));
                         break;
                     }
-                    on_chunk(written, total.max(written));
+                    // For chunked responses with unknown Content-Length, pass `0` as `bytes_total`
+                    // so progress subscribers do not falsely log completion on every chunk.
+                    on_chunk(written, known_total.unwrap_or(0));
                 }
                 Err(e) => {
                     stream_err = Some(format!("{url}: {e}"));

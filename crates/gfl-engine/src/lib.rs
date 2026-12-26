@@ -90,3 +90,72 @@ pub fn default_cache_root() -> PathBuf {
 pub fn default_catalog_cache_dir() -> PathBuf {
     default_cache_root().join("catalog-cache")
 }
+
+/// Build an HTTP client honoring an explicit [`gfl_schema::ProxyConfig`] when `Manual` mode is
+/// enabled, while preserving `gfl_http::safe_redirect_policy(5)` (`https -> http` downgrade guard)
+/// and redacting credentials on proxy configuration errors.
+pub fn build_http_client_for_proxy(
+    proxy: &gfl_schema::ProxyConfig,
+) -> Result<reqwest::Client, EngineError> {
+    if proxy.mode != gfl_schema::ProxyMode::Manual {
+        return Ok(gfl_mirror::build_client());
+    }
+    let http = proxy
+        .http_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let https = proxy
+        .https_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(http);
+    if http.is_none() && https.is_none() {
+        return Ok(gfl_mirror::build_client());
+    }
+    let no_proxy_rules = {
+        let trimmed = proxy.no_proxy.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            reqwest::NoProxy::from_string(trimmed)
+        }
+    };
+    let mut builder = reqwest::Client::builder()
+        .user_agent(concat!(
+            "GoForLinux/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/BeingNoAbility/GoForLinux)"
+        ))
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .read_timeout(std::time::Duration::from_secs(30))
+        .redirect(gfl_mirror::safe_redirect_policy(5));
+    if let Some(u) = http {
+        let mut p = reqwest::Proxy::http(u).map_err(|e| {
+            EngineError::Msg(format!(
+                "invalid HTTP proxy `{}`: {e}",
+                gfl_schema::redact_proxy_url_credentials(u)
+            ))
+        })?;
+        if let Some(ref np) = no_proxy_rules {
+            p = p.no_proxy(Some(np.clone()));
+        }
+        builder = builder.proxy(p);
+    }
+    if let Some(u) = https {
+        let mut p = reqwest::Proxy::https(u).map_err(|e| {
+            EngineError::Msg(format!(
+                "invalid HTTPS proxy `{}`: {e}",
+                gfl_schema::redact_proxy_url_credentials(u)
+            ))
+        })?;
+        if let Some(ref np) = no_proxy_rules {
+            p = p.no_proxy(Some(np.clone()));
+        }
+        builder = builder.proxy(p);
+    }
+    builder
+        .build()
+        .map_err(|e| EngineError::Msg(format!("failed to build HTTP client with proxy: {e}")))
+}

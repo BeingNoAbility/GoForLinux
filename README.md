@@ -98,20 +98,25 @@ Prerequisites: Rust stable toolchain (with `x86_64-unknown-linux-musl` target fo
 ```bash
 # 1. Build the static musl in-guest provisioning agent embedded by gfl-adapter
 rustup target add x86_64-unknown-linux-musl
-cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
 # 2. Run frontend tests, typecheck, and both Desktop & Web Recipe Studio builds
 cd apps/desktop/web && npm ci && npm test && npm run typecheck && npm run build:desktop && npm run build:web
 
-# 3. Run Rust formatting check, Clippy lints, and workspace test suite
+# 3. Run Rust formatting check (both workspaces), Clippy lints, and test suite
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-CI=true cargo test --workspace
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+CI=true cargo test --locked --workspace
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
-# 4. Run real Docker (Ubuntu 24.04 + Fedora 41) & KVM + OVMF Microsoft Secure Boot E2E verification
+# 4. Run catalog-derived container E2E (Ubuntu 26.04 + Fedora 45), QEMU Secure Boot & Windows MSVC/Hyper-V gates
 ./tests/e2e-docker/run-agent-tests.sh
-cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
+cargo test --locked -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 ./scripts/verify-heavy-kvm.sh --distro ubuntu-26.04-lts-desktop
+# On Windows 10/11 (PowerShell):
+# .\scripts\verify-windows-hyperv.ps1 -RunLiveCatalog -RunLinuxHyperV
 ```
 
 For technical architecture and schema references, see [docs/architecture-and-mvp.md](docs/architecture-and-mvp.md), [docs/schemas.md](docs/schemas.md), and [docs/distro-adapters.md](docs/distro-adapters.md).

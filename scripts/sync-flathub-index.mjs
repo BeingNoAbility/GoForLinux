@@ -5,47 +5,66 @@
  * without needing a CORS proxy or backend server.
  */
 
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const OUT_PATH = resolve(__dirname, "../catalog/flathub-top.json");
+const REPO_ROOT = resolve(__dirname, "..");
+const CATALOG_PATH = resolve(REPO_ROOT, "catalog/catalog.v1.json");
+const PRESET_SEEDS_TS_PATH = resolve(REPO_ROOT, "apps/desktop/web/src/data/presetFlatpakSeeds.ts");
+const OUT_PATH = resolve(REPO_ROOT, "catalog/flathub-top.json");
 const MAX_APPS = 500;
 const PER_PAGE = 100;
 const MAX_PAGES = 6;
 
-const PRESET_SEED_IDS = [
-  "org.mozilla.firefox",
-  "org.libreoffice.LibreOffice",
-  "org.videolan.VLC",
-  "com.bitwarden.desktop",
-  "com.qq.QQ",
-  "com.wps.Office",
-  "com.valvesoftware.Steam",
-  "net.lutris.Lutris",
-  "com.heroicgameslauncher.hgl",
-  "com.discordapp.Discord",
-  "com.obsproject.Studio",
-  "net.davidotek.pupgui2",
-  "com.usebottles.bottles",
-  "org.kde.krita",
-  "org.blender.Blender",
-  "org.gimp.GIMP",
-  "com.spotify.Client",
-  "org.telegram.desktop",
-  "md.obsidian.Obsidian",
-  "org.kde.kdenlive",
-  "org.inkscape.Inkscape",
-  "org.audacityteam.Audacity",
-  "org.qbittorrent.qBittorrent",
-  "org.mozilla.Thunderbird",
-  "com.github.tchx84.Flatseal",
-  "io.dbeaver.DBeaverCommunity",
-  "com.getpostman.Postman",
-  "org.localsend.localsend_app",
-];
+function collectDynamicSeedIds() {
+  const seenLower = new Map();
+  const addId = (raw) => {
+    if (typeof raw !== "string") return;
+    const id = raw.trim();
+    if (!id.includes(".")) return;
+    const key = id.toLowerCase();
+    if (!seenLower.has(key)) {
+      seenLower.set(key, id);
+    }
+  };
+
+  // 1. Canonical Flathub app IDs from `catalog/catalog.v1.json` (presets + curated installers + immutable_installer).
+  const catalog = JSON.parse(readFileSync(CATALOG_PATH, "utf8"));
+  for (const preset of catalog.presets ?? []) {
+    for (const id of preset.flatpak_ids ?? []) addId(id);
+  }
+  for (const app of catalog.curated_apps ?? []) {
+    if (app.immutable_installer?.app_id) addId(app.immutable_installer.app_id);
+    for (const inst of Object.values(app.installers ?? {})) {
+      if (inst?.app_id) addId(inst.app_id);
+    }
+  }
+
+  // 2. UI frame-0 curated seeds from `apps/desktop/web/src/data/presetFlatpakSeeds.ts`.
+  const tsSrc = readFileSync(PRESET_SEEDS_TS_PATH, "utf8");
+  for (const match of tsSrc.matchAll(/app_id:\s*"([^"]+)"/g)) {
+    addId(match[1]);
+  }
+
+  // 3. Explicit baseline essentials (canonical lowercase `org.mozilla.thunderbird`).
+  for (const fallback of [
+    "org.mozilla.firefox",
+    "org.mozilla.thunderbird",
+    "org.libreoffice.LibreOffice",
+    "org.videolan.VLC",
+    "com.bitwarden.desktop",
+    "com.github.tchx84.Flatseal",
+    "org.localsend.localsend_app",
+  ]) {
+    addId(fallback);
+  }
+  return Array.from(seenLower.values());
+}
+
+const PRESET_SEED_IDS = collectDynamicSeedIds();
 
 function sanitizeIconUrl(raw) {
   if (typeof raw !== "string") return null;
@@ -108,6 +127,8 @@ async function fetchJson(url) {
 }
 
 async function main() {
+  // Key by lowercase app_id so case-mismatched duplicates (e.g. Thunderbird vs thunderbird)
+  // can never sneak into `catalog/flathub-top.json`.
   const byId = new Map();
 
   for (let page = 1; page <= MAX_PAGES; page++) {
@@ -116,22 +137,24 @@ async function main() {
     const hits = Array.isArray(data?.hits) ? data.hits : [];
     for (const hit of hits) {
       const card = normalizeHit(hit);
-      if (card && !byId.has(card.app_id)) {
-        byId.set(card.app_id, card);
+      if (card && !byId.has(card.app_id.toLowerCase())) {
+        byId.set(card.app_id.toLowerCase(), card);
       }
     }
     if (hits.length < PER_PAGE) break;
   }
 
   // Ensure every built-in preset Flatpak seed has a real Flathub entry & icon if available
-  const missingSeeds = PRESET_SEED_IDS.filter((id) => !byId.has(id));
+  const missingSeeds = PRESET_SEED_IDS.filter((id) => !byId.has(id.toLowerCase()));
   for (const seedId of missingSeeds) {
     try {
       const app = await fetchJson(
         `https://flathub.org/api/v2/appstream/${encodeURIComponent(seedId)}`,
       );
+      const canonicalId =
+        typeof app?.id === "string" && app.id.trim().includes(".") ? app.id.trim() : seedId;
       const card = normalizeHit({
-        app_id: seedId,
+        app_id: canonicalId,
         name: app?.name,
         summary: app?.summary,
         icon: app?.icon,
@@ -140,18 +163,18 @@ async function main() {
         verification_verified: app?.metadata?.["flathub::verification::verified"] === "true",
         is_free_license: app?.is_free_license,
       });
-      if (card) {
-        byId.set(card.app_id, card);
+      if (card && !byId.has(card.app_id.toLowerCase())) {
+        byId.set(card.app_id.toLowerCase(), card);
       }
     } catch (err) {
       console.warn(`[sync-flathub-index] skipping seed ${seedId}: ${err.message}`);
     }
   }
 
-  const seedSet = new Set(PRESET_SEED_IDS);
+  const seedSet = new Set(PRESET_SEED_IDS.map((id) => id.toLowerCase()));
   const all = Array.from(byId.values()).sort((a, b) => {
-    const aSeed = seedSet.has(a.app_id) ? 1 : 0;
-    const bSeed = seedSet.has(b.app_id) ? 1 : 0;
+    const aSeed = seedSet.has(a.app_id.toLowerCase()) ? 1 : 0;
+    const bSeed = seedSet.has(b.app_id.toLowerCase()) ? 1 : 0;
     const diffInstalls = (b.installs_last_month ?? 0) - (a.installs_last_month ?? 0);
     if (diffInstalls !== 0) return diffInstalls;
     if (aSeed !== bSeed) return bSeed - aSeed;
@@ -162,16 +185,16 @@ async function main() {
   const selected = [];
   const added = new Set();
   for (const app of all) {
-    if (seedSet.has(app.app_id)) {
+    if (seedSet.has(app.app_id.toLowerCase())) {
       selected.push(app);
-      added.add(app.app_id);
+      added.add(app.app_id.toLowerCase());
     }
   }
   for (const app of all) {
     if (selected.length >= MAX_APPS) break;
-    if (!added.has(app.app_id)) {
+    if (!added.has(app.app_id.toLowerCase())) {
       selected.push(app);
-      added.add(app.app_id);
+      added.add(app.app_id.toLowerCase());
     }
   }
   selected.sort(

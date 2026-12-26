@@ -835,10 +835,22 @@ impl RemoteCatalog {
         intent: &UserIntent,
         distro: &DistroSpec,
     ) -> Result<ResolvedSoftware, CatalogLookupError> {
-        let base = self.resolve_software(intent, distro.family)?;
         if distro.adapter != "fedora-atomic-v1" {
-            return Ok(base);
+            return self.resolve_software(intent, distro.family);
         }
+
+        let mut curated: Vec<String> = Vec::new();
+        let mut raw_flatpaks: Vec<String> = Vec::new();
+        let mut gaming = intent.experience.gaming_ready;
+
+        for pid in &intent.software.preset_ids {
+            let preset = self.preset(pid)?;
+            gaming |= preset.enables_gaming_ready;
+            curated.extend(preset.curated_ids.iter().cloned());
+            raw_flatpaks.extend(preset.flatpak_ids.iter().cloned());
+        }
+        curated.extend(intent.software.curated_ids.iter().cloned());
+        raw_flatpaks.extend(intent.software.flatpak_ids.iter().cloned());
 
         let mut flatpaks = Vec::new();
         let mut seen_fp = BTreeSet::new();
@@ -848,9 +860,15 @@ impl RemoteCatalog {
             }
         };
 
-        let mut gaming = base.gaming_ready;
-        for resolved_app in &base.native {
-            let app = self.app(&resolved_app.id)?;
+        // On immutable `fedora-atomic-v1` targets, consult `immutable_installer` FIRST so
+        // curated apps that only define `immutable_installer` (or `PreBaked`) succeed without
+        // requiring a mutable `installers[Fedora]` entry.
+        let mut seen_curated = BTreeSet::new();
+        for id in curated {
+            if !seen_curated.insert(id.clone()) {
+                continue;
+            }
+            let app = self.app(&id)?;
             match &app.immutable_installer {
                 Some(ImmutableAppInstaller::PreBaked {
                     enables_gaming_ready,
@@ -860,10 +878,19 @@ impl RemoteCatalog {
                 Some(ImmutableAppInstaller::Flatpak { app_id }) => {
                     push_fp(app_id);
                 }
-                None => {}
+                None => {
+                    if let Some(AppInstaller::Flatpak { app_id }) =
+                        app.installers.get(&distro.family)
+                    {
+                        raw_flatpaks.push(app_id.clone());
+                    }
+                }
             }
         }
-        for id in &base.flatpak_ids {
+        for id in &raw_flatpaks {
+            if !is_valid_flatpak_id(id) {
+                return Err(CatalogLookupError::InvalidFlatpakId(id.clone()));
+            }
             push_fp(id);
         }
         for &ime_fp in atomic_ime_flatpak_ids(intent.experience.ime_preset) {

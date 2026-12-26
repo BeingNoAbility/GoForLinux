@@ -25,6 +25,7 @@ import {
   serializeWorkbenchPreferences,
 } from "../src/lib/preferences";
 import { resolveTheme } from "../src/lib/theme";
+import { useBuildStore } from "../src/stores/buildStore";
 import {
   QR_MAX_UTF8_BYTES,
   buildOfflineCheatSheetText,
@@ -1536,5 +1537,61 @@ describe("GoForLinux Workbench Core Logic", () => {
     expect(corruptPrefs?.experience?.ime_preset).toBe("none");
     expect(corruptPrefs?.experience?.cjk_font_tuning).toBe(false);
     expect(corruptPrefs?.experience?.dotfiles_repo).toBeUndefined();
+  });
+
+  it("keeps pipeline stage index strictly monotonic and activates final verification stage after writing (P2-03)", () => {
+    const store = useBuildStore.getState();
+    store.clearPipelineEvents();
+
+    store.pushPipelineEvent({
+      phase: "downloading_iso",
+      mirror_url: "https://releases.ubuntu.com",
+      downloaded_bytes: 500,
+      total_bytes: 1000,
+    });
+    expect(useBuildStore.getState().maxStageIdx).toBe(1);
+
+    store.pushPipelineEvent({ phase: "checksum_verified", sha256: "a".repeat(64) });
+    expect(useBuildStore.getState().maxStageIdx).toBe(2);
+
+    // Offline packages & payload generation after ISO verify MUST NOT regress stageIdx back to 0/1.
+    store.pushPipelineEvent({
+      phase: "downloading_offline_packages",
+      label: "org.mozilla.firefox",
+      item_index: 1,
+      item_total: 2,
+      downloaded_bytes: 10,
+      total_bytes: 20,
+    });
+    expect(useBuildStore.getState().maxStageIdx).toBe(2);
+
+    store.pushPipelineEvent({
+      phase: "generating_payload",
+      adapter_id: "ubuntu-subiquity-v1",
+    });
+    expect(useBuildStore.getState().maxStageIdx).toBe(2);
+
+    store.pushPipelineEvent({ phase: "formatting_usb", disk_id: "PhysicalDrive2" });
+    expect(useBuildStore.getState().maxStageIdx).toBe(3);
+
+    store.pushPipelineEvent({
+      phase: "writing_files",
+      current_file: "casper/filesystem.squashfs",
+      bytes_done: 1000,
+      bytes_total: 1000,
+    });
+    expect(useBuildStore.getState().maxStageIdx).toBe(4);
+
+    // Post-write read-back verification advances stageIdx to 5 (lighting Guided Step 4).
+    store.pushPipelineEvent({
+      phase: "verifying_checksum",
+      path: "EFI/BOOT/BOOTX64.EFI",
+      bytes_done: 50,
+      bytes_total: 100,
+    });
+    expect(useBuildStore.getState().maxStageIdx).toBe(5);
+    expect(useBuildStore.getState().maxProgressPct).toBeGreaterThanOrEqual(95);
+
+    store.clearPipelineEvents();
   });
 });

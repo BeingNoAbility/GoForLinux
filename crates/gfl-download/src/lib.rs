@@ -144,12 +144,17 @@ pub fn parse_checksum_file(text: &str, filename: &str) -> Option<String> {
     None
 }
 
+/// Maximum number of contiguous `.partNN` chunks accepted from a `SHA256SUMS` manifest.
+/// Real Linux To Go images are 2–8 parts (~1.8 GiB each); 64 covers >115 GiB while blocking
+/// unbounded chunk-fanout DoS from untrusted or malformed checksum documents.
+const MAX_MULTIPART_PARTS: usize = 64;
+
 /// Extract ordered multi-part chunk checksums (`<filename>.part00`, `<filename>.part01`, ...)
 /// from a `SHA256SUMS` / `CHECKSUM` document when an artifact larger than GitHub Releases'
 /// 2 GiB single-asset limit is published as `<1.9 GiB` byte chunks alongside its full SHA-256.
 ///
 /// Returns `(relative_part_path, expected_sha256)` in contiguous `0..N` order, or an empty
-/// vector when no contiguous `0..N` split sequence exists.
+/// vector when no contiguous `0..N` split sequence exists or chunk count exceeds [`MAX_MULTIPART_PARTS`].
 pub fn parse_multipart_checksums(
     text: &str,
     filename: &str,
@@ -197,7 +202,7 @@ pub fn parse_multipart_checksums(
         by_index.insert(idx, (part_rel, hash_raw.to_ascii_lowercase()));
     }
 
-    if by_index.is_empty() {
+    if by_index.is_empty() || by_index.len() > MAX_MULTIPART_PARTS {
         return Vec::new();
     }
     let mut ordered = Vec::with_capacity(by_index.len());
@@ -751,7 +756,6 @@ pub async fn download_iso_with_fallback_cancellable(
             0
         };
         let candidate_urls = build_github_candidate_urls(&raw_url, opts.github_mirror.as_deref());
-        let mut switched_to_multipart = false;
         'cand: for url in candidate_urls {
             let max_attempts = opts.attempts_per_mirror.max(1);
             let mut attempt = 0usize;
@@ -842,7 +846,6 @@ pub async fn download_iso_with_fallback_cancellable(
                             if let Some(parts) = cached_multipart.as_deref()
                                 && !parts.is_empty()
                             {
-                                switched_to_multipart = true;
                                 match download_multipart_from_mirror(
                                     client,
                                     &MultipartMirrorSpec {
@@ -892,7 +895,6 @@ pub async fn download_iso_with_fallback_cancellable(
                 }
             }
         }
-        let _ = switched_to_multipart;
     }
     Err(DownloadError::AllMirrorsFailed(failures.join("; ")))
 }
@@ -1446,6 +1448,7 @@ async fn attempt_at_offset(
     }
 
     let status = resp.status().as_u16();
+    let mut observed_total: Option<u64> = None;
     let mut offset = match (have, status) {
         (0, 200) => {
             if expected_size > 0
@@ -1464,6 +1467,7 @@ async fn attempt_at_offset(
                     "HTTP 206 missing valid Content-Range header".into(),
                 ));
             };
+            observed_total = cr.total;
             if expected_size > 0
                 && let Some(total) = cr.total
                 && total != expected_size
@@ -1539,6 +1543,8 @@ async fn attempt_at_offset(
 
     let total = if expected_size > 0 {
         expected_size
+    } else if let Some(obs) = observed_total {
+        obs
     } else {
         offset + resp.content_length().unwrap_or(0)
     };
@@ -1694,6 +1700,14 @@ async fn attempt_at_offset(
     if expected_size > 0 && offset != expected_size {
         return Err(AttemptError::Retryable(format!(
             "connection closed early ({offset}/{expected_size} bytes)"
+        )));
+    }
+    if expected_size == 0
+        && let Some(obs_total) = observed_total
+        && offset < obs_total
+    {
+        return Err(AttemptError::Retryable(format!(
+            "partial HTTP 206 response ended early ({offset}/{obs_total} bytes)"
         )));
     }
     Ok((offset, stream_hasher.map(|h| hex::encode(h.finalize()))))

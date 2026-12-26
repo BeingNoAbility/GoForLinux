@@ -86,10 +86,15 @@ pub fn build_initialized_intent(
         .unwrap_or(&host.posix_locale)
         .to_string();
     let effective_region = params.region.unwrap_or(host.region_profile);
+    let default_distro_id = cat
+        .distros
+        .first()
+        .map(|d| d.id.clone())
+        .ok_or_else(|| EngineError::Msg("catalog contains no distributions".into()))?;
     let mut intent = UserIntent {
         schema_version: gfl_schema::SCHEMA_VERSION,
         target: TargetConfig {
-            distro_id: "ubuntu-26.04-lts-desktop".to_string(),
+            distro_id: default_distro_id,
             safety_mode: SafetyMode::InteractiveStorage,
             include_live_entry: true,
         },

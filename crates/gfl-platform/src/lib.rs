@@ -450,7 +450,23 @@ struct TempFileCleanup(PathBuf);
 
 impl Drop for TempFileCleanup {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        #[cfg(windows)]
+        {
+            for attempt in 0..5 {
+                match std::fs::remove_file(&self.0) {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                    Err(_) if attempt < 4 => {
+                        std::thread::sleep(Duration::from_millis(40));
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = std::fs::remove_file(&self.0);
+        }
     }
 }
 
@@ -480,8 +496,13 @@ fn create_benchmark_temp_file_exclusive(path: &Path) -> std::io::Result<std::fs:
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        opts.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .attributes(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let f = opts.open(path)?;
     if !f.metadata()?.file_type().is_file() {
@@ -643,7 +664,8 @@ pub fn benchmark_4k_in_mounted_dir(
     let any_failed = AtomicBool::new(false);
     let min_samples = 8u32.min(rel_offsets.len() as u32).max(1);
     let first_err: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::new(None);
-    let barrier = std::sync::Barrier::new(worker_count);
+    let start_barrier = std::sync::Barrier::new(worker_count);
+    let flush_barrier = std::sync::Barrier::new(worker_count);
 
     let start_ts = Instant::now();
     std::thread::scope(|s| {
@@ -653,13 +675,14 @@ pub fn benchmark_4k_in_mounted_dir(
             let total_ref = &total_samples;
             let failed_ref = &any_failed;
             let err_ref = &first_err;
-            let barrier_ref = &barrier;
+            let start_barrier_ref = &start_barrier;
+            let flush_barrier_ref = &flush_barrier;
             s.spawn(move || {
                 // Disjoint offset partition per worker so no two threads contend on the same 4K block.
                 let mut local_step = 0usize;
                 let stride = worker_count;
                 let offset_count = offsets_ref.len();
-                barrier_ref.wait();
+                start_barrier_ref.wait();
                 loop {
                     if failed_ref.load(Ordering::Relaxed) {
                         break;
@@ -690,9 +713,21 @@ pub fn benchmark_4k_in_mounted_dir(
                     local_step += 1;
                     total_ref.fetch_add(1, Ordering::Relaxed);
                 }
-                // Keep the first worker's final media commit inside the worker or via handle 0
-                // right after join; drop extra handles here cleanly.
-                let _ = handle;
+                // Wait for every worker to finish its writes, then issue ONE media-commit barrier
+                // directly on worker 0's already-open handle (avoiding a fresh CreateFileW open
+                // inside the timed window that triggers Windows Defender on-open scan jitter).
+                flush_barrier_ref.wait();
+                if w_idx == 0
+                    && !failed_ref.load(Ordering::Relaxed)
+                    && let Err(e) = sync_file_media(&handle)
+                {
+                    failed_ref.store(true, Ordering::Relaxed);
+                    if let Ok(mut guard) = err_ref.lock()
+                        && guard.is_none()
+                    {
+                        *guard = Some(e);
+                    }
+                }
             });
         }
     });
@@ -700,12 +735,6 @@ pub fn benchmark_4k_in_mounted_dir(
     if let Some(err) = first_err.into_inner().ok().flatten() {
         return Err(err);
     }
-
-    // Issue ONE media-commit barrier (`FlushFileBuffers` / `fsync` / `F_FULLFSYNC`) inside the
-    // timed window so any drive write-back buffer is drained to NAND before stopping the clock.
-    let commit_handle = open_buffered_temp_file(&probe_path)?;
-    sync_file_media(&commit_handle)?;
-    drop(commit_handle);
 
     let elapsed = start_ts.elapsed();
     let samples_written = total_samples.load(Ordering::Relaxed);
@@ -742,12 +771,12 @@ fn open_buffered_temp_file(path: &Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         verify_regular_benchmark_file(f)
@@ -780,12 +809,13 @@ fn open_direct_io_temp_file(path: &Path) -> std::io::Result<(std::fs::File, bool
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
         if let Ok(f) = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
             .and_then(verify_regular_benchmark_file)

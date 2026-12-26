@@ -1095,8 +1095,11 @@ pub fn wait_and_resolve_network(
             .status()
             .is_ok_and(|s| s.success());
         if !ok {
-            paths.log("nm-online reported network not ready");
-            return None;
+            // Do not short-circuit on `nm-online`: Ubuntu Netplan / CN networks without NM
+            // connectivity-check can return non-zero even when HTTPS endpoints are reachable.
+            paths.log(
+                "nm-online reported not ready; proceeding to direct endpoint reachability probe",
+            );
         }
     }
     let mut sanitized = raw_secrets.clone();

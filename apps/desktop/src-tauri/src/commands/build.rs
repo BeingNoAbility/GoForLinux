@@ -137,7 +137,7 @@ fn map_engine_err(err: EngineError) -> String {
     if err.is_cancelled() {
         BUILD_CANCELLED_MSG.to_string()
     } else {
-        err.to_string()
+        crate::logging::redact_secrets(&err.to_string())
     }
 }
 
@@ -712,7 +712,11 @@ pub async fn execute_build(
             let mut meter = ThroughputMeter::new();
             let mut last_emit = Instant::now() - Duration::from_secs(1);
             let mut last_verify_emit = Instant::now() - Duration::from_secs(1);
-            let mut emitted_formatting = false;
+            // Emit FormattingUsb BEFORE entering the raw flash loop so the UI reflects
+            // volume locking & partition table formatting while it runs.
+            let _ = ch.send(PipelineEvent::FormattingUsb {
+                disk_id: disk_id_for_fmt.clone(),
+            });
             flash_togo_raw_privileged(job, Some(cancel_for_flash), &mut |hp| {
                 let wp = hp.progress;
                 if hp.is_verify {
@@ -724,12 +728,6 @@ pub async fn execute_build(
                         wp.bytes_total,
                     );
                 } else {
-                    if !emitted_formatting {
-                        emitted_formatting = true;
-                        let _ = ch.send(PipelineEvent::FormattingUsb {
-                            disk_id: disk_id_for_fmt.clone(),
-                        });
-                    }
                     emit_write_progress(
                         &ch,
                         &mut meter,
@@ -963,7 +961,11 @@ pub async fn execute_build(
                 let mut meter = ThroughputMeter::new();
                 let mut last_emit = Instant::now() - Duration::from_secs(1);
                 let mut last_verify_emit = Instant::now() - Duration::from_secs(1);
-                let mut emitted_formatting = false;
+                // Emit FormattingUsb BEFORE entering the raw flash loop so the UI reflects
+                // volume locking & partition table formatting while it runs.
+                let _ = ch.send(PipelineEvent::FormattingUsb {
+                    disk_id: disk_id_for_fmt.clone(),
+                });
                 flash_usb_raw_privileged(job, Some(cancel_for_flash), &mut |hp| {
                     let wp = hp.progress;
                     if hp.is_verify {
@@ -975,12 +977,6 @@ pub async fn execute_build(
                             wp.bytes_total,
                         );
                     } else {
-                        if !emitted_formatting {
-                            emitted_formatting = true;
-                            let _ = ch.send(PipelineEvent::FormattingUsb {
-                                disk_id: disk_id_for_fmt.clone(),
-                            });
-                        }
                         emit_write_progress(
                             &ch,
                             &mut meter,

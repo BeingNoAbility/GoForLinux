@@ -358,7 +358,7 @@ pub fn evaluate_macos_disks_from_plists(
             continue;
         }
         let vop = dict_str(info, "VirtualOrPhysical").unwrap_or("");
-        if vop.eq_ignore_ascii_case("Virtual") {
+        if !vop.eq_ignore_ascii_case("Physical") {
             continue;
         }
         let is_internal = dict_bool(info, "Internal").unwrap_or(true);
@@ -665,7 +665,31 @@ impl DiskService for MacOsDiskService {
         let block_dev_path = format!("/dev/{bsd}");
         let raw_char_path = format!("/dev/r{bsd}");
 
-        run_macos_cmd("/usr/sbin/diskutil", &["unmountDisk", &block_dev_path])?;
+        // Spotlight / Finder / mds frequently hold a transient reference on newly inserted
+        // removable volumes; retry unmount cleanly before escalating to `unmountDisk force`.
+        let mut unmount_err = None;
+        for attempt in 0..3 {
+            let args: &[&str] = if attempt < 2 {
+                &["unmountDisk", &block_dev_path]
+            } else {
+                &["unmountDisk", "force", &block_dev_path]
+            };
+            match run_macos_cmd("/usr/sbin/diskutil", args) {
+                Ok(_) => {
+                    unmount_err = None;
+                    break;
+                }
+                Err(e) => {
+                    unmount_err = Some(e);
+                    if attempt < 2 {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                }
+            }
+        }
+        if let Some(e) = unmount_err {
+            return Err(e);
+        }
 
         let open_excl = |p: &str| -> std::io::Result<std::fs::File> {
             let c_p = CString::new(p.as_bytes()).map_err(|_| {

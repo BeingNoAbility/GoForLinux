@@ -61,7 +61,7 @@ pub async fn resolve_cli_offline_cache(
     bundle_flag: bool,
     explicit_dir: Option<PathBuf>,
 ) -> Result<ResolvedOfflineCache, CliError> {
-    let client = build_client();
+    let client = gfl_engine::build_http_client_for_proxy(&intent.network.proxy)?;
     let cache_root = default_cache_root().join("offline-packages");
     let resolved = resolve_offline_cache(
         &client,

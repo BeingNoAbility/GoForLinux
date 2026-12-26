@@ -457,13 +457,18 @@ fn extract_ini_runtime(ini: &str) -> Result<Option<String>, String> {
             let clean = val.trim();
             if !clean.is_empty() {
                 let short = clean.strip_prefix("runtime/").unwrap_or(clean);
-                let full_ref = format!("runtime/{short}");
-                if !is_safe_ostree_ref(&full_ref) {
+                if is_hostile_ref_name(clean) || is_hostile_ref_name(short) {
                     return Err(format!(
                         "unsafe OSTree runtime ref `{clean}` in xa.data metadata"
                     ));
                 }
-                return Ok(Some(short.to_string()));
+                let full_ref = format!("runtime/{short}");
+                if is_safe_ostree_ref(&full_ref) {
+                    return Ok(Some(short.to_string()));
+                }
+                // Match `extract_ini_extension_of` blast-radius isolation: ignore benign
+                // non-4-segment upstream quirk values instead of failing all ~19k refs.
+                return Ok(None);
             }
         }
     }

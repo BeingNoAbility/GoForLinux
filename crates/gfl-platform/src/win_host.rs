@@ -20,6 +20,7 @@ use windows_sys::Win32::NetworkManagement::WiFi::{
     WlanGetProfile, WlanOpenHandle, WlanQueryInterface, wlan_interface_state_connected,
     wlan_intf_opcode_current_connection,
 };
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 use windows_sys::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PropVariantClear, PropVariantToInt32,
 };
@@ -32,7 +33,8 @@ use windows_sys::Win32::System::Registry::{
     RegSetValueExW,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    FirmwareTypeBios, FirmwareTypeUefi, GetFirmwareType, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    FirmwareTypeBios, FirmwareTypeUefi, GetFirmwareType, GetSystemDirectoryW, GlobalMemoryStatusEx,
+    MEMORYSTATUSEX,
 };
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, GetDynamicTimeZoneInformation,
@@ -485,8 +487,17 @@ fn query_shell_bitlocker_protection(volume_root: &str) -> Option<bool> {
             (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
         )
     };
+    if co_hr == RPC_E_CHANGED_MODE {
+        // Caller thread is MTA (e.g. Tokio blocking worker); `SHGetPropertyStoreFromParsingName`
+        // requires an STA thread, so hop onto a short-lived dedicated STA thread cleanly.
+        let owned = volume_root.to_string();
+        return std::thread::spawn(move || query_shell_bitlocker_protection(&owned))
+            .join()
+            .ok()
+            .flatten();
+    }
     let should_uninit = co_hr == S_OK || co_hr == S_FALSE;
-    if !should_uninit && co_hr != RPC_E_CHANGED_MODE {
+    if !should_uninit {
         return None;
     }
     let _com_guard = ComGuard(should_uninit);
@@ -533,6 +544,15 @@ fn query_shell_bitlocker_protection(volume_root: &str) -> Option<bool> {
 }
 
 fn system_drive_root() -> String {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len >= 2 && len <= buf.len() {
+        let s = String::from_utf16_lossy(&buf[..len]);
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return format!("{}:\\", (bytes[0] as char).to_ascii_uppercase());
+        }
+    }
     let drive = std::env::var("SystemDrive")
         .ok()
         .map(|s| s.trim().to_string())
@@ -541,6 +561,28 @@ fn system_drive_root() -> String {
         })
         .unwrap_or_else(|| "C:".to_string());
     format!(r"{drive}\")
+}
+
+fn fixed_internal_drive_roots() -> Vec<String> {
+    const DRIVE_FIXED: u32 = 3;
+    let sys_root = system_drive_root();
+    let mut roots = vec![sys_root.clone()];
+    let mask = unsafe { GetLogicalDrives() };
+    for bit in 0..26u32 {
+        if (mask & (1u32 << bit)) == 0 {
+            continue;
+        }
+        let letter = (b'A' + bit as u8) as char;
+        let root = format!(r"{letter}:\");
+        if root.eq_ignore_ascii_case(&sys_root) {
+            continue;
+        }
+        let root_w = wide_nul(&root);
+        if unsafe { GetDriveTypeW(root_w.as_ptr()) } == DRIVE_FIXED {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
 fn detect_bitlocker_active() -> Option<bool> {
@@ -568,13 +610,15 @@ fn detect_bitlocker_active() -> Option<bool> {
         }
     }
 
-    // 2. Query Windows Explorer's unprivileged `System.Volume.BitLockerProtection` on the OS drive.
-    // This catches Windows 11 Home / OEM Automatic Device Encryption ("Waiting for activation")
-    // and suspended encrypted drives without requiring Administrator elevation.
-    match query_shell_bitlocker_protection(&system_drive_root()) {
-        Some(true) => return Some(true),
-        Some(false) => known = true,
-        None => {}
+    // 2. Query Windows Explorer's unprivileged `System.Volume.BitLockerProtection` across all
+    // fixed internal drives (starting with the OS drive). Catches Windows 11 Home / OEM Automatic
+    // Device Encryption ("Waiting for activation"), suspended encryption, and encrypted data drives.
+    for root in fixed_internal_drive_roots() {
+        match query_shell_bitlocker_protection(&root) {
+            Some(true) => return Some(true),
+            Some(false) => known = true,
+            None => {}
+        }
     }
 
     // 3. Check secondary fixed internal drives for locked BitLocker volumes (`ERROR_FVE_LOCKED_VOLUME`).

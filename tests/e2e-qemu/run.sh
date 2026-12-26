@@ -19,7 +19,7 @@ INTENT=""
 ISO=""
 SECURE_BOOT=1
 RAM_MB=4096
-CPUS=4
+CPUS=1
 DISK_SIZE="30G"
 VNC_DISPLAY=":1"
 SERIAL_LOG=""
@@ -35,7 +35,7 @@ Options:
   --secure-boot         Use OVMF Microsoft Secure Boot keys (default)
   --no-secure-boot      Use standard OVMF without Secure Boot enforcement
   --ram <MB>            Guest memory in MiB (default: 4096)
-  --cpus <N>            Guest vCPUs (default: 4)
+  --cpus <N>            Guest vCPUs (default: 1; safe for nested KVM + SMM)
   --disk-size <size>    Blank target disk size (default: 30G)
   --vnc <:N>            VNC display (default: :1 -> port 5901; pass "none" for nographic)
   --timeout <secs>      Optional hard timeout for CI runs (default: 0 = no timeout)
@@ -122,8 +122,8 @@ OVMF_VARS="$RUN_DIR/OVMF_VARS.fd"
 SERIAL_LOG="$RUN_DIR/serial.log"
 
 echo "==> Building static musl gfl-agent & GoForLinux CLI..."
-cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
-cargo build --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-cli --release
+cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-cli --release
 
 echo "==> Building pure-Rust GPT+FAT32 UEFI virtual USB..."
 "$TARGET_DIR/release/gfl" build-virtual-usb \
@@ -136,10 +136,18 @@ qemu-img create -q -f qcow2 "$TARGET_QCOW2" "$DISK_SIZE"
 cp "$OVMF_VARS_TMPL" "$OVMF_VARS"
 
 QEMU_ARGS=(
-    -machine "q35,smm=on"
     -m "$RAM_MB"
     -smp "$CPUS"
-    -global "driver=cfi.pflash01,property=secure,value=on"
+)
+if [ "$SECURE_BOOT" = 1 ]; then
+    QEMU_ARGS+=(
+        -machine "q35,smm=on"
+        -global "driver=cfi.pflash01,property=secure,value=on"
+    )
+else
+    QEMU_ARGS+=(-machine "q35")
+fi
+QEMU_ARGS+=(
     -drive "if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE"
     -drive "if=pflash,format=raw,unit=1,file=$OVMF_VARS"
     # Bootable USB stick (attached via xHCI USB controller, like a real flash drive)

@@ -290,13 +290,29 @@ pub(super) fn setup_gpu_drivers(
                 {
                     return false;
                 }
-                if !run_logged_net(
-                    paths,
-                    "ubuntu-drivers",
-                    &["install"],
-                    &[("DEBIAN_FRONTEND", "noninteractive")],
-                    policy,
-                ) {
+                let direct_apt_cfg = if matches!(policy, ProxyPolicy::DirectOnly) {
+                    let p = paths.state_dir.join("tmp-direct-apt.conf");
+                    let _ = write_file_mode(
+                        &p,
+                        b"Acquire::http::Proxy \"false\";\nAcquire::https::Proxy \"false\";\n",
+                        0o600,
+                    );
+                    Some(p)
+                } else {
+                    None
+                };
+                let direct_cfg_str = direct_apt_cfg
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned());
+                let mut extra_env: Vec<(&str, &str)> = vec![("DEBIAN_FRONTEND", "noninteractive")];
+                if let Some(ref cfg) = direct_cfg_str {
+                    extra_env.push(("APT_CONFIG", cfg.as_str()));
+                }
+                let ok = run_logged_net(paths, "ubuntu-drivers", &["install"], &extra_env, policy);
+                if let Some(ref p) = direct_apt_cfg {
+                    let _ = fs::remove_file(p);
+                }
+                if !ok {
                     return false;
                 }
                 let _ = fs::remove_file(paths.state_dir.join("nvidia-mok-pending"));

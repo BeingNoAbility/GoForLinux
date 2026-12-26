@@ -1,6 +1,6 @@
 # GoForLinux — 核心数据契约（Schemas · 实现同步版）
 
-> 本文档与 `crates/gfl-schema` 及 `apps/desktop/web/src/types/gfl.ts` 保持 1:1 严格对齐。所有输入结构体均启用 `#[serde(deny_unknown_fields)]`，拒绝未知字段与静默拼写错误。
+> 本文档与 `crates/gfl-schema` 及 `apps/desktop/web/src/types/gfl.ts` 保持 1:1 严格对齐。`UserIntent` 及其子配置结构体均启用 `#[serde(deny_unknown_fields)]`，拒绝未知字段与静默拼写错误；可分享配方 `GflRecipe` 在 Rust 与 TypeScript 双端均采用前向兼容的敏感/破坏性字段黑名单（`FORBIDDEN_RECIPE_KEYS`），严禁夹带凭据或清盘开关的同时安全容忍未来版本新增的声明式字段。
 
 ## 1. 用户配置意图：`UserIntent` (`schema_version = 1`)
 
@@ -87,7 +87,7 @@
 | `identity.display_name` | 1–64 字符，禁止控制字符及 `:`、`"`、`\`、`$`、`` ` ``（保护 `/etc/passwd` GECOS 字段与 Kickstart 解析） |
 | `identity.password_sha512` | 标准加盐 SHA-512 crypt（`$6$...`）；`UserIntent::redacted()` 导出时自动脱敏为 `<redacted>` |
 | `identity.ssh_authorized_keys` | 可选本机专属 OpenSSH 公钥列表（上限 `MAX_SSH_AUTHORIZED_KEYS = 16` 条）；仅允许标准密钥算法头（`ssh-ed25519`、`sk-ssh-ed25519@openssh.com`、`ecdsa-sha2-nistp256/384/521`、`sk-ecdsa-sha2-nistp256@openssh.com`、`ssh-rsa`）+ 严格 Base64 载荷，**严禁携带 `command="..."`、`environment="..."` 等 `authorized_keys` 选项前缀**；`redacted()` 脱敏为 `<redacted-ssh-key>` |
-| `identity.enable_ssh_server` | 可选本机专属 `openssh-server`（`sshd`）启用开关；当同时配置了 `ssh_authorized_keys` 时，目标机自动写入加固版 `sshd_config.d/50-goforlinux.conf` 禁用密码 SSH 登录与 root 登录 |
+| `identity.enable_ssh_server` | 可选本机专属 `openssh-server`（`sshd`）启用开关；当同时配置了 `ssh_authorized_keys` 时，目标机自动写入高优先级加固配置 `sshd_config.d/10-goforlinux-keyonly.conf` 禁用密码 SSH 登录与 root 登录 |
 | `localization.timezone` | 支持 `UTC`、`GMT`、`Etc/UTC`、`Etc/GMT±N` 及 2–3 级标准 IANA 时区（如 `America/Los_Angeles`、`America/Argentina/Buenos_Aires`） |
 | `network.wifi` | `Option<WifiConfig>`（`null` 表示不预置 Wi-Fi）；`security` 支持 `open`、`wpa_psk`、`wpa3_sae`；WPA/WPA3 支持 8–63 位 UTF-8 口令或 64 位十六进制裸 PSK |
 | `network.proxy` | `manual` 模式下严格校验 `http://`、`https://`、`socks5://`、`socks5h://` 协议、主机名/IPv6 与端口号 `1..=65535`；仅填 `http_url` 时自动回退复用于 HTTPS 流量；`apply_to_target`（默认 `false`）显式区分宿主机下载代理与目标 Linux 代理：宿主机下载始终遵循手动代理（包括 `127.0.0.1`），而目标系统仅在 `apply_to_target = true` 且地址通过 `is_routable_target_proxy_url`（拒绝 `127.0.0.0/8`、`0.0.0.0/8`、`169.254.0.0/16`、`::1`、`::`、`fe80::/10`、IPv4-mapped/compatible 等价地址、`localhost`/`*.localhost`/`localhost.localdomain`/`ip6-localhost`/`host.docker.internal` 等本机地址）时才下发；前端 `localStorage` 持久化自动剥离含 `user:pass@` 的认证凭据并将旧缓存/异常 `apply_to_target` 安全归一为 `false` |
@@ -134,7 +134,7 @@
   3. **桌面客户端唤醒深链**：`goforlinux://recipe?r=<base64url>`（支持 Windows / Linux / macOS 已安装桌面客户端冷启动直达或通过 Tauri `single-instance` 插件热唤醒并自动校验导入）。
 - **声明式字段边界**：
   - `GflRecipe` 仅包含发行版、区域、桌面体验开关与软件 ID 列表，不包含 `identity`（用户名、密码哈希、`ssh_authorized_keys`、`enable_ssh_server`）、`network`（Wi-Fi 口令、代理地址）、`output`（磁盘编号）或自定义脚本字段。
-  - 直接反序列化启用 `#[serde(deny_unknown_fields)]`（在 `.gfl.json` 中夹带 `ssh_authorized_keys` 等字段会被直接拒绝）；而 `parse_json_or_redacted_intent` 支持兼容导入 U 盘上的 `gfl/intent.redacted.json` 并自动剥离全部本机与身份字段。
+  - 配方解析（Rust `GflRecipe::parse_json` 与 TypeScript `validateRecipe`）严格递归拦截敏感/破坏性字段黑名单（`FORBIDDEN_RECIPE_KEYS`：如 `identity`、`password`、`ssh_authorized_keys`、`network`、`wifi`、`proxy`、`safety_mode`、`output` 等）及原型污染键，同时安全忽略未来版本新增的非敏感增量字段以保证旧客户端前向兼容；`parse_json_or_redacted_intent` 另支持兼容导入 U 盘上的 `gfl/intent.redacted.json` 并自动剥离全部本机与身份字段。
 - **强制钳制安全磁盘模式**：`GflRecipe::apply_to_intent` 在导入任何配方、网页 `#r=` 链接或 `goforlinux://` 深链时，**无条件重置 `target.safety_mode = interactive_storage`**，从根源阻断外部链接诱导用户全盘擦除。
 - **体积上限与白名单校验**：Base64URL 解码前执行 16 KiB 硬上限检查防止内存耗尽攻击，并针对当前已验签的 `RemoteCatalog` 校验 `distro_id`、`preset_ids`、`curated_ids` 及合法三段式反向域名 `flatpak_ids`。
 

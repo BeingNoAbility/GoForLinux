@@ -152,6 +152,7 @@ export function GuidedProgressView({
   buildError,
   pipelineEvents,
   maxProgressPct,
+  maxStageIdx,
   distroName,
   goalLabel,
   isToGo,
@@ -170,6 +171,7 @@ export function GuidedProgressView({
   buildError: string | null;
   pipelineEvents: PipelineEvent[];
   maxProgressPct: number;
+  maxStageIdx: number;
   distroName: string;
   goalLabel: string;
   isToGo: boolean;
@@ -187,7 +189,7 @@ export function GuidedProgressView({
   const progressInfo = lastEvent ? summarizeEvent(lastEvent, t) : null;
   const monotonicPct = Math.max(maxProgressPct, progressInfo?.pct ?? 0);
   const guidedStageIdx = building
-    ? mapToGuidedStage(progressInfo?.stageIdx ?? 0)
+    ? mapToGuidedStage(Math.max(maxStageIdx, progressInfo?.stageIdx ?? 0))
     : -1;
   const friendlyError = buildError
     ? translateBackendError(buildError, uiLang, "guided")

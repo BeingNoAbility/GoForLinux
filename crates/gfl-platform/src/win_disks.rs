@@ -18,9 +18,9 @@ use windows_sys::Win32::Devices::Properties::{
     DEVPKEY_Device_InLocalMachineContainer, DEVPROP_TYPE_BOOLEAN,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA, ERROR_NOT_READY,
-    ERROR_UNRECOGNIZED_VOLUME, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_FUNCTION,
+    ERROR_MORE_DATA, ERROR_NOT_READY, ERROR_UNRECOGNIZED_VOLUME, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeNvme, BusTypeSata, BusTypeScsi, BusTypeUsb, BusTypeVirtual, CreateFileW,
@@ -685,7 +685,7 @@ fn system_disk_numbers() -> Result<Vec<u32>, PlatformError> {
         }
     }
 
-    for num in 0..16u32 {
+    for num in 0..64u32 {
         if nums.contains(&num) {
             continue;
         }
@@ -1493,7 +1493,7 @@ pub(crate) fn probe_max_internal_unallocated_bytes() -> Option<u64> {
     let mut saw_internal = false;
     let mut max_unalloc = 0u64;
 
-    for num in 0..16u32 {
+    for num in 0..64u32 {
         let Some(disk) = probe_physical_disk(num, &sys_disks) else {
             continue;
         };
@@ -1509,20 +1509,38 @@ pub(crate) fn probe_max_internal_unallocated_bytes() -> Option<u64> {
             continue;
         };
 
-        let mut buf = vec![0u8; 16 * 1024];
+        // 128-partition GPT layouts require ~18.5 KiB; start at 32 KiB and retry up to 128 KiB
+        // on `ERROR_INSUFFICIENT_BUFFER` / `ERROR_MORE_DATA`.
+        let mut buf_size = 32 * 1024usize;
+        let mut buf = vec![0u8; buf_size];
         let mut returned = 0u32;
-        let ok = unsafe {
-            DeviceIoControl(
-                handle.0,
-                IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-                std::ptr::null(),
-                0,
-                buf.as_mut_ptr().cast(),
-                buf.len() as u32,
-                &raw mut returned,
-                std::ptr::null_mut(),
-            )
-        };
+        let mut ok = 0;
+        for _ in 0..3 {
+            buf.resize(buf_size, 0);
+            returned = 0;
+            ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                    std::ptr::null(),
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &raw mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 {
+                break;
+            }
+            let err = unsafe { GetLastError() };
+            if (err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) && buf_size < 128 * 1024
+            {
+                buf_size = (buf_size * 2).min(128 * 1024);
+            } else {
+                break;
+            }
+        }
         if ok == 0 || (returned as usize) < offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
         {
             continue;

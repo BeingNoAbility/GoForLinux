@@ -229,7 +229,7 @@ fn ubuntu_global_and_cn_wipe_staged_payload_executes_cleanly_and_isolates_secret
         apply_to_target: true,
     };
     let mut pinned = BTreeMap::new();
-    pinned.insert("google-chrome".into(), "a".repeat(64));
+    pinned.insert("chrome".into(), "a".repeat(64));
     let cn_p = generate_payload_with_pinned_hashes(&cn_intent, &cat, &pinned).unwrap();
 
     let wipe_ud = cn_p

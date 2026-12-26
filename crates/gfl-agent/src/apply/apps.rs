@@ -207,16 +207,36 @@ fn install_official_gpg_repo_app(
                     &[],
                 );
             if dearmor_ok {
+                // Prevent Chrome / VS Code postinst scripts from writing duplicate `.list`
+                // repositories that conflict with our `Signed-By` deb822 `.sources` entry.
+                if app_id == "chrome" {
+                    let _ = write_file_mode(
+                        &paths.root_path("/etc/default/google-chrome"),
+                        b"repo_add_once=\"false\"\nrepo_reenable_on_distupgrade=\"false\"\n",
+                        0o644,
+                    );
+                } else if app_id == "vscode" && command_exists("debconf-set-selections") {
+                    let _ = std::process::Command::new("sh")
+                        .args([
+                            "-c",
+                            "printf 'code code/add-microsoft-repo boolean false\\n' | debconf-set-selections",
+                        ])
+                        .status();
+                }
+                let sources_path = paths.root_path(spec.apt_sources_file);
                 let sources = format!(
                     "Types: deb\nURIs: {}\nSuites: {}\nComponents: {}\nArchitectures: amd64\nSigned-By: {}\n",
                     spec.apt_uri, spec.apt_suite, spec.apt_component, spec.apt_keyring
                 );
-                let _ = write_file_mode(
-                    &paths.root_path(spec.apt_sources_file),
-                    sources.as_bytes(),
-                    0o644,
-                );
-                apt_update_ok(paths, policy) && apt_install(paths, &[spec.apt_pkg], policy)
+                let _ = write_file_mode(&sources_path, sources.as_bytes(), 0o644);
+                let installed =
+                    apt_update_ok(paths, policy) && apt_install(paths, &[spec.apt_pkg], policy);
+                if !installed {
+                    // Roll back failed vendor repo so a broken/unreachable vendor endpoint never
+                    // poisons subsequent `apt update` runs on the target OS.
+                    let _ = fs::remove_file(&sources_path);
+                }
+                installed
             } else {
                 false
             }
@@ -230,13 +250,17 @@ fn install_official_gpg_repo_app(
                     &[],
                 );
             if import_ok {
+                let repo_path = paths.root_path(spec.dnf_repo_file);
                 let repo = format!(
                     "[{}]\nname={}\nbaseurl={}\nenabled=1\ngpgcheck=1\ngpgkey={}\n",
                     spec.dnf_repo_id, spec.dnf_repo_name, spec.dnf_baseurl, spec.key_url
                 );
-                let _ =
-                    write_file_mode(&paths.root_path(spec.dnf_repo_file), repo.as_bytes(), 0o644);
-                dnf_run(paths, &["install", spec.dnf_pkg], policy)
+                let _ = write_file_mode(&repo_path, repo.as_bytes(), 0o644);
+                let installed = dnf_run(paths, &["install", spec.dnf_pkg], policy);
+                if !installed {
+                    let _ = fs::remove_file(&repo_path);
+                }
+                installed
             } else {
                 false
             }

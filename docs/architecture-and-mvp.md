@@ -74,12 +74,21 @@ flowchart TB
 ├── docs/                            # 架构、实现规范、权衡、验证指南、上游契约与案例文档
 ├── scripts/
 │   ├── build-togo-image.sh          # Linux To Go `.raw.zst` 系统底包构建脚本（含构建期 L0 门禁）
+│   ├── check-code-hygiene.py        # Rust/TS LOC 与零 too_many_arguments 静态卫生门禁
+│   ├── check-windows-pe-imports.py  # Windows MSVC PE 标准+延迟加载导入表静态门禁
+│   ├── sync-flathub-index.mjs       # Top-500 Flathub 静态索引同步脚本（动态读取目录与预设种子）
 │   ├── verify-upstream-contracts.py # L0 静态契约与上游制品检查器
 │   ├── verify-fast-kvm.py           # L2 无头遥测微 KVM 验证工具
-│   └── verify-full-matrix-kvm.py    # 完整 KVM + OVMF Secure Boot 矩阵回归工具
+│   ├── verify-heavy-kvm.sh          # 真实发布 To-Go 镜像 KVM + Secure Boot 验收脚本
+│   ├── verify-full-matrix-kvm.py    # 完整 KVM + OVMF Secure Boot 矩阵回归工具
+│   ├── verify-ui-playwright.mjs     # Chromium + Playwright + axe-core WCAG 2.1 AA UI 审计脚本
+│   ├── verify-windows-hyperv.ps1    # Windows 11 原生 MSVC + Hyper-V Gen 2 双端综合验收门禁
+│   ├── verify-windows-kvm.py        # Windows KVM E2E 自动化验证脚本
+│   └── win_gui_uac_e2e.py           # Windows GUI + UAC 交互自动化验证驱动
 └── tests/
-    ├── fixtures/                    # 多发行版与多区域参考配置样例
-    └── e2e-docker/                  # L1 目标版本容器断网仿真与桌面 ABI 检查
+    ├── fixtures/                    # 多发行版（Ubuntu/Fedora/Bazzite/To-Go）与多区域参考配置样例
+    ├── e2e-docker/                  # L1 目标版本容器断网仿真与桌面 ABI / 离线 Flatpak 检查
+    └── e2e-qemu/                    # QEMU + KVM + OVMF 本地启动脚本
 ```
 
 ## 4. 核心子系统
@@ -97,7 +106,7 @@ flowchart TB
 - **一键容量恢复**：支持将多分区启动盘重新格式化为单一满容量 `FAT32`（`<= 32,000 MiB`）或纯 Rust 构建的 `exFAT`（`> 32,000 MiB`）日常存储盘。
 
 ### 4.3 `Linux To Go` 随身固态工作站引擎（`OutputMode::LinuxToGo`）
-- **外置盘准入与闪存调优**：要求外置盘物理容量 `>= 32 GB`，并提供约 1 秒、绕过系统页缓存的 64 位点无损 `4 KiB` 随机写入测速（Windows `FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH`、Linux `O_DIRECT` + `fdatasync`、macOS `/dev/rdiskN` + `F_NOCACHE` + `F_FULLFSYNC`），以 `>= 5.0 MB/s` 区分高速 USB SSD 与普通慢速闪存盘。系统内部配置 `btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram` 与 `journald` `64M` 日志上限。
+- **外置盘准入与闪存调优**：要求外置盘物理容量 `>= 32 GB`，并提供约 1 秒、绕过系统页缓存的无损 QD4 `4 KiB` 随机写入测速（Windows `FILE_FLAG_NO_BUFFERING` + 末尾单次 `FlushFileBuffers`、Linux `O_DIRECT` + `fsync`、macOS `F_NOCACHE` + `F_FULLFSYNC`），以 `>= 5.0 MB/s` 区分高速 USB SSD 与普通慢速闪存盘。系统内部配置 `btrfs compress=zstd:1,noatime,ssd`、纯内存 `zram` 与 `journald` `64M` 日志上限。
 - **`.raw.zst` 流式写盘与分区重定位**：由 `.github/workflows/build-togo-images.yml` 与 `scripts/build-togo-image.sh` 基于上游官方源构建 `.raw.zst` 预装底包；客户端通过原生多线程 `zstd` 边解压边写入目标 SSD，将备用 GPT 分区表重定位至磁盘物理末尾，在尾部划出 `GFLSEED`（`32 MiB` FAT32）与可选 `GFLCACHE` 分区，并将第 2 分区 `GFLROOT` 扩展至中间全部可用空间，使用标准可移动介质路径 `/EFI/BOOT/BOOTX64.EFI` 独立引导。
 - **首次启动配置注入与跨机漫游**：首次开机在显示管理器启动前由 `gfl-togo-early.service` 在线扩展 `GFLROOT` 文件系统容量，应用用户账户、密码哈希、语言时区、Wi-Fi、SSH 公钥及 `GFLCACHE` 离线软件包，随后清理 `GFLSEED` 分区；系统预置通用 `initramfs` 与动态 Wayland KMS 图形栈，默认不自动挂载宿主电脑内置硬盘并关闭系统休眠。
 

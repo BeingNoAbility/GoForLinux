@@ -123,7 +123,7 @@ pub fn cmd_init_intent(cat: &RemoteCatalog, args: InitIntentCliArgs) -> Result<(
         std::fs::create_dir_all(parent)?;
     }
     let rendered = serde_json::to_string_pretty(&intent)?;
-    std::fs::write(&out, format!("{rendered}\n"))?;
+    write_secret_json_file(&out, &format!("{rendered}\n"))?;
     println!(
         "Initialized intent (distro={}, user={}@{}, ssh_keys={}) -> {}",
         intent.target.distro_id,
@@ -169,7 +169,12 @@ pub fn cmd_generate(
             std::fs::write(&dest, &f.contents)?;
         }
         let grub = render_grub_cfg(&payload.boot_menu, None, None);
-        let grub_path = safe_join_rel(&out, &payload.boot_menu.grub_cfg_paths[0])?;
+        let first_grub_path = payload
+            .boot_menu
+            .grub_cfg_paths
+            .first()
+            .ok_or_else(|| CliError::Msg("adapter produced no GRUB config path".into()))?;
+        let grub_path = safe_join_rel(&out, first_grub_path)?;
         if let Some(p) = grub_path.parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -177,7 +182,7 @@ pub fn cmd_generate(
         println!(
             "Generated {} overlay files + preview {} for {} -> {}",
             payload.overlay_files.len(),
-            payload.boot_menu.grub_cfg_paths[0],
+            first_grub_path,
             payload.distro_id,
             out.display()
         );
@@ -238,11 +243,32 @@ pub fn cmd_recipe_import(
         std::fs::create_dir_all(parent)?;
     }
     let rendered = serde_json::to_string_pretty(&intent)?;
-    std::fs::write(&out, format!("{rendered}\n"))?;
+    write_secret_json_file(&out, &format!("{rendered}\n"))?;
     println!(
         "Imported recipe (distro={}, safety_mode=interactive_storage) -> {}",
         intent.target.distro_id,
         out.display()
     );
+    Ok(())
+}
+
+/// Write an intent JSON file containing password hashes / optional Wi-Fi PSKs or proxy credentials
+/// with restrictive `0600` permissions on Unix.
+fn write_secret_json_file(path: &std::path::Path, content: &str) -> Result<(), CliError> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(content.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(())
 }

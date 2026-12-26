@@ -91,8 +91,14 @@ where
         && dest_meta.is_file()
         && dest_meta.len() == total
     {
-        on_progress(total, total);
-        return Ok(0);
+        // Verify exact SHA-256 parity before skipping so a corrupted equal-length destination
+        // ISO on an existing Ventoy stick is always cleanly replaced.
+        let src_sha = gfl_download::sha256_file_cancellable(src, cancel_flag)?;
+        let dest_sha = gfl_download::sha256_file_cancellable(dest, cancel_flag)?;
+        if src_sha.eq_ignore_ascii_case(&dest_sha) {
+            on_progress(total, total);
+            return Ok(0);
+        }
     }
     if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -136,8 +142,11 @@ where
         copied += n as u64;
         on_progress(copied, total);
     }
-    writer.flush()?;
-    writer.sync_all()?;
+    if let Err(e) = writer.flush().and_then(|()| writer.sync_all()) {
+        drop(writer);
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
     drop(writer);
     if let Err(e) = std::fs::rename(&part, dest) {
         let _ = std::fs::remove_file(&part);

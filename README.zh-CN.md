@@ -64,7 +64,7 @@ GoForLinux 是一款跨平台 Linux 启动盘与随身系统制作工具，提�
 - **区域镜像并发测速与可选 `GFLCACHE` 离线软件随盘打包**：根据所选区域（全球、中国大陆、日本、韩国）并发探测最快的系统镜像、APT/DNF 软件源与 Flathub 源；**离线预打包（`GFLCACHE`）默认关闭**以适配常规 8 GB U 盘（系统安装/首次启动时自动联网装齐软件），在 16 GB+ U 盘上可按需开启以实现装机现场 100% 离线秒装。
 - **开箱即用的桌面、显卡与游戏环境**：自动配置 NVIDIA / AMD 显卡驱动、MP4/H.264/HEVC 音视频解码器、高分屏缩放与可变刷新率（VRR）、32 位 Vulkan / GameMode / MangoHud 游戏环境；内置 `gfl-ntfs-steam-helper` 助手，方便双系统玩家直接复用 Windows NTFS 硬盘上的 `SteamLibrary` 游戏库。
 - **多语言输入法与开发者工具链**：一键配齐拼音、日语 Mozc、韩语 Hangul 输入法与高清中日韩字体渲染；可选预装 Git / C/C++ / CMake / Python / `ripgrep` / JetBrains Mono 编译套件、Rootless Podman 或 Docker Engine、SSH 登录公钥以及 `~/dotfiles` 公开配置仓库克隆。
-- **在线配方工坊（Top-500 静态 Flathub 索引）与零隐私静默导入**：网页版内置每日同步的 500 款热门 Flathub 静态索引与真实图标（移动端自动隐藏桌面包并突出大热区复制/二维码），桌面端支持 `goforlinux://` 协议直达与手动粘贴导入（绝不后台静默读取剪贴板）。
+- **在线配方工坊（Top-500 静态 Flathub 索引）与零隐私静默导入**：网页版内置 500 款热门 Flathub 静态索引与真实图标（按需通过 `scripts/sync-flathub-index.mjs` 同步刷新；移动端自动隐藏桌面包并突出大热区复制/二维码），桌面端支持 `goforlinux://` 协议直达与手动粘贴导入（绝不后台静默读取剪贴板）。
 - **独立「磁盘与缓存工具」与供应链加固**：在独立工具抽屉中管理本地镜像 / `GFLCACHE` 缓存并一键将启动盘恢复为完整容量 `FAT32` / `exFAT` U 盘；目录更新采用 Ed25519 Minisign 公钥环验签，自有 Linux To Go 产线支持不可变日期快照（`togo-YYYY-MM-DD`）与 `SHA256SUMS.minisig` 强制验签。
 
 ## 命令行 (`gfl`) 常用示例
@@ -97,20 +97,25 @@ gfl ventoy-remove --dir /Volumes/Ventoy --template /gfl/ventoy/ubuntu-26.04-lts-
 ```bash
 # 1. 编译静态 musl 目标机运维代理 gfl-agent（供 gfl-adapter 嵌入）
 rustup target add x86_64-unknown-linux-musl
-cargo build -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
+cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
 # 2. 运行前端单元测试、类型检查与 Desktop / Web Recipe Studio 双模式构建
 cd apps/desktop/web && npm ci && npm test && npm run typecheck && npm run build:desktop && npm run build:web
 
-# 3. 运行 Rust 核心工作区格式检查、Clippy 静态检查与测试套件
+# 3. 运行 Rust 双工作区格式检查、Clippy 静态检查与测试套件
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-CI=true cargo test --workspace
+cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
+CI=true cargo test --locked --workspace
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
-# 4. 运行真实 Docker（Ubuntu 24.04 + Fedora 41）与本机 KVM + OVMF Microsoft Secure Boot 真启动验收
+# 4. 运行基于目录动态派生的容器 E2E（Ubuntu 26.04 + Fedora 45）、KVM + OVMF Secure Boot 与 Windows MSVC/Hyper-V 验收
 ./tests/e2e-docker/run-agent-tests.sh
-cargo test -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
+cargo test --locked -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 ./scripts/verify-heavy-kvm.sh --distro ubuntu-26.04-lts-desktop
+# Windows 10/11 实机 (PowerShell):
+# .\scripts\verify-windows-hyperv.ps1 -RunLiveCatalog -RunLinuxHyperV
 ```
 
 深入技术细节可参阅：[系统架构说明](docs/architecture-and-mvp.md)、[数据契约 (`docs/schemas.md`)](docs/schemas.md) 与 [发行版适配器规范 (`docs/distro-adapters.md`)](docs/distro-adapters.md)。

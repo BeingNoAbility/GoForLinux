@@ -25,8 +25,9 @@ static QUOTED_LABEL_SPAN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(['"][^'"]*\b(?:CDLABEL|LABEL))=[^:'"]+(['":])"#).expect("valid regex")
 });
 
-static SEARCH_FS_UUID_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"\bsearch\b[^;\n]*--fs-uuid\b[^;\n]*"#).expect("valid regex"));
+static SEARCH_FS_UUID_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bsearch\b[^;\n{}#]*--fs-uuid\b[^;\n{}#]*"#).expect("valid regex")
+});
 
 static SEARCH_SET_VAR_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?:--set=|-s\s+|-\w*s\s+)([A-Za-z_][A-Za-z0-9_]*)"#).expect("valid regex")

@@ -114,7 +114,36 @@ fn write_and_sync(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
+    #[cfg(windows)]
+    let rename_res = {
+        let mut last_err = None;
+        let mut ok = false;
+        for attempt in 0..5 {
+            match std::fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    ok = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
+            }
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+        }
+    };
+    #[cfg(not(windows))]
+    let rename_res = std::fs::rename(&tmp_path, path);
+
+    if let Err(e) = rename_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(e);
     }
@@ -959,51 +988,9 @@ pub fn export_ventoy_bundle_with_mode(
             }
             Err(e) => return Err(UsbError::Io(e)),
         };
-    write_and_sync(&ventoy_json_path, final_json.as_bytes())?;
-    written.push("ventoy/ventoy.json".to_string());
-
-    let still_referenced_templates: BTreeSet<String> = if obsolete_templates.is_empty() {
-        BTreeSet::new()
-    } else {
-        serde_json::from_str::<serde_json::Value>(&final_json)
-            .map(|doc| collect_referenced_gfl_ventoy_paths(&doc).0)
-            .unwrap_or_default()
-    };
-
-    // Delete replaced `/gfl/ventoy/*` template, `.meta.json`, unused per-profile payload
-    // directories, and unused bridge archive files.
-    for old_tpl in obsolete_templates {
-        if let Ok(rel_tpl) = validate_gfl_ventoy_path(&old_tpl) {
-            let disk_tpl = rel_tpl
-                .split('/')
-                .fold(out_dir.to_path_buf(), |acc, c| acc.join(c));
-            let _ = remove_file_nofollow(&disk_tpl);
-        }
-        if let Some(rel_meta) = sidecar_rel_path_for_template(&old_tpl) {
-            let disk_meta = rel_meta
-                .split('/')
-                .fold(out_dir.to_path_buf(), |acc, c| acc.join(c));
-            let _ = remove_file_nofollow(&disk_meta);
-        }
-        if let Some((distro, slug, _)) = infer_distro_and_slug_from_template(&old_tpl)
-            && !is_ventoy_profile_payload_referenced(
-                still_referenced_templates.iter().map(String::as_str),
-                &distro,
-                &slug,
-            )
-        {
-            remove_ventoy_profile_payload_dir_nofollow(out_dir, &distro, &slug);
-        }
-    }
-    for old_arch in obsolete_archives {
-        if let Ok(rel_arch) = validate_gfl_ventoy_path(&old_arch) {
-            let disk_arch = rel_arch
-                .split('/')
-                .fold(out_dir.to_path_buf(), |acc, c| acc.join(c));
-            let _ = remove_file_nofollow(&disk_arch);
-        }
-    }
-
+    // Safe atomic order:
+    // 1. Write all new payload files + `.meta.json` sidecars FIRST so pulling the stick mid-export
+    //    never leaves `ventoy.json` referencing nonexistent templates or bridges.
     for f in &payload.ventoy_files {
         let p = f
             .path
@@ -1046,6 +1033,52 @@ pub fn export_ventoy_bundle_with_mode(
         }
     }
 
+    // 2. Atomically swap `ventoy/ventoy.json` only AFTER every referenced file is synced on disk.
+    write_and_sync(&ventoy_json_path, final_json.as_bytes())?;
+    written.push("ventoy/ventoy.json".to_string());
+
+    let still_referenced_templates: BTreeSet<String> = if obsolete_templates.is_empty() {
+        BTreeSet::new()
+    } else {
+        serde_json::from_str::<serde_json::Value>(&final_json)
+            .map(|doc| collect_referenced_gfl_ventoy_paths(&doc).0)
+            .unwrap_or_default()
+    };
+
+    // 3. Delete obsolete replaced `/gfl/ventoy/*` templates, `.meta.json`, unused per-profile
+    //    payload directories, and unused bridge archives LAST.
+    for old_tpl in obsolete_templates {
+        if let Ok(rel_tpl) = validate_gfl_ventoy_path(&old_tpl) {
+            let disk_tpl = rel_tpl
+                .split('/')
+                .fold(out_dir.to_path_buf(), |acc, c| acc.join(c));
+            let _ = remove_file_nofollow(&disk_tpl);
+        }
+        if let Some(rel_meta) = sidecar_rel_path_for_template(&old_tpl) {
+            let disk_meta = rel_meta
+                .split('/')
+                .fold(out_dir.to_path_buf(), |acc, c| acc.join(c));
+            let _ = remove_file_nofollow(&disk_meta);
+        }
+        if let Some((distro, slug, _)) = infer_distro_and_slug_from_template(&old_tpl)
+            && !is_ventoy_profile_payload_referenced(
+                still_referenced_templates.iter().map(String::as_str),
+                &distro,
+                &slug,
+            )
+        {
+            remove_ventoy_profile_payload_dir_nofollow(out_dir, &distro, &slug);
+        }
+    }
+    for old_arch in obsolete_archives {
+        if let Ok(rel_arch) = validate_gfl_ventoy_path(&old_arch) {
+            let disk_arch = rel_arch
+                .split('/')
+                .fold(out_dir.to_path_buf(), |acc, c| acc.join(c));
+            let _ = remove_file_nofollow(&disk_arch);
+        }
+    }
+
     Ok(written)
 }
 
@@ -1066,6 +1099,36 @@ fn merge_offline_cache_manifest_bytes(
     let ex_obj = ex.as_object_mut()?;
     let inc_obj = inc.as_object()?;
 
+    // Recompute deduplicated `total_bytes` so re-exporting overlapping packages/OSTree bundles
+    // does not double-count shared bytes.
+    let ex_direct_sum: u64 = ex_obj
+        .get("direct_packages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("size_bytes").and_then(|s| s.as_u64()))
+                .sum()
+        })
+        .unwrap_or(0);
+    let inc_direct_sum: u64 = inc_obj
+        .get("direct_packages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("size_bytes").and_then(|s| s.as_u64()))
+                .sum()
+        })
+        .unwrap_or(0);
+    let ex_ostree_est = ex_obj
+        .get("total_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .saturating_sub(ex_direct_sum);
+    let inc_ostree_est = inc_obj
+        .get("total_bytes")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .saturating_sub(inc_direct_sum);
     // Merge `direct_packages` by `filename` so earlier coexisting direct `.deb`/`.rpm` installers stay listed.
     if let Some(inc_pkgs) = inc_obj.get("direct_packages").and_then(|v| v.as_array()) {
         let mut merged_pkgs = ex_obj
@@ -1109,17 +1172,20 @@ fn merge_offline_cache_manifest_bytes(
         }
     }
 
-    let ex_total = ex_obj
-        .get("total_bytes")
-        .and_then(|v| v.as_u64())
+    let merged_direct_sum: u64 = ex_obj
+        .get("direct_packages")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("size_bytes").and_then(|s| s.as_u64()))
+                .sum()
+        })
         .unwrap_or(0);
-    let inc_total = inc_obj
-        .get("total_bytes")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    // Avoid double-counting overlapping OSTree runtimes when re-exporting to the same stick.
+    let merged_total = merged_direct_sum.saturating_add(ex_ostree_est.max(inc_ostree_est));
     ex_obj.insert(
         "total_bytes".into(),
-        serde_json::Value::Number(serde_json::Number::from(ex_total.saturating_add(inc_total))),
+        serde_json::Value::Number(serde_json::Number::from(merged_total)),
     );
 
     serde_json::to_vec_pretty(&ex).ok()

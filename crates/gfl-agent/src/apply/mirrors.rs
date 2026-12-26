@@ -81,6 +81,7 @@ pub(super) fn setup_mirrors(
 ) -> bool {
     match TargetOsKind::from_meta(meta) {
         TargetOsKind::FedoraAtomic => {
+            let env_dropin = paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf");
             if let ProxyPolicy::Explicit(secrets) = policy {
                 let proxy_url = secrets
                     .proxy_https
@@ -103,13 +104,14 @@ pub(super) fn setup_mirrors(
                         let body = format!(
                             "# Managed by GoForLinux\nHTTPS_PROXY={pu}\nhttps_proxy={pu}\nHTTP_PROXY={http}\nhttp_proxy={http}\nNO_PROXY={no_proxy}\nno_proxy={no_proxy}\n"
                         );
-                        let _ = write_file_mode(
-                            &paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf"),
-                            body.as_bytes(),
-                            0o644,
-                        );
+                        let _ = write_file_mode(&env_dropin, body.as_bytes(), 0o644);
                     }
+                } else {
+                    let _ = fs::remove_file(&env_dropin);
                 }
+            } else {
+                // Clear stale GoForLinux proxy drop-ins when falling back to DirectOnly / retry.
+                let _ = fs::remove_file(&env_dropin);
             }
             true
         }
@@ -119,6 +121,7 @@ pub(super) fn setup_mirrors(
                 b"// GoForLinux: never hang on a slow or dead mirror.\nAcquire::Retries \"3\";\nAcquire::http::Timeout \"20\";\nAcquire::https::Timeout \"20\";\nAcquire::http::Pipeline-Depth \"0\";\n",
                 0o644,
             );
+            let apt_proxy_dropin = paths.root_path("/etc/apt/apt.conf.d/95goforlinux-proxy");
             if let ProxyPolicy::Explicit(secrets) = policy
                 && (secrets.proxy_http.is_some() || secrets.proxy_https.is_some())
             {
@@ -136,11 +139,10 @@ pub(super) fn setup_mirrors(
                     let fixed = hs.replacen("socks5://", "socks5h://", 1);
                     pbody.push_str(&format!("Acquire::https::Proxy \"{fixed}\";\n"));
                 }
-                let _ = write_file_mode(
-                    &paths.root_path("/etc/apt/apt.conf.d/95goforlinux-proxy"),
-                    pbody.as_bytes(),
-                    0o600,
-                );
+                let _ = write_file_mode(&apt_proxy_dropin, pbody.as_bytes(), 0o600);
+            } else if matches!(policy, ProxyPolicy::DirectOnly) {
+                let _ = fs::remove_file(&apt_proxy_dropin);
+                let _ = fs::remove_file(paths.root_path("/etc/apt/apt.conf.d/90curtin-aptproxy"));
             }
             let sources = paths.root_path("/etc/apt/sources.list.d/ubuntu.sources");
             // Store backup outside `/etc/apt/sources.list.d/` so APT never emits
@@ -178,6 +180,8 @@ pub(super) fn setup_mirrors(
             dnf_conf_set(paths, "max_parallel_downloads", "10");
             dnf_conf_set(paths, "timeout", "20");
             dnf_conf_set(paths, "minrate", "30k");
+            let dnf_proxy_dropin =
+                paths.root_path("/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf");
             if let ProxyPolicy::Explicit(secrets) = policy {
                 let proxy_url = secrets
                     .proxy_https
@@ -186,17 +190,19 @@ pub(super) fn setup_mirrors(
                     .or(secrets.proxy_http.as_deref().filter(|s| !s.is_empty()));
                 if let Some(pu) = proxy_url {
                     if pu.contains('@') {
-                        let dropin =
-                            paths.root_path("/etc/dnf/libdnf5.conf.d/95-goforlinux-proxy.conf");
                         let _ = write_file_mode(
-                            &dropin,
+                            &dnf_proxy_dropin,
                             format!("[main]\nproxy={pu}\n").as_bytes(),
                             0o600,
                         );
                     } else {
                         dnf_conf_set(paths, "proxy", pu);
                     }
+                } else {
+                    let _ = fs::remove_file(&dnf_proxy_dropin);
                 }
+            } else if matches!(policy, ProxyPolicy::DirectOnly) {
+                let _ = fs::remove_file(&dnf_proxy_dropin);
             }
             let override_path = paths.root_path("/etc/dnf/repos.override.d/80-goforlinux.repo");
             if meta.dnf_override && !meta.pkg_mirrors.is_empty() {

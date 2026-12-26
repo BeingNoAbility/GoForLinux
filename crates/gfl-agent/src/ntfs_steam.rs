@@ -592,6 +592,7 @@ pub fn run_ntfs_steam(args: &[String]) -> Result<(), String> {
         PathBuf::from(plan_mp)
     };
 
+    let mut fstab_mount_point: Option<String> = None;
     if mode == "setup-fstab" {
         let (_src, fstype, uuid, mount_root) = resolve_ntfs_volume_info(&steamapps)?;
         let plan = format_fstab_plan(&fstype, &uuid, uid, gid)?;
@@ -599,6 +600,7 @@ pub fn run_ntfs_steam(args: &[String]) -> Result<(), String> {
         elevate_apply_fstab(&plan.uuid, &plan.mount_point, uid, gid)?;
         configure_flatpak_steam_sandbox(&[Path::new(&plan.mount_point)]);
         display_lib_path = compute_permanent_lib_path(&plan.mount_point, mount_root.as_deref());
+        fstab_mount_point = Some(plan.mount_point);
     } else if interactive
         && let Ok((_src, fstype, uuid, mount_root)) = resolve_ntfs_volume_info(&steamapps)
         && let Ok(plan) = format_fstab_plan(&fstype, &uuid, uid, gid)
@@ -616,13 +618,32 @@ pub fn run_ntfs_steam(args: &[String]) -> Result<(), String> {
         {
             configure_flatpak_steam_sandbox(&[Path::new(&plan.mount_point)]);
             display_lib_path = compute_permanent_lib_path(&plan.mount_point, mount_root.as_deref());
+            fstab_mount_point = Some(plan.mount_point);
         }
     }
 
-    println!(
-        "You can now add '{}' in Steam -> Settings -> Storage and launch Proton games safely!",
-        display_lib_path.display()
-    );
+    let permanent_mounted = fstab_mount_point.as_deref().is_some_and(|mp| {
+        Command::new("mountpoint")
+            .args(["-q", mp])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if fstab_mount_point.is_some() && !permanent_mounted && display_lib_path != lib_path {
+        println!(
+            "Boot-time auto-mount is configured for '{}' (active after reboot).",
+            display_lib_path.display()
+        );
+        println!(
+            "Right now, you can add '{}' in Steam -> Settings -> Storage, or reboot first and add '{}'.",
+            lib_path.display(),
+            display_lib_path.display()
+        );
+    } else {
+        println!(
+            "You can now add '{}' in Steam -> Settings -> Storage and launch Proton games safely!",
+            display_lib_path.display()
+        );
+    }
     Ok(())
 }
 

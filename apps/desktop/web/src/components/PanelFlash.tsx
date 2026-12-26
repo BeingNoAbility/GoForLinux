@@ -105,6 +105,7 @@ export function PanelFlash() {
     isBusy,
     pipelineEvents,
     maxProgressPct,
+    maxStageIdx,
     buildError,
     buildResult,
     clearBuildFeedback,
@@ -174,7 +175,7 @@ export function PanelFlash() {
   const activeStageIdx = buildResult
     ? 5
     : building
-      ? (progressInfo?.stageIdx ?? 0)
+      ? Math.max(maxStageIdx, progressInfo?.stageIdx ?? 0)
       : -1;
 
   const stages = [

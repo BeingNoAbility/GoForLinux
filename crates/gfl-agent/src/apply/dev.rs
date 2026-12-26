@@ -57,6 +57,7 @@ pub fn configure_docker_proxy(
     }
     if !paths.is_sandboxed() && !is_in_chroot() && command_exists("systemctl") {
         let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
+        let _ = run_logged(paths, "systemctl", &["try-restart", "docker.service"], &[]);
     }
 }
 

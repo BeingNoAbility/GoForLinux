@@ -408,6 +408,9 @@ enum Command {
         bundle_packages: bool,
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
+        /// Skip catalog SHA-256 verification for an explicitly supplied local `--iso` file.
+        #[arg(long)]
+        skip_checksum: bool,
         #[arg(long)]
         no_mirrors: bool,
         #[arg(long)]
@@ -431,6 +434,9 @@ enum Command {
         bundle_packages: bool,
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
+        /// Skip signed catalog SHA-256 verification for an explicitly supplied local `--image` archive.
+        #[arg(long)]
+        skip_checksum: bool,
         #[arg(long)]
         skip_speed_gate: bool,
         #[arg(long)]
@@ -483,7 +489,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         && !is_valid_github_mirror_url(gm)
     {
         return Err(CliError::Msg(format!(
-            "invalid `--github-mirror` URL `{gm}` (must be an HTTPS prefix e.g. `https://gh-proxy.org` or `{{url}}` template without credentials)"
+            "invalid `--github-mirror` URL `{}` (must be an HTTPS prefix e.g. `https://gh-proxy.org` or `{{url}}` template without credentials)",
+            gfl_schema::redact_proxy_url_credentials(gm)
         )));
     }
     let cat = if cli.refresh_catalog {
@@ -782,6 +789,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             expected_serial,
             bundle_packages,
             offline_cache_dir,
+            skip_checksum,
             no_mirrors,
             yes,
         } => {
@@ -796,6 +804,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     expected_serial,
                     bundle_packages,
                     offline_cache_dir,
+                    skip_checksum,
                     use_mirrors: !no_mirrors,
                     github_mirror: github_mirror.as_deref(),
                     yes,
@@ -812,6 +821,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             expected_serial,
             bundle_packages,
             offline_cache_dir,
+            skip_checksum,
             skip_speed_gate,
             no_mirrors,
             yes,
@@ -827,6 +837,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     expected_serial,
                     bundle_packages,
                     offline_cache_dir,
+                    skip_checksum,
                     skip_speed_gate,
                     use_mirrors: !no_mirrors,
                     github_mirror: github_mirror.as_deref(),
