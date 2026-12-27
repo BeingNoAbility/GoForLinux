@@ -18,6 +18,7 @@ import {
 import { UI_LANG_LABELS } from "../i18n";
 import { gflApi } from "../lib/ipc";
 import { useAppStore, type StepId } from "../store/appStore";
+import { LivePreviewDock } from "./LivePreviewDock";
 import { PreviewModal, RecipeModal, ToolsModal } from "./Modals";
 import { Button } from "./ui/Button";
 import { ThemeToggle } from "./ui/ThemeToggle";
@@ -51,6 +52,8 @@ export function AppShell({ children }: { children: ReactNode }) {
     : outputMode === "raw_iso_pass_through"
       ? RAW_ISO_STEPS
       : DESKTOP_STEPS;
+  const showLivePreview =
+    outputMode !== "raw_iso_pass_through" && step !== "flash";
   const currentIdx = Math.max(0, steps.indexOf(step));
   const selectedAppCount =
     software.curated_ids.length + software.flatpak_ids.length;
@@ -86,7 +89,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="h-dvh w-full overflow-hidden flex flex-col md:flex-row bg-surface-1 text-fg-primary">
       {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:w-[244px] shrink-0 h-full bg-surface-0 border-r border-border-subtle flex-col justify-between select-none">
+      <aside className="hidden md:flex md:w-[220px] xl:w-[244px] shrink-0 h-full bg-surface-0 border-r border-border-subtle flex-col justify-between select-none">
         <div className="p-3.5 border-b border-border-subtle space-y-2.5">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-lg bg-accent-solid text-accent-on flex items-center justify-center shadow-card shrink-0">
@@ -278,18 +281,15 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
         )}
 
-        {/* Scrollable Content */}
-        <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 gfl-ambient-bg">
-          <div
-            className={`${
-              step === "system" && outputMode !== "raw_iso_pass_through"
-                ? "max-w-5xl"
-                : "max-w-3xl"
-            } mx-auto`}
-          >
-            {children}
-          </div>
-        </main>
+        {/* Native Split Workspace: Scrollable Main + Flush Full-Height Right Preview Pane (lg+) / Flush Full-Width Top Dock (< lg) */}
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+          {showLivePreview && (
+            <LivePreviewDock onOpenConfigPreview={() => setPreviewOpen(true)} />
+          )}
+          <main className="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5 gfl-ambient-bg">
+            <div className="max-w-3xl mx-auto">{children}</div>
+          </main>
+        </div>
 
         {/* Step Navigation Footer */}
         <footer className="px-4 sm:px-6 py-3 bg-surface-0 border-t border-border-subtle flex items-center justify-between gap-3 shrink-0 gfl-safe-bottom">

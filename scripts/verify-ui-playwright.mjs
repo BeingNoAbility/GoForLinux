@@ -215,6 +215,22 @@ async function auditWebStudio(browser) {
       // Step 2: Apps (click footer Continue button so it works identically on desktop & mobile!)
       await page.locator("footer button").last().click();
       await page.waitForTimeout(300);
+      if (vp.width >= 1024) {
+        if (!(await previewFig.isVisible())) {
+          console.error(`[FAIL] web/${vp.name}/step2-apps: Native right Inspector Pane should stay visible on Step 2 (>= 1024px)!`);
+          failures++;
+        } else {
+          console.log(`  [INSPECTOR OK] web/${vp.name}/step2-apps: Right Inspector Pane stays live on Step 2.`);
+        }
+      } else {
+        const foldedBtn = page.locator("aside[aria-label*='Preview'] button[aria-expanded='false']").first();
+        if (!(await foldedBtn.isVisible().catch(() => false))) {
+          console.error(`[FAIL] web/${vp.name}/step2-apps: Flush top preview dock should auto-fold on Step 2 (< 1024px)!`);
+          failures++;
+        } else {
+          console.log(`  [DOCK OK] web/${vp.name}/step2-apps: Flush top preview dock auto-folded cleanly on Step 2.`);
+        }
+      }
       if (!(await checkNoHorizontalOverflow(page, `web/${vp.name}/step2-apps`))) failures++;
       if ((await runAxe(page, `web/${vp.name}/step2-apps`)).length > 0) failures++;
 
