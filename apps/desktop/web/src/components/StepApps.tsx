@@ -188,7 +188,8 @@ export function StepApps() {
                   </span>
                 </div>
                 <p className="text-xs text-fg-secondary">
-                  {pickI18n(preset.description_i18n, uiLang)}
+                  {t.apps.presetDescOverrides[preset.id] ??
+                    pickI18n(preset.description_i18n, uiLang)}
                 </p>
               </button>
             );
@@ -218,7 +219,9 @@ export function StepApps() {
               >
                 <div className="min-w-0 space-y-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-semibold text-sm">{app.name}</span>
+                    <span className="font-semibold text-sm">
+                      {t.apps.appNameOverrides[app.id] ?? app.name}
+                    </span>
                     <span
                       className={`inline-flex items-center gap-1 text-[10.5px] font-medium px-1.5 py-0.5 rounded border ${badge.className}`}
                     >
@@ -229,7 +232,8 @@ export function StepApps() {
                     </span>
                   </div>
                   <p className="text-xs text-fg-secondary line-clamp-2">
-                    {pickI18n(app.description_i18n, uiLang)}
+                    {t.apps.appDescOverrides[app.id] ??
+                      pickI18n(app.description_i18n, uiLang)}
                   </p>
                 </div>
                 <span

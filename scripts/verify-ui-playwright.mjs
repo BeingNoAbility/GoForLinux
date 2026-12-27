@@ -610,12 +610,12 @@ async function auditDesktopWorkbench(browser) {
       if ((await runAxe(page, `desktop/${vp.name}/step1-system`)).length > 0) failures++;
 
       if (vp.width === 1080) {
-        // Verify Linux To Go mode renders 6-layer host isolation banner on Step 1 and NVIDIA Open toggle on Step 2!
+        // Verify Linux To Go mode renders host-isolation banner on Step 1 and NVIDIA Open toggle on Step 2!
         await page.getByRole("button", { name: /Linux To Go/i }).first().click();
         await page.waitForTimeout(150);
         const l2gStepCount = await page.locator("aside nav button").count();
-        const l2gSafeVisible = await page.getByText(/6-Layer Host Isolation Active/i).first().isVisible().catch(() => false);
-        const l2gSidebarBadge = await page.getByText(/6-Layer Isolation/i).first().isVisible().catch(() => false);
+        const l2gSafeVisible = await page.getByText(/Runs independently on your external drive/i).first().isVisible().catch(() => false);
+        const l2gSidebarBadge = await page.getByText(/Host-Isolated/i).first().isVisible().catch(() => false);
         if (l2gStepCount !== 4 || !l2gSafeVisible || !l2gSidebarBadge) {
           console.error(`[FAIL] Linux To Go Step 1 checks failed (steps=${l2gStepCount}, safe=${l2gSafeVisible}, badge=${l2gSidebarBadge})!`);
           failures++;
@@ -625,18 +625,18 @@ async function auditDesktopWorkbench(browser) {
         if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step1-l2g`))) failures++;
         if ((await runAxe(page, `desktop/${vp.name}/step1-l2g`)).length > 0) failures++;
 
-        // Verify Raw ISO Pass-Through collapses sidebar steps to 2 AND hides Recipes & Audit Config (UI-BUG-5)!
-        await page.getByRole("button", { name: /Raw ISO Pass-Through/i }).first().click();
+        // Verify Raw ISO collapses sidebar steps to 2 AND hides Recipes & View Config (UI-BUG-5)!
+        await page.getByRole("button", { name: /Raw ISO/i }).first().click();
         await page.waitForTimeout(150);
         const rawStepCount = await page.locator("aside nav button").count();
-        const auditHiddenInRaw = !(await page.getByRole("button", { name: /Audit Config/i }).first().isVisible().catch(() => false));
+        const auditHiddenInRaw = !(await page.getByRole("button", { name: /View Config/i }).first().isVisible().catch(() => false));
         if (rawStepCount !== 2 || !auditHiddenInRaw) {
           console.error(`[FAIL] Raw ISO checks failed (steps=${rawStepCount}, auditHidden=${auditHiddenInRaw})!`);
           failures++;
         } else {
-          console.log("  [UX OK] Raw ISO Pass-Through collapsed sidebar to 2 steps and hid Audit Config/Recipes.");
+          console.log("  [UX OK] Raw ISO collapsed sidebar to 2 steps and hid View Config/Recipes.");
         }
-        await page.getByRole("button", { name: /Ubuntu 26\.04 LTS \(Pre-Configured\)/i }).first().click();
+        await page.getByRole("button", { name: /Ubuntu 26\.04 LTS \(Ready-to-Use Installer\)/i }).first().click();
         await page.waitForTimeout(150);
       }
 
@@ -647,7 +647,7 @@ async function auditDesktopWorkbench(browser) {
       if ((await runAxe(page, `desktop/${vp.name}/step2-apps`)).length > 0) failures++;
 
       if (vp.width === 1080) {
-        const hasStage2Badge = await page.getByText(/Online After First Boot/i).first().isVisible().catch(() => false);
+        const hasStage2Badge = await page.getByText(/Online Auto-Install/i).first().isVisible().catch(() => false);
         const hasGpuHint = await page.getByText(/NVIDIA GeForce RTX 4070/i).first().isVisible().catch(() => false);
         const hasOnlineVaultHonesty = await page.getByText(/Online Install · /i).first().isVisible().catch(() => false);
         if (!hasStage2Badge || !hasGpuHint || !hasOnlineVaultHonesty) {
@@ -781,7 +781,7 @@ async function auditDesktopWorkbench(browser) {
         }
 
         // Verify <30 MiB ESP blocks Flash CTA on "This PC", and switching to "Another PC" unblocks it!
-        const flashCta = page.locator("main button[type='button']").filter({ hasText: /create pre-configured|create linux|制作/i }).last();
+        const flashCta = page.locator("main button[type='button']").filter({ hasText: /create ready-to-use|create linux|制作/i }).last();
         if (!(await flashCta.isDisabled())) {
           console.error("[FAIL] Flash CTA was NOT disabled despite <30 MiB ESP blocker on 'This PC'!");
           failures++;
@@ -812,9 +812,9 @@ async function auditDesktopWorkbench(browser) {
         await page.getByRole("checkbox", { name: /sign in automatically/i }).click();
         await page.locator("aside nav button").nth(3).click();
         await page.waitForTimeout(200);
-        await page.getByRole("button", { name: /Advanced: Single-Disk Full Unattended Wipe/i }).click();
+        await page.getByRole("button", { name: /Advanced: Single-Disk Full Automatic Wipe/i }).click();
         await page.waitForTimeout(100);
-        await page.getByRole("button", { name: /Single-Disk Full Unattended Wipe/i }).last().click();
+        await page.getByRole("button", { name: /Single-Disk Full Automatic Wipe/i }).last().click();
         await page.waitForTimeout(150);
         const disableAutoLoginBtn = page.getByRole("button", { name: /Disable Auto-Login/i }).first();
         const blockedBeforeFix = await flashCta.isDisabled();

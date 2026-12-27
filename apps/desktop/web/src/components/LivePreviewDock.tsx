@@ -67,18 +67,18 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
       : t.system.imes[previewModel.imePreset];
 
   const stackParts: string[] = [];
-  if (experience.zero_snap_experience) stackParts.push("Zero-Snap");
+  if (experience.zero_snap_experience) stackParts.push(isZh ? "Flatpak 桌面" : "Flatpak");
   if (outputMode === "linux_to_go") {
     if (experience.togo_nvidia_open) stackParts.push("NVIDIA Open");
   } else if (experience.auto_gpu_driver) {
-    stackParts.push("GPU");
+    stackParts.push(isZh ? "显卡驱动" : "GPU");
   }
   if (experience.container_runtime && experience.container_runtime !== "none") {
     stackParts.push(experience.container_runtime === "docker" ? "Docker" : "Podman");
   }
-  if (experience.dev_toolchain) stackParts.push("Dev");
-  if (experience.gaming_ready) stackParts.push("Gaming");
-  if (vaultEnabled) stackParts.push("GFL_VAULT");
+  if (experience.dev_toolchain) stackParts.push(isZh ? "开发工具" : "Dev");
+  if (experience.gaming_ready) stackParts.push(isZh ? "游戏套件" : "Gaming");
+  if (vaultEnabled) stackParts.push(isZh ? "离线打包" : "Offline");
   const stackSummary = stackParts.length > 0 ? stackParts.join(" · ") : p.summaryStackBase;
 
   const statusBadgeText =

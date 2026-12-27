@@ -1,20 +1,14 @@
 import { HardDrive, ShieldCheck, Sparkles, Usb } from "lucide-react";
-import { pickI18n } from "../i18n";
 import { useAppStore } from "../store/appStore";
 import { PersonalizeDesktopPanel } from "./PersonalizeDesktopPanel";
 
 export function StepSystem() {
   const t = useAppStore((s) => s.t);
-  const uiLang = useAppStore((s) => s.uiLang);
   const isTauri = useAppStore((s) => s.isTauri);
-  const catalog = useAppStore((s) => s.catalog);
-  const distroId = useAppStore((s) => s.distroId);
   const output = useAppStore((s) => s.output);
   const lastPrimaryMode = useAppStore((s) => s.lastPrimaryMode);
   const setOutputMode = useAppStore((s) => s.setOutputMode);
 
-  const distro =
-    catalog.distros.find((d) => d.id === distroId) ?? catalog.distros[0];
   const activePrimary =
     output.mode === "usb_uefi" ||
     output.mode === "linux_to_go" ||
@@ -50,7 +44,7 @@ export function StepSystem() {
             <span className="inline-flex items-center gap-1.5 max-w-full min-w-0 text-xs font-semibold px-2.5 py-0.5 rounded-xl bg-accent-soft text-accent-fg border border-accent-border">
               <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
               <span className="min-w-0 whitespace-normal leading-snug">
-                {pickI18n(distro?.scene_badge_i18n, uiLang, t.system.flagshipBadge)}
+                {t.system.flagshipBadge}
               </span>
             </span>
           </div>
@@ -101,7 +95,7 @@ export function StepSystem() {
           >
             <div className="inline-flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-xl bg-surface-1 text-fg-secondary border border-border-subtle">
               <Usb className="w-3 h-3 text-accent-fg shrink-0" aria-hidden="true" />
-              <span>Tier 2</span>
+              <span>{t.system.modeRawIsoBadge}</span>
             </div>
             <div className="font-semibold text-sm text-fg-primary">
               {t.system.modeRawIso}
