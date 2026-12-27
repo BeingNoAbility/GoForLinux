@@ -1,6 +1,6 @@
 [package]
 name = "goforlinux-desktop"
-version = "1.0.0-rc.6"
+version = "1.0.0-rc.7"
 description = "GoForLinux — Pre-Configured Ubuntu 26.04 LTS UEFI Installer & Verified Flasher"
 edition = "2024"
 license = "MIT"
