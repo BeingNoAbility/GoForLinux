@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use gfl_schema::WifiConfig;
 
+#[cfg(target_os = "linux")]
+use crate::linux_sysfs::parse_linux_esp_mount_point;
 #[cfg(any(not(target_os = "macos"), test))]
 use crate::linux_sysfs::{
-    detect_linux_dmi_oem_hotkey_at, detect_linux_intel_vmd_at, parse_linux_esp_mount_point,
-    parse_proc_meminfo_total_bytes, scan_linux_internal_disks_at, scan_linux_pci_gpus_at,
-    scan_linux_wifi_adapters_at,
+    detect_linux_dmi_oem_hotkey_at, detect_linux_intel_vmd_at, parse_proc_meminfo_total_bytes,
+    scan_linux_internal_disks_at, scan_linux_pci_gpus_at, scan_linux_wifi_adapters_at,
 };
 #[cfg(any(target_os = "macos", test))]
 use crate::macos_disks::parse_plist_xml;
