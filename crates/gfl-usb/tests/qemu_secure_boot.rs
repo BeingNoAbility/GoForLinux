@@ -209,7 +209,12 @@ fn qemu_ovmf_secure_boot_boots_gpt3_raw_iso_layout() {
         &std::fs::read_to_string(repo_root().join("tests/fixtures/ubuntu-global.json")).unwrap(),
     )
     .unwrap();
-    let mut payload = gfl_adapter::generate_payload(&intent, &cat).unwrap();
+    let mut payload = gfl_adapter::generate_payload_with_passphrase(
+        &intent,
+        &cat,
+        Some("QemuSecureBootPass2026"),
+    )
+    .unwrap();
     payload.boot_menu.timeout_secs = 60;
 
     let usb_img = tmp.path().join("gfl-gpt3-sb.img");

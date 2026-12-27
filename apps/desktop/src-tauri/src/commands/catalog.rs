@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use gfl_adapter::generate_payload;
+use gfl_adapter::generate_payload_with_passphrase;
 use gfl_adapter::grub::render_gpt3_grub_cfg;
 use gfl_catalog::flathub::{FlathubAppCard, FlathubClient};
 use gfl_engine::speedtest::{DistroSpeedtestBundle, run_distro_speedtest_bundle_with_options};
@@ -505,7 +505,11 @@ pub async fn preview_payload(
     state: State<'_, AppState>,
 ) -> Result<PayloadPreview, String> {
     let cat = state.catalog.read().await.catalog.clone();
-    let payload = generate_payload(&intent, &cat).map_err(|e| e.to_string())?;
+    // Use an ephemeral placeholder passphrase strictly for read-only payload preview so
+    // previewing an intent with Wi-Fi or target proxy accurately renders `secrets.age` &
+    // `pam-auth-update` without transmitting the user's real login password over preview IPC.
+    let payload = generate_payload_with_passphrase(&intent, &cat, Some("gfl-preview-ephemeral"))
+        .map_err(|e| e.to_string())?;
     let grub_cfg_preview = render_gpt3_grub_cfg(&payload.boot_menu);
     let primary = payload
         .overlay_files
@@ -580,7 +584,8 @@ mod tests {
                 bundle_offline_packages: false,
             },
         };
-        let payload = generate_payload(&intent, &cat).unwrap();
+        let payload =
+            generate_payload_with_passphrase(&intent, &cat, Some("gfl-preview-ephemeral")).unwrap();
         let grub_cfg = render_gpt3_grub_cfg(&payload.boot_menu);
         assert_eq!(payload.volume_label, "CIDATA");
         assert!(payload.overlay_files.iter().any(|f| f.path == "user-data"));

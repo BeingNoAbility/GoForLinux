@@ -1,7 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gfl_adapter::generate_payload;
 use gfl_catalog::flathub::FlathubClient;
 use gfl_download::{
     DownloadEvent, OfflineBundleRequest, OfflineCacheEvent, prefetch_offline_bundle_with_request,
@@ -186,7 +185,15 @@ pub async fn cmd_prefetch_packages(
     if !use_mirrors {
         intent.mirrors.use_mirrors = false;
     }
-    let _ = generate_payload(&intent, cat)?;
+    intent.validate().map_err(|errs| {
+        CliError::Msg(
+            errs.into_iter()
+                .map(|e| e.to_string())
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    })?;
+    let _ = cat.distro(&intent.target.distro_id)?;
     let client = gfl_engine::build_http_client_for_proxy(&intent.network.proxy)?;
     let cache_root = default_cache_root().join("offline-packages");
     let manifest = prefetch_offline_bundle_with_request(
