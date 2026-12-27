@@ -4,6 +4,7 @@ export interface ToggleProps {
   id?: string;
   checked: boolean;
   disabled?: boolean;
+  inline?: boolean;
   onChange: (checked: boolean) => void;
   label: string;
   description?: string;
@@ -18,6 +19,7 @@ export function Toggle({
   id,
   checked,
   disabled = false,
+  inline = false,
   onChange,
   label,
   description,
@@ -31,11 +33,13 @@ export function Toggle({
       aria-checked={checked}
       disabled={disabled}
       onClick={() => onChange(!checked)}
-      className={`gfl-touch-target w-full text-left inline-flex items-start gap-2.5 text-xs cursor-pointer select-none disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
+      className={`gfl-touch-target text-left gap-2.5 text-xs cursor-pointer select-none disabled:opacity-50 disabled:cursor-not-allowed ${
+        inline ? "inline-flex items-center w-auto" : "flex items-start w-full"
+      } ${className}`}
     >
       <span
         aria-hidden="true"
-        className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
+        className={`${inline ? "" : "mt-0.5"} w-4 h-4 rounded flex items-center justify-center border transition shrink-0 ${
           checked
             ? "bg-accent-solid border-accent-solid text-accent-on"
             : "bg-surface-well border-border-control text-transparent"
@@ -43,7 +47,7 @@ export function Toggle({
       >
         <Check className="w-3 h-3 stroke-[2.75]" />
       </span>
-      <span className="space-y-0.5 min-w-0 flex-1">
+      <span className={`space-y-0.5 min-w-0 ${inline ? "" : "flex-1"}`}>
         <span className="block font-semibold text-fg-primary leading-snug">
           {label}
         </span>

@@ -15,7 +15,7 @@ export const zhCN: Dictionary = {
     back: "上一步",
     next: "下一步",
     tools: "磁盘与缓存工具",
-    recipes: "配方导入/导出",
+    recipes: "配方",
     preview: "审查配置",
     hardwareOk: "硬件检查通过",
     hardwareWarn: "查看硬件提示",
@@ -274,6 +274,9 @@ export const zhCN: Dictionary = {
   },
   flash: {
     title: "体检、安全策略与制作",
+    rawIsoTitle: "Raw ISO 原样直刷",
+    rawIsoSubtitle:
+      "选择任意本地 Linux ISO 与目标 U 盘，逐字节直写并执行 100% SHA-256 回读校验。",
     webTitle: "分享配方或用桌面版制作 U 盘",
     subtitle: "写入前核验主机兼容、安全策略与目标磁盘标识，守护宿主机原有数据。",
     doctorTitle: "双系统与主机硬件体检",
@@ -385,7 +388,7 @@ export const zhCN: Dictionary = {
       "首次启动时会自动在离线状态下初始化第 4 分区持久化 Ubuntu 26.04 LTS 系统（约 2–4 分钟），完成后自动重启直达 GNOME 50 桌面。",
       "首次进入桌面后，第 3 分区（GFL_VAULT）即变为干净的 Windows/macOS/Linux 跨系统共享盘，第 2 分区永久保留离线救援与恢复出厂能力。",
     ],
-    fixBlockerLink: "去修复 →",
+    fixBlockerLink: "去修复",
     preflightSummaryTitle: "最终安全核对摘要",
     summaryMode: "输出模式",
     summaryTarget: "写入目标",

@@ -61,7 +61,13 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
   };
 
   return (
-    <Modal open={open} onClose={onClose} labelledBy={titleId} srTitle={t.modals.recipeTitle}>
+    <Modal
+      open={open}
+      onClose={onClose}
+      labelledBy={titleId}
+      srTitle={t.modals.recipeTitle}
+      maxWidthClass="max-w-xl"
+    >
       <div className="rounded-2xl bg-surface-2 border border-border-subtle shadow-elevated p-5 space-y-4">
         <div className="flex items-center justify-between">
           <h2 id={titleId} className="font-semibold text-base">

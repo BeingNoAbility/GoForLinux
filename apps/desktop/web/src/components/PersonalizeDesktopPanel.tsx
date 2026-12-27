@@ -134,6 +134,7 @@ export function PersonalizeDesktopPanel() {
           </div>
 
           <Toggle
+            inline
             checked={Boolean(experience.night_light)}
             onChange={(v) => setExperience({ night_light: v })}
             label={p.nightLight}
@@ -266,7 +267,7 @@ export function PersonalizeDesktopPanel() {
               />
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle">
+            <div className="grid grid-cols-1 @md:grid-cols-2 @2xl:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle">
               <div className="space-y-1">
                 <label
                   htmlFor="gfl-select-clock"
@@ -323,7 +324,7 @@ export function PersonalizeDesktopPanel() {
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle">
+            <div className="grid grid-cols-1 @md:grid-cols-2 @2xl:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle">
               <div className="space-y-1">
                 <label
                   htmlFor="gfl-select-shell"

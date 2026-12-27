@@ -208,57 +208,59 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
             <dl className="divide-y divide-border-subtle rounded-xl bg-surface-1 border border-border-subtle px-3 text-xs">
               <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryAppearance}</dt>
-                <dd className="font-medium text-right truncate flex items-center gap-1.5 min-w-0">
+                <dd className="font-medium text-right flex items-center justify-end gap-1.5 min-w-0">
                   <span
                     className="w-2.5 h-2.5 rounded-full shrink-0"
                     style={{ backgroundColor: accent.hex }}
                     aria-hidden="true"
                   />
-                  <span className="truncate">
+                  <span className="leading-snug">
                     {previewModel.colorScheme === "dark" ? p.dark : p.light} ·{" "}
                     {isZh ? accent.zh : accent.en}
                   </span>
                 </dd>
               </div>
-              <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
+              <div className="py-1.5 lg:py-2 flex items-baseline justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryDesktop}</dt>
-                <dd className="font-medium text-right truncate">
+                <dd className="font-medium text-right leading-snug min-w-0 break-words">
                   {layoutName} · {isZh ? wp.zh : wp.en}
                 </dd>
               </div>
-              <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
+              <div className="py-1.5 lg:py-2 flex items-baseline justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryBrowser}</dt>
-                <dd className="font-medium capitalize text-right truncate">
+                <dd className="font-medium capitalize text-right leading-snug min-w-0">
                   {previewModel.defaultBrowser}
                 </dd>
               </div>
-              <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
+              <div className="py-1.5 lg:py-2 flex items-baseline justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryTerminal}</dt>
-                <dd className="font-mono text-[11px] text-right truncate">
+                <dd className="font-mono text-[11px] text-right leading-snug min-w-0 break-words">
                   {previewModel.userShell} · {palette.label} ·{" "}
                   {TERMINAL_FONT_LABELS[previewModel.terminalFont]}
                 </dd>
               </div>
-              <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
+              <div className="py-1.5 lg:py-2 flex items-baseline justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryIme}</dt>
-                <dd className="font-medium text-right truncate">{imeSummary}</dd>
+                <dd className="font-medium text-right leading-snug min-w-0 break-words">
+                  {imeSummary}
+                </dd>
               </div>
-              <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
+              <div className="py-1.5 lg:py-2 flex items-baseline justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryStack}</dt>
-                <dd className="text-[11px] text-fg-primary font-medium text-right truncate">
+                <dd className="text-[11px] text-fg-primary font-medium text-right leading-snug min-w-0 break-words">
                   {stackSummary}
                 </dd>
               </div>
-              <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
+              <div className="py-1.5 lg:py-2 flex items-baseline justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryApps}</dt>
                 <dd className="font-mono text-right">
                   {selectedApps} {t.apps.selectedCount}
                 </dd>
               </div>
               {isTauri && (
-                <div className="hidden lg:flex py-2 items-center justify-between gap-2">
+                <div className="hidden lg:flex py-2 items-baseline justify-between gap-2">
                   <dt className="text-fg-secondary shrink-0">{p.summaryHost}</dt>
-                  <dd className="font-mono text-[11px] text-right truncate">
+                  <dd className="font-mono text-[11px] text-right leading-snug min-w-0 break-words">
                     {previewModel.usernameLabel}@{previewModel.hostnameLabel}
                     {previewModel.wifiSsid ? ` · ${previewModel.wifiSsid}` : ""}
                   </dd>

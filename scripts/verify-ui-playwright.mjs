@@ -124,17 +124,108 @@ async function runAxe(page, label) {
 }
 
 async function checkNoHorizontalOverflow(page, label) {
-  const metrics = await page.evaluate(() => ({
-    scrollWidth: document.documentElement.scrollWidth,
-    innerWidth: window.innerWidth,
-  }));
-  if (metrics.scrollWidth > metrics.innerWidth + 1) {
-    console.error(
-      `[OVERFLOW FAIL] ${label}: scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth}`,
+  const metrics = await page.evaluate(() => {
+    const visible = (el) => {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
+        return false;
+      }
+      const r = el.getBoundingClientRect();
+      return r.width > 0.5 && r.height > 0.5;
+    };
+
+    const issues = [];
+    if (document.documentElement.scrollWidth > window.innerWidth + 1) {
+      issues.push(
+        `root_overflow: scrollWidth=${document.documentElement.scrollWidth} > innerWidth=${window.innerWidth}`,
+      );
+    }
+
+    for (const dlg of Array.from(document.querySelectorAll("[role='dialog']"))) {
+      if (!visible(dlg)) continue;
+      const r = dlg.getBoundingClientRect();
+      if (r.top < 4 || r.bottom > window.innerHeight - 4) {
+        issues.push(
+          `dialog_viewport_clip: top=${Math.round(r.top)} bottom=${Math.round(r.bottom)} viewportH=${window.innerHeight}`,
+        );
+      }
+    }
+
+    const containers = Array.from(
+      document.querySelectorAll("section, button, a, [role='dialog'], aside, header, footer"),
     );
+    for (const parent of containers) {
+      if (!visible(parent)) continue;
+      const pStyle = getComputedStyle(parent);
+      if (pStyle.overflowX === "auto" || pStyle.overflowX === "scroll") continue;
+      const pr = parent.getBoundingClientRect();
+
+      if (
+        parent.scrollWidth > parent.clientWidth + 2 &&
+        pStyle.textOverflow !== "ellipsis" &&
+        pStyle.overflowX !== "hidden"
+      ) {
+        issues.push(
+          `element_overflow(${parent.tagName}): scrollWidth=${parent.scrollWidth} > clientWidth=${parent.clientWidth} "${(parent.textContent || "").trim().slice(0, 40)}"`,
+        );
+      }
+
+      const kids = parent.querySelectorAll("span, div, p, h1, h2, h3, label, button, a, input, select");
+      for (const child of kids) {
+        if (!visible(child)) continue;
+        let cur = child.parentElement;
+        let clipped = false;
+        while (cur && cur !== parent) {
+          const cs = getComputedStyle(cur);
+          if (["hidden", "auto", "scroll", "clip"].includes(cs.overflowX)) {
+            clipped = true;
+            break;
+          }
+          cur = cur.parentElement;
+        }
+        if (clipped) continue;
+        const cr = child.getBoundingClientRect();
+        if (cr.right > pr.right + 1.5 || cr.left < pr.left - 1.5) {
+          issues.push(
+            `child_escapes_parent(${parent.tagName}>${child.tagName}): child[${Math.round(cr.left)}..${Math.round(cr.right)}] > parent[${Math.round(pr.left)}..${Math.round(pr.right)}] "${(child.textContent || "").trim().slice(0, 40)}"`,
+          );
+        }
+      }
+    }
+
+    const grids = Array.from(document.querySelectorAll("[class*='grid-cols-']"));
+    for (const grid of grids) {
+      if (!visible(grid)) continue;
+      const children = Array.from(grid.children).filter(visible);
+      for (let i = 0; i < children.length; i++) {
+        const a = children[i].getBoundingClientRect();
+        for (let j = i + 1; j < children.length; j++) {
+          const b = children[j].getBoundingClientRect();
+          const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+          const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+          if (ox > 1.5 && oy > 1.5) {
+            issues.push(`sibling_overlap: grid children ${i}&${j} overlap by ${Math.round(ox)}x${Math.round(oy)}px`);
+          }
+        }
+      }
+    }
+
+    return {
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      issues: Array.from(new Set(issues)),
+    };
+  });
+  if (metrics.issues.length > 0) {
+    console.error(`[OVERFLOW FAIL] ${label}: ${metrics.issues.length} layout/geometry violation(s):`);
+    for (const msg of metrics.issues.slice(0, 10)) {
+      console.error(`  - ${msg}`);
+    }
     return false;
   }
-  console.log(`  [LAYOUT OK] ${label}: scrollWidth=${metrics.scrollWidth} <= innerWidth=${metrics.innerWidth}`);
+  console.log(
+    `  [LAYOUT OK] ${label}: scrollWidth=${metrics.scrollWidth} <= innerWidth=${metrics.innerWidth} (0 element escapes)`,
+  );
   return true;
 }
 
@@ -253,6 +344,17 @@ async function auditWebStudio(browser) {
       // Step 3: Handoff / Share
       await page.locator("footer button").last().click();
       await page.waitForTimeout(300);
+      const webLastHasNext = await page
+        .locator("footer")
+        .getByRole("button", { name: /continue|next|下一步/i })
+        .isVisible()
+        .catch(() => false);
+      if (webLastHasNext) {
+        console.error(`[FAIL] web/${vp.name}/step3-handoff: Footer still displays a Next/Continue button on the final step!`);
+        failures++;
+      } else {
+        console.log(`  [FOOTER OK] web/${vp.name}/step3-handoff: Final step hides Next/Continue button.`);
+      }
       if (!(await checkNoHorizontalOverflow(page, `web/${vp.name}/step3-handoff`))) failures++;
       if ((await runAxe(page, `web/${vp.name}/step3-handoff`)).length > 0) failures++;
 
@@ -586,6 +688,15 @@ async function auditDesktopWorkbench(browser) {
       // Step 4: Review & Create
       await page.locator("aside nav button").nth(3).click();
       await page.waitForTimeout(400);
+      const deskLastHasNext = await page
+        .locator("footer")
+        .getByRole("button", { name: /continue|next|下一步/i })
+        .isVisible()
+        .catch(() => false);
+      if (deskLastHasNext) {
+        console.error(`[FAIL] desktop/${vp.name}/step4-flash: Footer still displays a Next/Continue button on Step 4!`);
+        failures++;
+      }
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step4-flash`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step4-flash`)).length > 0) failures++;
 
@@ -663,6 +774,7 @@ async function auditDesktopWorkbench(browser) {
           } else {
             console.log("  [TOOLS OK] ToolsModal Restore USB confirmation gate echoed 'E: MY_USB'.");
           }
+          if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/tools-modal`))) failures++;
           if ((await runAxe(page, `desktop/${vp.name}/tools-modal`)).length > 0) failures++;
           await page.keyboard.press("Escape");
           await page.waitForTimeout(200);
@@ -756,6 +868,11 @@ async function auditDesktopWorkbench(browser) {
         }
         if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step4-flash-zh-CN`))) failures++;
         if ((await runAxe(page, `desktop/${vp.name}/step4-flash-zh-CN`)).length > 0) failures++;
+        // Also verify zh-CN Step 1 mode cards have zero pill/element overflow!
+        await page.locator("aside nav button").nth(0).click();
+        await page.waitForTimeout(200);
+        if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step1-system-zh-CN`))) failures++;
+        if ((await runAxe(page, `desktop/${vp.name}/step1-system-zh-CN`)).length > 0) failures++;
       }
 
       await context.close();

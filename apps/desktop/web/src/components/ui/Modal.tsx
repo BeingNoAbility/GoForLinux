@@ -75,7 +75,7 @@ export function Modal({
     >
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-50 bg-overlay-backdrop backdrop-blur-xs" />
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 pointer-events-none">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 pointer-events-none">
           <Dialog.Content
             ref={contentRef}
             aria-modal="true"
@@ -128,7 +128,7 @@ export function Modal({
                 event.preventDefault();
               }
             }}
-            className={`${maxWidthClass} w-full outline-none pointer-events-auto max-h-[92vh] overflow-y-auto`}
+            className={`${maxWidthClass} w-full outline-none pointer-events-auto max-h-[calc(100dvh-3rem)] rounded-2xl overflow-y-auto shadow-elevated`}
           >
             {/* Visually hidden Radix Title ensures Radix's dev a11y check is always satisfied while
                 `aria-labelledby={labelledBy}` points assistive tech to the visible heading. */}

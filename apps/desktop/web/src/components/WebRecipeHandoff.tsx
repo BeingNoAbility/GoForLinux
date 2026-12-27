@@ -61,7 +61,7 @@ export function WebRecipeHandoff() {
         <p className="text-sm text-fg-secondary mt-1">{t.flash.webMobileTip}</p>
       </div>
 
-      <DesktopPreviewCard model={previewModel} compact uiLang={uiLang} />
+      <DesktopPreviewCard model={previewModel} uiLang={uiLang} />
 
       {outputMode === "linux_to_go" && (
         <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-fg-primary flex items-start gap-2.5 leading-relaxed">
@@ -71,7 +71,12 @@ export function WebRecipeHandoff() {
       )}
 
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
-        <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary">
+        <div
+          tabIndex={0}
+          role="region"
+          aria-label={t.flash.webCopyLink}
+          className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary max-h-24 overflow-y-auto select-all"
+        >
           {shareUrl}
         </div>
         <div className="flex flex-wrap gap-2">

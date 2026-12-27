@@ -107,7 +107,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="h-dvh w-full overflow-hidden flex flex-col md:flex-row bg-surface-1 text-fg-primary">
       {/* Desktop Sidebar */}
-      <aside className="hidden md:flex md:w-[220px] xl:w-[244px] shrink-0 h-full bg-surface-0 border-r border-border-subtle flex-col justify-between select-none">
+      <aside className="hidden md:flex md:w-[228px] xl:w-[244px] shrink-0 h-full bg-surface-0 border-r border-border-subtle flex-col justify-between select-none">
         <div className="p-3.5 border-b border-border-subtle space-y-2.5">
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-lg bg-accent-solid text-accent-on flex items-center justify-center shadow-card shrink-0">
@@ -372,38 +372,46 @@ export function AppShell({ children }: { children: ReactNode }) {
           {showLivePreview && (
             <LivePreviewDock onOpenConfigPreview={() => setPreviewOpen(true)} />
           )}
-          <main className="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5 gfl-ambient-bg">
+          <main className="@container flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5 gfl-ambient-bg">
             <div className="max-w-3xl mx-auto">{children}</div>
           </main>
         </div>
 
         {/* Step Navigation Footer */}
-        <footer className="px-4 sm:px-6 py-3 bg-surface-0 border-t border-border-subtle flex items-center justify-between gap-3 shrink-0 gfl-safe-bottom">
-          <Button
-            variant="secondary"
-            disabled={currentIdx === 0 || building}
-            leftIcon={<ArrowLeft className="w-4 h-4" aria-hidden="true" />}
-            onClick={() => {
-              if (currentIdx > 0 && canSwitchStep) setStep(steps[currentIdx - 1]);
-            }}
-          >
-            {t.nav.back}
-          </Button>
-          <div className="text-xs text-fg-muted font-medium">
-            {currentIdx + 1} / {steps.length} · {stepMeta[step].label}
+        <footer className="px-4 sm:px-6 py-3 bg-surface-0 border-t border-border-subtle grid grid-cols-[1fr_auto_1fr] items-center gap-3 shrink-0 gfl-safe-bottom">
+          <div className="justify-self-start">
+            {currentIdx > 0 && (
+              <Button
+                variant="secondary"
+                disabled={building}
+                leftIcon={<ArrowLeft className="w-4 h-4" aria-hidden="true" />}
+                onClick={() => {
+                  if (currentIdx > 0 && canSwitchStep) setStep(steps[currentIdx - 1]);
+                }}
+              >
+                {t.nav.back}
+              </Button>
+            )}
           </div>
-          <Button
-            variant="primary"
-            disabled={currentIdx >= steps.length - 1 || building}
-            rightIcon={<ArrowRight className="w-4 h-4" aria-hidden="true" />}
-            onClick={() => {
-              if (currentIdx < steps.length - 1 && canSwitchStep) {
-                setStep(steps[currentIdx + 1]);
-              }
-            }}
-          >
-            {t.nav.next}
-          </Button>
+          <div className="text-xs text-fg-muted font-medium text-center">
+            {currentIdx + 1} / {steps.length} · {stepMeta[step].short}
+          </div>
+          <div className="justify-self-end">
+            {currentIdx < steps.length - 1 && (
+              <Button
+                variant="primary"
+                disabled={building}
+                rightIcon={<ArrowRight className="w-4 h-4" aria-hidden="true" />}
+                onClick={() => {
+                  if (currentIdx < steps.length - 1 && canSwitchStep) {
+                    setStep(steps[currentIdx + 1]);
+                  }
+                }}
+              >
+                {t.nav.next}
+              </Button>
+            )}
+          </div>
         </footer>
       </div>
 

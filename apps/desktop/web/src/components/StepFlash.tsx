@@ -276,8 +276,12 @@ export function StepFlash() {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">{t.flash.title}</h1>
-        <p className="text-sm text-fg-secondary mt-1">{t.flash.subtitle}</p>
+        <h1 className="text-xl font-semibold tracking-tight">
+          {isRawIso ? t.flash.rawIsoTitle : t.flash.title}
+        </h1>
+        <p className="text-sm text-fg-secondary mt-1">
+          {isRawIso ? t.flash.rawIsoSubtitle : t.flash.subtitle}
+        </p>
       </div>
 
       <DualBootDoctor />
@@ -322,8 +326,9 @@ export function StepFlash() {
                 <Usb className="w-4 h-4 text-accent-fg" aria-hidden="true" />
                 {t.flash.usbTargetTitle}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Toggle
+                  inline
                   checked={allowFixedUsb}
                   onChange={setAllowFixedUsb}
                   label={t.flash.includeFixedUsb}
@@ -506,29 +511,28 @@ export function StepFlash() {
         <div className="text-xs font-semibold text-fg-secondary">
           {t.flash.preflightSummaryTitle}
         </div>
-        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
-          <div className="flex justify-between gap-2">
-            <dt className="text-fg-muted shrink-0">{t.flash.summaryMode}</dt>
-            <dd className="font-medium text-right truncate">{t.flash.modes[output.mode]}</dd>
-          </div>
-          <div className="flex justify-between gap-2">
-            <dt className="text-fg-muted shrink-0">{t.flash.summaryTarget}</dt>
-            <dd className="font-mono text-[11px] text-right truncate">
-              {isUsbTarget
+        <dl className="divide-y divide-border-subtle text-xs">
+          {[
+            [t.flash.summaryMode, t.flash.modes[output.mode], false],
+            [
+              t.flash.summaryTarget,
+              isUsbTarget
                 ? selectedDisk
                   ? `${selectedDisk.model} (${formatGiB(selectedDisk.size_bytes)})`
                   : "—"
-                : outputPath}
-            </dd>
-          </div>
-          <div className="flex justify-between gap-2">
-            <dt className="text-fg-muted shrink-0">{t.flash.summarySafety}</dt>
-            <dd className="font-medium text-right truncate">{summarySafetyText}</dd>
-          </div>
-          <div className="flex justify-between gap-2">
-            <dt className="text-fg-muted shrink-0">{t.flash.summaryPayload}</dt>
-            <dd className="font-medium text-right truncate">{summaryPayloadText}</dd>
-          </div>
+                : outputPath,
+              true,
+            ],
+            [t.flash.summarySafety, summarySafetyText, false],
+            [t.flash.summaryPayload, summaryPayloadText, false],
+          ].map(([label, val, mono]) => (
+            <div key={String(label)} className="py-1.5 first:pt-0 last:pb-0 flex items-baseline justify-between gap-3">
+              <dt className="text-fg-muted shrink-0">{label}</dt>
+              <dd className={`${mono ? "font-mono text-[11px]" : "font-medium"} text-right break-words min-w-0`}>
+                {val}
+              </dd>
+            </div>
+          ))}
         </dl>
       </section>
 

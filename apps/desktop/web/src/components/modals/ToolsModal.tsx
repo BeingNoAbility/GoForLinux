@@ -105,8 +105,8 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
       srTitle={t.modals.toolsTitle}
       maxWidthClass="max-w-lg"
     >
-      <div className="rounded-2xl bg-surface-2 border border-border-subtle shadow-elevated p-5 space-y-4">
-        <div className="flex items-center justify-between gap-2">
+      <div className="rounded-2xl bg-surface-2 border border-border-subtle flex flex-col max-h-[calc(100dvh-3rem)] overflow-hidden">
+        <div className="flex items-center justify-between gap-2 px-5 py-4 border-b border-border-subtle shrink-0">
           <h2 id={titleId} className="font-semibold text-base">
             {t.modals.toolsTitle}
           </h2>
@@ -121,9 +121,11 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
           </button>
         </div>
 
+        <div className="overflow-y-auto p-5 space-y-4">
         {/* Shared USB Disk Discovery Controls (Independent Fixed USB Toggle + Refresh) */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-1">
           <Toggle
+            inline
             checked={toolsAllowFixed}
             onChange={(v) => {
               setToolsAllowFixed(v);
@@ -450,6 +452,7 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
             {t.modals.exportDiag}
           </Button>
         </section>
+        </div>
       </div>
     </Modal>
   );

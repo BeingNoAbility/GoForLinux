@@ -85,7 +85,7 @@ export function EraseConfirmModal({
         {disk && (
           <div className="p-3 rounded-lg bg-danger-soft border border-danger-border text-xs font-mono text-fg-primary flex items-start gap-2">
             <HardDrive className="w-4 h-4 text-danger-fg shrink-0 mt-0.5" aria-hidden="true" />
-            <span className="break-all">{formatDiskLine(disk)}</span>
+            <span className="break-words min-w-0">{formatDiskLine(disk)}</span>
           </div>
         )}
 

@@ -276,6 +276,9 @@ export const en = {
   },
   flash: {
     title: "Preflight, Safety & Create Media",
+    rawIsoTitle: "Raw ISO Pass-Through",
+    rawIsoSubtitle:
+      "Select any local Linux ISO and target USB drive for byte-for-byte writing with 100% SHA-256 read-back verification.",
     webTitle: "Share Recipe or Open in Desktop App",
     subtitle:
       "Review host compatibility, safety policy, and target drive details before writing a single sector.",
@@ -390,7 +393,7 @@ export const en = {
       "First boot automatically initializes your persistent Ubuntu 26.04 LTS root on Partition 4 (~2–4 minutes), then reboots directly into your GNOME 50 desktop.",
       "After first desktop boot, Partition 3 (GFL_VAULT) becomes a clean Windows/macOS/Linux shared drive, while Partition 2 stays ready for Offline Rescue / Factory Reset in GRUB.",
     ],
-    fixBlockerLink: "Fix →",
+    fixBlockerLink: "Fix",
     preflightSummaryTitle: "Final Pre-Flight Summary",
     summaryMode: "Mode",
     summaryTarget: "Target",

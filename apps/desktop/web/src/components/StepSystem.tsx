@@ -34,27 +34,29 @@ export function StepSystem() {
 
       {/* Primary Mode Cards (Single Authoritative Mode Entry Point) */}
       <section
-        className={`grid grid-cols-1 gap-3 ${isTauri ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}
+        className={`grid grid-cols-1 gap-3 ${isTauri ? "" : "@3xl:grid-cols-2"}`}
       >
         <button
           type="button"
           onClick={() => setOutputMode("usb_uefi")}
           aria-pressed={isInstaller}
-          className={`text-left p-4 rounded-xl border transition cursor-pointer shadow-card space-y-2 ${
+          className={`w-full min-w-0 overflow-hidden flex flex-col items-start justify-start text-left p-3.5 sm:p-4 rounded-xl border transition cursor-pointer shadow-card gap-1.5 ${
             isInstaller
               ? "bg-surface-2 border-accent-solid ring-1 ring-accent-solid"
               : "bg-surface-2 border-border-subtle hover:border-border-control"
           }`}
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-full bg-accent-soft text-accent-fg border border-accent-border">
+          <div className="w-full min-w-0 flex items-center">
+            <span className="inline-flex items-center gap-1.5 max-w-full min-w-0 text-xs font-semibold px-2.5 py-0.5 rounded-xl bg-accent-soft text-accent-fg border border-accent-border">
               <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span className="truncate">
+              <span className="min-w-0 whitespace-normal leading-snug">
                 {pickI18n(distro?.scene_badge_i18n, uiLang, t.system.flagshipBadge)}
               </span>
             </span>
           </div>
-          <div className="font-semibold text-sm">{t.system.modeFlagship}</div>
+          <div className="font-semibold text-sm text-fg-primary">
+            {t.system.modeFlagship}
+          </div>
           <p className="text-xs text-fg-secondary leading-relaxed">
             {t.system.modeFlagshipDesc}
           </p>
@@ -64,19 +66,23 @@ export function StepSystem() {
           type="button"
           onClick={() => setOutputMode("linux_to_go")}
           aria-pressed={isLinuxToGo}
-          className={`text-left p-4 rounded-xl border transition cursor-pointer shadow-card space-y-2 ${
+          className={`w-full min-w-0 overflow-hidden flex flex-col items-start justify-start text-left p-3.5 sm:p-4 rounded-xl border transition cursor-pointer shadow-card gap-1.5 ${
             isLinuxToGo
               ? "bg-surface-2 border-accent-solid ring-1 ring-accent-solid"
               : "bg-surface-2 border-border-subtle hover:border-border-control"
           }`}
         >
-          <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-full bg-success-soft text-success-fg border border-success-border">
+          <div className="w-full min-w-0 flex items-center">
+            <span className="inline-flex items-center gap-1.5 max-w-full min-w-0 text-xs font-semibold px-2.5 py-0.5 rounded-xl bg-success-soft text-success-fg border border-success-border">
               <HardDrive className="w-3 h-3 shrink-0" aria-hidden="true" />
-              <span className="truncate">{t.system.modeLinuxToGoBadge}</span>
+              <span className="min-w-0 whitespace-normal leading-snug">
+                {t.system.modeLinuxToGoBadge}
+              </span>
             </span>
           </div>
-          <div className="font-semibold text-sm">{t.system.modeLinuxToGo}</div>
+          <div className="font-semibold text-sm text-fg-primary">
+            {t.system.modeLinuxToGo}
+          </div>
           <p className="text-xs text-fg-secondary leading-relaxed">
             {t.system.modeLinuxToGoDesc}
           </p>
@@ -87,17 +93,19 @@ export function StepSystem() {
             type="button"
             onClick={() => setOutputMode("raw_iso_pass_through")}
             aria-pressed={isRawIso}
-            className={`text-left p-4 rounded-xl border transition cursor-pointer shadow-card space-y-2 ${
+            className={`w-full min-w-0 overflow-hidden flex flex-col items-start justify-start text-left p-3.5 sm:p-4 rounded-xl border transition cursor-pointer shadow-card gap-1.5 ${
               isRawIso
                 ? "bg-surface-2 border-accent-solid ring-1 ring-accent-solid"
                 : "bg-surface-2 border-border-subtle hover:border-border-control"
             }`}
           >
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-fg-secondary">
-              <Usb className="w-3.5 h-3.5 text-accent-fg" aria-hidden="true" />
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-xl bg-surface-1 text-fg-secondary border border-border-subtle">
+              <Usb className="w-3 h-3 text-accent-fg shrink-0" aria-hidden="true" />
               <span>Tier 2</span>
             </div>
-            <div className="font-semibold text-sm">{t.system.modeRawIso}</div>
+            <div className="font-semibold text-sm text-fg-primary">
+              {t.system.modeRawIso}
+            </div>
             <p className="text-xs text-fg-secondary leading-relaxed">
               {t.system.modeRawIsoDesc}
             </p>

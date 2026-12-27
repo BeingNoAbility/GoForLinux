@@ -69,7 +69,7 @@ export function AppsCapabilitiesCard() {
         </h2>
 
         {/* Portable Region + IME + Shuangpin row */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+        <div className="grid grid-cols-1 @md:grid-cols-2 @2xl:grid-cols-3 gap-2.5">
           <div className="space-y-1">
             <label
               htmlFor="gfl-select-region"
@@ -247,6 +247,7 @@ export function AppsCapabilitiesCard() {
         <div className="pt-2 border-t border-border-subtle space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Toggle
+              inline
               checked={useMirrors}
               onChange={setUseMirrors}
               label={t.system.useMirrors}
