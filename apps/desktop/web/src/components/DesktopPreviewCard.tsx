@@ -83,7 +83,7 @@ export function DesktopPreviewCard({
         (model.wifiSsid ? `, Wi-Fi ${model.wifiSsid}` : "");
 
   const winBtns = (
-    <span className="inline-flex items-center gap-1">
+    <span className="inline-flex items-center gap-1 shrink-0">
       <span className="w-2 h-2 rounded-full bg-rose-500/90" />
       <span className="w-2 h-2 rounded-full bg-amber-400/90" />
       <span className="w-2 h-2 rounded-full bg-emerald-500/90" />
@@ -98,7 +98,7 @@ export function DesktopPreviewCard({
       <p className="sr-only">{summary}</p>
       <div
         aria-hidden="true"
-        className={`relative w-full overflow-hidden flex flex-col ${compact ? "h-48" : "h-56 sm:h-64"}`}
+        className={`relative w-full overflow-hidden flex flex-col ${compact ? "h-48 lg:h-56" : "h-56 sm:h-64"}`}
         style={{ background: dark ? wp.darkBg : wp.lightBg }}
       >
         {model.nightLight && (
@@ -108,14 +108,14 @@ export function DesktopPreviewCard({
         {/* GNOME 50 Top Bar */}
         <div className="relative z-10 h-6 px-2.5 bg-black/75 text-white/95 text-[10px] font-medium flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-1.5 min-w-0">
-            <span className="w-3 h-1.5 rounded-full inline-block" style={{ backgroundColor: accent.hex }} />
+            <span className="w-3 h-1.5 rounded-full inline-block shrink-0" style={{ backgroundColor: accent.hex }} />
             <span className="truncate opacity-85">{model.distroLabel}</span>
           </div>
-          <span className="font-mono tracking-tight">{clockText}</span>
+          <span className="font-mono tracking-tight shrink-0">{clockText}</span>
           <div className="flex items-center gap-1.5 shrink-0">
             <span className="px-1 rounded bg-white/15 text-[9px]">{imeBadge(model)}</span>
             {model.wifiSsid && (
-              <span className="inline-flex items-center gap-0.5 opacity-90 max-w-[78px] truncate">
+              <span className="inline-flex items-center gap-0.5 opacity-90 max-w-[68px] truncate">
                 <Wifi className="w-2.5 h-2.5 shrink-0" />
                 {model.wifiSecured && <Lock className="w-2 h-2 shrink-0" />}
                 <span className="truncate text-[9px]">{model.wifiSsid}</span>
@@ -131,9 +131,9 @@ export function DesktopPreviewCard({
         {/* Workspace Canvas */}
         <div className="relative z-10 flex-1 flex min-h-0">
           {isLeftDock && (
-            <div className="w-9 bg-black/60 backdrop-blur-sm border-r border-white/10 py-2 flex flex-col items-center justify-between shrink-0">
-              <div className="flex flex-col items-center gap-1.5">
-                {model.pinnedApps.slice(0, 5).map((app) => (
+            <div className="w-9 bg-black/60 backdrop-blur-sm border-r border-white/10 py-1.5 flex flex-col items-center justify-between shrink-0">
+              <div className="flex flex-col items-center gap-1">
+                {model.pinnedApps.slice(0, compact ? 4 : 5).map((app) => (
                   <DockIcon key={app} id={app} accent={accent.hex} />
                 ))}
               </div>
@@ -141,50 +141,72 @@ export function DesktopPreviewCard({
             </div>
           )}
 
-          <div className="flex-1 p-2.5 sm:p-3 flex items-center justify-center gap-2.5 min-w-0">
+          <div
+            className={`flex-1 p-2 flex items-center justify-center gap-2 min-w-0 ${
+              compact ? "flex-col" : "sm:p-3 flex-row gap-2.5"
+            }`}
+          >
             {/* Mini GNOME Settings Card */}
             <div
-              className="hidden sm:flex flex-col w-40 rounded-lg overflow-hidden border border-black/25 shadow-lg shrink-0"
+              className={`rounded-lg overflow-hidden border border-black/25 shadow-lg shrink-0 ${
+                compact ? "w-full max-w-[260px]" : "hidden sm:flex flex-col w-40"
+              }`}
               style={{ backgroundColor: winSurface, color: winText }}
             >
-              <div className="h-5 px-2 flex items-center justify-between text-[9px] font-semibold" style={{ backgroundColor: winHeader }}>
+              <div className="h-4.5 px-2 flex items-center justify-between text-[9px] font-semibold" style={{ backgroundColor: winHeader }}>
                 {isMac ? winBtns : <span>Appearance</span>}
                 {isMac ? <span>Appearance</span> : winBtns}
               </div>
-              <div className={`p-2 space-y-1.5 ${model.textScale === "large" ? "text-[11px]" : "text-[9px]"}`}>
-                <div className="flex items-center justify-between">
+              <div
+                className={`px-2 py-1.5 ${
+                  compact ? "flex items-center justify-between gap-2" : "space-y-1.5"
+                } ${model.textScale === "large" ? "text-[11px]" : "text-[9px]"}`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
                   <span style={{ color: winSub }}>Accent</span>
-                  <span className="px-1.5 py-0.5 rounded-full text-white text-[8px] font-semibold" style={{ backgroundColor: accent.hex }}>
+                  <span
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full border text-[8px] font-semibold truncate"
+                    style={{
+                      borderColor: accent.hex,
+                      backgroundColor: dark ? "#18181b" : "#ffffff",
+                      color: winText,
+                    }}
+                  >
+                    <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: accent.hex }} />
                     {accent.en}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span style={{ color: winSub }}>Browser</span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {!compact && <span style={{ color: winSub }}>Browser</span>}
                   <span className="font-medium capitalize">{model.defaultBrowser}</span>
                 </div>
-                <div className="h-1.5 rounded-full bg-black/15 overflow-hidden">
-                  <div className="h-full w-2/3 rounded-full" style={{ backgroundColor: accent.hex }} />
-                </div>
+                {!compact && (
+                  <div className="h-1.5 rounded-full bg-black/15 overflow-hidden">
+                    <div className="h-full w-2/3 rounded-full" style={{ backgroundColor: accent.hex }} />
+                  </div>
+                )}
               </div>
             </div>
 
             {/* Ptyxis 50.1 Terminal Window */}
             <div
-              className="flex-1 max-w-xs rounded-lg overflow-hidden border border-black/35 shadow-xl min-w-0"
+              className={`rounded-lg overflow-hidden border border-black/35 shadow-xl min-w-0 ${
+                compact ? "w-full max-w-[260px]" : "flex-1 max-w-xs"
+              }`}
               style={{ backgroundColor: ptyxis.bg, color: ptyxis.fg }}
             >
-              <div className="h-5 px-2 bg-black/30 flex items-center justify-between text-[9px] text-white/80">
+              <div className="h-4.5 px-2 bg-black/30 flex items-center justify-between text-[9px] text-white/80">
                 {isMac ? winBtns : <span className="truncate">Ptyxis · {model.userShell}</span>}
                 {isMac ? <span className="truncate">Ptyxis · {model.userShell}</span> : winBtns}
               </div>
-              <div className={`p-2 font-mono leading-relaxed truncate ${model.textScale === "large" ? "text-[11px]" : "text-[10px]"}`}>
+              <div className={`px-2 py-1.5 font-mono leading-snug truncate ${model.textScale === "large" ? "text-[11px]" : "text-[10px]"}`}>
                 <div className="truncate">
                   <span style={{ color: ptyxis.prompt }}>{model.usernameLabel}@{model.hostnameLabel}</span>
                   <span>:~{promptChar} </span>
                   <span style={{ color: ptyxis.accent }}>gfl-doctor</span>
                 </div>
                 <div className="opacity-80 truncate">✓ GNOME 50 · {ptyxis.label}</div>
-                <div className="opacity-65 truncate text-[9px]">{fontLabel} · Secure Boot OK</div>
+                {!compact && <div className="opacity-65 truncate text-[9px]">{fontLabel} · Secure Boot OK</div>}
               </div>
             </div>
           </div>
@@ -192,7 +214,7 @@ export function DesktopPreviewCard({
 
         {/* Bottom Dock: Windows Full-Width Taskbar OR macOS Centered Floating Pill */}
         {!isLeftDock && (
-          <div className={`relative z-10 flex items-center shrink-0 ${isMac ? "justify-center pb-1.5 px-3" : "justify-between px-2.5 h-9 bg-black/65 border-t border-white/10"}`}>
+          <div className={`relative z-10 flex items-center shrink-0 ${isMac ? "justify-center pb-1.5 px-3" : "justify-between px-2.5 h-8 bg-black/65 border-t border-white/10"}`}>
             {isMac ? (
               <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-2xl bg-black/60 backdrop-blur-md border border-white/15 shadow-lg">
                 {model.pinnedApps.slice(0, 6).map((app) => (

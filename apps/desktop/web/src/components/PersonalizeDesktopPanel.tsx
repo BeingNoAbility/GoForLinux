@@ -4,7 +4,6 @@ import {
   PERSONA_PRESETS,
   PTYXIS_PALETTES,
   WALLPAPER_PRESETS,
-  buildDesktopPreviewModel,
 } from "../lib/personalization";
 import { useAppStore } from "../store/appStore";
 import type {
@@ -18,7 +17,6 @@ import type {
   TextScale,
   UserShell,
 } from "../types/gfl";
-import { DesktopPreviewCard } from "./DesktopPreviewCard";
 import { Disclosure } from "./ui/Disclosure";
 import { Toggle } from "./ui/Toggle";
 
@@ -29,21 +27,10 @@ export function PersonalizeDesktopPanel() {
   const experience = useAppStore((s) => s.experience);
   const setExperience = useAppStore((s) => s.setExperience);
   const applyPersonaPreset = useAppStore((s) => s.applyPersonaPreset);
-  const software = useAppStore((s) => s.software);
-  const username = useAppStore((s) => s.username);
-  const hostname = useAppStore((s) => s.hostname);
-  const wifi = useAppStore((s) => s.wifi);
 
   const isZh = uiLang === "zh-CN";
   const p = t.personalize;
   const dark = experience.color_scheme === "dark";
-  const previewModel = buildDesktopPreviewModel({
-    experience,
-    curatedIds: software.curated_ids,
-    username,
-    hostname,
-    wifi: wifi ? { ssid: wifi.ssid, security: wifi.security } : null,
-  });
 
   const layouts: { id: DesktopLayout; label: string; hint: string }[] = [
     { id: "windows", label: p.layoutWindows, hint: p.layoutWindowsHint },
@@ -102,23 +89,15 @@ export function PersonalizeDesktopPanel() {
         </div>
       </section>
 
-      {/* Personalize Desktop + Live Passive Preview Card */}
+      {/* Personalize Desktop Controls */}
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
-              <Palette className="w-4 h-4 text-accent-fg" aria-hidden="true" />
-              {p.title}
-            </h2>
-            <p className="text-xs text-fg-secondary mt-0.5">{p.subtitle}</p>
-          </div>
-          <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-success-soft text-success-fg border border-success-border">
-            {p.offlineBadge}
-          </span>
+        <div>
+          <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
+            <Palette className="w-4 h-4 text-accent-fg" aria-hidden="true" />
+            {p.title}
+          </h2>
+          <p className="text-xs text-fg-secondary mt-0.5">{p.subtitle}</p>
         </div>
-
-        {/* Strictly read-only Live Passive Visual Preview Card */}
-        <DesktopPreviewCard model={previewModel} uiLang={uiLang} />
 
         {/* Appearance: Light / Dark + Night Light */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">

@@ -280,7 +280,15 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         {/* Scrollable Content */}
         <main className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 gfl-ambient-bg">
-          <div className="max-w-3xl mx-auto">{children}</div>
+          <div
+            className={`${
+              step === "system" && outputMode !== "raw_iso_pass_through"
+                ? "max-w-5xl"
+                : "max-w-3xl"
+            } mx-auto`}
+          >
+            {children}
+          </div>
         </main>
 
         {/* Step Navigation Footer */}

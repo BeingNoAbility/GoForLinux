@@ -97,8 +97,11 @@ export const zhCN: Dictionary = {
   personalize: {
     personasTitle: "一键场景风格预设",
     personasHint: "同步切换主题、布局与常用软件",
-    title: "桌面个性化与实时预览（GNOME 50）",
+    title: "桌面个性化（GNOME 50）",
     subtitle: "全部采用原生系统配置，零第三方扩展，支持一键 #r= 配方分享。",
+    livePreview: "桌面实时预览",
+    collapsePreview: "收起",
+    expandPreview: "展开",
     offlineBadge: "离线秒生效",
     colorScheme: "外观主题",
     light: "浅色",

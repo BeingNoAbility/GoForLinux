@@ -173,7 +173,7 @@ async function auditWebStudio(browser) {
       await page.goto(url, { waitUntil: "networkidle" });
       await page.waitForSelector("h1, h2", { timeout: 10000 });
 
-      // Step 1: System + Personalize Preview Card check
+      // Step 1: System + Persistent Sticky Live Preview Card check (stays visible even after scrolling to bottom!)
       const previewFig = page.locator("figure[aria-label*='Ubuntu 26.04 LTS preview']").first();
       if (!(await previewFig.isVisible())) {
         console.error(`[FAIL] web/${vp.name}/step1-system: DesktopPreviewCard figure is not visible!`);
@@ -186,7 +186,27 @@ async function auditWebStudio(browser) {
           console.error(`[FAIL] web/${vp.name}/step1-system: Persona preset did not update preview card (${updatedLabel})`);
           failures++;
         } else {
-          console.log(`  [PREVIEW OK] web/${vp.name}: Persona preset updated live preview card cleanly.`);
+          // Scroll `<main>` all the way to the bottom and verify preview remains docked in viewport!
+          await page.evaluate(() => {
+            const main = document.querySelector("main");
+            if (main) main.scrollTop = main.scrollHeight;
+          });
+          await page.waitForTimeout(150);
+          const box = await previewFig.boundingBox();
+          if (!box || box.y < 0 || box.y + box.height > vp.height + 2) {
+            console.error(
+              `[FAIL] web/${vp.name}/step1-system: DesktopPreviewCard scrolled out of viewport after scrolling to bottom (box=${JSON.stringify(box)}, vp=${vp.width}x${vp.height})`,
+            );
+            failures++;
+          } else {
+            console.log(
+              `  [PREVIEW OK] web/${vp.name}: Live preview stays docked in viewport after scrolling to bottom (y=${Math.round(box.y)}, h=${Math.round(box.height)}).`,
+            );
+          }
+          await page.evaluate(() => {
+            const main = document.querySelector("main");
+            if (main) main.scrollTop = 0;
+          });
         }
       }
       if (!(await checkNoHorizontalOverflow(page, `web/${vp.name}/step1-system`))) failures++;
