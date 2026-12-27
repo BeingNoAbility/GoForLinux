@@ -1,8 +1,10 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use gfl_adapter::generate_payload;
+use gfl_adapter::{PayloadGenOptions, generate_payload_with_options};
 use gfl_engine::download::{
-    CatalogDownloadRequest, download_distro_iso, verify_local_iso_detailed,
+    CatalogDownloadRequest, EfiAcquireRequest, acquire_paired_ubuntu_efi_binaries,
+    download_distro_iso, verify_local_iso_detailed,
 };
 use gfl_engine::usb::{
     UsbFlashSpec, build_virtual_usb_image_cancellable, flash_raw_iso_passthrough,
@@ -15,15 +17,24 @@ use gfl_usb::export_vm_seed_iso;
 
 use crate::commands::CliError;
 use crate::commands::download::{make_cli_download_logger, resolve_cli_offline_cache};
-use crate::commands::recipe::load_intent;
+use crate::commands::recipe::{load_intent, resolve_secrets_passphrase};
 
 pub fn cmd_export_vm(
     cat: &RemoteCatalog,
     intent_path: PathBuf,
     out: PathBuf,
+    secrets_passphrase_file: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let intent = load_intent(&intent_path)?;
-    let payload = generate_payload(&intent, cat)?;
+    let passphrase = resolve_secrets_passphrase(secrets_passphrase_file.as_deref())?;
+    let payload = generate_payload_with_options(
+        &intent,
+        cat,
+        &PayloadGenOptions {
+            secrets_passphrase: passphrase.as_deref(),
+            vault_sha256: BTreeMap::new(),
+        },
+    )?;
     export_vm_seed_iso(&payload, &out)?;
     println!(
         "Exported VM seed ISO ({}, args: {}) -> {}",
@@ -34,17 +45,22 @@ pub fn cmd_export_vm(
     Ok(())
 }
 
+pub struct BuildVirtualUsbCliArgs {
+    pub intent_path: PathBuf,
+    pub iso: PathBuf,
+    pub out: PathBuf,
+    pub bundle_packages: bool,
+    pub offline_cache_dir: Option<PathBuf>,
+    pub secrets_passphrase_file: Option<PathBuf>,
+    pub use_mirrors: bool,
+}
+
 pub async fn cmd_build_virtual_usb(
     cat: &RemoteCatalog,
-    intent_path: PathBuf,
-    iso: PathBuf,
-    out: PathBuf,
-    bundle_packages: bool,
-    offline_cache_dir: Option<PathBuf>,
-    use_mirrors: bool,
+    args: BuildVirtualUsbCliArgs,
 ) -> Result<(), CliError> {
-    let mut intent = load_intent(&intent_path)?;
-    if !use_mirrors {
+    let mut intent = load_intent(&args.intent_path)?;
+    if !args.use_mirrors {
         intent.mirrors.use_mirrors = false;
     }
     if let Err(errs) = intent.validate() {
@@ -55,14 +71,49 @@ pub async fn cmd_build_virtual_usb(
                 .join("; "),
         ));
     }
-    let resolved =
-        resolve_cli_offline_cache(&intent, cat, bundle_packages, offline_cache_dir).await?;
-    let payload = generate_payload(&intent, cat)?;
+    let passphrase = resolve_secrets_passphrase(args.secrets_passphrase_file.as_deref())?;
+    let client = build_http_client_for_proxy(&intent.network.proxy)?;
+    let spec = cat.distro(&intent.target.distro_id)?;
+    let efi_cache_dir = default_cache_root().join("isos");
+    let paired_efi = acquire_paired_ubuntu_efi_binaries(
+        &client,
+        &EfiAcquireRequest {
+            cat,
+            spec,
+            cache_dir: Some(&efi_cache_dir),
+            region: intent.localization.region_profile,
+            timezone: &intent.localization.timezone,
+            preferred_pkg_mirrors: &intent.mirrors.pkg,
+            use_mirrors: intent.mirrors.use_mirrors,
+        },
+    )
+    .await?;
+    let resolved = resolve_cli_offline_cache(
+        &intent,
+        cat,
+        Some(&args.iso),
+        args.bundle_packages,
+        args.offline_cache_dir,
+    )
+    .await?;
+    let vault_sha256 = resolved
+        .manifest
+        .as_ref()
+        .map(|m| m.vault_sha256.clone())
+        .unwrap_or_default();
+    let payload = generate_payload_with_options(
+        &intent,
+        cat,
+        &PayloadGenOptions {
+            secrets_passphrase: passphrase.as_deref(),
+            vault_sha256,
+        },
+    )?;
     let (report, vrep) = build_virtual_usb_image_cancellable(
-        &iso,
+        &args.iso,
         &payload,
-        &out,
-        None,
+        &args.out,
+        Some(paired_efi),
         resolved.stage_dir.clone(),
         None,
         &mut |_| {},
@@ -73,7 +124,7 @@ pub async fn cmd_build_virtual_usb(
         report.files_written,
         vrep.verified_files_count,
         report.bytes_written >> 20,
-        out.display()
+        args.out.display()
     );
     Ok(())
 }
@@ -87,6 +138,7 @@ pub struct FlashUsbCliArgs {
     pub expected_serial: Option<String>,
     pub bundle_packages: bool,
     pub offline_cache_dir: Option<PathBuf>,
+    pub secrets_passphrase_file: Option<PathBuf>,
     pub skip_checksum: bool,
     pub use_mirrors: bool,
     pub yes: bool,
@@ -148,10 +200,43 @@ pub async fn cmd_flash_usb(cat: &RemoteCatalog, args: FlashUsbCliArgs) -> Result
         }
     };
 
-    let resolved =
-        resolve_cli_offline_cache(&intent, cat, args.bundle_packages, args.offline_cache_dir)
-            .await?;
-    let payload = generate_payload(&intent, cat)?;
+    let spec = cat.distro(&intent.target.distro_id)?;
+    let efi_cache_dir = default_cache_root().join("isos");
+    let paired_efi = acquire_paired_ubuntu_efi_binaries(
+        &client,
+        &EfiAcquireRequest {
+            cat,
+            spec,
+            cache_dir: Some(&efi_cache_dir),
+            region: intent.localization.region_profile,
+            timezone: &intent.localization.timezone,
+            preferred_pkg_mirrors: &intent.mirrors.pkg,
+            use_mirrors: intent.mirrors.use_mirrors,
+        },
+    )
+    .await?;
+    let resolved = resolve_cli_offline_cache(
+        &intent,
+        cat,
+        Some(&iso_path),
+        args.bundle_packages,
+        args.offline_cache_dir,
+    )
+    .await?;
+    let passphrase = resolve_secrets_passphrase(args.secrets_passphrase_file.as_deref())?;
+    let vault_sha256 = resolved
+        .manifest
+        .as_ref()
+        .map(|m| m.vault_sha256.clone())
+        .unwrap_or_default();
+    let payload = generate_payload_with_options(
+        &intent,
+        cat,
+        &PayloadGenOptions {
+            secrets_passphrase: passphrase.as_deref(),
+            vault_sha256,
+        },
+    )?;
 
     let svc = native_disk_service();
     let mut last_pct = 101u64;
@@ -164,7 +249,7 @@ pub async fn cmd_flash_usb(cat: &RemoteCatalog, args: FlashUsbCliArgs) -> Result
             allow_fixed_usb: args.allow_fixed_usb,
             expected_size: args.expected_size,
             expected_serial: args.expected_serial.as_deref(),
-            efi_binaries: None,
+            efi_binaries: Some(paired_efi),
             offline_cache_dir: resolved.stage_dir.clone(),
             cancel: None,
         },

@@ -86,7 +86,7 @@ jobs:
 
       - name: Lint shell & Python verification scripts
         run: |
-          shellcheck scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+          shellcheck tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
           python3 -m py_compile scripts/*.py
 
       - name: Check production-only LOC & zero too_many_arguments hygiene gate

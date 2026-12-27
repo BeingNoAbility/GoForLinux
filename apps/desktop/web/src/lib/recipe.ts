@@ -50,15 +50,45 @@ const FORBIDDEN_RECIPE_KEYS = new Set([
   "safety_mode",
   "password",
   "password_sha512",
+  "passphrase",
+  "secrets_passphrase",
+  "login_passphrase",
   "wifi",
+  "psk",
+  "wifi_psk",
   "proxy",
+  "proxy_http",
+  "proxy_https",
+  "http_url",
+  "https_url",
+  "socks_url",
+  "no_proxy",
+  "secret",
+  "token",
+  "auth_token",
+  "api_key",
   "ssh_authorized_keys",
   "enable_ssh_server",
   "target_disk_id",
+  "target_disk_serial",
   "__proto__",
   "constructor",
   "prototype",
 ]);
+
+function assertNoForbiddenKeysRecursive(node: unknown, depth = 0): void {
+  if (depth > 16 || !node || typeof node !== "object") return;
+  if (Array.isArray(node)) {
+    for (const item of node) assertNoForbiddenKeysRecursive(item, depth + 1);
+    return;
+  }
+  for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+    if (FORBIDDEN_RECIPE_KEYS.has(k.toLowerCase())) {
+      throw new Error(`Disallowed field \`${k}\` in recipe.`);
+    }
+    assertNoForbiddenKeysRecursive(v, depth + 1);
+  }
+}
 
 export function isValidFlatpakId(id: string): boolean {
   if (!id || id.length > 255) return false;
@@ -186,11 +216,7 @@ export function validateRecipe(
       if (loc.region_profile !== undefined) regionProfile = loc.region_profile;
     }
   } else {
-    for (const key of Object.keys(obj)) {
-      if (FORBIDDEN_RECIPE_KEYS.has(key)) {
-        throw new Error(`Disallowed field \`${key}\` in recipe.`);
-      }
-    }
+    assertNoForbiddenKeysRecursive(obj);
     distroId = obj.distro_id;
     includeLive = resolveOptionalBoolean(obj.include_live_entry, true, "include_live_entry");
     if (obj.region_profile !== undefined) regionProfile = obj.region_profile;

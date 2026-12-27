@@ -548,7 +548,7 @@ pub(super) fn lock_and_dismount_usb_volumes(
         ) {
             let lockers = if display_name.len() == 2 && display_name.ends_with(':') {
                 let root = format!(r"{display_name}\");
-                crate::win_locks::find_locking_processes(&[Path::new(&root)])
+                crate::win_locks::find_locking_processes_under_volume(Path::new(&root))
             } else {
                 Vec::new()
             };

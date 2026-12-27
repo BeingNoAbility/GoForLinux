@@ -221,6 +221,8 @@ fn redact_bearer_tokens(s: &str) -> String {
 }
 
 const SECRET_FIELD_NAMES: &[&str] = &[
+    "secrets_passphrase",
+    "login_passphrase",
     "password_sha512",
     "password_hash",
     "wifi_password",
@@ -339,24 +341,27 @@ fn match_secret_key_at(s: &str, pos: usize) -> Option<(usize, bool)> {
         }
         (pos, false)
     };
-    let rem_bytes = &bytes[key_start..];
+    let mut key_end = key_start;
+    while key_end < bytes.len()
+        && (bytes[key_end].is_ascii_alphanumeric() || bytes[key_end] == b'_')
+    {
+        key_end += 1;
+    }
+    if key_end == key_start {
+        return None;
+    }
+    if quoted && (key_end >= bytes.len() || bytes[key_end] != b'"') {
+        return None;
+    }
+    let token = &bytes[key_start..key_end];
     for &name in SECRET_FIELD_NAMES {
         let name_bytes = name.as_bytes();
-        // Compare on `&[u8]` rather than slicing `&str` so multi-byte UTF-8 text (CJK/emoji)
-        // never triggers a non-char-boundary panic.
-        if rem_bytes.len() >= name_bytes.len()
-            && rem_bytes[..name_bytes.len()].eq_ignore_ascii_case(name_bytes)
-        {
-            let after_idx = key_start + name_bytes.len();
-            let boundary_ok = if quoted {
-                after_idx < bytes.len() && bytes[after_idx] == b'"'
-            } else {
-                after_idx == bytes.len()
-                    || (!bytes[after_idx].is_ascii_alphanumeric() && bytes[after_idx] != b'_')
-            };
-            if boundary_ok {
-                return Some((after_idx, quoted));
-            }
+        let exact = token.len() == name_bytes.len() && token.eq_ignore_ascii_case(name_bytes);
+        let suffix = token.len() > name_bytes.len()
+            && token[token.len() - name_bytes.len() - 1] == b'_'
+            && token[token.len() - name_bytes.len()..].eq_ignore_ascii_case(name_bytes);
+        if exact || suffix {
+            return Some((key_end, quoted));
         }
     }
     None

@@ -8,21 +8,18 @@
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::UsbError;
+use crate::target::AlignedBuf4K;
 
 const PROBE_MAGIC: &[u8; 8] = b"GFLFCAP1";
-const PROBE_BLOCK_SIZE: usize = 4096;
+const MIN_PROBE_BLOCK_SIZE: usize = 4096;
 
-/// 4096-byte aligned stack/heap buffer satisfying `FILE_FLAG_NO_BUFFERING` & `O_DIRECT`.
-#[repr(C, align(4096))]
-struct AlignedProbeBuf([u8; PROBE_BLOCK_SIZE]);
-
-fn build_probe_block(offset: u64, salt: u64) -> AlignedProbeBuf {
-    let mut buf = AlignedProbeBuf([0u8; PROBE_BLOCK_SIZE]);
-    buf.0[0..8].copy_from_slice(PROBE_MAGIC);
-    buf.0[8..16].copy_from_slice(&offset.to_le_bytes());
-    buf.0[16..24].copy_from_slice(&salt.to_le_bytes());
+fn build_probe_block(offset: u64, salt: u64, block_size: usize) -> AlignedBuf4K {
+    let mut buf = AlignedBuf4K::zeroed(block_size);
+    buf[0..8].copy_from_slice(PROBE_MAGIC);
+    buf[8..16].copy_from_slice(&offset.to_le_bytes());
+    buf[16..24].copy_from_slice(&salt.to_le_bytes());
     let mut state = offset ^ salt ^ 0x9E37_79B9_7F4A_7C15;
-    for chunk in buf.0[24..].as_chunks_mut::<8>().0 {
+    for chunk in buf[24..].as_chunks_mut::<8>().0 {
         state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -33,8 +30,8 @@ fn build_probe_block(offset: u64, salt: u64) -> AlignedProbeBuf {
     buf
 }
 
-fn select_probe_offsets(device_bytes: u64, align: u64) -> Vec<u64> {
-    let step = align.max(PROBE_BLOCK_SIZE as u64);
+fn select_probe_offsets(device_bytes: u64, block_size: u64) -> Vec<u64> {
+    let step = block_size.max(MIN_PROBE_BLOCK_SIZE as u64);
     let align_down = |v: u64| (v / step) * step;
     let margin = (4 * 1024 * 1024u64).min(device_bytes / 16).max(step);
     let max_off = align_down(device_bytes.saturating_sub(margin.max(step)));
@@ -50,16 +47,16 @@ fn select_probe_offsets(device_bytes: u64, align: u64) -> Vec<u64> {
     ];
     let mut unique = Vec::new();
     for off in raw {
-        if off + (PROBE_BLOCK_SIZE as u64) <= device_bytes && !unique.contains(&off) {
+        if off + step <= device_bytes && !unique.contains(&off) {
             unique.push(off);
         }
     }
     unique
 }
 
-/// Write unique cryptographic-grade 4 KiB nonce blocks to 5 strategic offsets across the drive
-/// (including `tail - 4 MiB`), flush OS caches via `flush_cache`, and verify all 5 blocks read
-/// back identically without wrap-around or silent drop.
+/// Write unique cryptographic-grade sector-aligned nonce blocks (`sector_align.max(4096)`) to 5
+/// strategic offsets across the drive (including `tail - 4 MiB`), flush OS caches via
+/// `flush_cache`, and verify all 5 blocks read back identically without wrap-around or silent drop.
 ///
 /// **Precondition**: Caller MUST only invoke this AFTER user erase confirmation on an exclusive
 /// target USB drive (never on unconfirmed or internal drives!).
@@ -69,8 +66,8 @@ pub fn probe_fake_capacity_tail_lba<D: Read + Write + Seek>(
     sector_align: usize,
     mut flush_cache: impl FnMut(&mut D) -> std::io::Result<()>,
 ) -> Result<(), UsbError> {
-    let align = (sector_align as u64).max(PROBE_BLOCK_SIZE as u64);
-    let offsets = select_probe_offsets(device_bytes, align);
+    let block_size = sector_align.max(MIN_PROBE_BLOCK_SIZE);
+    let offsets = select_probe_offsets(device_bytes, block_size as u64);
     if offsets.len() < 2 {
         return Ok(());
     }
@@ -81,24 +78,24 @@ pub fn probe_fake_capacity_tail_lba<D: Read + Write + Seek>(
         .unwrap_or(0x4746_4C5F_4643_4150);
 
     // 1. Write unique nonce block at each probe offset from start -> tail.
-    let mut expected: Vec<(u64, AlignedProbeBuf)> = Vec::with_capacity(offsets.len());
+    let mut expected: Vec<(u64, AlignedBuf4K)> = Vec::with_capacity(offsets.len());
     for &off in &offsets {
-        let block = build_probe_block(off, salt);
+        let block = build_probe_block(off, salt, block_size);
         dev.seek(SeekFrom::Start(off))?;
-        dev.write_all(&block.0)?;
+        dev.write_all(&block)?;
         expected.push((off, block));
     }
     dev.flush()?;
     flush_cache(dev)?;
 
     // 2. Read back EVERY probe offset (especially earlier ones that wrap-around writes clobber!).
-    let mut read_buf = AlignedProbeBuf([0u8; PROBE_BLOCK_SIZE]);
+    let mut read_buf = AlignedBuf4K::zeroed(block_size);
     for (off, want) in &expected {
         dev.seek(SeekFrom::Start(*off))?;
-        dev.read_exact(&mut read_buf.0)?;
-        if read_buf.0 != want.0 {
-            let detected_wrap = if &read_buf.0[0..8] == PROBE_MAGIC {
-                let colliding_off = u64::from_le_bytes(read_buf.0[8..16].try_into().unwrap());
+        dev.read_exact(&mut read_buf)?;
+        if *read_buf != **want {
+            let detected_wrap = if &read_buf[0..8] == PROBE_MAGIC {
+                let colliding_off = u64::from_le_bytes(read_buf[8..16].try_into().unwrap());
                 format!(
                     " (address wrap-around detected: offset {off} was overwritten by offset {colliding_off}!)"
                 )

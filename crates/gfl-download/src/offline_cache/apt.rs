@@ -147,9 +147,16 @@ pub async fn prefetch_apt_squashfs_vault(
         None => BTreeMap::new(),
     };
 
-    // 1. Fetch GPG-verified Ubuntu main + universe Packages.xz from fastest working mirror.
+    // 1. Fetch GPG-verified Ubuntu GA + `-updates` + `-security` pockets from fastest working
+    // mirror so Ubuntu point-release ISO baseline packages (e.g. 26.04.1) match exact versions.
     let mut available = Vec::new();
     let mut mirror_errs = Vec::new();
+    let mut selected_ubuntu_mirror: Option<String> = None;
+    let pockets = [
+        req.codename.to_string(),
+        format!("{}-updates", req.codename),
+        format!("{}-security", req.codename),
+    ];
     for mirror in req.ubuntu_mirrors {
         if is_cancelled(req.cancel_flag) {
             return Err(DownloadError::Cancelled);
@@ -157,14 +164,29 @@ pub async fn prefetch_apt_squashfs_vault(
         match fetch_verified_component_packages(
             client,
             mirror,
-            req.codename,
+            &pockets[0],
             &["main", "universe", "restricted", "multiverse"],
             ubuntu_archive_keyring(),
         )
         .await
         {
-            Ok(pkgs) if !pkgs.is_empty() => {
+            Ok(mut pkgs) if !pkgs.is_empty() => {
+                // Best-effort merge of -updates and -security pockets from the same verified mirror.
+                for extra_suite in &pockets[1..] {
+                    if let Ok(extra) = fetch_verified_component_packages(
+                        client,
+                        mirror,
+                        extra_suite,
+                        &["main", "universe", "restricted", "multiverse"],
+                        ubuntu_archive_keyring(),
+                    )
+                    .await
+                    {
+                        pkgs.extend(extra);
+                    }
+                }
                 available = pkgs;
+                selected_ubuntu_mirror = Some(mirror.trim_end_matches('/').to_string());
                 break;
             }
             Ok(_) => mirror_errs.push(format!("{mirror}: empty Packages index")),
@@ -180,9 +202,12 @@ pub async fn prefetch_apt_squashfs_vault(
         if is_cancelled(req.cancel_flag) {
             return Err(DownloadError::Cancelled);
         }
-        let Some(keyring) = vendor_apt_keyring(&vendor.id) else {
-            continue;
-        };
+        let keyring = vendor_apt_keyring(&vendor.id).ok_or_else(|| {
+            DownloadError::Checksum(format!(
+                "no embedded OpenPGP keyring configured for vendor APT repo `{}`",
+                vendor.id
+            ))
+        })?;
         let vendor_pkgs = fetch_verified_component_packages(
             client,
             &vendor.repo_url,
@@ -193,6 +218,20 @@ pub async fn prefetch_apt_squashfs_vault(
         .await?;
         available.extend(vendor_pkgs);
     }
+
+    // Deduplicate multi-pocket merges by `(name, version, arch)` keeping the latest stanza.
+    let mut dedup: BTreeMap<(String, String, String), DebPackage> = BTreeMap::new();
+    for pkg in available {
+        dedup.insert(
+            (
+                pkg.name.clone(),
+                pkg.version.clone(),
+                pkg.architecture.clone(),
+            ),
+            pkg,
+        );
+    }
+    let available: Vec<DebPackage> = dedup.into_values().collect();
 
     // 3. Solve minimal missing `.deb` closure in pure Rust with `resolvo`.
     let req_clone = requested.clone();
@@ -231,12 +270,20 @@ pub async fn prefetch_apt_squashfs_vault(
         let cache_dest = apt_cache_dir
             .join(shard)
             .join(format!("{}-{basename}", &deb.sha256[..12]));
-        let url = join_url(&deb.repo_base, &deb.filename);
+        let mut candidate_urls = vec![join_url(&deb.repo_base, &deb.filename)];
+        if selected_ubuntu_mirror.as_deref() == Some(deb.repo_base.as_str()) {
+            for m in req.ubuntu_mirrors {
+                let alt = join_url(m, &deb.filename);
+                if !candidate_urls.contains(&alt) {
+                    candidate_urls.push(alt);
+                }
+            }
+        }
         let label = format!("{} ({})", deb.name, deb.version);
         download_verified_file(
             client,
             &VerifiedFileRequest {
-                urls: &[url],
+                urls: &candidate_urls,
                 cache_dest: &cache_dest,
                 verify: VerifyMode::RawSha256(&deb.sha256),
                 freshness: CacheFreshness::ContentAddressed,

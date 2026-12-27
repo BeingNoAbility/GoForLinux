@@ -128,7 +128,7 @@ export const gflApi = {
 
   async exportDiagnosticBundle(
     destPath: string,
-    frontendContext?: Record<string, unknown> | null,
+    frontendContext?: UserIntent | Record<string, unknown> | null,
   ): Promise<DiagnosticBundleResult> {
     return invoke<DiagnosticBundleResult>("export_diagnostic_bundle", {
       destPath,

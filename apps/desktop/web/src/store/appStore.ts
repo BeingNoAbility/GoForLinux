@@ -11,18 +11,22 @@ import { loadSavedPreferences, savePreferences } from "../lib/preferences";
 import { importRecipeTextOrShare } from "../lib/recipe";
 import { applyThemeToDocument, resolveTheme, type ThemePreference } from "../lib/theme";
 import { parseSshAuthorizedKeysInput, validateAccountFields } from "../lib/validation";
+import { announceStatus } from "../components/ui/LiveRegion";
 import {
   BUNDLED_CATALOG,
   DEFAULT_DISTRO_ID,
   PREVIEW_PLACEHOLDER_HASH,
+  assembleIntentFromState,
   computePipelineProgress,
   defaultIme,
   deriveUsername,
+  mergeRecipeIntoState,
   type AppState,
   type StepId,
+  type TargetPcScope,
 } from "./appTypes";
 
-export { BUNDLED_CATALOG, type AppState, type StepId };
+export { BUNDLED_CATALOG, type AppState, type StepId, type TargetPcScope };
 
 const savedPrefs = loadSavedPreferences();
 const initialLang: UiLang =
@@ -30,6 +34,7 @@ const initialLang: UiLang =
   (typeof navigator !== "undefined" ? detectBrowserUiLang(navigator.language) : "en");
 const initialTheme: ThemePreference = savedPrefs?.theme ?? "system";
 let langSeq = 0;
+let flathubSeq = 0;
 
 export const useAppStore = create<AppState>((set, get) => ({
   appMode: APP_MODE,
@@ -48,6 +53,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   bootstrapped: false,
 
   step: "system",
+  targetPcScope: "this_pc",
   distroId: DEFAULT_DISTRO_ID,
   safetyMode: "interactive_storage",
   includeLiveEntry: true,
@@ -109,6 +115,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   offlineCache: null,
   speedtest: null,
   speedtesting: false,
+  speedtestError: null,
   flathubQuery: "",
   flathubResults: [],
   flathubSearching: false,
@@ -128,6 +135,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   bootstrap: async () => {
     if (get().bootstrapped) return;
     set({ bootstrapped: true });
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = get().uiLang;
+    }
     if (get().uiLang !== "en") {
       void loadDictionary(get().uiLang).then((dict) => set({ t: dict }));
     }
@@ -191,6 +201,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setStep: (step) => set({ step }),
+  setTargetPcScope: (targetPcScope) => set({ targetPcScope }),
 
   setUiLang: (uiLang) => {
     const seq = ++langSeq;
@@ -267,7 +278,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   runSpeedtest: async () => {
     const s = get();
-    set({ speedtesting: true });
+    set({ speedtesting: true, speedtestError: null });
     try {
       const res = await gflApi.runSpeedtest(
         s.distroId,
@@ -285,19 +296,23 @@ export const useAppStore = create<AppState>((set, get) => ({
           use_mirrors: s.useMirrors,
         },
       });
+    } catch (e) {
+      set({ speedtestError: e instanceof Error ? e.message : String(e) });
     } finally {
       set({ speedtesting: false });
     }
   },
 
   searchFlathub: async (query) => {
+    const seq = ++flathubSeq;
     set({ flathubQuery: query, flathubSearching: true });
     try {
-      set({ flathubResults: await gflApi.flathubSearch(query, 18, get().proxy) });
+      const results = await gflApi.flathubSearch(query, 18, get().proxy);
+      if (seq === flathubSeq) set({ flathubResults: results });
     } catch {
-      set({ flathubResults: [] });
+      if (seq === flathubSeq) set({ flathubResults: [] });
     } finally {
-      set({ flathubSearching: false });
+      if (seq === flathubSeq) set({ flathubSearching: false });
     }
   },
 
@@ -413,7 +428,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         iso_source:
           mode === "raw_iso_pass_through"
             ? { ...s.output.iso_source, kind: "local" }
-            : s.output.iso_source,
+            : s.output.mode === "raw_iso_pass_through" && !s.output.iso_source.local_path?.trim()
+              ? { kind: "download", local_path: null }
+              : s.output.iso_source,
       },
       outputPath: mode === "vm_seed" ? `${s.distroId}-seed.iso` : `${s.distroId}-usb.img`,
       buildError: null,
@@ -440,23 +457,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
   setSkipLocalChecksum: (skipLocalChecksum) => set({ skipLocalChecksum }),
 
-  applyRecipe: (recipe) =>
-    set((s) => {
-      const curated = [...recipe.software.curated_ids];
-      const flatpaks = [...recipe.software.flatpak_ids];
-      for (const pid of recipe.software.preset_ids) {
-        const p = s.catalog.curated_presets.find((x) => x.id === pid);
-        if (!p) continue;
-        for (const c of p.curated_ids) if (!curated.includes(c)) curated.push(c);
-        for (const f of p.flatpak_ids) if (!flatpaks.includes(f)) flatpaks.push(f);
-      }
-      return {
-        distroId: recipe.distro_id,
-        includeLiveEntry: recipe.include_live_entry,
-        experience: { ...s.experience, ...recipe.experience },
-        software: { preset_ids: [], curated_ids: curated, flatpak_ids: flatpaks },
-      };
-    }),
+  applyRecipe: (recipe) => {
+    set((s) => mergeRecipeIntoState(s, recipe));
+    announceStatus(`Applied recipe: ${recipe.name ?? recipe.distro_id}`);
+  },
 
   importRecipeText: async (raw) => {
     const rec = await gflApi.importRecipe(raw);
@@ -483,32 +487,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     );
   },
 
-  assembleIntent: (passwordSha512) => {
-    const s = get();
-    return {
-      schema_version: 1,
-      target: {
-        distro_id: s.distroId,
-        safety_mode: s.safetyMode,
-        include_live_entry: s.includeLiveEntry,
-      },
-      identity: {
-        display_name: s.displayName.trim() || "Linux User",
-        username: s.username.trim() || "linuxuser",
-        password_sha512: passwordSha512,
-        hostname: s.hostname.trim() || "linux-pc",
-        auto_login: s.autoLogin,
-        ssh_authorized_keys: parseSshAuthorizedKeysInput(s.sshKeysInput),
-        enable_ssh_server: s.enableSshServer,
-      },
-      localization: s.localization,
-      network: { wifi: s.wifi, proxy: s.proxy },
-      mirrors: s.mirrors,
-      experience: s.experience,
-      software: s.software,
-      output: s.output,
-    };
-  },
+  assembleIntent: (passwordSha512) => assembleIntentFromState(get(), passwordSha512),
 
   buildPreviewIntent: () => get().assembleIntent(PREVIEW_PLACEHOLDER_HASH),
 
@@ -549,9 +528,12 @@ export const useAppStore = create<AppState>((set, get) => ({
           })),
       );
       set({ buildResult: result, progressPct: 100 });
+      announceStatus(result.summary);
       void get().refreshCaches();
     } catch (e) {
-      set({ buildError: e instanceof Error ? e.message : String(e) });
+      const msg = e instanceof Error ? e.message : String(e);
+      set({ buildError: msg });
+      announceStatus(msg, "assertive");
     } finally {
       set({ building: false, cancelling: false });
     }

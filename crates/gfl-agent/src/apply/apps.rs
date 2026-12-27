@@ -35,7 +35,42 @@ fn preseed_steam_eula() {
     }
 }
 
-/// Verify that a GPG keyring file contains the pinned 40-hex primary key fingerprint before
+/// Verify that `gpg --show-keys --with-colons` output contains at least one primary `pub` key
+/// and that EVERY primary key in the keyring matches the exact 40-hex `expected_fpr` (prevents
+/// multi-key keyring poisoning where an attacker appends a rogue key alongside the legitimate key).
+fn keyring_colons_match_primary_fpr(colons_stdout: &str, expected_fpr: &str) -> bool {
+    let expected = expected_fpr.trim().to_ascii_uppercase();
+    if expected.len() != 40 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let mut primary_count = 0usize;
+    let mut expect_primary_fpr = false;
+    for line in colons_stdout.lines() {
+        let mut cols = line.split(':');
+        match cols.next() {
+            Some("pub") => {
+                expect_primary_fpr = true;
+            }
+            Some("sub") => {
+                expect_primary_fpr = false;
+            }
+            Some("fpr") if expect_primary_fpr => {
+                expect_primary_fpr = false;
+                primary_count += 1;
+                let matches = cols
+                    .nth(8)
+                    .is_some_and(|fpr| fpr.trim().eq_ignore_ascii_case(&expected));
+                if !matches {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    primary_count >= 1 && !expect_primary_fpr
+}
+
+/// Verify that a GPG keyring file contains ONLY the pinned 40-hex primary key fingerprint before
 /// trusting it in `/etc/apt/sources.list.d/*.sources`.
 fn verify_gpg_keyring_fingerprint(keyring_path: &std::path::Path, expected_fpr: &str) -> bool {
     let Ok(out) = Command::new("gpg")
@@ -51,14 +86,7 @@ fn verify_gpg_keyring_fingerprint(keyring_path: &std::path::Path, expected_fpr: 
     if !out.status.success() {
         return false;
     }
-    let expected = expected_fpr.trim().to_ascii_uppercase();
-    String::from_utf8_lossy(&out.stdout).lines().any(|line| {
-        let mut cols = line.split(':');
-        cols.next() == Some("fpr")
-            && cols
-                .nth(8)
-                .is_some_and(|fpr| fpr.trim().eq_ignore_ascii_case(&expected))
-    })
+    keyring_colons_match_primary_fpr(&String::from_utf8_lossy(&out.stdout), expected_fpr)
 }
 
 /// Configure an official GPG-signed APT vendor repository (`deb822 .sources` + `Signed-By`)
@@ -114,12 +142,10 @@ fn install_vendor_apt_repo(
     if !dearmor_ok {
         return false;
     }
-    if !repo.gpg_fingerprint.is_empty()
-        && !verify_gpg_keyring_fingerprint(&keyring_path, &repo.gpg_fingerprint)
-    {
+    if !verify_gpg_keyring_fingerprint(&keyring_path, &repo.gpg_fingerprint) {
         let _ = fs::remove_file(&keyring_path);
         paths.log(&format!(
-            "SECURITY: GPG key fingerprint mismatch for vendor repo `{}` (expected {})",
+            "SECURITY: GPG key fingerprint verification failed for vendor repo `{}` (expected `{}`)",
             repo.id, repo.gpg_fingerprint
         ));
         return false;
@@ -200,15 +226,58 @@ pub(super) fn setup_flatpak_base(
     if !apt_install(paths, &["flatpak"], policy) {
         return false;
     }
-    // Zero-Snap Guardrail #3: install `gnome-software` + `gnome-software-plugin-flatpak`
-    // while explicitly excluding `gnome-software-plugin-snap`.
-    let mut store_pkgs = vec!["libnotify-bin"];
+    // Zero-Snap Guardrail #3: pin `gnome-software-plugin-snap` to -1 and install
+    // `gnome-software` + `gnome-software-plugin-flatpak` with `--no-install-recommends`
+    // and explicit `gnome-software-plugin-snap-` exclusion.
     if meta.zero_snap_experience {
-        store_pkgs.push("gnome-software");
-        store_pkgs.push("gnome-software-plugin-flatpak");
+        let pin_path = paths.root_path("/etc/apt/preferences.d/90-gfl-no-snap-plugin");
+        let _ = write_file_mode(
+            &pin_path,
+            b"Package: gnome-software-plugin-snap\nPin: release *\nPin-Priority: -1\n",
+            0o644,
+        );
+        let _ = apt_install(
+            paths,
+            &[
+                "--no-install-recommends",
+                "libnotify-bin",
+                "gnome-software",
+                "gnome-software-plugin-flatpak",
+                "gnome-software-plugin-snap-",
+            ],
+            policy,
+        );
     } else {
-        store_pkgs.push("gnome-software-plugin-flatpak");
+        let _ = apt_install_each(
+            paths,
+            &["libnotify-bin", "gnome-software-plugin-flatpak"],
+            policy,
+        );
     }
-    let _ = apt_install_each(paths, &store_pkgs, policy);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyring_primary_fingerprint_verification_rejects_multi_key_poisoning_and_empty_pin() {
+        let good_fpr = "EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796";
+        let rogue_fpr = "0123456789ABCDEF0123456789ABCDEF01234567";
+        let sub_fpr = "AABBCCDDEEFF00112233445566778899AABBCCDD";
+
+        let clean_single = format!(
+            "pub:-:4096:1:7721F63BD38B4796::::::scESC:\nfpr:::::::::{good_fpr}:\nsub:-:4096:1:1111::::::s:\nfpr:::::::::{sub_fpr}:\n"
+        );
+        assert!(keyring_colons_match_primary_fpr(&clean_single, good_fpr));
+        assert!(!keyring_colons_match_primary_fpr(&clean_single, ""));
+        assert!(!keyring_colons_match_primary_fpr(&clean_single, sub_fpr));
+
+        // Attacker appends a second primary key alongside the pinned Google key: MUST FAIL!
+        let poisoned = format!(
+            "{clean_single}pub:-:4096:1:0123456789ABCDEF::::::scESC:\nfpr:::::::::{rogue_fpr}:\n"
+        );
+        assert!(!keyring_colons_match_primary_fpr(&poisoned, good_fpr));
+    }
 }

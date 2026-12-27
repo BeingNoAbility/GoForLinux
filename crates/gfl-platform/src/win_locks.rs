@@ -8,7 +8,7 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS, FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
@@ -183,6 +183,63 @@ pub fn find_locking_processes(paths: &[&Path]) -> Vec<String> {
         let _ = end_fn(session);
     }
     result
+}
+
+/// Bounded symlink-safe walk collecting up to `max_files` concrete regular files (depth `<= max_depth`)
+/// under a mounted volume root (`E:\`), because Windows Restart Manager (`RmRegisterResources`)
+/// expects concrete file paths rather than bare volume root directories.
+pub fn collect_volume_probe_files(
+    volume_root: &Path,
+    max_files: usize,
+    max_depth: usize,
+) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, max_depth: usize, max_files: usize, out: &mut Vec<PathBuf>) {
+        if out.len() >= max_files {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut subdirs = Vec::new();
+        for ent in entries.flatten() {
+            if out.len() >= max_files {
+                break;
+            }
+            let p = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.file_type().is_file() {
+                out.push(p);
+            } else if meta.file_type().is_dir() && depth < max_depth {
+                subdirs.push(p);
+            }
+        }
+        for sub in subdirs {
+            if out.len() >= max_files {
+                break;
+            }
+            walk(&sub, depth + 1, max_depth, max_files, out);
+        }
+    }
+
+    let mut files = Vec::new();
+    walk(volume_root, 0, max_depth, max_files, &mut files);
+    if files.is_empty() {
+        files.push(volume_root.to_path_buf());
+    }
+    files
+}
+
+/// Query Windows Restart Manager for processes holding open handles to concrete files under
+/// a locked volume root (`E:\`).
+pub fn find_locking_processes_under_volume(volume_root: &Path) -> Vec<String> {
+    let probe_files = collect_volume_probe_files(volume_root, 64, 2);
+    let refs: Vec<&Path> = probe_files.iter().map(PathBuf::as_path).collect();
+    find_locking_processes(&refs)
 }
 
 #[cfg(test)]

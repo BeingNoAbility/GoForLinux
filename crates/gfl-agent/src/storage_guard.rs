@@ -41,6 +41,7 @@ pub struct StorageGuardConfig {
     pub proc_mounts: PathBuf,
     pub proc_swaps: PathBuf,
     pub by_label_dir: PathBuf,
+    pub by_id_dir: PathBuf,
     pub log_file: PathBuf,
     pub expected_serial: Option<String>,
 }
@@ -53,6 +54,7 @@ impl Default for StorageGuardConfig {
             proc_mounts: PathBuf::from("/proc/mounts"),
             proc_swaps: PathBuf::from("/proc/swaps"),
             by_label_dir: PathBuf::from("/dev/disk/by-label"),
+            by_id_dir: PathBuf::from("/dev/disk/by-id"),
             log_file: PathBuf::from("/var/log/goforlinux-storage-guard.log"),
             expected_serial: None,
         }
@@ -541,6 +543,63 @@ fn rewrite_ubuntu_autoinstall_yaml(raw: &str, selected_disk: Option<&str>) -> io
     Ok(out)
 }
 
+/// Read a disk's hardware serial across NVMe (`device/serial`), SATA/SCSI (`device/vpd_pg80`),
+/// and `/dev/disk/by-id` symlinks (`ata-*_<SERIAL>`, `scsi-*_<SERIAL>`, `nvme-*_<SERIAL>`).
+fn read_disk_serial(cfg: &StorageGuardConfig, disk_name: &str) -> Option<String> {
+    let dev_dir = cfg.sys_block_dir.join(disk_name).join("device");
+    if let Ok(s) = fs::read_to_string(dev_dir.join("serial")) {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    // SCSI VPD Page 0x80 (Unit Serial Number): 4-byte binary header + ASCII serial bytes.
+    if let Ok(raw) = fs::read(dev_dir.join("vpd_pg80"))
+        && raw.len() > 4
+    {
+        let serial: String = raw[4..]
+            .iter()
+            .copied()
+            .filter(|&b| b.is_ascii_graphic() || b == b' ')
+            .map(char::from)
+            .collect();
+        let trimmed = serial.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    // Fallback: `/dev/disk/by-id/{ata,scsi,nvme}-<model>_<serial>` resolving to `/dev/<disk_name>`.
+    if let Ok(entries) = fs::read_dir(&cfg.by_id_dir) {
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        for ent in names {
+            let fname = ent.file_name().to_string_lossy().into_owned();
+            if fname.contains("-part")
+                || fname.starts_with("wwn-")
+                || fname.starts_with("nvme-eui.")
+            {
+                continue;
+            }
+            if !(fname.starts_with("ata-")
+                || fname.starts_with("scsi-")
+                || fname.starts_with("nvme-"))
+            {
+                continue;
+            }
+            let target_base = fs::canonicalize(ent.path())
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+            if target_base.as_deref() == Some(disk_name)
+                && let Some((_, ser)) = fname.rsplit_once('_')
+                && !ser.trim().is_empty()
+            {
+                return Some(ser.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Apply the single-disk storage guard to Ubuntu Subiquity's `/autoinstall.yaml`.
 pub fn apply_ubuntu_autoinstall(
     cfg: &StorageGuardConfig,
@@ -554,11 +613,7 @@ pub fn apply_ubuntu_autoinstall(
         if let Some(ref exp_serial) = cfg.expected_serial
             && !exp_serial.trim().is_empty()
         {
-            let serial_path = cfg.sys_block_dir.join(&disks[0]).join("device/serial");
-            let actual = fs::read_to_string(&serial_path)
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let actual = read_disk_serial(cfg, &disks[0]).unwrap_or_default();
             if !actual.eq_ignore_ascii_case(exp_serial.trim()) {
                 log_line(
                     cfg,
@@ -634,6 +689,7 @@ mod tests {
             proc_mounts: tmp.path().join("mounts"),
             proc_swaps: tmp.path().join("swaps"),
             by_label_dir: by_label,
+            by_id_dir: tmp.path().join("by_id"),
             log_file: tmp.path().join("guard.log"),
             expected_serial: None,
         };
@@ -765,6 +821,7 @@ mod tests {
             proc_mounts: tmp2.path().join("mounts"),
             proc_swaps: tmp2.path().join("swaps"),
             by_label_dir: bl2,
+            by_id_dir: tmp2.path().join("by_id"),
             log_file: tmp2.path().join("guard2.log"),
             expected_serial: None,
         };
@@ -820,5 +877,57 @@ mod tests {
         .unwrap();
 
         assert_eq!(discover_qualifying_internal_disks(&cfg2), vec!["mmcblk2"]);
+    }
+
+    #[test]
+    fn storage_guard_reads_sata_serial_from_vpd_pg80_and_by_id_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sb = tmp.path().join("sys_block");
+        let sc = tmp.path().join("sys_class");
+        let bl = tmp.path().join("by_label");
+        let bi = tmp.path().join("by_id");
+        let dev_dir = tmp.path().join("dev");
+        fs::create_dir_all(&sb).unwrap();
+        fs::create_dir_all(&sc).unwrap();
+        fs::create_dir_all(&bl).unwrap();
+        fs::create_dir_all(&bi).unwrap();
+        fs::create_dir_all(&dev_dir).unwrap();
+
+        // Disk 1: SATA disk with no `device/serial`, only SCSI `vpd_pg80` (4-byte header + ASCII).
+        let sda = sb.join("sda");
+        fs::create_dir_all(sda.join("device")).unwrap();
+        fs::write(sda.join("size"), "500000000\n").unwrap();
+        fs::write(sda.join("ro"), "0\n").unwrap();
+        fs::write(sda.join("removable"), "0\n").unwrap();
+        let mut vpd = vec![0x00, 0x80, 0x00, 0x0c];
+        vpd.extend_from_slice(b"  WD-SATA1234  ");
+        fs::write(sda.join("device/vpd_pg80"), vpd).unwrap();
+
+        let cfg = StorageGuardConfig {
+            sys_block_dir: sb.clone(),
+            sys_class_block_dir: sc,
+            proc_mounts: tmp.path().join("mounts"),
+            proc_swaps: tmp.path().join("swaps"),
+            by_label_dir: bl,
+            by_id_dir: bi.clone(),
+            log_file: tmp.path().join("guard.log"),
+            expected_serial: Some("WD-SATA1234".into()),
+        };
+        assert_eq!(
+            read_disk_serial(&cfg, "sda").as_deref(),
+            Some("WD-SATA1234")
+        );
+
+        // Disk 2: SATA disk with neither `serial` nor `vpd_pg80`, only `/dev/disk/by-id/ata-*_<SERIAL>`.
+        let sdb = sb.join("sdb");
+        fs::create_dir_all(sdb.join("device")).unwrap();
+        let fake_sdb = dev_dir.join("sdb");
+        fs::write(&fake_sdb, b"").unwrap();
+        std::os::unix::fs::symlink(&fake_sdb, bi.join("ata-Samsung_SSD_870_EVO_S6PTNX0T99999"))
+            .unwrap();
+        assert_eq!(
+            read_disk_serial(&cfg, "sdb").as_deref(),
+            Some("S6PTNX0T99999")
+        );
     }
 }

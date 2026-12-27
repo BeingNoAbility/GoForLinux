@@ -331,11 +331,24 @@ pub(crate) fn collect_offline_cache_entries(
     Ok(out)
 }
 
-/// Compute a 1 MiB-aligned FAT32 partition byte size (>= `96 MiB` for valid FAT32 cluster count)
-/// sufficient to store `entries`.
+/// Returns `true` when `entries` represents a flat root-only SquashFS vault (`*.sqfs` +
+/// `gfl-cache-manifest.json`), which is streamed onto exFAT with zero 4 GiB / 32 GiB FAT32 caps.
+pub(crate) fn is_flat_sqfs_vault(entries: &[(String, PathBuf, u64)]) -> bool {
+    !entries.is_empty()
+        && entries.iter().all(|(rel, _, _)| !rel.contains('/'))
+        && entries.iter().any(|(rel, _, _)| rel.ends_with(".sqfs"))
+}
+
+/// Compute a 1 MiB-aligned partition byte size (>= `96 MiB`) sufficient to store `entries`.
+/// Flat `.sqfs` exFAT vaults have no 32 GiB cap; nested legacy FAT32 caches remain capped at 32,000 MiB.
 pub fn offline_cache_partition_bytes(entries: &[(String, PathBuf, u64)]) -> Result<u64, UsbError> {
     let mib = 1024 * 1024u64;
-    let cluster = 32 * 1024u64;
+    let is_exfat_vault = is_flat_sqfs_vault(entries);
+    let cluster = if is_exfat_vault {
+        128 * 1024u64
+    } else {
+        32 * 1024u64
+    };
     let mut data_bytes = 0u64;
     let mut dirs = BTreeSet::new();
     for (rel, _, sz) in entries {
@@ -349,7 +362,7 @@ pub fn offline_cache_partition_bytes(entries: &[(String, PathBuf, u64)]) -> Resu
     let meta_slack = (entries.len() as u64 + dirs.len() as u64 * 2 + 128) * cluster;
     let raw = data_bytes + data_bytes / 32 + meta_slack + 32 * mib;
     let aligned = raw.div_ceil(mib).max(96) * mib;
-    if aligned > MAX_RESTORE_FAT32_BYTES {
+    if !is_exfat_vault && aligned > MAX_RESTORE_FAT32_BYTES {
         return Err(UsbError::Layout(format!(
             "offline package cache ({aligned} bytes) exceeds 32,000 MiB FAT32 partition cap"
         )));

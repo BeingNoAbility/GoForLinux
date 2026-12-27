@@ -1,8 +1,9 @@
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use gfl_adapter::generate_payload;
 use gfl_adapter::grub::render_gpt3_grub_cfg;
+use gfl_adapter::{PayloadGenOptions, generate_payload_with_options};
 use gfl_engine::recipe::{
     InitIntentParams, build_initialized_intent, parse_recipe_arg, safe_join_rel,
 };
@@ -15,6 +16,29 @@ use crate::commands::CliError;
 pub fn load_intent(path: &Path) -> Result<UserIntent, CliError> {
     let raw = std::fs::read_to_string(path)?;
     Ok(serde_json::from_str(&raw)?)
+}
+
+/// Resolve the optional login passphrase used to seal Wi-Fi/proxy credentials into `secrets.age`
+/// from `--secrets-passphrase-file` or `GFL_SECRETS_PASSPHRASE` env var.
+pub fn resolve_secrets_passphrase(file: Option<&Path>) -> Result<Option<String>, CliError> {
+    if let Some(p) = file {
+        let raw = std::fs::read_to_string(p)?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
+        if trimmed.is_empty() {
+            return Err(CliError::Msg(format!(
+                "secrets passphrase file `{}` is empty",
+                p.display()
+            )));
+        }
+        return Ok(Some(trimmed));
+    }
+    if let Ok(env_val) = std::env::var("GFL_SECRETS_PASSPHRASE") {
+        let trimmed = env_val.trim_end_matches(['\r', '\n']).to_string();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed));
+        }
+    }
+    Ok(None)
 }
 
 fn read_password_from_stdin() -> Result<String, CliError> {
@@ -106,10 +130,19 @@ pub fn cmd_generate(
     cat: &RemoteCatalog,
     intent_path: PathBuf,
     out: PathBuf,
+    secrets_passphrase_file: Option<PathBuf>,
 ) -> Result<(), CliError> {
     let intent = load_intent(&intent_path)?;
+    let passphrase = resolve_secrets_passphrase(secrets_passphrase_file.as_deref())?;
     std::fs::create_dir_all(&out)?;
-    let payload = generate_payload(&intent, cat)?;
+    let payload = generate_payload_with_options(
+        &intent,
+        cat,
+        &PayloadGenOptions {
+            secrets_passphrase: passphrase.as_deref(),
+            vault_sha256: BTreeMap::new(),
+        },
+    )?;
     for f in &payload.overlay_files {
         let dest = safe_join_rel(&out, &f.path)?;
         if let Some(p) = dest.parent() {

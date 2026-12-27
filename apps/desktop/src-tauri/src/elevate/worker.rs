@@ -183,7 +183,7 @@ fn execute_raw_flash_job_inner(
 
     let iso_read_path = verified_read_path(&req.iso_path, &locked_iso);
     let write_opts = gfl_usb::UsbWriteOptions {
-        efi_binaries: None,
+        efi_binaries: req.efi_binaries.clone(),
         offline_cache_dir: req.offline_cache_dir.clone(),
         cancel: cancel.clone(),
     };
@@ -194,58 +194,40 @@ fn execute_raw_flash_job_inner(
         return Err(gfl_usb::UsbError::Cancelled.to_string());
     }
 
-    let mut raw = native_disk_service()
-        .open_raw_usb_verified(
-            &req.disk_id,
-            req.allow_fixed_usb,
-            req.expected_size,
-            req.expected_serial.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-    let disk_id = raw.disk_id.clone();
-    let report = gfl_usb::write_usb_device(
-        &iso_read_path,
-        &req.payload,
-        &mut raw.file,
-        raw.size_bytes,
-        raw.sector_align,
-        &write_opts,
+    let svc = native_disk_service();
+    let res = gfl_engine::usb::flash_usb_direct_cancellable(
+        svc.as_ref(),
+        gfl_engine::usb::UsbFlashSpec {
+            disk_id: &req.disk_id,
+            iso: &iso_read_path,
+            payload: &req.payload,
+            allow_fixed_usb: req.allow_fixed_usb,
+            expected_size: req.expected_size,
+            expected_serial: req.expected_serial.as_deref(),
+            efi_binaries: req.efi_binaries.clone(),
+            offline_cache_dir: req.offline_cache_dir.clone(),
+            cancel,
+        },
         &mut |wp| {
+            let is_verify = wp.current.starts_with("Verifying ");
             on_progress(HelperProgress {
                 progress: wp,
-                is_verify: false,
-            })
+                is_verify,
+            });
         },
     )
     .map_err(|e| e.to_string())?;
     drop(locked_iso);
 
-    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(gfl_usb::UsbError::Cancelled.to_string());
-    }
-
-    let verify_report = gfl_usb::verify_usb_image_aligned(
-        &mut raw.file,
-        raw.size_bytes,
-        raw.sector_align,
-        &mut |wp| {
-            on_progress(HelperProgress {
-                progress: wp,
-                is_verify: true,
-            })
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    raw.finish().map_err(|e| e.to_string())?;
     Ok(FlashUsbOutcome {
-        disk_id,
-        layout: report.layout,
-        iso_sha256: report.iso_sha256,
-        files_written: report.files_written,
-        bytes_written: report.bytes_written,
-        grub_cfgs_written: report.grub_cfgs_written,
-        has_offline_cache: report.vault_partition.is_some(),
-        verified_files_count: verify_report.verified_files_count,
+        disk_id: res.disk_id,
+        layout: res.write.layout,
+        iso_sha256: res.write.iso_sha256,
+        files_written: res.write.files_written,
+        bytes_written: res.write.bytes_written,
+        grub_cfgs_written: res.write.grub_cfgs_written,
+        has_offline_cache: res.verified.has_offline_cache,
+        verified_files_count: res.verified.verified_files_count,
     })
 }
 
@@ -290,50 +272,28 @@ fn execute_raw_iso_job_inner(
         )?;
     }
     let iso_read_path = verified_read_path(&req.iso_path, &locked_iso);
-
-    let mut raw = native_disk_service()
-        .open_raw_usb_verified(
-            &req.disk_id,
-            req.allow_fixed_usb,
-            req.expected_size,
-            req.expected_serial.as_deref(),
-        )
-        .map_err(|e| e.to_string())?;
-    let disk_id = raw.disk_id.clone();
-    let report = gfl_usb::write_raw_iso_passthrough(
-        &iso_read_path,
-        &mut raw.file,
-        raw.size_bytes,
-        raw.sector_align,
-        cancel.clone(),
+    let svc = native_disk_service();
+    let (disk_id, report) = gfl_engine::usb::flash_raw_iso_passthrough(
+        svc.as_ref(),
+        gfl_engine::usb::RawIsoFlashSpec {
+            disk_id: &req.disk_id,
+            iso: &iso_read_path,
+            allow_fixed_usb: req.allow_fixed_usb,
+            expected_size: req.expected_size,
+            expected_serial: req.expected_serial.as_deref(),
+            cancel,
+        },
         &mut |wp| {
+            let is_verify = wp.current.starts_with("Verifying ");
             on_progress(HelperProgress {
                 progress: wp,
-                is_verify: false,
-            })
+                is_verify,
+            });
         },
     )
     .map_err(|e| e.to_string())?;
     drop(locked_iso);
 
-    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(gfl_usb::UsbError::Cancelled.to_string());
-    }
-
-    let _ = gfl_usb::verify_raw_iso_device(
-        &mut raw.file,
-        report.iso_size_bytes,
-        &report.iso_sha256,
-        raw.sector_align,
-        &mut |wp| {
-            on_progress(HelperProgress {
-                progress: wp,
-                is_verify: true,
-            })
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    raw.finish().map_err(|e| e.to_string())?;
     Ok(FlashRawIsoOutcome {
         disk_id,
         bytes_written: report.iso_size_bytes,

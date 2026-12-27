@@ -3,9 +3,9 @@
 //! `grub-efi-amd64-signed`).
 
 use std::collections::BTreeMap;
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::read::GzDecoder;
 use gfl_http::{join_url, read_bounded_bytes};
@@ -19,7 +19,41 @@ const MAX_INRELEASE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PACKAGES_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_PACKAGES_DECOMPRESSED_BYTES: usize = 192 * 1024 * 1024;
 const MAX_EFI_DEB_BYTES: usize = 32 * 1024 * 1024;
+const MAX_DEB_TAR_BYTES: usize = 128 * 1024 * 1024;
 const MAX_EXTRACTED_MEMBER_BYTES: usize = 32 * 1024 * 1024;
+const CACHED_EFI_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Streaming output cap preventing compressed `.xz` decompression bombs from exhausting RAM.
+struct BoundedWriter {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl BoundedWriter {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("decompressed payload exceeds {}-byte cap", self.max_bytes),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Paired same-repo Canonical UEFI Secure Boot binaries fetched from GPG-verified Ubuntu APT.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +69,8 @@ pub struct PairedEfiBinaries {
 struct CachedEfiManifest {
     schema_version: u32,
     codename: String,
+    #[serde(default)]
+    fetched_at_unix: u64,
     shim_version: String,
     grub_version: String,
     shim_sha256: String,
@@ -43,22 +79,16 @@ struct CachedEfiManifest {
 }
 
 /// Decompress an APT index (`Packages.xz`, `Packages.gz`, `Packages.zst`, or raw `Packages`)
-/// with a strict decompressed size cap.
+/// with a strict streaming decompressed size cap.
 pub fn decompress_apt_index(raw: &[u8], path_hint: &str) -> Result<String, DownloadError> {
     let lower = path_hint.to_ascii_lowercase();
     let out = if lower.ends_with(".xz") {
         let mut cursor = BufReader::new(Cursor::new(raw));
-        let mut buf = Vec::new();
-        lzma_rs::xz_decompress(&mut cursor, &mut buf).map_err(|e| {
+        let mut writer = BoundedWriter::new(MAX_PACKAGES_DECOMPRESSED_BYTES);
+        lzma_rs::xz_decompress(&mut cursor, &mut writer).map_err(|e| {
             DownloadError::Checksum(format!("XZ decompression failed for `{path_hint}`: {e}"))
         })?;
-        if buf.len() > MAX_PACKAGES_DECOMPRESSED_BYTES {
-            return Err(DownloadError::Checksum(format!(
-                "decompressed `{path_hint}` exceeds {} MiB cap",
-                MAX_PACKAGES_DECOMPRESSED_BYTES / (1024 * 1024)
-            )));
-        }
-        buf
+        writer.buf
     } else if lower.ends_with(".gz") {
         let mut dec = GzDecoder::new(Cursor::new(raw));
         let mut buf = Vec::new();
@@ -136,20 +166,42 @@ pub fn extract_deb_files(
         let mut dec = ruzstd::decoding::StreamingDecoder::new(Cursor::new(&raw_tar))
             .map_err(|e| DownloadError::Checksum(format!("zstd decode {member_name}: {e}")))?;
         let mut out = Vec::new();
-        dec.read_to_end(&mut out)?;
+        dec.by_ref()
+            .take((MAX_DEB_TAR_BYTES as u64) + 1)
+            .read_to_end(&mut out)?;
+        if out.len() > MAX_DEB_TAR_BYTES {
+            return Err(DownloadError::Checksum(format!(
+                "decompressed `{member_name}` exceeds {} MiB cap",
+                MAX_DEB_TAR_BYTES / (1024 * 1024)
+            )));
+        }
         out
     } else if member_name.ends_with(".xz") {
         let mut cursor = BufReader::new(Cursor::new(&raw_tar));
-        let mut out = Vec::new();
-        lzma_rs::xz_decompress(&mut cursor, &mut out)
+        let mut writer = BoundedWriter::new(MAX_DEB_TAR_BYTES);
+        lzma_rs::xz_decompress(&mut cursor, &mut writer)
             .map_err(|e| DownloadError::Checksum(format!("xz decode {member_name}: {e}")))?;
-        out
+        writer.buf
     } else if member_name.ends_with(".gz") {
         let mut dec = GzDecoder::new(Cursor::new(&raw_tar));
         let mut out = Vec::new();
-        dec.read_to_end(&mut out)?;
+        dec.by_ref()
+            .take((MAX_DEB_TAR_BYTES as u64) + 1)
+            .read_to_end(&mut out)?;
+        if out.len() > MAX_DEB_TAR_BYTES {
+            return Err(DownloadError::Checksum(format!(
+                "decompressed `{member_name}` exceeds {} MiB cap",
+                MAX_DEB_TAR_BYTES / (1024 * 1024)
+            )));
+        }
         out
     } else if member_name == "data.tar" {
+        if raw_tar.len() > MAX_DEB_TAR_BYTES {
+            return Err(DownloadError::Checksum(format!(
+                "`{member_name}` exceeds {} MiB cap",
+                MAX_DEB_TAR_BYTES / (1024 * 1024)
+            )));
+        }
         raw_tar
     } else {
         return Err(DownloadError::Checksum(format!(
@@ -315,36 +367,158 @@ async fn fetch_bytes_verified(
     Ok(bytes)
 }
 
+/// Parse an APT RFC 2822 UTC timestamp (e.g. `Mon, 28 Dec 2026 12:00:00 UTC` or `+0000`)
+/// into Unix epoch seconds using Howard Hinnant's civil-to-days formula.
+pub(crate) fn parse_rfc2822_utc_unix(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let body = s.split_once(',').map(|(_, r)| r.trim()).unwrap_or(s);
+    let parts: Vec<&str> = body.split_whitespace().collect();
+    if parts.len() < 5 {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1].to_ascii_lowercase().as_str() {
+        "jan" => 1,
+        "feb" => 2,
+        "mar" => 3,
+        "apr" => 4,
+        "may" => 5,
+        "jun" => 6,
+        "jul" => 7,
+        "aug" => 8,
+        "sep" => 9,
+        "oct" => 10,
+        "nov" => 11,
+        "dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let time_parts: Vec<&str> = parts[3].split(':').collect();
+    if time_parts.len() != 3 {
+        return None;
+    }
+    let hh: i64 = time_parts[0].parse().ok()?;
+    let mm: i64 = time_parts[1].parse().ok()?;
+    let ss: i64 = time_parts[2].parse().ok()?;
+    if !(1..=31).contains(&day)
+        || !(0..24).contains(&hh)
+        || !(0..60).contains(&mm)
+        || !(0..=60).contains(&ss)
+    {
+        return None;
+    }
+    let tz_offset_secs: i64 = match parts[4].to_ascii_uppercase().as_str() {
+        "UTC" | "GMT" | "Z" | "+0000" | "-0000" => 0,
+        other if other.len() == 5 && (other.starts_with('+') || other.starts_with('-')) => {
+            let sign = if other.starts_with('-') { -1i64 } else { 1i64 };
+            let th: i64 = other[1..3].parse().ok()?;
+            let tm: i64 = other[3..5].parse().ok()?;
+            sign * (th * 3600 + tm * 60)
+        }
+        _ => return None,
+    };
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+    let secs = days_since_epoch * 86_400 + hh * 3600 + mm * 60 + ss - tz_offset_secs;
+    u64::try_from(secs).ok()
+}
+
+fn validate_apt_release_metadata(
+    release_text: &str,
+    requested_suite: &str,
+    now_unix: u64,
+) -> Result<(), DownloadError> {
+    let mut suite: Option<&str> = None;
+    let mut codename: Option<&str> = None;
+    let mut valid_until: Option<&str> = None;
+
+    for line in release_text.lines() {
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim();
+            match k.trim() {
+                "Suite" => suite = Some(val),
+                "Codename" => codename = Some(val),
+                "Valid-Until" => valid_until = Some(val),
+                "SHA256" | "MD5Sum" | "SHA512" => break,
+                _ => {}
+            }
+        }
+    }
+
+    let matches_suite = suite == Some(requested_suite) || codename == Some(requested_suite);
+    if !matches_suite {
+        return Err(DownloadError::Checksum(format!(
+            "APT Release Suite/Codename mismatch: requested `{requested_suite}`, got Suite={suite:?} Codename={codename:?}"
+        )));
+    }
+    if let Some(vu) = valid_until {
+        let exp_unix = parse_rfc2822_utc_unix(vu).ok_or_else(|| {
+            DownloadError::Checksum(format!("unparseable APT Valid-Until header `{vu}`"))
+        })?;
+        if now_unix > exp_unix {
+            return Err(DownloadError::Checksum(format!(
+                "APT Release metadata expired (Valid-Until: `{vu}`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Download and OpenPGP-verify `dists/{suite}/InRelease` (falling back to `Release` +
-/// `Release.gpg` for third-party vendor APT repositories such as Google Chrome or Microsoft).
+/// `Release.gpg` for third-party vendor APT repositories such as Google Chrome or Microsoft),
+/// enforcing `Suite`/`Codename` match and `Valid-Until` freshness against replay/freeze attacks.
 pub async fn fetch_verified_apt_release(
     client: &reqwest::Client,
     repo_base: &str,
     suite: &str,
     keyring: &TrustedKeyring,
 ) -> Result<String, DownloadError> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let inrelease_url = join_url(repo_base, &format!("dists/{suite}/InRelease"));
     if let Ok(raw) = fetch_bytes_verified(client, &inrelease_url, MAX_INRELEASE_BYTES, None).await {
         let text = String::from_utf8(raw).map_err(|e| {
             DownloadError::Checksum(format!("InRelease at `{inrelease_url}` is not UTF-8: {e}"))
         })?;
-        return keyring.verify_clearsigned(&text);
+        let verified = keyring.verify_clearsigned(&text)?;
+        validate_apt_release_metadata(&verified, suite, now_unix)?;
+        return Ok(verified);
     }
     let release_url = join_url(repo_base, &format!("dists/{suite}/Release"));
     let sig_url = join_url(repo_base, &format!("dists/{suite}/Release.gpg"));
     let rel_bytes = fetch_bytes_verified(client, &release_url, MAX_INRELEASE_BYTES, None).await?;
     let sig_bytes = fetch_bytes_verified(client, &sig_url, 256 * 1024, None).await?;
     keyring.verify_detached(&rel_bytes, &sig_bytes)?;
-    String::from_utf8(rel_bytes).map_err(|e| {
+    let verified = String::from_utf8(rel_bytes).map_err(|e| {
         DownloadError::Checksum(format!("Release at `{release_url}` is not UTF-8: {e}"))
-    })
+    })?;
+    validate_apt_release_metadata(&verified, suite, now_unix)?;
+    Ok(verified)
 }
 
 fn load_cached_efi_binaries(cache_dir: &Path, codename: &str) -> Option<PairedEfiBinaries> {
     let dir = cache_dir.join("efi-boot").join(codename);
     let raw = std::fs::read_to_string(dir.join("efi-manifest.json")).ok()?;
     let m: CachedEfiManifest = serde_json::from_str(&raw).ok()?;
-    if m.codename != codename {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if m.schema_version != 2
+        || m.codename != codename
+        || m.fetched_at_unix == 0
+        || now_unix.saturating_sub(m.fetched_at_unix) > CACHED_EFI_TTL_SECS
+    {
         return None;
     }
     let shim = std::fs::read(dir.join("shimx64.efi.dualsigned")).ok()?;
@@ -378,9 +552,14 @@ fn save_cached_efi_binaries(
     std::fs::write(dir.join("shimx64.efi.dualsigned"), &bins.shim_x64)?;
     std::fs::write(dir.join("mmx64.efi"), &bins.mm_x64)?;
     std::fs::write(dir.join("grubx64.efi.signed"), &bins.grub_x64)?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     let manifest = CachedEfiManifest {
-        schema_version: 1,
+        schema_version: 2,
         codename: codename.to_string(),
+        fetched_at_unix: now_unix,
         shim_version: bins.shim_version.clone(),
         grub_version: bins.grub_version.clone(),
         shim_sha256: sha256_hex(&bins.shim_x64),
@@ -619,6 +798,22 @@ SHA256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
         assert_eq!(
             picked.sha256,
             "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+    }
+
+    #[test]
+    fn release_metadata_enforces_suite_codename_and_valid_until_expiry() {
+        let now = parse_rfc2822_utc_unix("Mon, 28 Dec 2026 12:00:00 UTC").unwrap();
+        let ok_rel = "Origin: Ubuntu\nSuite: resolute-updates\nCodename: resolute\nValid-Until: Tue, 05 Jan 2027 12:00:00 UTC\nSHA256:\n";
+        validate_apt_release_metadata(ok_rel, "resolute-updates", now).unwrap();
+        assert!(
+            validate_apt_release_metadata(ok_rel, "noble", now).is_err(),
+            "cross-suite replay must be rejected"
+        );
+        let expired_rel = "Origin: Ubuntu\nSuite: resolute\nCodename: resolute\nValid-Until: Sun, 27 Dec 2026 12:00:00 UTC\nSHA256:\n";
+        assert!(
+            validate_apt_release_metadata(expired_rel, "resolute", now).is_err(),
+            "expired Valid-Until must be rejected"
         );
     }
 }

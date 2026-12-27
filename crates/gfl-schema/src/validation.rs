@@ -349,6 +349,10 @@ pub fn is_password_crypt_hash(s: &str) -> bool {
     SHA512_CRYPT_RE.is_match(s) || YESCRYPT_RE.is_match(s)
 }
 
+/// Production SHA-512 crypt rounds (`$6$rounds=100000$...`), matching Ubuntu 26.04 `libxcrypt`
+/// and Web Recipe Studio pure-WebCrypto compatibility with zero C dependencies.
+pub const PASSWORD_SHA512_ROUNDS: u32 = 100_000;
+
 pub fn hash_password_sha512(plain: &str) -> Result<String, ValidationError> {
     if plain.chars().count() < 4 {
         return Err(field("password", "must be at least 4 characters"));
@@ -358,7 +362,10 @@ pub fn hash_password_sha512(plain: &str) -> Result<String, ValidationError> {
     }
     let mut salt = [0u8; 12];
     getrandom::fill(&mut salt).map_err(|e| ValidationError::Hashing(e.to_string()))?;
-    let hash = ShaCrypt::SHA512
+    let params = sha_crypt::Params::new(PASSWORD_SHA512_ROUNDS)
+        .map_err(|e| ValidationError::Hashing(e.to_string()))?;
+    let hasher = ShaCrypt::new(sha_crypt::Algorithm::Sha512Crypt, params);
+    let hash = hasher
         .hash_password_with_salt(plain.as_bytes(), &salt)
         .map_err(|e| ValidationError::Hashing(e.to_string()))?;
     Ok(hash.as_str().to_string())
@@ -677,6 +684,7 @@ mod tests {
         assert!(validate_hostname("-bad").is_err());
 
         let h = hash_password_sha512("correct horse").unwrap();
+        assert!(h.starts_with("$6$rounds=100000$"), "{h}");
         assert!(is_sha512_crypt(&h));
         assert!(is_password_crypt_hash(&h));
         ShaCrypt::SHA512

@@ -6,8 +6,10 @@
 
 use std::io::Cursor;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey};
+use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::SignatureType;
 use pgp::types::KeyDetails;
 
@@ -102,18 +104,115 @@ fn retain_and_assert_pins(
     Ok(TrustedKeyring { keys: matched })
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn is_strong_hash_algorithm(alg: Option<HashAlgorithm>) -> bool {
+    matches!(
+        alg,
+        Some(
+            HashAlgorithm::Sha224
+                | HashAlgorithm::Sha256
+                | HashAlgorithm::Sha384
+                | HashAlgorithm::Sha512
+                | HashAlgorithm::Sha3_256
+                | HashAlgorithm::Sha3_512
+        )
+    )
+}
+
+fn signature_is_currently_valid(sig: &pgp::packet::Signature, now_unix: u64) -> bool {
+    if !is_strong_hash_algorithm(sig.hash_alg()) {
+        return false;
+    }
+    if let Some(exp) = sig.signature_expiration_time().and_then(|d| d.as_secs())
+        && let Some(created) = sig.created()
+    {
+        let expires_at = u64::from(created.as_secs()).saturating_add(u64::from(exp));
+        if now_unix > expires_at {
+            return false;
+        }
+    }
+    true
+}
+
+fn primary_key_is_active(cert: &SignedPublicKey, now_unix: u64) -> bool {
+    // 1. Reject revoked primary keys (cryptographically valid KeyRevocation self-signature).
+    for rsig in &cert.details.revocation_signatures {
+        if rsig.typ() == Some(SignatureType::KeyRevocation)
+            && rsig.verify_key(&cert.primary_key).is_ok()
+        {
+            return false;
+        }
+    }
+
+    // 2. Determine latest self-signature key expiration (if any) from direct key signatures and
+    // user ID certifications.
+    let key_created = u64::from(cert.primary_key.created_at().as_secs());
+    let mut latest_direct: Option<(u32, Option<u32>)> = None;
+    for dsig in &cert.details.direct_signatures {
+        if dsig.verify_key(&cert.primary_key).is_ok() {
+            let created = dsig.created().map(|t| t.as_secs()).unwrap_or(0);
+            let exp = dsig.key_expiration_time().and_then(|d| d.as_secs());
+            if latest_direct.is_none_or(|(prev_c, _)| created >= prev_c) {
+                latest_direct = Some((created, exp));
+            }
+        }
+    }
+    let mut latest_uid: Option<(u32, Option<u32>)> = None;
+    for uid in &cert.details.users {
+        for usig in &uid.signatures {
+            if usig
+                .verify_certification(&cert.primary_key, pgp::types::Tag::UserId, &uid.id)
+                .is_ok()
+            {
+                let created = usig.created().map(|t| t.as_secs()).unwrap_or(0);
+                let exp = usig.key_expiration_time().and_then(|d| d.as_secs());
+                if latest_uid.is_none_or(|(prev_c, _)| created >= prev_c) {
+                    latest_uid = Some((created, exp));
+                }
+            }
+        }
+    }
+    let chosen_exp = match (latest_direct, latest_uid) {
+        (Some((c1, e1)), Some((c2, e2))) => {
+            if c1 >= c2 {
+                e1
+            } else {
+                e2
+            }
+        }
+        (Some((_, e)), None) | (None, Some((_, e))) => e,
+        (None, None) => None,
+    };
+    if let Some(exp_secs) = chosen_exp
+        && now_unix > key_created.saturating_add(u64::from(exp_secs))
+    {
+        return false;
+    }
+    true
+}
+
 fn verify_signature_against_cert(
     cert: &SignedPublicKey,
     sig: &pgp::packet::Signature,
     data: &[u8],
 ) -> bool {
+    let now_unix = current_unix_secs();
+    if !signature_is_currently_valid(sig, now_unix) || !primary_key_is_active(cert, now_unix) {
+        return false;
+    }
     if sig.verify(&cert.primary_key, data).is_ok() {
         return true;
     }
     for sub in &cert.public_subkeys {
-        // Reject revoked subkeys and require at least one cryptographically valid
-        // SubkeyBinding self-signature from the pinned primary key.
-        let mut has_valid_binding = false;
+        // Reject revoked/expired/non-signing subkeys and require at least one cryptographically
+        // valid SubkeyBinding self-signature with `KeyFlags::sign` from the pinned primary key.
+        let mut latest_binding: Option<(u32, bool, Option<u32>)> = None;
         let mut is_revoked = false;
         for bsig in &sub.signatures {
             match bsig.typ() {
@@ -129,12 +228,32 @@ fn verify_signature_against_cert(
                         .verify_subkey_binding(&cert.primary_key, &sub.key)
                         .is_ok() =>
                 {
-                    has_valid_binding = true;
+                    let created = bsig.created().map(|t| t.as_secs()).unwrap_or(0);
+                    let can_sign = bsig.key_flags().sign();
+                    let exp = bsig.key_expiration_time().and_then(|d| d.as_secs());
+                    if latest_binding.is_none_or(|(prev_c, _, _)| created >= prev_c) {
+                        latest_binding = Some((created, can_sign, exp));
+                    }
                 }
                 _ => {}
             }
         }
-        if has_valid_binding && !is_revoked && sig.verify(sub, data).is_ok() {
+        if is_revoked {
+            continue;
+        }
+        let Some((_, can_sign, exp_opt)) = latest_binding else {
+            continue;
+        };
+        if !can_sign {
+            continue;
+        }
+        if let Some(exp_secs) = exp_opt {
+            let sub_created = u64::from(sub.key.created_at().as_secs());
+            if now_unix > sub_created.saturating_add(u64::from(exp_secs)) {
+                continue;
+            }
+        }
+        if sig.verify(sub, data).is_ok() {
             return true;
         }
     }

@@ -483,6 +483,27 @@ pub fn format_exfat_with_files<W: Write + Seek, R: std::io::Read>(
     seed: &str,
     files: &mut [ExfatRootFile<'_, R>],
 ) -> Result<(ExfatGeometry, String), UsbError> {
+    format_exfat_with_files_progress(
+        dev,
+        partition_first_lba,
+        volume_bytes,
+        label,
+        seed,
+        files,
+        &mut |_, _| {},
+    )
+}
+
+/// Same as [`format_exfat_with_files`] with per-chunk `(file_name, bytes_written_for_file)` progress.
+pub fn format_exfat_with_files_progress<W: Write + Seek, R: std::io::Read>(
+    dev: &mut W,
+    partition_first_lba: u64,
+    volume_bytes: u64,
+    label: &str,
+    seed: &str,
+    files: &mut [ExfatRootFile<'_, R>],
+    on_chunk: &mut dyn FnMut(&str, u64),
+) -> Result<(ExfatGeometry, String), UsbError> {
     let (geo, clean_label) = format_exfat(dev, partition_first_lba, volume_bytes, label, seed)?;
     if files.is_empty() {
         return Ok((geo, clean_label));
@@ -492,6 +513,7 @@ pub fn format_exfat_with_files<W: Write + Seek, R: std::io::Read>(
     let cluster_bytes = geo.cluster_bytes();
     let upcase_map = decode_upcase_table(OFFICIAL_UPCASE_TABLE);
 
+    let mut seen_names: std::collections::BTreeSet<Vec<u16>> = std::collections::BTreeSet::new();
     let mut next_cluster = geo.root_dir_cluster + 1;
     let max_cluster_exclusive = geo.cluster_count + 2;
     let mut dir_entries: Vec<u8> = Vec::new();
@@ -515,6 +537,16 @@ pub fn format_exfat_with_files<W: Write + Seek, R: std::io::Read>(
                 "exFAT filename `{}` length {} out of 1..=255 range",
                 file.name,
                 utf16.len()
+            )));
+        }
+        let upcased: Vec<u16> = utf16
+            .iter()
+            .map(|&u| upcase_map.get(u as usize).copied().unwrap_or(u))
+            .collect();
+        if !seen_names.insert(upcased) {
+            return Err(UsbError::UnsafePath(format!(
+                "duplicate case-insensitive exFAT root filename `{}`",
+                file.name
             )));
         }
 
@@ -548,6 +580,7 @@ pub fn format_exfat_with_files<W: Write + Seek, R: std::io::Read>(
                 }
                 dev.write_all(&buf[..n])?;
                 written += n as u64;
+                on_chunk(file.name, n as u64);
             }
             let total_alloc = u64::from(need_clusters) * cluster_bytes;
             let mut pad = total_alloc - file.size;
@@ -623,35 +656,95 @@ pub fn format_exfat_with_files<W: Write + Seek, R: std::io::Read>(
         part_byte_offset + geo.cluster_byte_offset(geo.root_dir_cluster) + 96,
     ))?;
     dev.write_all(&dir_entries)?;
+
+    // Update `PercentInUse` (byte 112 in Main & Backup Boot Sectors; skipped by boot checksum).
+    let pct_in_use = ((u64::from(total_used_clusters) * 100) / u64::from(geo.cluster_count.max(1)))
+        .min(100) as u8;
+    dev.seek(SeekFrom::Start(part_byte_offset + 112))?;
+    dev.write_all(&[pct_in_use])?;
+    dev.seek(SeekFrom::Start(part_byte_offset + 12 * SECTOR_BYTES + 112))?;
+    dev.write_all(&[pct_in_use])?;
     dev.flush()?;
 
     Ok((geo, clean_label))
 }
 
 /// Read a contiguous root-directory file from an exFAT partition and return its lowercase SHA-256.
+/// Strictly validates boot checksum, shift bounds, entry-set checksum, `NoFatChain`, and partition bounds.
 pub fn verify_exfat_root_file_sha256<R: std::io::Read + Seek>(
     dev: &mut R,
     part_byte_offset: u64,
+    part_byte_len: u64,
     filename: &str,
 ) -> Result<String, UsbError> {
-    let mut bs = [0u8; 512];
+    if part_byte_len < 24 * SECTOR_BYTES {
+        return Err(UsbError::Layout(
+            "exFAT P3 partition too small for boot region".into(),
+        ));
+    }
+    let mut boot_region = vec![0u8; 12 * 512];
     dev.seek(SeekFrom::Start(part_byte_offset))?;
-    dev.read_exact(&mut bs)?;
+    dev.read_exact(&mut boot_region)?;
+    let bs = &boot_region[0..512];
     if &bs[3..11] != b"EXFAT   " {
         return Err(UsbError::Layout("P3 is not a valid exFAT volume".into()));
     }
+    let expected_crc = compute_boot_checksum(&boot_region[0..11 * 512]);
+    let stored_crc = u32::from_le_bytes(boot_region[11 * 512..11 * 512 + 4].try_into().unwrap());
+    if stored_crc != expected_crc {
+        return Err(UsbError::Layout(format!(
+            "exFAT P3 boot region checksum mismatch (stored {stored_crc:#010x}, expected {expected_crc:#010x})"
+        )));
+    }
     let heap_off = u64::from(u32::from_le_bytes(bs[88..92].try_into().unwrap()));
+    let cluster_count = u32::from_le_bytes(bs[92..96].try_into().unwrap());
     let root_cluster = u32::from_le_bytes(bs[96..100].try_into().unwrap());
     let sector_shift = bs[108];
     let spc_shift = bs[109];
+    if !(9..=12).contains(&sector_shift) || spc_shift > 16 {
+        return Err(UsbError::Layout(format!(
+            "corrupt exFAT P3 shift parameters (sector_shift={sector_shift}, spc_shift={spc_shift})"
+        )));
+    }
     let sector_bytes = 1u64 << sector_shift;
     let spc = 1u64 << spc_shift;
-    let cluster_bytes = sector_bytes * spc;
-    let cluster_off =
-        |c: u32| part_byte_offset + (heap_off + u64::from(c - 2) * spc) * sector_bytes;
+    let cluster_bytes = sector_bytes
+        .checked_mul(spc)
+        .ok_or_else(|| UsbError::Layout("corrupt exFAT P3 cluster size overflow".into()))?;
+    const MAX_EXFAT_CLUSTER_BYTES: u64 = 32 * 1024 * 1024;
+    if cluster_bytes == 0 || cluster_bytes > MAX_EXFAT_CLUSTER_BYTES {
+        return Err(UsbError::Layout(format!(
+            "corrupt exFAT P3 cluster size ({cluster_bytes} bytes)"
+        )));
+    }
+    let max_cluster_excl = u64::from(cluster_count).saturating_add(2);
+    let cluster_rel_off = |c: u32| -> Result<u64, UsbError> {
+        if c < 2 || u64::from(c) >= max_cluster_excl {
+            return Err(UsbError::Layout(format!(
+                "corrupt exFAT P3 cluster index {c} out of range 2..{max_cluster_excl}"
+            )));
+        }
+        let sec = heap_off
+            .checked_add(u64::from(c - 2).checked_mul(spc).ok_or_else(|| {
+                UsbError::Layout("corrupt exFAT P3 cluster sector overflow".into())
+            })?)
+            .ok_or_else(|| UsbError::Layout("corrupt exFAT P3 heap offset overflow".into()))?;
+        sec.checked_mul(sector_bytes)
+            .ok_or_else(|| UsbError::Layout("corrupt exFAT P3 byte offset overflow".into()))
+    };
+
+    let root_rel = cluster_rel_off(root_cluster)?;
+    if root_rel
+        .checked_add(cluster_bytes)
+        .is_none_or(|end| end > part_byte_len)
+    {
+        return Err(UsbError::Layout(
+            "corrupt exFAT P3 root directory extends past partition end".into(),
+        ));
+    }
 
     let mut root_buf = vec![0u8; cluster_bytes as usize];
-    dev.seek(SeekFrom::Start(cluster_off(root_cluster)))?;
+    dev.seek(SeekFrom::Start(part_byte_offset + root_rel))?;
     dev.read_exact(&mut root_buf)?;
 
     let mut idx = 0usize;
@@ -664,8 +757,13 @@ pub fn verify_exfat_root_file_sha256<R: std::io::Read + Seek>(
             let sec_count = usize::from(root_buf[idx + 1]);
             let set_len = (1 + sec_count) * 32;
             if sec_count >= 2 && idx + set_len <= root_buf.len() && root_buf[idx + 32] == 0xC0 {
+                let set_slice = &root_buf[idx..idx + set_len];
+                let stored_set_crc = u16::from_le_bytes([set_slice[2], set_slice[3]]);
+                let computed_set_crc = compute_entry_set_checksum(set_slice);
                 let st = &root_buf[idx + 32..idx + 64];
+                let flags = st[1];
                 let name_len = usize::from(st[3]);
+                let valid_len = u64::from_le_bytes(st[8..16].try_into().unwrap());
                 let first_cluster = u32::from_le_bytes(st[20..24].try_into().unwrap());
                 let data_len = u64::from_le_bytes(st[24..32].try_into().unwrap());
                 let mut units = Vec::with_capacity(name_len);
@@ -684,9 +782,33 @@ pub fn verify_exfat_root_file_sha256<R: std::io::Read + Seek>(
                 }
                 let entry_name = String::from_utf16_lossy(&units);
                 if entry_name.eq_ignore_ascii_case(filename) {
+                    if stored_set_crc != computed_set_crc {
+                        return Err(UsbError::Layout(format!(
+                            "exFAT P3 entry-set checksum mismatch for `{filename}`"
+                        )));
+                    }
+                    if valid_len != data_len {
+                        return Err(UsbError::Layout(format!(
+                            "exFAT P3 ValidDataLength ({valid_len}) != DataLength ({data_len}) for `{filename}`"
+                        )));
+                    }
                     let mut hasher = Sha256::new();
                     if data_len > 0 {
-                        dev.seek(SeekFrom::Start(cluster_off(first_cluster)))?;
+                        if (flags & 0x02) == 0 {
+                            return Err(UsbError::Layout(format!(
+                                "exFAT P3 file `{filename}` is not contiguous (NoFatChain=0)"
+                            )));
+                        }
+                        let file_rel = cluster_rel_off(first_cluster)?;
+                        if file_rel
+                            .checked_add(data_len)
+                            .is_none_or(|end| end > part_byte_len)
+                        {
+                            return Err(UsbError::Layout(format!(
+                                "exFAT P3 file `{filename}` extends past partition bounds"
+                            )));
+                        }
+                        dev.seek(SeekFrom::Start(part_byte_offset + file_rel))?;
                         let mut rem = data_len;
                         let mut buf = vec![0u8; 256 * 1024];
                         while rem > 0 {
@@ -857,5 +979,51 @@ mod tests {
                     <= g.total_sectors
             );
         }
+    }
+
+    #[test]
+    fn exfat_verifier_rejects_corrupt_boot_or_oob_clusters_and_formatter_rejects_duplicate_names() {
+        let vol_bytes = 64 * 1024 * 1024u64;
+        let mut img = std::io::Cursor::new(vec![0u8; vol_bytes as usize]);
+        let mut r1 = std::io::Cursor::new(&b"a"[..]);
+        let mut r2 = std::io::Cursor::new(&b"b"[..]);
+        let mut dup_files = [
+            ExfatRootFile {
+                name: "apt-local.sqfs",
+                size: 1,
+                reader: &mut r1,
+            },
+            ExfatRootFile {
+                name: "APT-LOCAL.SQFS",
+                size: 1,
+                reader: &mut r2,
+            },
+        ];
+        assert!(
+            format_exfat_with_files(&mut img, 0, vol_bytes, "GFL_VAULT", "s", &mut dup_files)
+                .is_err(),
+            "case-insensitive duplicate filenames must be rejected"
+        );
+
+        let data = b"hello-exfat-verified";
+        let mut r3 = std::io::Cursor::new(data.as_slice());
+        let mut ok_files = [ExfatRootFile {
+            name: "apt-local.sqfs",
+            size: data.len() as u64,
+            reader: &mut r3,
+        }];
+        let _ = format_exfat_with_files(&mut img, 0, vol_bytes, "GFL_VAULT", "s", &mut ok_files)
+            .unwrap();
+        let sha = verify_exfat_root_file_sha256(&mut img, 0, vol_bytes, "apt-local.sqfs").unwrap();
+        assert_eq!(sha, hex::encode(Sha256::digest(data)));
+
+        // Corrupting sector_shift or boot checksum must return Err cleanly (never panic/OOM).
+        let mut raw = img.into_inner();
+        raw[109] = 99; // invalid spc_shift
+        let mut corrupt_cur = std::io::Cursor::new(raw);
+        assert!(
+            verify_exfat_root_file_sha256(&mut corrupt_cur, 0, vol_bytes, "apt-local.sqfs")
+                .is_err()
+        );
     }
 }

@@ -10,12 +10,14 @@ mod direct;
 mod flatpak_ostree;
 mod flatpak_verify;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use gfl_schema::{RemoteCatalog, UserIntent};
+use gfl_schema::{ImePreset, RemoteCatalog, UserIntent};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub use crate::gvariant::is_safe_ostree_ref;
 pub use apt::{AptVaultPrefetchRequest, AptVaultPrefetchResult, prefetch_apt_squashfs_vault};
@@ -29,6 +31,7 @@ pub use flatpak_ostree::{
 use direct::is_internal_cache_file;
 use flatpak_ostree::{OstreePrefetchRequest, prefetch_flatpak_ostree_repo};
 
+use crate::squashfs::pack_directory_to_squashfs;
 use crate::{DownloadError, is_cancelled};
 
 /// Maximum uncompressed size (`64 MiB`) allowed for `summaries/<arch-sha256>.gz`.
@@ -53,6 +56,11 @@ pub struct OfflineCacheManifest {
     pub ostree_refs: Vec<String>,
     #[serde(default)]
     pub online_only_apps: Vec<String>,
+    #[serde(default)]
+    pub apt_packages: Vec<String>,
+    /// Verified SHA-256 hex digests of flat `.sqfs` vault images written onto `P3 (GFL_VAULT)`.
+    #[serde(default)]
+    pub vault_sha256: BTreeMap<String, String>,
     pub total_bytes: u64,
 }
 
@@ -139,12 +147,21 @@ pub fn inspect_offline_cache_dir(cache_root: &Path) -> std::io::Result<OfflineCa
     {
         walk_ostree(&ostree_dir, &mut ostree_objects_count, &mut ostree_bytes)?;
     }
+    let mut apt_objects_count = 0usize;
+    let mut apt_bytes = 0u64;
+    let apt_dir = cache_root.join("apt");
+    if let Ok(ameta) = std::fs::symlink_metadata(&apt_dir)
+        && !ameta.file_type().is_symlink()
+        && ameta.is_dir()
+    {
+        walk_ostree(&apt_dir, &mut apt_objects_count, &mut apt_bytes)?;
+    }
 
     Ok(OfflineCacheStatus {
         cache_dir,
-        total_bytes: ostree_bytes,
-        ostree_objects_count,
-        ostree_bytes,
+        total_bytes: ostree_bytes.saturating_add(apt_bytes),
+        ostree_objects_count: ostree_objects_count.saturating_add(apt_objects_count),
+        ostree_bytes: ostree_bytes.saturating_add(apt_bytes),
     })
 }
 
@@ -241,9 +258,93 @@ pub fn intent_has_offline_bundle_targets(
     Ok(!resolved.flatpak_ids.is_empty() || !resolved.vendor_apt_repos.is_empty())
 }
 
-/// Prefetch Flathub OSTree static-delta sideload artifacts (and in Wave 2, GPG-verified APT
-/// `.deb` trees) selected by `intent` into `cache_root` and materialize a clean per-build USB
-/// staging tree inside `stage_dir`.
+fn sha256_file_hex_sync(path: &Path) -> Result<String, DownloadError> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn build_tier0_ubuntu_apt_requests(
+    intent: &UserIntent,
+    resolved: &gfl_schema::ResolvedSoftware,
+) -> Vec<String> {
+    let mut pkgs: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        if !pkgs.iter().any(|p| p == name) {
+            pkgs.push(name.to_string());
+        }
+    };
+    if !resolved.flatpak_ids.is_empty() || intent.experience.zero_snap_experience {
+        push_unique("flatpak");
+        push_unique("gnome-software");
+        push_unique("gnome-software-plugin-flatpak");
+    }
+    if intent.experience.ime_preset == ImePreset::Pinyin {
+        push_unique("ibus-libpinyin");
+    }
+    for p in &resolved.apt_packages {
+        push_unique(p);
+    }
+    pkgs
+}
+
+fn ubuntu_pkg_mirrors_for_intent(intent: &UserIntent, catalog: &RemoteCatalog) -> Vec<String> {
+    let distro = match catalog.distro(&intent.target.distro_id) {
+        Ok(d) => d,
+        Err(_) => return vec!["https://archive.ubuntu.com/ubuntu".to_string()],
+    };
+    let pkg_pool = match catalog.pool(distro, &distro.pools.pkg) {
+        Ok(p) => p,
+        Err(_) => return vec!["https://archive.ubuntu.com/ubuntu".to_string()],
+    };
+    let mut urls = if !intent.mirrors.use_mirrors {
+        pkg_pool
+            .official()
+            .map(|o| vec![o.base_url.clone()])
+            .unwrap_or_default()
+    } else if !intent.mirrors.pkg.is_empty() {
+        intent.mirrors.pkg.clone()
+    } else {
+        let tags = gfl_schema::region_tags(
+            intent.localization.region_profile,
+            &intent.localization.timezone,
+        );
+        pkg_pool.default_order(&tags)
+    };
+    if let Some(off) = pkg_pool.official()
+        && !urls.iter().any(|u| u == &off.base_url)
+    {
+        urls.push(off.base_url.clone());
+    }
+    if urls.is_empty() {
+        urls.push("https://archive.ubuntu.com/ubuntu".to_string());
+    }
+    urls
+}
+
+/// Request payload for [`prefetch_offline_bundle_with_request`].
+pub struct OfflineBundleRequest<'a> {
+    pub intent: &'a UserIntent,
+    pub catalog: &'a RemoteCatalog,
+    pub iso_path: Option<&'a Path>,
+    pub cache_root: &'a Path,
+    pub stage_dir: &'a Path,
+    pub cancel_flag: Option<&'a AtomicBool>,
+}
+
+/// Prefetch Flathub OSTree static-delta sideload artifacts AND GPG-verified Ubuntu Tier-0 +
+/// vendor APT `.deb` closures into `cache_root`, then materialize a flat `*.sqfs` +
+/// `gfl-cache-manifest.json` staging directory inside `stage_dir` ready for `P3 (GFL_VAULT)`
+/// exFAT streaming and `gfl-agent stage-vault`.
 pub async fn prefetch_offline_bundle(
     client: &reqwest::Client,
     intent: &UserIntent,
@@ -251,8 +352,39 @@ pub async fn prefetch_offline_bundle(
     cache_root: &Path,
     stage_dir: &Path,
     cancel_flag: Option<&AtomicBool>,
+    on_event: impl FnMut(OfflineCacheEvent),
+) -> Result<OfflineCacheManifest, DownloadError> {
+    prefetch_offline_bundle_with_request(
+        client,
+        &OfflineBundleRequest {
+            intent,
+            catalog,
+            iso_path: None,
+            cache_root,
+            stage_dir,
+            cancel_flag,
+        },
+        on_event,
+    )
+    .await
+}
+
+/// Full offline vault prefetcher that also accepts `iso_path` to solve the minimal missing APT
+/// closure against `casper/minimal.manifest.full` and produce both `apt-local.sqfs` and
+/// `flatpak-repo.sqfs` inside `stage_dir`.
+pub async fn prefetch_offline_bundle_with_request(
+    client: &reqwest::Client,
+    req: &OfflineBundleRequest<'_>,
     mut on_event: impl FnMut(OfflineCacheEvent),
 ) -> Result<OfflineCacheManifest, DownloadError> {
+    let OfflineBundleRequest {
+        intent,
+        catalog,
+        iso_path,
+        cache_root,
+        stage_dir,
+        cancel_flag,
+    } = *req;
     if is_cancelled(cancel_flag) {
         return Err(DownloadError::Cancelled);
     }
@@ -267,6 +399,37 @@ pub async fn prefetch_offline_bundle(
     tokio::fs::create_dir_all(cache_root).await?;
     tokio::fs::create_dir_all(stage_dir).await?;
 
+    let mut vault_sha256: BTreeMap<String, String> = BTreeMap::new();
+    let mut total_bytes = 0u64;
+    let mut staged_apt_packages = Vec::new();
+
+    // 1. Solve & pack `apt-local.sqfs` (Tier-0 Flatpak/GNOME Software/IME + GPG-verified vendor APT)
+    // whenever an ISO baseline or vendor APT repo is provided.
+    if iso_path.is_some() || !resolved.vendor_apt_repos.is_empty() {
+        let tier0_pkgs = build_tier0_ubuntu_apt_requests(intent, &resolved);
+        let ubuntu_mirrors = ubuntu_pkg_mirrors_for_intent(intent, catalog);
+        let apt_req = AptVaultPrefetchRequest {
+            ubuntu_mirrors: &ubuntu_mirrors,
+            codename: &distro.codename,
+            requested_packages: &tier0_pkgs,
+            vendor_repos: &resolved.vendor_apt_repos,
+            iso_path,
+            cache_root,
+            stage_dir,
+            cancel_flag,
+        };
+        if let Some(apt_res) = prefetch_apt_squashfs_vault(client, &apt_req, &mut on_event).await? {
+            let sqfs_path = apt_res.sqfs_path.clone();
+            let sha = tokio::task::spawn_blocking(move || sha256_file_hex_sync(&sqfs_path))
+                .await
+                .map_err(|e| DownloadError::Checksum(e.to_string()))??;
+            vault_sha256.insert("apt-local.sqfs".to_string(), sha);
+            total_bytes = total_bytes.saturating_add(apt_res.sqfs_bytes);
+            staged_apt_packages = apt_res.packages;
+        }
+    }
+
+    // 2. Fetch GPG-verified Flathub OSTree static-delta repo into temp `.ostree/repo`.
     let (staged_refs, online_only_apps, ostree_bytes) = prefetch_flatpak_ostree_repo(
         client,
         &OstreePrefetchRequest {
@@ -276,7 +439,7 @@ pub async fn prefetch_offline_bundle(
             flatpak_ids: &resolved.flatpak_ids,
             gaming_ready: resolved.gaming_ready,
             needs_ffmpeg_full: resolved.needs_ffmpeg_full,
-            direct_job_count: 0,
+            direct_job_count: staged_apt_packages.len(),
             cache_root,
             stage_dir,
             cancel_flag,
@@ -285,15 +448,49 @@ pub async fn prefetch_offline_bundle(
     )
     .await?;
 
-    let manifest = OfflineCacheManifest {
+    let mut manifest = OfflineCacheManifest {
         schema_version: 2,
         distro_id: distro.id.clone(),
         flatpak_apps: resolved.flatpak_ids,
         ostree_refs: staged_refs,
         online_only_apps,
-        total_bytes: ostree_bytes,
+        apt_packages: staged_apt_packages,
+        vault_sha256: BTreeMap::new(),
+        total_bytes: total_bytes.saturating_add(ostree_bytes),
     };
 
+    // 3. Pack `.ostree/repo` directly into flat `flatpak-repo.sqfs` (including a copy of
+    // `gfl-cache-manifest.json` at the repo root so mounting `flatpak-repo.sqfs` at
+    // `/run/gfl-sqfs-flatpak` exposes `summary.idx` AND `gfl-cache-manifest.json` directly),
+    // then remove the loose `.ostree/` tree so `stage_dir` is strictly flat `*.sqfs` +
+    // `gfl-cache-manifest.json` for `P3` exFAT streaming!
+    let ostree_root = stage_dir.join(".ostree");
+    let ostree_repo = ostree_root.join("repo");
+    if ostree_repo.is_dir() && !manifest.ostree_refs.is_empty() {
+        let pre_manifest = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| DownloadError::Checksum(e.to_string()))?;
+        tokio::fs::write(ostree_repo.join("gfl-cache-manifest.json"), &pre_manifest).await?;
+
+        let sqfs_out = stage_dir.join("flatpak-repo.sqfs");
+        let sqfs_out_c = sqfs_out.clone();
+        let src_c = ostree_repo.clone();
+        let (sqfs_bytes, sha) =
+            tokio::task::spawn_blocking(move || -> Result<(u64, String), DownloadError> {
+                let bytes = pack_directory_to_squashfs(&src_c, &sqfs_out_c)?;
+                let sha = sha256_file_hex_sync(&sqfs_out_c)?;
+                Ok((bytes, sha))
+            })
+            .await
+            .map_err(|e| DownloadError::Checksum(e.to_string()))??;
+        vault_sha256.insert("flatpak-repo.sqfs".to_string(), sha);
+        total_bytes = total_bytes.saturating_add(sqfs_bytes);
+        let _ = tokio::fs::remove_dir_all(&ostree_root).await;
+    }
+
+    manifest.vault_sha256 = vault_sha256;
+    if total_bytes > 0 {
+        manifest.total_bytes = total_bytes;
+    }
     let manifest_json =
         serde_json::to_vec_pretty(&manifest).map_err(|e| DownloadError::Checksum(e.to_string()))?;
     tokio::fs::write(stage_dir.join("gfl-cache-manifest.json"), &manifest_json).await?;
@@ -684,18 +881,34 @@ version = 1.4
             ]
         );
         assert!(manifest.online_only_apps.is_empty());
-        assert!(stage_dir.join(".ostree/repo/summary.idx").is_file());
-        assert!(stage_dir.join(".ostree/repo/summary.idx.sig").is_file());
         assert!(
-            stage_dir
-                .join(".ostree/repo/refs/mirrors/org.flathub.Stable/app/org.videolan.VLC/x86_64/stable")
-                .is_file()
+            !stage_dir.join(".ostree").exists(),
+            "loose .ostree/ must be removed after packing flatpak-repo.sqfs"
         );
-        assert!(
-            stage_dir
-                .join(".ostree/repo/refs/mirrors/org.flathub.Stable/runtime/org.freedesktop.Platform/x86_64/24.08")
-                .is_file()
-        );
+        let sqfs_path = stage_dir.join("flatpak-repo.sqfs");
+        assert!(sqfs_path.is_file());
+        assert!(manifest.vault_sha256.contains_key("flatpak-repo.sqfs"));
+        assert!(stage_dir.join("gfl-cache-manifest.json").is_file());
+        let sqfs_reader = backhand::FilesystemReader::from_reader(std::io::BufReader::new(
+            std::fs::File::open(&sqfs_path).unwrap(),
+        ))
+        .unwrap();
+        let sqfs_paths: Vec<String> = sqfs_reader
+            .files()
+            .map(|n| n.fullpath.to_string_lossy().replace('\\', "/"))
+            .collect();
+        for expected_rel in [
+            "/summary.idx",
+            "/summary.idx.sig",
+            "/gfl-cache-manifest.json",
+            "/refs/mirrors/org.flathub.Stable/app/org.videolan.VLC/x86_64/stable",
+            "/refs/mirrors/org.flathub.Stable/runtime/org.freedesktop.Platform/x86_64/24.08",
+        ] {
+            assert!(
+                sqfs_paths.iter().any(|p| p == expected_rel),
+                "missing `{expected_rel}` inside flatpak-repo.sqfs: {sqfs_paths:?}"
+            );
+        }
         assert!(!events.is_empty());
 
         let status = inspect_offline_cache_dir(&cache_dir).unwrap();
@@ -925,8 +1138,13 @@ version = 1.4
 
             let status = inspect_offline_cache_dir(&cache_root).unwrap();
             assert_eq!(
-                status.ostree_objects_count, 0,
-                "symlinked directory must not be traversed during inspect"
+                status.ostree_objects_count, 1,
+                "only cache/apt/pkg.deb should be counted; symlinked ostree directory must not be traversed"
+            );
+            assert_eq!(
+                status.total_bytes,
+                valid_deb.len() as u64,
+                "symlinked external file bytes must not be included in inspect_offline_cache_dir"
             );
 
             let _ = clear_offline_cache_dir(&cache_root).unwrap();
@@ -1594,10 +1812,26 @@ version = 1.4
             vec!["app/org.videolan.VLC/x86_64/stable"]
         );
         assert_eq!(std::fs::read(&cached_commit).unwrap(), app_commit);
-        let staged_cmeta = stage_dir
-            .join(".ostree/repo/objects")
-            .join(&app_c_hex[..2])
-            .join(format!("{}.commitmeta", &app_c_hex[2..]));
-        assert_eq!(std::fs::read(&staged_cmeta).unwrap(), valid_cmeta);
+        let sqfs_path = stage_dir.join("flatpak-repo.sqfs");
+        assert!(sqfs_path.is_file());
+        let sqfs_reader = backhand::FilesystemReader::from_reader(std::io::BufReader::new(
+            std::fs::File::open(&sqfs_path).unwrap(),
+        ))
+        .unwrap();
+        let expected_cmeta_path = format!(
+            "/objects/{}/{}.commitmeta",
+            &app_c_hex[..2],
+            &app_c_hex[2..]
+        );
+        let node = sqfs_reader
+            .files()
+            .find(|n| n.fullpath.to_string_lossy().replace('\\', "/") == expected_cmeta_path)
+            .expect("commitmeta must be packed inside flatpak-repo.sqfs");
+        let backhand::InnerNode::File(file) = &node.inner else {
+            panic!("commitmeta must be a regular file");
+        };
+        let mut extracted = Vec::new();
+        std::io::Read::read_to_end(&mut sqfs_reader.file(file).reader(), &mut extracted).unwrap();
+        assert_eq!(extracted, valid_cmeta);
     }
 }

@@ -35,6 +35,7 @@ pub struct DebPackage {
     pub name: String,
     pub version: String,
     pub architecture: String,
+    pub pre_depends: Vec<Vec<DebConstraint>>,
     pub depends: Vec<Vec<DebConstraint>>,
     pub provides: Vec<(String, Option<String>)>,
     pub filename: String,
@@ -174,7 +175,13 @@ fn version_satisfies(ver: &str, op: &Option<(RelOp, String)>) -> bool {
 }
 
 fn strip_arch_qual(name: &str) -> &str {
-    name.split_once(':').map(|(n, _)| n).unwrap_or(name).trim()
+    let trimmed = name.trim();
+    if let Some((base, qual)) = trimmed.split_once(':')
+        && matches!(qual.trim(), "any" | "native" | "amd64")
+    {
+        return base.trim();
+    }
+    trimmed
 }
 
 fn parse_dep_clause(raw: &str) -> Vec<Vec<DebConstraint>> {
@@ -259,20 +266,55 @@ pub fn parse_packages_index(packages_text: &str, repo_base: &str) -> Vec<DebPack
         let mut filename = String::new();
         let mut sha256 = String::new();
         let mut size: u64 = 0;
+        let mut active_key: Option<&str> = None;
 
         for line in stanza.lines() {
             if line.starts_with([' ', '\t']) {
+                let cont = line.trim();
+                if !cont.is_empty() {
+                    match active_key {
+                        Some("Pre-Depends") => {
+                            if !pre_depends.is_empty() {
+                                pre_depends.push(' ');
+                            }
+                            pre_depends.push_str(cont);
+                        }
+                        Some("Depends") => {
+                            if !depends.is_empty() {
+                                depends.push(' ');
+                            }
+                            depends.push_str(cont);
+                        }
+                        Some("Provides") => {
+                            if !provides.is_empty() {
+                                provides.push(' ');
+                            }
+                            provides.push_str(cont);
+                        }
+                        _ => {}
+                    }
+                }
                 continue;
             }
+            active_key = None;
             if let Some((k, v)) = line.split_once(':') {
                 let val = v.trim();
                 match k {
                     "Package" => name = val.to_string(),
                     "Version" => version = val.to_string(),
                     "Architecture" => arch = val.to_string(),
-                    "Pre-Depends" => pre_depends = val.to_string(),
-                    "Depends" => depends = val.to_string(),
-                    "Provides" => provides = val.to_string(),
+                    "Pre-Depends" => {
+                        pre_depends = val.to_string();
+                        active_key = Some("Pre-Depends");
+                    }
+                    "Depends" => {
+                        depends = val.to_string();
+                        active_key = Some("Depends");
+                    }
+                    "Provides" => {
+                        provides = val.to_string();
+                        active_key = Some("Provides");
+                    }
                     "Filename" => filename = val.to_string(),
                     "SHA256" => sha256 = val.to_ascii_lowercase(),
                     "Size" => size = val.parse().unwrap_or(0),
@@ -288,13 +330,12 @@ pub fn parse_packages_index(packages_text: &str, repo_base: &str) -> Vec<DebPack
         {
             continue;
         }
-        let mut deps = parse_dep_clause(&pre_depends);
-        deps.extend(parse_dep_clause(&depends));
         pkgs.push(DebPackage {
             name,
             version,
             architecture: arch,
-            depends: deps,
+            pre_depends: parse_dep_clause(&pre_depends),
+            depends: parse_dep_clause(&depends),
             provides: parse_provides(&provides),
             filename,
             size,
@@ -412,7 +453,11 @@ pub fn read_iso_baseline_manifest(
 
 #[derive(Clone)]
 enum SolvableKind {
-    Baseline { name: String, version: String },
+    Baseline {
+        name: String,
+        version: String,
+        provides: Vec<(String, Option<String>)>,
+    },
     Available(usize),
 }
 
@@ -448,19 +493,66 @@ impl AptProvider {
             excluded_names: excluded.iter().map(|s| (*s).to_string()).collect(),
         };
 
+        // Build lookup of known `Provides:` by package name (+ exact version preference) so
+        // ISO baseline entries (such as Ubuntu 26.04 `t64` transition libraries `libasound2t64`)
+        // inherit their virtual `Provides:` at zero download cost.
+        type ProvideEntry<'a> = (&'a str, &'a [(String, Option<String>)]);
+        let mut repo_provides: BTreeMap<&str, Vec<ProvideEntry<'_>>> = BTreeMap::new();
+        for pkg in &p.packages {
+            if !pkg.provides.is_empty() {
+                repo_provides
+                    .entry(pkg.name.as_str())
+                    .or_default()
+                    .push((pkg.version.as_str(), pkg.provides.as_slice()));
+            }
+        }
+        let baseline_provides_map: BTreeMap<String, Vec<(String, Option<String>)>> = baseline
+            .iter()
+            .map(|(pkg_name, ver)| {
+                let inherited = repo_provides
+                    .get(pkg_name.as_str())
+                    .and_then(|cands| {
+                        cands
+                            .iter()
+                            .find(|(v, _)| *v == ver.as_str())
+                            .or_else(|| {
+                                cands
+                                    .iter()
+                                    .max_by(|(va, _), (vb, _)| compare_deb_versions(va, vb))
+                            })
+                            .map(|(_, prov)| prov.to_vec())
+                    })
+                    .unwrap_or_default();
+                (pkg_name.clone(), inherited)
+            })
+            .collect();
+
         // 1. Register ISO baseline packages first as favored zero-download solvables.
         for (pkg_name, ver) in baseline {
             let nid = p.intern_name(pkg_name);
             let sid = SolvableId::from_index(p.solvables.len());
+            let provides = baseline_provides_map
+                .get(pkg_name)
+                .cloned()
+                .unwrap_or_default();
             p.solvables.push((
                 nid,
                 SolvableKind::Baseline {
                     name: pkg_name.clone(),
                     version: ver.clone(),
+                    provides: provides.clone(),
                 },
             ));
             p.candidates_by_name.entry(nid).or_default().push(sid);
             p.baseline_by_name.insert(nid, sid);
+            for (virt_name, _) in provides {
+                if virt_name == *pkg_name {
+                    continue;
+                }
+                let vnid = p.intern_name(&virt_name);
+                p.candidates_by_name.entry(vnid).or_default().push(sid);
+                p.baseline_by_name.entry(vnid).or_insert(sid);
+            }
         }
 
         // 2. Register available repository packages & their virtual Provides.
@@ -484,7 +576,8 @@ impl AptProvider {
 
         // 3. Pre-intern dependency version sets & unions so `get_dependencies` is immutable.
         for idx in 0..pkg_count {
-            let deps = p.packages[idx].depends.clone();
+            let mut deps = p.packages[idx].pre_depends.clone();
+            deps.extend(p.packages[idx].depends.clone());
             for group in deps {
                 let mut vs_ids = Vec::new();
                 for c in group {
@@ -542,28 +635,42 @@ impl AptProvider {
         id
     }
 
-    fn solvable_version_for(&self, sid: SolvableId, target_name: &str) -> Option<&str> {
-        match &self.solvables[sid.to_index()].1 {
-            SolvableKind::Baseline { name, version } => {
-                if name == target_name {
-                    Some(version.as_str())
-                } else {
-                    None
-                }
-            }
+    /// Debian Policy §7.5: returns `true` iff `sid` satisfies `(target_name, op)`.
+    /// An unversioned `Provides:` (`None`) MUST NOT satisfy any versioned `Depends:` (`Some(_)`).
+    fn solvable_matches_constraint(
+        &self,
+        sid: SolvableId,
+        target_name: &str,
+        op: &Option<(RelOp, String)>,
+    ) -> bool {
+        let (real_name, real_ver, provides) = match &self.solvables[sid.to_index()].1 {
+            SolvableKind::Baseline {
+                name,
+                version,
+                provides,
+            } => (name.as_str(), version.as_str(), provides.as_slice()),
             SolvableKind::Available(idx) => {
                 let pkg = &self.packages[*idx];
-                if pkg.name == target_name {
-                    return Some(pkg.version.as_str());
+                (
+                    pkg.name.as_str(),
+                    pkg.version.as_str(),
+                    pkg.provides.as_slice(),
+                )
+            }
+        };
+        if real_name == target_name {
+            return version_satisfies(real_ver, op);
+        }
+        for (vn, vv) in provides {
+            if vn == target_name {
+                match (vv.as_deref(), op) {
+                    (Some(ver), _) if version_satisfies(ver, op) => return true,
+                    (None, None) => return true,
+                    _ => {}
                 }
-                for (vn, vv) in &pkg.provides {
-                    if vn == target_name {
-                        return Some(vv.as_deref().unwrap_or(pkg.version.as_str()));
-                    }
-                }
-                None
             }
         }
+        false
     }
 
     fn lookup_requirement(&self, group: &[DebConstraint]) -> Option<ConditionalRequirement> {
@@ -593,7 +700,7 @@ impl Interner for AptProvider {
 
     fn display_solvable(&self, solvable: SolvableId) -> impl Display + '_ {
         match &self.solvables[solvable.to_index()].1 {
-            SolvableKind::Baseline { name, version } => format!("{name}={version} (installed)"),
+            SolvableKind::Baseline { name, version, .. } => format!("{name}={version} (installed)"),
             SolvableKind::Available(idx) => {
                 let p = &self.packages[*idx];
                 format!("{}={}", p.name, p.version)
@@ -660,9 +767,7 @@ impl DependencyProvider for AptProvider {
             .iter()
             .copied()
             .filter(|&sid| {
-                let matches = self
-                    .solvable_version_for(sid, target_name)
-                    .is_some_and(|v| version_satisfies(v, op));
+                let matches = self.solvable_matches_constraint(sid, target_name, op);
                 if inverse { !matches } else { matches }
             })
             .collect()
@@ -708,7 +813,11 @@ impl DependencyProvider for AptProvider {
             SolvableKind::Baseline { .. } => Dependencies::Known(KnownDependencies::default()),
             SolvableKind::Available(idx) => {
                 let mut reqs = Vec::new();
-                for group in &self.packages[*idx].depends {
+                for group in self.packages[*idx]
+                    .pre_depends
+                    .iter()
+                    .chain(self.packages[*idx].depends.iter())
+                {
                     if let Some(r) = self.lookup_requirement(group) {
                         reqs.push(r);
                     }
@@ -769,6 +878,31 @@ pub fn solve_missing_debs(
     Ok(needed)
 }
 
+fn format_dep_groups(groups: &[Vec<DebConstraint>]) -> String {
+    groups
+        .iter()
+        .map(|grp| {
+            grp.iter()
+                .map(|c| match &c.op {
+                    None => c.name.clone(),
+                    Some((op, v)) => {
+                        let sym = match op {
+                            RelOp::Lt => "<<",
+                            RelOp::Le => "<=",
+                            RelOp::Eq => "=",
+                            RelOp::Ge => ">=",
+                            RelOp::Gt => ">>",
+                        };
+                        format!("{} ({sym} {v})", c.name)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Render a self-contained local APT `Packages` + `Release` index for a flat `pool/*.deb`
 /// directory inside `apt-local.sqfs` so `apt-get` installs offline with zero network calls.
 pub fn write_local_apt_index(
@@ -781,31 +915,26 @@ pub fn write_local_apt_index(
             "Package: {}\nVersion: {}\nArchitecture: {}\nFilename: {}\nSize: {}\nSHA256: {}\n",
             pkg.name, pkg.version, pkg.architecture, rel_filename, pkg.size, pkg.sha256
         ));
+        if !pkg.pre_depends.is_empty() {
+            packages_txt.push_str(&format!(
+                "Pre-Depends: {}\n",
+                format_dep_groups(&pkg.pre_depends)
+            ));
+        }
         if !pkg.depends.is_empty() {
-            let dep_str = pkg
-                .depends
+            packages_txt.push_str(&format!("Depends: {}\n", format_dep_groups(&pkg.depends)));
+        }
+        if !pkg.provides.is_empty() {
+            let prov_str = pkg
+                .provides
                 .iter()
-                .map(|grp| {
-                    grp.iter()
-                        .map(|c| match &c.op {
-                            None => c.name.clone(),
-                            Some((op, v)) => {
-                                let sym = match op {
-                                    RelOp::Lt => "<<",
-                                    RelOp::Le => "<=",
-                                    RelOp::Eq => "=",
-                                    RelOp::Ge => ">=",
-                                    RelOp::Gt => ">>",
-                                };
-                                format!("{} ({sym} {v})", c.name)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ")
+                .map(|(n, v)| match v {
+                    Some(ver) => format!("{n} (= {ver})"),
+                    None => n.clone(),
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            packages_txt.push_str(&format!("Depends: {dep_str}\n"));
+            packages_txt.push_str(&format!("Provides: {prov_str}\n"));
         }
         packages_txt.push_str("Description: GoForLinux verified offline package\n\n");
     }
@@ -916,5 +1045,68 @@ SHA256: 5555555555555555555555555555555555555555555555555555555555555555
             !names.contains(&"gnome-software-plugin-snap"),
             "Zero-Snap invariant: snap plugin must be excluded"
         );
+    }
+
+    #[test]
+    fn baseline_inherits_t64_provides_and_enforces_debian_policy_7_5() {
+        let mut baseline = BTreeMap::new();
+        baseline.insert("libasound2t64".into(), "1.2.12-1ubuntu1".into());
+        baseline.insert("virtual-unversioned-provider".into(), "9.0-1".into());
+
+        let index = "\
+Package: libasound2t64
+Architecture: amd64
+Version: 1.2.12-1ubuntu1
+Provides: libasound2 (= 1.2.12-1ubuntu1)
+Filename: pool/main/a/alsa-lib/libasound2t64_1.2.12-1ubuntu1_amd64.deb
+Size: 400000
+SHA256: 1111111111111111111111111111111111111111111111111111111111111111
+
+Package: vendor-app
+Architecture: amd64
+Version: 1.0.0
+Pre-Depends: libasound2 (>= 1.2.0)
+Provides: custom-editor (= 1.0.0)
+Filename: pool/main/v/vendor-app/vendor-app_1.0.0_amd64.deb
+Size: 500000
+SHA256: 2222222222222222222222222222222222222222222222222222222222222222
+
+Package: virtual-unversioned-provider
+Architecture: amd64
+Version: 9.0-1
+Provides: unversioned-cap
+Filename: pool/main/v/v/v_9.0-1_amd64.deb
+Size: 100
+SHA256: 3333333333333333333333333333333333333333333333333333333333333333
+
+Package: needs-versioned-cap
+Architecture: amd64
+Version: 1.0
+Depends: unversioned-cap (>= 1.0)
+Filename: pool/main/n/n/n_1.0_amd64.deb
+Size: 100
+SHA256: 4444444444444444444444444444444444444444444444444444444444444444
+";
+        let available = parse_packages_index(index, "https://archive.ubuntu.com/ubuntu");
+        let solved = solve_missing_debs(&baseline, available.clone(), &["vendor-app".into()])
+            .expect("baseline libasound2t64 must satisfy libasound2 (>= 1.2.0)");
+        let names: Vec<&str> = solved.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["vendor-app"]);
+
+        // Debian Policy §7.5: unversioned Provides MUST NOT satisfy a versioned Depends!
+        assert!(
+            solve_missing_debs(&baseline, available, &["needs-versioned-cap".into()]).is_err(),
+            "unversioned Provides must not satisfy versioned Depends"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pairs: Vec<(DebPackage, String)> = solved
+            .into_iter()
+            .map(|p| (p, "pool/vendor-app_1.0.0_amd64.deb".into()))
+            .collect();
+        write_local_apt_index(tmp.path(), &pairs).unwrap();
+        let written = std::fs::read_to_string(tmp.path().join("Packages")).unwrap();
+        assert!(written.contains("Pre-Depends: libasound2 (>= 1.2.0)"));
+        assert!(written.contains("Provides: custom-editor (= 1.0.0)"));
     }
 }

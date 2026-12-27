@@ -12,8 +12,9 @@ use gfl_platform::{
 use gfl_schema::GeneratedPayload;
 use gfl_usb::{
     EfiBootBinaries, UsbVerifyReport, UsbWriteOptions, WriteProgress, WriteReport,
-    build_virtual_usb_with_options, restore_usb_device, verify_raw_iso_device, verify_usb_image,
-    verify_usb_image_aligned, write_raw_iso_passthrough, write_usb_device,
+    build_virtual_usb_with_options, restore_usb_device, verify_raw_iso_device_cancellable,
+    verify_usb_image, verify_usb_image_aligned, verify_usb_image_aligned_cancellable,
+    write_raw_iso_passthrough, write_usb_device,
 };
 
 use crate::EngineError;
@@ -126,6 +127,7 @@ where
         spec.expected_serial,
     )?;
 
+    let cancel_for_verify = spec.cancel.clone();
     let opts = UsbWriteOptions {
         efi_binaries: spec.efi_binaries,
         offline_cache_dir: spec.offline_cache_dir,
@@ -139,9 +141,10 @@ where
         target.serial.as_deref(),
     )?;
     let canon_id = raw.disk_id.clone();
-    // Pre-flash tail-LBA counterfeit / fake-capacity probe (catches wrap-around sticks in <1s).
+    // Pre-flash tail-LBA counterfeit / fake-capacity probe (catches wrap-around sticks in <1s,
+    // flushing OS block caches including Linux `BLKFLSBUF` before read-back).
     gfl_usb::probe_fake_capacity_tail_lba(&mut raw.file, raw.size_bytes, raw.sector_align, |f| {
-        f.sync_all()
+        gfl_platform::flush_raw_file_cache(f, true)
     })?;
     let write = write_usb_device(
         spec.iso,
@@ -153,8 +156,13 @@ where
         on_progress,
     )?;
     raw.flush_os_cache()?;
-    let verified =
-        verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align, on_progress)?;
+    let verified = verify_usb_image_aligned_cancellable(
+        &mut raw.file,
+        raw.size_bytes,
+        raw.sector_align,
+        cancel_for_verify.as_deref(),
+        on_progress,
+    )?;
     raw.finish()?;
     Ok(FlashUsbReport {
         disk_id: canon_id,
@@ -194,8 +202,9 @@ where
         target.serial.as_deref(),
     )?;
     let canon_id = raw.disk_id.clone();
+    let cancel_for_verify = spec.cancel.clone();
     gfl_usb::probe_fake_capacity_tail_lba(&mut raw.file, raw.size_bytes, raw.sector_align, |f| {
-        f.sync_all()
+        gfl_platform::flush_raw_file_cache(f, true)
     })?;
     let write = write_raw_iso_passthrough(
         spec.iso,
@@ -206,11 +215,13 @@ where
         on_progress,
     )?;
     raw.flush_os_cache()?;
-    let _ = verify_raw_iso_device(
+    let _ = verify_raw_iso_device_cancellable(
         &mut raw.file,
+        raw.size_bytes,
         write.iso_size_bytes,
         &write.iso_sha256,
         raw.sector_align,
+        cancel_for_verify.as_deref(),
         on_progress,
     )?;
     raw.finish()?;
@@ -232,12 +243,13 @@ pub fn build_virtual_usb_image_cancellable(
         cancel: cancel.clone(),
     };
     let report = build_virtual_usb_with_options(iso, payload, out, &opts, on_progress)?;
-    if cancel.is_some_and(|f| f.load(Ordering::Relaxed)) {
+    if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
         return Err(EngineError::Cancelled);
     }
     let mut vf = std::fs::File::open(out)?;
     let vlen = vf.metadata()?.len();
-    let vrep = verify_usb_image(&mut vf, vlen, on_progress)?;
+    let vrep =
+        verify_usb_image_aligned_cancellable(&mut vf, vlen, 512, cancel.as_deref(), on_progress)?;
     Ok((report, vrep))
 }
 

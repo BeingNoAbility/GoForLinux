@@ -282,12 +282,33 @@ async function auditDesktopWorkbench(browser) {
                 return {
                   firmware: "uefi",
                   secure_boot: true,
-                  gpus: [{ vendor: "nvidia", name: "NVIDIA GeForce RTX 4070" }],
+                  gpus: [{ vendor: "nvidia", name: "NVIDIA GeForce RTX 4070", pnp_id: null }],
                   intel_rst_vmd_active: true,
                   fast_startup_enabled: true,
                   bitlocker_active: false,
-                  wifi_adapters: [{ name: "Intel Wi-Fi 6E AX211", vendor: "intel" }],
-                  advisories: [],
+                  wifi_adapters: [
+                    {
+                      name: "Intel Wi-Fi 6E AX211",
+                      pnp_id: "PCI\\VEN_8086&DEV_51F1",
+                      support: "supported",
+                    },
+                  ],
+                  advisories: [
+                    {
+                      code: "low_esp_free_space",
+                      severity: "blocker",
+                      title: "EFI System Partition low free space",
+                      detail: "EFI System Partition has only 28 MiB free (< 30 MiB).",
+                      recommended_distro_id: null,
+                    },
+                    {
+                      code: "fast_startup_enabled",
+                      severity: "warning",
+                      title: "Windows Fast Startup is enabled",
+                      detail: "Disable Fast Startup before dual-booting to avoid NTFS corruption.",
+                      recommended_distro_id: null,
+                    },
+                  ],
                   system_manufacturer: "Lenovo",
                   boot_menu_hotkey: "F12",
                   max_internal_unallocated_bytes: 120 * 1024 * 1024 * 1024,
@@ -308,12 +329,16 @@ async function auditDesktopWorkbench(browser) {
                   cache_free_bytes: 80 * 1024 * 1024 * 1024,
                 };
               case "set_fast_startup":
-                return { previous_enabled: true, now_enabled: Boolean(args?.enabled), detail: "Updated HiberbootEnabled" };
+                return {
+                  enabled: Boolean(args?.enabled),
+                  previous: true,
+                  summary: "Updated HiberbootEnabled",
+                };
               case "fix_uefi_boot_order":
                 return {
+                  repaired: true,
                   ubuntu_entry_id: "{ubuntu-0001}",
                   windows_entry_id: "{bootmgr}",
-                  reordered: true,
                   summary: "Ubuntu prioritized first in UEFI firmware boot order.",
                 };
               case "list_usb_disks":
@@ -331,13 +356,20 @@ async function auditDesktopWorkbench(browser) {
                     volumes: [{ mount_point: "E:\\", label: "MY_USB", fs_type: "FAT32" }],
                   },
                 ];
+              case "restore_usb_disk":
+                return {
+                  disk_id: "\\\\.\\PhysicalDrive2",
+                  mount_root: "E:\\",
+                  filesystem: "exfat",
+                  volume_label: "USB_DRIVE",
+                  size_bytes: 64 * 1024 * 1024 * 1024,
+                };
               case "list_iso_cache":
                 return { cache_dir: "/tmp/cache", total_bytes: 0, entries: [] };
               case "inspect_offline_cache":
                 return {
                   cache_dir: "/tmp/offline",
                   total_bytes: 0,
-                  direct_packages: [],
                   ostree_objects_count: 0,
                   ostree_bytes: 0,
                 };
@@ -348,8 +380,11 @@ async function auditDesktopWorkbench(browser) {
                     name: "VLC",
                     summary: "VLC media player",
                     icon_url: null,
+                    category: "AudioVideo",
+                    developer: "VideoLAN",
                     verified: true,
-                    categories: ["AudioVideo"],
+                    installs_last_month: 500000,
+                    is_free_license: true,
                   },
                 ];
               case "run_speedtest":
@@ -358,14 +393,11 @@ async function auditDesktopWorkbench(browser) {
                   iso: { pool_id: "ubuntu-releases", results: [], ordered_fallback_urls: ["https://releases.ubuntu.com"] },
                   pkg: { pool_id: "ubuntu-archive", results: [], ordered_fallback_urls: ["https://archive.ubuntu.com/ubuntu"] },
                   flathub: { pool_id: "flathub", results: [], ordered_fallback_urls: ["https://dl.flathub.org/repo"] },
-                  rpmfusion: null,
                 };
               case "hash_password":
-                return "$6$rounds=5000$testsalt$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345";
+                return "$6$rounds=100000$testsalt$0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345";
               case "validate_intent":
                 return null;
-              case "scan_ventoy_targets":
-                return [];
               case "check_app_update":
                 return null;
               case "get_diagnostic_log_info":
@@ -377,7 +409,11 @@ async function auditDesktopWorkbench(browser) {
                   host_arch: "x86_64",
                 };
               case "export_diagnostic_bundle":
-                return { path: "/tmp/goforlinux-diagnostics.json", size_bytes: 1024 };
+                return {
+                  dest_path: "/tmp/goforlinux-diagnostics.json",
+                  bytes_written: 1024,
+                  log_path: "/tmp/goforlinux.log",
+                };
               default:
                 return null;
             }
@@ -433,7 +469,8 @@ async function auditDesktopWorkbench(browser) {
         console.log("  [DOCTOR OK] DualBootDoctor rendered ESP free space & dual-boot remediation controls.");
       }
 
-      // Test ToolsModal (Radix Dialog) & Erase Confirm Modal on 1080x740 (hard-asserted, never silently skipped!)
+      // Test ToolsModal (with destructive Restore confirmation), DualBootDoctor ESP blocker + scope toggle,
+      // Erase Confirm Modal, and zh-CN localization on 1080x740 (hard-asserted, never silently skipped!)
       if (vp.width === 1080) {
         const toolsBtn = page.getByRole("button", { name: /disk.*tools|tools|磁盘与缓存工具/i }).first();
         if (!(await toolsBtn.isVisible().catch(() => false))) {
@@ -442,22 +479,53 @@ async function auditDesktopWorkbench(browser) {
         } else {
           await toolsBtn.click();
           await page.waitForTimeout(250);
+          const restoreBtn = page.getByRole("button", { name: /restore usb drive|还原 u 盘/i }).first();
+          await restoreBtn.click();
+          await page.waitForTimeout(200);
+          const confirmBtnVisible = await page
+            .getByRole("dialog")
+            .getByRole("button", { name: /erase & restore|确认擦除并还原/i })
+            .isVisible()
+            .catch(() => false);
+          const confirmPanelHasVol = await page
+            .getByRole("dialog")
+            .locator("div.font-mono")
+            .filter({ hasText: /E:\s*MY_USB/i })
+            .first()
+            .isVisible()
+            .catch(() => false);
+          if (!confirmBtnVisible || !confirmPanelHasVol) {
+            console.error("[FAIL] ToolsModal Restore USB confirmation panel did not echo E: MY_USB!");
+            failures++;
+          } else {
+            console.log("  [TOOLS OK] ToolsModal Restore USB confirmation gate echoed 'E: MY_USB'.");
+          }
           if ((await runAxe(page, `desktop/${vp.name}/tools-modal`)).length > 0) failures++;
           await page.keyboard.press("Escape");
           await page.waitForTimeout(200);
         }
 
-        // Open Erase Confirm Modal & assert drive details + Radix Dialog accessibility!
+        // Verify <30 MiB ESP blocks Flash CTA on "This PC", and switching to "Another PC" unblocks it!
         const flashCta = page.locator("main button[type='button']").filter({ hasText: /create pre-configured|create linux|制作/i }).last();
-        if (!(await flashCta.isVisible().catch(() => false))) {
-          console.error("[FAIL] Primary Flash CTA button not visible on Desktop Step 4!");
+        if (!(await flashCta.isDisabled())) {
+          console.error("[FAIL] Flash CTA was NOT disabled despite <30 MiB ESP blocker on 'This PC'!");
+          failures++;
+        } else {
+          console.log("  [BLOCKER OK] <30 MiB ESP blocker disabled Flash CTA for 'This PC'.");
+        }
+        const otherPcBtn = page.getByRole("button", { name: /another pc|为另一台电脑/i }).first();
+        await otherPcBtn.click();
+        await page.waitForTimeout(200);
+
+        if (!(await flashCta.isVisible().catch(() => false)) || (await flashCta.isDisabled())) {
+          console.error("[FAIL] Primary Flash CTA remained disabled after switching target scope to 'Another PC'!");
           failures++;
         } else {
           await flashCta.click();
           await page.waitForTimeout(300);
           const dialog = page.getByRole("dialog");
           if (!(await dialog.isVisible().catch(() => false))) {
-            console.error("[FAIL] Clicking Flash CTA did NOT open the USB Erase Confirm Modal (check form readiness / password confirm)!");
+            console.error("[FAIL] Clicking Flash CTA did NOT open the USB Erase Confirm Modal!");
             failures++;
           } else {
             const modalHasVol = await dialog.getByText(/E:\s*MY_USB/i).first().isVisible().catch(() => false);
@@ -472,6 +540,20 @@ async function auditDesktopWorkbench(browser) {
             await page.waitForTimeout(200);
           }
         }
+
+        // Switch UI language to zh-CN and verify <html lang="zh-CN">, zero overflow, and zero WCAG violations!
+        const langBtn = page.getByRole("button", { name: /EN\s*—|Switch to Simplified Chinese/i }).first();
+        await langBtn.click();
+        await page.waitForTimeout(350);
+        const docLang = await page.evaluate(() => document.documentElement.lang);
+        if (docLang !== "zh-CN") {
+          console.error(`[FAIL] Expected <html lang="zh-CN"> after switching language, got "${docLang}"!`);
+          failures++;
+        } else {
+          console.log("  [I18N OK] Switched to zh-CN (<html lang=\"zh-CN\"> verified).");
+        }
+        if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step4-flash-zh-CN`))) failures++;
+        if ((await runAxe(page, `desktop/${vp.name}/step4-flash-zh-CN`)).length > 0) failures++;
       }
 
       await context.close();

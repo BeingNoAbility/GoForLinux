@@ -86,18 +86,78 @@ pub fn apply_dualboot_tuning(paths: &AgentPaths) -> bool {
         let _ = run_logged(paths, "update-grub", &[], &[]);
     }
 
-    // Belt-and-suspenders: disable fwupd UEFI capsule updates so firmware flashes never clobber
-    // dual-boot Windows NVRAM / ESP entries.
-    let fwupd_dropin = paths.root_path("/etc/fwupd/fwupd.conf.d/90-goforlinux-no-capsule.conf");
-    if !fwupd_dropin.is_file() {
-        let _ = write_file_mode(
-            &fwupd_dropin,
-            b"# Managed by GoForLinux: prevent fwupd UEFI capsule updates from clobbering dual-boot Windows NVRAM/ESP.\n[fwupd]\nDisabledPlugins=uefi_capsule\n",
-            0o644,
-        );
-    }
+    // Belt-and-suspenders: merge `uefi_capsule` into `/etc/fwupd/fwupd.conf`'s `[fwupd]`
+    // `DisabledPlugins` key so firmware updates never clobber dual-boot Windows NVRAM / ESP
+    // entries (fwupd ignores `/etc/fwupd/fwupd.conf.d/` drop-ins; it reads `/etc/fwupd/fwupd.conf`).
+    merge_fwupd_disable_uefi_capsule(paths);
 
     in_live_boot
+}
+
+/// Safely merge `uefi_capsule` into `/etc/fwupd/fwupd.conf` under `[fwupd]` (`DisabledPlugins=...`)
+/// while preserving any existing sections, keys, and disabled plugins.
+pub(crate) fn merge_fwupd_disable_uefi_capsule(paths: &AgentPaths) {
+    let conf_path = paths.root_path("/etc/fwupd/fwupd.conf");
+    let raw = fs::read_to_string(&conf_path).unwrap_or_default();
+    let updated = merge_fwupd_conf_text(&raw);
+    let _ = write_file_mode(&conf_path, updated.as_bytes(), 0o640);
+}
+
+fn merge_fwupd_conf_text(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return "# Managed by GoForLinux: prevent fwupd UEFI capsule updates from clobbering dual-boot Windows NVRAM/ESP.\n[fwupd]\nDisabledPlugins=uefi_capsule\n".to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut in_fwupd = false;
+    let mut saw_fwupd = false;
+    let mut updated_key = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_fwupd && !updated_key {
+                out.push("DisabledPlugins=uefi_capsule".to_string());
+                updated_key = true;
+            }
+            in_fwupd = trimmed.eq_ignore_ascii_case("[fwupd]");
+            if in_fwupd {
+                saw_fwupd = true;
+            }
+            out.push(line.to_string());
+            continue;
+        }
+        if in_fwupd
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with(';')
+            && let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("DisabledPlugins")
+        {
+            let mut plugins: Vec<String> = v
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            if !plugins.iter().any(|p| p == "uefi_capsule") {
+                plugins.push("uefi_capsule".to_string());
+            }
+            out.push(format!("DisabledPlugins={}", plugins.join(";")));
+            updated_key = true;
+            continue;
+        }
+        out.push(line.to_string());
+    }
+
+    if in_fwupd && !updated_key {
+        out.push("DisabledPlugins=uefi_capsule".to_string());
+    } else if !saw_fwupd {
+        if !out.is_empty() && !out.last().is_some_and(String::is_empty) {
+            out.push(String::new());
+        }
+        out.push("[fwupd]".to_string());
+        out.push("DisabledPlugins=uefi_capsule".to_string());
+    }
+    out.join("\n") + "\n"
 }
 
 pub(super) fn dconf_write(
@@ -322,4 +382,31 @@ pub(super) fn setup_codecs(paths: &AgentPaths, policy: &ProxyPolicy) -> bool {
     }
     let _ = apt_install_each(paths, &["libavcodec-extra", "gstreamer1.0-vaapi"], policy);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_fwupd_conf_preserves_existing_plugins_and_sections() {
+        let existing = "\
+[fwupd]
+DisabledPlugins=test;invalid
+VerboseDomains=*
+
+[uefi_capsule]
+OverrideESPMountPoint=/boot/efi
+";
+        let merged = merge_fwupd_conf_text(existing);
+        assert!(merged.contains("DisabledPlugins=test;invalid;uefi_capsule\n"));
+        assert!(merged.contains("VerboseDomains=*\n"));
+        assert!(merged.contains("OverrideESPMountPoint=/boot/efi\n"));
+        // Idempotent on second merge:
+        assert_eq!(merge_fwupd_conf_text(&merged), merged);
+
+        // Fresh empty config:
+        let fresh = merge_fwupd_conf_text("");
+        assert!(fresh.contains("[fwupd]\nDisabledPlugins=uefi_capsule\n"));
+    }
 }

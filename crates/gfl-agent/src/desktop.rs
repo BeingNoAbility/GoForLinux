@@ -712,6 +712,7 @@ mod tests {
             needs_ffmpeg_full: false,
             online_guided: vec![],
             target_disk_serial: None,
+            vault_sha256: std::collections::BTreeMap::new(),
         };
         crate::sys::write_file_mode(
             &paths.plan_meta_path(),

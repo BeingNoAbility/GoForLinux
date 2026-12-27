@@ -1,7 +1,9 @@
+import { useEffect, useState } from "react";
 import { Check, ExternalLink, HardDriveDownload, Search, Trash2 } from "lucide-react";
 import { pickI18n } from "../i18n";
 import {
   computePresetProgress,
+  isRegionAllowed,
   resolveAppOfflineTier,
   type OfflineTierBadge,
 } from "../lib/softwareModel";
@@ -26,6 +28,7 @@ export function StepApps() {
   const isTauri = useAppStore((s) => s.isTauri);
   const catalog = useAppStore((s) => s.catalog);
   const distroId = useAppStore((s) => s.distroId);
+  const localization = useAppStore((s) => s.localization);
   const software = useAppStore((s) => s.software);
   const output = useAppStore((s) => s.output);
   const setOutput = useAppStore((s) => s.setOutput);
@@ -38,8 +41,28 @@ export function StepApps() {
   const flathubSearching = useAppStore((s) => s.flathubSearching);
   const searchFlathub = useAppStore((s) => s.searchFlathub);
 
+  const [localQuery, setLocalQuery] = useState(flathubQuery);
+
+  useEffect(() => {
+    setLocalQuery(flathubQuery);
+  }, [flathubQuery]);
+
+  useEffect(() => {
+    if (localQuery === flathubQuery) return;
+    const handle = window.setTimeout(() => {
+      void searchFlathub(localQuery);
+    }, 250);
+    return () => window.clearTimeout(handle);
+  }, [localQuery, flathubQuery, searchFlathub]);
+
   const distro =
     catalog.distros.find((d) => d.id === distroId) ?? catalog.distros[0];
+  const visiblePresets = catalog.curated_presets.filter((p) =>
+    isRegionAllowed(p.regions, localization.region_profile),
+  );
+  const visibleCuratedApps = catalog.curated_apps.filter((a) =>
+    isRegionAllowed(a.regions, localization.region_profile),
+  );
   const totalSelected =
     software.curated_ids.length + software.flatpak_ids.length;
 
@@ -71,7 +94,7 @@ export function StepApps() {
       <section className="space-y-2.5">
         <h2 className="text-sm font-semibold">{t.apps.presetsTitle}</h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          {catalog.curated_presets.map((preset) => {
+          {visiblePresets.map((preset) => {
             const prog = computePresetProgress(preset, software);
             return (
               <button
@@ -108,7 +131,7 @@ export function StepApps() {
       <section className="space-y-2.5">
         <h2 className="text-sm font-semibold">{t.apps.curatedTitle}</h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          {catalog.curated_apps.map((app) => {
+          {visibleCuratedApps.map((app) => {
             const checked = software.curated_ids.includes(app.id);
             const tier = resolveAppOfflineTier(app, distro);
             return (
@@ -172,8 +195,8 @@ export function StepApps() {
             type="search"
             aria-label={t.apps.flathubTitle}
             placeholder={t.apps.flathubPlaceholder}
-            value={flathubQuery}
-            onChange={(e) => void searchFlathub(e.target.value)}
+            value={localQuery}
+            onChange={(e) => setLocalQuery(e.target.value)}
             className="w-full h-9 pl-9 pr-3 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
           />
         </div>

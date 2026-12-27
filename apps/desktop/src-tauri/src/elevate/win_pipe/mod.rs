@@ -55,8 +55,12 @@ use crate::elevate::protocol::{
 #[cfg(test)]
 use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 
-/// Restrictive SDDL DACL allowing ONLY Owner (`OW`), LocalSystem (`SY`), and Built-in Admins (`BA`),
-/// with `P` (protected) so permissive parent `%TEMP%` ACLs are never inherited.
+/// Restrictive SDDL DACL for standalone `gfl-helper.exe`: ONLY LocalSystem (`SY`) and Built-in
+/// Admins (`BA`) — ZERO `OW` (no unprivileged Medium-IL process can open client handles to the
+/// pipe) and ZERO `%TEMP%\auth.tok` files on disk!
+pub(super) const RESTRICTED_STANDALONE_HELPER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
+
+/// Legacy SDDL DACL used ONLY when falling back to self-exe `--gfl-helper` in dev/test builds.
 const RESTRICTED_IPC_SDDL: &str = "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)";
 
 pub fn is_current_process_elevated() -> bool {
@@ -343,16 +347,28 @@ const MAX_PIPE_AUTH_ATTEMPTS: usize = 8;
 
 pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Result<T, String> {
     let mut pipe_rand = [0u8; 16];
-    let mut tok_rand = [0u8; 16];
     getrandom::fill(&mut pipe_rand).map_err(|e| format!("RNG failure: {e}"))?;
-    getrandom::fill(&mut tok_rand).map_err(|e| format!("RNG failure: {e}"))?;
     let pipe_id = hex::encode(pipe_rand);
-    let auth_token = hex::encode(tok_rand);
     let pipe_name = format!(r"\\.\pipe\gfl-elev-{pipe_id}");
     let pipe_w = encode_wide_nul(&pipe_name);
 
-    let tok_guard = WinTokenFileGuard::create(&pipe_id, &auth_token)?;
-    let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL)?;
+    let standalone_helper = crate::elevate::resolve_standalone_helper_binary();
+    let is_standalone = standalone_helper.is_some();
+
+    // Standalone `gfl-helper.exe` uses `D:P(A;;GA;;;SY)(A;;GA;;;BA)` (ZERO `OW`, ZERO `%TEMP%\auth.tok`)
+    // paired with kernel `GetNamedPipeClientProcessId` + helper-side `GetNamedPipeServerProcessId` +
+    // same-session + install-dir + Authenticode signer certificate pinning.
+    let (auth_token, tok_guard, sddl) = if is_standalone {
+        (String::new(), None, RESTRICTED_STANDALONE_HELPER_SDDL)
+    } else {
+        let mut tok_rand = [0u8; 16];
+        getrandom::fill(&mut tok_rand).map_err(|e| format!("RNG failure: {e}"))?;
+        let tok = hex::encode(tok_rand);
+        let guard = WinTokenFileGuard::create(&pipe_id, &tok)?;
+        (tok, Some(guard), RESTRICTED_IPC_SDDL)
+    };
+
+    let sd = OwnedSecurityDescriptor::from_sddl(sddl)?;
     let sa = sd.as_security_attributes();
 
     let raw_pipe = unsafe {
@@ -378,16 +394,29 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
     let expected_pid = Arc::new(AtomicU32::new(0));
     let expected_pid_reader = Arc::clone(&expected_pid);
 
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
-    let exe_str = exe.to_string_lossy().into_owned();
-
-    let mut full_args = Vec::with_capacity(helper_args.len() + 5);
-    full_args.push("--gfl-helper".to_string());
-    full_args.extend(helper_args.iter().cloned());
-    full_args.push("--pipe".to_string());
-    full_args.push(pipe_name.clone());
-    full_args.push("--token-file".to_string());
-    full_args.push(tok_guard.tok_path.to_string_lossy().into_owned());
+    let (exe_str, full_args) = if let Some(helper_exe) = standalone_helper {
+        let mut args = crate::elevate::translate_to_standalone_helper_args(helper_args);
+        args.push("--pipe".to_string());
+        args.push(pipe_name.clone());
+        (helper_exe.to_string_lossy().into_owned(), args)
+    } else {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
+        let mut args = Vec::with_capacity(helper_args.len() + 5);
+        args.push("--gfl-helper".to_string());
+        args.extend(helper_args.iter().cloned());
+        args.push("--pipe".to_string());
+        args.push(pipe_name.clone());
+        args.push("--token-file".to_string());
+        args.push(
+            tok_guard
+                .as_ref()
+                .expect("legacy mode creates tok_guard")
+                .tok_path
+                .to_string_lossy()
+                .into_owned(),
+        );
+        (exe.to_string_lossy().into_owned(), args)
+    };
 
     if full_args.iter().any(|a| a.contains('\0')) {
         return Err("NUL byte prohibited in Windows elevation helper argument".into());
@@ -442,7 +471,9 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         unsafe {
             CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
         }
-        let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+        if !is_standalone {
+            let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+        }
         let _ = reader.join();
         drop(send_pipe);
         drop(tok_guard);
@@ -478,10 +509,10 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
     }
 
     if timed_out {
-        let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+        if !is_standalone {
+            let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
+        }
     } else {
-        // Give the pipe reader a brief window to finish draining if the helper wrote and exited
-        // immediately before aborting an unconnected `ConnectNamedPipe` wait.
         wait_or_abort_pipe_worker(
             &connected,
             &reader_done,
@@ -489,6 +520,7 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
             send_pipe.0 as HANDLE,
             Path::new(&pipe_name),
             false,
+            !is_standalone,
         );
     }
 
@@ -622,6 +654,7 @@ fn wait_or_abort_pipe_worker(
     pipe_handle: HANDLE,
     pipe_path: &Path,
     duplex: bool,
+    allow_self_connect_wakeup: bool,
 ) {
     let pre_handshake_grace = Duration::from_millis(150);
     let post_handshake_grace = Duration::from_secs(5);
@@ -644,10 +677,12 @@ fn wait_or_abort_pipe_worker(
     unsafe {
         CancelIoEx(pipe_handle, std::ptr::null());
     }
-    if duplex {
-        let _ = open_pipe_client_duplex_anonymous(pipe_path);
-    } else {
-        let _ = open_pipe_client_anonymous(pipe_path);
+    if allow_self_connect_wakeup {
+        if duplex {
+            let _ = open_pipe_client_duplex_anonymous(pipe_path);
+        } else {
+            let _ = open_pipe_client_anonymous(pipe_path);
+        }
     }
 }
 
@@ -959,6 +994,7 @@ mod tests {
             allow_fixed_usb: true,
             expected_size: Some(36 * 1024 * 1024 * 1024),
             expected_serial: Some("GFL-WIN-PIPE-TEST".into()),
+            efi_binaries: None,
             offline_cache_dir: None,
             expected_iso_sha256: None,
         };
@@ -1067,6 +1103,7 @@ mod tests {
             server_pipe.0 as HANDLE,
             Path::new(&pipe_name),
             true,
+            true,
         );
         let res = io_worker.join().expect("worker joined without deadlock");
         assert_eq!(res, Ok(None));
@@ -1145,8 +1182,91 @@ mod tests {
             pipe.0 as HANDLE,
             Path::new(&pipe_name),
             false,
+            true,
         );
         let out = reader.join().expect("reader join");
         assert_eq!(out, Ok(Vec::new()));
+    }
+
+    #[test]
+    fn standalone_zero_ow_sddl_pipe_unblocks_via_cancel_io_ex_and_blocks_medium_il_clients() {
+        let mut rand_bytes = [0u8; 16];
+        getrandom::fill(&mut rand_bytes).expect("rng");
+        let pipe_name = format!(r"\\.\pipe\gfl-test-no-ow-{}", hex::encode(rand_bytes));
+        let pipe_w = encode_wide_nul(&pipe_name);
+        let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_STANDALONE_HELPER_SDDL)
+            .expect("zero-OW SDDL");
+        let sa = sd.as_security_attributes();
+
+        let raw_pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                5_000,
+                &raw const sa,
+            )
+        };
+        assert!(
+            raw_pipe != INVALID_HANDLE_VALUE && !raw_pipe.is_null(),
+            "CreateNamedPipeW with zero-OW SDDL failed: {}",
+            unsafe { GetLastError() }
+        );
+        let pipe = Arc::new(SendPipeHandle(raw_pipe as isize));
+        let worker_pipe = Arc::clone(&pipe);
+        let aborted = Arc::new(AtomicBool::new(false));
+        let aborted_w = Arc::clone(&aborted);
+        let handshake = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_done_w = Arc::clone(&worker_done);
+
+        let worker = std::thread::spawn(move || -> Result<(), u32> {
+            struct DoneGuard(Arc<AtomicBool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let _g = DoneGuard(worker_done_w);
+            let h = worker_pipe.0 as HANDLE;
+            let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                if err == ERROR_OPERATION_ABORTED || aborted_w.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
+                return Err(err);
+            }
+            Ok(())
+        });
+
+        std::thread::sleep(Duration::from_millis(30));
+        // If running non-elevated (Medium-IL), a same-user client MUST get Access Denied!
+        if !is_current_process_elevated() {
+            let client_err = open_pipe_client_duplex_anonymous(Path::new(&pipe_name))
+                .expect_err("Medium-IL client must NOT be able to open zero-OW SDDL pipe");
+            assert_eq!(client_err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        // CancelIoEx MUST cleanly unblock `ConnectNamedPipe` with ZERO self-connect wakeup!
+        let t0 = Instant::now();
+        wait_or_abort_pipe_worker(
+            &handshake,
+            &worker_done,
+            &aborted,
+            pipe.0 as HANDLE,
+            Path::new(&pipe_name),
+            true,
+            false,
+        );
+        assert_eq!(worker.join().expect("worker join"), Ok(()));
+        assert!(
+            t0.elapsed() < Duration::from_millis(600),
+            "CancelIoEx abort on zero-OW pipe took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }

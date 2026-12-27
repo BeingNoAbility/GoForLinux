@@ -41,7 +41,7 @@
         "type": "embedBootstrapper"
       },
       "nsis": {
-        "languages": ["English", "SimpChinese", "Japanese", "Korean"],
+        "languages": ["English", "SimpChinese"],
         "displayLanguageSelector": true,
         "installMode": "currentUser"
       },
@@ -52,10 +52,16 @@
     "linux": {
       "deb": {
         "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"],
-        "desktopTemplate": "goforlinux.desktop.hbs"
+        "desktopTemplate": "goforlinux.desktop.hbs",
+        "files": {
+          "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy": "../../../packaging/linux/io.github.beingnoability.goforlinux.policy"
+        }
       },
       "rpm": {
-        "desktopTemplate": "goforlinux.desktop.hbs"
+        "desktopTemplate": "goforlinux.desktop.hbs",
+        "files": {
+          "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy": "../../../packaging/linux/io.github.beingnoability.goforlinux.policy"
+        }
       }
     },
     "macOS": {

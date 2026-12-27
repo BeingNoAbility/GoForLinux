@@ -105,8 +105,9 @@ fn pack_squashfs_and_stage_onto_exfat_vault_verifies_roundtrip() {
     drop(r2);
 
     let got_manifest_sha =
-        verify_exfat_root_file_sha256(&mut f, 0, "gfl-cache-manifest.json").unwrap();
-    let got_sqfs_sha = verify_exfat_root_file_sha256(&mut f, 0, "apt-local.sqfs").unwrap();
+        verify_exfat_root_file_sha256(&mut f, 0, vault_bytes, "gfl-cache-manifest.json").unwrap();
+    let got_sqfs_sha =
+        verify_exfat_root_file_sha256(&mut f, 0, vault_bytes, "apt-local.sqfs").unwrap();
     assert_eq!(got_manifest_sha, expected_manifest_sha);
     assert_eq!(got_sqfs_sha, expected_sqfs_sha);
     f.sync_all().unwrap();

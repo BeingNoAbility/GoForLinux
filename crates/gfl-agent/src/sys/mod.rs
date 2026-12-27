@@ -585,6 +585,62 @@ pub fn write_user_file(
     Ok(())
 }
 
+/// Write a secret file strictly into `<home>/<rel>` with mode `0600` and proper ownership.
+/// NEVER writes to `/etc/skel/` and refuses any symlink along `<home>/<rel>`.
+pub fn write_user_secret_file(
+    paths: &AgentPaths,
+    username: &str,
+    rel_path: &str,
+    content: &str,
+) -> io::Result<()> {
+    let rel = rel_path.trim_start_matches('/');
+    if user_rel_chown_targets(Path::new("/"), rel).is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsafe user relative path `{rel_path}`"),
+        ));
+    }
+    let Some((uid, gid, home)) = lookup_passwd_user(&paths.root_prefix, username) else {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("user `{username}` not found in /etc/passwd"),
+        ));
+    };
+    if !fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "home directory `{}` is not a real directory",
+                home.display()
+            ),
+        ));
+    }
+    let dst = home.join(rel);
+    if let Err(e) = verify_no_symlinks_under(&home, &dst) {
+        paths.log(&format!("blocked unsafe user secret file write: {e}"));
+        return Err(e);
+    }
+    let payload: Vec<u8> = if content.is_empty() {
+        Vec::new()
+    } else if content.ends_with('\n') {
+        content.as_bytes().to_vec()
+    } else {
+        format!("{content}\n").into_bytes()
+    };
+    write_file_mode(&dst, &payload, 0o600)?;
+    #[cfg(unix)]
+    if current_euid() == 0
+        && let Some(targets) = user_rel_chown_targets(&home, rel)
+    {
+        for target in targets {
+            let _ = std::os::unix::fs::lchown(&target, Some(uid), Some(gid));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (uid, gid);
+    Ok(())
+}
+
 /// Safely resolve a user's localized Desktop directory without sourcing `user-dirs.dirs` as shell.
 pub fn resolve_user_desktop_dir(home: &Path) -> PathBuf {
     let dirs_file = home.join(".config/user-dirs.dirs");

@@ -8,6 +8,7 @@ pub mod unix_sock;
 pub mod win_pipe;
 pub mod worker;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -22,7 +23,76 @@ pub use protocol::{
     quote_posix_shell_arg, quote_windows_arg,
 };
 
-/// Intercept `--gfl-helper` before starting the GUI runtime.
+/// Locate the minimal standalone `gfl-helper` binary so UAC / Polkit elevates the tiny audited
+/// helper instead of the full WebView2/Tauri GUI binary.
+///
+/// - Windows: sibling `gfl-helper.exe` next to `current_exe()`.
+/// - Linux: `/usr/libexec/gfl-helper` (authorized by `io.github.beingnoability.goforlinux.policy`)
+///   first, then sibling `gfl-helper`.
+/// - macOS: sibling `gfl-helper`.
+pub fn resolve_standalone_helper_binary() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        let polkit_bin = PathBuf::from("/usr/libexec/gfl-helper");
+        if polkit_bin.is_file() {
+            return Some(polkit_bin);
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    #[cfg(windows)]
+    let name = "gfl-helper.exe";
+    #[cfg(not(windows))]
+    let name = "gfl-helper";
+    let cand = dir.join(name);
+    cand.is_file().then_some(cand)
+}
+
+/// Map legacy `--gfl-helper` subcommand arguments into standalone `gfl-helper` CLI arguments.
+pub fn translate_to_standalone_helper_args(legacy_args: &[String]) -> Vec<String> {
+    let Some(subcmd) = legacy_args.first().map(String::as_str) else {
+        return Vec::new();
+    };
+    let rest = &legacy_args[1..];
+    match subcmd {
+        "disable-fast-startup" => {
+            let mut out = vec!["set-fast-startup".to_string()];
+            out.extend_from_slice(rest);
+            out
+        }
+        "enable-fast-startup" => {
+            let mut out = vec!["set-fast-startup".to_string(), "--enable".to_string()];
+            out.extend_from_slice(rest);
+            out
+        }
+        "fix-uefi-boot-ubuntu" => {
+            let mut out = vec!["fix-uefi-boot-order".to_string()];
+            out.extend_from_slice(rest);
+            out
+        }
+        "fix-uefi-boot-windows" => {
+            let mut out = vec![
+                "fix-uefi-boot-order".to_string(),
+                "--prefer-windows".to_string(),
+            ];
+            out.extend_from_slice(rest);
+            out
+        }
+        "flash-usb-raw" | "flash-raw-iso" => {
+            let mut out = vec![
+                "serve-stream".to_string(),
+                "--kind".to_string(),
+                subcmd.to_string(),
+            ];
+            out.extend_from_slice(rest);
+            out
+        }
+        _ => legacy_args.to_vec(),
+    }
+}
+
+/// Intercept `--gfl-helper` before starting the GUI runtime (dev/test fallback when standalone
+/// `gfl-helper` binary is not staged beside the executable).
 pub fn maybe_run_helper_from_env() -> Option<i32> {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) != Some("--gfl-helper") {
@@ -430,6 +500,7 @@ mod tests {
             allow_fixed_usb: false,
             expected_size: None,
             expected_serial: None,
+            efi_binaries: None,
             offline_cache_dir: None,
             expected_iso_sha256: None,
         };
@@ -486,6 +557,7 @@ mod tests {
             allow_fixed_usb: false,
             expected_size: None,
             expected_serial: None,
+            efi_binaries: None,
             offline_cache_dir: None,
             expected_iso_sha256: None,
         };
@@ -720,6 +792,7 @@ mod tests {
                     allow_fixed_usb: false,
                     expected_size: Some(16 * 1024 * 1024 * 1024),
                     expected_serial: Some("SERIAL-USB".into()),
+                    efi_binaries: None,
                     offline_cache_dir: None,
                     expected_iso_sha256: None,
                 },

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -55,6 +55,8 @@ function phaseLabel(ev: PipelineEvent | undefined, t: ReturnType<typeof useAppSt
       return t.flash.phases.resolving;
     case "downloading_iso":
       return t.flash.phases.downloading;
+    case "mirror_switched":
+      return t.flash.phases.mirrorSwitched;
     case "verifying_checksum":
     case "checksum_verified":
       return t.flash.phases.verifying;
@@ -67,6 +69,20 @@ function phaseLabel(ev: PipelineEvent | undefined, t: ReturnType<typeof useAppSt
     default:
       return t.flash.phases.writing;
   }
+}
+
+function formatTelemetry(ev: PipelineEvent | undefined): string {
+  if (!ev) return "";
+  const bps = "speed_bps" in ev && typeof ev.speed_bps === "number" ? ev.speed_bps : 0;
+  const eta = "eta_secs" in ev && typeof ev.eta_secs === "number" ? ev.eta_secs : null;
+  const parts: string[] = [];
+  if (bps > 0) parts.push(`${(bps / (1024 * 1024)).toFixed(1)} MB/s`);
+  if (eta != null && eta >= 0) {
+    const mins = Math.floor(eta / 60);
+    const secs = Math.floor(eta % 60);
+    parts.push(`${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`);
+  }
+  return parts.join(" · ");
 }
 
 export function StepFlash() {
@@ -83,6 +99,7 @@ export function StepFlash() {
   const experience = useAppStore((s) => s.experience);
   const software = useAppStore((s) => s.software);
   const hostPreflight = useAppStore((s) => s.hostPreflight);
+  const targetPcScope = useAppStore((s) => s.targetPcScope);
   const output = useAppStore((s) => s.output);
   const setOutputMode = useAppStore((s) => s.setOutputMode);
   const setOutput = useAppStore((s) => s.setOutput);
@@ -108,9 +125,16 @@ export function StepFlash() {
 
   const [eraseOpen, setEraseOpen] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [brandTouched, setBrandTouched] = useState(false);
   const [brandId, setBrandId] = useState<OemBrandId>(() =>
     detectOemBrand(hostPreflight),
   );
+
+  useEffect(() => {
+    if (!brandTouched && hostPreflight) {
+      setBrandId(detectOemBrand(hostPreflight));
+    }
+  }, [hostPreflight, brandTouched]);
 
   // Web Recipe Studio Handoff View
   if (!isTauri) {
@@ -211,7 +235,23 @@ export function StepFlash() {
   const needsLocalIso = isRawIso || output.iso_source.kind === "local";
   const missingLocalIso = needsLocalIso && !output.iso_source.local_path?.trim();
   const missingUsb = isUsbTarget && !selectedDisk;
-  const canStart = !building && !hasAccountErrors && !missingLocalIso && !missingUsb;
+  const espLow =
+    hostPreflight?.esp_free_bytes != null &&
+    hostPreflight.esp_free_bytes < 30 * 1024 * 1024;
+  const firstBlocker = hostPreflight?.advisories.find((a) => a.severity === "blocker");
+  const hasPreflightBlocker =
+    targetPcScope === "this_pc" &&
+    output.mode === "usb_uefi" &&
+    (espLow || Boolean(firstBlocker));
+  const canStart =
+    !building &&
+    !hasAccountErrors &&
+    !missingLocalIso &&
+    !missingUsb &&
+    !hasPreflightBlocker;
+  const latestEvent = pipelineEvents[pipelineEvents.length - 1];
+  const currentPhaseText = phaseLabel(latestEvent, t);
+  const telemetryText = formatTelemetry(latestEvent);
 
   const distroName =
     catalog.distros.find((d) => d.id === distroId)?.name ?? "Ubuntu 26.04 LTS";
@@ -406,6 +446,18 @@ export function StepFlash() {
       </section>
 
       {/* Validation summary or build error */}
+      {hasPreflightBlocker && (
+        <div className="p-3 rounded-xl bg-danger-soft border border-danger-border text-xs text-danger-fg flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div>{espLow ? t.flash.espBlockerHint : firstBlocker?.detail}</div>
+        </div>
+      )}
+      {missingLocalIso && (
+        <div className="p-3 rounded-xl bg-warning-soft border border-warning-border text-xs text-warning-fg flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div>{t.flash.localIsoRequiredHint}</div>
+        </div>
+      )}
       {hasAccountErrors && (
         <div className="p-3 rounded-xl bg-warning-soft border border-warning-border text-xs text-warning-fg flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
@@ -422,10 +474,20 @@ export function StepFlash() {
       {building ? (
         <section className="rounded-xl bg-surface-2 border border-accent-border p-4 shadow-card space-y-3">
           <div className="flex items-center justify-between gap-2 text-xs font-semibold">
-            <span>{phaseLabel(pipelineEvents[pipelineEvents.length - 1], t)}</span>
-            <span className="font-mono">{progressPct}%</span>
+            <span>{currentPhaseText}</span>
+            <span className="font-mono">
+              {telemetryText ? `${telemetryText} · ` : ""}
+              {progressPct}%
+            </span>
           </div>
-          <div className="w-full h-2 rounded-full bg-surface-well overflow-hidden">
+          <div
+            role="progressbar"
+            aria-valuenow={progressPct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label={currentPhaseText}
+            className="w-full h-2 rounded-full bg-surface-well overflow-hidden"
+          >
             <div
               className="h-full bg-accent-solid transition-all duration-200"
               style={{ width: `${progressPct}%` }}
@@ -466,7 +528,7 @@ export function StepFlash() {
             </div>
           </div>
 
-          {qrSvg && (
+          {buildResult.mode === "usb_uefi" && qrSvg && (
             <div className="rounded-xl bg-surface-2 border border-border-subtle p-3.5 flex flex-col sm:flex-row items-center gap-4">
               <svg
                 viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
@@ -485,7 +547,10 @@ export function StepFlash() {
                     <button
                       key={b}
                       type="button"
-                      onClick={() => setBrandId(b)}
+                      onClick={() => {
+                        setBrandTouched(true);
+                        setBrandId(b);
+                      }}
                       className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
                         brandId === b
                           ? "bg-accent-solid text-accent-on border-accent-solid"

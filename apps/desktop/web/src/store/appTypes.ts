@@ -3,7 +3,7 @@ import type { UiLang } from "../i18n";
 import type { Dictionary } from "../i18n/en";
 import type { DesktopDownloadOs } from "../lib/hostPlatform";
 import type { ResolvedTheme, ThemePreference } from "../lib/theme";
-import { RESERVED_USERNAMES } from "../lib/validation";
+import { RESERVED_USERNAMES, parseSshAuthorizedKeysInput } from "../lib/validation";
 import type {
   AppUpdateInfo,
   BuildResult,
@@ -31,6 +31,7 @@ import type {
 } from "../types/gfl";
 
 export type StepId = "system" | "apps" | "account" | "flash";
+export type TargetPcScope = "this_pc" | "other_pc";
 
 export const BUNDLED_CATALOG = rawCatalog as unknown as RemoteCatalog;
 export const DEFAULT_DISTRO_ID =
@@ -57,6 +58,83 @@ export function defaultIme(locale: string): ExperienceConfig["ime_preset"] {
   return "none";
 }
 
+export function isCjkLocale(locale: string): boolean {
+  const l = locale.toLowerCase();
+  return l.startsWith("zh") || l.startsWith("ja") || l.startsWith("ko");
+}
+
+export function mergeRecipeIntoState(
+  s: Pick<AppState, "catalog" | "localization" | "experience" | "useMirrors">,
+  recipe: GflRecipe,
+) {
+  const curated = [...recipe.software.curated_ids];
+  const flatpaks = [...recipe.software.flatpak_ids];
+  for (const pid of recipe.software.preset_ids) {
+    const p = s.catalog.curated_presets.find((x) => x.id === pid);
+    if (!p) continue;
+    for (const c of p.curated_ids) if (!curated.includes(c)) curated.push(c);
+    for (const f of p.flatpak_ids) if (!flatpaks.includes(f)) flatpaks.push(f);
+  }
+  const keepCjk = isCjkLocale(s.localization.locale);
+  const experience: ExperienceConfig = {
+    ...s.experience,
+    ...recipe.experience,
+    ...(keepCjk
+      ? {
+          ime_preset: s.experience.ime_preset,
+          cjk_font_tuning: s.experience.cjk_font_tuning,
+        }
+      : {}),
+  };
+  return {
+    distroId: recipe.distro_id,
+    safetyMode: "interactive_storage" as SafetyMode,
+    includeLiveEntry: recipe.include_live_entry,
+    mirrors: { iso: [], pkg: [], flathub: [], use_mirrors: s.useMirrors },
+    speedtest: null,
+    experience,
+    software: { preset_ids: [], curated_ids: curated, flatpak_ids: flatpaks },
+  };
+}
+
+export function assembleIntentFromState(
+  s: AppState,
+  passwordSha512: string,
+): UserIntent {
+  const internalDisks = s.hostPreflight?.internal_disks ?? [];
+  const targetDiskSerial =
+    s.safetyMode === "full_wipe_unattended" &&
+    s.targetPcScope === "this_pc" &&
+    internalDisks.length === 1 &&
+    internalDisks[0]?.serial?.trim()
+      ? internalDisks[0].serial.trim()
+      : null;
+  return {
+    schema_version: 1,
+    target: {
+      distro_id: s.distroId,
+      safety_mode: s.safetyMode,
+      include_live_entry: s.includeLiveEntry,
+      ...(targetDiskSerial ? { target_disk_serial: targetDiskSerial } : {}),
+    },
+    identity: {
+      display_name: s.displayName.trim() || "Linux User",
+      username: s.username.trim() || "linuxuser",
+      password_sha512: passwordSha512,
+      hostname: s.hostname.trim() || "linux-pc",
+      auto_login: s.autoLogin,
+      ssh_authorized_keys: parseSshAuthorizedKeysInput(s.sshKeysInput),
+      enable_ssh_server: s.enableSshServer,
+    },
+    localization: s.localization,
+    network: { wifi: s.wifi, proxy: s.proxy },
+    mirrors: s.mirrors,
+    experience: s.experience,
+    software: s.software,
+    output: s.output,
+  };
+}
+
 export function computePipelineProgress(ev: PipelineEvent, prev: number): number {
   switch (ev.phase) {
     case "resolving_checksum":
@@ -67,15 +145,21 @@ export function computePipelineProgress(ev: PipelineEvent, prev: number): number
         : Math.max(prev, 10);
     case "verifying_checksum":
       if (prev >= 80 && ev.bytes_total && ev.bytes_done != null) {
-        return Math.min(99, 90 + Math.round((ev.bytes_done / ev.bytes_total) * 9));
+        return Math.max(prev, Math.min(99, 90 + Math.round((ev.bytes_done / ev.bytes_total) * 9)));
       }
       return Math.max(prev, 55);
     case "checksum_verified":
       return Math.max(prev, 58);
     case "generating_payload":
       return Math.max(prev, 62);
-    case "downloading_offline_packages":
-      return Math.max(prev, 68);
+    case "downloading_offline_packages": {
+      const frac =
+        ev.item_total > 0
+          ? (ev.item_index + (ev.total_bytes > 0 ? ev.downloaded_bytes / ev.total_bytes : 0)) /
+            ev.item_total
+          : 0.5;
+      return Math.max(prev, Math.min(71, 63 + Math.round(frac * 8)));
+    }
     case "formatting_usb":
       return Math.max(prev, 72);
     case "writing_files":
@@ -106,6 +190,7 @@ export interface AppState {
   bootstrapped: boolean;
 
   step: StepId;
+  targetPcScope: TargetPcScope;
 
   distroId: string;
   safetyMode: SafetyMode;
@@ -137,6 +222,7 @@ export interface AppState {
   offlineCache: OfflineCacheStatus | null;
   speedtest: SpeedtestBundle | null;
   speedtesting: boolean;
+  speedtestError: string | null;
   flathubQuery: string;
   flathubResults: FlathubAppCard[];
   flathubSearching: boolean;
@@ -155,6 +241,7 @@ export interface AppState {
 
   bootstrap: () => Promise<void>;
   setStep: (step: StepId) => void;
+  setTargetPcScope: (scope: TargetPcScope) => void;
   setUiLang: (lang: UiLang) => void;
   setThemePreference: (pref: ThemePreference) => void;
   setResolvedTheme: (resolved: ResolvedTheme) => void;

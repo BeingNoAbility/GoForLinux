@@ -603,7 +603,7 @@ impl DiskService for WindowsDiskService {
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
-                FILE_FLAG_WRITE_THROUGH,
+                FILE_FLAG_WRITE_THROUGH | FILE_FLAG_NO_BUFFERING,
                 std::ptr::null_mut(),
             )
         };

@@ -40,7 +40,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 pub use exfat::{
-    ExfatGeometry, ExfatRootFile, format_exfat, format_exfat_with_files, sanitize_exfat_label,
+    ExfatGeometry, ExfatRootFile, format_exfat, format_exfat_with_files,
+    format_exfat_with_files_progress, sanitize_exfat_label,
 };
 pub use exporters::export_vm_seed_iso;
 pub use fake_capacity::probe_fake_capacity_tail_lba;
@@ -53,8 +54,9 @@ pub use restore::{
 pub use target::{AlignedSectorDevice, DirTarget, PartitionSlice, TargetFs};
 pub use verify::{
     FlashDigestManifest, UsbVerifyReport, sha256_reader_with_progress,
-    sha256_reader_with_progress_cancellable, verify_raw_iso_device, verify_usb_image,
-    verify_usb_image_aligned,
+    sha256_reader_with_progress_cancellable, verify_raw_iso_device,
+    verify_raw_iso_device_cancellable, verify_usb_image, verify_usb_image_aligned,
+    verify_usb_image_aligned_cancellable,
 };
 
 use offline_stage::{
@@ -83,12 +85,29 @@ pub enum UsbLayout {
     RawIsoPassThrough,
 }
 
+mod serde_b64_bytes {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let b64 = String::deserialize(d)?;
+        STANDARD.decode(&b64).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Paired same-repo Canonical UEFI Secure Boot binaries (`shim-signed` + `grub-efi-amd64-signed`)
 /// placed onto `P1 (/EFI/BOOT/*)` so GRUB loads `/EFI/ubuntu/grub.cfg` cleanly under Secure Boot.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EfiBootBinaries {
+    #[serde(with = "serde_b64_bytes")]
     pub shim_x64: Vec<u8>,
+    #[serde(with = "serde_b64_bytes")]
     pub mm_x64: Vec<u8>,
+    #[serde(with = "serde_b64_bytes")]
     pub grub_x64: Vec<u8>,
 }
 
@@ -497,9 +516,7 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
     let mut files_written = 1usize; // raw ISO on P2
     let mut bytes_written = iso_size_bytes;
     let has_offline_cache = if let Some((cache_root, entries)) = cache_entries {
-        let is_flat_sqfs_vault = entries.iter().all(|(rel, _, _)| !rel.contains('/'))
-            && entries.iter().any(|(rel, _, _)| rel.ends_with(".sqfs"));
-        if is_flat_sqfs_vault {
+        if offline_stage::is_flat_sqfs_vault(&entries) {
             let mut opened: Vec<(String, u64, Sha256TeeReader<std::fs::File>)> = Vec::new();
             for (rel, full_path, sz) in &entries {
                 let (f, meta) = offline_stage::open_staged_file_under_root(cache_root, full_path)?;
@@ -519,13 +536,22 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
                     reader,
                 })
                 .collect();
-            let _ = format_exfat_with_files(
+            let mut exfat_done = copied;
+            let _ = format_exfat_with_files_progress(
                 &mut aligned,
                 parts[2].first_lba,
                 p3_len,
                 OFFLINE_CACHE_LABEL,
                 &format!("{seed}:vault"),
                 &mut exfat_files,
+                &mut |name, chunk_bytes| {
+                    exfat_done = exfat_done.saturating_add(chunk_bytes);
+                    progress(WriteProgress {
+                        bytes_done: exfat_done,
+                        bytes_total: grand_total.max(exfat_done),
+                        current: format!("{OFFLINE_CACHE_LABEL}/{name}"),
+                    });
+                },
             )?;
             drop(exfat_files);
             for (rel, sz, tee) in opened {

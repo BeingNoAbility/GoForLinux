@@ -201,7 +201,10 @@ export const gflApi = {
   async getDiagnosticLogInfo(): Promise<DiagnosticLogInfo> {
     return { app_version: "web", host_os: "browser", host_arch: "web", log_path: "", log_tail: "" };
   },
-  async exportDiagnosticBundle(): Promise<DiagnosticBundleResult> {
+  async exportDiagnosticBundle(
+    _destPath: string,
+    _frontendContext?: UserIntent | Record<string, unknown> | null,
+  ): Promise<DiagnosticBundleResult> {
     throw new Error("Requires GoForLinux Desktop App.");
   },
   async checkAppUpdate(): Promise<AppUpdateInfo | null> {

@@ -152,6 +152,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             <Button
               variant="secondary"
               size="sm"
+              disabled={building}
               className="w-full justify-start"
               leftIcon={<Wrench className="w-3.5 h-3.5" aria-hidden="true" />}
               onClick={() => setToolsOpen(true)}
@@ -206,6 +207,15 @@ export function AppShell({ children }: { children: ReactNode }) {
             <Button
               variant="secondary"
               size="sm"
+              disabled={building}
+              onClick={() => setRecipeOpen(true)}
+              aria-label={t.nav.recipes}
+            >
+              <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
               onClick={() => setPreviewOpen(true)}
               aria-label={t.nav.preview}
             >
@@ -216,6 +226,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               variant="secondary"
               size="sm"
               onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
+              aria-label={`${UI_LANG_LABELS[uiLang].short} — ${uiLang === "en" ? "Switch to Simplified Chinese" : "切换为 English"}`}
             >
               {UI_LANG_LABELS[uiLang].short}
             </Button>

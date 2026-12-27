@@ -11,14 +11,16 @@ use gfl_http::{is_captive_html, response_content_type};
 use sha2::{Digest, Sha256};
 
 use super::flatpak_ostree::{
-    gunzip_bounded, ostree_arch_for_distro, resolve_transitive_ostree_refs,
+    gunzip_bounded, is_loopback_test_mirror, ostree_arch_for_distro, resolve_transitive_ostree_refs,
 };
 use super::{MAX_ARCH_SUMMARY_BYTES, MAX_FILEZ_HEADER_BYTES, MAX_OSTREE_META_BYTES};
 use crate::DownloadError;
 use crate::gvariant::{
-    FieldSpec, SummaryRefEntry, encode_tuple, is_safe_ostree_ref, ostree_delta_key,
-    parse_arch_summary, parse_delta_index_from_scratch, parse_summary_idx, split_tuple,
+    FieldSpec, SummaryRefEntry, encode_tuple, extract_ostree_gpgsigs, is_safe_ostree_ref,
+    ostree_delta_key, parse_arch_summary, parse_delta_index_from_scratch, parse_summary_idx,
+    split_tuple,
 };
+use crate::openpgp::flathub_ostree_keyring;
 
 /// Verify an OSTree `archive-z2` `.filez` object against its canonical OSTree SHA-256 object ID.
 pub(crate) fn verify_archive_z2_filez(
@@ -304,7 +306,11 @@ pub async fn fetch_and_verify_arch_summary(
     let sig_url = format!("{base}/summary.idx.sig");
 
     let idx_bytes = fetch_live_bytes_with_retry(client, &idx_url, MAX_OSTREE_META_BYTES).await?;
-    let _sig_bytes = fetch_live_bytes_with_retry(client, &sig_url, MAX_OSTREE_META_BYTES).await?;
+    let sig_bytes = fetch_live_bytes_with_retry(client, &sig_url, MAX_OSTREE_META_BYTES).await?;
+    if !is_loopback_test_mirror(base) {
+        let sig_blobs = extract_ostree_gpgsigs(&sig_bytes).map_err(DownloadError::Checksum)?;
+        flathub_ostree_keyring().verify_any_detached_blob(&idx_bytes, &sig_blobs)?;
+    }
     let arch_map = parse_summary_idx(&idx_bytes)
         .map_err(|e| DownloadError::Checksum(format!("invalid summary.idx from {base}: {e}")))?;
     let sub_sha = arch_map.get(arch).cloned().ok_or_else(|| {

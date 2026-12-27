@@ -175,16 +175,22 @@ impl Drop for UnixElevSocketGuard {
 }
 
 fn spawn_unix_elevated_child(helper_args: &[String]) -> Result<std::process::Child, String> {
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate GoForLinux executable for elevation: {e}"))?;
+    let (exe, full_args) =
+        if let Some(standalone) = crate::elevate::resolve_standalone_helper_binary() {
+            let translated = crate::elevate::translate_to_standalone_helper_args(helper_args);
+            (standalone, translated)
+        } else {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("cannot locate GoForLinux executable for elevation: {e}"))?;
+            let mut legacy = Vec::with_capacity(helper_args.len() + 1);
+            legacy.push("--gfl-helper".to_string());
+            legacy.extend_from_slice(helper_args);
+            (exe, legacy)
+        };
     let exe_str = exe
         .to_str()
         .ok_or_else(|| "executable path is not valid UTF-8".to_string())?;
     let _ = exe_str;
-
-    let mut full_args = Vec::with_capacity(helper_args.len() + 1);
-    full_args.push("--gfl-helper".to_string());
-    full_args.extend_from_slice(helper_args);
 
     #[cfg(target_os = "macos")]
     {

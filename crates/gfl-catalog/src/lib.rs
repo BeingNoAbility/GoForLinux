@@ -145,10 +145,14 @@ pub fn verify_and_parse(
     verify_and_parse_any(json, signature, &[public_key_b64])
 }
 
-fn check_not_expired(cat: &RemoteCatalog, now_utc: &str) -> Result<(), CatalogError> {
-    if let Some(exp) = cat.expires_at.as_deref()
-        && exp < now_utc
-    {
+/// Enforce anti-freeze catalog expiration (`expires_at` present and `>= now_utc`).
+pub fn check_not_expired(cat: &RemoteCatalog, now_utc: &str) -> Result<(), CatalogError> {
+    let Some(exp) = cat.expires_at.as_deref() else {
+        return Err(CatalogError::Rejected(
+            "catalog missing required anti-freeze `expires_at` timestamp".into(),
+        ));
+    };
+    if exp < now_utc {
         return Err(CatalogError::Rejected(format!(
             "catalog expired at {exp} (now {now_utc}; anti-freeze protection)"
         )));

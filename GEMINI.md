@@ -3,7 +3,7 @@
 > Supplements [AGENTS.md](./AGENTS.md) (timeless engineering constitution). Follow `AGENTS.md` first for core principles, and use this file for active platform priorities, local build invariants, Windows/Hyper-V verification discipline, and ledger workflow.
 
 ## 1. Active Platform Priorities
-- **Primary targets (full real-machine & Hyper-V verification)**: **Windows 10/11 (x64 MSVC)** and **Linux (x86_64 — Ubuntu 26.04 LTS, Fedora KDE 45, Bazzite Atomic)**.
+- **Primary targets (full real-machine & Hyper-V verification)**: **Windows 10/11 (x64 MSVC)** and **Linux (x86_64 — Phase 1 flagship Ubuntu 26.04 LTS Clean Flatpak Edition + Tier-2 Raw ISO Pass-Through)**.
 - **Secondary target (best-effort, GitHub Actions CI green)**: **macOS (Apple Silicon)** — keep cross-platform correctness, security invariants, and CI/release workflows clean without blocking Windows/Linux velocity.
 
 ## 2. Hard Build & Freshness Invariants
@@ -25,7 +25,7 @@
 - **Host protection red line**: NEVER touch, start, modify, or delete the user's pre-existing `TrueNAS-27-Lab` VM or host physical internal disks.
 - **Prefix all project VMs clearly**: name test VMs `GFL-*` (e.g., `GFL-Win11-Lab`, `GFL-Ubuntu-Dev`, `GFL-UEFI-Gate`) and keep their VHDX files under a dedicated project folder or Hyper-V's virtual disk store so cleanup is unambiguous.
 - **Use Hyper-V Checkpoints aggressively**: capture a clean baseline checkpoint right after OS provisioning; always `Restore-VMSnapshot` between test runs so tests are deterministic and fast.
-- **Dogfood GoForLinux on Linux**: prefer booting GoForLinux-produced Ubuntu 26.04 / Fedora 45 / Bazzite disks directly in Hyper-V Gen 2 (UEFI + `MicrosoftUEFICertificateAuthority` Secure Boot + vTPM, and AMD-V nested virtualization `Set-VMProcessor -ExposeVirtualizationExtensions $true` on the Linux dev/KVM VM) to simultaneously validate GoForLinux outputs and run L0/L1/Docker/KVM gates at high fidelity.
+- **Dogfood GoForLinux on Linux**: prefer booting GoForLinux-produced Ubuntu 26.04 LTS GPT 3-Partition Raw ISO disks directly in Hyper-V Gen 2 (UEFI + `MicrosoftUEFICertificateAuthority` Secure Boot + vTPM, and AMD-V nested virtualization `Set-VMProcessor -ExposeVirtualizationExtensions $true` on the Linux dev/KVM VM) to simultaneously validate GoForLinux outputs and run L0/L1/Docker/KVM gates at high fidelity.
 - **Prefer short video clips over screenshot spam for visual inspection**: when visual verification of boot sequences, UAC prompts, installer UI, or desktop login is needed, capture a concise `.mp4` (e.g., via `ffmpeg`) and inspect it directly using `read_file` (`VideoOptions`), rather than taking dozens of static screenshots.
 - **Reboot awareness**: never silently reboot the host; if an installer or Windows feature change requires a restart (`exit 3010` or pending reboot), finish safe steps and explicitly notify the user.
 

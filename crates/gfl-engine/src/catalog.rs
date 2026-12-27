@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gfl_catalog::{TRUSTED_CATALOG_PUBKEYS, verify_and_parse_any};
+use gfl_catalog::{
+    TRUSTED_CATALOG_PUBKEYS, check_not_expired, current_rfc3339_utc, verify_and_parse_any,
+};
 use gfl_download::{
     FlatpakLiveVerifyRequest, ostree_arch_for_distro, resolve_expected_sha256,
     verify_flatpak_ostree_refs_live,
@@ -41,6 +43,7 @@ pub fn verify_catalog_offline(
             auto_sig.exists().then_some(auto_sig)
         }
     };
+    let now_utc = current_rfc3339_utc();
     if let Some(sig_path) = effective_sig {
         let sig_text = std::fs::read_to_string(&sig_path)?;
         let key_refs: Vec<&str> = if custom_pubkeys.is_empty() {
@@ -49,10 +52,12 @@ pub fn verify_catalog_offline(
             custom_pubkeys.iter().map(String::as_str).collect()
         };
         let parsed = verify_and_parse_any(&json_bytes, &sig_text, &key_refs)?;
+        check_not_expired(&parsed, &now_utc)?;
         Ok((parsed, Some(sig_path)))
     } else if allow_unsigned {
         let parsed: RemoteCatalog = serde_json::from_slice(&json_bytes)?;
         parsed.validate()?;
+        check_not_expired(&parsed, &now_utc)?;
         Ok((parsed, None))
     } else {
         Err(EngineError::Msg(format!(

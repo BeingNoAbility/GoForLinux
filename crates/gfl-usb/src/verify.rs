@@ -121,25 +121,41 @@ pub(crate) fn is_manifest_verified_cache_file(rel: &str) -> bool {
     lower == "gfl-cache-manifest.json" || lower.ends_with(".sqfs")
 }
 
+/// Default 1 MiB read-ahead window for [`AlignedReadDevice`] (cuts 6.48 GB ISO verification
+/// from ~1.66M 4 KiB syscalls down to ~6,500 1 MiB aligned bursts!).
+const DEFAULT_VERIFY_WINDOW_BYTES: usize = 1024 * 1024;
+
 /// 4096-byte aligned page unit so `AlignedReadDevice::block_buf` satisfies Windows
 /// `FILE_FLAG_NO_BUFFERING` and Linux `O_DIRECT` buffer-alignment requirements.
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
 struct AlignedPage4K([u8; 4096]);
 
-/// Read-only sector-aligned adapter so unaligned `fatfs` reads succeed on raw Windows/macOS/Linux
-/// block devices requiring 512B/4096B aligned reads (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`).
+/// Read-only sector-aligned adapter with a 1 MiB 4K-aligned read-ahead window so unaligned
+/// `fatfs` and sequential SHA-256 reads succeed rapidly on raw Windows/macOS/Linux block devices
+/// requiring 512B/4096B aligned reads (`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`).
 pub(crate) struct AlignedReadDevice<R> {
     inner: R,
     pos: u64,
     total_len: u64,
+    device_len: u64,
     align: usize,
-    cached_block: Option<u64>,
+    window_size: usize,
+    cached_window: Option<u64>,
     block_buf: Vec<AlignedPage4K>,
 }
 
 impl<R: Read + Seek> AlignedReadDevice<R> {
     pub(crate) fn new(inner: R, total_len: u64, align: usize) -> io::Result<Self> {
+        Self::with_device_len(inner, total_len, total_len, align)
+    }
+
+    pub(crate) fn with_device_len(
+        inner: R,
+        total_len: u64,
+        device_len: u64,
+        align: usize,
+    ) -> io::Result<Self> {
         let align = align.max(4096);
         if !align.is_power_of_two() {
             return Err(io::Error::new(
@@ -147,41 +163,57 @@ impl<R: Read + Seek> AlignedReadDevice<R> {
                 format!("sector_align ({align}) must be a power of two"),
             ));
         }
-        let pages = align / 4096;
+        let window_size = DEFAULT_VERIFY_WINDOW_BYTES.max(align);
+        let pages = window_size / 4096;
         Ok(Self {
             inner,
             pos: 0,
             total_len,
+            device_len: device_len.max(total_len),
             align,
-            cached_block: None,
+            window_size,
+            cached_window: None,
             block_buf: vec![AlignedPage4K([0u8; 4096]); pages],
         })
     }
 
     fn buf_as_slice(&self) -> &[u8] {
         // SAFETY: `AlignedPage4K` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]` with no padding.
-        unsafe { std::slice::from_raw_parts(self.block_buf.as_ptr().cast::<u8>(), self.align) }
+        unsafe {
+            std::slice::from_raw_parts(self.block_buf.as_ptr().cast::<u8>(), self.window_size)
+        }
     }
 
-    fn load_block(&mut self, block_idx: u64) -> io::Result<usize> {
-        let off = block_idx * self.align as u64;
+    fn load_window(&mut self, win_idx: u64) -> io::Result<usize> {
+        let off = win_idx * self.window_size as u64;
         if off >= self.total_len {
             return Ok(0);
         }
-        let valid = ((self.total_len - off) as usize).min(self.align);
-        if self.cached_block != Some(block_idx) {
+        let valid = ((self.total_len - off) as usize).min(self.window_size);
+        if self.cached_window != Some(win_idx) {
             self.inner.seek(SeekFrom::Start(off))?;
-            let align = self.align;
-            let read_target = if valid < align && (self.total_len - off) >= align as u64 {
-                align
+            let aligned_want = valid.div_ceil(self.align) * self.align;
+            let avail_on_dev = self.device_len.saturating_sub(off);
+            let read_target = if (aligned_want as u64) <= avail_on_dev {
+                aligned_want.min(self.window_size)
             } else {
-                valid
+                // On 512e raw devices where `device_len` is a multiple of 512 but not 4096, round
+                // up to 512 if it fits within `device_len`, else exact `valid` for regular files.
+                let aligned_512 = valid.div_ceil(512) * 512;
+                if (aligned_512 as u64) <= avail_on_dev {
+                    aligned_512.min(self.window_size)
+                } else {
+                    valid
+                }
             };
             // SAFETY: `AlignedPage4K` is `#[repr(C, align(4096))]` wrapping `[u8; 4096]` with no padding.
             let raw_buf = unsafe {
-                std::slice::from_raw_parts_mut(self.block_buf.as_mut_ptr().cast::<u8>(), align)
+                std::slice::from_raw_parts_mut(
+                    self.block_buf.as_mut_ptr().cast::<u8>(),
+                    self.window_size,
+                )
             };
-            raw_buf.fill(0);
+            raw_buf[..read_target].fill(0);
             let mut got = 0usize;
             while got < valid {
                 let n = self.inner.read(&mut raw_buf[got..read_target])?;
@@ -196,7 +228,7 @@ impl<R: Read + Seek> AlignedReadDevice<R> {
                     "short sector read while verifying device",
                 ));
             }
-            self.cached_block = Some(block_idx);
+            self.cached_window = Some(win_idx);
         }
         Ok(valid)
     }
@@ -206,14 +238,14 @@ impl<R: Read + Seek> Read for AlignedReadDevice<R> {
     fn read(&mut self, mut buf: &mut [u8]) -> io::Result<usize> {
         let mut total = 0usize;
         while !buf.is_empty() && self.pos < self.total_len {
-            let block_idx = self.pos / self.align as u64;
-            let in_block = (self.pos % self.align as u64) as usize;
-            let valid = self.load_block(block_idx)?;
-            if in_block >= valid {
+            let win_idx = self.pos / self.window_size as u64;
+            let in_win = (self.pos % self.window_size as u64) as usize;
+            let valid = self.load_window(win_idx)?;
+            if in_win >= valid {
                 break;
             }
-            let take = buf.len().min(valid - in_block);
-            buf[..take].copy_from_slice(&self.buf_as_slice()[in_block..in_block + take]);
+            let take = buf.len().min(valid - in_win);
+            buf[..take].copy_from_slice(&self.buf_as_slice()[in_win..in_win + take]);
             self.pos += take as u64;
             buf = &mut buf[take..];
             total += take;
@@ -354,6 +386,25 @@ pub fn verify_usb_image_aligned<R: Read + Seek>(
     sector_align: usize,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<UsbVerifyReport, UsbError> {
+    verify_usb_image_aligned_cancellable(dev, total_bytes, sector_align, None, progress)
+}
+
+/// Same as [`verify_usb_image_aligned`] with cooperative cancellation support.
+pub fn verify_usb_image_aligned_cancellable<R: Read + Seek>(
+    dev: &mut R,
+    total_bytes: u64,
+    sector_align: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<UsbVerifyReport, UsbError> {
+    let check_cancel = || -> Result<(), UsbError> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            Err(UsbError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     let usable_bytes = (total_bytes / gpt::LBA) * gpt::LBA;
     let mut aligned = AlignedReadDevice::new(dev, usable_bytes, sector_align)?;
     let parts = gpt::verify_gpt(&mut aligned, usable_bytes)?;
@@ -383,6 +434,7 @@ pub fn verify_usb_image_aligned<R: Read + Seek>(
         let mut checked = 0usize;
         let cache_prefix = format!("{OFFLINE_CACHE_LABEL}/");
         for (rel, expected) in &manifest.verified_files {
+            check_cancel()?;
             if rel.starts_with(&cache_prefix) {
                 continue;
             }
@@ -408,12 +460,20 @@ pub fn verify_usb_image_aligned<R: Read + Seek>(
     }
     aligned.seek(SeekFrom::Start(p2.byte_offset()))?;
     let mut limited = (&mut aligned).take(manifest.iso_size_bytes);
-    let actual_iso_sha = sha256_reader_with_progress(
+    let actual_iso_sha = sha256_reader_with_progress_cancellable(
         &mut limited,
         manifest.iso_size_bytes,
         "Verifying untouched ISO on P2",
+        cancel,
         progress,
-    )?;
+    )
+    .map_err(|e| {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            UsbError::Cancelled
+        } else {
+            UsbError::Io(e)
+        }
+    })?;
     if !actual_iso_sha.eq_ignore_ascii_case(&manifest.iso_sha256) {
         return Err(UsbError::Layout(format!(
             "P2 raw ISO SHA-256 mismatch: expected {}, got {actual_iso_sha}",
@@ -436,10 +496,12 @@ pub fn verify_usb_image_aligned<R: Read + Seek>(
         aligned.read_exact(&mut p3_head)?;
         if &p3_head[3..11] == b"EXFAT   " {
             for (rel, expected) in &manifest.verified_files {
+                check_cancel()?;
                 if let Some(sub) = rel.strip_prefix(&cache_prefix) {
                     let actual = crate::exfat::verify_exfat_root_file_sha256(
                         &mut aligned,
                         p3_part.byte_offset(),
+                        p3_part.byte_len(),
                         sub,
                     )?;
                     if !actual.eq_ignore_ascii_case(expected) {
@@ -459,6 +521,7 @@ pub fn verify_usb_image_aligned<R: Read + Seek>(
                 ))
             })?;
             for (rel, expected) in &manifest.verified_files {
+                check_cancel()?;
                 if let Some(sub) = rel.strip_prefix(&cache_prefix) {
                     let mut f = open_fat_file_ci(&fs, sub)?;
                     let actual = sha256_hex_reader(&mut f)?;
@@ -493,19 +556,114 @@ pub fn verify_raw_iso_device<R: Read + Seek>(
     sector_align: usize,
     progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<String, UsbError> {
-    let mut aligned = AlignedReadDevice::new(dev, iso_size_bytes, sector_align)?;
+    verify_raw_iso_device_cancellable(
+        dev,
+        iso_size_bytes,
+        iso_size_bytes,
+        expected_sha256,
+        sector_align,
+        None,
+        progress,
+    )
+}
+
+/// Same as [`verify_raw_iso_device`] with full `device_bytes` (so odd 2 KiB ISO tails round up
+/// cleanly to `sector_align` on `FILE_FLAG_NO_BUFFERING` / `O_DIRECT` raw block devices) and
+/// cooperative cancellation support.
+pub fn verify_raw_iso_device_cancellable<R: Read + Seek>(
+    dev: &mut R,
+    device_bytes: u64,
+    iso_size_bytes: u64,
+    expected_sha256: &str,
+    sector_align: usize,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<String, UsbError> {
+    let usable_dev_bytes = (device_bytes / gpt::LBA) * gpt::LBA;
+    let mut aligned =
+        AlignedReadDevice::with_device_len(dev, iso_size_bytes, usable_dev_bytes, sector_align)?;
     aligned.seek(SeekFrom::Start(0))?;
     let mut limited = (&mut aligned).take(iso_size_bytes);
-    let actual = sha256_reader_with_progress(
+    let actual = sha256_reader_with_progress_cancellable(
         &mut limited,
         iso_size_bytes,
         "Verifying raw ISO pass-through",
+        cancel,
         progress,
-    )?;
+    )
+    .map_err(|e| {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            UsbError::Cancelled
+        } else {
+            UsbError::Io(e)
+        }
+    })?;
     if !actual.eq_ignore_ascii_case(expected_sha256) {
         return Err(UsbError::Layout(format!(
             "raw ISO pass-through SHA-256 mismatch: expected {expected_sha256}, got {actual}"
         )));
     }
     Ok(actual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Strict4KReadOnlyDisk {
+        data: Vec<u8>,
+        pos: u64,
+    }
+
+    impl Seek for Strict4KReadOnlyDisk {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            let SeekFrom::Start(off) = pos else {
+                panic!("strict 4K device requires SeekFrom::Start");
+            };
+            assert_eq!(off % 4096, 0, "unaligned seek offset {off}");
+            self.pos = off;
+            Ok(off)
+        }
+    }
+
+    impl Read for Strict4KReadOnlyDisk {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert_eq!(self.pos % 4096, 0, "unaligned read cursor {}", self.pos);
+            assert_eq!(buf.len() % 4096, 0, "unaligned read len {}", buf.len());
+            assert_eq!(buf.as_ptr() as usize % 4096, 0, "unaligned read buffer ptr");
+            let start = self.pos as usize;
+            let end = start + buf.len();
+            assert!(end <= self.data.len(), "read past end of strict disk");
+            buf.copy_from_slice(&self.data[start..end]);
+            self.pos = end as u64;
+            Ok(buf.len())
+        }
+    }
+
+    #[test]
+    fn verify_raw_iso_handles_odd_2kib_iso_tail_on_strict_4k_device() {
+        // Odd 2 KiB ISO size (1 MiB + 2048 bytes) on a 2 MiB strict 4K raw block device.
+        let iso_len = 1024 * 1024 + 2048usize;
+        let dev_len = 2 * 1024 * 1024usize;
+        let mut backing = vec![0xAAu8; dev_len];
+        for (i, b) in backing[..iso_len].iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) & 0xFF) as u8;
+        }
+        let expected = hex::encode(Sha256::digest(&backing[..iso_len]));
+        let mut disk = Strict4KReadOnlyDisk {
+            data: backing,
+            pos: 0,
+        };
+        let actual = verify_raw_iso_device_cancellable(
+            &mut disk,
+            dev_len as u64,
+            iso_len as u64,
+            &expected,
+            4096,
+            None,
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
 }

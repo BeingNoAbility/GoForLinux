@@ -197,6 +197,9 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
 
     with tempfile.TemporaryDirectory(prefix="gfl-l0-gen-") as td:
         tmp = Path(td)
+        pass_file = tmp / "secrets-passphrase.txt"
+        pass_file.write_text("TestUnlockPass2026\n", encoding="utf-8")
+
         for distro in cat["distros"]:
             did = distro["id"]
             intent_path = tmp / f"{did}.json"
@@ -204,7 +207,25 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
             gen_dir = tmp / f"gen-{did}"
             vm_iso = tmp / f"seed-{did}.iso"
 
-            r_gen = run_cmd([str(gfl_bin), "generate", "--intent", str(intent_path), "--out", str(gen_dir)])
+            # Fail-closed check: generating an intent with target secrets WITHOUT passphrase MUST fail!
+            r_unsealed = run_cmd([str(gfl_bin), "generate", "--intent", str(intent_path), "--out", str(tmp / f"unsealed-{did}")])
+            rec.check(
+                "G-03",
+                f"{did}:fail-closed-no-passphrase",
+                r_unsealed.returncode != 0,
+                "generate refuses plaintext secret fallback when passphrase is omitted",
+            )
+
+            r_gen = run_cmd([
+                str(gfl_bin),
+                "generate",
+                "--intent",
+                str(intent_path),
+                "--out",
+                str(gen_dir),
+                "--secrets-passphrase-file",
+                str(pass_file),
+            ])
             rec.check("G-01", f"{did}:generate", r_gen.returncode == 0, r_gen.stdout.strip() or r_gen.stderr.strip())
             if r_gen.returncode != 0:
                 continue
@@ -230,6 +251,19 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                 "intent.redacted.json contains zero credentials/password hashes",
             )
 
+            # Verify zero plaintext proxy credential leakage anywhere in gen_dir!
+            leaked_files = [
+                str(p.relative_to(gen_dir))
+                for p in gen_dir.rglob("*")
+                if p.is_file() and b"top-secret-proxy-pw" in p.read_bytes()
+            ]
+            rec.check(
+                "G-03",
+                f"{did}:zero-plaintext-secrets-in-payload",
+                len(leaked_files) == 0,
+                f"leaked_files={leaked_files}",
+            )
+
             manifest_p = gen_dir / "gfl" / "payload" / "manifest.json"
             if manifest_p.is_file():
                 entries = json.loads(manifest_p.read_text(encoding="utf-8"))
@@ -244,15 +278,31 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                         "top-secret-proxy-pw" not in meta_raw and "$6$" not in meta_raw,
                         "plan-meta.json free of secrets",
                     )
-                sec_entry = next((e for e in entries if e["dest"].endswith("plan-secrets.json")), None)
-                if sec_entry:
-                    sec_obj = json.loads((manifest_p.parent / sec_entry["staged"]).read_text(encoding="utf-8"))
-                    rec.check(
-                        "G-03",
-                        f"{did}:plan-secrets-routable-proxy",
-                        sec_obj.get("proxy_http") == "http://alice:top-secret-proxy-pw@10.0.0.2:7890",
-                        "plan-secrets.json carries routable target proxy when apply_to_target=true",
-                    )
+                plaintext_sec = next((e for e in entries if e["dest"].endswith("plan-secrets.json")), None)
+                rec.check(
+                    "G-03",
+                    f"{did}:no-plaintext-plan-secrets",
+                    plaintext_sec is None,
+                    "manifest omits plaintext plan-secrets.json",
+                )
+                age_entry = next((e for e in entries if e["dest"].endswith("secrets.age")), None)
+                age_ok = False
+                if age_entry and age_entry.get("mode") == 0o600:
+                    age_bytes = (manifest_p.parent / age_entry["staged"]).read_bytes()
+                    age_ok = age_bytes.startswith(b"GFLSEC01")
+                rec.check(
+                    "G-03",
+                    f"{did}:sealed-secrets-age",
+                    age_ok,
+                    "manifest stages 0600 GFLSEC01 encrypted secrets.age",
+                )
+                pam_entry = next((e for e in entries if e["dest"] == "/usr/share/pam-configs/goforlinux-unlock"), None)
+                rec.check(
+                    "G-03",
+                    f"{did}:pam-unlock-profile-staged",
+                    pam_entry is not None,
+                    "manifest stages /usr/share/pam-configs/goforlinux-unlock",
+                )
             else:
                 rec.check("U-03", f"{did}:staged-manifest", False, "missing gfl/payload/manifest.json")
 
@@ -263,11 +313,25 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                 "top-secret-proxy-pw" not in ud
                 and "interactive-sections:" in ud
                 and "gfl.mode=wipe" in ud
-                and "stage-payload" in ud,
-                "CIDATA user-data is safe-by-default, gates storage-guard on gfl.mode=wipe, and leaks zero proxy secrets",
+                and "stage-payload" in ud
+                and "/run/gfl-agent-bin" in ud
+                and "/tmp/gfl-agent" not in ud
+                and "pam-auth-update --package --enable goforlinux-unlock" in ud
+                and "pam-auth-update --package --force" not in ud
+                and "/etc/fwupd/fwupd.conf.d" not in ud,
+                "CIDATA user-data is safe-by-default, uses /run/gfl-agent-bin & non-forced pam-auth-update, omits fwupd.conf.d, and leaks zero secrets",
             )
 
-            r_vm = run_cmd([str(gfl_bin), "export-vm", "--intent", str(intent_path), "--out", str(vm_iso)])
+            r_vm = run_cmd([
+                str(gfl_bin),
+                "export-vm",
+                "--intent",
+                str(intent_path),
+                "--out",
+                str(vm_iso),
+                "--secrets-passphrase-file",
+                str(pass_file),
+            ])
             iso_ok = False
             if r_vm.returncode == 0 and vm_iso.is_file() and vm_iso.stat().st_size > 34816:
                 with vm_iso.open("rb") as f:

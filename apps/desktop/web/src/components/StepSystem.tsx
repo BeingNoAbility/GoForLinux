@@ -32,11 +32,14 @@ export function StepSystem() {
   const setUseMirrors = useAppStore((s) => s.setUseMirrors);
   const speedtesting = useAppStore((s) => s.speedtesting);
   const speedtest = useAppStore((s) => s.speedtest);
+  const speedtestError = useAppStore((s) => s.speedtestError);
   const runSpeedtest = useAppStore((s) => s.runSpeedtest);
+  const getAccountErrors = useAppStore((s) => s.getAccountErrors);
 
   const distro =
     catalog.distros.find((d) => d.id === distroId) ?? catalog.distros[0];
   const isRawIso = output.mode === "raw_iso_pass_through";
+  const errors = getAccountErrors();
 
   return (
     <div className="space-y-5">
@@ -222,10 +225,14 @@ export function StepSystem() {
                 <input
                   id="gfl-input-timezone"
                   type="text"
+                  aria-invalid={Boolean(errors["localization.timezone"])}
                   value={localization.timezone}
                   onChange={(e) => setLocalization({ timezone: e.target.value })}
                   className="w-full h-9 px-2.5 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
                 />
+                {errors["localization.timezone"] && (
+                  <p className="text-xs text-danger-fg">{errors["localization.timezone"]}</p>
+                )}
               </div>
 
               <div className="space-y-1">
@@ -265,25 +272,30 @@ export function StepSystem() {
               </div>
             </div>
 
-            <div className="pt-3 mt-3 border-t border-border-subtle flex flex-wrap items-center justify-between gap-2">
-              <Toggle
-                checked={useMirrors}
-                onChange={setUseMirrors}
-                label={t.system.useMirrors}
-              />
-              <Button
-                variant="secondary"
-                size="sm"
-                loading={speedtesting}
-                leftIcon={<Gauge className="w-3.5 h-3.5" aria-hidden="true" />}
-                onClick={() => void runSpeedtest()}
-              >
-                {speedtesting
-                  ? t.system.speedtesting
-                  : speedtest
-                    ? `${t.system.speedtestReady} (${speedtest.iso.results.length})`
-                    : t.system.runSpeedtest}
-              </Button>
+            <div className="pt-3 mt-3 border-t border-border-subtle space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Toggle
+                  checked={useMirrors}
+                  onChange={setUseMirrors}
+                  label={t.system.useMirrors}
+                />
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={speedtesting}
+                  leftIcon={<Gauge className="w-3.5 h-3.5" aria-hidden="true" />}
+                  onClick={() => void runSpeedtest()}
+                >
+                  {speedtesting
+                    ? t.system.speedtesting
+                    : speedtest
+                      ? `${t.system.speedtestReady} (${speedtest.iso.results.length})`
+                      : t.system.runSpeedtest}
+                </Button>
+              </div>
+              {speedtestError && (
+                <p className="text-xs text-danger-fg">{speedtestError}</p>
+              )}
             </div>
           </Disclosure>
         </>

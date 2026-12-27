@@ -4,23 +4,7 @@ on:
   schedule:
     # Weekly Sunday 03:00 UTC (or trigger manually via workflow_dispatch).
     - cron: "0 3 * * 0"
-  workflow_dispatch:
-    inputs:
-      togo_distro:
-        description: "Published Linux To Go distro image to boot-test under KVM + OVMF Secure Boot"
-        required: false
-        type: choice
-        default: "ubuntu-26.04-lts-desktop"
-        options:
-          - ubuntu-26.04-lts-desktop
-          - fedora-kde-45
-          - bazzite-kde
-          - bazzite-nvidia
-      use_self_hosted_kvm:
-        description: "Dispatch heavy real-To-Go boot test onto self-hosted KVM runner (requires runner labels: [self-hosted, linux, x64, kvm])"
-        required: false
-        type: boolean
-        default: false
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -31,7 +15,7 @@ concurrency:
 
 jobs:
   ovmf-secure-boot-uefi:
-    name: Real QEMU + OVMF Microsoft Secure Boot UEFI Verification
+    name: Real QEMU + OVMF Microsoft Secure Boot UEFI Verification (Ubuntu 26.04 LTS)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -53,33 +37,14 @@ jobs:
         run: |
           cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
-      - name: Run QEMU + OVMF Microsoft Secure Boot integration tests (`SingleFat32` & `DualEspIso9660`)
+      - name: Run QEMU + OVMF Microsoft Secure Boot integration test (GPT 3-Partition Raw ISO)
         run: |
           cargo test --locked -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
 
-      - name: Run L0 generated contracts & L1 target container + offline Flatpak E2E suite (Ubuntu 26.04 + Fedora 45)
+      - name: Run L0 generated contracts & L1 Ubuntu 26.04 container E2E suite
         run: |
-          shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+          shellcheck tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
           python3 -m py_compile scripts/*.py
           cargo build --locked -p gfl-cli
           python3 scripts/verify-upstream-contracts.py generated --gfl target/debug/gfl
-          ./tests/e2e-docker/run-agent-tests.sh --offline-flatpak
-
-  heavy-real-togo-kvm:
-    name: Heavy Real Linux To Go `.raw.zst` KVM + Secure Boot E2E (Self-Hosted KVM)
-    if: ${{ inputs.use_self_hosted_kvm == true || github.event.inputs.use_self_hosted_kvm == 'true' }}
-    runs-on: [self-hosted, linux, x64, kvm]
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          targets: x86_64-unknown-linux-musl
-
-      - name: Run real published Linux To Go `.raw.zst` KVM + OVMF Secure Boot boot-to-login E2E
-        env:
-          GFL_TOGO_DISTRO: ${{ inputs.togo_distro || 'ubuntu-26.04-lts-desktop' }}
-        run: |
-          chmod +x scripts/verify-heavy-kvm.sh
-          ./scripts/verify-heavy-kvm.sh --distro "$GFL_TOGO_DISTRO"
+          ./tests/e2e-docker/run-agent-tests.sh

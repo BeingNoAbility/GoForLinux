@@ -59,6 +59,8 @@ enum Commands {
         proc_swaps: PathBuf,
         #[arg(long, default_value = "/dev/disk/by-label")]
         by_label: PathBuf,
+        #[arg(long, default_value = "/dev/disk/by-id")]
+        by_id: PathBuf,
         #[arg(long, default_value = "/var/log/goforlinux-storage-guard.log")]
         log_file: PathBuf,
     },
@@ -139,6 +141,8 @@ enum Commands {
         by_label: PathBuf,
         #[arg(long, default_value = "/run/gfl-vault-stage")]
         mount_dir: PathBuf,
+        #[arg(long)]
+        meta_path: Option<PathBuf>,
     },
     /// Self-destructing PAM `pam_exec expose_authtok` handler decrypting `secrets.age` on first GDM login.
     PamUnlock {
@@ -209,6 +213,7 @@ fn main() -> ExitCode {
             proc_mounts,
             proc_swaps,
             by_label,
+            by_id,
             log_file,
         } => {
             let cfg = StorageGuardConfig {
@@ -217,6 +222,7 @@ fn main() -> ExitCode {
                 proc_mounts,
                 proc_swaps,
                 by_label_dir: by_label,
+                by_id_dir: by_id,
                 log_file,
                 expected_serial,
             };
@@ -288,7 +294,14 @@ fn main() -> ExitCode {
             target,
             by_label,
             mount_dir,
-        } => installer::run_stage_vault(from_dir.as_deref(), &target, &by_label, &mount_dir),
+            meta_path,
+        } => installer::run_stage_vault(
+            from_dir.as_deref(),
+            &target,
+            &by_label,
+            &mount_dir,
+            meta_path.as_deref(),
+        ),
         Commands::PamUnlock {
             root_prefix,
             plan_dir,

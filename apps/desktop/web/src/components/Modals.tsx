@@ -104,18 +104,27 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
   const deleteCachedIso = useAppStore((s) => s.deleteCachedIso);
   const clearOfflineCache = useAppStore((s) => s.clearOfflineCache);
   const refreshCaches = useAppStore((s) => s.refreshCaches);
+  const buildPreviewIntent = useAppStore((s) => s.buildPreviewIntent);
 
   const titleId = useId();
   const [diskId, setDiskId] = useState("");
   const [label, setLabel] = useState("USB_DRIVE");
+  const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
+  const [cacheErr, setCacheErr] = useState<string | null>(null);
   const [diagMsg, setDiagMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    if (open) {
-      void refreshCaches();
-      if (!diskId && usbDisks[0]) setDiskId(usbDisks[0].disk_id);
+    if (!open) {
+      setConfirmRestoreOpen(false);
+      return;
     }
-  }, [open, diskId, usbDisks, refreshCaches]);
+    void refreshCaches();
+    setDiskId((cur) =>
+      usbDisks.some((d) => d.disk_id === cur) ? cur : (usbDisks[0]?.disk_id ?? ""),
+    );
+  }, [open, usbDisks, refreshCaches]);
+
+  const selectedRestoreDisk = usbDisks.find((d) => d.disk_id === diskId) ?? null;
 
   return (
     <Modal open={open} onClose={onClose} labelledBy={titleId} srTitle={t.modals.toolsTitle} maxWidthClass="max-w-lg">
@@ -137,12 +146,15 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
             <select
               aria-label={t.flash.usbTargetTitle}
               value={diskId}
-              onChange={(e) => setDiskId(e.target.value)}
+              onChange={(e) => {
+                setDiskId(e.target.value);
+                setConfirmRestoreOpen(false);
+              }}
               className="h-9 px-2.5 rounded-lg bg-surface-2 border border-border-control text-xs"
             >
               {usbDisks.map((d) => (
                 <option key={d.disk_id} value={d.disk_id}>
-                  {d.model} ({(d.size_bytes / (1024 ** 3)).toFixed(0)} GiB)
+                  {formatDiskLine(d)}
                 </option>
               ))}
             </select>
@@ -154,19 +166,48 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
               className="h-9 px-2.5 rounded-lg bg-surface-2 border border-border-control text-xs font-mono"
             />
           </div>
-          <Button
-            variant="danger"
-            size="sm"
-            loading={restoringUsb}
-            disabled={!diskId}
-            onClick={() => void restoreUsb(diskId, label)}
-          >
-            {t.modals.restoreBtn}
-          </Button>
+          {confirmRestoreOpen && selectedRestoreDisk ? (
+            <div className="p-3 rounded-lg bg-danger-soft border border-danger-border space-y-2">
+              <div className="text-xs font-semibold text-danger-fg flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                {t.modals.restoreConfirmTitle}
+              </div>
+              <p className="text-xs text-fg-secondary">{t.modals.restoreConfirmWarning}</p>
+              <div className="p-2 rounded bg-surface-1 border border-danger-border text-xs font-mono text-fg-primary">
+                {formatDiskLine(selectedRestoreDisk)}
+              </div>
+              <div className="flex justify-end gap-2">
+                <Button variant="secondary" size="sm" onClick={() => setConfirmRestoreOpen(false)}>
+                  {t.modals.cancel}
+                </Button>
+                <Button
+                  variant="danger"
+                  size="sm"
+                  loading={restoringUsb}
+                  onClick={() => {
+                    setConfirmRestoreOpen(false);
+                    void restoreUsb(diskId, label);
+                  }}
+                >
+                  {t.modals.restoreConfirmBtn}
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button
+              variant="danger"
+              size="sm"
+              loading={restoringUsb}
+              disabled={!selectedRestoreDisk}
+              onClick={() => setConfirmRestoreOpen(true)}
+            >
+              {t.modals.restoreBtn}
+            </Button>
+          )}
           {restoreError && <p className="text-xs text-danger-fg">{restoreError}</p>}
           {restoreResult && (
             <p className="text-xs text-success-fg">
-              Restored {restoreResult.disk_id} ({restoreResult.filesystem})
+              {restoreResult.disk_id} · {restoreResult.filesystem} ({restoreResult.volume_label})
             </p>
           )}
         </section>
@@ -186,9 +227,16 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
                 variant="ghost"
                 size="sm"
                 leftIcon={<Trash2 className="w-3.5 h-3.5" aria-hidden="true" />}
-                onClick={() => void deleteCachedIso(entry.filename)}
+                onClick={async () => {
+                  setCacheErr(null);
+                  try {
+                    await deleteCachedIso(entry.filename);
+                  } catch (e) {
+                    setCacheErr(e instanceof Error ? e.message : String(e));
+                  }
+                }}
               >
-                Delete
+                {t.modals.deleteBtn}
               </Button>
             </div>
           ))}
@@ -199,10 +247,22 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
                 {((offlineCache?.total_bytes ?? 0) / (1024 ** 2)).toFixed(1)} MiB
               </strong>
             </span>
-            <Button variant="secondary" size="sm" onClick={() => void clearOfflineCache()}>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={async () => {
+                setCacheErr(null);
+                try {
+                  await clearOfflineCache();
+                } catch (e) {
+                  setCacheErr(e instanceof Error ? e.message : String(e));
+                }
+              }}
+            >
               {t.modals.clearCache}
             </Button>
           </div>
+          {cacheErr && <p className="text-xs text-danger-fg">{cacheErr}</p>}
         </section>
 
         {/* Redacted Diagnostics */}
@@ -215,10 +275,15 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
             variant="secondary"
             size="sm"
             onClick={async () => {
-              const dest = await gflApi.pickSavePath("goforlinux-diagnostics.json", "json");
-              if (!dest) return;
-              const res = await gflApi.exportDiagnosticBundle(dest, {});
-              setDiagMsg(`Saved ${res.bytes_written} B`);
+              setDiagMsg(null);
+              try {
+                const dest = await gflApi.pickSavePath("goforlinux-diagnostics.json", "json");
+                if (!dest) return;
+                const res = await gflApi.exportDiagnosticBundle(dest, buildPreviewIntent());
+                setDiagMsg(`${t.modals.diagSaved} (${res.bytes_written} B)`);
+              } catch (e) {
+                setDiagMsg(e instanceof Error ? e.message : String(e));
+              }
             }}
           >
             {t.modals.exportDiag}
@@ -255,10 +320,15 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
           size="sm"
           leftIcon={copied ? <Check className="w-3.5 h-3.5" aria-hidden="true" /> : <Copy className="w-3.5 h-3.5" aria-hidden="true" />}
           onClick={async () => {
-            const exp = await gflApi.exportRecipe(buildPreviewIntent());
-            await navigator.clipboard?.writeText(exp.share_code);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1800);
+            setStatus(null);
+            try {
+              const exp = await gflApi.exportRecipe(buildPreviewIntent());
+              await navigator.clipboard?.writeText(exp.share_code);
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1800);
+            } catch (e) {
+              setStatus(e instanceof Error ? e.message : String(e));
+            }
           }}
         >
           {copied ? t.flash.webCopied : t.modals.recipeExport}

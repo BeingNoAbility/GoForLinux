@@ -12,15 +12,25 @@ pub mod nm;
 pub mod receipt;
 pub mod ubuntu;
 
+use std::collections::BTreeMap;
+
 use gfl_schema::{
     CatalogLookupError, DistroSpec, GeneratedPayload, RemoteCatalog, UserIntent, ValidationError,
 };
 use thiserror::Error;
 
 pub use context::{
-    FWUPD_NO_CAPSULE_PATH, GFL_AGENT_BIN, GFL_AGENT_EMBEDDED, GFL_AGENT_PATH, InstalledFile,
+    FWUPD_CONF_PATH, GFL_AGENT_BIN, GFL_AGENT_EMBEDDED, GFL_AGENT_PATH, InstalledFile,
     PAM_UNLOCK_CONFIG_PATH, ProvisionContext, SECRETS_AGE_PATH,
 };
+
+/// Extra options passed when rendering a [`GeneratedPayload`] (passphrase for `secrets.age`
+/// sealing and pinned `.sqfs` SHA-256 digests for `P3 (GFL_VAULT)` fail-closed verification).
+#[derive(Debug, Default, Clone)]
+pub struct PayloadGenOptions<'a> {
+    pub secrets_passphrase: Option<&'a str>,
+    pub vault_sha256: BTreeMap<String, String>,
+}
 
 /// Fail closed before generating real install media if `gfl-adapter` was built in debug mode
 /// without a prebuilt static musl `gfl-agent` binary (`GFL_AGENT_EMBEDDED=0`).
@@ -61,7 +71,25 @@ pub trait DistroAdapter: Send + Sync {
         intent: &UserIntent,
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
-        _secrets_passphrase: Option<&str>,
+        secrets_passphrase: Option<&str>,
+    ) -> Result<GeneratedPayload, AdapterError> {
+        self.generate_with_options(
+            intent,
+            distro,
+            catalog,
+            &PayloadGenOptions {
+                secrets_passphrase,
+                vault_sha256: BTreeMap::new(),
+            },
+        )
+    }
+
+    fn generate_with_options(
+        &self,
+        intent: &UserIntent,
+        distro: &DistroSpec,
+        catalog: &RemoteCatalog,
+        _opts: &PayloadGenOptions<'_>,
     ) -> Result<GeneratedPayload, AdapterError> {
         self.generate(intent, distro, catalog)
     }
@@ -94,13 +122,24 @@ pub fn generate_payload_with_passphrase(
     catalog: &RemoteCatalog,
     secrets_passphrase: Option<&str>,
 ) -> Result<GeneratedPayload, AdapterError> {
+    generate_payload_with_options(
+        intent,
+        catalog,
+        &PayloadGenOptions {
+            secrets_passphrase,
+            vault_sha256: BTreeMap::new(),
+        },
+    )
+}
+
+/// Full payload generator pinning `vault_sha256` into `plan-meta.json` and sealing `secrets.age`.
+pub fn generate_payload_with_options(
+    intent: &UserIntent,
+    catalog: &RemoteCatalog,
+    opts: &PayloadGenOptions<'_>,
+) -> Result<GeneratedPayload, AdapterError> {
     require_embedded_gfl_agent()?;
     intent.validate().map_err(AdapterError::Invalid)?;
     let distro = catalog.distro(&intent.target.distro_id)?;
-    adapter_for(&distro.adapter)?.generate_with_passphrase(
-        intent,
-        distro,
-        catalog,
-        secrets_passphrase,
-    )
+    adapter_for(&distro.adapter)?.generate_with_options(intent, distro, catalog, opts)
 }

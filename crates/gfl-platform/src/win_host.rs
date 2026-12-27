@@ -897,6 +897,7 @@ impl HostInfoService for WindowsHostInfoService {
             esp_free_bytes,
             total_ram_bytes,
             is_apple_silicon_mac: false,
+            vault_bytes: 0,
         });
 
         HostPreflightReport {

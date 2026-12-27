@@ -5,7 +5,10 @@
 //! - [`TargetPlanSecrets`]: root-only credentials (sealed into `secrets.age` on `P1` and
 //!   unlocked once on first GDM login via self-destructing `pam_exec`, never left plaintext on USB).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::catalog::DistroFamily;
 use crate::intent::{ContainerRuntime, ImePreset, RegionProfile, WifiConfig};
@@ -83,6 +86,10 @@ pub struct TargetPlanMeta {
     pub online_guided: Vec<OnlineGuidedAppPlan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_disk_serial: Option<String>,
+    /// Pinned SHA-256 hex digests for `P3 (GFL_VAULT)` SquashFS vaults (`apt-local.sqfs`,
+    /// `flatpak-repo.sqfs`) verified fail-closed by `gfl-agent stage-vault` and `apply`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vault_sha256: BTreeMap<String, String>,
 }
 
 /// Root-only secret payload sealed inside `secrets.age` (decrypted in `mlock` memory on first
@@ -97,6 +104,23 @@ pub struct TargetPlanSecrets {
     pub proxy_https: Option<String>,
     #[serde(default)]
     pub no_proxy: String,
+}
+
+impl Drop for TargetPlanSecrets {
+    fn drop(&mut self) {
+        if let Some(w) = self.wifi.as_mut()
+            && let Some(psk) = w.psk.as_mut()
+        {
+            psk.zeroize();
+        }
+        if let Some(u) = self.proxy_http.as_mut() {
+            u.zeroize();
+        }
+        if let Some(u) = self.proxy_https.as_mut() {
+            u.zeroize();
+        }
+        self.no_proxy.zeroize();
+    }
 }
 
 impl TargetPlanSecrets {

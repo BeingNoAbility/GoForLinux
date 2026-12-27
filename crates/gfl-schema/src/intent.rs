@@ -1,6 +1,7 @@
 //! User configuration intent and local-only secrets collected by the Desktop UI or CLI.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// Complete local configuration envelope. Shareable recipes use [`crate::GflRecipe`],
 /// which structurally excludes identity, Wi-Fi, proxy, output target, and safety mode.
@@ -36,26 +37,20 @@ pub struct LocalSecrets {
 impl Drop for LocalSecrets {
     fn drop(&mut self) {
         if let Some(p) = self.login_passphrase.as_mut() {
-            // Best-effort volatile zeroing of heap buffer bytes before drop.
-            unsafe {
-                let bytes = p.as_bytes_mut();
-                for b in bytes.iter_mut() {
-                    std::ptr::write_volatile(b, 0);
-                }
-            }
-            p.clear();
+            p.zeroize();
         }
         if let Some(w) = self.wifi.as_mut()
             && let Some(psk) = w.psk.as_mut()
         {
-            unsafe {
-                let bytes = psk.as_bytes_mut();
-                for b in bytes.iter_mut() {
-                    std::ptr::write_volatile(b, 0);
-                }
-            }
-            psk.clear();
+            psk.zeroize();
         }
+        if let Some(u) = self.proxy.http_url.as_mut() {
+            u.zeroize();
+        }
+        if let Some(u) = self.proxy.https_url.as_mut() {
+            u.zeroize();
+        }
+        self.proxy.no_proxy.zeroize();
     }
 }
 

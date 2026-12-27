@@ -1542,8 +1542,10 @@ dependencies = [
  "gfl-platform",
  "gfl-schema",
  "gfl-usb",
+ "libc",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "windows-sys 0.61.2",
 ]
@@ -1623,6 +1625,7 @@ dependencies = [
 name = "gfl-usb"
 version = "1.0.0-rc.6"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "fatfs",
  "gfl-adapter",

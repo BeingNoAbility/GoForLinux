@@ -24,6 +24,8 @@ pub use dualboot_ops::{
     FastStartupResult, UefiBootOrderReport, fix_uefi_boot_order, set_fast_startup,
 };
 
+#[cfg(all(not(windows), any(not(target_os = "macos"), test)))]
+pub(crate) mod linux_sysfs;
 #[cfg(not(windows))]
 mod non_windows;
 #[cfg(windows)]
@@ -237,12 +239,7 @@ impl RawUsbDevice {
     /// Flush dirty OS buffers AND drop kernel block-device read cache (`BLKFLSBUF` on Linux,
     /// `FlushFileBuffers` / `sync_all` on Windows/macOS) before post-flash read-back verification.
     pub fn flush_os_cache(&mut self) -> Result<(), PlatformError> {
-        self.file.flush()?;
-        let _ = self.file.sync_all();
-        #[cfg(target_os = "linux")]
-        if self.is_physical_disk {
-            linux_disks::flush_linux_block_cache(&self.file);
-        }
+        flush_raw_file_cache(&mut self.file, self.is_physical_disk)?;
         Ok(())
     }
 
@@ -289,6 +286,23 @@ impl RawUsbDevice {
         drop(self.locked_volumes);
         Ok(())
     }
+}
+
+/// Flush dirty write buffers and invalidate the OS kernel block read cache (`BLKFLSBUF` on Linux)
+/// on an already-opened raw block device handle.
+pub fn flush_raw_file_cache(
+    file: &mut std::fs::File,
+    is_physical_disk: bool,
+) -> std::io::Result<()> {
+    file.flush()?;
+    let _ = file.sync_all();
+    #[cfg(target_os = "linux")]
+    if is_physical_disk {
+        linux_disks::flush_linux_block_cache(file);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = is_physical_disk;
+    Ok(())
 }
 
 /// Host settings detected on the current machine to pre-fill the wizard.

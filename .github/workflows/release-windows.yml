@@ -214,8 +214,17 @@ jobs:
         working-directory: apps/desktop
         run: node scripts/ensure-icons.mjs
 
-      - name: Build standalone headless CLI (`gfl.exe`)
-        run: cargo build --locked --release -p gfl-cli
+      - name: Build standalone headless CLI (`gfl.exe`) & elevated helper (`gfl-helper.exe`)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked --release -p gfl-cli
+          if ("${{ vars.GFL_SIGNING_ENABLED }}" -eq "true") {
+            cargo build --locked --release -p gfl-helper --features require-authenticode
+          } else {
+            cargo build --locked --release -p gfl-helper
+          }
 
       - name: Authenticate Azure OIDC for Trusted Signing
         if: ${{ vars.GFL_SIGNING_ENABLED == 'true' && vars.AZURE_CLIENT_ID != '' }}
@@ -291,6 +300,8 @@ jobs:
 
           & pwsh -NoProfile -File $helper -FilePath "target/release/gfl.exe"
           if ($LASTEXITCODE -ne 0) { throw "CLI signing helper exited with code $LASTEXITCODE" }
+          & pwsh -NoProfile -File $helper -FilePath "target/release/gfl-helper.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Helper signing helper exited with code $LASTEXITCODE" }
 
           $tauriSignOverride = @{
             bundle = @{
@@ -319,6 +330,20 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $ver = "$env:GFL_VERSION"
+          $baseConf = @{
+            bundle = @{
+              resources = @{
+                "../../../target/release/gfl-helper.exe" = "gfl-helper.exe"
+              }
+            }
+          }
+          if ($env:GFL_SIGN_OVERRIDE_PATH -and (Test-Path $env:GFL_SIGN_OVERRIDE_PATH)) {
+            $signObj = Get-Content $env:GFL_SIGN_OVERRIDE_PATH -Raw | ConvertFrom-Json -AsHashtable
+            $baseConf["bundle"]["windows"] = $signObj["bundle"]["windows"]
+          }
+          $baseConfPath = Join-Path $env:RUNNER_TEMP "tauri.win.conf.json"
+          Set-Content -Path $baseConfPath -Value ($baseConf | ConvertTo-Json -Depth 6 -Compress) -Encoding UTF8
+
           # WiX MSI ProductVersion rejects non-numeric SemVer pre-release tags like `-rc.1`
           # ("optional pre-release identifier must be numeric-only and <= 65535").
           # Build NSIS with the exact SemVer string, then build MSI with a numeric pre-release
@@ -326,11 +351,7 @@ jobs:
           if ($ver -match '^(\d+\.\d+\.\d+)-([A-Za-z]+)\.?(\d+)$') {
             $msiVer = "$($Matches[1])-$($Matches[3])"
             Write-Host "Pre-release SemVer '$ver' detected -> building NSIS with '$ver' and MSI with WiX-compliant '$msiVer'"
-            if ($env:GFL_SIGN_OVERRIDE_PATH) {
-              npx --no-install tauri build --bundles nsis --config "$env:GFL_SIGN_OVERRIDE_PATH" -- --locked
-            } else {
-              npx --no-install tauri build --bundles nsis -- --locked
-            }
+            npx --no-install tauri build --bundles nsis --config "$baseConfPath" -- --locked
             if ($LASTEXITCODE -ne 0) {
               throw "tauri NSIS build failed with exit code $LASTEXITCODE"
             }
@@ -341,24 +362,15 @@ jobs:
             Copy-Item -Path "src-tauri/target/release/goforlinux-desktop.exe" `
               -Destination "..\..\dist-release\GoForLinux-portable-x64.exe" -Force
 
-            $msiConf = @{ version = $msiVer }
-            if ($env:GFL_SIGN_OVERRIDE_PATH -and (Test-Path $env:GFL_SIGN_OVERRIDE_PATH)) {
-              $signObj = Get-Content $env:GFL_SIGN_OVERRIDE_PATH -Raw | ConvertFrom-Json -AsHashtable
-              $signObj["version"] = $msiVer
-              $msiConf = $signObj
-            }
+            $baseConf["version"] = $msiVer
             $msiConfPath = Join-Path $env:RUNNER_TEMP "tauri.msi.version.conf.json"
-            Set-Content -Path $msiConfPath -Value ($msiConf | ConvertTo-Json -Depth 6 -Compress) -Encoding UTF8
+            Set-Content -Path $msiConfPath -Value ($baseConf | ConvertTo-Json -Depth 6 -Compress) -Encoding UTF8
             npx --no-install tauri build --bundles msi --config "$msiConfPath" -- --locked
             if ($LASTEXITCODE -ne 0) {
               throw "tauri MSI build failed with exit code $LASTEXITCODE"
             }
           } else {
-            if ($env:GFL_SIGN_OVERRIDE_PATH) {
-              npx --no-install tauri build --bundles nsis,msi --config "$env:GFL_SIGN_OVERRIDE_PATH" -- --locked
-            } else {
-              npx --no-install tauri build --bundles nsis,msi -- --locked
-            }
+            npx --no-install tauri build --bundles nsis,msi --config "$baseConfPath" -- --locked
             if ($LASTEXITCODE -ne 0) {
               throw "tauri build failed with exit code $LASTEXITCODE"
             }
@@ -371,6 +383,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $peTargets = @(
             "target/release/gfl.exe",
+            "target/release/gfl-helper.exe",
             "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe"
           )
           if (Test-Path "dist-release/GoForLinux-portable-x64.exe") {
@@ -406,6 +419,8 @@ jobs:
           }
           Copy-Item -Path "target/release/gfl.exe" `
             -Destination "dist-release/gfl.exe" -Force
+          Copy-Item -Path "target/release/gfl-helper.exe" `
+            -Destination "dist-release/gfl-helper.exe" -Force
 
           Get-ChildItem "dist-release" | Format-Table Name, Length -AutoSize
 
@@ -474,12 +489,34 @@ jobs:
         working-directory: apps/desktop
         run: node scripts/ensure-icons.mjs
 
-      - name: Build standalone headless CLI (`gfl-linux-x86_64`)
-        run: cargo build --locked --release -p gfl-cli
+      - name: Build standalone headless CLI (`gfl`) & Polkit helper (`gfl-helper`)
+        run: cargo build --locked --release -p gfl-cli -p gfl-helper
 
-      - name: Build Tauri v2 Linux .deb & .rpm packages
+      - name: Build Tauri v2 Linux .deb & .rpm packages (with `/usr/libexec/gfl-helper` & Polkit policy)
         working-directory: apps/desktop
-        run: npx --no-install tauri build --bundles deb,rpm -- --locked
+        run: |
+          LINUX_CONF="${RUNNER_TEMP}/tauri.linux.conf.json"
+          cat > "$LINUX_CONF" <<'EOF'
+          {
+            "bundle": {
+              "linux": {
+                "deb": {
+                  "files": {
+                    "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy": "../../../packaging/linux/io.github.beingnoability.goforlinux.policy",
+                    "/usr/libexec/gfl-helper": "../../../target/release/gfl-helper"
+                  }
+                },
+                "rpm": {
+                  "files": {
+                    "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy": "../../../packaging/linux/io.github.beingnoability.goforlinux.policy",
+                    "/usr/libexec/gfl-helper": "../../../target/release/gfl-helper"
+                  }
+                }
+              }
+            }
+          }
+          EOF
+          npx --no-install tauri build --bundles deb,rpm --config "$LINUX_CONF" -- --locked
 
       - name: Stage Linux release assets & stable aliases
         env:
@@ -522,6 +559,8 @@ jobs:
             "dist-release/GoForLinux-portable-linux-x86_64"
           install -m 0755 "target/release/gfl" \
             "dist-release/gfl-linux-x86_64"
+          install -m 0755 "target/release/gfl-helper" \
+            "dist-release/gfl-helper-linux-x86_64"
 
           ls -lh dist-release
 
@@ -583,12 +622,17 @@ jobs:
         working-directory: apps/desktop
         run: node scripts/ensure-icons.mjs
 
-      - name: Build standalone headless CLI (`gfl-macos-arm64`)
-        run: cargo build --locked --release -p gfl-cli
+      - name: Build standalone headless CLI (`gfl-macos-arm64`) & helper (`gfl-helper-macos-arm64`)
+        run: cargo build --locked --release -p gfl-cli -p gfl-helper
 
       - name: Build Tauri v2 macOS .app bundle
         working-directory: apps/desktop
         run: npx --no-install tauri build --bundles app -- --locked
+
+      - name: Stage `gfl-helper` into `GoForLinux.app/Contents/MacOS/`
+        run: |
+          install -m 0755 "target/release/gfl-helper" \
+            "apps/desktop/src-tauri/target/release/bundle/macos/GoForLinux.app/Contents/MacOS/gfl-helper"
 
       - name: Sign & optionally notarize .app bundle BEFORE packaging .dmg & .app.tar.gz release assets
         env:
@@ -662,10 +706,12 @@ jobs:
             SIGN_KEYCHAIN_ARGS=(--keychain "$KEYCHAIN_PATH")
 
             codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "target/release/gfl"
+            codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "target/release/gfl-helper"
             codesign --force --deep --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
           else
             codesign --force --deep --sign - "$APP_BUNDLE"
             codesign --force --sign - "target/release/gfl"
+            codesign --force --sign - "target/release/gfl-helper"
           fi
           codesign --verify --deep --strict "$APP_BUNDLE"
 
@@ -710,6 +756,7 @@ jobs:
             "dist-release/GoForLinux-macos-arm64.dmg"
 
           install -m 0755 "target/release/gfl" "dist-release/gfl-macos-arm64"
+          install -m 0755 "target/release/gfl-helper" "dist-release/gfl-helper-macos-arm64"
           ls -lh dist-release
 
       - name: Upload macOS arm64 release bundle
@@ -757,20 +804,25 @@ jobs:
           chmod +x \
             release-assets/GoForLinux-portable-linux-x86_64 \
             release-assets/gfl-linux-x86_64 \
-            release-assets/gfl-macos-arm64
+            release-assets/gfl-helper-linux-x86_64 \
+            release-assets/gfl-macos-arm64 \
+            release-assets/gfl-helper-macos-arm64
 
           REQUIRED_FILES=(
             "GoForLinux-setup-x64.exe"
             "GoForLinux-portable-x64.exe"
             "GoForLinux-x64.msi"
             "gfl.exe"
+            "gfl-helper.exe"
             "GoForLinux-linux-amd64.deb"
             "GoForLinux-linux-x86_64.rpm"
             "GoForLinux-portable-linux-x86_64"
             "gfl-linux-x86_64"
+            "gfl-helper-linux-x86_64"
             "GoForLinux-macos-arm64.dmg"
             "GoForLinux-macos-arm64.app.tar.gz"
             "gfl-macos-arm64"
+            "gfl-helper-macos-arm64"
           )
           for req in "${REQUIRED_FILES[@]}"; do
             if [[ ! -s "release-assets/${req}" ]]; then
@@ -822,20 +874,20 @@ jobs:
           ## Which File Should I Download? / 下载文件选哪一个？
 
           ### Windows 10 / 11 (x64)
-          - **`GoForLinux-setup-x64.exe` / `GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数 Windows 用户)** — Graphical Windows 10/11 desktop wizard + registers `goforlinux://` 1-click recipe links from the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/). / 图形化桌面装机向导，支持从在线配方工坊一键唤醒导入装机配方。
-          - **`GoForLinux-portable-x64.exe` (Portable GUI / 免安装单文件版)** — Zero-install graphical desktop wizard (paste `#r=` recipe links directly after launch). / 双击即用的免安装图形客户端，支持剪贴板一键粘贴 `#r=` 配方。
-          - **`GoForLinux-x64.msi` / `GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package.
+          - **`GoForLinux-setup-x64.exe` / `GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数 Windows 用户)** — Graphical Windows 10/11 desktop wizard (Ubuntu 26.04 LTS Clean Flatpak Edition + GPT 3-Partition Raw ISO + Dual-Boot Doctor + Raw ISO Pass-Through) with bundled `gfl-helper.exe` and `goforlinux://` recipe links from the [Online Recipe Studio](https://beingnoability.github.io/GoForLinux/).
+          - **`GoForLinux-portable-x64.exe` + `gfl-helper.exe` (Portable GUI / 免安装便携版)** — Zero-install graphical desktop wizard (keep `gfl-helper.exe` beside the portable `.exe` for isolated privileged flashing).
+          - **`GoForLinux-x64.msi` / `GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package (bundles `gfl-helper.exe`).
           - **`gfl.exe` (Headless CLI Only / 仅限终端命令行)** — Command-line automation tool for PowerShell / lab deployment.
 
           ### macOS Apple Silicon (M1 / M2 / M3 / M4 `arm64`)
-          - **`GoForLinux-macos-arm64.dmg` / `GoForLinux_*_aarch64.dmg` (Recommended / 推荐 Mac 用户)** — Graphical macOS desktop wizard for flashing pre-configured **x86_64 UEFI Linux USB installers** & **Linux To Go** drives for Intel/AMD PCs. / 适用于 Apple Silicon Mac 的图形化制盘向导，刷入的 U 盘可直接原生引导任意 Intel/AMD (x86_64) 电脑。
+          - **`GoForLinux-macos-arm64.dmg` / `GoForLinux_*_aarch64.dmg` (Recommended / 推荐 Mac 用户)** — Graphical macOS desktop wizard for flashing pre-configured **x86_64 UEFI Ubuntu 26.04 LTS USB installers** and verified Raw ISOs for Intel/AMD PCs (bundles `gfl-helper` inside `GoForLinux.app`).
           - **`GoForLinux_*_aarch64.app.tar.gz`** — Portable `.app` bundle archive.
-          - **`gfl-macos-arm64`** — Standalone macOS `arm64` headless CLI binary.
+          - **`gfl-macos-arm64` & `gfl-helper-macos-arm64`** — Standalone macOS `arm64` headless CLI and helper binaries.
 
           ### Linux (`x86_64` / `amd64`)
-          - **`GoForLinux-linux-amd64.deb` / `GoForLinux_*_amd64.deb` (Ubuntu / Debian / Linux Mint)** — Install via `sudo apt install ./GoForLinux-linux-amd64.deb` (uses Polkit `UDisks2` authorization for unprivileged USB flashing).
+          - **`GoForLinux-linux-amd64.deb` / `GoForLinux_*_amd64.deb` (Ubuntu / Debian / Linux Mint)** — Install via `sudo apt install ./GoForLinux-linux-amd64.deb` (installs `/usr/libexec/gfl-helper` + Polkit policy for isolated privilege separation).
           - **`GoForLinux-linux-x86_64.rpm` / `GoForLinux-*.x86_64.rpm` (Fedora / RHEL / openSUSE)** — Install via `sudo dnf install ./GoForLinux-linux-x86_64.rpm`.
-          - **`GoForLinux-portable-linux-x86_64` & `gfl-linux-x86_64`** — Standalone desktop GUI and headless CLI binaries.
+          - **`GoForLinux-portable-linux-x86_64`, `gfl-linux-x86_64`, & `gfl-helper-linux-x86_64`** — Standalone desktop GUI, CLI, and privileged helper binaries.
 
           ---
 

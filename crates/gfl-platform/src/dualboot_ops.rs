@@ -1,7 +1,7 @@
 //! Scoped non-destructive dual-boot remediation primitives consumed by `gfl-helper`:
 //! - `set_fast_startup(enabled: bool)`: toggles Windows `HiberbootEnabled` cleanly via Win32 Registry.
 //! - `fix_uefi_boot_order(prefer_ubuntu: bool)`: inspects & repairs UEFI NVRAM `{fwbootmgr}` boot
-//!   order (`System32\bcdedit.exe` on Windows, `efibootmgr` on Linux).
+//!   order (`System32\bcdedit.exe` on Windows with OEM codepage decoding, `efibootmgr` on Linux).
 
 use serde::{Deserialize, Serialize};
 
@@ -22,34 +22,108 @@ pub struct FastStartupResult {
     pub summary: String,
 }
 
-/// Parse `bcdedit /enum firmware` output to extract `(ubuntu_guid, windows_guid)`.
+/// Strict validation of a Windows BCD firmware identifier passed to `bcdedit /set {fwbootmgr}`.
+/// Accepts ONLY `{bootmgr}` or a canonical braced GUID `{8-4-4-4-12}` with ASCII hex digits.
+pub fn is_valid_bcd_guid(s: &str) -> bool {
+    if s.eq_ignore_ascii_case("{bootmgr}") {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() != 38 || bytes[0] != b'{' || bytes[37] != b'}' {
+        return false;
+    }
+    for (idx, &b) in bytes[1..37].iter().enumerate() {
+        let is_dash = matches!(idx, 8 | 13 | 18 | 23);
+        if is_dash {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_braced_token(line: &str) -> Option<String> {
+    let start = line.find('{')?;
+    let rest = &line[start..];
+    let end = rest.find('}')?;
+    Some(rest[..=end].to_string())
+}
+
+/// Decode `bcdedit.exe` console output bytes using the Windows active OEM codepage (`CP_OEMCP`,
+/// e.g. GBK 936 on zh-CN, Shift-JIS 932 on ja-JP, CP949 on ko-KR, CP437/850 on Western Windows),
+/// falling back cleanly to UTF-8 if valid UTF-8 or if Win32 conversion returns 0.
+#[cfg(windows)]
+fn decode_windows_oem_bytes(bytes: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
+
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8.to_string();
+    }
+    let len = i32::try_from(bytes.len()).unwrap_or(i32::MAX);
+    let needed =
+        unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0) };
+    if needed > 0 {
+        let mut wide = vec![0u16; needed as usize];
+        let written = unsafe {
+            MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed)
+        };
+        if written > 0 {
+            return String::from_utf16_lossy(&wide[..written as usize]);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Language-independent parser for `bcdedit /enum firmware` output (works on English, Chinese,
+/// Japanese, German, French, Russian, etc. Windows locales without matching localized field labels).
+///
+/// Extracts `(ubuntu_guid, windows_guid)` by inspecting entry blocks separated by blank/dashed
+/// headers, identifying each block's own `{bootmgr}` / `{GUID}` (skipping `{fwbootmgr}`), and
+/// matching canonical EFI loader paths (`\efi\ubuntu\shimx64.efi`, `\efi\ubuntu\grubx64.efi`,
+/// `\efi\microsoft\boot\bootmgfw.efi`) or descriptions.
 pub fn parse_bcdedit_firmware_entries(output: &str) -> (Option<String>, Option<String>) {
     let mut ubuntu_id: Option<String> = None;
     let mut windows_id: Option<String> = None;
 
     let mut cur_id: Option<String> = None;
-    let mut cur_path = String::new();
-    let mut cur_desc = String::new();
+    let mut skip_block = false;
+    let mut block_text = String::new();
 
     let flush = |id: &Option<String>,
-                 path: &str,
-                 desc: &str,
+                 skip: bool,
+                 text: &str,
                  ub: &mut Option<String>,
                  win: &mut Option<String>| {
+        if skip {
+            return;
+        }
         let Some(guid) = id else {
             return;
         };
-        let p_low = path.to_ascii_lowercase();
-        let d_low = desc.to_ascii_lowercase();
-        if (p_low.contains("\\efi\\ubuntu\\shimx64.efi")
-            || p_low.contains("\\efi\\ubuntu\\grubx64.efi")
-            || d_low.contains("ubuntu"))
+        if !is_valid_bcd_guid(guid) {
+            return;
+        }
+        let low = text.to_ascii_lowercase();
+        if (low.contains("\\efi\\ubuntu\\shimx64.efi")
+            || low.contains("\\efi\\ubuntu\\grubx64.efi")
+            || low.lines().any(|l| {
+                let mut ws = l.split_whitespace();
+                let _label = ws.next();
+                let val = ws.collect::<Vec<_>>().join(" ");
+                val.contains("ubuntu")
+            }))
             && ub.is_none()
         {
             *ub = Some(guid.clone());
-        } else if (p_low.contains("\\efi\\microsoft\\boot\\bootmgfw.efi")
+        } else if (low.contains("\\efi\\microsoft\\boot\\bootmgfw.efi")
             || guid.eq_ignore_ascii_case("{bootmgr}")
-            || d_low.contains("windows boot manager"))
+            || low.contains("windows boot manager"))
             && win.is_none()
         {
             *win = Some(guid.clone());
@@ -61,34 +135,35 @@ pub fn parse_bcdedit_firmware_entries(output: &str) -> (Option<String>, Option<S
         if line.is_empty() || line.starts_with("---") {
             flush(
                 &cur_id,
-                &cur_path,
-                &cur_desc,
+                skip_block,
+                &block_text,
                 &mut ubuntu_id,
                 &mut windows_id,
             );
             cur_id = None;
-            cur_path.clear();
-            cur_desc.clear();
+            skip_block = false;
+            block_text.clear();
             continue;
         }
-        let mut parts = line.split_whitespace();
-        let Some(key) = parts.next() else {
-            continue;
-        };
-        let rest = parts.collect::<Vec<_>>().join(" ");
-        let key_low = key.to_ascii_lowercase();
-        if key_low == "identifier" || key_low == "标识符" {
-            cur_id = Some(rest);
-        } else if key_low == "path" {
-            cur_path = rest;
-        } else if key_low == "description" {
-            cur_desc = rest;
+        if cur_id.is_none()
+            && !skip_block
+            && let Some(tok) = extract_braced_token(line)
+        {
+            if tok.eq_ignore_ascii_case("{fwbootmgr}") {
+                skip_block = true;
+            } else if is_valid_bcd_guid(&tok) {
+                cur_id = Some(tok);
+            }
+        }
+        if !skip_block {
+            block_text.push_str(line);
+            block_text.push('\n');
         }
     }
     flush(
         &cur_id,
-        &cur_path,
-        &cur_desc,
+        skip_block,
+        &block_text,
         &mut ubuntu_id,
         &mut windows_id,
     );
@@ -218,6 +293,20 @@ pub fn set_fast_startup(_enabled: bool) -> Result<FastStartupResult, PlatformErr
     ))
 }
 
+#[cfg(target_os = "linux")]
+fn resolve_linux_efibootmgr_path() -> &'static str {
+    for cand in [
+        "/usr/sbin/efibootmgr",
+        "/usr/bin/efibootmgr",
+        "/sbin/efibootmgr",
+    ] {
+        if std::path::Path::new(cand).is_file() {
+            return cand;
+        }
+    }
+    "efibootmgr"
+}
+
 /// Inspect and repair UEFI NVRAM boot order cleanly using `System32\bcdedit.exe` (Windows) or
 /// `efibootmgr` (Linux).
 pub fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, PlatformError> {
@@ -247,10 +336,10 @@ pub fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, P
         if !out.status.success() {
             return Err(PlatformError::Command {
                 cmd: "bcdedit",
-                detail: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                detail: decode_windows_oem_bytes(&out.stderr).trim().to_string(),
             });
         }
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stdout = decode_windows_oem_bytes(&out.stdout);
         let (ubuntu_id, windows_id) = parse_bcdedit_firmware_entries(&stdout);
         let target = if prefer_ubuntu {
             ubuntu_id.as_deref()
@@ -269,6 +358,12 @@ pub fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, P
                 },
             });
         };
+        if !is_valid_bcd_guid(first_guid) {
+            return Err(PlatformError::Command {
+                cmd: "bcdedit",
+                detail: format!("refusing invalid BCD firmware GUID `{first_guid}`"),
+            });
+        }
         let set_out = std::process::Command::new(&bcdedit)
             .args([
                 "/set",
@@ -285,7 +380,7 @@ pub fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, P
         if !set_out.status.success() {
             return Err(PlatformError::Command {
                 cmd: "bcdedit",
-                detail: String::from_utf8_lossy(&set_out.stderr).trim().to_string(),
+                detail: decode_windows_oem_bytes(&set_out.stderr).trim().to_string(),
             });
         }
         let summary = format!("Moved UEFI firmware boot entry {first_guid} to first priority.");
@@ -299,7 +394,8 @@ pub fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, P
 
     #[cfg(target_os = "linux")]
     {
-        let out = std::process::Command::new("efibootmgr")
+        let efibootmgr = resolve_linux_efibootmgr_path();
+        let out = std::process::Command::new(efibootmgr)
             .output()
             .map_err(|e| PlatformError::Command {
                 cmd: "efibootmgr",
@@ -329,7 +425,7 @@ pub fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, P
         order.retain(|x| x != &first);
         order.insert(0, first.clone());
         let joined = order.join(",");
-        let set_out = std::process::Command::new("efibootmgr")
+        let set_out = std::process::Command::new(efibootmgr)
             .args(["-o", &joined])
             .output()
             .map_err(|e| PlatformError::Command {
@@ -364,8 +460,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_bcdedit_and_efibootmgr_entries() {
-        let bcd = "\
+    fn parses_english_chinese_and_japanese_bcdedit_and_rejects_malicious_guids() {
+        let bcd_en = "\
+Firmware Boot Manager
+---------------------
+identifier              {fwbootmgr}
+displayorder            {bootmgr}
+                        {11223344-5566-7788-99aa-bbccddeeff00}
+timeout                 1
+
 Firmware Application (101fffff)
 -------------------------------
 identifier              {bootmgr}
@@ -380,12 +483,51 @@ device                  partition=\\Device\\HarddiskVolume1
 path                    \\EFI\\ubuntu\\shimx64.efi
 description             ubuntu
 ";
-        let (ub, win) = parse_bcdedit_firmware_entries(bcd);
+        let (ub, win) = parse_bcdedit_firmware_entries(bcd_en);
         assert_eq!(
             ub.as_deref(),
             Some("{11223344-5566-7788-99aa-bbccddeeff00}")
         );
         assert_eq!(win.as_deref(), Some("{bootmgr}"));
+
+        // Real Chinese Windows (`zh-CN`) `bcdedit /enum firmware` output:
+        let bcd_zh = "\
+固件启动管理器
+--------------
+标识符                  {fwbootmgr}
+displayorder            {bootmgr}
+                        {aabbccdd-1122-3344-5566-778899aabbcc}
+timeout                 0
+
+固件应用程序 (101fffff)
+-----------------------
+标识符                  {bootmgr}
+设备                    partition=\\Device\\HarddiskVolume1
+路径                    \\EFI\\Microsoft\\Boot\\bootmgfw.efi
+描述                    Windows Boot Manager
+
+固件应用程序 (101fffff)
+-----------------------
+标识符                  {aabbccdd-1122-3344-5566-778899aabbcc}
+设备                    partition=\\Device\\HarddiskVolume1
+路径                    \\EFI\\ubuntu\\shimx64.efi
+描述                    ubuntu
+";
+        let (ub_zh, win_zh) = parse_bcdedit_firmware_entries(bcd_zh);
+        assert_eq!(
+            ub_zh.as_deref(),
+            Some("{aabbccdd-1122-3344-5566-778899aabbcc}")
+        );
+        assert_eq!(win_zh.as_deref(), Some("{bootmgr}"));
+
+        // GUID validation must reject command/flag injection strings:
+        assert!(is_valid_bcd_guid("{bootmgr}"));
+        assert!(is_valid_bcd_guid("{11223344-5566-7788-99aa-bbccddeeff00}"));
+        assert!(!is_valid_bcd_guid("{fwbootmgr}"));
+        assert!(!is_valid_bcd_guid(
+            "{11223344-5566-7788-99aa-bbccddeeff00} /delete"
+        ));
+        assert!(!is_valid_bcd_guid("/delete {bootmgr}"));
 
         let efi = "\
 BootCurrent: 0002

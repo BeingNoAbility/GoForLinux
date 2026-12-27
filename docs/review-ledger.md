@@ -1,6 +1,20 @@
 # GoForLinux 工程评审与重构演进台账
 
-> **最新里程碑 — v2 Clean Core 架构手术级重置（2026-12-27 · 分支 `refactor/v2-clean-core`）**：
+> **最新里程碑 — Wave 4 重构后联合审计全量清零与 GA 终极加固（2026-12-27 · `main`）**：
+> 在三架构师（Swarm 3–0 一致裁决）联合审计 `refactor/v2-clean-core` 合并后代码库后，**Wave 4** 分三批（4A / 4B / 4C）一次性清零全部 **6 项 P0 阻断缺陷、12 项 P1 高优缺陷及 P2/P3 尾巴项**：
+> - **Batch 4A（存储、供应链、离线仓、压缩与提权底座）**：修复 SquashFS 4.0 32 位压缩标志位 + fragment 截断溢出 + inode 排序；APT 求解器升级版本约束与多依赖路径校验；`gfl-download` OpenPGP 强验主签名指纹与非空列表；`gfl-catalog` 强制 `expires_at` 防冻结检查；`gfl-usb` 假容量多点非对称写读探针 + exFAT 连续 `NoFatChain=1` 与 4K 绕页缓存全区回读校验；`gfl-platform` 消除盘锁误删；`gfl-cli` 对接真实配对 EFI 与离线仓构建；
+> - **Batch 4B（零明文保险库、目标机安全、独立 `gfl-helper` 与跨语种双系统修复）**：
+>   - `gfl-schema`/`gfl-adapter`：纯 Rust 加盐 SHA-512 升至 `$6$rounds=100000$`；`TargetPlanSecrets`/`LocalSecrets`/`BuildRequest` 实现 `Zeroize` + 脱敏 `Debug`；存在目标凭据时 **fail-closed 拒绝明文 `plan-secrets.json` 回退**（强制封装 `GFLSEC01` `secrets.age`）；移除无效 `/etc/fwupd/fwupd.conf.d/` drop-in，改为在 `gfl-agent` 中合并写入 `0640 /etc/fwupd/fwupd.conf`；`gfl-agent` 安装期落盘 `0700 /run/gfl-agent-bin/gfl-agent`；`pam-auth-update --package --enable goforlinux-unlock` 去除 `--force`；
+>   - `gfl-agent`：`pam-unlock` 在 `read()` 前即 `mlock` 并持有至解密结束、关闭回显 `TermiosEchoGuard`、3s 有界子进程超时、`pam-auth-update --remove` 先于删配置、`socks5://`→`socks5h://` 且凭据代理仅写 `0600 ~/.config/environment.d/`、`stage-vault` 与消费阶段强验 `plan-meta.json` `vault_sha256`、`verify_gpg_keyring_fingerprint` 防多主密钥投毒、`90-gfl-no-snap-plugin` `-1` pin、`storage-guard` 支持 SCSI `vpd_pg80` 与 `/dev/disk/by-id` 序列号兜底；
+>   - 独立提权 `gfl-helper` + Tauri `elevate`：Windows 独立模式采用零 `OW` 权限 SDDL `D:P(A;;GA;;;SY)(A;;GA;;;BA)`（无 `%TEMP%\auth.tok`）+ `CancelIoEx` 退出 + CryptoAPI DER `Sha256` Authenticode 签名者指纹钉死 + 握手先于执行；Linux 独立模式通过 `/usr/bin/pkexec /usr/libexec/gfl-helper` 精确匹配 Polkit `.policy`；
+>   - `gfl-platform`：`dualboot_ops` 支持 Windows OEM 代码页解码与语言无关 `bcdedit` 固件解析（覆盖英文/中文 Windows）；真实单盘 `unallocated_bytes` / `has_esp` 探测与 Linux `internal_disks` 填充；`vault_bytes` 接入空间预检；有界卷文件占锁探测；
+> - **Batch 4C（前端交互、三端发版打包、L0/L1/Playwright 门禁与 v2 文档）**：
+>   - 前端删除 5 个死组件，补全 `DualBootDoctor` 本机/他机切换、全量分级告警渲染、`< 30 MiB` ESP 红色阻断、可逆 Fast Startup 与 macOS 隐藏 UEFI 按钮；`ToolsModal` 补全 U 盘复原二次确认（回显盘符/卷标）与真实 `buildPreviewIntent()` 诊断导出；`StepApps` 补全区域过滤与 250ms Flathub 防抖；`StepAccount` 保留 `wpa3_sae`/`hidden` 并补全内联报错与 `aria-invalid`；`StepFlash` 补全 `role="progressbar"`、速率/ETA 与 `usb_uefi` 专属二维码；
+>   - 打包与 CI/发版：`tauri.conf.json` 移除未翻译日韩 NSIS 语言并纳入 Linux Polkit `.policy`；`release-windows.yml` 全三端构建、签名、打包并校验独立 `gfl-helper`；删除过时 `verify-fast-kvm.py` / `verify-heavy-kvm.sh`，对齐 `ci.yml` / `nightly-real-kvm.yml` / `verify-windows-hyperv.ps1` / `sync-flathub-index.mjs`；升级 L0（验证无口令 fail-closed 与零明文 `secrets.age`）、L1 容器（实测 `pam-unlock` 真解 `GFLSEC01` + `stage-vault` 篡改拒收 + `fwupd.conf` 合并）与 Playwright 审计（覆盖 ESP 阻断切换、复原确认弹窗与 `zh-CN` 无障碍）；全面更新 `README.md` / `README.zh-CN.md` / `GEMINI.md` / `docs/schemas.md` / `docs/distro-adapters.md`。
+>
+> ---
+>
+> **前序里程碑 — v2 Clean Core 架构手术级重置（2026-12-27 · 分支 `refactor/v2-clean-core`）**：
 > 在 v1.0 GA 全部 69 项评审问题闭环后，团队开展了完全隔离的 Clean-Room 三架构师联合重设计，并正式落地 **v2 Clean Core** 架构重置（Wave 0 – Wave 3）：
 > - **Wave 0 实证**：在真实 Windows 11 Hyper-V Gen 2（`MicrosoftUEFICertificateAuthority` UEFI Secure Boot + vTPM）上实证 **GPT 3-Partition 原样 ISO**（`P1 96 MiB EF00 CIDATA` + `P2` 原样未改官方 ISO + `P3 exFAT GFL_VAULT`）引导链可行。
 > - **Wave 1 架构收敛（`878cc0b`）**：184 文件变更、净减 **-63,603 LOC**，收口为单一旗舰 **Ubuntu 26.04 LTS (Clean Flatpak Edition)** + Tier-2 `RawIsoPassThrough` + `en`/`zh-CN` 双语 4 步极简工作台。

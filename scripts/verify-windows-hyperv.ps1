@@ -67,6 +67,7 @@ function Assert-LastExit {
 
 $AgentMuslBin = Join-Path $RepoRoot "target\x86_64-unknown-linux-musl\release-agent\gfl-agent"
 $GflExe = Join-Path $RepoRoot "target\release\gfl.exe"
+$HelperExe = Join-Path $RepoRoot "target\release\gfl-helper.exe"
 $DesktopExe = Join-Path $RepoRoot "apps\desktop\src-tauri\target\release\goforlinux-desktop.exe"
 
 if (-not $SkipBuild) {
@@ -86,10 +87,10 @@ if (-not $SkipBuild) {
             Pop-Location
         }
 
-        Write-Host "[1c] Building Release MSVC gfl.exe and goforlinux-desktop.exe..."
+        Write-Host "[1c] Building Release MSVC gfl.exe, gfl-helper.exe and goforlinux-desktop.exe..."
         $env:GFL_AGENT_BIN = $AgentMuslBin
-        & cargo build --locked --release -p gfl-cli
-        Assert-LastExit "cargo build --release gfl-cli"
+        & cargo build --locked --release -p gfl-cli -p gfl-helper
+        Assert-LastExit "cargo build --release gfl-cli gfl-helper"
         & cargo build --locked --release --manifest-path apps/desktop/src-tauri/Cargo.toml --features tauri/custom-protocol --bin goforlinux-desktop
         Assert-LastExit "cargo build --release goforlinux-desktop"
     }
@@ -97,9 +98,10 @@ if (-not $SkipBuild) {
 
 Invoke-Step "2/5 Verify MSVC PE Imports (Standard + Delay-Load), Embedded Manifest & Hygiene" {
     if (-not (Test-Path $GflExe)) { throw "Missing Release CLI binary: $GflExe" }
+    if (-not (Test-Path $HelperExe)) { throw "Missing Release Helper binary: $HelperExe" }
     if (-not (Test-Path $DesktopExe)) { throw "Missing Release Desktop binary: $DesktopExe" }
 
-    & python -B scripts/check-windows-pe-imports.py $GflExe $DesktopExe
+    & python -B scripts/check-windows-pe-imports.py $GflExe $HelperExe $DesktopExe
     Assert-LastExit "check-windows-pe-imports.py"
 
     # Verify embedded Win32 RT_MANIFEST carries asInvoker + Win10/11 supportedOS + ComCtl32 v6.
@@ -250,14 +252,18 @@ mkdir -p "$CARGO_TARGET_DIR"
 tar -xzf /tmp/gfl-sync.tar.gz -C ~/GoForLinux
 rm -f /tmp/gfl-sync.tar.gz
 cd ~/GoForLinux
-find scripts tests -type f -name '*.sh' -exec sed -i 's/\r$//' {} +
-chmod +x scripts/*.sh tests/e2e-docker/*.sh tests/e2e-qemu/*.sh
+find tests -type f -name '*.sh' -exec sed -i 's/\r$//' {} +
+chmod +x tests/e2e-docker/*.sh tests/e2e-qemu/*.sh
 
 cargo build --locked --profile release-agent --target x86_64-unknown-linux-musl -p gfl-agent
-file "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release-agent/gfl-agent" | grep -qiE "statically linked|static-pie linked"
 export GFL_AGENT_BIN="$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release-agent/gfl-agent"
+if command -v file >/dev/null 2>&1; then
+  file "$GFL_AGENT_BIN" | grep -qiE "statically linked|static-pie linked"
+else
+  python3 -c 'import pathlib, struct, sys; b = pathlib.Path(sys.argv[1]).read_bytes(); assert b[:4] == b"\x7fELF" and b[4] == 2; phoff, phent, phnum = struct.unpack_from("<Q", b, 32)[0], struct.unpack_from("<H", b, 54)[0], struct.unpack_from("<H", b, 56)[0]; assert all(struct.unpack_from("<I", b, phoff + i * phent)[0] != 3 for i in range(phnum)), "PT_INTERP found"' "$GFL_AGENT_BIN"
+fi
 
-shellcheck scripts/build-togo-image.sh scripts/verify-heavy-kvm.sh tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
+shellcheck tests/e2e-docker/run-agent-tests.sh tests/e2e-qemu/run.sh
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo clippy --locked -p gfl-agent --target x86_64-unknown-linux-musl --all-targets -- -D warnings
 

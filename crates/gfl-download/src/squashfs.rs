@@ -4,16 +4,23 @@
 //! `P3 (GFL_VAULT)` so thousands of tiny OSTree/APT files collapse into 1–2 contiguous files
 //! mounted read-only via `mount -t squashfs -o ro,loop` on the target Linux system.
 //!
-//! **Linux Kernel Compatibility Note**: Linux `fs/squashfs/super.c` requires a recognized
-//! compressor ID (`1 = GZIP` .. `6 = ZSTD`) in the SuperBlock. We configure `Compressor::Gzip`
-//! with `compression_level: 0` (zlib stored blocks, always 11 bytes longer than input) and
-//! `set_emit_compression_options(false)`: `backhand`'s `DataWriter` sees `cb.len() > chunk.len()`
-//! on every data block and fragment, storing every payload block raw uncompressed (`1 << 24` flag)
-//! inside a 100% standard GZIP SquashFS 4.0 image mountable by every mainline Linux kernel!
+//! **Safety & Compatibility Notes**:
+//! - Linux `fs/squashfs/super.c` requires a recognized compressor ID (`1 = GZIP` .. `6 = ZSTD`)
+//!   in the SuperBlock. We configure `Compressor::Gzip` with `compression_level: 0` (zlib stored
+//!   blocks, always 11 bytes longer than input) and `set_emit_compression_options(false)`:
+//!   `backhand`'s `DataWriter` sees `cb.len() > chunk.len()` on every data block and fragment,
+//!   storing every payload block raw uncompressed (`1 << 24` flag) inside a 100% standard GZIP
+//!   SquashFS 4.0 image mountable by every mainline Linux kernel.
+//! - `set_no_duplicate_files(false)` is REQUIRED on `backhand 0.25.1` because its `dup_cache`
+//!   hashes only the first 128 KiB block, which would silently corrupt distinct `>= 128 KiB`
+//!   files sharing a 128 KiB prefix.
+//! - [`LazyFileReader`] opens each source file only while `backhand` streams it and closes it
+//!   immediately at EOF / `Drop`, capping open file descriptors to 1 even for 5,000+ OSTree files.
 
 use std::fs::{self, File};
-use std::io::BufWriter;
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use backhand::compression::{CompressionOptions, Compressor, Gzip};
 use backhand::kind::{self, Kind};
@@ -22,6 +29,46 @@ use backhand::{DEFAULT_BLOCK_SIZE, FilesystemCompressor, FilesystemWriter, NodeH
 use crate::DownloadError;
 
 const MAX_WALK_DEPTH: usize = 32;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// On-demand file reader that keeps at most one OS file descriptor open while `backhand`
+/// serializes thousands of OSTree/APT objects into SquashFS.
+struct LazyFileReader {
+    path: PathBuf,
+    file: Option<File>,
+    eof: bool,
+}
+
+impl LazyFileReader {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            file: None,
+            eof: false,
+        }
+    }
+}
+
+impl Read for LazyFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.eof {
+            return Ok(0);
+        }
+        let file = match self.file.as_mut() {
+            Some(f) => f,
+            None => {
+                let opened = File::open(&self.path)?;
+                self.file.insert(opened)
+            }
+        };
+        let n = file.read(buf)?;
+        if n == 0 {
+            self.eof = true;
+            self.file = None;
+        }
+        Ok(n)
+    }
+}
 
 fn walk_sorted(
     base: &Path,
@@ -61,7 +108,8 @@ fn walk_sorted(
 }
 
 /// Pack `src_dir` into a deterministic, uncompressed-data, Linux-kernel-mountable SquashFS v4.0
-/// image at `out_sqfs`, returning the final image size in bytes.
+/// image at `out_sqfs` (written atomically via a sibling temp file), returning the final image
+/// size in bytes.
 pub fn pack_directory_to_squashfs(src_dir: &Path, out_sqfs: &Path) -> Result<u64, DownloadError> {
     let meta = fs::symlink_metadata(src_dir)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -80,7 +128,8 @@ pub fn pack_directory_to_squashfs(src_dir: &Path, out_sqfs: &Path) -> Result<u64
     writer.set_block_size(DEFAULT_BLOCK_SIZE);
     writer.set_only_root_id();
     writer.set_root_mode(0o755);
-    writer.set_no_duplicate_files(true);
+    // CRITICAL: disable backhand 0.25.1 first-128KiB-only deduplication to prevent silent corruption.
+    writer.set_no_duplicate_files(false);
     writer.set_kind(
         Kind::from_const(kind::LE_V4_0)
             .map_err(|e| DownloadError::Checksum(format!("SquashFS kind init: {e}")))?,
@@ -115,21 +164,56 @@ pub fn pack_directory_to_squashfs(src_dir: &Path, out_sqfs: &Path) -> Result<u64
             .push_dir(d, dir_hdr)
             .map_err(|e| DownloadError::Checksum(format!("SquashFS push_dir `{d}`: {e}")))?;
     }
-    for (rel, full) in &files {
-        let f = File::open(full)?;
+    for (rel, full) in files {
         writer
-            .push_file(f, rel, file_hdr)
+            .push_file(LazyFileReader::new(full), rel.as_str(), file_hdr)
             .map_err(|e| DownloadError::Checksum(format!("SquashFS push_file `{rel}`: {e}")))?;
     }
 
-    if let Some(parent) = out_sqfs.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+    let parent = out_sqfs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = out_sqfs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("vault.sqfs");
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let write_res = (|| -> Result<u64, DownloadError> {
+        let out_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        let mut buffered = BufWriter::new(out_file);
+        let (_sb, written) = writer
+            .write(&mut buffered)
+            .map_err(|e| DownloadError::Checksum(format!("write SquashFS image: {e}")))?;
+        buffered.flush()?;
+        let inner = buffered
+            .into_inner()
+            .map_err(|e| DownloadError::Checksum(format!("flush SquashFS writer: {e}")))?;
+        inner.sync_all()?;
+        Ok(written)
+    })();
+
+    let written = match write_res {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+    };
+
+    if out_sqfs.exists() {
+        let _ = fs::remove_file(out_sqfs);
     }
-    let out_file = File::create(out_sqfs)?;
-    let mut buffered = BufWriter::new(out_file);
-    let (_sb, written) = writer
-        .write(&mut buffered)
-        .map_err(|e| DownloadError::Checksum(format!("write SquashFS image: {e}")))?;
+    if let Err(e) = fs::rename(&tmp_path, out_sqfs) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
     Ok(written)
 }
 
@@ -147,9 +231,15 @@ mod tests {
         let src = tmp.path().join("vault");
         fs::create_dir_all(src.join("pool/main")).unwrap();
         let payload_a = b"Package: flatpak\nVersion: 1.16.0-1\n".to_vec();
-        let payload_b = vec![0xA5u8; 300_000]; // spans multiple 128 KiB blocks
+        // Regression test for backhand 0.25.1 dup_cache bug: two >128 KiB files with identical
+        // first 128 KiB block MUST retain distinct trailing bytes!
+        let mut payload_b = vec![0xA5u8; 200_000];
+        let mut payload_c = vec![0xA5u8; 200_000];
+        payload_b[150_000] = 0x11;
+        payload_c[150_000] = 0x22;
         fs::write(src.join("Packages"), &payload_a).unwrap();
-        fs::write(src.join("pool/main/flatpak.deb"), &payload_b).unwrap();
+        fs::write(src.join("pool/main/first.deb"), &payload_b).unwrap();
+        fs::write(src.join("pool/main/second.deb"), &payload_c).unwrap();
 
         let sqfs = tmp.path().join("apt-local.sqfs");
         let written = pack_directory_to_squashfs(&src, &sqfs).unwrap();
@@ -157,7 +247,6 @@ mod tests {
 
         let raw = fs::read(&sqfs).unwrap();
         assert_eq!(&raw[0..4], b"hsqs", "little-endian SquashFS v4.0 magic");
-        // SuperBlock compressor field (offset 20..22) must be 1 (GZIP) for Linux kernel support!
         let comp_id = u16::from_le_bytes([raw[20], raw[21]]);
         assert_eq!(comp_id, 1, "SuperBlock compressor must be GZIP (1)");
 
@@ -165,6 +254,7 @@ mod tests {
             FilesystemReader::from_reader(BufReader::new(File::open(&sqfs).unwrap())).unwrap();
         let mut saw_a = false;
         let mut saw_b = false;
+        let mut saw_c = false;
         for node in reader.files() {
             if let InnerNode::File(f) = &node.inner {
                 let mut out = Vec::new();
@@ -173,12 +263,15 @@ mod tests {
                 if p == "/Packages" {
                     assert_eq!(out, payload_a);
                     saw_a = true;
-                } else if p == "/pool/main/flatpak.deb" {
+                } else if p == "/pool/main/first.deb" {
                     assert_eq!(out, payload_b);
                     saw_b = true;
+                } else if p == "/pool/main/second.deb" {
+                    assert_eq!(out, payload_c);
+                    saw_c = true;
                 }
             }
         }
-        assert!(saw_a && saw_b);
+        assert!(saw_a && saw_b && saw_c);
     }
 }

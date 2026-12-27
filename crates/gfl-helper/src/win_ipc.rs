@@ -7,20 +7,32 @@
 //! - Kernel peer identity verification via `GetNamedPipeServerProcessId` -> `ProcessIdToSessionId`
 //!   (compatible with Over-the-Shoulder UAC in the same interactive session) + same-directory
 //!   executable check (`QueryFullProcessImageNameW`) + dual-mode `WinVerifyTrust` Authenticode
-//!   check (hard-enforced under `--features require-authenticode`).
+//!   check + CryptoAPI signer certificate SHA-256 thumbprint pinning (`peer_signer == self_signer`).
 
 #![cfg(windows)]
 
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use windows_sys::Win32::Foundation::{CloseHandle, FreeLibrary, GetLastError, HANDLE, HMODULE};
+use sha2::{Digest, Sha256};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, FreeLibrary, GetLastError, HANDLE,
+    HMODULE,
+};
+use windows_sys::Win32::Security::Cryptography::{
+    CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+    CMSG_SIGNER_INFO_PARAM, CertCloseStore, CertFindCertificateInStore, CertFreeCertificateContext,
+    CryptMsgClose, CryptMsgGetParam, CryptQueryObject, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+};
+use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, PeekNamedPipe};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -72,6 +84,22 @@ pub fn is_valid_helper_pipe_name(pipe: &str) -> bool {
     suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Open a Named Pipe client handle with `SECURITY_ANONYMOUS` (`security_qos_flags(0)`) so an
+/// untrusted server can never impersonate our elevated High-IL token.
+pub fn open_pipe_client(pipe_name: &str, duplex: bool) -> Result<std::fs::File, String> {
+    if !is_valid_helper_pipe_name(pipe_name) {
+        return Err(format!("refusing invalid helper pipe name `{pipe_name}`"));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).security_qos_flags(0);
+    if duplex {
+        opts.read(true);
+    }
+    opts.open(pipe_name).map_err(|e| {
+        format!("failed to connect to helper pipe (SDDL {RESTRICTED_HELPER_SDDL}): {e}")
+    })
+}
+
 fn query_process_image_path(pid: u32) -> Result<PathBuf, String> {
     let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h.is_null() {
@@ -91,6 +119,129 @@ fn query_process_image_path(pid: u32) -> Result<PathBuf, String> {
         ));
     }
     Ok(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+}
+
+/// Extract the SHA-256 thumbprint of the primary embedded Authenticode signer's X.509 DER
+/// certificate via `CryptQueryObject` + `CryptMsgGetParam` + `CertFindCertificateInStore`.
+pub fn extract_authenticode_signer_sha256(exe_path: &Path) -> Result<Option<[u8; 32]>, String> {
+    struct CertStoreGuard(*mut core::ffi::c_void);
+    impl Drop for CertStoreGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CertCloseStore(self.0, 0);
+                }
+            }
+        }
+    }
+    struct CryptMsgGuard(*mut core::ffi::c_void);
+    impl Drop for CryptMsgGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CryptMsgClose(self.0);
+                }
+            }
+        }
+    }
+    struct CertCtxGuard(*const CERT_CONTEXT);
+    impl Drop for CertCtxGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CertFreeCertificateContext(self.0);
+                }
+            }
+        }
+    }
+
+    let path_w = wide_nul(&exe_path.to_string_lossy());
+    let mut encoding = 0u32;
+    let mut content_type = 0u32;
+    let mut format_type = 0u32;
+    let mut h_store: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut h_msg: *mut core::ffi::c_void = std::ptr::null_mut();
+
+    let ok = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_FILE,
+            path_w.as_ptr().cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+            CERT_QUERY_FORMAT_FLAG_BINARY,
+            0,
+            &raw mut encoding,
+            &raw mut content_type,
+            &raw mut format_type,
+            &raw mut h_store,
+            &raw mut h_msg,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 || h_store.is_null() || h_msg.is_null() {
+        return Ok(None);
+    }
+    let _store = CertStoreGuard(h_store);
+    let _msg = CryptMsgGuard(h_msg);
+
+    let mut signer_size = 0u32;
+    let ok_sz = unsafe {
+        CryptMsgGetParam(
+            h_msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            std::ptr::null_mut(),
+            &raw mut signer_size,
+        )
+    };
+    if ok_sz == 0 || signer_size == 0 || signer_size > 1_048_576 {
+        return Err("CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) size query failed".into());
+    }
+    let mut signer_buf = vec![0u8; signer_size as usize];
+    let ok_info = unsafe {
+        CryptMsgGetParam(
+            h_msg,
+            CMSG_SIGNER_INFO_PARAM,
+            0,
+            signer_buf.as_mut_ptr().cast(),
+            &raw mut signer_size,
+        )
+    };
+    if ok_info == 0 {
+        return Err("CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) read failed".into());
+    }
+    if signer_buf.len() < std::mem::size_of::<CMSG_SIGNER_INFO>() {
+        return Err("CMSG_SIGNER_INFO buffer truncated".into());
+    }
+    let signer_info = unsafe { &*(signer_buf.as_ptr().cast::<CMSG_SIGNER_INFO>()) };
+    let mut lookup_info: CERT_INFO = unsafe { std::mem::zeroed() };
+    lookup_info.Issuer = signer_info.Issuer;
+    lookup_info.SerialNumber = signer_info.SerialNumber;
+
+    let cert_ctx = unsafe {
+        CertFindCertificateInStore(
+            h_store,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            0,
+            CERT_FIND_SUBJECT_CERT,
+            (&raw const lookup_info).cast(),
+            std::ptr::null(),
+        )
+    };
+    if cert_ctx.is_null() {
+        return Err("signer certificate missing from embedded PKCS#7 store".into());
+    }
+    let _cert = CertCtxGuard(cert_ctx);
+    let cert_ref = unsafe { &*cert_ctx };
+    if cert_ref.pbCertEncoded.is_null() || cert_ref.cbCertEncoded == 0 {
+        return Err("signer certificate DER buffer empty".into());
+    }
+    let der = unsafe {
+        std::slice::from_raw_parts(cert_ref.pbCertEncoded, cert_ref.cbCertEncoded as usize)
+    };
+    let digest = Sha256::digest(der);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(Some(out))
 }
 
 /// Dual-mode Authenticode signature check via `System32\wintrust.dll::WinVerifyTrust`
@@ -221,7 +372,9 @@ pub fn verify_authenticode_signature(exe_path: &Path) -> Result<bool, String> {
 /// 2. `ProcessIdToSessionId` confirms same interactive session (OTS-UAC compatible!).
 /// 3. `QueryFullProcessImageNameW` confirms peer executable is in the exact same directory and
 ///    matches an allowed GoForLinux binary name.
-/// 4. `verify_authenticode_signature` checks Authenticode (strict under `require-authenticode`).
+/// 4. `verify_authenticode_signature` + `extract_authenticode_signer_sha256` pins that the peer
+///    binary is signed by the EXACT SAME Authenticode signer certificate as `gfl-helper.exe`
+///    whenever `gfl-helper.exe` is signed or compiled with `--features require-authenticode`.
 pub fn verify_pipe_server_peer(pipe_file: &std::fs::File) -> Result<u32, String> {
     let h = pipe_file.as_raw_handle() as HANDLE;
     let mut server_pid: u32 = 0;
@@ -266,8 +419,79 @@ pub fn verify_pipe_server_peer(pipe_file: &std::fs::File) -> Result<u32, String>
         return Err(format!("unexpected IPC peer executable `{peer_name}`"));
     }
 
-    let _signed = verify_authenticode_signature(&peer_exe)?;
+    let peer_signed = verify_authenticode_signature(&peer_exe)?;
+    let self_signed = verify_authenticode_signature(&self_exe)?;
+    if self_signed || cfg!(feature = "require-authenticode") {
+        if !peer_signed {
+            return Err(format!(
+                "SECURITY: unsigned IPC peer `{}` rejected by signed helper",
+                peer_exe.display()
+            ));
+        }
+        let self_thumb = extract_authenticode_signer_sha256(&self_exe)?
+            .ok_or_else(|| "signed helper missing embedded signer certificate".to_string())?;
+        let peer_thumb = extract_authenticode_signer_sha256(&peer_exe)?
+            .ok_or_else(|| "signed peer missing embedded signer certificate".to_string())?;
+        if peer_thumb != self_thumb {
+            return Err(format!(
+                "SECURITY: IPC peer `{}` Authenticode signer thumbprint does not match gfl-helper.exe",
+                peer_exe.display()
+            ));
+        }
+    }
     Ok(server_pid)
+}
+
+/// Non-blocking check used inside `gfl-helper.exe` streaming mode to detect either an explicit
+/// `{"cmd":"cancel","token":"..."}` control frame or a broken/disconnected parent pipe.
+pub fn poll_pipe_cancelled_or_broken(file: &std::fs::File, expected_token: &str) -> bool {
+    let h = file.as_raw_handle() as HANDLE;
+    let mut peek_buf = [0u8; 256];
+    let mut bytes_read = 0u32;
+    let mut total_avail = 0u32;
+    let mut bytes_left = 0u32;
+    let ok = unsafe {
+        PeekNamedPipe(
+            h,
+            peek_buf.as_mut_ptr().cast(),
+            peek_buf.len() as u32,
+            &raw mut bytes_read,
+            &raw mut total_avail,
+            &raw mut bytes_left,
+        )
+    };
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        return err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED;
+    }
+    if bytes_read > 0 {
+        let to_read = (bytes_read.min(total_avail) as usize).min(peek_buf.len()) as u32;
+        let mut got = 0u32;
+        if to_read > 0 {
+            let _ = unsafe {
+                ReadFile(
+                    h,
+                    peek_buf.as_mut_ptr().cast(),
+                    to_read,
+                    &raw mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+        }
+        let slice_len = if got > 0 {
+            got as usize
+        } else {
+            bytes_read as usize
+        };
+        if let Ok(text) = std::str::from_utf8(&peek_buf[..slice_len]) {
+            for line in text.lines() {
+                if crate::stream::verify_cancel_control_line(line, expected_token) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -286,5 +510,13 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         // In dev test builds without `require-authenticode`, WinVerifyTrust returns Ok(false) cleanly.
         assert!(verify_authenticode_signature(&exe).is_ok());
+        // Unsigned test executable returns Ok(None) cleanly from signer thumbprint extractor.
+        assert!(extract_authenticode_signer_sha256(&exe).is_ok());
+
+        // Real inbox signed Windows binary (`kernel32.dll` or `cmd.exe`) yields a 32-byte thumbprint if embedded-signed.
+        let cmd_exe = Path::new(r"C:\Windows\System32\notepad.exe");
+        if cmd_exe.is_file() {
+            assert!(extract_authenticode_signer_sha256(cmd_exe).is_ok());
+        }
     }
 }

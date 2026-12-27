@@ -21,6 +21,12 @@ static VERSION_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$").expect("valid regex"));
 static CODENAME_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9-]{1,31}$").expect("valid regex"));
+static APT_TOKEN_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._][A-Za-z0-9._/-]{0,63}$").expect("valid regex"));
+
+fn is_safe_apt_token(s: &str) -> bool {
+    !s.is_empty() && !s.contains("..") && !s.ends_with('/') && APT_TOKEN_RE.is_match(s)
+}
 
 pub(crate) fn is_safe_distro_id(id: &str) -> bool {
     !id.contains("..") && DISTRO_ID_RE.is_match(id)
@@ -447,9 +453,12 @@ impl RemoteCatalog {
                 self.generated_at
             )));
         }
-        if let Some(exp) = &self.expires_at
-            && (!is_valid_rfc3339_utc(exp) || exp <= &self.generated_at)
-        {
+        let Some(exp) = &self.expires_at else {
+            return Err(CatalogLookupError::InvalidEntry(
+                "catalog is missing required anti-freeze `expires_at` timestamp".into(),
+            ));
+        };
+        if !is_valid_rfc3339_utc(exp) || exp <= &self.generated_at {
             return Err(CatalogLookupError::InvalidEntry(format!(
                 "expires_at `{exp}` must be a valid RFC 3339 UTC timestamp after generated_at"
             )));
@@ -509,7 +518,8 @@ impl RemoteCatalog {
                 )));
             }
             if let Some(efi) = &d.efi_apt
-                && (!is_valid_pkg_name(&efi.shim_package)
+                && (!is_safe_apt_token(&efi.component)
+                    || !is_valid_pkg_name(&efi.shim_package)
                     || !is_valid_pkg_name(&efi.grub_package)
                     || !is_valid_gpg_fpr(&efi.archive_gpg_fingerprint))
             {
@@ -564,6 +574,21 @@ impl RemoteCatalog {
                 )));
             }
             for inst in a.installers.values() {
+                let tier_matches = matches!(
+                    (a.offline_tier, inst),
+                    (OfflineTier::OfflineFlatpak, AppInstaller::Flatpak { .. })
+                        | (
+                            OfflineTier::OfflineGpgVendorApt,
+                            AppInstaller::Apt { .. } | AppInstaller::AptVendorRepo { .. }
+                        )
+                        | (OfflineTier::OnlineGuided, AppInstaller::OnlineGuided { .. })
+                );
+                if !tier_matches {
+                    return Err(CatalogLookupError::InvalidEntry(format!(
+                        "app `{}` offline_tier {:?} does not match installer variant",
+                        a.id, a.offline_tier
+                    )));
+                }
                 match inst {
                     AppInstaller::Flatpak { app_id, .. } => {
                         if !is_valid_flatpak_id(app_id) {
@@ -591,8 +616,8 @@ impl RemoteCatalog {
                             || !gpg_key_url.starts_with("https://")
                             || !is_safe_url(gpg_key_url)
                             || !is_valid_gpg_fpr(gpg_fingerprint)
-                            || suite.is_empty()
-                            || component.is_empty()
+                            || !is_safe_apt_token(suite)
+                            || !is_safe_apt_token(component)
                             || packages.is_empty()
                             || !packages.iter().all(|p| is_valid_pkg_name(p))
                         {

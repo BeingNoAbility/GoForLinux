@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { buildOfflineCheatSheetText, renderQrSvgPath } from "../src/lib/qr";
-import { useAppStore } from "../src/store/appStore";
+import { validateRecipe } from "../src/lib/recipe";
+import { computePipelineProgress } from "../src/store/appTypes";
+import { BUNDLED_CATALOG, useAppStore } from "../src/store/appStore";
 
-describe("GoForLinux v2 Clean Store & QR Cheat-Sheet", () => {
+describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
   it("generates zero-secret offline QR cheat-sheet <= 220 UTF-8 bytes", () => {
     const text = buildOfflineCheatSheetText({
       distroName: "Ubuntu 26.04 LTS",
@@ -36,5 +38,130 @@ describe("GoForLinux v2 Clean Store & QR Cheat-Sheet", () => {
     useAppStore.getState().togglePreset("gaming");
     expect(useAppStore.getState().software.curated_ids).toContain("steam");
     expect(useAppStore.getState().experience.gaming_ready).toBe(true);
+  });
+
+  it("rejects recursively nested forbidden secret keys in shared recipes", () => {
+    const poisoned = {
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        windows_like_desktop: true,
+        zero_snap_experience: true,
+        nested_leak: { psk: "Hunter2!" },
+      },
+      software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
+    };
+    expect(() => validateRecipe(poisoned, BUNDLED_CATALOG)).toThrow(/disallowed field `psk`/i);
+  });
+
+  it("preserves CJK IME, clamps safetyMode to interactive_storage, and resets stale mirrors on applyRecipe", () => {
+    useAppStore.setState({
+      safetyMode: "full_wipe_unattended",
+      localization: {
+        locale: "zh_CN.UTF-8",
+        timezone: "Asia/Shanghai",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "cn",
+      },
+      experience: {
+        ime_preset: "pinyin",
+        cjk_font_tuning: true,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        windows_like_desktop: true,
+        zero_snap_experience: true,
+        dev_toolchain: false,
+        container_runtime: "none",
+      },
+      mirrors: { iso: ["https://stale.example/iso"], pkg: [], flathub: [], use_mirrors: true },
+    });
+    useAppStore.getState().applyRecipe({
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: true,
+        windows_like_desktop: true,
+        zero_snap_experience: true,
+      },
+      software: { preset_ids: [], curated_ids: ["firefox"], flatpak_ids: [] },
+    });
+    const st = useAppStore.getState();
+    expect(st.safetyMode).toBe("interactive_storage");
+    expect(st.experience.ime_preset).toBe("pinyin");
+    expect(st.experience.cjk_font_tuning).toBe(true);
+    expect(st.experience.gaming_ready).toBe(true);
+    expect(st.mirrors.iso).toEqual([]);
+  });
+
+  it("anchors target_disk_serial only for single-disk this_pc full wipe and resets local ISO when leaving raw_iso", () => {
+    useAppStore.setState({
+      safetyMode: "full_wipe_unattended",
+      targetPcScope: "this_pc",
+      hostPreflight: {
+        firmware: "uefi",
+        secure_boot: true,
+        gpus: [],
+        intel_rst_vmd_active: false,
+        fast_startup_enabled: false,
+        bitlocker_active: false,
+        wifi_adapters: [],
+        advisories: [],
+        internal_disks: [
+          {
+            disk_number: 0,
+            model: "NVMe SSD",
+            serial: "SN-SINGLE-001",
+            size_bytes: 512 * 1024 ** 3,
+            unallocated_bytes: 200 * 1024 ** 3,
+            has_esp: true,
+          },
+        ],
+      },
+    });
+    expect(useAppStore.getState().buildPreviewIntent().target.target_disk_serial).toBe(
+      "SN-SINGLE-001",
+    );
+    useAppStore.getState().setTargetPcScope("other_pc");
+    expect(useAppStore.getState().buildPreviewIntent().target.target_disk_serial).toBeUndefined();
+
+    useAppStore.setState({
+      output: {
+        mode: "usb_uefi",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+      },
+    });
+    useAppStore.getState().setOutputMode("raw_iso_pass_through");
+    expect(useAppStore.getState().output.iso_source.kind).toBe("local");
+    useAppStore.getState().setOutputMode("usb_uefi");
+    expect(useAppStore.getState().output.iso_source.kind).toBe("download");
+  });
+
+  it("keeps pipeline progress monotonic across post-flash read-back verification", () => {
+    let pct = 0;
+    pct = computePipelineProgress({ phase: "writing_files", bytes_done: 900, bytes_total: 1000 }, pct);
+    expect(pct).toBeGreaterThanOrEqual(90);
+    const afterVerify = computePipelineProgress(
+      { phase: "verifying_checksum", bytes_done: 500, bytes_total: 1000 },
+      pct,
+    );
+    expect(afterVerify).toBeGreaterThanOrEqual(pct);
+    expect(afterVerify).toBeLessThanOrEqual(99);
   });
 });

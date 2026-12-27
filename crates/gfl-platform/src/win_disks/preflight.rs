@@ -87,10 +87,136 @@ fn read_i64_ne(buf: &[u8], offset: usize) -> i64 {
         .unwrap_or(0)
 }
 
+/// Probe a single physical drive's `(largest_unallocated_bytes, has_gpt_esp)` via read-only
+/// `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`.
+fn probe_disk_layout_stats(num: u32, size_bytes: u64) -> Option<(u64, bool)> {
+    const ONE_MIB: u64 = 1024 * 1024;
+    let path = format!(r"\\.\PhysicalDrive{num}");
+    let handle = open_metadata_handle(&path)?;
+
+    // 128-partition GPT layouts require ~18.5 KiB; start at 32 KiB and retry up to 128 KiB
+    // on `ERROR_INSUFFICIENT_BUFFER` / `ERROR_MORE_DATA`.
+    let mut buf_size = 32 * 1024usize;
+    let mut buf = vec![0u8; buf_size];
+    let mut returned = 0u32;
+    let mut ok = 0;
+    for _ in 0..3 {
+        buf.resize(buf_size, 0);
+        returned = 0;
+        ok = unsafe {
+            DeviceIoControl(
+                handle.0,
+                IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                std::ptr::null(),
+                0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &raw mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            break;
+        }
+        let err = unsafe { GetLastError() };
+        if (err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) && buf_size < 128 * 1024 {
+            buf_size = (buf_size * 2).min(128 * 1024);
+        } else {
+            break;
+        }
+    }
+    if ok == 0 || (returned as usize) < offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry) {
+        return None;
+    }
+    let valid = &buf[..(returned as usize).min(buf.len())];
+    let part_style = read_u32_ne(
+        valid,
+        offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionStyle),
+    );
+    let part_count = read_u32_ne(
+        valid,
+        offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionCount),
+    ) as usize;
+
+    if part_style == PARTITION_STYLE_RAW as u32 || part_count == 0 {
+        return Some((size_bytes, false));
+    }
+
+    let (usable_start, usable_end) = if part_style == PARTITION_STYLE_GPT as u32 {
+        let union_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, Anonymous);
+        let start = read_i64_ne(
+            valid,
+            union_off + offset_of!(DRIVE_LAYOUT_INFORMATION_GPT, StartingUsableOffset),
+        );
+        let len = read_i64_ne(
+            valid,
+            union_off + offset_of!(DRIVE_LAYOUT_INFORMATION_GPT, UsableLength),
+        );
+        if start >= 0 && len > 0 {
+            (start as u64, (start as u64).saturating_add(len as u64))
+        } else {
+            (ONE_MIB, size_bytes.saturating_sub(ONE_MIB))
+        }
+    } else {
+        (ONE_MIB, size_bytes)
+    };
+
+    let entries_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+    let entry_stride = size_of::<PARTITION_INFORMATION_EX>();
+    let mut occupied = Vec::new();
+    let mut has_esp = false;
+    for idx in 0..part_count.min(128) {
+        let Some(base) = idx
+            .checked_mul(entry_stride)
+            .and_then(|o| entries_off.checked_add(o))
+        else {
+            break;
+        };
+        if base.saturating_add(entry_stride) > valid.len() {
+            break;
+        }
+        let start = read_i64_ne(
+            valid,
+            base + offset_of!(PARTITION_INFORMATION_EX, StartingOffset),
+        );
+        let len = read_i64_ne(
+            valid,
+            base + offset_of!(PARTITION_INFORMATION_EX, PartitionLength),
+        );
+        if start < 0 || len <= 0 {
+            continue;
+        }
+        let entry_union_off = base + offset_of!(PARTITION_INFORMATION_EX, Anonymous);
+        if part_style == PARTITION_STYLE_MBR as u32 {
+            let mbr_type = valid
+                .get(entry_union_off + offset_of!(PARTITION_INFORMATION_MBR, PartitionType))
+                .copied()
+                .unwrap_or(0);
+            // Skip unused MBR slots (0x00) and extended container envelopes (0x05, 0x0F).
+            if matches!(mbr_type, 0x00 | 0x05 | 0x0F) {
+                continue;
+            }
+        } else if part_style == PARTITION_STYLE_GPT as u32 {
+            let guid_off = entry_union_off + offset_of!(PARTITION_INFORMATION_GPT, PartitionType);
+            if let Some(guid_bytes) = valid.get(guid_off..guid_off + 16) {
+                if guid_bytes.iter().all(|&b| b == 0) {
+                    continue;
+                }
+                if guid_bytes == GPT_ESP_TYPE_GUID_BYTES.as_slice() {
+                    has_esp = true;
+                }
+            }
+        }
+        occupied.push((start as u64, len as u64));
+    }
+
+    let gap = compute_largest_unallocated_extent(usable_start, usable_end, &occupied);
+    Some((gap, has_esp))
+}
+
 /// Read-only, unprivileged scan across internal (non-USB) physical disks to find the largest
 /// contiguous unallocated space available for a dual-boot Linux installation.
 pub(crate) fn probe_max_internal_unallocated_bytes() -> Option<u64> {
-    const ONE_MIB: u64 = 1024 * 1024;
     let sys_disks = system_disk_numbers().unwrap_or_default();
     let mut saw_internal = false;
     let mut max_unalloc = 0u64;
@@ -106,130 +232,10 @@ pub(crate) fn probe_max_internal_unallocated_bytes() -> Option<u64> {
         {
             continue;
         }
-        let path = format!(r"\\.\PhysicalDrive{num}");
-        let Some(handle) = open_metadata_handle(&path) else {
-            continue;
-        };
-
-        // 128-partition GPT layouts require ~18.5 KiB; start at 32 KiB and retry up to 128 KiB
-        // on `ERROR_INSUFFICIENT_BUFFER` / `ERROR_MORE_DATA`.
-        let mut buf_size = 32 * 1024usize;
-        let mut buf = vec![0u8; buf_size];
-        let mut returned = 0u32;
-        let mut ok = 0;
-        for _ in 0..3 {
-            buf.resize(buf_size, 0);
-            returned = 0;
-            ok = unsafe {
-                DeviceIoControl(
-                    handle.0,
-                    IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
-                    std::ptr::null(),
-                    0,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &raw mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok != 0 {
-                break;
-            }
-            let err = unsafe { GetLastError() };
-            if (err == ERROR_INSUFFICIENT_BUFFER || err == ERROR_MORE_DATA) && buf_size < 128 * 1024
-            {
-                buf_size = (buf_size * 2).min(128 * 1024);
-            } else {
-                break;
-            }
+        if let Some((gap, _)) = probe_disk_layout_stats(num, disk.size_bytes) {
+            saw_internal = true;
+            max_unalloc = max_unalloc.max(gap);
         }
-        if ok == 0 || (returned as usize) < offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
-        {
-            continue;
-        }
-        saw_internal = true;
-        let valid = &buf[..(returned as usize).min(buf.len())];
-        let part_style = read_u32_ne(
-            valid,
-            offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionStyle),
-        );
-        let part_count = read_u32_ne(
-            valid,
-            offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionCount),
-        ) as usize;
-
-        if part_style == PARTITION_STYLE_RAW as u32 || part_count == 0 {
-            max_unalloc = max_unalloc.max(disk.size_bytes);
-            continue;
-        }
-
-        let (usable_start, usable_end) = if part_style == PARTITION_STYLE_GPT as u32 {
-            let union_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, Anonymous);
-            let start = read_i64_ne(
-                valid,
-                union_off + offset_of!(DRIVE_LAYOUT_INFORMATION_GPT, StartingUsableOffset),
-            );
-            let len = read_i64_ne(
-                valid,
-                union_off + offset_of!(DRIVE_LAYOUT_INFORMATION_GPT, UsableLength),
-            );
-            if start >= 0 && len > 0 {
-                (start as u64, (start as u64).saturating_add(len as u64))
-            } else {
-                (ONE_MIB, disk.size_bytes.saturating_sub(ONE_MIB))
-            }
-        } else {
-            (ONE_MIB, disk.size_bytes)
-        };
-
-        let entries_off = offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
-        let entry_stride = size_of::<PARTITION_INFORMATION_EX>();
-        let mut occupied = Vec::new();
-        for idx in 0..part_count.min(128) {
-            let Some(base) = idx
-                .checked_mul(entry_stride)
-                .and_then(|o| entries_off.checked_add(o))
-            else {
-                break;
-            };
-            if base.saturating_add(entry_stride) > valid.len() {
-                break;
-            }
-            let start = read_i64_ne(
-                valid,
-                base + offset_of!(PARTITION_INFORMATION_EX, StartingOffset),
-            );
-            let len = read_i64_ne(
-                valid,
-                base + offset_of!(PARTITION_INFORMATION_EX, PartitionLength),
-            );
-            if start < 0 || len <= 0 {
-                continue;
-            }
-            let entry_union_off = base + offset_of!(PARTITION_INFORMATION_EX, Anonymous);
-            if part_style == PARTITION_STYLE_MBR as u32 {
-                let mbr_type = valid
-                    .get(entry_union_off + offset_of!(PARTITION_INFORMATION_MBR, PartitionType))
-                    .copied()
-                    .unwrap_or(0);
-                // Skip unused MBR slots (0x00) and extended container envelopes (0x05, 0x0F).
-                if matches!(mbr_type, 0x00 | 0x05 | 0x0F) {
-                    continue;
-                }
-            } else if part_style == PARTITION_STYLE_GPT as u32 {
-                let guid_off =
-                    entry_union_off + offset_of!(PARTITION_INFORMATION_GPT, PartitionType);
-                if let Some(guid_bytes) = valid.get(guid_off..guid_off + 16)
-                    && guid_bytes.iter().all(|&b| b == 0)
-                {
-                    continue;
-                }
-            }
-            occupied.push((start as u64, len as u64));
-        }
-
-        let gap = compute_largest_unallocated_extent(usable_start, usable_end, &occupied);
-        max_unalloc = max_unalloc.max(gap);
     }
 
     saw_internal.then_some(max_unalloc)
@@ -361,13 +367,15 @@ pub(crate) fn probe_internal_disk_anchors() -> Vec<InternalDiskAnchor> {
         {
             continue;
         }
+        let (unallocated_bytes, has_esp) =
+            probe_disk_layout_stats(num, disk.size_bytes).unwrap_or((0, disk.is_system_disk));
         anchors.push(InternalDiskAnchor {
             disk_number: disk.disk_number,
             model: disk.model,
             serial: disk.serial,
             size_bytes: disk.size_bytes,
-            unallocated_bytes: 0,
-            has_esp: disk.is_system_disk,
+            unallocated_bytes,
+            has_esp,
         });
     }
     anchors

@@ -190,6 +190,10 @@ enum Command {
         intent: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        /// Optional path to a file containing the login passphrase for sealing Wi-Fi/proxy into `secrets.age`
+        /// (falls back to `GFL_SECRETS_PASSPHRASE` env var if omitted).
+        #[arg(long)]
+        secrets_passphrase_file: Option<PathBuf>,
     },
     /// Export a secret-free shareable setup recipe (`.gfl.json` or `#r=<base64url>`) from an intent JSON.
     RecipeExport {
@@ -219,6 +223,8 @@ enum Command {
         intent: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        secrets_passphrase_file: Option<PathBuf>,
     },
     /// Pre-download Flathub OSTree static deltas into a reusable `GFL_VAULT` staging folder.
     PrefetchPackages {
@@ -266,6 +272,8 @@ enum Command {
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
         #[arg(long)]
+        secrets_passphrase_file: Option<PathBuf>,
+        #[arg(long)]
         no_mirrors: bool,
     },
     /// Stream a bootable GPT 3-Partition UEFI installer onto a USB stick and verify SHA-256.
@@ -286,6 +294,8 @@ enum Command {
         bundle_packages: bool,
         #[arg(long)]
         offline_cache_dir: Option<PathBuf>,
+        #[arg(long)]
+        secrets_passphrase_file: Option<PathBuf>,
         #[arg(long)]
         skip_checksum: bool,
         #[arg(long)]
@@ -449,7 +459,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 out,
             },
         ),
-        Command::Generate { intent, out } => commands::recipe::cmd_generate(&cat, intent, out),
+        Command::Generate {
+            intent,
+            out,
+            secrets_passphrase_file,
+        } => commands::recipe::cmd_generate(&cat, intent, out, secrets_passphrase_file),
         Command::RecipeExport {
             intent,
             name,
@@ -462,7 +476,11 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             base_intent,
             out,
         } => commands::recipe::cmd_recipe_import(&cat, recipe, base_intent, out),
-        Command::ExportVm { intent, out } => commands::usb::cmd_export_vm(&cat, intent, out),
+        Command::ExportVm {
+            intent,
+            out,
+            secrets_passphrase_file,
+        } => commands::usb::cmd_export_vm(&cat, intent, out, secrets_passphrase_file),
         Command::PrefetchPackages {
             intent,
             out,
@@ -497,16 +515,20 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             out,
             bundle_packages,
             offline_cache_dir,
+            secrets_passphrase_file,
             no_mirrors,
         } => {
             commands::usb::cmd_build_virtual_usb(
                 &cat,
-                intent,
-                iso,
-                out,
-                bundle_packages,
-                offline_cache_dir,
-                !no_mirrors,
+                commands::usb::BuildVirtualUsbCliArgs {
+                    intent_path: intent,
+                    iso,
+                    out,
+                    bundle_packages,
+                    offline_cache_dir,
+                    secrets_passphrase_file,
+                    use_mirrors: !no_mirrors,
+                },
             )
             .await
         }
@@ -519,6 +541,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             expected_serial,
             bundle_packages,
             offline_cache_dir,
+            secrets_passphrase_file,
             skip_checksum,
             no_mirrors,
             yes,
@@ -534,6 +557,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     expected_serial,
                     bundle_packages,
                     offline_cache_dir,
+                    secrets_passphrase_file,
                     skip_checksum,
                     use_mirrors: !no_mirrors,
                     yes,

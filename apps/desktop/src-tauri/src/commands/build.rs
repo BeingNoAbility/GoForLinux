@@ -2,12 +2,14 @@
 //! download, offline staging, disk verification, and virtual image creation to `gfl-engine`,
 //! plus privileged OS elevation bridging via `elevate`.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gfl_adapter::generate_payload_with_passphrase;
+use gfl_adapter::{PayloadGenOptions, generate_payload_with_options};
 use gfl_download::{DownloadEvent, OfflineCacheEvent};
 use gfl_engine::EngineError;
 use gfl_engine::download::{
@@ -22,6 +24,7 @@ use gfl_usb::{UsbLayout, UsbWriteOptions, export_vm_seed_iso};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use tauri::ipc::Channel;
+use zeroize::Zeroize;
 
 use crate::commands::{
     BUILD_CANCELLED_MSG, ThroughputMeter, client_for_proxy, ensure_not_cancelled,
@@ -31,7 +34,7 @@ use crate::elevate::{
 };
 use crate::state::AppState;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct BuildRequest {
     pub intent: UserIntent,
     #[serde(default)]
@@ -48,6 +51,31 @@ pub struct BuildRequest {
     /// `secrets.age` (`GFLSEC01`: Argon2id 64 MiB + ChaCha20-Poly1305) — NEVER logged or saved.
     #[serde(default)]
     pub secrets_passphrase: Option<String>,
+}
+
+impl fmt::Debug for BuildRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BuildRequest")
+            .field("intent", &self.intent.redacted())
+            .field("output_path", &self.output_path)
+            .field("allow_fixed_usb", &self.allow_fixed_usb)
+            .field("expected_disk_size", &self.expected_disk_size)
+            .field("expected_disk_serial", &self.expected_disk_serial)
+            .field("skip_local_checksum", &self.skip_local_checksum)
+            .field(
+                "secrets_passphrase",
+                &self.secrets_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for BuildRequest {
+    fn drop(&mut self) {
+        if let Some(ref mut pass) = self.secrets_passphrase {
+            pass.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -335,10 +363,13 @@ pub async fn execute_build(
                     "Please choose an output file path for the VM Seed ISO.".to_string()
                 })?,
         );
-        let payload = generate_payload_with_passphrase(
+        let payload = generate_payload_with_options(
             &request.intent,
             &cat,
-            request.secrets_passphrase.as_deref(),
+            &PayloadGenOptions {
+                secrets_passphrase: request.secrets_passphrase.as_deref(),
+                vault_sha256: BTreeMap::new(),
+            },
         )
         .map_err(|e| e.to_string())?;
         let _ = on_event.send(PipelineEvent::GeneratingPayload {
@@ -516,6 +547,7 @@ pub async fn execute_build(
         OfflineCacheRequest {
             intent: &request.intent,
             cat: &cat,
+            iso_path: Some(&iso_path),
             cache_root: &state.offline_cache_dir,
             bundle_flag: false,
             explicit_dir: None,
@@ -527,18 +559,27 @@ pub async fn execute_build(
     .map_err(map_engine_err)?;
     ensure_not_cancelled(&state.cancel_flag)?;
 
-    let payload = generate_payload_with_passphrase(
+    let vault_sha256 = resolved_cache
+        .manifest
+        .as_ref()
+        .map(|m| m.vault_sha256.clone())
+        .unwrap_or_default();
+    let payload = generate_payload_with_options(
         &request.intent,
         &cat,
-        request.secrets_passphrase.as_deref(),
+        &PayloadGenOptions {
+            secrets_passphrase: request.secrets_passphrase.as_deref(),
+            vault_sha256,
+        },
     )
     .map_err(|e| e.to_string())?;
     let _ = on_event.send(PipelineEvent::GeneratingPayload {
         adapter_id: payload.adapter_id.clone(),
     });
 
-    // Best-effort fetch of GPG-verified paired same-repo Ubuntu 26.04 APT `shim-signed` +
+    // Mandatory GPG-verified paired same-repo Ubuntu 26.04 APT `shim-signed` +
     // `grub-efi-amd64-signed` binaries (cached under `state.iso_cache_dir/efi-boot/`).
+    // Never silently fall back to the ISO's CD-ROM-prefix `grubx64.efi` (`U-02`).
     let paired_efi = acquire_paired_ubuntu_efi_binaries(
         &http_client,
         &EfiAcquireRequest {
@@ -552,7 +593,7 @@ pub async fn execute_build(
         },
     )
     .await
-    .ok();
+    .map_err(map_engine_err)?;
 
     match mode {
         OutputMode::VirtualUsbImage => {
@@ -569,7 +610,7 @@ pub async fn execute_build(
             let iso_clone = iso_path.clone();
             let payload_clone = payload.clone();
             let stage_clone = resolved_cache.stage_dir.clone();
-            let efi_clone = paired_efi.clone();
+            let efi_clone = Some(paired_efi.clone());
             let cancel_for_img = Arc::clone(&state.cancel_flag);
             let ch = on_event.clone();
             let (report, _) = tokio::task::spawn_blocking(move || {
@@ -631,6 +672,7 @@ pub async fn execute_build(
 
             let iso_for_preflight = iso_path.clone();
             let stage_for_preflight = resolved_cache.stage_dir.clone();
+            let efi_for_preflight = Some(paired_efi.clone());
             let disk_for_preflight = disk_id.clone();
             let exp_serial_for_preflight = expected_serial.clone();
             let (pinned_size, pinned_serial) =
@@ -653,7 +695,7 @@ pub async fn execute_build(
                         &iso_for_preflight,
                         pin_sz,
                         &UsbWriteOptions {
-                            efi_binaries: None,
+                            efi_binaries: efi_for_preflight,
                             offline_cache_dir: stage_for_preflight,
                             cancel: None,
                         },
@@ -673,6 +715,7 @@ pub async fn execute_build(
                 allow_fixed_usb: allow_fixed,
                 expected_size: pinned_size,
                 expected_serial: pinned_serial,
+                efi_binaries: Some(paired_efi),
                 offline_cache_dir: resolved_cache.stage_dir.clone(),
                 expected_iso_sha256: verified_sha.clone(),
             };

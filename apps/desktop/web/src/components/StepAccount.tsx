@@ -51,6 +51,7 @@ export function StepAccount() {
             <input
               id="gfl-input-display-name"
               type="text"
+              aria-invalid={Boolean(displayName && errors["identity.display_name"])}
               placeholder={t.account.displayNamePlaceholder}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
@@ -68,6 +69,7 @@ export function StepAccount() {
             <input
               id="gfl-input-username"
               type="text"
+              aria-invalid={Boolean(username && errors["identity.username"])}
               placeholder={t.account.usernamePlaceholder}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
@@ -85,6 +87,7 @@ export function StepAccount() {
             <input
               id="gfl-input-password"
               type="password"
+              aria-invalid={Boolean(plainPassword && errors["password"])}
               autoComplete="new-password"
               value={plainPassword}
               onChange={(e) => setPlainPassword(e.target.value)}
@@ -102,6 +105,7 @@ export function StepAccount() {
             <input
               id="gfl-input-password-confirm"
               type="password"
+              aria-invalid={Boolean(confirmPassword && errors["password.confirm"])}
               autoComplete="new-password"
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
@@ -119,6 +123,7 @@ export function StepAccount() {
             <input
               id="gfl-input-hostname"
               type="text"
+              aria-invalid={Boolean(hostname && errors["identity.hostname"])}
               placeholder={t.account.hostnamePlaceholder}
               value={hostname}
               onChange={(e) => setHostname(e.target.value)}
@@ -176,6 +181,7 @@ export function StepAccount() {
             <input
               id="gfl-input-wifi-ssid"
               type="text"
+              aria-invalid={Boolean(errors["network.wifi.ssid"])}
               value={wifi?.ssid ?? ""}
               onChange={(e) => {
                 const v = e.target.value;
@@ -184,13 +190,16 @@ export function StepAccount() {
                   setWifi({
                     ssid: v,
                     psk: wifi?.psk ?? null,
-                    security: wifi?.psk ? "wpa_psk" : "open",
-                    hidden: false,
-                    inherited_from_windows: false,
+                    security: wifi?.security ?? (wifi?.psk ? "wpa_psk" : "open"),
+                    hidden: wifi?.hidden ?? false,
+                    inherited_from_windows: wifi?.inherited_from_windows ?? false,
                   });
               }}
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
             />
+            {errors["network.wifi.ssid"] && (
+              <p className="text-xs text-danger-fg">{errors["network.wifi.ssid"]}</p>
+            )}
           </div>
           <div className="space-y-1">
             <label htmlFor="gfl-input-wifi-psk" className="text-xs font-medium block">
@@ -199,6 +208,7 @@ export function StepAccount() {
             <input
               id="gfl-input-wifi-psk"
               type="password"
+              aria-invalid={Boolean(errors["network.wifi.psk"])}
               value={wifi?.psk ?? ""}
               onChange={(e) => {
                 const v = e.target.value || null;
@@ -207,13 +217,20 @@ export function StepAccount() {
                   setWifi({
                     ssid: wifi?.ssid ?? "",
                     psk: v,
-                    security: v ? "wpa_psk" : "open",
-                    hidden: false,
+                    security: v
+                      ? wifi?.security === "wpa3_sae"
+                        ? "wpa3_sae"
+                        : "wpa_psk"
+                      : "open",
+                    hidden: wifi?.hidden ?? false,
                     inherited_from_windows: false,
                   });
               }}
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
             />
+            {errors["network.wifi.psk"] && (
+              <p className="text-xs text-danger-fg">{errors["network.wifi.psk"]}</p>
+            )}
           </div>
         </div>
       </section>
@@ -247,6 +264,7 @@ export function StepAccount() {
                 <input
                   id="gfl-input-proxy-http"
                   type="text"
+                  aria-invalid={Boolean(errors["network.proxy"])}
                   placeholder="http://127.0.0.1:7890"
                   value={proxy.http_url ?? ""}
                   onChange={(e) => setProxy({ http_url: e.target.value || null })}
@@ -282,6 +300,7 @@ export function StepAccount() {
               <textarea
                 id="gfl-textarea-ssh-keys"
                 rows={2}
+                aria-invalid={Boolean(errors["identity.ssh_authorized_keys"])}
                 value={sshKeysInput}
                 onChange={(e) => setSshKeysInput(e.target.value)}
                 placeholder="ssh-ed25519 AAAA... user@host"

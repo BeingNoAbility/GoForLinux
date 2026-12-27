@@ -2209,6 +2209,7 @@ dependencies = [
 name = "gfl-usb"
 version = "1.0.0-rc.6"
 dependencies = [
+ "base64 0.22.1",
  "crc32fast",
  "fatfs",
  "gfl-adapter",
@@ -2359,6 +2360,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

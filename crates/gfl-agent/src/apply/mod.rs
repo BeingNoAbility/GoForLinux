@@ -22,7 +22,7 @@ use crate::sys::{
 };
 
 pub use desktop::{apply_autologin, apply_dualboot_tuning};
-pub use dev::sync_container_access;
+pub use dev::{configure_docker_proxy, sync_container_access};
 pub use firstboot::{install_welcome_autostart, register_firstboot_unit, setup_ssh_keys};
 pub use hardware::{
     apply_gaming_offline_tuning, install_ntfs_steam_shortcut, run_setup_nvidia_mok,
@@ -92,16 +92,38 @@ impl Drop for SquashfsLoopMount {
     }
 }
 
-/// Loop-mount `/var/lib/gfl/staging/apt-local.sqfs` read-only, install local packages offline
-/// with zero network access, then unmount and remove the staged vault to reclaim disk space.
+fn is_valid_deb_pkg_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 2
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.')
+        })
+}
+
+/// Loop-mount `/var/lib/gfl/staging/apt-local.sqfs` read-only after verifying its pinned SHA-256
+/// against `plan-meta.json`, install local packages offline with zero network access, then unmount
+/// and remove the staged vault only after installation succeeds.
 fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
     if paths.is_sandboxed() {
         return;
     }
     let sqfs = paths.root_path(&format!("{STAGING_DIR}/apt-local.sqfs"));
+    if !sqfs.is_file() {
+        return;
+    }
+    if let Err(err) =
+        crate::installer::verify_vault_file_pinned(&sqfs, "apt-local.sqfs", &meta.vault_sha256)
+    {
+        paths.log(&err);
+        let _ = std::fs::remove_file(&sqfs);
+        return;
+    }
     let Some(guard) = SquashfsLoopMount::mount_ro(&sqfs, PathBuf::from("/run/gfl-sqfs-apt")) else {
         return;
     };
+    let mut installed_ok = false;
     let packages_idx = guard.mountpoint.join("Packages");
     if packages_idx.is_file() {
         let mut pkgs: Vec<String> = Vec::new();
@@ -109,7 +131,7 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
             for line in raw.lines() {
                 if let Some(name) = line.strip_prefix("Package:") {
                     let trimmed = name.trim();
-                    if !trimmed.is_empty()
+                    if is_valid_deb_pkg_name(trimmed)
                         && trimmed != "gnome-software-plugin-snap"
                         && !pkgs.iter().any(|p| p == trimmed)
                     {
@@ -153,6 +175,7 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
                     "Dpkg::Options::=--force-confdef",
                     "-o",
                     "Dpkg::Options::=--force-confold",
+                    "--",
                 ];
                 let pkg_refs: Vec<&str> = pkgs.iter().map(String::as_str).collect();
                 install_args.extend(pkg_refs);
@@ -162,8 +185,9 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
                     &install_args,
                     &[("DEBIAN_FRONTEND", "noninteractive")],
                 ) {
+                    installed_ok = true;
                     paths.mark_done("offline-apt-sqfs-used");
-                    if !meta.flatpak_ids.is_empty() {
+                    if !meta.flatpak_ids.is_empty() && crate::sys::command_exists("flatpak") {
                         paths.mark_done("step-flatpak-base");
                     }
                 }
@@ -172,23 +196,38 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
         }
     }
     drop(guard);
-    let _ = std::fs::remove_file(&sqfs);
+    if installed_ok {
+        let _ = std::fs::remove_file(&sqfs);
+    }
 }
 
-/// Loop-mount `/var/lib/gfl/staging/flatpak-repo.sqfs` read-only, sideload all `--system`
-/// Flatpaks offline, then unmount and remove the staged vault.
+/// Loop-mount `/var/lib/gfl/staging/flatpak-repo.sqfs` read-only after verifying its pinned SHA-256
+/// against `plan-meta.json`, sideload all `--system` Flatpaks offline, then unmount and remove the
+/// staged vault only after sideload succeeds.
 fn consume_staged_flatpak_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
     if paths.is_sandboxed() {
         return;
     }
     let sqfs = paths.root_path(&format!("{STAGING_DIR}/flatpak-repo.sqfs"));
+    if !sqfs.is_file() {
+        return;
+    }
+    if let Err(err) =
+        crate::installer::verify_vault_file_pinned(&sqfs, "flatpak-repo.sqfs", &meta.vault_sha256)
+    {
+        paths.log(&err);
+        let _ = std::fs::remove_file(&sqfs);
+        return;
+    }
     let Some(guard) = SquashfsLoopMount::mount_ro(&sqfs, PathBuf::from("/run/gfl-sqfs-flatpak"))
     else {
         return;
     };
-    let _ = flatpak_offline_sideload(paths, meta, &guard.mountpoint);
+    let sideload_ok = flatpak_offline_sideload(paths, meta, &guard.mountpoint);
     drop(guard);
-    let _ = std::fs::remove_file(&sqfs);
+    if sideload_ok {
+        let _ = std::fs::remove_file(&sqfs);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,6 +690,7 @@ mod tests {
             needs_ffmpeg_full: true,
             online_guided: vec![],
             target_disk_serial: None,
+            vault_sha256: std::collections::BTreeMap::new(),
         }
     }
 

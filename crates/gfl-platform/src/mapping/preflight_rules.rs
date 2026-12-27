@@ -1,7 +1,7 @@
 //! Hardware classification (GPU, Wi-Fi chipsets, OEM boot hotkeys) and pre-flight advisory rules.
 
 use crate::mapping::geometry::{
-    ESP_BLOCK_FREE_BYTES, ESP_WARN_FREE_BYTES, MIN_DUALBOOT_UNALLOCATED_BYTES,
+    ESP_BLOCK_FREE_BYTES, ESP_WARN_FREE_BYTES, required_dualboot_free_bytes,
 };
 use crate::{
     AdvisoryCode, AdvisorySeverity, DetectedGpu, DetectedWifiAdapter, FirmwareMode, GpuVendor,
@@ -254,6 +254,7 @@ pub struct PreflightSignals<'a> {
     pub esp_free_bytes: Option<u64>,
     pub total_ram_bytes: Option<u64>,
     pub is_apple_silicon_mac: bool,
+    pub vault_bytes: u64,
 }
 
 pub fn evaluate_preflight_advisories(
@@ -277,6 +278,7 @@ pub fn evaluate_preflight_advisories(
         esp_free_bytes: None,
         total_ram_bytes: None,
         is_apple_silicon_mac: false,
+        vault_bytes: 0,
     })
 }
 
@@ -295,6 +297,7 @@ pub fn evaluate_preflight_advisories_from_signals(
         esp_free_bytes,
         total_ram_bytes,
         is_apple_silicon_mac,
+        vault_bytes,
     } = *signals;
     let mut advisories = Vec::new();
 
@@ -303,7 +306,7 @@ pub fn evaluate_preflight_advisories_from_signals(
             code: AdvisoryCode::LegacyBiosDetected,
             severity: AdvisorySeverity::Blocker,
             title: "Legacy BIOS (CSM) boot mode detected".to_string(),
-            detail: "This PC booted in Legacy BIOS / CSM mode instead of 64-bit UEFI. Use Ventoy Bundle mode (which includes Legacy BIOS boot loaders) or switch your motherboard firmware from CSM/Legacy to UEFI 64-bit before booting the installer.".to_string(),
+            detail: "This PC booted in Legacy BIOS / CSM mode instead of 64-bit UEFI. GoForLinux requires 64-bit UEFI firmware; switch your motherboard firmware from CSM/Legacy to UEFI 64-bit before booting the installer.".to_string(),
             recommended_distro_id: None,
         });
     }
@@ -323,7 +326,7 @@ pub fn evaluate_preflight_advisories_from_signals(
             code: AdvisoryCode::NvidiaSecureBoot,
             severity: AdvisorySeverity::Info,
             title: "NVIDIA GPU with UEFI Secure Boot enabled".to_string(),
-            detail: "Ubuntu LTS installs Microsoft/Canonical pre-signed NVIDIA drivers out of the box with Secure Boot ON, whereas Fedora KDE requires a one-time MOK key enrollment on first reboot after enabling NVIDIA drivers.".to_string(),
+            detail: "Ubuntu 26.04 LTS installs Canonical/Microsoft pre-signed NVIDIA kernel modules out of the box with Secure Boot ON, or launches a guided one-time MOK enrollment wizard if your GPU requires a newer open driver.".to_string(),
             recommended_distro_id: Some("ubuntu-26.04-lts-desktop".to_string()),
         });
     }
@@ -406,17 +409,22 @@ pub fn evaluate_preflight_advisories_from_signals(
         });
     }
 
+    let required_unalloc = required_dualboot_free_bytes(vault_bytes);
     if let Some(unalloc) = max_internal_unallocated_bytes
-        && unalloc < MIN_DUALBOOT_UNALLOCATED_BYTES
+        && unalloc < required_unalloc
     {
         let unalloc_gib = unalloc as f64 / (1024.0 * 1024.0 * 1024.0);
+        let req_gib = required_unalloc as f64 / (1024.0 * 1024.0 * 1024.0);
         advisories.push(PreflightAdvisory {
             code: AdvisoryCode::LowUnallocatedDiskSpace,
             severity: AdvisorySeverity::Warning,
             title: format!(
-                "Less than 30 GiB of unallocated space on internal drives ({unalloc_gib:.1} GiB free)"
+                "Less than {req_gib:.0} GiB of unallocated space on internal drives ({unalloc_gib:.1} GiB free)"
             ),
-            detail: "If dual-booting on this PC, shrink an internal partition by at least 40–60 GiB to leave unallocated space for Linux (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive.".to_string(),
+            detail: format!(
+                "If dual-booting on this PC, shrink an internal partition by at least {:.0} GiB to leave unallocated space for Ubuntu + offline apps (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive.",
+                req_gib.max(40.0)
+            ),
             recommended_distro_id: None,
         });
     }

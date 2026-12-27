@@ -227,6 +227,7 @@ mod tests {
             esp_free_bytes: Some(25 * MIB),
             total_ram_bytes: Some(16 * gib),
             is_apple_silicon_mac: false,
+            vault_bytes: 0,
         });
         assert!(
             esp_blocker
@@ -246,6 +247,7 @@ mod tests {
             esp_free_bytes: Some(35 * MIB),
             total_ram_bytes: Some(16 * gib),
             is_apple_silicon_mac: false,
+            vault_bytes: 0,
         });
         assert!(
             esp_warn

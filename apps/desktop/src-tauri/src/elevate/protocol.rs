@@ -64,6 +64,8 @@ pub struct FlashUsbJob {
     pub expected_size: Option<u64>,
     pub expected_serial: Option<String>,
     #[serde(default)]
+    pub efi_binaries: Option<gfl_usb::EfiBootBinaries>,
+    #[serde(default)]
     pub offline_cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub expected_iso_sha256: Option<String>,

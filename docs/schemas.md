@@ -85,37 +85,38 @@
 | :--- | :--- |
 | `target.safety_mode` | `interactive_storage`（默认，仅选盘人工确认）\| `full_wipe_unattended`（全自动单盘守护清盘，禁止与 `auto_login = true` 同用；多内盘主机自动降级回交互选盘） |
 | `identity.username` | `^[a-z_][a-z0-9_-]{0,31}$`，拒绝 36 个系统保留账户名 |
-| `identity.password_sha512` | 加盐 SHA-512 crypt（`$6$...`）；导出 `intent.redacted.json` 时脱敏为 `<redacted>` |
+| `identity.password_sha512` | 纯 Rust 加盐 SHA-512 crypt（`$6$rounds=100000$...`，跨 MSVC `+crt-static` 与 Web 一致性，零 C 依赖）；导出 `intent.redacted.json` 时脱敏为 `<redacted>` |
 | `identity.ssh_authorized_keys` | 最多 16 条标准 OpenSSH 公钥（严格算法头 + Base64，禁止 `command=`/`environment=` 选项前缀） |
-| `network.wifi` | `open` \| `wpa_psk` \| `wpa3_sae`；桌面端建盘提供登录口令后封装进 `secrets.age`，U 盘零明文落盘；统一由 `gfl_schema::nm::render_wifi_nmconnection` 渲染 |
-| `network.proxy` | 仅接受 `http://`/`https://`/`socks5://`/`socks5h://`；`apply_to_target = true` 时强检目标可路由性（拒绝 `127.0.0.0/8`、`::1`、`169.254.0.0/16`、`localhost`、`host.docker.internal`）；`no_proxy` 限 `<= 1024B` 字符白名单 |
+| `network.wifi` | `open` \| `wpa_psk` \| `wpa3_sae`；存在 Wi-Fi 或目标代理时**强制 fail-closed 要求登录口令**封装为 `secrets.age`（无口令时拒绝生成明文回退）；统一由 `gfl_schema::nm::render_wifi_nmconnection` 渲染 |
+| `network.proxy` | 仅接受 `http://`/`https://`/`socks5://`/`socks5h://`；`apply_to_target = true` 时强检目标可路由性（拒绝 `127.0.0.0/8`、`::1`、`169.254.0.0/16`、`localhost`、`host.docker.internal`）；目标端解锁自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露，含凭据代理仅写入用户私有 `0600 ~/.config/environment.d/`；`no_proxy` 限 `<= 1024B` 字符白名单 |
 | `mirrors.*` | `flathub` 强制 `https://`；全部镜像地址拒绝回环/链路本地/元数据 IP |
 | `experience.zero_snap_experience` | `bool`（默认 `true`）：开启 Ubuntu 26.04 LTS Clean Flatpak 6 重零 Snap 体验护栏 |
-| `experience.ime_preset` | `none` \| `pinyin`（Ubuntu GNOME 原生 IBus `ibus-libpinyin`） |
+| `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 原生 IBus） |
 | `experience.container_runtime` | `"none"` \| `"podman_rootless"` \| `"docker"` |
-| `output.mode` | `usb_uefi`（GPT 3-Partition 原样 ISO 启动盘）\| `raw_iso_passthrough`（Tier-2 任意 ISO 直刷）\| `virtual_usb_image`（GPT 3-Partition 虚拟盘）\| `vm_seed`（`CIDATA` 种子 ISO） |
+| `output.mode` | `usb_uefi`（GPT 3-Partition 原样 ISO 启动盘）\| `raw_iso_pass_through`（Tier-2 任意 ISO 直刷）\| `virtual_usb_image`（GPT 3-Partition 虚拟盘）\| `vm_seed`（`CIDATA` 种子 ISO） |
 
 ## 2. 零明文凭据保险库：`GFLSEC01`（`gfl_schema::secrets_vault`）
 
-当宿主端收到用户登录口令（`BuildRequest.secrets_passphrase`）时，Wi-Fi 与目标代理凭据（`TargetPlanSecrets` JSON）使用纯 Rust AEAD 封装写入 `P1` 载荷 `/usr/local/lib/goforlinux/secrets.age`（`0600`），同时**从 `CIDATA` 彻底省略明文 `plan-secrets.json` 与 `goforlinux-wifi.nmconnection`**：
+只要目标端存在敏感凭据（Wi-Fi 或 `apply_to_target = true` 的代理），生成流程**强制要求**提供用户登录口令（桌面端通过 `BuildRequest.secrets_passphrase`，CLI 通过 `--secrets-passphrase-file` 或 `GFL_SECRETS_PASSPHRASE`），使用纯 Rust AEAD 封装写入 `P1` 载荷 `/var/lib/gfl/staging/secrets.age`（`0600`），同时**从 `CIDATA` 彻底省略明文 `plan-secrets.json` 与 `goforlinux-wifi.nmconnection`**（缺失口令时 fail-closed 报错拒绝回退明文）：
 - **二进制格式（48 字节固定头部作 AAD + 密文 + 16 字节 Poly1305 Tag）**：
   - `0..8`: Magic `b"GFLSEC01"`
-  - `8..12`: Argon2id `m_cost`（`65536` = 64 MiB）
+  - `8..12`: Argon2id `m_cost`（`65536` = 64 MiB；解析器强制上下界防 DoS）
   - `12..16`: Argon2id `t_cost`（`3`）
   - `16..20`: Argon2id `p_cost`（`1`）
   - `20..36`: 16 字节 CSPRNG Salt
   - `36..48`: 12 字节 ChaCha20-Poly1305 Nonce
   - `48..`: 密文 + 16 字节认证标签
-- **内存零化**：密钥与明文缓冲全部受 `Zeroizing<T>` 保护，Linux 目标端 `pam-unlock` 额外调用 `mlock` 防换页至 Swap，解锁写入 `0600` 系统配置后即刻覆写粉碎 `secrets.age` 并卸载 PAM 钩子。
+- **内存零化**：密钥、口令与 `TargetPlanSecrets`/`LocalSecrets`/`BuildRequest` 全部实现 `Zeroize` / `Zeroizing<T>`，Linux 目标端 `pam-unlock` 在 `read()` 前即 `mlock` 固定缓冲并持有至 `unseal_secrets` 完成，落盘后即刻覆写粉碎 `secrets.age` 并卸载 PAM 钩子。
 
 ## 3. 可分享装机配方：`GflRecipe`（`.gfl.json` / `#r=` / `goforlinux://`）
 
-- 严格无服务端、零凭据：仅携带 `distro_id`、`region_profile`、`experience` 与 `software`；Rust `GflRecipe::parse_json` 与 TypeScript `validateRecipe` 共同拦截 `FORBIDDEN_RECIPE_KEYS`（身份、密码、Wi-Fi、代理、清盘模式、目标盘）并钳制 `safety_mode = interactive_storage`，Base64URL 解码上限 `16 KiB`。
+- 严格无服务端、零凭据：仅携带 `distro_id`、`region_profile`、`experience` 与 `software`；Rust `GflRecipe::parse_json` 与 TypeScript `validateRecipe` 共同递归拦截全树 `FORBIDDEN_RECIPE_KEYS`（身份、密码、口令、Wi-Fi、代理、清盘模式、目标盘等）并钳制 `safety_mode = interactive_storage`，Base64URL 解码上限 `16 KiB`。
 - 同步支持 `gfl/intent.redacted.json` 导入并剥离本机身份与网络字段。
 
 ## 4. 签名目录：`RemoteCatalog`（`catalog/catalog.v1.json`）
 
-- 内置 `TRUSTED_CATALOG_PUBKEYS` 双 Ed25519 公钥轮换环（Release 禁止环境变量覆盖）+ `4 MiB` 体积上限 + `generated_at` 防回滚单调检查。
+- 内置 `TRUSTED_CATALOG_PUBKEYS` 双 Ed25519 公钥轮换环（Release 禁止环境变量覆盖）+ `4 MiB` 体积上限 + `generated_at` 防回滚单调检查 + `expires_at` 防冻结过期检查。
+- 发行版元数据包含 `efi_apt`（`component`、`shim_package`、`grub_package`、`archive_gpg_fingerprint`），驱动纯 Rust APT 签名链路动态提取配对 `shimx64.efi`/`mmx64.efi`/`grubx64.efi`；`TargetPlanMeta` 包含 `vault_sha256: BTreeMap<String, String>` 钉死全部离线 `.sqfs` 仓库哈希。
 - **四级软件分类契约**：
   1. `OFFLINE_UBUNTU_APT`（Tier-0：`flatpak`、`gnome-software`、`gnome-software-plugin-flatpak`、`ibus-libpinyin` 等，显式排除 `gnome-software-plugin-snap`）
   2. `OFFLINE_FLATHUB_OSTREE`（经 Flathub OpenPGP 验签的 Flatpak 静态增量对象）

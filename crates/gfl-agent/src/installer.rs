@@ -1,14 +1,16 @@
 //! Target-side Ubuntu Subiquity installer-stage orchestration (`gfl-agent cache-mount`,
 //! `cache-umount`, `stage-payload`).
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use gfl_schema::TargetPlanMeta;
 use serde::{Deserialize, Serialize};
 
-use crate::sys::{command_exists, join_root, write_file_mode};
+use crate::sys::{command_exists, join_root, sha256_file_hex, write_file_mode};
 
 const CACHE_DIR_CANDIDATES: &[&str] = &[
     "/cdrom/gfl/cache",
@@ -221,14 +223,55 @@ pub fn run_cache_umount(sysroot: Option<&Path>, target: Option<&Path>) -> Result
     Ok(())
 }
 
+/// Verify that a `*.sqfs` vault file's SHA-256 matches the pinned digest recorded in
+/// `plan-meta.json` (`vault_sha256`). Fails closed if unpinned, malformed, or mismatched.
+pub(crate) fn verify_vault_file_pinned(
+    path: &Path,
+    filename: &str,
+    vault_sha256: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let Some(expected) = vault_sha256.get(filename).map(|s| s.trim()) else {
+        return Err(format!(
+            "SECURITY: refusing unpinned SquashFS vault `{filename}` (not listed in plan-meta.json vault_sha256)"
+        ));
+    };
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "SECURITY: malformed vault_sha256 pin for `{filename}`"
+        ));
+    }
+    let actual =
+        sha256_file_hex(path).map_err(|e| format!("failed to hash {}: {e}", path.display()))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(format!(
+            "SECURITY: SHA-256 mismatch for SquashFS vault `{filename}`: expected {}, got {actual}",
+            expected.to_ascii_lowercase()
+        ));
+    }
+    Ok(())
+}
+
+fn derive_plan_meta_path_from_staging(target_dir: &Path) -> Option<PathBuf> {
+    let mut anc = target_dir;
+    // Strip trailing `var/lib/gfl/staging` (4 components) to recover target root (`/target` or sandbox root).
+    for expected in ["staging", "gfl", "lib", "var"] {
+        if anc.file_name().and_then(|n| n.to_str()) != Some(expected) {
+            return None;
+        }
+        anc = anc.parent()?;
+    }
+    Some(anc.join("usr/local/lib/goforlinux/plan-meta.json"))
+}
+
 /// Copy `*.sqfs` vaults (`apt-local.sqfs`, `flatpak-repo.sqfs`) and `gfl-cache-manifest.json`
 /// from `P3 (GFL_VAULT)` onto internal target storage (`/target/var/lib/gfl/staging/`) during
-/// Subiquity `late-commands`, so the user can unplug the USB stick immediately at reboot.
+/// Subiquity `late-commands`, verifying every `.sqfs` SHA-256 against `plan-meta.json` fail-closed.
 pub fn run_stage_vault(
     from_dir: Option<&Path>,
     target_dir: &Path,
     by_label_dir: &Path,
     mount_dir: &Path,
+    meta_path: Option<&Path>,
 ) -> Result<(), String> {
     let mut _guard: Option<TempMountGuard> = None;
     let src_dir = if let Some(d) = from_dir {
@@ -278,6 +321,14 @@ pub fn run_stage_vault(
         mp
     };
 
+    let resolved_meta_path = meta_path
+        .map(Path::to_path_buf)
+        .or_else(|| derive_plan_meta_path_from_staging(target_dir));
+    let loaded_meta: Option<TargetPlanMeta> = resolved_meta_path
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+
     ensure_dir_0755(target_dir).map_err(|e| format!("create {}: {e}", target_dir.display()))?;
     for entry in fs::read_dir(&src_dir).map_err(|e| format!("read {}: {e}", src_dir.display()))? {
         let entry = entry.map_err(|e| e.to_string())?;
@@ -285,7 +336,26 @@ pub fn run_stage_vault(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".sqfs") || name == "gfl-cache-manifest.json" {
+        if name.ends_with(".sqfs") {
+            let Some(ref meta) = loaded_meta else {
+                return Err(format!(
+                    "SECURITY: refusing to stage `{name}` without readable plan-meta.json vault_sha256 pins"
+                ));
+            };
+            let dst = target_dir.join(&name);
+            fs::copy(entry.path(), &dst).map_err(|e| {
+                format!("copy {} -> {}: {e}", entry.path().display(), dst.display())
+            })?;
+            if let Err(err) = verify_vault_file_pinned(&dst, &name, &meta.vault_sha256) {
+                let _ = fs::remove_file(&dst);
+                return Err(err);
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o644));
+            }
+        } else if name == "gfl-cache-manifest.json" {
             let dst = target_dir.join(&name);
             fs::copy(entry.path(), &dst).map_err(|e| {
                 format!("copy {} -> {}: {e}", entry.path().display(), dst.display())
@@ -501,5 +571,104 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn stage_vault_verifies_pinned_sha256_and_rejects_tampered_or_unpinned_sqfs() {
+        use gfl_schema::{ContainerRuntime, DistroFamily, ImePreset, RegionProfile};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("vault");
+        let target_root = tmp.path().join("target");
+        let target_staging = target_root.join("var/lib/gfl/staging");
+        let meta_file = target_root.join("usr/local/lib/goforlinux/plan-meta.json");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(meta_file.parent().unwrap()).unwrap();
+
+        let payload_bytes = b"hsqs-fake-squashfs-content-v2";
+        fs::write(src.join("apt-local.sqfs"), payload_bytes).unwrap();
+        let digest = sha256_file_hex(&src.join("apt-local.sqfs")).unwrap();
+
+        let mut pins = BTreeMap::new();
+        pins.insert("apt-local.sqfs".to_string(), digest);
+        let meta = TargetPlanMeta {
+            schema_version: 2,
+            gfl_version: "2.0.0".into(),
+            distro_id: "ubuntu-26.04-lts-desktop".into(),
+            family: DistroFamily::Ubuntu,
+            dualboot_safe: true,
+            ubuntu_codename: "resolute".into(),
+            region: RegionProfile::Global,
+            username: "alex".into(),
+            display_name: "Alex".into(),
+            hostname: "alex-pc".into(),
+            locale: "en_US.UTF-8".into(),
+            timezone: "UTC".into(),
+            keyboard_layout: "us".into(),
+            keyboard_variant: None,
+            ime_preset: ImePreset::None,
+            cjk_font_tuning: false,
+            multimedia_codecs: false,
+            auto_gpu_driver: false,
+            gaming_ready: false,
+            windows_like_desktop: false,
+            zero_snap_experience: true,
+            default_browser_desktop: "org.mozilla.firefox.desktop".into(),
+            dev_toolchain: false,
+            container_runtime: ContainerRuntime::None,
+            recipe_share_url: "https://beingnoability.github.io/GoForLinux/".into(),
+            auto_login: false,
+            enable_ssh_server: false,
+            ssh_authorized_keys: vec![],
+            use_mirrors: false,
+            pkg_mirrors: vec![],
+            flathub_mirrors: vec![],
+            apt_packages: vec![],
+            vendor_apt_repos: vec![],
+            flatpak_ids: vec![],
+            needs_ffmpeg_full: false,
+            online_guided: vec![],
+            target_disk_serial: None,
+            vault_sha256: pins,
+        };
+        fs::write(&meta_file, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+
+        // 1. Pinned vault stages cleanly.
+        run_stage_vault(
+            Some(&src),
+            &target_staging,
+            &tmp.path().join("by-label"),
+            &tmp.path().join("mnt"),
+            None,
+        )
+        .unwrap();
+        assert!(target_staging.join("apt-local.sqfs").is_file());
+
+        // 2. Tampered vault fails closed AND deletes destination file!
+        fs::write(src.join("apt-local.sqfs"), b"tampered-bytes").unwrap();
+        let err = run_stage_vault(
+            Some(&src),
+            &target_staging,
+            &tmp.path().join("by-label"),
+            &tmp.path().join("mnt"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        assert!(!target_staging.join("apt-local.sqfs").exists());
+
+        // 3. Unpinned extra `.sqfs` fails closed!
+        fs::write(src.join("apt-local.sqfs"), payload_bytes).unwrap();
+        fs::write(src.join("evil.sqfs"), b"evil").unwrap();
+        let err2 = run_stage_vault(
+            Some(&src),
+            &target_staging,
+            &tmp.path().join("by-label"),
+            &tmp.path().join("mnt"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err2.contains("unpinned"), "{err2}");
+        assert!(!target_staging.join("evil.sqfs").exists());
     }
 }

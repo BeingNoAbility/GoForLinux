@@ -23,10 +23,11 @@ pub use deb_extract::{
 pub use gvariant::is_safe_ostree_ref;
 pub use offline_cache::{
     AptVaultPrefetchRequest, AptVaultPrefetchResult, FlatpakLiveVerificationReport,
-    FlatpakLiveVerifyRequest, FlatpakRefVerification, MAX_OSTREE_META_BYTES, OfflineCacheEvent,
-    OfflineCacheManifest, OfflineCacheStatus, clear_offline_cache_dir, inspect_offline_cache_dir,
-    intent_has_offline_bundle_targets, ostree_arch_for_distro, prefetch_apt_squashfs_vault,
-    prefetch_offline_bundle, verify_flatpak_ostree_refs_live,
+    FlatpakLiveVerifyRequest, FlatpakRefVerification, MAX_OSTREE_META_BYTES, OfflineBundleRequest,
+    OfflineCacheEvent, OfflineCacheManifest, OfflineCacheStatus, clear_offline_cache_dir,
+    inspect_offline_cache_dir, intent_has_offline_bundle_targets, ostree_arch_for_distro,
+    prefetch_apt_squashfs_vault, prefetch_offline_bundle, prefetch_offline_bundle_with_request,
+    verify_flatpak_ostree_refs_live,
 };
 pub use openpgp::{
     FLATHUB_OSTREE_FP, GOOGLE_APT_FP, MICROSOFT_APT_FP, TrustedKeyring, UBUNTU_ARCHIVE_FP,
@@ -180,8 +181,19 @@ pub async fn resolve_expected_sha256(
         return Err(DownloadError::Checksum("empty checksum_url".into()));
     }
     let raw = fetch_checksum_document_bytes(client, &iso.checksum_url).await?;
-    if openpgp::is_official_ubuntu_checksum_url(&iso.checksum_url) {
-        let sig_url = format!("{}.gpg", iso.checksum_url);
+    let sig_url_opt = iso.checksum_sig_url.clone().or_else(|| {
+        openpgp::is_official_ubuntu_checksum_url(&iso.checksum_url)
+            .then(|| format!("{}.gpg", iso.checksum_url))
+    });
+    if let Some(sig_url) = sig_url_opt {
+        if let Some(fpr) = iso.gpg_fingerprint.as_deref()
+            && !fpr.eq_ignore_ascii_case(openpgp::UBUNTU_CDIMAGE_FP)
+        {
+            return Err(DownloadError::Checksum(format!(
+                "catalog ISO gpg_fingerprint `{fpr}` does not match pinned Ubuntu CD Image key `{}`",
+                openpgp::UBUNTU_CDIMAGE_FP
+            )));
+        }
         let sig_resp = client
             .get(&sig_url)
             .timeout(Duration::from_secs(20))

@@ -126,6 +126,7 @@ export interface OfflineCacheStatus {
   total_bytes: number;
   ostree_objects_count: number;
   ostree_bytes: number;
+  vault_sha256?: Record<string, string>;
 }
 
 export interface RestoreUsbRequest {
@@ -249,8 +250,18 @@ export interface IsoSpec {
   filename: string;
   size_bytes: number;
   sha256?: string | null;
+  official_url?: string | null;
   checksum_url: string;
+  checksum_sig_url?: string | null;
+  gpg_fingerprint?: string | null;
   relative_path: string;
+}
+
+export interface EfiAptPairSpec {
+  component: string;
+  shim_package: string;
+  grub_package: string;
+  archive_gpg_fingerprint: string;
 }
 
 export interface DistroPools {
@@ -270,6 +281,7 @@ export interface DistroSpec {
   scene_badge_i18n: Record<string, string>;
   summary_i18n: Record<string, string>;
   iso: IsoSpec;
+  efi_apt?: EfiAptPairSpec | null;
   pools: DistroPools;
 }
 
@@ -324,6 +336,7 @@ export interface CuratedApp {
 export interface RemoteCatalog {
   schema_version: number;
   generated_at: string;
+  expires_at?: string | null;
   distros: DistroSpec[];
   mirror_pools: Record<string, MirrorPool>;
   curated_presets: CuratedPreset[];

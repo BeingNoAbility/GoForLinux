@@ -1,9 +1,11 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gfl_adapter::generate_payload;
 use gfl_catalog::flathub::FlathubClient;
-use gfl_download::{DownloadEvent, OfflineCacheEvent, prefetch_offline_bundle};
+use gfl_download::{
+    DownloadEvent, OfflineBundleRequest, OfflineCacheEvent, prefetch_offline_bundle_with_request,
+};
 use gfl_engine::default_cache_root;
 use gfl_engine::download::{
     CatalogDownloadRequest, download_distro_iso, verify_local_iso_detailed,
@@ -58,6 +60,7 @@ pub fn make_cli_download_logger() -> impl FnMut(DownloadEvent) {
 pub async fn resolve_cli_offline_cache(
     intent: &UserIntent,
     cat: &RemoteCatalog,
+    iso_path: Option<&Path>,
     bundle_flag: bool,
     explicit_dir: Option<PathBuf>,
 ) -> Result<ResolvedOfflineCache, CliError> {
@@ -68,6 +71,7 @@ pub async fn resolve_cli_offline_cache(
         OfflineCacheRequest {
             intent,
             cat,
+            iso_path,
             cache_root: &cache_root,
             bundle_flag,
             explicit_dir,
@@ -183,26 +187,37 @@ pub async fn cmd_prefetch_packages(
         intent.mirrors.use_mirrors = false;
     }
     let _ = generate_payload(&intent, cat)?;
-    let client = build_client();
+    let client = gfl_engine::build_http_client_for_proxy(&intent.network.proxy)?;
     let cache_root = default_cache_root().join("offline-packages");
-    let manifest = prefetch_offline_bundle(&client, &intent, cat, &cache_root, &out, None, |ev| {
-        if let OfflineCacheEvent::DownloadingAsset {
-            label,
-            item_index,
-            item_total,
-            bytes_done,
-            bytes_total,
-        } = ev
-            && bytes_done == bytes_total
-            && bytes_total > 0
-        {
-            if item_index > 0 {
-                eprintln!("   [{item_index}/{item_total}] {label}");
-            } else {
-                eprintln!("   {label}");
+    let manifest = prefetch_offline_bundle_with_request(
+        &client,
+        &OfflineBundleRequest {
+            intent: &intent,
+            catalog: cat,
+            iso_path: None,
+            cache_root: &cache_root,
+            stage_dir: &out,
+            cancel_flag: None,
+        },
+        |ev| {
+            if let OfflineCacheEvent::DownloadingAsset {
+                label,
+                item_index,
+                item_total,
+                bytes_done,
+                bytes_total,
+            } = ev
+                && bytes_done == bytes_total
+                && bytes_total > 0
+            {
+                if item_index > 0 {
+                    eprintln!("   [{item_index}/{item_total}] {label}");
+                } else {
+                    eprintln!("   {label}");
+                }
             }
-        }
-    })
+        },
+    )
     .await?;
     println!(
         "Prefetched offline GFL_VAULT ({} OSTree refs, {:.1} MiB) -> {}",

@@ -2,108 +2,86 @@
 
 **English** | **[简体中文](README.zh-CN.md)**
 
-GoForLinux is a cross-platform Linux boot media and portable system workbench available on Windows, macOS, Linux, the [Online Recipe Workshop](https://beingnoability.github.io/GoForLinux/), and the `gfl` CLI. Pick your Linux edition, language, input method, graphics drivers, Wi-Fi, fast regional mirrors, and desktop apps in plain language — then create either a **Pre-Configured UEFI Installer USB** or a plug-and-boot **`Linux To Go` Portable SSD**.
+GoForLinux is a cross-platform Linux boot media studio available on Windows, macOS, Linux, the [Online Recipe Studio](https://beingnoability.github.io/GoForLinux/), and the `gfl` CLI. Pick your desktop experience, language, input method, graphics drivers, Wi-Fi, fast regional mirrors, and Flatpak/DEB apps in 4 clear steps — then build a **Pre-Configured Ubuntu 26.04 LTS UEFI Installer USB** (with verified Secure Boot & Zero-Snap Clean Flatpak UX) or flash any local Linux ISO directly.
 
-- **Online Recipe Studio**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — customize a Linux setup in your browser (zero secrets collected), share a `#r=` recipe link or QR code, and open it in the Desktop App with one click.
+- **Online Recipe Studio**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — customize a Linux setup in your browser (zero secrets collected), share a `#r=` recipe link, and open it in the Desktop App with one click.
 - **Download Desktop App & CLI**: [Latest GitHub Release](https://github.com/BeingNoAbility/GoForLinux/releases/latest) (Windows x64, macOS Apple Silicon, and Linux x86_64)
 
-## Support Tiers & Media Modes
+## Architecture & Media Modes (v2 Clean Core)
 
-### Tier 1 — Core Recommended Workflows
-1. **Pre-Configured UEFI Installer USB (PC Install & Dual-Boot)**
-   Turns an official Linux ISO into a UEFI Secure Boot-compatible installer USB for **Ubuntu 26.04 LTS**, **Fedora KDE Plasma 45**, and **Bazzite (KDE / NVIDIA RTX)**. Language, account, Wi-Fi, fast regional mirrors, GPU drivers, codecs, input methods, and selected apps are configured automatically; during installation, the installer pauses at disk selection so you choose the target drive or free partition.
-2. **`Linux To Go` Portable SSD (Run Full Linux from an External USB SSD)**
-   Streams a complete, persistent Linux desktop directly onto a 32 GB+ USB 3.2 SSD or NVMe Portable SSD. Boot on any x86_64 PC from the UEFI Boot Menu with your files, apps, and workspace stored on the external drive — without repartitioning the computer.
+### Tier 1 — Flagship Experience: Ubuntu 26.04 LTS (Clean Flatpak Edition)
+- **GPT 3-Partition Raw ISO Layout (Secure Boot Verified)**:
+  - **Partition 1 (`96 MiB` `EF00` FAT32, `LABEL=CIDATA`)**: Paired Ubuntu 26.04 APT `shimx64.efi` + `mmx64.efi` + `grubx64.efi` (Microsoft UEFI CA signed), dynamic `grub.cfg`, declarative Subiquity `user-data`, zero-plaintext encrypted `secrets.age` (`GFLSEC01`), and static musl `gfl-agent`.
+  - **Partition 2 (Exact ISO Size)**: 100% untouched byte-for-byte official `ubuntu-26.04.1-desktop-amd64.iso` (zero repacking or signature breakage).
+  - **Partition 3 (`exFAT`, `LABEL=GFL_VAULT`)**: Optional offline SquashFS 4.0 vaults (`apt-local.sqfs` + `flatpak-repo.sqfs`) built from OpenPGP-verified Ubuntu/vendor APT packages and Flathub OSTree static deltas, SHA-256 pinned in `plan-meta.json`.
+- **Zero-Snap Clean Flatpak UX**: Ships Flatpak Firefox + GNOME Software (`gnome-software-plugin-flatpak` with `gnome-software-plugin-snap` APT-pinned to `-1`), routes default browser/MIME associations cleanly, hides Snap store icons, and enables Wayland + native XWayland fractional scaling without breaking core `snapd` metadata.
+- **Safe-by-Default Dual-Boot**: Keeps Windows intact by default (`interactive-sections: [storage]`). Includes **Dual-Boot & Hardware Preflight Doctor** (Windows Fast Startup 1-click toggle, ESP free space `< 30 MiB` blocker / `< 40 MiB` warning, UEFI boot order repair, Intel RST/VMD & BitLocker checks, and per-disk unallocated space scan).
 
-### Tier 2 — Advanced & Beta Modes
-3. **Ventoy Multi-Recipe Drives, Virtual Machine Seeds & Full-Wipe Unattended *(Beta)***
-   Add one or more named auto-install setups onto an existing Ventoy USB drive without reformatting (multiple profiles can share a single official ISO), export a lightweight ~1 MiB `CIDATA` / `OEMDRV` VM seed ISO or virtual `.img` disk, or arm the single-internal-disk Full-Wipe boot entry for lab imaging.
-
-## Supported Linux Editions
-
-| Edition | Desktop Environment | Graphics & Secure Boot | Best For |
-| :--- | :--- | :--- | :--- |
-| **Ubuntu 26.04 LTS Desktop** | GNOME (optional Windows-style bottom taskbar) | Canonical-signed NVIDIA drivers work out of the box with Secure Boot on | Everyday laptops, full-stack/AI development, reviving older PCs, hassle-free dual-boot |
-| **Fedora KDE Plasma 45** | KDE Plasma 6 (bottom taskbar + Wayland VRR) | Modern Mesa graphics stack; guided desktop MOK enrollment for NVIDIA under Secure Boot | Users who prefer a familiar taskbar workflow, modern laptops, and high-refresh monitors |
-| **Bazzite Desktop (KDE)** | KDE Plasma 6 (immutable Fedora Atomic) | Pre-integrated AMD / Intel gaming drivers, Steam, Proton, GameMode, and codecs | AMD / Intel gaming rigs, living-room mini-PCs, and low-maintenance atomic updates |
-| **Bazzite Desktop (NVIDIA RTX)** | KDE Plasma 6 (immutable Fedora Atomic) | Pre-built NVIDIA Open drivers, Steam, Proton, and Wayland VRR ready on first login | RTX 20/30/40/50 & GTX 16xx gaming PCs with drivers pre-compiled in the image |
+### Tier 2 — Raw ISO Pass-Through & Virtualization Outputs
+- **Raw ISO Pass-Through (Any Linux Distro)**: Write any local Linux ISO byte-for-byte onto a verified USB drive with fake-capacity detection and 100% 4K-aligned read-back SHA-256 verification.
+- **Virtual UEFI Disk Image (`.img`) & VM Seed ISO (`.iso`)**: Export a complete GPT 3-Partition virtual USB disk or lightweight `CIDATA` cloud-init seed ISO for Hyper-V, QEMU/KVM, or VirtualBox testing.
 
 ## Downloads & Installation
 
 | Platform | Release Asset | Notes |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 (x64)** | `GoForLinux-setup-x64.exe` *(Recommended)* | Desktop installer; registers `goforlinux://` one-click recipe links |
-| **Windows 10 / 11 (x64)** | `GoForLinux-portable-x64.exe` / `GoForLinux-x64.msi` | Standalone portable executable / Enterprise & classroom MSI installer |
-| **macOS (Apple Silicon)** | `GoForLinux-macos-arm64.dmg` | Native ARM64 app for creating x86_64 PC UEFI installers and Linux To Go SSDs |
-| **Linux (x86_64)** | `GoForLinux-linux-amd64.deb` / `GoForLinux-linux-x86_64.rpm` | Native desktop packages for Ubuntu/Debian (`.deb`) and Fedora (`.rpm`) |
+| **Windows 10 / 11 (x64)** | `GoForLinux-setup-x64.exe` *(Recommended)* | Desktop installer (bundles isolated `gfl-helper.exe`); registers `goforlinux://` one-click recipe links |
+| **Windows 10 / 11 (x64)** | `GoForLinux-portable-x64.exe` + `gfl-helper.exe` / `GoForLinux-x64.msi` | Portable GUI (keep `gfl-helper.exe` beside it) / Enterprise MSI installer |
+| **macOS (Apple Silicon)** | `GoForLinux-macos-arm64.dmg` | Native ARM64 app (bundles `gfl-helper` inside `GoForLinux.app`) for creating x86_64 PC UEFI installers |
+| **Linux (x86_64)** | `GoForLinux-linux-amd64.deb` / `GoForLinux-linux-x86_64.rpm` | Native desktop packages installing `/usr/libexec/gfl-helper` + Polkit authorization policy |
 | **Command-Line (`gfl`)** | `gfl.exe` / `gfl-macos-arm64` / `gfl-linux-x86_64` | Single-binary headless CLI for lab automation, sysadmins, and CI scripts |
 
 First-run notes:
-- **Windows**: If Windows Defender SmartScreen prompts on first launch, click **More info -> Run anyway**. The app runs as a standard user and requests Administrator permission only when writing to a physical USB drive.
-- **macOS**: Drag `GoForLinux` into `Applications`. If Gatekeeper blocks the unsigned open-source build, run `xattr -cr /Applications/GoForLinux.app` once in Terminal.
-- **Checksum Verification**: Releases include `SHA256SUMS.txt` and GitHub build provenance attestations (`gh attestation verify <file> --repo BeingNoAbility/GoForLinux`).
+- **Windows**: If Windows Defender SmartScreen prompts on first launch, click **More info -> Run anyway**. The GUI runs unprivileged (`asInvoker`) and launches the isolated 5-primitive `gfl-helper.exe` via UAC only when writing to a physical USB drive or toggling Fast Startup / UEFI boot order.
+- **macOS**: Drag `GoForLinux` into `Applications`. On ad-hoc signed community builds, run `xattr -cr /Applications/GoForLinux.app` once in Terminal.
+- **Checksum Verification**: Releases include `SHA256SUMS.txt` and GitHub SLSA Build Provenance attestations (`gh attestation verify <file> --repo BeingNoAbility/GoForLinux`).
 
-## Quick Start
+## Key Security & Engineering Guarantees
 
-### Option A: Create a `Linux To Go` Portable SSD
-
-1. **Connect a Fast USB SSD**: Plug in a **32 GB+** (128 GB – 1 TB recommended) USB 3.2 SSD flash drive or NVMe Portable SSD enclosure. In Step 4, click **Show External Portable SSDs** if your NVMe enclosure reports as a fixed drive.
-2. **Choose Mode, Apps & Account**: In Step 1 (**System & Mode**), choose **`Linux To Go (Portable SSD)`** and pick Ubuntu, Fedora KDE, or Bazzite; pick apps in Step 2 (**Apps**), configure your account/Wi-Fi in Step 3 (**Account & Network**), and run the 1-second `4K` speed check (`>= 5.0 MB/s`) in Step 4 (**Review & Create**).
-3. **Flash & Boot Anywhere**: Click **Create Portable Linux SSD**. When finished, plug the drive into a USB 3.2 or Thunderbolt port on any 64-bit PC and select it from the UEFI Boot Menu. On first boot, the system automatically expands to fill your full SSD capacity and applies your account, Wi-Fi, and bundled apps.
-
-### Option B: Dual-Boot Alongside Windows
-
-1. **Follow the Built-In Prep Checklist in Step 4**:
-   - Choose **For THIS PC** in Step 4 to see interactive host readiness checks (Windows Fast Startup, BitLocker, Intel VMD Safe Mode guide with 1-click `bcdedit` copy, and disk space). Choose **For ANOTHER PC** to hide local host warnings.
-   - Open Windows **Disk Management** (`diskmgmt.msc`) to shrink a partition (60 GB+ recommended, leaving **Unallocated** space) and disable **Fast Startup** in **Power Options** (`powercfg.cpl`).
-2. **Configure & Flash USB**: Launch GoForLinux (or open a `goforlinux://` link / paste a `#r=` link from the [Online Recipe Studio](https://beingnoability.github.io/GoForLinux/) via **Recipes & Share -> Paste from Clipboard**), pick your edition and apps, set and confirm your Linux username and password, insert an 8 GB+ USB stick (16 GB+ if you enable optional offline app pre-bundling), and click **Create Pre-Configured Boot Media**. Partition headers and boot files are verified automatically before finishing.
-3. **Scan the Boot-Key Card & Reboot**: On the dedicated Completion Screen, select your PC brand (ASUS, Lenovo, ThinkPad, Dell, HP, Acer, MSI, Gigabyte) and scan the `168×168` offline QR cheat-sheet with your phone for boot-menu hotkeys and target-language disk instructions. Reboot from USB into **`GoForLinux: Safe Preconfigured Install`** and select your free space.
-
-## Key Capabilities
-
-- **Regional Mirror Speedtest & Optional Offline App Pre-Bundling (`GFLCACHE`)**: Probes ISO, system package, RPM Fusion, and Flathub mirrors concurrently for your region (Global, Mainland China, Japan, Korea). Offline pre-bundling (`GFLCACHE`) is **opt-in** so standard 8 GB USB sticks stay fast and slim (apps install online automatically); enable it on 16 GB+ drives to pre-bundle Flatpaks and verified `.deb`/`.rpm` packages onto the USB for zero-network installation.
-- **Desktop Comfort, Graphics & PC Gaming**: Configures NVIDIA/AMD drivers, MP4/H.264/HEVC codecs, Wayland fractional scaling, Variable Refresh Rate (VRR), 32-bit Vulkan, GameMode, and MangoHud. Includes `gfl-ntfs-steam-helper` for linking existing Windows NTFS `SteamLibrary` folders cleanly under Steam Proton.
-- **Input Methods & Developer Tooling**: Optional Pinyin, Japanese Mozc, and Korean Hangul input methods with crisp CJK font rendering; optional compiler toolchain (Git, C/C++, CMake, Python, `ripgrep`, JetBrains Mono), Rootless Podman or Docker Engine, SSH authorized keys, and `~/dotfiles` repository cloning.
-- **Web Recipe Studio & Top-500 Static Flathub Index**: Search 500 popular Flathub apps with real icons right in the browser (mobile-optimized handoff with QR & `#r=` copy link), and import into the Desktop App via `goforlinux://` deep links or **Recipes & Share -> Paste from Clipboard**.
-- **Disk & Cache Tools + 1-Click USB Capacity Restore**: Manage cached ISOs / `GFLCACHE` bundles and restore any multi-partition boot stick back to a full-capacity `FAT32` or `exFAT` drive inside the dedicated **Disk & Cache Tools** drawer.
-- **Supply-Chain Hardening**: Signed catalogs verified via Ed25519 Minisign key rotation ring; first-party Linux To Go releases publish immutable dated snapshots (`togo-YYYY-MM-DD`) alongside `SHA256SUMS.minisig` enforcement (when `GFL_TOGO_MINISIGN_KEY` is configured).
+- **Zero-Plaintext `secrets.age` + Self-Destructing PAM Unlock**: Wi-Fi PSKs and target proxy credentials are sealed with `GFLSEC01` (Argon2id 64 MiB + ChaCha20-Poly1305) using the user's login passphrase — fail-closed, never stored in plaintext on the USB stick. On first GDM login, `gfl-agent pam-unlock` decrypts in `mlock`ed memory, writes `0600` NetworkManager & user-scoped proxy configs (`socks5h://` to prevent DNS leaks), shreds `secrets.age`, and removes the PAM hook.
+- **Cryptographic Supply Chain**: Signed catalog (`Ed25519` Minisign key rotation ring with `expires_at` anti-freeze check), pinned OpenPGP fingerprints for Ubuntu Archive, Microsoft, Google, and Flathub, paired EFI `.deb` extraction, and SHA-256 pinned `GFL_VAULT` SquashFS mounting.
+- **Honest 4-Tier Software Badges**: Every app shows whether it installs offline (`APT`, `Signed Repo`, `Flatpak`) or opens an official online guide (`Online Guided Link`) — zero unsigned downloads or hidden fallbacks.
+- **Fake-Capacity USB Probe & Windows Lock Diagnostics**: Probes removable USB drives against fake-capacity wrap-around before writing, runs 4K-aligned cache-bypassed read-back verification, and identifies locking processes via Windows Restart Manager on access errors.
+- **Zero-Secret Offline QR Boot Cheat-Sheet & 1-Click USB Capacity Restore**: Generates an offline QR card with OEM boot hotkeys (ASUS, Lenovo, ThinkPad, Dell, HP, Acer, MSI, Gigabyte) and restores any bootable USB stick back to a full-capacity `FAT32`/`exFAT` drive inside **Disk & Cache Tools**.
 
 ## Command-Line (`gfl`) Examples
 
 ```bash
-# Browse available editions, scenario bundles, and curated apps
-gfl catalog --region global
+# Inspect catalog editions, starter bundles, and curated apps
+gfl catalog --region cn
 
-# Initialize an intent file from a shared recipe URL
+# Initialize an intent JSON from a shared #r= recipe link
 gfl init-intent --recipe "https://beingnoability.github.io/GoForLinux/#r=..." --user alex --out intent.json
 
-# Benchmark an external USB SSD and stream a Linux To Go portable workstation
-gfl benchmark-disk --disk /dev/sdb --allow-fixed-usb
-gfl flash-togo --intent intent.json --disk /dev/sdb --allow-fixed-usb --bundle-packages --yes
+# Generate CIDATA payload (pass --secrets-passphrase-file when Wi-Fi or target proxy is configured)
+gfl generate --intent intent.json --out ./payload-out --secrets-passphrase-file ./passphrase.txt
 
-# Flash a standard UEFI installer USB, verify integrity, or restore full exFAT/FAT32 capacity
-gfl flash-usb --intent intent.json --iso ./ubuntu-26.04.1-desktop-amd64.iso --disk /dev/sdb --yes
+# Build a GPT 3-Partition virtual UEFI USB image (.img) or VM cloud-init seed ISO
+gfl build-virtual-usb --intent intent.json --iso ./ubuntu-26.04.1-desktop-amd64.iso --out ./ubuntu-usb.img --secrets-passphrase-file ./passphrase.txt
+gfl export-vm --intent intent.json --out ./seed.iso --secrets-passphrase-file ./passphrase.txt
+
+# Flash a pre-configured UEFI USB, verify integrity, or restore full exFAT/FAT32 capacity
+gfl flash-usb --intent intent.json --iso ./ubuntu-26.04.1-desktop-amd64.iso --disk /dev/sdb --secrets-passphrase-file ./passphrase.txt --yes
 gfl verify-usb --disk /dev/sdb
 gfl restore-usb --disk /dev/sdb --label USB_DRIVE --yes
-
-# List or remove auto-install profiles on an existing Ventoy drive
-gfl ventoy-list --dir /Volumes/Ventoy
-gfl ventoy-remove --dir /Volumes/Ventoy --template /gfl/ventoy/ubuntu-26.04-lts-desktop--alex-safe.yaml
 ```
 
 ## Building from Source
 
-Prerequisites: Rust stable toolchain (with `x86_64-unknown-linux-musl` target for the static in-guest `gfl-agent`) and Node.js 22+ (building the Linux desktop GUI also requires `libwebkit2gtk-4.1-dev` and `libayatana-appindicator3-dev`).
+Prerequisites: Rust stable toolchain (with `x86_64-unknown-linux-musl` target for static in-guest `gfl-agent`) and Node.js 22+ (building the Linux desktop GUI also requires `libwebkit2gtk-4.1-dev` and `libayatana-appindicator3-dev`).
 
 ```bash
-# 1. Build the static musl in-guest provisioning agent embedded by gfl-adapter
+# 1. Build static musl gfl-agent FIRST (embedded by gfl-adapter)
 rustup target add x86_64-unknown-linux-musl
 cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 
-# 2. Run frontend tests, typecheck, and both Desktop & Web Recipe Studio builds
-cd apps/desktop/web && npm ci && npm test && npm run typecheck && npm run build:desktop && npm run build:web
+# 2. Run frontend tests, typecheck, Desktop & Web Recipe Studio builds, and Playwright + axe-core WCAG 2.1 AA audit
+cd apps/desktop/web && npm ci && npm run typecheck && npm test && npm run build:desktop && npm run build:web
+cd ../../.. && node scripts/verify-ui-playwright.mjs
 
-# 3. Run Rust formatting check (both workspaces), Clippy lints, and test suite
+# 3. Materialize Tauri icons, check code hygiene, formatting, Clippy, and Rust + Tauri test suites
+node apps/desktop/scripts/ensure-icons.mjs
+python3 scripts/check-code-hygiene.py
 cargo fmt --all -- --check
 cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -111,15 +89,16 @@ cargo clippy --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-ta
 CI=true cargo test --locked --workspace
 cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
-# 4. Run catalog-derived container E2E (Ubuntu 26.04 + Fedora 45), QEMU Secure Boot & Windows MSVC/Hyper-V gates
+# 4. Run L0 static contracts, L1 Ubuntu 26.04 container E2E, QEMU OVMF Secure Boot, or Windows MSVC + Hyper-V gate
+cargo build --locked -p gfl-cli
+python3 scripts/verify-upstream-contracts.py generated --gfl target/debug/gfl
 ./tests/e2e-docker/run-agent-tests.sh
 cargo test --locked -p gfl-usb --test qemu_secure_boot -- --ignored --nocapture
-./scripts/verify-heavy-kvm.sh --distro ubuntu-26.04-lts-desktop
 # On Windows 10/11 (PowerShell):
 # .\scripts\verify-windows-hyperv.ps1 -RunLiveCatalog -RunLinuxHyperV
 ```
 
-For technical architecture and schema references, see [docs/architecture-and-mvp.md](docs/architecture-and-mvp.md), [docs/schemas.md](docs/schemas.md), and [docs/distro-adapters.md](docs/distro-adapters.md).
+For technical architecture and schema references, see [docs/architecture-and-mvp.md](docs/architecture-and-mvp.md), [docs/schemas.md](docs/schemas.md), [docs/distro-adapters.md](docs/distro-adapters.md), and [docs/verification.md](docs/verification.md).
 
 ## Support the Project
 

@@ -35,10 +35,10 @@ use crate::elevate::protocol::{
 };
 
 use super::{
-    MAX_PIPE_AUTH_ATTEMPTS, OwnedSecurityDescriptor, RESTRICTED_IPC_SDDL, SendPipeHandle,
-    WinTokenFileGuard, encode_wide_nul, open_pipe_client_duplex_anonymous,
-    send_win_cancel_and_disconnect, trusted_system32_wide, verify_connected_client_pid,
-    wait_or_abort_pipe_worker,
+    MAX_PIPE_AUTH_ATTEMPTS, OwnedSecurityDescriptor, RESTRICTED_IPC_SDDL,
+    RESTRICTED_STANDALONE_HELPER_SDDL, SendPipeHandle, WinTokenFileGuard, encode_wide_nul,
+    open_pipe_client_duplex_anonymous, send_win_cancel_and_disconnect, trusted_system32_wide,
+    verify_connected_client_pid, wait_or_abort_pipe_worker,
 };
 
 pub fn invoke_elevated_stream_helper<J, O>(
@@ -55,16 +55,24 @@ where
     const FLASH_TIMEOUT: Duration = Duration::from_millis(1_800_000);
 
     let mut pipe_rand = [0u8; 16];
-    let mut tok_rand = [0u8; 16];
     getrandom::fill(&mut pipe_rand).map_err(|e| format!("RNG failure: {e}"))?;
-    getrandom::fill(&mut tok_rand).map_err(|e| format!("RNG failure: {e}"))?;
     let pipe_id = hex::encode(pipe_rand);
-    let auth_token = hex::encode(tok_rand);
     let pipe_name = format!(r"\\.\pipe\gfl-elev-{pipe_id}");
     let pipe_w = encode_wide_nul(&pipe_name);
 
-    let tok_guard = WinTokenFileGuard::create(&pipe_id, &auth_token)?;
-    let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL)?;
+    let standalone_helper = crate::elevate::resolve_standalone_helper_binary();
+    let is_standalone = standalone_helper.is_some();
+
+    let (auth_token, tok_guard, sddl) = if is_standalone {
+        (String::new(), None, RESTRICTED_STANDALONE_HELPER_SDDL)
+    } else {
+        let mut tok_rand = [0u8; 16];
+        getrandom::fill(&mut tok_rand).map_err(|e| format!("RNG failure: {e}"))?;
+        let tok = hex::encode(tok_rand);
+        let guard = WinTokenFileGuard::create(&pipe_id, &tok)?;
+        (tok, Some(guard), RESTRICTED_IPC_SDDL)
+    };
+    let sd = OwnedSecurityDescriptor::from_sddl(sddl)?;
     let sa = sd.as_security_attributes();
 
     let auth_req = AuthenticatedStreamRequest {
@@ -101,17 +109,32 @@ where
     let expected_pid = Arc::new(AtomicU32::new(0));
     let expected_pid_worker = Arc::clone(&expected_pid);
 
-    let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
-    let exe_str = exe.to_string_lossy().into_owned();
-
-    let full_args = [
-        "--gfl-helper".to_string(),
-        subcmd.to_string(),
-        "--pipe".to_string(),
-        pipe_name.clone(),
-        "--token-file".to_string(),
-        tok_guard.tok_path.to_string_lossy().into_owned(),
-    ];
+    let (exe_str, full_args) = if let Some(helper_exe) = standalone_helper {
+        let args = vec![
+            "serve-stream".to_string(),
+            "--kind".to_string(),
+            subcmd.to_string(),
+            "--pipe".to_string(),
+            pipe_name.clone(),
+        ];
+        (helper_exe.to_string_lossy().into_owned(), args)
+    } else {
+        let exe = std::env::current_exe().map_err(|e| format!("cannot locate current exe: {e}"))?;
+        let args = vec![
+            "--gfl-helper".to_string(),
+            subcmd.to_string(),
+            "--pipe".to_string(),
+            pipe_name.clone(),
+            "--token-file".to_string(),
+            tok_guard
+                .as_ref()
+                .expect("legacy mode creates tok_guard")
+                .tok_path
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        (exe.to_string_lossy().into_owned(), args)
+    };
     if full_args.iter().any(|a| a.contains('\0')) {
         return Err("NUL byte prohibited in Windows elevation helper argument".into());
     }
@@ -378,7 +401,9 @@ where
         unsafe {
             CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
         }
-        let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+        if !is_standalone {
+            let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+        }
         let _ = io_worker.join();
         drop(send_pipe);
         drop(tok_guard);
@@ -432,7 +457,9 @@ where
         unsafe {
             CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
         }
-        let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+        if !is_standalone {
+            let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+        }
         let _ = io_worker.join();
         drop(send_pipe);
 
@@ -508,6 +535,7 @@ where
         send_pipe.0 as HANDLE,
         Path::new(&pipe_name),
         true,
+        !is_standalone,
     );
 
     let done_outcome = io_worker

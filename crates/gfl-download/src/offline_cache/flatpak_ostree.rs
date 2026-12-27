@@ -23,10 +23,16 @@ use crate::gvariant::{
 };
 use crate::openpgp::flathub_ostree_keyring;
 
+#[cfg(test)]
 pub(super) fn is_loopback_test_mirror(url: &str) -> bool {
-    url.starts_with("http://127.0.0.1")
-        || url.starts_with("http://localhost")
-        || url.starts_with("http://[::1]")
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    })
+}
+
+#[cfg(not(test))]
+pub(super) fn is_loopback_test_mirror(_url: &str) -> bool {
+    false
 }
 
 /// Bounded multi-member gzip decompression using `flate2`.
@@ -595,6 +601,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
     let arch = ostree_arch_for_distro(&distro.arch);
     let mut active_idx_bytes = None;
     let mut active_idx_sig = None;
+    let mut active_idx_mirror = String::new();
     let mut arch_digest = None;
     let mut mirror_errs = Vec::new();
 
@@ -629,6 +636,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
                         if let Some(d) = arch_map.get(arch) {
                             active_idx_bytes = Some(idx_b);
                             active_idx_sig = Some(sig_b);
+                            active_idx_mirror = m.clone();
                             arch_digest = Some(d.clone());
                             break;
                         }
@@ -872,6 +880,26 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         }
         total_bytes =
             total_bytes.saturating_add(link_or_copy(&cache_commit, &stage_repo.join(&commit_rel))?);
+
+        // Cryptographically verify `.commitmeta` `ostree.gpgsigs` against `.commit` bytes before
+        // accepting the cached commitmeta into the offline bundle (deleting poisoned cache on failure).
+        if !is_loopback_test_mirror(&active_idx_mirror) {
+            let commit_bytes = read_bounded_meta_file(&cache_commit, MAX_OSTREE_META_BYTES)?;
+            let cmeta_bytes = read_bounded_meta_file(&cache_cmeta, MAX_OSTREE_META_BYTES)?;
+            let verify_res = extract_ostree_gpgsigs(&cmeta_bytes)
+                .map_err(DownloadError::Checksum)
+                .and_then(|blobs| {
+                    flathub_ostree_keyring().verify_any_detached_blob(&commit_bytes, &blobs)
+                });
+            if let Err(e) = verify_res {
+                let _ = std::fs::remove_file(&cache_cmeta);
+                let _ = std::fs::remove_file(stage_repo.join(&cmeta_rel));
+                return Err(DownloadError::Checksum(format!(
+                    "Flathub GPG verification failed for `{}` ({cmeta_rel}): {e}",
+                    ref_entry.ref_name
+                )));
+            }
+        }
 
         let ref_total_bytes: u64 = parsed_sb
             .parts

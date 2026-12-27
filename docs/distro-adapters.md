@@ -38,27 +38,27 @@ GPT Disk (512B logical sector verified, fake-capacity probed)
 
 ## 2. 零明文 `secrets.age` 与首次 GDM 登录自毁式 PAM 解锁
 
-- **写盘期**：当桌面端建盘提供登录密码时，`generate_payload_with_passphrase` 将 `TargetPlanSecrets` 加密为 `GFLSEC01`（Argon2id 64 MiB + ChaCha20-Poly1305）`secrets.age`，**不再**在 `CIDATA` 写入任何明文 `plan-secrets.json` 或 `goforlinux-wifi.nmconnection`。
+- **写盘期**：当目标端存在 Wi-Fi 或目标代理凭据时，`generate_payload_with_options` **fail-closed 强制要求登录口令**，将 `TargetPlanSecrets` 加密为 `GFLSEC01`（Argon2id 64 MiB + ChaCha20-Poly1305）写入 `/var/lib/gfl/staging/secrets.age`（`0600`），**绝不在 `CIDATA` 写入任何明文 `plan-secrets.json` 或 `goforlinux-wifi.nmconnection`**。
 - **安装期 (`late-commands`)**：
-  1. `gfl-agent stage-payload` 在 `umask 077` 安全上下文下按 `manifest.json` 精确权限落盘（目录 `0755`、`plan-meta.json` `0644`、`secrets.age` `0600`、`gfl-agent` `0755`）；
-  2. `gfl-agent stage-vault --target /target/var/lib/gfl/staging` 定位 `LABEL=GFL_VAULT` 并将 `.sqfs` / 离线仓安全拷贝至目标盘（避免拔掉 U 盘后首启缺失离线包）；
-  3. 仅当部署了 `secrets.age` 时执行 `pam-auth-update --enable goforlinux-unlock --force` 挂载一次性 `pam_exec` 钩子。
+  1. 将 `gfl-agent` 拷贝至 `0700 /run/gfl-agent-bin/gfl-agent`（避免不可信 `/tmp` 执行），调用 `gfl-agent stage-payload` 在 `umask 077` 安全上下文下按 `manifest.json` 精确权限落盘（目录 `0755`、`plan-meta.json` `0644`、`secrets.age` `0600`、`gfl-agent` `0755`）；
+  2. `gfl-agent stage-vault` 定位 `LABEL=GFL_VAULT` 并逐个核验 `.sqfs` 的 SHA-256 与 `plan-meta.json` 中 `vault_sha256` 严格一致后（不匹配即 fail-closed 删除并报错）才安全拷贝至 `/target/var/lib/gfl/staging`；
+  3. 仅当部署了 `secrets.age` 时执行 `env DEBIAN_FRONTEND=noninteractive pam-auth-update --package --enable goforlinux-unlock`（不带 `--force`，保护已有本地 PAM 配置）挂载一次性 `pam_exec` 钩子。
 - **首次登录解锁 (`gfl-agent pam-unlock`)**：
   - 仅响应 `PAM_SERVICE == "gdm-password"` 且 `PAM_USER == meta.username` 的合法桌面登录（忽略 `sudo`/`su`/`sshd`/`login`）；
-  - 锁定内存（`mlock` + `Zeroizing`）从 stdin 读取 PAM 暴露的认证口令并解密 `secrets.age`；
-  - 成功后以 `0600` 落盘 `/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection` 与（仅 `apply_to_target` 可路由时的）APT 代理配置，随后**立即覆写粉碎 `secrets.age`**、删除 `/usr/share/pam-configs/goforlinux-unlock` 并重跑 `pam-auth-update --remove`；
-  - 无论解密成功或失败均**恒返回退出码 `0`**，永不锁死用户登录；支持终端 `sudo gfl-agent unlock-secrets` 手动重试，自动登录场景下桌面首次会话自动提醒解锁。
+  - 在 `read()` 之前即锁定固定内存缓冲（`mlock` + `Zeroizing`）并持有至 `unseal_secrets` 完成，读取 PAM 暴露的认证口令并解密 `/var/lib/gfl/staging/secrets.age`；
+  - 成功后以 `0600` 落盘 `/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection`、`0600 /etc/apt/apt.conf.d/95goforlinux-proxy`、按是否含凭据分层落盘代理环境（含凭据写入用户私有 `0600 ~/.config/environment.d/95-goforlinux-proxy.conf`，自动将 `socks5://` 升级为 `socks5h://`；无凭据写入 `0644 /etc/environment.d/95-goforlinux-proxy.conf`）及 Docker 代理配置，随后**立即覆写粉碎 `secrets.age`**、先以 3s 有界超时运行 `pam-auth-update --package --remove goforlinux-unlock` 再删除 `/usr/share/pam-configs/goforlinux-unlock`；
+  - 无论解密成功或失败均**恒返回退出码 `0`**，永不锁死用户登录；支持终端 `sudo gfl-agent unlock-secrets`（关闭回显 `TermiosEchoGuard`）手动重试，自动登录场景下桌面首次会话自动提醒解锁。
 
 ## 3. 两阶段首次启动架构（Stage 1 离线 + Stage 2 联网）
 
 - **Stage 1（`gfl-firstboot.service`：`Before=display-manager.service systemd-timesyncd.service`，`TimeoutStartSec=300`）**：
-  - 通过只读回环挂载（`SquashfsLoopMount` RAII 守卫）直接消费 `/var/lib/gfl/staging/apt-local.sqfs` 与 `flatpak-repo.sqfs`（兼容目录式离线仓与本地回环 HTTP OSTree 静态增量服务），零外网完成 Tier-0 包（`flatpak`、`gnome-software`、`gnome-software-plugin-flatpak`、`ibus-libpinyin`）、厂商 GPG 验签包、硬件时钟对齐（双系统 `LOCAL` RTC）、SSH 密钥加固（`10-goforlinux-keyonly.conf`）、`fwupd` 固件胶囊防误刷 drop-in（`/etc/fwupd/fwupd.conf.d/99-gfl-no-capsule.conf`）与 **6 重零 Snap 体验护栏**。
+  - 消费 `.sqfs` 前再次执行 `plan-meta.json` `vault_sha256` 校验，并通过只读回环挂载（`SquashfsLoopMount` RAII 守卫）直接消费 `/var/lib/gfl/staging/apt-local.sqfs` 与 `flatpak-repo.sqfs`（仅在安装成功后清理对应 `.sqfs`，避免中途失败丢失重试素材），零外网完成 Tier-0 包（`flatpak`、`gnome-software`、`gnome-software-plugin-flatpak`、`ibus-libpinyin`，写入 `/etc/apt/preferences.d/90-gfl-no-snap-plugin` `-1` 强排 `gnome-software-plugin-snap`）、厂商 GPG 验签包（严格校验单主密钥指纹防多密钥投毒）、硬件时钟对齐（双系统 `LOCAL` RTC）、SSH 密钥加固（`10-goforlinux-keyonly.conf`）、合并 `DisabledPlugins=uefi_capsule` 至 `0640 /etc/fwupd/fwupd.conf`（原生 `fwupd` 配置路径）与 **6 重零 Snap 体验护栏**。
 - **Stage 2（用户登录桌面后 `goforlinux-desktop-check.desktop`）**：
   - 自动迁移桌面快捷方式至本地化 `xdg-user-dir DESKTOP`（如 `~/桌面`）、校验 `secrets.age` 是否尚待解锁、按 `meta.family` 给出 Canonical 预签名 NVIDIA / MOK 诚实指引，并展示离线装机成绩单（`/usr/share/goforlinux/setup-receipt.html`）与 `ONLINE_GUIDED` 商业应用官方入口。
 
 ## 4. Ubuntu 26.04 LTS Clean Flatpak 6 重零 Snap 体验护栏
 
-1. **禁止 `gnome-software-plugin-snap`**：`resolvo` APT 求解器与离线包安装层均将其列入强排黑名单，GNOME Software 仅展示 Flatpak 与原生 DEB 应用。
+1. **禁止 `gnome-software-plugin-snap`**：`resolvo` APT 求解器强排黑名单 + 目标端 `/etc/apt/preferences.d/90-gfl-no-snap-plugin`（`Pin-Priority: -1`）与 `--no-install-recommends gnome-software-plugin-snap-`，GNOME Software 仅展示 Flatpak 与原生 DEB 应用。
 2. **默认浏览器与文件关联**：Flatpak `org.mozilla.firefox`（或用户自选浏览器）写入 `/etc/xdg/mimeapps.list` 接管 `http`/`https`/`text/html`。
 3. **Dock 固定图标重写**：通过 dconf profile + `ubuntu-dock` favorites 固定 Flatpak 应用与 `org.gnome.Software.desktop`，移除 Snap Firefox 与 Snap Store 入口。
 4. **隐藏 Snap 桌面入口**：在 `/usr/local/share/applications/` 生成 `NoDisplay=true` 遮罩文件屏蔽 `/var/lib/snapd/desktop/applications/` 下的 `firefox_firefox.desktop` 与 `snap-store_snap-store.desktop`。

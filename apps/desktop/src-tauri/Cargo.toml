@@ -1,7 +1,7 @@
 [package]
 name = "goforlinux-desktop"
 version = "1.0.0-rc.6"
-description = "GoForLinux — Pre-Configured Linux Installer & Portable SSD Studio"
+description = "GoForLinux — Pre-Configured Ubuntu 26.04 LTS UEFI Installer & Verified Flasher"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/BeingNoAbility/GoForLinux"
@@ -42,6 +42,7 @@ tempfile = "3"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

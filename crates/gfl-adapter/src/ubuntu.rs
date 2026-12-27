@@ -45,6 +45,8 @@ agent=""
 cdrom_dir="${{GFL_CDROM_DIR:-/cdrom}}"
 by_label="${{GFL_BY_LABEL_DIR:-/dev/disk/by-label}}"
 mnt="${{GFL_AGENT_MNT:-/run/gfl-agent-src}}"
+priv_dir="/run/gfl-agent-bin"
+priv_agent="$priv_dir/gfl-agent"
 for cand in "$cdrom_dir/{PAYLOAD_DIR}/{agent_staged_name}" "$cdrom_dir/{VM_PAYLOAD_DIR}/{agent_staged_name}" "{GFL_AGENT_PATH}"; do
   if [ -f "$cand" ]; then
     agent="$cand"
@@ -59,9 +61,10 @@ if [ -z "$agent" ]; then
     if mount -o ro,nosuid,nodev,noexec "$dev" "$mnt" 2>/dev/null; then
       for rel in "{PAYLOAD_DIR}/{agent_staged_name}" "{VM_PAYLOAD_DIR}/{agent_staged_name}"; do
         if [ -f "$mnt/$rel" ]; then
-          cp -f "$mnt/$rel" /tmp/gfl-agent
-          chmod 0755 /tmp/gfl-agent
-          agent="/tmp/gfl-agent"
+          mkdir -p -m 0700 "$priv_dir"
+          cp -f "$mnt/$rel" "$priv_agent"
+          chmod 0700 "$priv_agent"
+          agent="$priv_agent"
           break
         fi
       done
@@ -71,10 +74,11 @@ if [ -z "$agent" ]; then
   done
 fi
 if [ -n "$agent" ]; then
-  if [ "$agent" != "/tmp/gfl-agent" ] && [ "$agent" != "{GFL_AGENT_PATH}" ]; then
-    cp -f "$agent" /tmp/gfl-agent
-    chmod 0755 /tmp/gfl-agent
-    agent="/tmp/gfl-agent"
+  if [ "$agent" != "$priv_agent" ] && [ "$agent" != "{GFL_AGENT_PATH}" ]; then
+    mkdir -p -m 0700 "$priv_dir"
+    cp -f "$agent" "$priv_agent"
+    chmod 0700 "$priv_agent"
+    agent="$priv_agent"
   fi
   {exec_line}
 fi
@@ -154,7 +158,7 @@ pub fn render_user_data(
         keyboard["variant"] = json!(v);
     }
 
-    let full_installed = ctx.installed_files();
+    let full_installed = ctx.installed_files()?;
     let agent_staged = full_installed
         .iter()
         .enumerate()
@@ -164,8 +168,8 @@ pub fn render_user_data(
 
     let mut late: Vec<String> = vec![
         staged_payload_late_command(&agent_staged),
-        // Copy P3 (`GFL_VAULT`) SquashFS vaults onto target NVMe so the USB stick can be safely
-        // unplugged immediately when Subiquity finishes and reboots into Stage 1!
+        // Copy P3 (`GFL_VAULT`) SquashFS vaults onto target NVMe (verifying SHA-256 against
+        // P1 `plan-meta.json`) so the USB stick can be unplugged immediately at reboot!
         format!("/target{GFL_AGENT_PATH} stage-vault --target /target/var/lib/gfl/staging || true"),
         format!(
             "/target{GFL_AGENT_PATH} cache-mount --target /target/var/cache/gfl-offline-cache || true"
@@ -182,7 +186,7 @@ pub fn render_user_data(
     ];
     if ctx.uses_sealed_secrets() {
         late.push(
-            "curtin in-target --target=/target -- pam-auth-update --enable goforlinux-unlock --force || true".into(),
+            "curtin in-target --target=/target -- env DEBIAN_FRONTEND=noninteractive pam-auth-update --package --enable goforlinux-unlock || true".into(),
         );
     }
 
@@ -277,17 +281,22 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
         self.generate_with_passphrase(intent, distro, catalog, None)
     }
 
-    fn generate_with_passphrase(
+    fn generate_with_options(
         &self,
         intent: &UserIntent,
         distro: &DistroSpec,
         catalog: &RemoteCatalog,
-        secrets_passphrase: Option<&str>,
+        opts: &crate::PayloadGenOptions<'_>,
     ) -> Result<GeneratedPayload, AdapterError> {
-        let ctx =
-            ProvisionContext::build_with_passphrase(intent, distro, catalog, secrets_passphrase)?;
+        let ctx = ProvisionContext::build_with_options(
+            intent,
+            distro,
+            catalog,
+            opts.secrets_passphrase,
+            opts.vault_sha256.clone(),
+        )?;
         let wipe_enabled = intent.target.safety_mode == SafetyMode::FullWipeUnattended;
-        let installed = ctx.installed_files();
+        let installed = ctx.installed_files()?;
 
         let user_data = render_user_data(&ctx, wipe_enabled)?;
         let md = meta_data(&ctx, "");

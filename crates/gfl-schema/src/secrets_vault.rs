@@ -55,6 +55,12 @@ fn derive_key(
     if passphrase.is_empty() {
         return Err(VaultError::EmptyPassphrase);
     }
+    if !(8..=MAX_M_COST_KIB).contains(&m_cost)
+        || !(1..=MAX_T_COST).contains(&t_cost)
+        || !(1..=MAX_P_COST).contains(&p_cost)
+    {
+        return Err(VaultError::UnsafeKdfParams);
+    }
     let params = Params::new(m_cost, t_cost, p_cost, Some(32))
         .map_err(|e| VaultError::Kdf(e.to_string()))?;
     let a2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -84,6 +90,12 @@ pub fn seal_secrets_with_params(
 ) -> Result<Vec<u8>, VaultError> {
     if passphrase.is_empty() {
         return Err(VaultError::EmptyPassphrase);
+    }
+    if !(8..=MAX_M_COST_KIB).contains(&m_cost)
+        || !(1..=MAX_T_COST).contains(&t_cost)
+        || !(1..=MAX_P_COST).contains(&p_cost)
+    {
+        return Err(VaultError::UnsafeKdfParams);
     }
     let mut salt = [0u8; 16];
     let mut nonce_bytes = [0u8; 12];
@@ -141,7 +153,7 @@ fn unseal_secrets_inner(
     let m_cost = u32::from_le_bytes(vault_bytes[8..12].try_into().unwrap());
     let t_cost = u32::from_le_bytes(vault_bytes[12..16].try_into().unwrap());
     let p_cost = u32::from_le_bytes(vault_bytes[16..20].try_into().unwrap());
-    if enforce_prod_bounds && !(MIN_M_COST_KIB..=MAX_M_COST_KIB).contains(&m_cost)
+    if (enforce_prod_bounds && !(MIN_M_COST_KIB..=MAX_M_COST_KIB).contains(&m_cost))
         || !(MIN_T_COST..=MAX_T_COST).contains(&t_cost)
         || !(1..=MAX_P_COST).contains(&p_cost)
     {

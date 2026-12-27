@@ -13,7 +13,6 @@ import { gzipSync } from "node:zlib";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "..");
 const CATALOG_PATH = resolve(REPO_ROOT, "catalog/catalog.v1.json");
-const PRESET_SEEDS_TS_PATH = resolve(REPO_ROOT, "apps/desktop/web/src/data/presetFlatpakSeeds.ts");
 const OUT_PATH = resolve(REPO_ROOT, "catalog/flathub-top.json");
 const MAX_APPS = 500;
 const PER_PAGE = 100;
@@ -31,25 +30,18 @@ function collectDynamicSeedIds() {
     }
   };
 
-  // 1. Canonical Flathub app IDs from `catalog/catalog.v1.json` (presets + curated installers + immutable_installer).
+  // 1. Canonical Flathub app IDs from `catalog/catalog.v1.json` (curated_presets + curated_apps).
   const catalog = JSON.parse(readFileSync(CATALOG_PATH, "utf8"));
-  for (const preset of catalog.presets ?? []) {
+  for (const preset of catalog.curated_presets ?? []) {
     for (const id of preset.flatpak_ids ?? []) addId(id);
   }
   for (const app of catalog.curated_apps ?? []) {
-    if (app.immutable_installer?.app_id) addId(app.immutable_installer.app_id);
     for (const inst of Object.values(app.installers ?? {})) {
       if (inst?.app_id) addId(inst.app_id);
     }
   }
 
-  // 2. UI frame-0 curated seeds from `apps/desktop/web/src/data/presetFlatpakSeeds.ts`.
-  const tsSrc = readFileSync(PRESET_SEEDS_TS_PATH, "utf8");
-  for (const match of tsSrc.matchAll(/app_id:\s*"([^"]+)"/g)) {
-    addId(match[1]);
-  }
-
-  // 3. Explicit baseline essentials (canonical lowercase `org.mozilla.thunderbird`).
+  // 2. Explicit baseline essentials (canonical lowercase `org.mozilla.thunderbird`).
   for (const fallback of [
     "org.mozilla.firefox",
     "org.mozilla.thunderbird",

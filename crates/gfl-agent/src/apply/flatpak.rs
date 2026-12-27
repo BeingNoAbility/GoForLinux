@@ -181,10 +181,18 @@ pub(super) fn load_staged_flatpak_manifest(
     cache_dir: &Path,
     repo_dir: &Path,
 ) -> (Vec<String>, BTreeSet<String>) {
-    let manifest_path = cache_dir.join("gfl-cache-manifest.json");
-    let parsed = fs::read_to_string(&manifest_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<OfflineCacheManifestSubset>(&raw).ok())
+    let candidates = [
+        cache_dir.join("gfl-cache-manifest.json"),
+        repo_dir.join("gfl-cache-manifest.json"),
+        PathBuf::from("/var/lib/gfl/staging/gfl-cache-manifest.json"),
+    ];
+    let parsed = candidates
+        .iter()
+        .find_map(|p| {
+            fs::read_to_string(p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<OfflineCacheManifestSubset>(&raw).ok())
+        })
         .unwrap_or_default();
     let ostree_refs = if parsed.ostree_refs.is_empty() {
         collect_staged_refs_from_heads(repo_dir)

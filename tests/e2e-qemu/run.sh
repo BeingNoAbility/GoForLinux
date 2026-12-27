@@ -2,12 +2,12 @@
 # GoForLinux — Headless / VNC QEMU + KVM + OVMF (UEFI Secure Boot) E2E test harness.
 #
 # Usage:
-#   ./tests/e2e-qemu/run.sh --intent tests/fixtures/fedora-global.json --iso /path/to/fedora.iso
-#   ./tests/e2e-qemu/run.sh --intent tests/fixtures/ubuntu-cn-wipe.json --iso /path/to/ubuntu.iso --secure-boot
+#   ./tests/e2e-qemu/run.sh --intent tests/fixtures/ubuntu-global-safe.json --iso /path/to/ubuntu-26.04.1-desktop-amd64.iso
+#   ./tests/e2e-qemu/run.sh --intent tests/fixtures/ubuntu-cn-wipe.json --iso /path/to/ubuntu-26.04.1-desktop-amd64.iso --secure-boot
 #
-# Builds a rootless GPT+FAT32 virtual UEFI USB stick (`gfl build-virtual-usb`) and boots it
-# against a fresh 30 GiB virtio target disk under OVMF UEFI (with optional real Microsoft
-# Secure Boot keys via OVMF_CODE_4M.ms.fd).
+# Builds a rootless GPT 3-Partition Raw ISO virtual UEFI USB stick (`gfl build-virtual-usb`)
+# and boots it against a fresh 30 GiB virtio target disk under OVMF UEFI (with optional real
+# Microsoft Secure Boot keys via OVMF_CODE_4M.ms.fd).
 
 set -euo pipefail
 
@@ -17,6 +17,7 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 INTENT=""
 ISO=""
+PASSPHRASE_FILE=""
 SECURE_BOOT=1
 RAM_MB=4096
 CPUS=1
@@ -31,7 +32,9 @@ Usage: run.sh --intent <intent.json> --iso <official.iso> [options]
 
 Options:
   --intent <path>       UserIntent JSON fixture (required)
-  --iso <path>          Official Ubuntu or Fedora ISO (required)
+  --iso <path>          Official Ubuntu 26.04 LTS desktop ISO (required)
+  --secrets-passphrase-file <path>
+                        Optional passphrase file for sealing secrets.age (required if intent has Wi-Fi/target proxy)
   --secure-boot         Use OVMF Microsoft Secure Boot keys (default)
   --no-secure-boot      Use standard OVMF without Secure Boot enforcement
   --ram <MB>            Guest memory in MiB (default: 4096)
@@ -47,6 +50,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
     --intent) INTENT=${2:-}; shift 2 ;;
     --iso) ISO=${2:-}; shift 2 ;;
+    --secrets-passphrase-file) PASSPHRASE_FILE=${2:-}; shift 2 ;;
     --secure-boot) SECURE_BOOT=1; shift ;;
     --no-secure-boot) SECURE_BOOT=0; shift ;;
     --ram) RAM_MB=${2:-}; shift 2 ;;
@@ -125,11 +129,17 @@ echo "==> Building static musl gfl-agent & GoForLinux CLI..."
 cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
 cargo build --locked --manifest-path "$REPO_ROOT/Cargo.toml" -p gfl-cli --release
 
-echo "==> Building pure-Rust GPT+FAT32 UEFI virtual USB..."
-"$TARGET_DIR/release/gfl" build-virtual-usb \
-    --intent "$INTENT" \
-    --iso "$ISO" \
+echo "==> Building pure-Rust GPT 3-Partition Raw ISO UEFI virtual USB..."
+BUILD_ARGS=(
+    build-virtual-usb
+    --intent "$INTENT"
+    --iso "$ISO"
     --out "$USB_IMG"
+)
+if [ -n "$PASSPHRASE_FILE" ]; then
+    BUILD_ARGS+=(--secrets-passphrase-file "$PASSPHRASE_FILE")
+fi
+"$TARGET_DIR/release/gfl" "${BUILD_ARGS[@]}"
 
 echo "==> Preparing blank ${DISK_SIZE} target disk and UEFI NVRAM..."
 qemu-img create -q -f qcow2 "$TARGET_QCOW2" "$DISK_SIZE"

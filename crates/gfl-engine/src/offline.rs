@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use gfl_download::{
-    OfflineCacheEvent, OfflineCacheManifest, intent_has_offline_bundle_targets,
-    prefetch_offline_bundle,
+    OfflineBundleRequest, OfflineCacheEvent, OfflineCacheManifest,
+    intent_has_offline_bundle_targets, prefetch_offline_bundle_with_request,
 };
 use gfl_schema::{RemoteCatalog, UserIntent};
 
@@ -91,6 +91,7 @@ pub fn verify_offline_cache_manifest(
 pub struct OfflineCacheRequest<'a> {
     pub intent: &'a UserIntent,
     pub cat: &'a RemoteCatalog,
+    pub iso_path: Option<&'a Path>,
     pub cache_root: &'a Path,
     pub bundle_flag: bool,
     pub explicit_dir: Option<PathBuf>,
@@ -106,10 +107,10 @@ where
     F: FnMut(OfflineCacheEvent),
 {
     if let Some(dir) = req.explicit_dir {
-        let mf = verify_offline_cache_manifest(&dir).ok();
+        let mf = verify_offline_cache_manifest(&dir)?;
         return Ok(ResolvedOfflineCache {
             stage_dir: Some(dir),
-            manifest: mf,
+            manifest: Some(mf),
             _temp_guard: None,
         });
     }
@@ -132,13 +133,16 @@ where
         .prefix("gfl-offline-stage-")
         .tempdir()?;
     let stage_dir = temp_guard.path().to_path_buf();
-    let manifest = prefetch_offline_bundle(
+    let manifest = prefetch_offline_bundle_with_request(
         client,
-        req.intent,
-        req.cat,
-        req.cache_root,
-        &stage_dir,
-        req.cancel,
+        &OfflineBundleRequest {
+            intent: req.intent,
+            catalog: req.cat,
+            iso_path: req.iso_path,
+            cache_root: req.cache_root,
+            stage_dir: &stage_dir,
+            cancel_flag: req.cancel,
+        },
         on_event,
     )
     .await?;
