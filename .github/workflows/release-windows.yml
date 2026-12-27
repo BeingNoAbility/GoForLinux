@@ -566,8 +566,17 @@ jobs:
           fi
 
           DEB_SRC="${DEB_FILES[0]}"
-          dpkg-deb -c "$DEB_SRC" | grep -q "/usr/libexec/gfl-helper" || { echo "::error::DEB missing /usr/libexec/gfl-helper"; exit 1; }
-          dpkg-deb -c "$DEB_SRC" | grep -q "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy" || { echo "::error::DEB missing Polkit policy"; exit 1; }
+          DEB_LIST="$(dpkg-deb -c "$DEB_SRC")"
+          grep -qE '(^|[[:space:]]|\.?/)usr/libexec/gfl-helper$' <<<"$DEB_LIST" || {
+            echo "::error::DEB missing usr/libexec/gfl-helper"
+            printf '%s\n' "$DEB_LIST"
+            exit 1
+          }
+          grep -qE '(^|[[:space:]]|\.?/)usr/share/polkit-1/actions/io\.github\.beingnoability\.goforlinux\.policy$' <<<"$DEB_LIST" || {
+            echo "::error::DEB missing Polkit policy"
+            printf '%s\n' "$DEB_LIST"
+            exit 1
+          }
           DEB_BASE="$(basename "$DEB_SRC")"
           if [[ "$DEB_BASE" == GoForLinux_*_amd64.deb ]]; then
             cp -f "$DEB_SRC" "dist-release/${DEB_BASE}"
@@ -577,8 +586,17 @@ jobs:
           cp -f "$DEB_SRC" "dist-release/GoForLinux-linux-amd64.deb"
 
           RPM_SRC="${RPM_FILES[0]}"
-          rpm -qlp "$RPM_SRC" | grep -q "/usr/libexec/gfl-helper" || { echo "::error::RPM missing /usr/libexec/gfl-helper"; exit 1; }
-          rpm -qlp "$RPM_SRC" | grep -q "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy" || { echo "::error::RPM missing Polkit policy"; exit 1; }
+          RPM_LIST="$(rpm -qlp "$RPM_SRC")"
+          grep -qE '^/?usr/libexec/gfl-helper$' <<<"$RPM_LIST" || {
+            echo "::error::RPM missing /usr/libexec/gfl-helper"
+            printf '%s\n' "$RPM_LIST"
+            exit 1
+          }
+          grep -qE '^/?usr/share/polkit-1/actions/io\.github\.beingnoability\.goforlinux\.policy$' <<<"$RPM_LIST" || {
+            echo "::error::RPM missing Polkit policy"
+            printf '%s\n' "$RPM_LIST"
+            exit 1
+          }
           RPM_BASE="$(basename "$RPM_SRC")"
           if [[ "$RPM_BASE" == GoForLinux-*.x86_64.rpm ]]; then
             cp -f "$RPM_SRC" "dist-release/${RPM_BASE}"
