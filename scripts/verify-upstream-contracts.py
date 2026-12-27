@@ -184,6 +184,26 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
     gfl_bin = find_gfl_binary(args.gfl)
     agent_bin = Path(args.agent_bin) if args.agent_bin else DEFAULT_AGENT_BIN
 
+    # Supply-chain & privilege hardening contracts (Wave 5 regression ratchets)
+    for lock_rel in ["Cargo.lock", "apps/desktop/src-tauri/Cargo.lock"]:
+        lock_p = REPO_ROOT / lock_rel
+        lock_txt = lock_p.read_text(encoding="utf-8") if lock_p.is_file() else ""
+        rec.check(
+            "G-08",
+            f"no-serde-yaml:{lock_rel}",
+            'name = "serde_yaml"' not in lock_txt and 'name = "unsafe-libyaml"' not in lock_txt,
+            f"{lock_rel} contains zero serde_yaml / unsafe-libyaml dependencies",
+        )
+    polkit_p = REPO_ROOT / "packaging/linux/io.github.beingnoability.goforlinux.policy"
+    polkit_txt = polkit_p.read_text(encoding="utf-8") if polkit_p.is_file() else ""
+    rec.check(
+        "G-08",
+        "polkit-no-auth-admin-keep",
+        "<allow_active>auth_admin</allow_active>" in polkit_txt
+        and "auth_admin_keep" not in polkit_txt,
+        "Polkit policy enforces per-action auth_admin (no auth_admin_keep credential caching)",
+    )
+
     ok_elf, elf_detail = is_static_x86_64_elf(agent_bin)
     rec.check("G-02", "gfl-agent-binary", ok_elf, elf_detail)
     if ok_elf and os.name != "nt":
@@ -239,15 +259,17 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                 rec.check(
                     "U-06",
                     f"{did}:gpt3-isoroot",
-                    "search --no-floppy --set=isoroot --file /.disk/info" in txt,
-                    "GRUB dynamically discovers untouched raw ISO partition via /.disk/info",
+                    "search --no-floppy --set=isoroot --file /.disk/info" in txt
+                    and 'set gfl_p2="${gfl_disk},gpt2"' in txt
+                    and '($gfl_p2)/.disk/info' in txt,
+                    "GRUB prefers same-disk (${gfl_disk},gpt2)/.disk/info before search fallback",
                 )
 
             redacted = (gen_dir / "gfl" / "intent.redacted.json").read_text(encoding="utf-8")
             rec.check(
                 "G-03",
                 f"{did}:redacted-intent",
-                "top-secret-proxy-pw" not in redacted and "$6$" not in redacted,
+                "top-secret-proxy-pw" not in redacted and "$6$" not in redacted and "$y$" not in redacted,
                 "intent.redacted.json contains zero credentials/password hashes",
             )
 
@@ -303,10 +325,30 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                     pam_entry is not None,
                     "manifest stages /usr/share/pam-configs/goforlinux-unlock",
                 )
+                stage2_entry = next(
+                    (e for e in entries if e["dest"] == "/usr/local/lib/goforlinux/gfl-online-finish.service"),
+                    None,
+                )
+                rec.check(
+                    "U-07",
+                    f"{did}:online-finish-unit-staged",
+                    stage2_entry is not None,
+                    "manifest stages Stage-2 post-login /usr/local/lib/goforlinux/gfl-online-finish.service",
+                )
             else:
                 rec.check("U-03", f"{did}:staged-manifest", False, "missing gfl/payload/manifest.json")
 
             ud = (gen_dir / "user-data").read_text(encoding="utf-8")
+            yaml_ok = True
+            yaml_detail = "pure-Rust YAML serializer valid"
+            try:
+                import yaml  # type: ignore[import-untyped]
+                parsed_ud = yaml.safe_load(ud)
+                yaml_ok = isinstance(parsed_ud, dict) and "autoinstall" in parsed_ud
+                yaml_detail = "PyYAML yaml.safe_load(user-data) succeeded with autoinstall root"
+            except ImportError:
+                yaml_ok = ud.startswith("#cloud-config\n") and "autoinstall:\n" in ud
+            rec.check("G-01", f"{did}:user-data-yaml-valid", yaml_ok, yaml_detail)
             rec.check(
                 "G-03",
                 f"{did}:user-data-safe-and-secret-free",

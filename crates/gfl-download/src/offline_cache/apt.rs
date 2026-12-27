@@ -125,10 +125,15 @@ pub async fn prefetch_apt_squashfs_vault(
         return Err(DownloadError::Cancelled);
     }
 
-    let mut requested: Vec<String> = req.requested_packages.to_vec();
+    let mut requested: Vec<String> = req
+        .requested_packages
+        .iter()
+        .filter(|p| !p.contains(":i386") && p.as_str() != "steam-installer")
+        .cloned()
+        .collect();
     for v in req.vendor_repos {
         for p in &v.packages {
-            if !requested.contains(p) {
+            if !p.contains(":i386") && p != "steam-installer" && !requested.contains(p) {
                 requested.push(p.clone());
             }
         }

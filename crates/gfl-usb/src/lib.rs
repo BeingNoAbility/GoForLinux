@@ -267,10 +267,13 @@ fn resolve_efi_binaries(
 
 /// Build the GPT 3-Partition table (`P1 96 MiB EF00 CIDATA`, `P2 LINUX_FILESYSTEM_DATA Raw ISO`,
 /// `P3 BASIC_DATA GFL_VAULT`) for a disk of `total_lbas`.
+/// When `cap_p3_bytes` is `Some(cap)`, `P3` itself is capped at `cap` (aligned to 1 MiB) so the
+/// GPT partition length and legacy FAT32 BPB `BPB_TotSec32` never diverge.
 fn plan_gpt3_partitions(
     total_lbas: u64,
     iso_size_bytes: u64,
     min_p3_bytes: u64,
+    cap_p3_bytes: Option<u64>,
 ) -> Result<[gpt::GptPartition; 3], UsbError> {
     let mib = 1024 * 1024u64;
     let p1_first = 2048u64; // 1 MiB
@@ -284,9 +287,15 @@ fn plan_gpt3_partitions(
 
     let (first_usable, last_usable) = gpt::usable_range(total_lbas);
     let p3_first = p2_last + 1;
-    let p3_last = ((last_usable + 1) / 2048)
+    let mut p3_last = ((last_usable + 1) / 2048)
         .saturating_mul(2048)
         .saturating_sub(1);
+    if let Some(cap) = cap_p3_bytes {
+        let max_p3_lbas = (cap / mib).max(64) * (mib / gpt::LBA);
+        if p3_last >= p3_first && (p3_last - p3_first + 1) > max_p3_lbas {
+            p3_last = p3_first + max_p3_lbas - 1;
+        }
+    }
     let p3_min_lbas = min_p3_bytes.div_ceil(mib).max(64) * (mib / gpt::LBA);
 
     if p1_first < first_usable
@@ -336,20 +345,22 @@ pub fn preflight_gpt3_iso(
         return Err(UsbError::NotAnIso("ISO file is empty".into()));
     }
     let _ = resolve_efi_binaries(iso_path, options)?;
-    let min_p3_bytes = match &options.offline_cache_dir {
+    let (min_p3_bytes, cap_p3_bytes) = match &options.offline_cache_dir {
         Some(dir) => {
             let entries = collect_offline_cache_entries(dir)?;
             if entries.is_empty() {
-                MIN_VAULT_BYTES
+                (MIN_VAULT_BYTES, None)
             } else {
-                offline_cache_partition_bytes(&entries)?
+                let cap = (!offline_stage::is_flat_sqfs_vault(&entries))
+                    .then_some(MAX_RESTORE_FAT32_BYTES);
+                (offline_cache_partition_bytes(&entries)?, cap)
             }
         }
-        None => MIN_VAULT_BYTES,
+        None => (MIN_VAULT_BYTES, None),
     };
     if let Some(dev_bytes) = target_device_bytes {
         let total_lbas = (dev_bytes / gpt::LBA) * gpt::LBA / gpt::LBA;
-        let _ = plan_gpt3_partitions(total_lbas, iso_size_bytes, min_p3_bytes)?;
+        let _ = plan_gpt3_partitions(total_lbas, iso_size_bytes, min_p3_bytes, cap_p3_bytes)?;
     }
     Ok(iso_size_bytes)
 }
@@ -422,12 +433,16 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         }
         None => None,
     };
-    let min_p3_bytes = match &cache_entries {
-        Some((_, entries)) => offline_cache_partition_bytes(entries)?,
-        None => MIN_VAULT_BYTES,
+    let (min_p3_bytes, cap_p3_bytes) = match &cache_entries {
+        Some((_, entries)) => {
+            let cap =
+                (!offline_stage::is_flat_sqfs_vault(entries)).then_some(MAX_RESTORE_FAT32_BYTES);
+            (offline_cache_partition_bytes(entries)?, cap)
+        }
+        None => (MIN_VAULT_BYTES, None),
     };
 
-    let parts = plan_gpt3_partitions(total_lbas, iso_size_bytes, min_p3_bytes)?;
+    let parts = plan_gpt3_partitions(total_lbas, iso_size_bytes, min_p3_bytes, cap_p3_bytes)?;
     let p1_offset = parts[0].first_lba * gpt::LBA;
     let p1_len = (parts[0].last_lba - parts[0].first_lba + 1) * gpt::LBA;
     let p2_offset = parts[1].first_lba * gpt::LBA;
@@ -466,7 +481,10 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
 
     // 1. Stream the untouched raw official ISO directly into P2 while computing SHA-256 on the fly!
     aligned.seek(SeekFrom::Start(p2_offset))?;
-    let (iso_file, _) = open_regular_file_nofollow(iso_path)?;
+    let (mut iso_file, _) = open_regular_file_nofollow(iso_path)?;
+    // Explicitly rewind to offset 0 because passed FD paths (`/dev/fd/N` on macOS) share the
+    // underlying open-file description offset with any prior metadata/analysis pass.
+    iso_file.seek(SeekFrom::Start(0))?;
     let mut iso_tee = Sha256TeeReader::new(iso_file);
     let mut buf = vec![0u8; 1024 * 1024];
     let mut copied = 0u64;
@@ -563,10 +581,9 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
                 bytes_written += sz;
             }
         } else {
-            let fat32_p3_len = p3_len.min(MAX_RESTORE_FAT32_BYTES);
             let spec = OfflineCachePartitionSpec {
                 part_offset: p3_offset,
-                part_len: fat32_p3_len,
+                part_len: p3_len,
                 distro_id: &payload.distro_id,
                 cache_root,
                 entries: &entries,
@@ -689,7 +706,8 @@ pub fn write_raw_iso_passthrough<D: Read + Write + Seek>(
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(UsbError::Cancelled);
     }
-    let (iso_file, iso_meta) = open_regular_file_nofollow(iso_path)?;
+    let (mut iso_file, iso_meta) = open_regular_file_nofollow(iso_path)?;
+    iso_file.seek(SeekFrom::Start(0))?;
     let iso_size_bytes = iso_meta.len();
     if iso_size_bytes == 0 {
         return Err(UsbError::NotAnIso("ISO file is empty".into()));

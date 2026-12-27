@@ -1,20 +1,12 @@
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
-  Check,
   CheckCircle2,
-  Copy,
-  Download,
-  ExternalLink,
   FolderOpen,
   HardDrive,
   RefreshCw,
   Usb,
 } from "lucide-react";
-import {
-  DESKTOP_DOWNLOAD_OS_ORDER,
-  getReleaseDownloadProfile,
-} from "../lib/hostPlatform";
 import { gflApi } from "../lib/ipc";
 import {
   OEM_BIOS_PROFILES,
@@ -23,11 +15,11 @@ import {
   type OemBrandId,
 } from "../lib/oemBiosProfiles";
 import { buildOfflineCheatSheetText, renderQrSvgPath } from "../lib/qr";
-import { encodeRecipeDeepLink, encodeRecipeShareHash } from "../lib/recipe";
 import { useAppStore } from "../store/appStore";
-import type { OutputMode, PhysicalDisk, PipelineEvent } from "../types/gfl";
+import type { IsoInspectResult, OutputMode, PhysicalDisk, PipelineEvent } from "../types/gfl";
 import { DualBootDoctor } from "./DualBootDoctor";
 import { EraseConfirmModal } from "./Modals";
+import { WebRecipeHandoff } from "./WebRecipeHandoff";
 import { Button } from "./ui/Button";
 import { Toggle } from "./ui/Toggle";
 
@@ -91,13 +83,10 @@ export function StepFlash() {
   const uiLang = useAppStore((s) => s.uiLang);
   const catalog = useAppStore((s) => s.catalog);
   const distroId = useAppStore((s) => s.distroId);
-  const includeLiveEntry = useAppStore((s) => s.includeLiveEntry);
   const safetyMode = useAppStore((s) => s.safetyMode);
   const username = useAppStore((s) => s.username);
   const hostname = useAppStore((s) => s.hostname);
-  const localization = useAppStore((s) => s.localization);
-  const experience = useAppStore((s) => s.experience);
-  const software = useAppStore((s) => s.software);
+  const proxy = useAppStore((s) => s.proxy);
   const hostPreflight = useAppStore((s) => s.hostPreflight);
   const targetPcScope = useAppStore((s) => s.targetPcScope);
   const output = useAppStore((s) => s.output);
@@ -120,15 +109,55 @@ export function StepFlash() {
   const startBuild = useAppStore((s) => s.startBuild);
   const cancelBuild = useAppStore((s) => s.cancelBuild);
   const getAccountErrors = useAppStore((s) => s.getAccountErrors);
-  const webDownloadOs = useAppStore((s) => s.webDownloadOs);
-  const setWebDownloadOs = useAppStore((s) => s.setWebDownloadOs);
 
   const [eraseOpen, setEraseOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
   const [brandTouched, setBrandTouched] = useState(false);
   const [brandId, setBrandId] = useState<OemBrandId>(() =>
     detectOemBrand(hostPreflight),
   );
+  const [isoInspect, setIsoInspect] = useState<IsoInspectResult | null>(null);
+  const [isoInspectErr, setIsoInspectErr] = useState<string | null>(null);
+  const [isoInspecting, setIsoInspecting] = useState(false);
+
+  const localIsoPath = output.iso_source.local_path?.trim() ?? "";
+  const isRawIsoMode = output.mode === "raw_iso_pass_through";
+  const inspectNeeded =
+    isTauri &&
+    output.mode !== "vm_seed" &&
+    (isRawIsoMode || output.iso_source.kind === "local") &&
+    localIsoPath.length > 0;
+
+  useEffect(() => {
+    if (!inspectNeeded) {
+      setIsoInspect(null);
+      setIsoInspectErr(null);
+      setIsoInspecting(false);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      setIsoInspecting(true);
+      setIsoInspectErr(null);
+      void gflApi
+        .inspectLocalIso(localIsoPath, distroId, false, proxy)
+        .then((res) => {
+          if (active) setIsoInspect(res);
+        })
+        .catch((e) => {
+          if (active) {
+            setIsoInspect(null);
+            setIsoInspectErr(e instanceof Error ? e.message : String(e));
+          }
+        })
+        .finally(() => {
+          if (active) setIsoInspecting(false);
+        });
+    }, 300);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [inspectNeeded, localIsoPath, distroId, proxy]);
 
   useEffect(() => {
     if (!brandTouched && hostPreflight) {
@@ -136,94 +165,8 @@ export function StepFlash() {
     }
   }, [hostPreflight, brandTouched]);
 
-  // Web Recipe Studio Handoff View
   if (!isTauri) {
-    const recipe = {
-      schema_version: 1,
-      distro_id: distroId,
-      include_live_entry: includeLiveEntry,
-      region_profile: localization.region_profile,
-      experience,
-      software,
-    };
-    const shareHash = encodeRecipeShareHash(recipe);
-    const shareUrl =
-      typeof window !== "undefined" && /^https?:/i.test(window.location.protocol)
-        ? `${window.location.origin}${window.location.pathname}${shareHash}`
-        : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
-    const deepLink = encodeRecipeDeepLink(recipe);
-    const dlProfile = getReleaseDownloadProfile(webDownloadOs);
-
-    return (
-      <div className="space-y-5">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">{t.flash.webTitle}</h1>
-          <p className="text-sm text-fg-secondary mt-1">{t.flash.webMobileTip}</p>
-        </div>
-
-        <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
-          <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary">
-            {shareUrl}
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <Button
-              variant="primary"
-              size="lg"
-              className="min-h-[44px]"
-              leftIcon={
-                copied ? (
-                  <Check className="w-4 h-4" aria-hidden="true" />
-                ) : (
-                  <Copy className="w-4 h-4" aria-hidden="true" />
-                )
-              }
-              onClick={() => {
-                void navigator.clipboard?.writeText(shareUrl);
-                setCopied(true);
-                window.setTimeout(() => setCopied(false), 1800);
-              }}
-            >
-              {copied ? t.flash.webCopied : t.flash.webCopyLink}
-            </Button>
-            <a
-              href={deepLink}
-              className="hidden md:inline-flex items-center gap-2 h-10 px-4 rounded-xl bg-surface-2 hover:bg-surface-hover border border-border-control text-sm font-medium text-fg-primary"
-            >
-              <ExternalLink className="w-4 h-4" aria-hidden="true" />
-              {t.flash.webOpenDesktop}
-            </a>
-          </div>
-        </section>
-
-        {/* Desktop-only installer downloads (hidden on 375px mobile per WCAG & Playwright contract) */}
-        <section className="hidden md:block rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">{t.flash.webDownloadDesktop}</h2>
-            <div className="inline-flex gap-1">
-              {DESKTOP_DOWNLOAD_OS_ORDER.map((os) => (
-                <Button
-                  key={os}
-                  variant={webDownloadOs === os ? "primary" : "secondary"}
-                  size="sm"
-                  onClick={() => setWebDownloadOs(os)}
-                >
-                  {getReleaseDownloadProfile(os).osLabel}
-                </Button>
-              ))}
-            </div>
-          </div>
-          <a
-            href={dlProfile.primaryUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-2 h-10 px-4 rounded-xl bg-accent-solid hover:bg-accent-hover text-accent-on text-sm font-semibold"
-          >
-            <Download className="w-4 h-4" aria-hidden="true" />
-            {dlProfile.primaryAsset}
-          </a>
-        </section>
-      </div>
-    );
+    return <WebRecipeHandoff />;
   }
 
   const isUsbTarget =
@@ -342,6 +285,35 @@ export function StepFlash() {
                   placeholder="C:\path\to\ubuntu-26.04.1-desktop-amd64.iso"
                   className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs font-mono"
                 />
+                {isoInspecting && (
+                  <p className="text-xs text-fg-muted">{t.flash.isoInspecting}</p>
+                )}
+                {isoInspectErr && (
+                  <p className="text-xs text-danger-fg">{isoInspectErr}</p>
+                )}
+                {isoInspect && (
+                  <div
+                    className={`text-xs p-2 rounded-lg border ${
+                      isoInspect.layout_valid && isoInspect.has_uefi_x64_loader
+                        ? "bg-success-soft border-success-border text-success-fg"
+                        : "bg-warning-soft border-warning-border text-warning-fg"
+                    }`}
+                  >
+                    <span className="font-semibold">
+                      {isoInspect.has_uefi_x64_loader
+                        ? t.flash.isoValidUefi
+                        : t.flash.isoNoUefi}
+                    </span>
+                    {isoInspect.volume_label ? (
+                      <span className="ml-2 font-mono">
+                        ({isoInspect.volume_label})
+                      </span>
+                    ) : null}
+                    {isoInspect.layout_error ? (
+                      <div className="mt-0.5 text-danger-fg">{isoInspect.layout_error}</div>
+                    ) : null}
+                  </div>
+                )}
                 {!isRawIso && (
                   <Toggle
                     checked={skipLocalChecksum}

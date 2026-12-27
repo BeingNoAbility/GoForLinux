@@ -19,6 +19,23 @@ pub struct HostInfoResponse {
     pub host_os: &'static str,
     pub supports_usb_flashing: bool,
     pub supports_wifi_import: bool,
+    pub default_output_dir: String,
+}
+
+fn resolve_default_output_dir() -> String {
+    let home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from);
+    if let Some(h) = home {
+        let downloads = h.join("Downloads");
+        if downloads.is_dir() {
+            return downloads.to_string_lossy().into_owned();
+        }
+        if h.is_dir() {
+            return h.to_string_lossy().into_owned();
+        }
+    }
+    std::env::temp_dir().to_string_lossy().into_owned()
 }
 
 #[tauri::command]
@@ -29,12 +46,14 @@ pub fn get_host_defaults() -> HostInfoResponse {
         host_os: std::env::consts::OS,
         supports_usb_flashing: cfg!(any(windows, target_os = "linux", target_os = "macos")),
         supports_wifi_import: cfg!(windows),
+        default_output_dir: resolve_default_output_dir(),
     }
 }
 
 #[tauri::command]
-pub async fn get_host_preflight() -> Result<HostPreflightReport, String> {
-    tokio::task::spawn_blocking(|| native_host_service().run_preflight_scan())
+pub async fn get_host_preflight(vault_bytes: Option<u64>) -> Result<HostPreflightReport, String> {
+    let vb = vault_bytes.unwrap_or(0);
+    tokio::task::spawn_blocking(move || native_host_service().run_preflight_scan_with_vault(vb))
         .await
         .map_err(|e| e.to_string())
 }
@@ -424,7 +443,7 @@ mod tests {
             "wifi_psk": "SuperSecretWifi",
             "password_hash": "$6$rounds=656000$abcdef12$1234567890abcdef1234567890abcdef",
             "auth_header": "Bearer ghp_supersecretvalue",
-            "distro_id": "bazzite-kde"
+            "distro_id": "ubuntu-26.04-lts-desktop"
         });
         let report = build_redacted_diagnostic_report(
             None,
@@ -438,7 +457,10 @@ mod tests {
 
         assert_eq!(reparsed["schema_version"], 1);
         assert_eq!(reparsed["app_version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(reparsed["frontend_context"]["distro_id"], "bazzite-kde");
+        assert_eq!(
+            reparsed["frontend_context"]["distro_id"],
+            "ubuntu-26.04-lts-desktop"
+        );
         assert_eq!(reparsed["frontend_context"]["password"], "[REDACTED]");
         assert_eq!(reparsed["frontend_context"]["wifi_psk"], "[REDACTED]");
         for secret in [
@@ -504,7 +526,7 @@ mod tests {
             "password": "DiagPlainPassword99!",
             "wifi_psk": "DiagWifiPsk77!",
             "password_hash": "$6$rounds=656000$saltsalt$0123456789abcdef0123456789abcdef",
-            "distro_id": "fedora-kde-45"
+            "distro_id": "ubuntu-26.04-lts-desktop"
         });
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -527,7 +549,10 @@ mod tests {
         assert_eq!(parsed["host"]["os"], std::env::consts::OS);
         assert!(parsed["preflight"].is_object());
         assert!(parsed["usb_disks"].is_array());
-        assert_eq!(parsed["frontend_context"]["distro_id"], "fedora-kde-45");
+        assert_eq!(
+            parsed["frontend_context"]["distro_id"],
+            "ubuntu-26.04-lts-desktop"
+        );
         assert_eq!(parsed["frontend_context"]["password"], "[REDACTED]");
         assert_eq!(parsed["frontend_context"]["wifi_psk"], "[REDACTED]");
         for secret in [

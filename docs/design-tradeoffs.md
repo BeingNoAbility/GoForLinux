@@ -48,7 +48,18 @@
 
 ## 权衡 5：独立极简 `gfl-helper` vs. Tauri 主程序 `--gfl-helper` 自调用
 
-- **当前选择**：将全部特权操作抽离至独立的最小化二进制 `crates/gfl-helper`（严格 5 项原语，零 UI/WebView/网络目录依赖），Windows 端使用无 `OW` 继承的 `D:P(A;;GA;;;SY)(A;;GA;;;BA)` 命名管道 + 对端 PID/Session/同目录镜像与 `WinVerifyTrust` 鉴权，Linux 端配套最小权限 Polkit `.policy`。
+- **当前选择**：将全部特权操作抽离至独立的最小化二进制 `crates/gfl-helper`（严格 7 项受限原语 + 双工流式刷盘，零 UI/WebView/网络目录依赖），Windows 端使用无 `OW` 继承的 `D:P(A;;GA;;;SY)(A;;GA;;;BA)` 命名管道 + 对端 PID/Session/同目录镜像与单句柄 `WinVerifyTrust` 鉴权，Linux 端配套每次确认 `auth_admin` 的最小权限 Polkit `.policy`。
 - **收益**：显著缩小特权二进制攻击面（Release `gfl-helper.exe` 仅依赖 13 个 Windows 收件箱系统 DLL，零外部运行库），符合最小权限与纵深防御原则。
 - **代价与局限**：安装包需随主程序同目录分发并同步签名 `gfl-helper` 二进制。
 - **何时重新评估**：仅当操作系统提供全平台统一且免自建 IPC 的用户态安全块设备写入托管服务（如 Windows 提供类似 Linux UDisks2 的官方带 UI 确认块设备 Broker）时，可缩减或退役对应平台 helper。
+
+---
+
+## 权衡 6：Windows NSIS `currentUser` (`%LOCALAPPDATA%`) 安装模式 vs. Per-Machine `Program Files`
+
+- **当前选择**：Windows NSIS 安装包（`GoForLinux-setup-x64.exe`）默认使用 `installMode: "currentUser"`，安装至当前用户的 `%LOCALAPPDATA%\GoForLinux\`，同时为企业/机房批量部署提供 WiX MSI（`GoForLinux-x64.msi`）。
+- **收益**：
+  - 安装与升级主界面**零 UAC 弹窗**（普通桌面用户无需管理员权限即可安装、浏览配方、下载校验 ISO、制作虚拟盘），严格践行 Article II 最小权限原则；
+  - UAC 边界仅在用户显式执行物理磁盘刷写或双系统修复原语时才单次唤起 `gfl-helper.exe`。
+- **代价与局限**：`%LOCALAPPDATA%` 属于当前登录用户可写目录。在“非管理员标准账户”场景下不会引入跨用户风险，但若同一用户的低信任进程在用户目录下篡改未签名本地可执行文件，仍可能干扰同用户安装的二进制（Windows Authenticode 发布签名通过 `gfl-helper` 对等端 `WinVerifyTrust` 与同目录主程序签名者指纹强钉死已封堵跨进程提权利用链）。
+- **何时重新评估**：若未来正式签署 EV/Azure Trusted Signing 证书且决定将默认桌面安装包全面切换为管理员级 `perMachine` 安装（放弃无 UAC 安装体验），或微软提供 Store/MSIX 托管打包时重新评估。

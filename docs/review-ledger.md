@@ -1,6 +1,25 @@
 # GoForLinux 工程评审与重构演进台账
 
-> **最新里程碑 — Wave 4 重构后联合审计全量清零与 GA 终极加固（2026-12-27 · `main`）**：
+> **最新里程碑 — Wave 5 常驻架构与审计委员会实证审计全量清零（2026-12-27 · `main`）**：
+> 由三常驻架构委员会主席（Security & Supply-Chain / Systems, Storage & Linux / Product, UX & Release）结合联网上游文档与真实 Win11 + Hyper-V Ubuntu 26.04 LTS / `ubuntu:26.04` 容器实证交叉质证后，**Wave 5** 一次性清零全部 **4 项 P0 阻断缺陷、20 项 P1 高优缺陷、14 项 P2 加固项、3 项 P3 清理项及 1 项架构权衡落盘**：
+> - **Batch 5A（权限边界、IPC 异步化、OpenPGP/EFI 供应链与 yescrypt）**：
+>   - `U-P0-1`：Polkit 策略由 `auth_admin_keep` 改为逐次确认 `auth_admin`；移除 `probe-preflight --write-report` 任意写路径；Unix 提权强制 `--pipe` + `--token-file`、校验 `0700` 同目录/`0600 O_NOFOLLOW` 令牌与 `SO_PEERCRED`/`getpeereid` UID 匹配；
+>   - `U-P0-2`/`U-P2-4`：`gfl-helper` Windows 对端白名单纳入 `goforlinux-portable-x64.exe`，单 `FILE_SHARE_READ` 句柄串联 `WinVerifyTrust`（主轮 `WTD_REVOKE_WHOLECHAIN | WTD_CACHE_ONLY_URL_RETRIEVAL` + 主签名 `dw_index=0`，仅在本地冷缓存 `CRYPT_E_REVOCATION_OFFLINE`/`CERT_E_REVOCATION_FAILURE` 时降级 `WTD_REVOKE_NONE` 而始终拦截已缓存吊销证书）与签名者 SHA-256 抽取，消除 TOCTOU；
+>   - `U-P0-3`：Windows 命名管道全量迁移至 `FILE_FLAG_OVERLAPPED` + `AbortSignal` (`WaitForMultipleObjects` + `CancelIoEx` + `GetOverlappedResult(..., TRUE)`)，彻底消除同步关闭未完结重叠 I/O 竞态与 `OW` 权限；
+>   - `U-P1-1`/`U-P1-4`/`U-P1-5`/`U-P1-6`：引入纯 Rust `yescrypt`（`$y$j9T$`，`N=4096, r=32, p=1`）经真实 `ubuntu:26.04` `libxcrypt` 验证；特权助手校验 `stage_dir` 扁平白名单并与载荷 `00-plan-meta.json` `vault_sha256` 逐字节比对；EFI APT 提取覆盖 `-security`/`-updates`/base 三仓最高版本且离线缓存走全量 GPG 验签；OpenPGP 强验 RFC 4880/9580 `0x19` 签名子密钥交叉绑定与时间有效性，OSTree `.commitmeta` 验签失败自动切镜像。
+> - **Batch 5B（严格两阶段首启、apt_auth.conf(5)、纯 Rust YAML、存储与平台修复）**：
+>   - `U-P0-4`/`U-P1-7`/`U-P1-18`：Steam (`i386`) 独立归类为 `online_stage2_apt`（重签 `catalog.v1.json.minisig`）；Stage 1 (`gfl-firstboot.service`, `TimeoutStartSec=90`) 严格 100% 离线、写入 Chrome/Edge/VS Code 防重复源护栏、全桌面启用 GNOME 50 Mutter 分数缩放 dconf（`25-goforlinux-mutter`，仅 `scale-monitor-framebuffer` + `xwayland-native-scaling`，剔除 GNOME 50 无效标志 `variable-refresh-rate`）；Stage 2 (`gfl-online-finish.service`) 安装期预注册并在 `pam-unlock` 解锁后非阻塞拉起，加载持久代理补装在线项并为离线 Chrome/Edge/VS Code 补齐 GPG 验签 `.sources` 更新源；离线成绩单渲染可点击 `https://` 链接；
+>   - `U-P1-2`/`U-P1-3`：APT 代理切换为 `apt_auth.conf(5)` 分离（`0644 apt.conf.d` + `0600 _apt:root auth.conf.d` + 拒绝百分比解码后控制/空白字符防 netrc 注入），经真实 `ubuntu:26.04` 容器实证 `nobody`/`alex` 均拒读、`_apt` 与非 root `apt-cache` 均正常；移出 `pip.conf` `trusted-host`；厂商 GPG 密钥私有临时目录校验非吊销/未过期主密钥指纹后再原子落盘；
+>   - `U-P2-1`：彻底移除存在 CVE 的 `serde_yaml`/`unsafe-libyaml`，改用纯 Rust `gfl-adapter::yaml` 序列化器（`ProvisionContext` 补齐 `Drop` 零化口令）；
+>   - `U-P1-8..12`/`U-P2-5..9`/`U-P3-1..3`：假容量探针新增 `margin + 2^k GiB` 偏移覆盖十进制容量回绕；ISO 流式写入前显式 `SeekFrom::Start(0)` 修复 macOS `/dev/fd/N` 偏移共享；exFAT 校验支持 4Kn `sector_shift`、流式进度与取消，并限制 `flash-manifest.json <= 4 MiB`；El Torito `0xEF` UEFI ISO 探测；Linux ESP 空间改由 `/proc/self/mountinfo` 实挂 `vfat` 校验并填充 `esp_total_bytes`；窄化 `efibootmgr` Ubuntu 识别并拒绝空 `BootOrder` 覆写；清理约 1,000 行残留 v1 Ventoy/ToGo 死代码。
+> - **Batch 5C（桌面打包、Node 24 CI/发版、前端无障碍与文档对齐）**：
+>   - `U-P1-13`/`U-P1-14`/`U-P1-20`：Windows Manifest 补全 `PerMonitorV2` + `longPathAware`；Linux `.deb`/`.rpm` 补全 `pkexec`/`polkit`/`libgtk-3-0t64 | libgtk-3-0` 依赖与产后 `gfl-helper` 断言（含 Windows NSIS/MSI `File` 表与 SignPath 发布者校验）；macOS 改为 Apple TN3127 由内向外签名（移除签名期 `--deep`）；全线升级至 Node 24 及最新 SHA 钉死 Actions，PR 触发工作流严格隔离 `issues: write` 至独立定时报障作业；
+>   - `U-P1-8`/`U-P1-15..19`/`U-P2-11..14`：前端传入真实 `vault_bytes` 预检、初始化绝对默认输出路径、Raw ISO 模式收拢为 2 步、`StepAccount` 内联校验 + `aria-describedby` + `autoLogin`/`fullWipe` 冲突拦截 + Wi-Fi 安全模式/隐藏 SSID、本地 ISO 实时 `inspectLocalIso`、`StepApps` 渲染 Flathub 图标/认证/摘要/空态、`DualBootDoctor` 修正非 Win 平台 `null` 显示与错误捕获、`ToolsModal` `lockClose={restoringUsb}`、`ThemeToggle` APG 方向键漫游、`build:web` 注入 CSP `<meta>`、清理未用 Radix 依赖；跨栈统一 `is_valid_no_proxy` 与 `FORBIDDEN_RECIPE_KEYS` 黄金向量；记录 Windows NSIS `currentUser` 架构权衡（`docs/design-tradeoffs.md` 权衡 6）。
+> - **委员会复审裁决（Wave 5.1）**：三常驻委员会（`@comm-systems` / `@comm-product` / `@comm-security`）与首席架构师独立实证复审后 **4–0 一致 `[SIGN-OFF: CLEAN]`（0 P0 / 0 P1 / 0 未闭环 P2 / 0 P3）**。
+>
+> ---
+>
+> **前序里程碑 — Wave 4 重构后联合审计全量清零与 GA 终极加固（2026-12-27 · `main`）**：
 > 在三架构师（Swarm 3–0 一致裁决）联合审计 `refactor/v2-clean-core` 合并后代码库后，**Wave 4** 分三批（4A / 4B / 4C）一次性清零全部 **6 项 P0 阻断缺陷、12 项 P1 高优缺陷及 P2/P3 尾巴项**：
 > - **Batch 4A（存储、供应链、离线仓、压缩与提权底座）**：修复 SquashFS 4.0 32 位压缩标志位 + fragment 截断溢出 + inode 排序；APT 求解器升级版本约束与多依赖路径校验；`gfl-download` OpenPGP 强验主签名指纹与非空列表；`gfl-catalog` 强制 `expires_at` 防冻结检查；`gfl-usb` 假容量多点非对称写读探针 + exFAT 连续 `NoFatChain=1` 与 4K 绕页缓存全区回读校验；`gfl-platform` 消除盘锁误删；`gfl-cli` 对接真实配对 EFI 与离线仓构建；
 > - **Batch 4B（零明文保险库、目标机安全、独立 `gfl-helper` 与跨语种双系统修复）**：

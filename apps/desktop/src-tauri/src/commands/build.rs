@@ -75,6 +75,17 @@ impl Drop for BuildRequest {
         if let Some(ref mut pass) = self.secrets_passphrase {
             pass.zeroize();
         }
+        if let Some(ref mut wifi) = self.intent.network.wifi
+            && let Some(ref mut psk) = wifi.psk
+        {
+            psk.zeroize();
+        }
+        if let Some(ref mut url) = self.intent.network.proxy.http_url {
+            url.zeroize();
+        }
+        if let Some(ref mut url) = self.intent.network.proxy.https_url {
+            url.zeroize();
+        }
     }
 }
 

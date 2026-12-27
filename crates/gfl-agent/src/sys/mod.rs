@@ -345,6 +345,40 @@ pub fn verify_no_symlinks_under(base: &Path, target: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn ensure_dir_chain_nofollow(base: &Path, leaf: &Path) -> io::Result<()> {
+    verify_no_symlinks_under(base, leaf)?;
+    let Some(parent) = leaf.parent() else {
+        return Ok(());
+    };
+    let rel = parent.strip_prefix(base).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path `{}` escapes `{}`", leaf.display(), base.display()),
+        )
+    })?;
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(seg) = comp else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsafe component in directory chain",
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("SECURITY: refusing symlink/non-dir `{}`", cur.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&cur)?,
+            Err(e) => return Err(e),
+        }
+    }
+    verify_no_symlinks_under(base, leaf)
+}
 /// Check whether a Unix group exists across NSS (`getent group`), `/etc/group`, AND
 /// `/usr/lib/group` (critical for Fedora Atomic / Bazzite `nss-altfiles` where `wheel`
 /// lives in `/usr/lib/group` rather than `/etc/group`).
@@ -566,11 +600,12 @@ pub fn write_user_file(
         && fs::symlink_metadata(&home).is_ok_and(|m| m.file_type().is_dir())
     {
         let dst = home.join(rel);
-        if let Err(e) = verify_no_symlinks_under(&home, &dst) {
+        if let Err(e) = ensure_dir_chain_nofollow(&home, &dst) {
             paths.log(&format!("blocked unsafe user file write: {e}"));
             return Err(e);
         }
         write_file_mode(&dst, &payload, 0o644)?;
+        verify_no_symlinks_under(&home, &dst)?;
         #[cfg(unix)]
         if current_euid() == 0
             && let Some(targets) = user_rel_chown_targets(&home, rel)
@@ -616,7 +651,7 @@ pub fn write_user_secret_file(
         ));
     }
     let dst = home.join(rel);
-    if let Err(e) = verify_no_symlinks_under(&home, &dst) {
+    if let Err(e) = ensure_dir_chain_nofollow(&home, &dst) {
         paths.log(&format!("blocked unsafe user secret file write: {e}"));
         return Err(e);
     }
@@ -628,6 +663,7 @@ pub fn write_user_secret_file(
         format!("{content}\n").into_bytes()
     };
     write_file_mode(&dst, &payload, 0o600)?;
+    verify_no_symlinks_under(&home, &dst)?;
     #[cfg(unix)]
     if current_euid() == 0
         && let Some(targets) = user_rel_chown_targets(&home, rel)

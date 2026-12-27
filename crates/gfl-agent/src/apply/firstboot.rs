@@ -15,6 +15,8 @@ use crate::sys::{
 
 const FIRSTBOOT_SERVICE_UNIT: &str =
     include_str!("../../../gfl-adapter/assets/gfl-firstboot.service");
+const ONLINE_FINISH_SERVICE_UNIT: &str =
+    include_str!("../../../gfl-adapter/assets/gfl-online-finish.service");
 
 pub fn setup_ssh_keys(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     let mut keys_written = false;
@@ -242,6 +244,61 @@ pub(super) fn unregister_firstboot_unit(paths: &AgentPaths) {
         paths.root_path("/etc/systemd/system/multi-user.target.wants/gfl-firstboot.service"),
     );
     let _ = fs::remove_file(paths.root_path("/etc/systemd/system/gfl-firstboot.service"));
+    if !paths.is_sandboxed() && command_exists("systemctl") {
+        let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
+    }
+}
+
+pub(super) fn register_online_finish_unit(paths: &AgentPaths) {
+    let unit = paths.root_path("/etc/systemd/system/gfl-online-finish.service");
+    let bin = resolved_agent_bin(paths);
+    let rendered = ONLINE_FINISH_SERVICE_UNIT.replace("/usr/local/bin/gfl-agent", bin);
+    let _ = write_file_mode(&unit, rendered.as_bytes(), 0o644);
+    if !paths.is_sandboxed() && command_exists("systemctl") {
+        if !is_in_chroot() {
+            let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
+        }
+        let enabled = run_logged(
+            paths,
+            "systemctl",
+            &["enable", "gfl-online-finish.service"],
+            &[],
+        );
+        if !is_in_chroot() {
+            let _ = run_logged(
+                paths,
+                "systemctl",
+                &["start", "--no-block", "gfl-online-finish.service"],
+                &[],
+            );
+        }
+        if enabled {
+            return;
+        }
+    }
+    let wants = paths.root_path("/etc/systemd/system/multi-user.target.wants");
+    let _ = fs::create_dir_all(&wants);
+    let link = wants.join("gfl-online-finish.service");
+    let _ = fs::remove_file(&link);
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink("/etc/systemd/system/gfl-online-finish.service", &link);
+    }
+}
+
+pub(super) fn unregister_online_finish_unit(paths: &AgentPaths) {
+    if !paths.is_sandboxed() && command_exists("systemctl") {
+        let _ = run_logged(
+            paths,
+            "systemctl",
+            &["disable", "gfl-online-finish.service"],
+            &[],
+        );
+    }
+    let _ = fs::remove_file(
+        paths.root_path("/etc/systemd/system/multi-user.target.wants/gfl-online-finish.service"),
+    );
+    let _ = fs::remove_file(paths.root_path("/etc/systemd/system/gfl-online-finish.service"));
     if !paths.is_sandboxed() && command_exists("systemctl") {
         let _ = run_logged(paths, "systemctl", &["daemon-reload"], &[]);
     }

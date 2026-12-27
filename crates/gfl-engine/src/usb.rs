@@ -256,7 +256,7 @@ pub fn build_virtual_usb_image_cancellable(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gfl_platform::{PhysicalDisk, PlatformError, RawUsbDevice, UsbSpeedBenchmarkReport};
+    use gfl_platform::{PhysicalDisk, PlatformError, RawUsbDevice};
     use std::sync::atomic::AtomicBool;
 
     struct ReadOnlySpyDiskService {
@@ -287,16 +287,6 @@ mod tests {
         ) -> Result<RawUsbDevice, PlatformError> {
             self.readonly_called
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            Err(PlatformError::DiskNotFound(disk_id.to_string()))
-        }
-
-        fn benchmark_usb_for_togo(
-            &self,
-            disk_id: &str,
-            _: bool,
-            _: Option<u64>,
-            _: Option<&str>,
-        ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
             Err(PlatformError::DiskNotFound(disk_id.to_string()))
         }
     }

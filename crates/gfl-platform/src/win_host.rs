@@ -868,7 +868,7 @@ impl HostInfoService for WindowsHostInfoService {
         result
     }
 
-    fn run_preflight_scan(&self) -> HostPreflightReport {
+    fn run_preflight_scan_with_vault(&self, vault_bytes: u64) -> HostPreflightReport {
         let (firmware, secure_boot) = detect_firmware_and_secure_boot();
         let (system_manufacturer, boot_menu_hotkey) = detect_bios_manufacturer_and_hotkey();
         let intel_rst_vmd_active = detect_intel_rst_vmd();
@@ -897,7 +897,7 @@ impl HostInfoService for WindowsHostInfoService {
             esp_free_bytes,
             total_ram_bytes,
             is_apple_silicon_mac: false,
-            vault_bytes: 0,
+            vault_bytes,
         });
 
         HostPreflightReport {

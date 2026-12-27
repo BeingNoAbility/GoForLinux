@@ -151,20 +151,34 @@ export const gflApi = {
       typeof navigator !== "undefined" ? navigator.language || "en-US" : "en-US";
     const rawTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     const tz = isValidTimezone(rawTz) ? rawTz : "UTC";
-    const isZh = navLang.toLowerCase().startsWith("zh");
+    const lower = navLang.toLowerCase();
+    const posix_locale = lower.startsWith("zh")
+      ? "zh_CN.UTF-8"
+      : lower.startsWith("ja")
+        ? "ja_JP.UTF-8"
+        : lower.startsWith("ko")
+          ? "ko_KR.UTF-8"
+          : "en_US.UTF-8";
+    const region_profile: RegionProfile = lower.startsWith("zh")
+      ? "cn"
+      : lower.startsWith("ja")
+        ? "jp"
+        : lower.startsWith("ko")
+          ? "kr"
+          : "global";
     return {
       os_locale: navLang,
-      posix_locale: isZh ? "zh_CN.UTF-8" : "en_US.UTF-8",
+      posix_locale,
       timezone: tz,
       keyboard_layout: "us",
       keyboard_variant: null,
-      region_profile: isZh ? "cn" : "global",
+      region_profile,
       host_os: "web-recipe-studio",
       supports_usb_flashing: false,
       supports_wifi_import: false,
     };
   },
-  async getHostPreflight(): Promise<HostPreflightReport | null> {
+  async getHostPreflight(_vaultBytes?: number): Promise<HostPreflightReport | null> {
     return null;
   },
   async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {

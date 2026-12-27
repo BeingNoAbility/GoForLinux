@@ -8,7 +8,7 @@ use std::io::{Seek, SeekFrom, Write};
 
 use sha2::{Digest, Sha256};
 
-use crate::UsbError;
+use crate::{UsbError, WriteProgress};
 
 const SECTOR_SHIFT: u8 = 9;
 const SECTOR_BYTES: u64 = 1 << SECTOR_SHIFT; // 512
@@ -165,10 +165,10 @@ impl ExfatGeometry {
 }
 
 /// Microsoft exFAT Boot Sector checksum (Section 3.4):
-/// 32-bit right-rotate-by-1 checksum over Sectors 0..=10 (`5,632` bytes), skipping
-/// `VolumeFlags` (`106`, `107`) and `PercentInUse` (`112`).
+/// 32-bit right-rotate-by-1 checksum over Sectors 0..=10 (`11 << BytesPerSectorShift` bytes),
+/// skipping `VolumeFlags` (`106`, `107`) and `PercentInUse` (`112`).
 pub fn compute_boot_checksum(sectors_0_to_10: &[u8]) -> u32 {
-    debug_assert_eq!(sectors_0_to_10.len(), 11 * 512);
+    debug_assert!(sectors_0_to_10.len() >= 11 * 512 && sectors_0_to_10.len().is_multiple_of(11));
     let mut sum = 0u32;
     for (idx, &byte) in sectors_0_to_10.iter().enumerate() {
         if idx == 106 || idx == 107 || idx == 112 {
@@ -670,27 +670,71 @@ pub fn format_exfat_with_files_progress<W: Write + Seek, R: std::io::Read>(
 }
 
 /// Read a contiguous root-directory file from an exFAT partition and return its lowercase SHA-256.
-/// Strictly validates boot checksum, shift bounds, entry-set checksum, `NoFatChain`, and partition bounds.
+/// Strictly validates boot checksum (for 512B..4096B sectors), shift bounds, entry-set checksum,
+/// `NoFatChain`, and partition bounds.
 pub fn verify_exfat_root_file_sha256<R: std::io::Read + Seek>(
     dev: &mut R,
     part_byte_offset: u64,
     part_byte_len: u64,
     filename: &str,
 ) -> Result<String, UsbError> {
+    verify_exfat_root_file_sha256_cancellable(
+        dev,
+        part_byte_offset,
+        part_byte_len,
+        filename,
+        None,
+        &mut |_| {},
+    )
+}
+
+/// Same as [`verify_exfat_root_file_sha256`] with cooperative cancellation and streaming progress.
+pub fn verify_exfat_root_file_sha256_cancellable<R: std::io::Read + Seek>(
+    dev: &mut R,
+    part_byte_offset: u64,
+    part_byte_len: u64,
+    filename: &str,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    progress: &mut dyn FnMut(WriteProgress),
+) -> Result<String, UsbError> {
     if part_byte_len < 24 * SECTOR_BYTES {
         return Err(UsbError::Layout(
             "exFAT P3 partition too small for boot region".into(),
         ));
     }
-    let mut boot_region = vec![0u8; 12 * 512];
+    let mut header = [0u8; 512];
+    dev.seek(SeekFrom::Start(part_byte_offset))?;
+    dev.read_exact(&mut header)?;
+    if &header[3..11] != b"EXFAT   " {
+        return Err(UsbError::Layout("P3 is not a valid exFAT volume".into()));
+    }
+    let sector_shift = header[108];
+    let spc_shift = header[109];
+    if !(9..=12).contains(&sector_shift) || spc_shift > 16 {
+        return Err(UsbError::Layout(format!(
+            "corrupt exFAT P3 shift parameters (sector_shift={sector_shift}, spc_shift={spc_shift})"
+        )));
+    }
+    let sector_bytes = 1u64 << sector_shift;
+    let boot_region_bytes = 12usize
+        .checked_mul(sector_bytes as usize)
+        .ok_or_else(|| UsbError::Layout("corrupt exFAT P3 boot region size overflow".into()))?;
+    if part_byte_len < 24 * sector_bytes {
+        return Err(UsbError::Layout(
+            "exFAT P3 partition too small for sector-scaled boot region".into(),
+        ));
+    }
+    let mut boot_region = vec![0u8; boot_region_bytes];
     dev.seek(SeekFrom::Start(part_byte_offset))?;
     dev.read_exact(&mut boot_region)?;
     let bs = &boot_region[0..512];
-    if &bs[3..11] != b"EXFAT   " {
-        return Err(UsbError::Layout("P3 is not a valid exFAT volume".into()));
-    }
-    let expected_crc = compute_boot_checksum(&boot_region[0..11 * 512]);
-    let stored_crc = u32::from_le_bytes(boot_region[11 * 512..11 * 512 + 4].try_into().unwrap());
+    let checksum_span = 11 * (sector_bytes as usize);
+    let expected_crc = compute_boot_checksum(&boot_region[0..checksum_span]);
+    let stored_crc = u32::from_le_bytes(
+        boot_region[checksum_span..checksum_span + 4]
+            .try_into()
+            .unwrap(),
+    );
     if stored_crc != expected_crc {
         return Err(UsbError::Layout(format!(
             "exFAT P3 boot region checksum mismatch (stored {stored_crc:#010x}, expected {expected_crc:#010x})"
@@ -699,14 +743,6 @@ pub fn verify_exfat_root_file_sha256<R: std::io::Read + Seek>(
     let heap_off = u64::from(u32::from_le_bytes(bs[88..92].try_into().unwrap()));
     let cluster_count = u32::from_le_bytes(bs[92..96].try_into().unwrap());
     let root_cluster = u32::from_le_bytes(bs[96..100].try_into().unwrap());
-    let sector_shift = bs[108];
-    let spc_shift = bs[109];
-    if !(9..=12).contains(&sector_shift) || spc_shift > 16 {
-        return Err(UsbError::Layout(format!(
-            "corrupt exFAT P3 shift parameters (sector_shift={sector_shift}, spc_shift={spc_shift})"
-        )));
-    }
-    let sector_bytes = 1u64 << sector_shift;
     let spc = 1u64 << spc_shift;
     let cluster_bytes = sector_bytes
         .checked_mul(spc)
@@ -810,12 +846,24 @@ pub fn verify_exfat_root_file_sha256<R: std::io::Read + Seek>(
                         }
                         dev.seek(SeekFrom::Start(part_byte_offset + file_rel))?;
                         let mut rem = data_len;
+                        let mut done = 0u64;
                         let mut buf = vec![0u8; 256 * 1024];
+                        let label = format!("Verifying GFL_VAULT/{filename}");
                         while rem > 0 {
+                            if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                            {
+                                return Err(UsbError::Cancelled);
+                            }
                             let want = buf.len().min(rem as usize);
                             dev.read_exact(&mut buf[..want])?;
                             hasher.update(&buf[..want]);
                             rem -= want as u64;
+                            done += want as u64;
+                            progress(WriteProgress {
+                                bytes_done: done,
+                                bytes_total: data_len,
+                                current: label.clone(),
+                            });
                         }
                     }
                     return Ok(hex::encode(hasher.finalize()));

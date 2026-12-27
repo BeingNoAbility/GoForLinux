@@ -45,7 +45,12 @@ use windows_sys::Win32::System::Threading::{
 pub const RESTRICTED_HELPER_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)";
 
 /// Allowed peer executable filenames residing in the same install directory as `gfl-helper.exe`.
-const ALLOWED_PEER_EXES: &[&str] = &["goforlinux-desktop.exe", "gfl.exe", "gfl-helper.exe"];
+const ALLOWED_PEER_EXES: &[&str] = &[
+    "goforlinux-desktop.exe",
+    "goforlinux-portable-x64.exe",
+    "gfl.exe",
+    "gfl-helper.exe",
+];
 
 fn wide_nul(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -244,13 +249,35 @@ pub fn extract_authenticode_signer_sha256(exe_path: &Path) -> Result<Option<[u8;
     Ok(Some(out))
 }
 
+/// Open an executable with `FILE_SHARE_READ` (`0x1`) ONLY so no unprivileged same-user process
+/// can modify, replace, or delete the binary between `WinVerifyTrust` and signer thumbprint
+/// extraction (eliminating TOCTOU in `currentUser` install directories).
+fn open_locked_exe_for_verify(exe_path: &Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x0000_0001)
+        .open(exe_path)
+        .map_err(|e| {
+            format!(
+                "failed to open `{}` with FILE_SHARE_READ for Authenticode verification: {e}",
+                exe_path.display()
+            )
+        })
+}
+
 /// Dual-mode Authenticode signature check via `System32\wintrust.dll::WinVerifyTrust`
-/// (`WINTRUST_ACTION_GENERIC_VERIFY_V2`).
+/// (`WINTRUST_ACTION_GENERIC_VERIFY_V2`), anchored to an already-locked file handle (`h_file`),
+/// enforcing primary signature index `0` (`WINTRUST_SIGNATURE_SETTINGS` with
+/// `WSS_VERIFY_SPECIFIC`, aligned with `CryptMsgGetParam(..., 0, ...)`) and offline-safe whole-chain
+/// cached revocation (`WTD_REVOKE_WHOLECHAIN | WTD_CACHE_ONLY_URL_RETRIEVAL`).
 ///
 /// Returns `Ok(true)` if validly Authenticode-signed, `Ok(false)` if unsigned/untrusted in dev
 /// mode, and `Err(...)` whenever compiled with `--features require-authenticode` and verification
 /// does not succeed.
-pub fn verify_authenticode_signature(exe_path: &Path) -> Result<bool, String> {
+pub fn verify_authenticode_signature_handle(
+    exe_path: &Path,
+    locked_file: &std::fs::File,
+) -> Result<bool, String> {
     #[repr(C)]
     struct Guid {
         data1: u32,
@@ -266,6 +293,15 @@ pub fn verify_authenticode_signature(exe_path: &Path) -> Result<bool, String> {
         pg_known_subject: *const Guid,
     }
     #[repr(C)]
+    struct WintrustSignatureSettings {
+        cb_struct: u32,
+        dw_index: u32,
+        dw_flags: u32,
+        c_secondary_sigs: u32,
+        dw_verified_sig_index: u32,
+        p_crypto_policy: *mut core::ffi::c_void,
+    }
+    #[repr(C)]
     struct WintrustData {
         cb_struct: u32,
         p_policy_callback_data: *mut core::ffi::c_void,
@@ -279,17 +315,22 @@ pub fn verify_authenticode_signature(exe_path: &Path) -> Result<bool, String> {
         pwsz_url_reference: *const u16,
         dw_prov_flags: u32,
         dw_ui_context: u32,
-        p_signature_settings: *mut core::ffi::c_void,
+        p_signature_settings: *mut WintrustSignatureSettings,
     }
     type FnWinVerifyTrust =
         unsafe extern "system" fn(HANDLE, *mut Guid, *mut core::ffi::c_void) -> i32;
 
     const WTD_UI_NONE: u32 = 2;
     const WTD_REVOKE_NONE: u32 = 0;
+    const WTD_REVOKE_WHOLECHAIN: u32 = 1;
     const WTD_CHOICE_FILE: u32 = 1;
     const WTD_STATEACTION_VERIFY: u32 = 1;
     const WTD_STATEACTION_CLOSE: u32 = 2;
     const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
+    const WSS_VERIFY_SPECIFIC: u32 = 0x0000_0001;
+    const WSS_GET_SECONDARY_SIG_COUNT: u32 = 0x0000_0002;
+    const CRYPT_E_REVOCATION_OFFLINE: i32 = 0x8009_2013_u32 as i32;
+    const CERT_E_REVOCATION_FAILURE: i32 = 0x8009_2012_u32 as i32;
 
     let dll_w = wide_nul("wintrust.dll");
     let lib_h = unsafe {
@@ -318,40 +359,62 @@ pub fn verify_authenticode_signature(exe_path: &Path) -> Result<bool, String> {
         std::mem::transmute::<RawFarProc, FnWinVerifyTrust>(sym)
     };
 
-    // WINTRUST_ACTION_GENERIC_VERIFY_V2: {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
-    let mut action = Guid {
-        data1: 0x00AA_C56B,
-        data2: 0xCD44,
-        data3: 0x11D0,
-        data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
-    };
     let path_w = wide_nul(&exe_path.to_string_lossy());
-    let mut file_info = WintrustFileInfo {
-        cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
-        pcwsz_file_path: path_w.as_ptr(),
-        h_file: std::ptr::null_mut(),
-        pg_known_subject: std::ptr::null(),
-    };
-    let mut data = WintrustData {
-        cb_struct: std::mem::size_of::<WintrustData>() as u32,
-        p_policy_callback_data: std::ptr::null_mut(),
-        p_sip_client_data: std::ptr::null_mut(),
-        dw_ui_choice: WTD_UI_NONE,
-        fdw_revocation_checks: WTD_REVOKE_NONE,
-        dw_union_choice: WTD_CHOICE_FILE,
-        p_file: &raw mut file_info,
-        dw_state_action: WTD_STATEACTION_VERIFY,
-        h_wvt_state_data: std::ptr::null_mut(),
-        pwsz_url_reference: std::ptr::null(),
-        dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
-        dw_ui_context: 0,
-        p_signature_settings: std::ptr::null_mut(),
+    let run_verify = |revocation_checks: u32| -> i32 {
+        // WINTRUST_ACTION_GENERIC_VERIFY_V2: {00AAC56B-CD44-11d0-8CC2-00C04FC295EE}
+        let mut action = Guid {
+            data1: 0x00AA_C56B,
+            data2: 0xCD44,
+            data3: 0x11D0,
+            data4: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE],
+        };
+        let mut file_info = WintrustFileInfo {
+            cb_struct: std::mem::size_of::<WintrustFileInfo>() as u32,
+            pcwsz_file_path: path_w.as_ptr(),
+            h_file: locked_file.as_raw_handle() as HANDLE,
+            pg_known_subject: std::ptr::null(),
+        };
+        let mut sig_settings = WintrustSignatureSettings {
+            cb_struct: std::mem::size_of::<WintrustSignatureSettings>() as u32,
+            dw_index: 0,
+            dw_flags: WSS_VERIFY_SPECIFIC | WSS_GET_SECONDARY_SIG_COUNT,
+            c_secondary_sigs: 0,
+            dw_verified_sig_index: 0,
+            p_crypto_policy: std::ptr::null_mut(),
+        };
+        let mut data = WintrustData {
+            cb_struct: std::mem::size_of::<WintrustData>() as u32,
+            p_policy_callback_data: std::ptr::null_mut(),
+            p_sip_client_data: std::ptr::null_mut(),
+            dw_ui_choice: WTD_UI_NONE,
+            fdw_revocation_checks: revocation_checks,
+            dw_union_choice: WTD_CHOICE_FILE,
+            p_file: &raw mut file_info,
+            dw_state_action: WTD_STATEACTION_VERIFY,
+            h_wvt_state_data: std::ptr::null_mut(),
+            pwsz_url_reference: std::ptr::null(),
+            dw_prov_flags: WTD_CACHE_ONLY_URL_RETRIEVAL,
+            dw_ui_context: 0,
+            p_signature_settings: &raw mut sig_settings,
+        };
+        let st = unsafe { verify_fn(-1isize as HANDLE, &raw mut action, (&raw mut data).cast()) };
+        data.dw_state_action = WTD_STATEACTION_CLOSE;
+        unsafe {
+            let _ = verify_fn(-1isize as HANDLE, &raw mut action, (&raw mut data).cast());
+        }
+        st
     };
 
-    let status = unsafe { verify_fn(-1isize as HANDLE, &raw mut action, (&raw mut data).cast()) };
-    data.dw_state_action = WTD_STATEACTION_CLOSE;
-    unsafe {
-        let _ = verify_fn(-1isize as HANDLE, &raw mut action, (&raw mut data).cast());
+    // Always run whole-chain cached revocation first so any known-revoked certificate
+    // (`CERT_E_REVOCED`) is rejected immediately. Only when the local Cryptnet CRL/OCSP cache is
+    // cold/offline (common on fresh Windows PCs running short-lived Azure Trusted Signing certs)
+    // fall back to `WTD_REVOKE_NONE` while preserving full chain, digest, timestamp & thumbprint checks.
+    let mut status = run_verify(WTD_REVOKE_WHOLECHAIN);
+    if matches!(
+        status,
+        CRYPT_E_REVOCATION_OFFLINE | CERT_E_REVOCATION_FAILURE
+    ) {
+        status = run_verify(WTD_REVOKE_NONE);
     }
 
     if status == 0 {
@@ -365,6 +428,14 @@ pub fn verify_authenticode_signature(exe_path: &Path) -> Result<bool, String> {
     } else {
         Ok(false)
     }
+}
+
+/// Convenience wrapper opening `exe_path` with `FILE_SHARE_READ` before invoking
+/// [`verify_authenticode_signature_handle`].
+#[cfg(test)]
+pub fn verify_authenticode_signature(exe_path: &Path) -> Result<bool, String> {
+    let locked = open_locked_exe_for_verify(exe_path)?;
+    verify_authenticode_signature_handle(exe_path, &locked)
 }
 
 /// Verify the Named Pipe server peer from the elevated `gfl-helper.exe` client side:
@@ -419,8 +490,12 @@ pub fn verify_pipe_server_peer(pipe_file: &std::fs::File) -> Result<u32, String>
         return Err(format!("unexpected IPC peer executable `{peer_name}`"));
     }
 
-    let peer_signed = verify_authenticode_signature(&peer_exe)?;
-    let self_signed = verify_authenticode_signature(&self_exe)?;
+    // Hold `FILE_SHARE_READ`-only handles across BOTH `WinVerifyTrust` AND signer certificate
+    // extraction so neither binary can be modified or replaced mid-verification (zero TOCTOU).
+    let locked_peer = open_locked_exe_for_verify(&peer_exe)?;
+    let locked_self = open_locked_exe_for_verify(&self_exe)?;
+    let peer_signed = verify_authenticode_signature_handle(&peer_exe, &locked_peer)?;
+    let self_signed = verify_authenticode_signature_handle(&self_exe, &locked_self)?;
     if self_signed || cfg!(feature = "require-authenticode") {
         if !peer_signed {
             return Err(format!(
@@ -439,6 +514,8 @@ pub fn verify_pipe_server_peer(pipe_file: &std::fs::File) -> Result<u32, String>
             ));
         }
     }
+    drop(locked_peer);
+    drop(locked_self);
     Ok(server_pid)
 }
 
@@ -503,6 +580,9 @@ mod tests {
         assert!(!RESTRICTED_HELPER_SDDL.contains("OW"));
         assert!(RESTRICTED_HELPER_SDDL.contains("(A;;GA;;;SY)"));
         assert!(RESTRICTED_HELPER_SDDL.contains("(A;;GA;;;BA)"));
+        assert!(ALLOWED_PEER_EXES.contains(&"goforlinux-portable-x64.exe"));
+        assert!(ALLOWED_PEER_EXES.contains(&"goforlinux-desktop.exe"));
+        assert!(ALLOWED_PEER_EXES.contains(&"gfl.exe"));
         assert!(is_valid_helper_pipe_name(
             r"\\.\pipe\gfl-elev-0123456789abcdef0123456789abcdef"
         ));
@@ -513,10 +593,16 @@ mod tests {
         // Unsigned test executable returns Ok(None) cleanly from signer thumbprint extractor.
         assert!(extract_authenticode_signer_sha256(&exe).is_ok());
 
-        // Real inbox signed Windows binary (`kernel32.dll` or `cmd.exe`) yields a 32-byte thumbprint if embedded-signed.
-        let cmd_exe = Path::new(r"C:\Windows\System32\notepad.exe");
-        if cmd_exe.is_file() {
-            assert!(extract_authenticode_signer_sha256(cmd_exe).is_ok());
+        // Real embedded-signed Windows inbox PE (`explorer.exe`) must return `Ok(true)` with
+        // `h_file` + `WINTRUST_SIGNATURE_SETTINGS` index 0 and cached-revocation / offline fallback.
+        let explorer_exe = Path::new(r"C:\Windows\explorer.exe");
+        if explorer_exe.is_file() {
+            assert_eq!(verify_authenticode_signature(explorer_exe), Ok(true));
+            assert!(
+                extract_authenticode_signer_sha256(explorer_exe)
+                    .unwrap()
+                    .is_some()
+            );
         }
     }
 }

@@ -72,7 +72,7 @@ flowchart TB
 │   ├── gfl-usb/                     # 纯 Rust GPT 三分区、exFAT 连续文件写入、假容量尾扇区探测与 4K 对齐绕缓存回读校验
 │   ├── gfl-platform/                # 跨平台硬件/ESP 预检、磁盘枚举、Restart Manager 占锁诊断与双系统修复原语
 │   ├── gfl-engine/                  # 桌面端、CLI 与 gfl-helper 共用的端到端编排引擎
-│   ├── gfl-helper/                  # 独立极简提权助手（严格 5 项原语 + 硬化 SDDL + 同目录/Authenticode 对端鉴权）
+│   ├── gfl-helper/                  # 独立极简提权助手（严格 7 项原语 + 硬化 SDDL + 同目录/Authenticode 对端鉴权）
 │   ├── gfl-cli/                     # 命令行入口 (`gfl`)
 │   └── gfl-testkit/                 # 本地可编程 HTTP 测试桩服务
 ├── packaging/
@@ -107,4 +107,4 @@ flowchart TB
 ### 4.3 零权限预检、双系统医生与独立极简提权助手（`gfl-platform` & `gfl-helper`）
 - **只读 ESP 空间与内置盘锚点探测**：Windows 通过 `FindFirstVolumeW` + `GetDiskFreeSpaceExW` 在**不分配盘符、不修改任何系统状态**的前提下直读 ESP 剩余空间（`< 40 MiB` 警告、`< 30 MiB` 阻断）与内置硬盘列表（含双系统所需未分配空间公式 `max(30 GiB, 25 GiB + 2.2 × vault)`）；前端 `DualBootDoctor` 提供一键关闭 Windows 快速启动与一键修复 UEFI 启动顺序。
 - **Windows 占锁进程诊断**：卷锁竞争失败时动态加载 `System32\rstrtmgr.dll`（Restart Manager）直接回报具体占锁进程名与 PID。
-- **独立 `gfl-helper` 进程**：严格收口至 5 个提权原语（`probe-preflight`、`flash-and-verify`、`restore-usb`、`fix-uefi-boot-order`、`set-fast-startup`），采用无 `OW` 继承的 `D:P(A;;GA;;;SY)(A;;GA;;;BA)` 管道 ACL、对端 PID/Session/同目录镜像与 `WinVerifyTrust` 双重鉴权，Linux 端配套标准 Polkit `.policy` 策略。
+- **独立 `gfl-helper` 进程**：严格收口至 7 个提权原语（`probe-preflight`、`read-wifi`、`read-wifi-detailed`、`flash-and-verify`、`restore-usb`、`fix-uefi-boot-order`、`set-fast-startup`），采用无 `OW` 继承的 `D:P(A;;GA;;;SY)(A;;GA;;;BA)` 管道 ACL、对端 PID/Session/同目录镜像与 `WinVerifyTrust` 双重鉴权，Linux 端配套标准 Polkit `auth_admin` 策略。

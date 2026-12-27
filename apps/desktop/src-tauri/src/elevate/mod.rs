@@ -108,7 +108,7 @@ pub fn should_fallback_to_pkexec_on_linux(err: &str) -> bool {
         || err.contains("Dismissed")
         || err.contains("DeviceBusy")
         || err.contains("Cannot open ISO")
-        || err.contains("Cannot open Linux To Go image")
+        || err.contains("Cannot open disk image")
     {
         return false;
     }

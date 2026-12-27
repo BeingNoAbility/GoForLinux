@@ -210,8 +210,9 @@ fn shred_and_remove(path: &Path) {
 ///
 /// Runs `pam-auth-update --package --remove goforlinux-unlock` BEFORE unlinking the config file
 /// so `pam-auth-update` can inspect the profile cleanly (without `--force` which overwrites
-/// unrelated local admin PAM edits).
+/// unrelated local admin PAM edits), and ONLY unlinks the config once `pam-auth-update` succeeds.
 fn remove_pam_config(paths: &AgentPaths) {
+    let mut removed_ok = true;
     if !paths.is_sandboxed() && command_exists("pam-auth-update") {
         let mut cmd = Command::new("pam-auth-update");
         cmd.env("DEBIAN_FRONTEND", "noninteractive").args([
@@ -219,10 +220,17 @@ fn remove_pam_config(paths: &AgentPaths) {
             "--remove",
             "goforlinux-unlock",
         ]);
-        let _ = run_cmd_with_timeout(&mut cmd, PAM_SUBPROCESS_TIMEOUT);
+        removed_ok = run_cmd_with_timeout(&mut cmd, PAM_SUBPROCESS_TIMEOUT);
+        if !removed_ok {
+            paths.log(
+                "WARNING: pam-auth-update --package --remove goforlinux-unlock did not succeed; retaining profile for next cleanup",
+            );
+        }
     }
-    let cfg = paths.root_path(PAM_UNLOCK_CONFIG_PATH);
-    let _ = fs::remove_file(&cfg);
+    if removed_ok {
+        let cfg = paths.root_path(PAM_UNLOCK_CONFIG_PATH);
+        let _ = fs::remove_file(&cfg);
+    }
 }
 
 fn normalize_socks5_scheme(url: &str) -> String {
@@ -240,15 +248,7 @@ fn url_has_credentials(url: &str) -> bool {
 }
 
 fn is_valid_no_proxy(val: &str) -> bool {
-    !val.is_empty()
-        && val.len() <= 1024
-        && val.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'.' | b'-' | b'_' | b',' | b':' | b'/' | b'[' | b']' | b'*'
-                )
-        })
+    !val.is_empty() && gfl_schema::is_valid_no_proxy(val)
 }
 
 fn materialize_secrets(
@@ -290,25 +290,16 @@ fn materialize_secrets(
     };
 
     let mut env_lines = Vec::new();
-    let mut apt_lines = Vec::new();
     let mut has_credentials = false;
     if let Some(http) = sanitized.proxy_http.as_deref() {
         has_credentials |= url_has_credentials(http);
         env_lines.push(format!("http_proxy={http}"));
         env_lines.push(format!("HTTP_PROXY={http}"));
-        apt_lines.push(format!(
-            "Acquire::http::Proxy \"{}\";",
-            http.replace('\\', "\\\\").replace('"', "\\\"")
-        ));
     }
     if let Some(https) = sanitized.proxy_https.as_deref() {
         has_credentials |= url_has_credentials(https);
         env_lines.push(format!("https_proxy={https}"));
         env_lines.push(format!("HTTPS_PROXY={https}"));
-        apt_lines.push(format!(
-            "Acquire::https::Proxy \"{}\";",
-            https.replace('\\', "\\\\").replace('"', "\\\"")
-        ));
     }
     if !env_lines.is_empty() {
         if !sanitized.no_proxy.is_empty() {
@@ -335,13 +326,15 @@ fn materialize_secrets(
             )
             .map_err(|e| format!("write /etc/environment.d/95-goforlinux-proxy.conf: {e}"))?;
         }
-        let apt_body = apt_lines.join("\n") + "\n";
-        write_file_mode(
-            &paths.root_path("/etc/apt/apt.conf.d/95goforlinux-proxy"),
-            apt_body.as_bytes(),
-            0o600,
+        // Split APT proxy into `0644 /etc/apt/apt.conf.d/95goforlinux-proxy` (credential-free)
+        // + `0600 _apt:root /etc/apt/auth.conf.d/95goforlinux-proxy.conf` (credentials) per
+        // `apt_auth.conf(5)` so non-root `apt-cache` works while `nobody`/`nogroup` are denied!
+        crate::apply::write_apt_proxy_config(
+            paths,
+            sanitized.proxy_http.as_deref(),
+            sanitized.proxy_https.as_deref(),
         )
-        .map_err(|e| format!("write /etc/apt/apt.conf.d/95goforlinux-proxy: {e}"))?;
+        .map_err(|e| format!("write APT proxy config: {e}"))?;
         crate::apply::configure_docker_proxy(paths, meta, &sanitized);
     }
     Ok(())
@@ -436,6 +429,19 @@ pub fn unlock_secrets_with_reader<R: Read>(
     shred_and_remove(&age_path);
     remove_pam_config(paths);
     paths.mark_done("pam-unlocked");
+    // If Stage 2 (`gfl-online-finish.service`) deferred earlier while waiting for sealed Wi-Fi /
+    // proxy credentials, kick it non-blockingly now that NetworkManager/proxy are live.
+    if !paths.is_sandboxed()
+        && !paths.is_done("online-finish")
+        && paths
+            .root_path("/etc/systemd/system/gfl-online-finish.service")
+            .is_file()
+        && command_exists("systemctl")
+    {
+        let mut cmd = Command::new("systemctl");
+        cmd.args(["start", "--no-block", "gfl-online-finish.service"]);
+        let _ = run_cmd_with_timeout(&mut cmd, PAM_SUBPROCESS_TIMEOUT);
+    }
     paths.log("pam-unlock: decrypted secrets.age, configured NetworkManager/proxy, shredded vault, and removed PAM hook");
     Ok(())
 }
@@ -515,6 +521,7 @@ mod tests {
             pkg_mirrors: vec![],
             flathub_mirrors: vec![],
             apt_packages: vec![],
+            online_apt_packages: vec![],
             vendor_apt_repos: vec![],
             flatpak_ids: vec![],
             needs_ffmpeg_full: false,
@@ -668,6 +675,16 @@ mod tests {
                 0o600
             );
         }
+
+        // Credentialed APT proxy MUST be split: `0644 apt.conf.d` (credential-free) + `0640 auth.conf.d`.
+        let apt_conf =
+            fs::read_to_string(paths.root_path("/etc/apt/apt.conf.d/95goforlinux-proxy")).unwrap();
+        assert!(apt_conf.contains("socks5h://192.168.1.5:1080"));
+        assert!(!apt_conf.contains("MyS3cret99"));
+        let apt_auth =
+            fs::read_to_string(paths.root_path("/etc/apt/auth.conf.d/95goforlinux-proxy.conf"))
+                .unwrap();
+        assert!(apt_auth.contains("machine 192.168.1.5:1080\nlogin alice\npassword MyS3cret99\n"));
 
         // Docker systemd drop-in must also be materialized with `socks5h://`!
         let docker_env = fs::read_to_string(

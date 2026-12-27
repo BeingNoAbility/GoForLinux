@@ -1,6 +1,5 @@
-//! Streaming duplex Named Pipe transport for elevated long-running USB flash/restore helpers.
+//! Streaming duplex overlapped Named Pipe transport for elevated long-running USB helpers.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -9,16 +8,14 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_CANCELLED, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
-use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+    PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessId, TerminateProcess, WaitForSingleObject,
@@ -35,10 +32,11 @@ use crate::elevate::protocol::{
 };
 
 use super::{
-    MAX_PIPE_AUTH_ATTEMPTS, OwnedSecurityDescriptor, RESTRICTED_IPC_SDDL,
+    AbortSignal, MAX_PIPE_AUTH_ATTEMPTS, OwnedEvent, OwnedSecurityDescriptor, RESTRICTED_IPC_SDDL,
     RESTRICTED_STANDALONE_HELPER_SDDL, SendPipeHandle, WinTokenFileGuard, encode_wide_nul,
-    open_pipe_client_duplex_anonymous, send_win_cancel_and_disconnect, trusted_system32_wide,
-    verify_connected_client_pid, wait_or_abort_pipe_worker,
+    overlapped_connect_named_pipe, overlapped_read_file, overlapped_write_all,
+    send_win_cancel_and_disconnect, trusted_system32_wide, verify_connected_client_pid,
+    wait_or_abort_pipe_worker,
 };
 
 pub fn invoke_elevated_stream_helper<J, O>(
@@ -89,7 +87,7 @@ where
     let raw_pipe = unsafe {
         CreateNamedPipeW(
             pipe_w.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             PIPE_BUF_BYTES,
@@ -145,8 +143,8 @@ where
         .join(" ");
 
     let (prog_tx, prog_rx) = mpsc::channel::<HelperProgress>();
-    let aborted = Arc::new(AtomicBool::new(false));
-    let aborted_thread = Arc::clone(&aborted);
+    let abort = Arc::new(AbortSignal::new()?);
+    let abort_thread = Arc::clone(&abort);
     let handshake_complete = Arc::new(AtomicBool::new(false));
     let handshake_thread = Arc::clone(&handshake_complete);
     let worker_done = Arc::new(AtomicBool::new(false));
@@ -161,25 +159,16 @@ where
             }
         }
         let _done_guard = DoneFlag(worker_done_thread);
+        let io_event = OwnedEvent::new_manual_reset()?;
         let h = send_pipe_worker.0 as HANDLE;
         let mut line_buf = Vec::with_capacity(4096);
 
         let mut authenticated = false;
         for _ in 0..MAX_PIPE_AUTH_ATTEMPTS {
-            if aborted_thread.load(Ordering::SeqCst) {
+            if !overlapped_connect_named_pipe(h, &abort_thread, &io_event)? {
                 return Ok(None);
             }
-            let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-            if conn_ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_PIPE_CONNECTED && err != ERROR_NO_DATA {
-                    if err == ERROR_OPERATION_ABORTED || aborted_thread.load(Ordering::SeqCst) {
-                        return Ok(None);
-                    }
-                    return Err(format!("ConnectNamedPipe failed (Win32 error {err})"));
-                }
-            }
-            if aborted_thread.load(Ordering::SeqCst) {
+            if abort_thread.is_triggered() {
                 unsafe {
                     DisconnectNamedPipe(h);
                 }
@@ -198,30 +187,15 @@ where
             let mut oversized_hello = false;
 
             while !got_newline {
-                if aborted_thread.load(Ordering::SeqCst) {
+                let Some(got) =
+                    overlapped_read_file(h, &mut hello_chunk, &abort_thread, &io_event)?
+                else {
                     return Ok(None);
-                }
-                let mut got = 0u32;
-                let read_ok = unsafe {
-                    ReadFile(
-                        h,
-                        hello_chunk.as_mut_ptr().cast(),
-                        hello_chunk.len() as u32,
-                        &raw mut got,
-                        std::ptr::null_mut(),
-                    )
                 };
-                if read_ok == 0 {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_OPERATION_ABORTED || aborted_thread.load(Ordering::SeqCst) {
-                        return Ok(None);
-                    }
-                    break;
-                }
                 if got == 0 {
                     break;
                 }
-                let slice = &hello_chunk[..got as usize];
+                let slice = &hello_chunk[..got];
                 if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
                     if hello_buf.len() + nl_pos > MAX_CLIENT_HELLO_BYTES {
                         oversized_hello = true;
@@ -242,7 +216,7 @@ where
                 }
             }
 
-            if aborted_thread.load(Ordering::SeqCst) {
+            if abort_thread.is_triggered() {
                 return Ok(None);
             }
             if got_newline
@@ -260,7 +234,7 @@ where
         }
 
         if !authenticated {
-            if aborted_thread.load(Ordering::SeqCst) {
+            if abort_thread.is_triggered() {
                 return Ok(None);
             }
             return Err(
@@ -269,70 +243,25 @@ where
             );
         }
 
-        let mut written_total = 0usize;
-        while written_total < req_bytes.len() {
-            if aborted_thread.load(Ordering::SeqCst) {
-                return Ok(None);
-            }
-            let rem = &req_bytes[written_total..];
-            let to_write = rem.len().min(PIPE_BUF_BYTES as usize) as u32;
-            let mut wrote = 0u32;
-            let write_ok = unsafe {
-                WriteFile(
-                    h,
-                    rem.as_ptr().cast(),
-                    to_write,
-                    &raw mut wrote,
-                    std::ptr::null_mut(),
-                )
-            };
-            if write_ok == 0 {
-                if aborted_thread.load(Ordering::SeqCst) {
-                    return Ok(None);
-                }
-                let err = unsafe { GetLastError() };
-                return Err(format!(
-                    "WriteFile on helper duplex pipe failed (Win32 error {err})"
-                ));
-            }
-            if wrote == 0 {
-                return Err("WriteFile wrote 0 bytes to helper duplex pipe".into());
-            }
-            written_total += wrote as usize;
+        if !overlapped_write_all(
+            h,
+            &req_bytes,
+            PIPE_BUF_BYTES as usize,
+            &abort_thread,
+            &io_event,
+        )? {
+            return Ok(None);
         }
-        let _ = unsafe { FlushFileBuffers(h) };
 
         let mut chunk = [0u8; 4096];
         let mut done_outcome: Option<Result<O, String>> = None;
 
-        loop {
-            let mut got = 0u32;
-            let read_ok = unsafe {
-                ReadFile(
-                    h,
-                    chunk.as_mut_ptr().cast(),
-                    chunk.len() as u32,
-                    &raw mut got,
-                    std::ptr::null_mut(),
-                )
-            };
-            if read_ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_BROKEN_PIPE
-                    || err == ERROR_OPERATION_ABORTED
-                    || aborted_thread.load(Ordering::SeqCst)
-                {
-                    break;
-                }
-                return Err(format!(
-                    "ReadFile on helper duplex pipe failed (Win32 error {err})"
-                ));
-            }
+        while let Some(got) = overlapped_read_file(h, &mut chunk, &abort_thread, &io_event)? {
             if got == 0 {
                 break;
             }
 
-            let mut slice = &chunk[..got as usize];
+            let mut slice = &chunk[..got];
             while let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
                 if line_buf.len() + nl_pos > MAX_STREAM_LINE_BYTES {
                     return Err("Elevated helper stream line exceeded 256 KiB cap".into());
@@ -359,7 +288,7 @@ where
             line_buf.extend_from_slice(slice);
         }
 
-        if done_outcome.is_none() && aborted_thread.load(Ordering::SeqCst) {
+        if done_outcome.is_none() && abort_thread.is_triggered() {
             send_win_cancel_and_disconnect(h, &auth_token_thread);
             return Ok(None);
         }
@@ -397,13 +326,7 @@ where
     let ok = unsafe { ShellExecuteExW(&raw mut sei) };
     if ok == 0 {
         let err = unsafe { GetLastError() };
-        aborted.store(true, Ordering::SeqCst);
-        unsafe {
-            CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
-        }
-        if !is_standalone {
-            let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
-        }
+        abort.trigger();
         let _ = io_worker.join();
         drop(send_pipe);
         drop(tok_guard);
@@ -450,16 +373,11 @@ where
 
     let mut exit_code = 0u32;
     if timed_out || cancelled {
-        // Signal `io_worker` to stop `ReadFile`, transmit `{"cmd":"cancel"}`, disconnect the pipe,
-        // and close the server handle FIRST so the High-IL helper detects cancel/EOF and exits
-        // cleanly without depending on cross-IL `TerminateProcess` (which UIPI blocks!).
-        aborted.store(true, Ordering::SeqCst);
-        unsafe {
-            CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
-        }
-        if !is_standalone {
-            let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
-        }
+        // Signal `io_worker` via the manual-reset abort event to wake overlapped I/O immediately,
+        // transmit `{"cmd":"cancel"}`, disconnect the pipe, and close the server handle FIRST so
+        // the High-IL helper detects cancel/EOF and exits cleanly without relying on cross-IL
+        // `TerminateProcess` (which UIPI blocks!).
+        abort.trigger();
         let _ = io_worker.join();
         drop(send_pipe);
 
@@ -493,11 +411,7 @@ where
             .min(10_000) as u32;
         let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, rem_ms) };
         if wait_rc != WAIT_OBJECT_0 {
-            aborted.store(true, Ordering::SeqCst);
-            unsafe {
-                CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
-            }
-            let _ = open_pipe_client_duplex_anonymous(Path::new(&pipe_name));
+            abort.trigger();
             let _ = io_worker.join();
             drop(send_pipe);
             let wait_grace = unsafe { WaitForSingleObject(sei.hProcess, 5_000) };
@@ -523,20 +437,7 @@ where
         on_progress(wp);
     }
 
-    // The elevated helper process has exited above. If it completed the authenticated handshake,
-    // wait briefly for `io_worker` to drain any buffered `Done` frames until natural
-    // `ERROR_BROKEN_PIPE`; if it exited early BEFORE handshake (e.g., AV block, early crash,
-    // inaccessible `%TEMP%`), wake the synchronous `ConnectNamedPipe` wait immediately so
-    // `io_worker.join()` can never deadlock forever and leak `build_lock`!
-    wait_or_abort_pipe_worker(
-        &handshake_complete,
-        &worker_done,
-        &aborted,
-        send_pipe.0 as HANDLE,
-        Path::new(&pipe_name),
-        true,
-        !is_standalone,
-    );
+    wait_or_abort_pipe_worker(&handshake_complete, &worker_done, &abort);
 
     let done_outcome = io_worker
         .join()

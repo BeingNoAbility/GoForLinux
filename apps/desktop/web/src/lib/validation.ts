@@ -1,4 +1,4 @@
-import type { ProxyConfig, WifiConfig } from "../types/gfl";
+import type { ProxyConfig, SafetyMode, WifiConfig } from "../types/gfl";
 
 export const OFFICIAL_RELEASES_URL_PREFIX =
   "https://github.com/BeingNoAbility/GoForLinux/releases/";
@@ -371,11 +371,10 @@ export function isValidProxyUrl(u: string): boolean {
   return host.split(".").every((l) => l.length > 0 && HOSTNAME_LABEL_RE.test(l));
 }
 
+const NO_PROXY_RE = /^[A-Za-z0-9._:,/*[\]-]*$/;
+
 export function isValidNoProxy(noProxy: string): boolean {
-  return (
-    !hasControlChars(noProxy) &&
-    ![" ", '"', "'", "$", "`"].some((c) => noProxy.includes(c))
-  );
+  return noProxy.length <= 1024 && NO_PROXY_RE.test(noProxy);
 }
 
 export interface ValidationMessages {
@@ -385,6 +384,7 @@ export interface ValidationMessages {
   passwordShort: string;
   passwordMismatch: string;
   hostname: string;
+  autoLoginFullWipe: string;
   timezone: string;
   keyboardVariant: string;
   wifiSsid: string;
@@ -403,6 +403,8 @@ export function validateAccountFields(
     plainPassword: string;
     confirmPassword: string;
     hostname: string;
+    autoLogin?: boolean;
+    safetyMode?: SafetyMode;
     timezone: string;
     keyboardVariant: string | null;
     wifi: WifiConfig | null;
@@ -440,6 +442,10 @@ export function validateAccountFields(
 
   if (!isValidHostname(input.hostname.trim())) {
     errs["identity.hostname"] = msg.hostname;
+  }
+
+  if (input.autoLogin && input.safetyMode === "full_wipe_unattended") {
+    errs["identity.auto_login"] = msg.autoLoginFullWipe;
   }
 
   if (

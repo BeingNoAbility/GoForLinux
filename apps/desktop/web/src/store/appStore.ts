@@ -17,9 +17,12 @@ import {
   DEFAULT_DISTRO_ID,
   PREVIEW_PLACEHOLDER_HASH,
   assembleIntentFromState,
+  buildDefaultOutputPath,
   computePipelineProgress,
   defaultIme,
   deriveUsername,
+  estimateVaultBytes,
+  isCjkLocale,
   mergeRecipeIntoState,
   type AppState,
   type StepId,
@@ -161,10 +164,15 @@ export const useAppStore = create<AppState>((set, get) => ({
         catalogSource: catRes.source,
         hostInfo: hostDefaults,
         localization: loc,
+        outputPath: buildDefaultOutputPath(
+          hostDefaults.default_output_dir,
+          s.distroId,
+          s.output.mode,
+        ),
         experience: {
           ...s.experience,
           ime_preset: defaultIme(loc.locale),
-          cjk_font_tuning: loc.locale.toLowerCase().startsWith("zh"),
+          cjk_font_tuning: isCjkLocale(loc.locale),
         },
       }));
     } catch {
@@ -233,7 +241,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   refreshPreflight: async () => {
     try {
-      set({ hostPreflight: await gflApi.getHostPreflight() });
+      const vaultBytes = estimateVaultBytes(get());
+      set({ hostPreflight: await gflApi.getHostPreflight(vaultBytes) });
     } catch {
       // Ignore transient preflight failures
     }
@@ -320,10 +329,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     set({ wifiImporting: true, wifiMessage: null });
     try {
       const res = await gflApi.readCurrentWifiDetailed();
+      const outcomes = get().t.account.wifiOutcomes;
       if (res.status === "imported") {
-        set({ wifi: res.wifi, wifiMessage: `Imported: ${res.wifi.ssid}` });
+        set({ wifi: res.wifi, wifiMessage: outcomes.imported(res.wifi.ssid) });
+      } else if (res.status === "enterprise_unsupported") {
+        set({ wifiMessage: outcomes.enterprise_unsupported(res.ssid, res.auth) });
+      } else if (res.status === "location_permission_required") {
+        set({ wifiMessage: outcomes.location_permission_required });
       } else {
-        set({ wifiMessage: res.status.replace(/_/g, " ") });
+        set({ wifiMessage: outcomes.no_active_wifi });
       }
     } catch (e) {
       set({ wifiMessage: e instanceof Error ? e.message : String(e) });
@@ -362,7 +376,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? {
               ...s.experience,
               ime_preset: defaultIme(localization.locale),
-              cjk_font_tuning: localization.locale.toLowerCase().startsWith("zh"),
+              cjk_font_tuning: isCjkLocale(localization.locale),
             }
           : s.experience;
       return { localization, experience };
@@ -432,12 +446,20 @@ export const useAppStore = create<AppState>((set, get) => ({
               ? { kind: "download", local_path: null }
               : s.output.iso_source,
       },
-      outputPath: mode === "vm_seed" ? `${s.distroId}-seed.iso` : `${s.distroId}-usb.img`,
+      outputPath: buildDefaultOutputPath(
+        s.hostInfo?.default_output_dir,
+        s.distroId,
+        mode,
+      ),
+      step:
+        mode === "raw_iso_pass_through" && (s.step === "apps" || s.step === "account")
+          ? "flash"
+          : s.step,
       buildError: null,
       buildResult: null,
     })),
 
-  setOutput: (patch) =>
+  setOutput: (patch) => {
     set((s) => {
       const output = { ...s.output, ...patch };
       if (patch.bundle_offline_packages !== undefined) {
@@ -448,7 +470,11 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
       }
       return { output };
-    }),
+    });
+    if (patch.bundle_offline_packages !== undefined && get().isTauri) {
+      void get().refreshPreflight();
+    }
+  },
 
   setOutputPath: (outputPath) => set({ outputPath }),
   setAllowFixedUsb: (allowFixedUsb) => {
@@ -477,6 +503,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         plainPassword: s.plainPassword,
         confirmPassword: s.confirmPassword,
         hostname: s.hostname,
+        autoLogin: s.autoLogin,
+        safetyMode: s.safetyMode,
         timezone: s.localization.timezone,
         keyboardVariant: s.localization.keyboard_variant,
         wifi: s.wifi,

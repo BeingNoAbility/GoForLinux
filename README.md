@@ -32,17 +32,17 @@ GoForLinux is a cross-platform Linux boot media studio available on Windows, mac
 | **Command-Line (`gfl`)** | `gfl.exe` / `gfl-macos-arm64` / `gfl-linux-x86_64` | Single-binary headless CLI for lab automation, sysadmins, and CI scripts |
 
 First-run notes:
-- **Windows**: If Windows Defender SmartScreen prompts on first launch, click **More info -> Run anyway**. The GUI runs unprivileged (`asInvoker`) and launches the isolated 5-primitive `gfl-helper.exe` via UAC only when writing to a physical USB drive or toggling Fast Startup / UEFI boot order.
+- **Windows**: If Windows Defender SmartScreen prompts on first launch, click **More info -> Run anyway**. The GUI runs unprivileged (`asInvoker`) and launches the isolated 7-primitive `gfl-helper.exe` via UAC only when writing to a physical USB drive or toggling Fast Startup / UEFI boot order.
 - **macOS**: Drag `GoForLinux` into `Applications`. On ad-hoc signed community builds, run `xattr -cr /Applications/GoForLinux.app` once in Terminal.
 - **Checksum Verification**: Releases include `SHA256SUMS.txt` and GitHub SLSA Build Provenance attestations (`gh attestation verify <file> --repo BeingNoAbility/GoForLinux`).
 
 ## Key Security & Engineering Guarantees
 
-- **Zero-Plaintext `secrets.age` + Self-Destructing PAM Unlock**: Wi-Fi PSKs and target proxy credentials are sealed with `GFLSEC01` (Argon2id 64 MiB + ChaCha20-Poly1305) using the user's login passphrase — fail-closed, never stored in plaintext on the USB stick. On first GDM login, `gfl-agent pam-unlock` decrypts in `mlock`ed memory, writes `0600` NetworkManager & user-scoped proxy configs (`socks5h://` to prevent DNS leaks), shreds `secrets.age`, and removes the PAM hook.
-- **Cryptographic Supply Chain**: Signed catalog (`Ed25519` Minisign key rotation ring with `expires_at` anti-freeze check), pinned OpenPGP fingerprints for Ubuntu Archive, Microsoft, Google, and Flathub, paired EFI `.deb` extraction, and SHA-256 pinned `GFL_VAULT` SquashFS mounting.
-- **Honest 4-Tier Software Badges**: Every app shows whether it installs offline (`APT`, `Signed Repo`, `Flatpak`) or opens an official online guide (`Online Guided Link`) — zero unsigned downloads or hidden fallbacks.
-- **Fake-Capacity USB Probe & Windows Lock Diagnostics**: Probes removable USB drives against fake-capacity wrap-around before writing, runs 4K-aligned cache-bypassed read-back verification, and identifies locking processes via Windows Restart Manager on access errors.
-- **Zero-Secret Offline QR Boot Cheat-Sheet & 1-Click USB Capacity Restore**: Generates an offline QR card with OEM boot hotkeys (ASUS, Lenovo, ThinkPad, Dell, HP, Acer, MSI, Gigabyte) and restores any bootable USB stick back to a full-capacity `FAT32`/`exFAT` drive inside **Disk & Cache Tools**.
+- **Zero-Plaintext `secrets.age` + Self-Destructing PAM Unlock**: Passwords use Ubuntu 26.04 native `yescrypt` (`$y$j9T$...`), and Wi-Fi PSKs / target proxy credentials are sealed with `GFLSEC01` (Argon2id 64 MiB + ChaCha20-Poly1305) using the user's login passphrase — fail-closed, never stored in plaintext on the USB stick. On first GDM login, `gfl-agent pam-unlock` decrypts in `mlock`ed memory, writes `0600` NetworkManager, `apt_auth.conf(5)` split APT proxy (`0644` + `0640 root:_apt`), and user-scoped proxy configs (`socks5h://` to prevent DNS leaks), shreds `secrets.age`, and removes the PAM hook.
+- **Cryptographic Supply Chain**: Signed catalog (`Ed25519` Minisign key rotation ring with `expires_at` anti-freeze check), pinned OpenPGP fingerprints (with RFC 4880/9580 `0x19` signing-subkey binding verification) for Ubuntu Archive (`-security`/`-updates`/base), Microsoft, Google, and Flathub, paired EFI `.deb` extraction, and SHA-256 pinned `GFL_VAULT` SquashFS mounting.
+- **Honest Software Availability Badges**: Every app shows whether it installs offline (`APT`, `Signed Repo`, `Flatpak`), installs online after first boot (`Online After First Boot · 32-bit APT` for Steam `i386`), or opens an official online guide (`Online Guided Link`) — zero unsigned downloads or hidden fallbacks.
+- **Fake-Capacity USB Probe & Windows Lock Diagnostics**: Probes removable USB drives against decimal & power-of-2 GiB fake-capacity wrap-around before writing, runs 4K-aligned cache-bypassed read-back verification, and identifies locking processes via Windows Restart Manager on access errors.
+- **Zero-Secret Offline QR Boot Cheat-Sheet & 1-Click USB Capacity Restore**: Generates an offline QR card with OEM boot hotkeys (ASUS, Lenovo, Dell, HP, Acer, MSI) and restores any bootable USB stick back to a full-capacity `FAT32`/`exFAT` drive inside **Disk & Cache Tools**.
 
 ## Command-Line (`gfl`) Examples
 
@@ -68,7 +68,7 @@ gfl restore-usb --disk /dev/sdb --label USB_DRIVE --yes
 
 ## Building from Source
 
-Prerequisites: Rust stable toolchain (with `x86_64-unknown-linux-musl` target for static in-guest `gfl-agent`) and Node.js 22+ (building the Linux desktop GUI also requires `libwebkit2gtk-4.1-dev` and `libayatana-appindicator3-dev`).
+Prerequisites: Rust stable toolchain (with `x86_64-unknown-linux-musl` target for static in-guest `gfl-agent`) and Node.js 24+ (building the Linux desktop GUI also requires `libwebkit2gtk-4.1-dev` and `libayatana-appindicator3-dev`).
 
 ```bash
 # 1. Build static musl gfl-agent FIRST (embedded by gfl-adapter)

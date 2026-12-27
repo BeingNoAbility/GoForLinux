@@ -15,7 +15,6 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency:
   group: upstream-drift-radar-${{ github.ref }}
@@ -23,8 +22,10 @@ concurrency:
 
 jobs:
   drift-radar:
-    name: Probe Upstream ISOs, Flathub OSTree Deltas, OCI Digests & Fedora Deep Desktop ABI
+    name: Probe Ubuntu 26.04 ISOs, Flathub OSTree Deltas & L0/L1 Contracts
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -46,45 +47,21 @@ jobs:
           cargo build --locked -p gfl-agent --profile release-agent --target x86_64-unknown-linux-musl
           cargo build --locked --release -p gfl-cli
 
-      - name: Run upstream drift checks (Catalog + Flathub OSTree live, L0 generated, L0 OCI, Ventoy release, L1 --deep-desktop --offline-flatpak)
+      - name: Run upstream drift checks (Catalog + Flathub OSTree live, L0 generated, L1 Ubuntu 26.04 container E2E)
         id: radar
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -uo pipefail
-          DRIFT_LOG="${RUNNER_TEMP}/drift-report.md"
           FAILED=0
-          {
-            echo "## GoForLinux Upstream Drift Radar Report"
-            echo ""
-            echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-            echo ""
-          } > "$DRIFT_LOG"
 
           run_probe() {
             local title="$1"
             shift
             echo "=== ${title} ==="
-            local out_file="${RUNNER_TEMP}/probe.out"
-            if "$@" >"$out_file" 2>&1; then
-              cat "$out_file"
-              echo "- [x] **${title}**: PASS" >> "$DRIFT_LOG"
+            if "$@"; then
+              echo "[PASS] ${title}"
             else
-              cat "$out_file"
+              echo "[FAIL] ${title}"
               FAILED=1
-              {
-                echo "- [ ] **${title}**: FAIL"
-                echo ""
-                echo "<details><summary>Failure details (${title})</summary>"
-                echo ""
-                echo '```text'
-                tail -n 60 "$out_file"
-                echo '```'
-                echo "</details>"
-                echo ""
-              } >> "$DRIFT_LOG"
             fi
           }
 
@@ -95,31 +72,35 @@ jobs:
           run_probe "L1 Target-Matched Ubuntu 26.04 Container E2E" \
             ./tests/e2e-docker/run-agent-tests.sh
 
-          echo "failed=${FAILED}" >> "$GITHUB_OUTPUT"
-          echo "report_path=${DRIFT_LOG}" >> "$GITHUB_OUTPUT"
-          exit "${FAILED}"
+          if [ "${FAILED}" -ne 0 ]; then
+            echo "::error::Upstream drift detected! See probe output above."
+            exit 1
+          fi
 
-      - name: Create or update deduplicated `upstream-drift` GitHub Issue on scheduled drift
-        if: ${{ steps.radar.outputs.failed == '1' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+  report-drift-issue:
+    name: Create or Update Deduplicated Upstream Drift Issue
+    needs: [drift-radar]
+    if: ${{ failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: File or comment on `upstream-drift` GitHub Issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
-          REPORT_PATH: ${{ steps.radar.outputs.report_path }}
         run: |
           set -euo pipefail
-          gh label create "upstream-drift" --repo "$REPO" --color "D93F0B" --description "Automated upstream OS/OCI/ABI contract drift alert" --force || true
+          gh label create "upstream-drift" --repo "$REPO" --color "D93F0B" --description "Automated upstream Ubuntu 26.04 / Flathub OSTree contract drift alert" --force || true
+          BODY=$(printf '## GoForLinux Upstream Drift Radar Report\n\n- Commit: `%s`\n- Run: %s/%s/actions/runs/%s\n\nOne or more live catalog, L0 contract, or L1 Ubuntu 26.04 container checks failed. Inspect the workflow logs above.' \
+            "${GITHUB_SHA}" "${GITHUB_SERVER_URL}" "${GITHUB_REPOSITORY}" "${GITHUB_RUN_ID}")
           EXISTING="$(gh issue list --repo "$REPO" --label "upstream-drift" --state open --json number --jq '.[0].number' || true)"
           if [ -n "$EXISTING" ]; then
-            gh issue comment "$EXISTING" --repo "$REPO" --body-file "$REPORT_PATH"
+            gh issue comment "$EXISTING" --repo "$REPO" --body "$BODY"
           else
             gh issue create --repo "$REPO" \
-              --title "[Upstream Drift Radar] Contract drift detected in target OS / OCI / ABI" \
+              --title "[Upstream Drift Radar] Contract drift detected in Ubuntu 26.04 / Flathub OSTree" \
               --label "upstream-drift" \
-              --body-file "$REPORT_PATH"
+              --body "$BODY"
           fi
-
-      - name: Enforce radar outcome
-        if: ${{ steps.radar.outputs.failed == '1' }}
-        run: |
-          echo "::error::Upstream drift detected! See report above."
-          exit 1

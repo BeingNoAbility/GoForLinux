@@ -1,5 +1,5 @@
 [Unit]
-Description=GoForLinux: Stage 1 pre-login offline vault, RTC, and Zero-Snap setup
+Description=GoForLinux: Stage 1 pre-login 100% offline vault, RTC, and Zero-Snap setup
 Documentation=https://github.com/BeingNoAbility/GoForLinux
 After=local-fs.target
 Before=display-manager.service systemd-timesyncd.service
@@ -9,7 +9,7 @@ ConditionPathExists=!/var/lib/goforlinux/firstboot.done
 Type=oneshot
 ExecStart=/usr/local/bin/gfl-agent apply --stage firstboot
 ExecStopPost=/usr/local/bin/gfl-agent apply --stage finalize-firstboot
-TimeoutStartSec=300
+TimeoutStartSec=90
 StandardOutput=journal
 StandardError=journal
 

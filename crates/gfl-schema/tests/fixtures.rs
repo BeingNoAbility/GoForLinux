@@ -66,7 +66,11 @@ fn software_resolution_splits_three_honest_tiers() {
     let ubuntu = load_intent("ubuntu-global.json");
     let r = cat.resolve_software(&ubuntu, DistroFamily::Ubuntu).unwrap();
     assert!(r.gaming_ready);
-    assert!(r.apt_packages.contains(&"steam-installer".to_string()));
+    assert!(!r.apt_packages.contains(&"steam-installer".to_string()));
+    assert!(
+        r.online_apt_packages
+            .contains(&"steam-installer".to_string())
+    );
     assert!(r.vendor_apt_repos.iter().any(|v| v.id == "chrome"));
     assert!(r.vendor_apt_repos.iter().any(|v| v.id == "vscode"));
     assert!(r.flatpak_ids.contains(&"org.mozilla.firefox".to_string()));

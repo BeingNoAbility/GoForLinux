@@ -65,8 +65,10 @@ export const gflApi = {
     return invoke<HostInfoResponse>("get_host_defaults");
   },
 
-  async getHostPreflight(): Promise<HostPreflightReport | null> {
-    return invoke<HostPreflightReport>("get_host_preflight");
+  async getHostPreflight(vaultBytes?: number): Promise<HostPreflightReport | null> {
+    return invoke<HostPreflightReport>("get_host_preflight", {
+      vaultBytes: vaultBytes ?? null,
+    });
   },
 
   async readCurrentWifiDetailed(): Promise<WifiImportOutcome> {

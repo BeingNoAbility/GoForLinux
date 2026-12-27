@@ -1,7 +1,6 @@
 //! Standalone VM seed ISO exporter (`CIDATA`) for pairing with untouched official ISOs in
 //! QEMU / KVM / Hyper-V / VirtualBox / VMware.
 
-use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -145,16 +144,10 @@ pub fn export_vm_seed_iso(payload: &GeneratedPayload, out_iso: &Path) -> Result<
     if let Some(parent) = out_iso.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let mut out: File = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(out_iso)?;
-    IsoImageWriter::create(&mut out, input, options)
+    let mut iso_buf = std::io::Cursor::new(Vec::new());
+    IsoImageWriter::create(&mut iso_buf, input, options)
         .map_err(|e| UsbError::NotAnIso(format!("{e:?}")))?;
-    out.flush()?;
-    let _ = out.sync_all();
+    write_and_sync(out_iso, &iso_buf.into_inner())?;
 
     let readme = format!(
         "GoForLinux VM seed ({label})\n\n\

@@ -37,6 +37,7 @@ enum StageArg {
     Install,
     RegisterFirstboot,
     Firstboot,
+    OnlineFinish,
     FinalizeFirstboot,
     Retry,
 }
@@ -241,6 +242,7 @@ fn main() -> ExitCode {
                 StageArg::Install => ApplyStage::Install,
                 StageArg::RegisterFirstboot => ApplyStage::RegisterFirstboot,
                 StageArg::Firstboot => ApplyStage::Firstboot,
+                StageArg::OnlineFinish => ApplyStage::OnlineFinish,
                 StageArg::FinalizeFirstboot => ApplyStage::FinalizeFirstboot,
                 StageArg::Retry => ApplyStage::Retry,
             };

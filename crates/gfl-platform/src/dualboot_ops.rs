@@ -191,7 +191,11 @@ pub fn parse_efibootmgr_entries(output: &str) -> (Option<String>, Option<String>
         {
             let num = rest[..4].to_string();
             let low = rest.to_ascii_lowercase();
-            if (low.contains("ubuntu") || low.contains("shimx64.efi")) && ubuntu_num.is_none() {
+            if (low.contains("ubuntu")
+                || low.contains("\\efi\\ubuntu\\shimx64.efi")
+                || low.contains("\\efi\\ubuntu\\grubx64.efi"))
+                && ubuntu_num.is_none()
+            {
                 ubuntu_num = Some(num);
             } else if (low.contains("windows boot manager") || low.contains("bootmgfw.efi"))
                 && windows_num.is_none()
@@ -422,6 +426,12 @@ pub fn fix_uefi_boot_order(prefer_ubuntu: bool) -> Result<UefiBootOrderReport, P
                 summary: "Target UEFI boot entry not found in efibootmgr output.".into(),
             });
         };
+        if order.is_empty() {
+            return Err(PlatformError::Command {
+                cmd: "efibootmgr",
+                detail: "efibootmgr did not report a valid BootOrder; refusing to overwrite UEFI NVRAM boot order".into(),
+            });
+        }
         order.retain(|x| x != &first);
         order.insert(0, first.clone());
         let joined = order.join(",");
@@ -532,11 +542,16 @@ timeout                 0
         let efi = "\
 BootCurrent: 0002
 BootOrder: 0001,0002,0003
+Boot0000* Fedora\tHD(1,GPT)/File(\\EFI\\fedora\\shimx64.efi)
 Boot0001* Windows Boot Manager\tHD(1,GPT)/File(\\EFI\\Microsoft\\Boot\\bootmgfw.efi)
 Boot0002* ubuntu\tHD(1,GPT)/File(\\EFI\\ubuntu\\shimx64.efi)
 ";
         let (u2, w2, ord) = parse_efibootmgr_entries(efi);
-        assert_eq!(u2.as_deref(), Some("0002"));
+        assert_eq!(
+            u2.as_deref(),
+            Some("0002"),
+            "Fedora's shimx64.efi must NEVER be misclassified as Ubuntu"
+        );
         assert_eq!(w2.as_deref(), Some("0001"));
         assert_eq!(ord, vec!["0001", "0002", "0003"]);
     }

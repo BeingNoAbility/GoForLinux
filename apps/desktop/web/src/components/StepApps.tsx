@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, ExternalLink, HardDriveDownload, Search, Trash2 } from "lucide-react";
+import { BadgeCheck, Check, ExternalLink, HardDriveDownload, Package, Search, Trash2 } from "lucide-react";
 import { pickI18n } from "../i18n";
 import {
   computePresetProgress,
@@ -17,6 +17,8 @@ function badgeClass(tier: OfflineTierBadge): string {
     case "offline_vendor_apt":
     case "offline_flatpak":
       return "bg-success-soft text-success-fg border-success-border";
+    case "online_stage2_apt":
+      return "bg-warning-soft text-warning-fg border-warning-border";
     case "online_guided":
       return "bg-info-soft text-info-fg border-info-border";
   }
@@ -200,39 +202,83 @@ export function StepApps() {
             className="w-full h-9 pl-9 pr-3 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
           />
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-64 overflow-y-auto pr-0.5">
-          {flathubResults.map((card) => {
-            const checked = software.flatpak_ids.includes(card.app_id);
-            return (
-              <button
-                key={card.app_id}
-                type="button"
-                aria-pressed={checked}
-                onClick={() => toggleFlatpakApp(card.app_id)}
-                className={`text-left p-2.5 rounded-lg border transition cursor-pointer flex items-center justify-between gap-2 ${
-                  checked
-                    ? "bg-accent-soft border-accent-solid"
-                    : "bg-surface-1 border-border-subtle hover:border-border-control"
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-semibold truncate">{card.name}</div>
-                  <div className="text-[11px] text-fg-muted truncate">{card.app_id}</div>
-                </div>
-                <span
-                  aria-hidden="true"
-                  className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 ${
+        {!flathubSearching && flathubResults.length === 0 ? (
+          <p className="text-xs text-fg-muted p-3 rounded-lg bg-surface-1 border border-border-subtle">
+            {t.apps.flathubEmpty}
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-0.5">
+            {flathubResults.map((card) => {
+              const checked = software.flatpak_ids.includes(card.app_id);
+              const safeIcon =
+                card.icon_url && /^https:\/\//i.test(card.icon_url)
+                  ? card.icon_url
+                  : null;
+              return (
+                <button
+                  key={card.app_id}
+                  type="button"
+                  aria-pressed={checked}
+                  onClick={() => toggleFlatpakApp(card.app_id)}
+                  className={`text-left p-2.5 rounded-lg border transition cursor-pointer flex items-start justify-between gap-2.5 ${
                     checked
-                      ? "bg-accent-solid border-accent-solid text-accent-on"
-                      : "bg-surface-2 border-border-control"
+                      ? "bg-accent-soft border-accent-solid"
+                      : "bg-surface-1 border-border-subtle hover:border-border-control"
                   }`}
                 >
-                  {checked && <Check className="w-3 h-3" />}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    {safeIcon ? (
+                      <img
+                        src={safeIcon}
+                        alt=""
+                        width={28}
+                        height={28}
+                        loading="lazy"
+                        className="w-7 h-7 rounded-md shrink-0 object-contain bg-surface-2 p-0.5"
+                      />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="w-7 h-7 rounded-md shrink-0 bg-surface-2 border border-border-subtle flex items-center justify-center text-fg-muted"
+                      >
+                        <Package className="w-3.5 h-3.5" />
+                      </span>
+                    )}
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold flex items-center gap-1 min-w-0">
+                        <span className="truncate">{card.name}</span>
+                        {card.verified && (
+                          <BadgeCheck
+                            className="w-3.5 h-3.5 text-accent-fg shrink-0"
+                            aria-label={t.apps.flathubVerified}
+                          />
+                        )}
+                      </div>
+                      {card.summary && (
+                        <div className="text-[11px] text-fg-secondary line-clamp-2">
+                          {card.summary}
+                        </div>
+                      )}
+                      <div className="text-[10.5px] font-mono text-fg-muted truncate">
+                        {card.app_id}
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    aria-hidden="true"
+                    className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 mt-0.5 ${
+                      checked
+                        ? "bg-accent-solid border-accent-solid text-accent-on"
+                        : "bg-surface-2 border-border-control"
+                    }`}
+                  >
+                    {checked && <Check className="w-3 h-3" />}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Offline Vault Toggle */}

@@ -178,6 +178,7 @@ pub async fn cmd_flathub_search(query: String, limit: usize) -> Result<(), CliEr
 pub async fn cmd_prefetch_packages(
     cat: &RemoteCatalog,
     intent_path: PathBuf,
+    iso: Option<PathBuf>,
     out: PathBuf,
     use_mirrors: bool,
 ) -> Result<(), CliError> {
@@ -201,7 +202,7 @@ pub async fn cmd_prefetch_packages(
         &OfflineBundleRequest {
             intent: &intent,
             catalog: cat,
-            iso_path: None,
+            iso_path: iso.as_deref(),
             cache_root: &cache_root,
             stage_dir: &out,
             cancel_flag: None,
@@ -226,8 +227,18 @@ pub async fn cmd_prefetch_packages(
         },
     )
     .await?;
+    if iso.is_none()
+        && manifest.apt_packages.is_empty()
+        && (intent.experience.zero_snap_experience
+            || intent.experience.ime_preset != gfl_schema::ImePreset::None)
+    {
+        eprintln!(
+            "note: pass --iso <ubuntu.iso> to also solve & bundle `apt-local.sqfs` against the ISO baseline manifest"
+        );
+    }
     println!(
-        "Prefetched offline GFL_VAULT ({} OSTree refs, {:.1} MiB) -> {}",
+        "Prefetched offline GFL_VAULT ({} APT pkgs, {} OSTree refs, {:.1} MiB) -> {}",
+        manifest.apt_packages.len(),
         manifest.ostree_refs.len(),
         manifest.total_bytes as f64 / (1024.0 * 1024.0),
         out.display()

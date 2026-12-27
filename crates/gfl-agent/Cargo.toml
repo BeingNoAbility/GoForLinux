@@ -1,6 +1,6 @@
 [package]
 name = "gfl-agent"
-description = "Static pure-Rust target-side Linux provisioning, To-Go init, storage-guard, and diagnostics agent."
+description = "Static pure-Rust target-side Linux provisioning, PAM secret unlock, storage-guard, and diagnostics agent."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

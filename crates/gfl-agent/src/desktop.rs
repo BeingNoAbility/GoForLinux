@@ -707,6 +707,7 @@ mod tests {
             pkg_mirrors: vec![],
             flathub_mirrors: vec![],
             apt_packages: vec![],
+            online_apt_packages: vec![],
             vendor_apt_repos: vec![],
             flatpak_ids: vec![],
             needs_ffmpeg_full: false,

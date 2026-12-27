@@ -220,7 +220,7 @@ fn execute_flash_usb(
         )?;
     }
     if let Some(ref dir) = req.offline_cache_dir {
-        gfl_engine::offline::verify_offline_cache_manifest(dir)
+        gfl_engine::offline::verify_offline_cache_against_payload(dir, &req.payload)
             .map(|_| ())
             .map_err(|e| e.to_string())?;
     }

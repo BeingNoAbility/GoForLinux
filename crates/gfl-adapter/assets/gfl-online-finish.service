@@ -1,0 +1,16 @@
+[Unit]
+Description=GoForLinux: Stage 2 non-blocking post-login online software & driver catch-up
+Documentation=https://github.com/BeingNoAbility/GoForLinux
+After=network-online.target display-manager.service gfl-firstboot.service
+Wants=network-online.target
+ConditionPathExists=!/var/lib/goforlinux/online-finish.done
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gfl-agent apply --stage online-finish
+TimeoutStartSec=1800
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

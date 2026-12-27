@@ -167,14 +167,6 @@ pub(super) fn dconf_write(
     content: &str,
     policy: &ProxyPolicy,
 ) -> bool {
-    if !paths.is_sandboxed() && !command_exists("dconf") {
-        if allow_apt_install {
-            let _ = apt_install(paths, &["dconf-cli"], policy);
-        }
-        if !command_exists("dconf") {
-            return false;
-        }
-    }
     let profile = paths.root_path("/etc/dconf/profile/user");
     let existing = fs::read_to_string(&profile).unwrap_or_default();
     if existing.is_empty() {
@@ -187,16 +179,22 @@ pub(super) fn dconf_write(
     if write_file_mode(&db_file, format!("{content}\n").as_bytes(), 0o644).is_err() {
         return false;
     }
-    if !paths.is_sandboxed() && command_exists("dconf") {
-        return run_logged(paths, "dconf", &["update"], &[]);
+    if paths.is_sandboxed() {
+        return true;
     }
-    true
+    if !command_exists("dconf") && allow_apt_install {
+        let _ = apt_install(paths, &["dconf-cli"], policy);
+    }
+    if !command_exists("dconf") {
+        return false;
+    }
+    run_logged(paths, "dconf", &["update"], &[])
 }
 
 pub(super) fn apply_windows_like(paths: &AgentPaths, policy: &ProxyPolicy) -> bool {
     dconf_write(
         paths,
-        true,
+        false,
         "20-goforlinux-layout",
         "[org/gnome/shell/extensions/dash-to-dock]\n\
 dock-position='BOTTOM'\n\
@@ -205,6 +203,27 @@ dock-fixed=true\n\
 click-action='minimize'\n\n\
 [org/gnome/desktop/wm/preferences]\n\
 button-layout='appmenu:minimize,maximize,close'",
+        policy,
+    )
+}
+
+/// Apply GNOME 50 Mutter Wayland fractional scaling & crisp XWayland native scaling for ALL
+/// Ubuntu 26.04 desktop installs (not gated on `gaming_ready`).
+///
+/// NOTE (empirically verified on Ubuntu 26.04 LTS `mutter-common 50.1-0ubuntu2.6`):
+/// `variable-refresh-rate` is NOT a valid `org.gnome.mutter.MetaExperimentalFeature` enum value
+/// in GNOME 50 / Mutter 50.1 — including it causes GSettings/dconf to reject the ENTIRE array
+/// (`@as []`) and silently break both `scale-monitor-framebuffer` and `xwayland-native-scaling`.
+pub(super) fn apply_mutter_scaling_dconf(
+    paths: &AgentPaths,
+    _meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
+    dconf_write(
+        paths,
+        false,
+        "25-goforlinux-mutter",
+        "[org/gnome/mutter]\nexperimental-features=['scale-monitor-framebuffer', 'xwayland-native-scaling']",
         policy,
     )
 }
@@ -408,5 +427,30 @@ OverrideESPMountPoint=/boot/efi
         // Fresh empty config:
         let fresh = merge_fwupd_conf_text("");
         assert!(fresh.contains("[fwupd]\nDisabledPlugins=uefi_capsule\n"));
+    }
+
+    #[test]
+    fn mutter_scaling_dconf_omits_invalid_gnome50_vrr_flag_even_when_gaming_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(dir.path().to_path_buf()), None, None);
+        let mut meta = super::super::tests::sample_meta();
+        meta.gaming_ready = true;
+        assert!(apply_mutter_scaling_dconf(
+            &paths,
+            &meta,
+            &ProxyPolicy::Inherit
+        ));
+        let txt = fs::read_to_string(paths.root_path("/etc/dconf/db/local.d/25-goforlinux-mutter"))
+            .unwrap();
+        assert!(txt.contains("scale-monitor-framebuffer"));
+        assert!(txt.contains("xwayland-native-scaling"));
+        assert!(!txt.contains("variable-refresh-rate"));
+
+        meta.gaming_ready = false;
+        assert!(apply_mutter_scaling_dconf(
+            &paths,
+            &meta,
+            &ProxyPolicy::Inherit
+        ));
     }
 }

@@ -11,10 +11,12 @@ export type OfflineTierBadge =
   | "offline_apt"
   | "offline_vendor_apt"
   | "offline_flatpak"
+  | "online_stage2_apt"
   | "online_guided";
 
 export interface ResolvedDistroSoftware {
   aptPkgs: string[];
+  onlineAptPkgs: string[];
   vendorAptIds: string[];
   flatpakIds: string[];
   needsFfmpegFull: boolean;
@@ -33,11 +35,12 @@ export function resolveAppOfflineTier(
   app: CuratedApp,
   distro?: DistroSpec,
 ): OfflineTierBadge {
+  if (app.offline_tier === "online_stage2_apt") return "online_stage2_apt";
   const inst = app.installers[distro?.family ?? "ubuntu"];
   if (!inst) return "online_guided";
   switch (inst.kind) {
     case "apt":
-      return "offline_apt";
+      return inst.requires_i386 ? "online_stage2_apt" : "offline_apt";
     case "apt_vendor_repo":
       return "offline_vendor_apt";
     case "flatpak":
@@ -89,6 +92,7 @@ export function resolveSoftwareForDistro(
   for (const fid of selection.flatpak_ids) pushUniq(flatpakIds, fid);
 
   const aptPkgs: string[] = [];
+  const onlineAptPkgs: string[] = [];
   const vendorAptIds: string[] = [];
   const onlineGuidedIds: string[] = [];
 
@@ -99,7 +103,11 @@ export function resolveSoftwareForDistro(
     if (!inst) continue;
     switch (inst.kind) {
       case "apt":
-        for (const p of inst.packages) pushUniq(aptPkgs, p);
+        if (inst.requires_i386 || app.offline_tier === "online_stage2_apt") {
+          for (const p of inst.packages) pushUniq(onlineAptPkgs, p);
+        } else {
+          for (const p of inst.packages) pushUniq(aptPkgs, p);
+        }
         break;
       case "apt_vendor_repo":
         pushUniq(vendorAptIds, app.id);
@@ -121,6 +129,7 @@ export function resolveSoftwareForDistro(
 
   return {
     aptPkgs,
+    onlineAptPkgs,
     vendorAptIds,
     flatpakIds,
     needsFfmpegFull,

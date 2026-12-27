@@ -123,11 +123,14 @@ fn verify_stream_sha256(
     Ok(())
 }
 
-fn verify_offline_cache_directory(cache_dir: Option<&Path>) -> Result<(), String> {
+fn verify_offline_cache_directory(
+    cache_dir: Option<&Path>,
+    payload: &gfl_schema::GeneratedPayload,
+) -> Result<(), String> {
     let Some(dir) = cache_dir else {
         return Ok(());
     };
-    gfl_engine::offline::verify_offline_cache_manifest(dir)
+    gfl_engine::offline::verify_offline_cache_against_payload(dir, payload)
         .map(|_| ())
         .map_err(|e| e.to_string())
 }
@@ -175,7 +178,7 @@ fn execute_raw_flash_job_inner(
         )?;
     }
     if !same_process_already_verified {
-        verify_offline_cache_directory(req.offline_cache_dir.as_deref())?;
+        verify_offline_cache_directory(req.offline_cache_dir.as_deref(), &req.payload)?;
     }
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(gfl_usb::UsbError::Cancelled.to_string());

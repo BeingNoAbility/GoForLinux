@@ -95,17 +95,51 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
         .join("");
 
     let mut apps: Vec<String> = ctx.software.apt_packages.clone();
+    apps.extend(
+        ctx.software
+            .online_apt_packages
+            .iter()
+            .map(|p| format!("{p} (Stage 2 online 32-bit APT)")),
+    );
     apps.extend(ctx.software.vendor_apt_repos.iter().map(|r| r.name.clone()));
     apps.extend(ctx.software.flatpak_ids.iter().cloned());
-    apps.extend(ctx.software.online_guided.iter().map(|g| g.name.clone()));
-    let app_list = if apps.is_empty() {
+    let app_list = if apps.is_empty() && ctx.software.online_guided.is_empty() {
         "<span class=\"muted\">Clean base system (no extra third-party desktop apps) / 纯净基线（未额外勾选第三方桌面软件）</span>"
+            .to_string()
+    } else if apps.is_empty() {
+        "<span class=\"muted\">Offline-bundled apps: none (see guided online downloads below) / 无离线预装应用（见下方官方引导下载）</span>"
             .to_string()
     } else {
         apps.iter()
             .map(|a| format!(r#"<span class="app">{}</span>"#, html_escape(a)))
             .collect::<Vec<_>>()
             .join("")
+    };
+
+    let guided_section = if ctx.software.online_guided.is_empty() {
+        String::new()
+    } else {
+        let links = ctx
+            .software
+            .online_guided
+            .iter()
+            .map(|g| {
+                if g.official_url.starts_with("https://") && gfl_schema::is_safe_url(&g.official_url)
+                {
+                    format!(
+                        r#"<a class="app" href="{}" target="_blank" rel="noopener noreferrer">{} ↗</a>"#,
+                        html_escape(&g.official_url),
+                        html_escape(&g.name)
+                    )
+                } else {
+                    format!(r#"<span class="app">{}</span>"#, html_escape(&g.name))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        format!(
+            r#"<div class="box" style="margin-top:10px"><div class="k">Official Guided Downloads (Once Online) / 联网后官方引导下载</div><div class="apps">{links}</div></div>"#
+        )
     };
 
     format!(
@@ -164,6 +198,7 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
           <div class="k">Provisioned Apps / 预置应用清单</div>
           <div class="apps">{app_list}</div>
         </div>
+        {guided_section}
       </div>
       <aside class="qr-panel">
         {qr_svg}
@@ -191,6 +226,7 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
         container = html_escape(x.container_runtime.as_str()),
         badge_pills = badge_pills,
         app_list = app_list,
+        guided_section = guided_section,
         qr_svg = qr_svg,
         share_url = html_escape(&share_url),
     )

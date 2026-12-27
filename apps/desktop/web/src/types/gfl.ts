@@ -310,7 +310,7 @@ export interface CuratedPreset {
 }
 
 export type CuratedInstaller =
-  | { kind: "apt"; packages: string[] }
+  | { kind: "apt"; packages: string[]; requires_i386?: boolean }
   | {
       kind: "apt_vendor_repo";
       repo_url: string;
@@ -321,13 +321,17 @@ export type CuratedInstaller =
       packages: string[];
     }
   | { kind: "flatpak"; app_id: string; needs_ffmpeg_full?: boolean }
-  | { kind: "online_guided"; url: string; note_i18n?: Record<string, string> };
+  | { kind: "online_guided"; official_url: string; note_i18n?: Record<string, string> };
 
 export interface CuratedApp {
   id: string;
   name: string;
   category: string;
-  offline_tier?: "offline_flatpak" | "offline_gpg_vendor_apt" | "online_guided";
+  offline_tier?:
+    | "offline_flatpak"
+    | "offline_gpg_vendor_apt"
+    | "online_stage2_apt"
+    | "online_guided";
   regions: string[];
   description_i18n: Record<string, string>;
   installers: Partial<Record<DistroFamily, CuratedInstaller>>;
@@ -359,6 +363,7 @@ export interface HostInfoResponse {
   host_os: string;
   supports_usb_flashing: boolean;
   supports_wifi_import: boolean;
+  default_output_dir?: string;
 }
 
 export interface DiskVolumeInfo {

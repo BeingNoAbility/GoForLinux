@@ -104,7 +104,7 @@ Invoke-Step "2/5 Verify MSVC PE Imports (Standard + Delay-Load), Embedded Manife
     & python -B scripts/check-windows-pe-imports.py $GflExe $HelperExe $DesktopExe
     Assert-LastExit "check-windows-pe-imports.py"
 
-    # Verify embedded Win32 RT_MANIFEST carries asInvoker + Win10/11 supportedOS + ComCtl32 v6.
+    # Verify embedded Win32 RT_MANIFEST carries asInvoker + Win10/11 supportedOS + ComCtl32 v6 + PerMonitorV2 + longPathAware.
     & python -B -c @"
 import pathlib, sys
 data = pathlib.Path(sys.argv[1]).read_bytes()
@@ -113,11 +113,13 @@ required = [
     b'{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}',
     b'Microsoft.Windows.Common-Controls',
     b'6.0.0.0',
+    b'PerMonitorV2',
+    b'longPathAware',
 ]
 missing = [r.decode() for r in required if r not in data]
 if missing:
     sys.exit(f'Embedded Win32 manifest missing required tokens: {missing}')
-print(f'[OK] Embedded Win32 manifest verified (asInvoker + Win10/11 supportedOS + ComCtl32 v6): {sys.argv[1]}')
+print(f'[OK] Embedded Win32 manifest verified (asInvoker + Win10/11 supportedOS + ComCtl32 v6 + PerMonitorV2 + longPathAware): {sys.argv[1]}')
 "@ $DesktopExe
     Assert-LastExit "Win32 embedded manifest check"
 

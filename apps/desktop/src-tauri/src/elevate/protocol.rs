@@ -8,7 +8,7 @@ use gfl_usb::{UsbLayout, WriteProgress};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Maximum JSON request size (32 MiB) accepted by `--gfl-helper flash-usb-raw` / `flash-togo-raw`.
+/// Maximum JSON request size (32 MiB) accepted by `--gfl-helper flash-usb-raw` / `flash-raw-iso`.
 ///
 /// With base64-encoded `OverlayFile.contents` and slim `GeneratedPayload::for_usb_flash()`, real
 /// distro payloads sit around 3.2–4.2 MiB, leaving ~8x headroom while keeping a strict anti-DoS cap.
@@ -33,7 +33,7 @@ pub enum HelperEnvelope<T> {
     Err { token: String, message: String },
 }
 
-/// Client-first proof-of-token frame sent by `--gfl-helper flash-usb-raw` / `flash-togo-raw`
+/// Client-first proof-of-token frame sent by `--gfl-helper flash-usb-raw` / `flash-raw-iso`
 /// immediately upon connecting, before the parent transmits any job secrets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientHello {

@@ -66,16 +66,15 @@ pub struct PairedEfiBinaries {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct CachedEfiManifest {
+struct CachedEfiProofMeta {
     schema_version: u32,
     codename: String,
     #[serde(default)]
     fetched_at_unix: u64,
-    shim_version: String,
-    grub_version: String,
-    shim_sha256: String,
-    mm_sha256: String,
-    grub_sha256: String,
+    shim_pocket: String,
+    shim_packages_rel: String,
+    grub_pocket: String,
+    grub_packages_rel: String,
 }
 
 /// Decompress an APT index (`Packages.xz`, `Packages.gz`, `Packages.zst`, or raw `Packages`)
@@ -506,160 +505,14 @@ pub async fn fetch_verified_apt_release(
     Ok(verified)
 }
 
-fn load_cached_efi_binaries(cache_dir: &Path, codename: &str) -> Option<PairedEfiBinaries> {
-    let dir = cache_dir.join("efi-boot").join(codename);
-    let raw = std::fs::read_to_string(dir.join("efi-manifest.json")).ok()?;
-    let m: CachedEfiManifest = serde_json::from_str(&raw).ok()?;
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    if m.schema_version != 2
-        || m.codename != codename
-        || m.fetched_at_unix == 0
-        || now_unix.saturating_sub(m.fetched_at_unix) > CACHED_EFI_TTL_SECS
-    {
-        return None;
-    }
-    let shim = std::fs::read(dir.join("shimx64.efi.dualsigned")).ok()?;
-    let mm = std::fs::read(dir.join("mmx64.efi")).ok()?;
-    let grub = std::fs::read(dir.join("grubx64.efi.signed")).ok()?;
-    if !shim.starts_with(b"MZ") || !mm.starts_with(b"MZ") || !grub.starts_with(b"MZ") {
-        return None;
-    }
-    if !sha256_hex(&shim).eq_ignore_ascii_case(&m.shim_sha256)
-        || !sha256_hex(&mm).eq_ignore_ascii_case(&m.mm_sha256)
-        || !sha256_hex(&grub).eq_ignore_ascii_case(&m.grub_sha256)
-    {
-        return None;
-    }
-    Some(PairedEfiBinaries {
-        shim_x64: shim,
-        mm_x64: mm,
-        grub_x64: grub,
-        shim_version: m.shim_version,
-        grub_version: m.grub_version,
-    })
-}
-
-fn save_cached_efi_binaries(
-    cache_dir: &Path,
-    codename: &str,
-    bins: &PairedEfiBinaries,
-) -> std::io::Result<()> {
-    let dir = cache_dir.join("efi-boot").join(codename);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("shimx64.efi.dualsigned"), &bins.shim_x64)?;
-    std::fs::write(dir.join("mmx64.efi"), &bins.mm_x64)?;
-    std::fs::write(dir.join("grubx64.efi.signed"), &bins.grub_x64)?;
-    let now_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let manifest = CachedEfiManifest {
-        schema_version: 2,
-        codename: codename.to_string(),
-        fetched_at_unix: now_unix,
-        shim_version: bins.shim_version.clone(),
-        grub_version: bins.grub_version.clone(),
-        shim_sha256: sha256_hex(&bins.shim_x64),
-        mm_sha256: sha256_hex(&bins.mm_x64),
-        grub_sha256: sha256_hex(&bins.grub_x64),
-    };
-    let json = serde_json::to_vec_pretty(&manifest).map_err(std::io::Error::other)?;
-    std::fs::write(dir.join("efi-manifest.json"), json)?;
-    Ok(())
-}
-
-/// Fetch (or load from verified local cache) paired same-repo Canonical UEFI Secure Boot
-/// binaries (`shimx64.efi.dualsigned`, `mmx64.efi`, `grubx64.efi.signed`) from GPG-verified
-/// Ubuntu APT `InRelease` -> `main/binary-amd64/Packages.xz` -> `shim-signed` &
-/// `grub-efi-amd64-signed` `.deb`s.
-pub async fn fetch_paired_ubuntu_efi_binaries(
-    client: &reqwest::Client,
-    mirror_bases: &[String],
-    codename: &str,
-    cache_dir: Option<&Path>,
+fn extract_paired_efi_from_debs(
+    shim_deb: &[u8],
+    grub_deb: &[u8],
+    shim_version: String,
+    grub_version: String,
 ) -> Result<PairedEfiBinaries, DownloadError> {
-    if let Some(dir) = cache_dir
-        && let Some(cached) = load_cached_efi_binaries(dir, codename)
-    {
-        return Ok(cached);
-    }
-
-    let keyring = ubuntu_archive_keyring();
-    let mut errors = Vec::new();
-    for mirror in mirror_bases {
-        match fetch_paired_efi_from_mirror(client, mirror, codename, keyring).await {
-            Ok(bins) => {
-                if let Some(dir) = cache_dir {
-                    let _ = save_cached_efi_binaries(dir, codename, &bins);
-                }
-                return Ok(bins);
-            }
-            Err(e) => errors.push(format!("{mirror}: {e}")),
-        }
-    }
-    Err(DownloadError::AllMirrorsFailed(errors.join("; ")))
-}
-
-async fn fetch_paired_efi_from_mirror(
-    client: &reqwest::Client,
-    mirror: &str,
-    codename: &str,
-    keyring: &TrustedKeyring,
-) -> Result<PairedEfiBinaries, DownloadError> {
-    let verified_release = fetch_verified_apt_release(client, mirror, codename, keyring).await?;
-    let hashes = parse_inrelease_sha256(&verified_release);
-
-    let (idx_rel, (idx_sha, _)) = [
-        "main/binary-amd64/Packages.xz",
-        "main/binary-amd64/Packages.gz",
-        "main/binary-amd64/Packages",
-    ]
-    .into_iter()
-    .find_map(|rel| hashes.get(rel).map(|entry| (rel, entry.clone())))
-    .ok_or_else(|| {
-        DownloadError::Checksum(format!(
-            "InRelease for `{codename}` missing main/binary-amd64/Packages.{{xz,gz}}"
-        ))
-    })?;
-
-    let idx_url = join_url(mirror, &format!("dists/{codename}/{idx_rel}"));
-    let idx_raw = fetch_bytes_verified(
-        client,
-        &idx_url,
-        MAX_PACKAGES_COMPRESSED_BYTES,
-        Some(&idx_sha),
-    )
-    .await?;
-    let packages_txt = decompress_apt_index(&idx_raw, idx_rel)?;
-
-    let shim_ref = find_deb_in_packages_index(&packages_txt, "shim-signed").ok_or_else(|| {
-        DownloadError::Checksum("shim-signed not found in Ubuntu Packages".into())
-    })?;
-    let grub_ref =
-        find_deb_in_packages_index(&packages_txt, "grub-efi-amd64-signed").ok_or_else(|| {
-            DownloadError::Checksum("grub-efi-amd64-signed not found in Ubuntu Packages".into())
-        })?;
-
-    let shim_deb = fetch_bytes_verified(
-        client,
-        &join_url(mirror, &shim_ref.filename),
-        MAX_EFI_DEB_BYTES,
-        Some(&shim_ref.sha256),
-    )
-    .await?;
-    let grub_deb = fetch_bytes_verified(
-        client,
-        &join_url(mirror, &grub_ref.filename),
-        MAX_EFI_DEB_BYTES,
-        Some(&grub_ref.sha256),
-    )
-    .await?;
-
     let shim_files = extract_deb_files(
-        &shim_deb,
+        shim_deb,
         &[
             "usr/lib/shim/shimx64.efi.dualsigned",
             "usr/lib/shim/shimx64.efi.signed",
@@ -667,7 +520,7 @@ async fn fetch_paired_efi_from_mirror(
         ],
     )?;
     let grub_files = extract_deb_files(
-        &grub_deb,
+        grub_deb,
         &["usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed"],
     )?;
 
@@ -699,9 +552,324 @@ async fn fetch_paired_efi_from_mirror(
         shim_x64,
         mm_x64,
         grub_x64,
-        shim_version: shim_ref.version,
-        grub_version: grub_ref.version,
+        shim_version,
+        grub_version,
     })
+}
+
+fn read_cached_deb_if_sha_matches(path: &Path, expected_sha256: &str) -> Option<Vec<u8>> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_EFI_DEB_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    sha256_hex(&bytes)
+        .eq_ignore_ascii_case(expected_sha256)
+        .then_some(bytes)
+}
+
+/// Cryptographically verify cached Ubuntu EFI `.deb` artifacts offline against the compile-time
+/// pinned `ubuntu_archive_keyring()` (`InRelease` -> `Packages` SHA-256 -> `.deb` SHA-256 ->
+/// `.deb` extraction), NEVER trusting unsigned JSON hashes.
+fn load_verified_cached_efi_offline(
+    cache_dir: &Path,
+    codename: &str,
+    keyring: &TrustedKeyring,
+) -> Option<PairedEfiBinaries> {
+    let dir = cache_dir.join("efi-boot").join(codename);
+    let raw = std::fs::read_to_string(dir.join("efi-proof.json")).ok()?;
+    let m: CachedEfiProofMeta = serde_json::from_str(&raw).ok()?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    if m.schema_version != 3
+        || m.codename != codename
+        || m.fetched_at_unix == 0
+        || now_unix.saturating_sub(m.fetched_at_unix) > CACHED_EFI_TTL_SECS
+    {
+        return None;
+    }
+
+    let verify_cached_pocket =
+        |pocket: &str, packages_rel: &str, pkg_name: &str| -> Option<SimpleAptDebRef> {
+            let inrel_raw =
+                std::fs::read_to_string(dir.join(format!("{pocket}.InRelease"))).ok()?;
+            let verified_rel = keyring.verify_clearsigned(&inrel_raw).ok()?;
+            validate_apt_release_metadata(&verified_rel, pocket, now_unix).ok()?;
+            let hashes = parse_inrelease_sha256(&verified_rel);
+            let (exp_pkg_sha, _) = hashes.get(packages_rel)?;
+            let idx_raw = std::fs::read(dir.join(format!("{pocket}.Packages.raw"))).ok()?;
+            if !sha256_hex(&idx_raw).eq_ignore_ascii_case(exp_pkg_sha) {
+                return None;
+            }
+            let packages_txt = decompress_apt_index(&idx_raw, packages_rel).ok()?;
+            find_deb_in_packages_index(&packages_txt, pkg_name)
+        };
+
+    let shim_ref = verify_cached_pocket(&m.shim_pocket, &m.shim_packages_rel, "shim-signed")?;
+    let grub_ref = verify_cached_pocket(
+        &m.grub_pocket,
+        &m.grub_packages_rel,
+        "grub-efi-amd64-signed",
+    )?;
+    let shim_deb = read_cached_deb_if_sha_matches(&dir.join("shim-signed.deb"), &shim_ref.sha256)?;
+    let grub_deb =
+        read_cached_deb_if_sha_matches(&dir.join("grub-efi-amd64-signed.deb"), &grub_ref.sha256)?;
+    extract_paired_efi_from_debs(&shim_deb, &grub_deb, shim_ref.version, grub_ref.version).ok()
+}
+
+struct VerifiedPocketSnapshot {
+    pocket: String,
+    inrelease_raw: String,
+    packages_rel: String,
+    packages_raw: Vec<u8>,
+    shim_ref: Option<SimpleAptDebRef>,
+    grub_ref: Option<SimpleAptDebRef>,
+}
+
+fn save_verified_efi_cache(
+    cache_dir: &Path,
+    codename: &str,
+    shim_pocket: &VerifiedPocketSnapshot,
+    grub_pocket: &VerifiedPocketSnapshot,
+    shim_deb: &[u8],
+    grub_deb: &[u8],
+) -> std::io::Result<()> {
+    let dir = cache_dir.join("efi-boot").join(codename);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join(format!("{}.InRelease", shim_pocket.pocket)),
+        shim_pocket.inrelease_raw.as_bytes(),
+    )?;
+    std::fs::write(
+        dir.join(format!("{}.Packages.raw", shim_pocket.pocket)),
+        &shim_pocket.packages_raw,
+    )?;
+    if grub_pocket.pocket != shim_pocket.pocket {
+        std::fs::write(
+            dir.join(format!("{}.InRelease", grub_pocket.pocket)),
+            grub_pocket.inrelease_raw.as_bytes(),
+        )?;
+        std::fs::write(
+            dir.join(format!("{}.Packages.raw", grub_pocket.pocket)),
+            &grub_pocket.packages_raw,
+        )?;
+    }
+    std::fs::write(dir.join("shim-signed.deb"), shim_deb)?;
+    std::fs::write(dir.join("grub-efi-amd64-signed.deb"), grub_deb)?;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let proof = CachedEfiProofMeta {
+        schema_version: 3,
+        codename: codename.to_string(),
+        fetched_at_unix: now_unix,
+        shim_pocket: shim_pocket.pocket.clone(),
+        shim_packages_rel: shim_pocket.packages_rel.clone(),
+        grub_pocket: grub_pocket.pocket.clone(),
+        grub_packages_rel: grub_pocket.packages_rel.clone(),
+    };
+    let json = serde_json::to_vec_pretty(&proof).map_err(std::io::Error::other)?;
+    std::fs::write(dir.join("efi-proof.json"), json)?;
+    Ok(())
+}
+
+/// Fetch paired Canonical UEFI Secure Boot binaries (`shimx64.efi.dualsigned`, `mmx64.efi`,
+/// `grubx64.efi.signed`) from GPG-verified Ubuntu APT across `{codename}-security`,
+/// `{codename}-updates`, and `{codename}` pockets (picking the highest dpkg version across
+/// pockets so SBAT/Secure Boot security updates are applied immediately).
+///
+/// Reuses cached `.deb` blobs ONLY when their SHA-256 matches the freshly GPG-verified `Packages`
+/// index; when all mirrors are unreachable (offline), cryptographically re-verifies cached
+/// `InRelease` + `Packages` + `.deb` against `ubuntu_archive_keyring()`.
+pub async fn fetch_paired_ubuntu_efi_binaries(
+    client: &reqwest::Client,
+    mirror_bases: &[String],
+    codename: &str,
+    cache_dir: Option<&Path>,
+) -> Result<PairedEfiBinaries, DownloadError> {
+    let keyring = ubuntu_archive_keyring();
+    let mut errors = Vec::new();
+    for mirror in mirror_bases {
+        match fetch_paired_efi_from_mirror(client, mirror, codename, keyring, cache_dir).await {
+            Ok(bins) => return Ok(bins),
+            Err(e) => errors.push(format!("{mirror}: {e}")),
+        }
+    }
+    if let Some(dir) = cache_dir
+        && let Some(offline_verified) = load_verified_cached_efi_offline(dir, codename, keyring)
+    {
+        return Ok(offline_verified);
+    }
+    Err(DownloadError::AllMirrorsFailed(errors.join("; ")))
+}
+
+async fn fetch_pocket_snapshot(
+    client: &reqwest::Client,
+    mirror: &str,
+    pocket: &str,
+    keyring: &TrustedKeyring,
+) -> Result<VerifiedPocketSnapshot, DownloadError> {
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let inrelease_url = join_url(mirror, &format!("dists/{pocket}/InRelease"));
+    let raw_bytes = fetch_bytes_verified(client, &inrelease_url, MAX_INRELEASE_BYTES, None).await?;
+    let inrelease_raw = String::from_utf8(raw_bytes).map_err(|e| {
+        DownloadError::Checksum(format!("InRelease at `{inrelease_url}` is not UTF-8: {e}"))
+    })?;
+    let verified_release = keyring.verify_clearsigned(&inrelease_raw)?;
+    validate_apt_release_metadata(&verified_release, pocket, now_unix)?;
+    let hashes = parse_inrelease_sha256(&verified_release);
+
+    let (idx_rel, (idx_sha, _)) = [
+        "main/binary-amd64/Packages.xz",
+        "main/binary-amd64/Packages.gz",
+        "main/binary-amd64/Packages",
+    ]
+    .into_iter()
+    .find_map(|rel| hashes.get(rel).map(|entry| (rel, entry.clone())))
+    .ok_or_else(|| {
+        DownloadError::Checksum(format!(
+            "InRelease for `{pocket}` missing main/binary-amd64/Packages.{{xz,gz}}"
+        ))
+    })?;
+
+    let idx_url = join_url(mirror, &format!("dists/{pocket}/{idx_rel}"));
+    let idx_raw = fetch_bytes_verified(
+        client,
+        &idx_url,
+        MAX_PACKAGES_COMPRESSED_BYTES,
+        Some(&idx_sha),
+    )
+    .await?;
+    let packages_txt = decompress_apt_index(&idx_raw, idx_rel)?;
+    let shim_ref = find_deb_in_packages_index(&packages_txt, "shim-signed");
+    let grub_ref = find_deb_in_packages_index(&packages_txt, "grub-efi-amd64-signed");
+    Ok(VerifiedPocketSnapshot {
+        pocket: pocket.to_string(),
+        inrelease_raw,
+        packages_rel: idx_rel.to_string(),
+        packages_raw: idx_raw,
+        shim_ref,
+        grub_ref,
+    })
+}
+
+async fn fetch_paired_efi_from_mirror(
+    client: &reqwest::Client,
+    mirror: &str,
+    codename: &str,
+    keyring: &TrustedKeyring,
+    cache_dir: Option<&Path>,
+) -> Result<PairedEfiBinaries, DownloadError> {
+    let pockets = [
+        format!("{codename}-security"),
+        format!("{codename}-updates"),
+        codename.to_string(),
+    ];
+    let mut snapshots = Vec::new();
+    let mut pocket_errs = Vec::new();
+    for pocket in &pockets {
+        match fetch_pocket_snapshot(client, mirror, pocket, keyring).await {
+            Ok(snap) => snapshots.push(snap),
+            Err(e) => pocket_errs.push(format!("{pocket}: {e}")),
+        }
+    }
+    if snapshots.is_empty() {
+        return Err(DownloadError::Checksum(format!(
+            "no Ubuntu APT pocket reachable on `{mirror}`: {}",
+            pocket_errs.join("; ")
+        )));
+    }
+
+    let mut best_shim: Option<(usize, SimpleAptDebRef)> = None;
+    let mut best_grub: Option<(usize, SimpleAptDebRef)> = None;
+    for (idx, snap) in snapshots.iter().enumerate() {
+        if let Some(ref cand) = snap.shim_ref {
+            let take = match &best_shim {
+                None => true,
+                Some((_, prev)) => {
+                    crate::apt_solver::compare_deb_versions(&cand.version, &prev.version).is_gt()
+                }
+            };
+            if take {
+                best_shim = Some((idx, cand.clone()));
+            }
+        }
+        if let Some(ref cand) = snap.grub_ref {
+            let take = match &best_grub {
+                None => true,
+                Some((_, prev)) => {
+                    crate::apt_solver::compare_deb_versions(&cand.version, &prev.version).is_gt()
+                }
+            };
+            if take {
+                best_grub = Some((idx, cand.clone()));
+            }
+        }
+    }
+
+    let (shim_snap_idx, shim_ref) = best_shim.ok_or_else(|| {
+        DownloadError::Checksum(
+            "shim-signed not found across Ubuntu security/updates/GA pockets".into(),
+        )
+    })?;
+    let (grub_snap_idx, grub_ref) = best_grub.ok_or_else(|| {
+        DownloadError::Checksum(
+            "grub-efi-amd64-signed not found across Ubuntu security/updates/GA pockets".into(),
+        )
+    })?;
+
+    let efi_cache_sub = cache_dir.map(|d| d.join("efi-boot").join(codename));
+    let shim_deb = match efi_cache_sub
+        .as_ref()
+        .and_then(|d| read_cached_deb_if_sha_matches(&d.join("shim-signed.deb"), &shim_ref.sha256))
+    {
+        Some(cached) => cached,
+        None => {
+            fetch_bytes_verified(
+                client,
+                &join_url(mirror, &shim_ref.filename),
+                MAX_EFI_DEB_BYTES,
+                Some(&shim_ref.sha256),
+            )
+            .await?
+        }
+    };
+    let grub_deb = match efi_cache_sub.as_ref().and_then(|d| {
+        read_cached_deb_if_sha_matches(&d.join("grub-efi-amd64-signed.deb"), &grub_ref.sha256)
+    }) {
+        Some(cached) => cached,
+        None => {
+            fetch_bytes_verified(
+                client,
+                &join_url(mirror, &grub_ref.filename),
+                MAX_EFI_DEB_BYTES,
+                Some(&grub_ref.sha256),
+            )
+            .await?
+        }
+    };
+
+    let bins =
+        extract_paired_efi_from_debs(&shim_deb, &grub_deb, shim_ref.version, grub_ref.version)?;
+
+    if let Some(dir) = cache_dir {
+        let _ = save_verified_efi_cache(
+            dir,
+            codename,
+            &snapshots[shim_snap_idx],
+            &snapshots[grub_snap_idx],
+            &shim_deb,
+            &grub_deb,
+        );
+    }
+
+    Ok(bins)
 }
 
 #[cfg(test)]

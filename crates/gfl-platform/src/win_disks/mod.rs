@@ -1,5 +1,5 @@
-//! Windows physical USB disk enumeration, safe mounted-temp-file 4K random write benchmarking,
-//! and locked/dismounted raw physical USB handle acquisition (zero `diskpart.exe` dependency).
+//! Windows physical USB disk enumeration and locked/dismounted raw physical USB handle
+//! acquisition (zero `diskpart.exe` dependency).
 
 mod pnp;
 mod preflight;
@@ -17,8 +17,7 @@ use pnp::{is_external_thunderbolt_nvme, is_external_usb_uasp_scsi, system_disk_n
 use preflight::query_sector_geometry;
 use volumes::{
     assign_drive_letter_to_restored_volume, find_mounted_volume,
-    find_mounted_volume_infos_for_disk, find_mounted_volumes_for_disk,
-    lock_and_dismount_usb_volumes,
+    find_mounted_volume_infos_for_disk, lock_and_dismount_usb_volumes,
 };
 #[cfg(test)]
 use volumes::{free_drive_letters_from_mask, lock_and_dismount_volume_with_retries};
@@ -27,7 +26,7 @@ use std::ffi::{OsStr, OsString};
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, RawHandle};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(test)]
@@ -39,8 +38,8 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     BusTypeNvme, BusTypeSata, BusTypeScsi, BusTypeUsb, BusTypeVirtual, CreateFileW,
     FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FindVolumeClose, GetDiskFreeSpaceExW, GetLogicalDrives,
-    GetVolumeInformationW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING, STORAGE_BUS_TYPE,
+    FILE_SHARE_WRITE, FindVolumeClose, GetDiskFreeSpaceExW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+    OPEN_EXISTING, STORAGE_BUS_TYPE,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -53,10 +52,8 @@ use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
 use crate::mapping::{ensure_512b_logical_sector, sanitize_volume_label_or};
 use crate::{
-    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, MountedVentoyVolume, PhysicalDisk, PlatformError,
-    RawUsbDevice, StorageBus, UsbSpeedBenchmarkReport, benchmark_4k_in_mounted_dir,
-    check_disk_safety, filter_safe_usb_disks, hardware_bus_togo_report, parse_disk_number,
-    verify_disk_identity,
+    DiskService, PhysicalDisk, PlatformError, RawUsbDevice, StorageBus, check_disk_safety,
+    filter_safe_usb_disks, parse_disk_number, verify_disk_identity,
 };
 
 pub struct WindowsDiskService;
@@ -469,89 +466,6 @@ impl DiskService for WindowsDiskService {
         Ok(safe)
     }
 
-    fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
-        let Ok(sys_disks) = system_disk_numbers() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        let mask = unsafe { GetLogicalDrives() };
-        for bit in 0..26u32 {
-            if (mask & (1 << bit)) == 0 {
-                continue;
-            }
-            let letter = (b'A' + bit as u8) as char;
-            let vol_dev = format!(r"\\.\{letter}:");
-            let Some(handle) = open_metadata_handle(&vol_dev) else {
-                continue;
-            };
-            let backing = volume_disk_numbers(&handle);
-            if backing.is_empty() || backing.iter().any(|n| sys_disks.contains(n)) {
-                continue;
-            }
-            let is_usb = backing.iter().all(|&n| {
-                probe_physical_disk(n, &sys_disks)
-                    .is_some_and(|d| matches!(d.bus, StorageBus::Usb | StorageBus::Thunderbolt))
-            });
-            if !is_usb {
-                continue;
-            }
-            let root = format!(r"{letter}:\");
-            let root_w = wide_nul(&root);
-            let mut label_buf = [0u16; 64];
-            let vol_ok = unsafe {
-                GetVolumeInformationW(
-                    root_w.as_ptr(),
-                    label_buf.as_mut_ptr(),
-                    label_buf.len() as u32,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            if vol_ok == 0 {
-                continue;
-            }
-            let end = label_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(label_buf.len());
-            let lbl = String::from_utf16_lossy(&label_buf[..end])
-                .trim()
-                .to_string();
-            if lbl.eq_ignore_ascii_case("VTOYEFI") {
-                continue;
-            }
-            let is_ventoy =
-                lbl.eq_ignore_ascii_case("Ventoy") || Path::new(&root).join("ventoy").is_dir();
-            if !is_ventoy {
-                continue;
-            }
-            let mut free_bytes = 0u64;
-            let mut total_bytes = 0u64;
-            unsafe {
-                GetDiskFreeSpaceExW(
-                    root_w.as_ptr(),
-                    &raw mut free_bytes,
-                    &raw mut total_bytes,
-                    std::ptr::null_mut(),
-                );
-            }
-            out.push(MountedVentoyVolume {
-                root_path: PathBuf::from(root),
-                volume_label: if lbl.is_empty() {
-                    "Ventoy".to_string()
-                } else {
-                    lbl
-                },
-                free_bytes,
-                total_bytes,
-            });
-        }
-        out
-    }
-
     fn post_restore_mount(&self, disk_id: &str, expected_label: &str) -> PathBuf {
         let clean_label = sanitize_volume_label_or(expected_label, "USB_DRIVE");
         if let Ok(num) = parse_disk_number(disk_id) {
@@ -730,53 +644,6 @@ impl DiskService for WindowsDiskService {
             sector_align,
             phys_file,
         ))
-    }
-
-    fn benchmark_usb_for_togo(
-        &self,
-        disk_id: &str,
-        allow_fixed_usb: bool,
-        expected_size: Option<u64>,
-        expected_serial: Option<&str>,
-    ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
-        let num = parse_disk_number(disk_id)?;
-        let sys_disks = system_disk_numbers()?;
-        let disk = probe_physical_disk(num, &sys_disks)
-            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
-        check_disk_safety(&disk, allow_fixed_usb)?;
-        verify_disk_identity(&disk, expected_size, expected_serial)?;
-
-        // Safe non-destructive path: prefer the mounted writable volume with the largest free
-        // space (skipping tiny EFI/recovery volumes) and benchmark inside a hidden temp file.
-        let mut mounts: Vec<(PathBuf, u64)> = find_mounted_volumes_for_disk(num)
-            .into_iter()
-            .filter_map(|(mount_root, _)| {
-                let root_w = wide_nul(&mount_root.to_string_lossy());
-                let mut free_avail = 0u64;
-                let mut total_bytes = 0u64;
-                let ok = unsafe {
-                    GetDiskFreeSpaceExW(
-                        root_w.as_ptr(),
-                        &raw mut free_avail,
-                        &raw mut total_bytes,
-                        std::ptr::null_mut(),
-                    )
-                };
-                (ok != 0 && free_avail >= 8 * 1024 * 1024).then_some((mount_root, free_avail))
-            })
-            .collect();
-        mounts.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
-        for (mount_root, _) in mounts {
-            if let Ok(rep) =
-                benchmark_4k_in_mounted_dir(&mount_root, &disk, DEFAULT_TOGO_BENCHMARK_BUDGET)
-            {
-                return Ok(rep);
-            }
-        }
-
-        // No mounted writable volume: return read-only hardware bus/SSD qualification without
-        // modifying raw disk sectors.
-        Ok(hardware_bus_togo_report(&disk))
     }
 }
 

@@ -74,6 +74,11 @@ function startStaticServer(rootDir) {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       const cleanUrl = (req.url || "/").split("?")[0];
+      if (cleanUrl === "/__axe_audit__.js") {
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(axeSource);
+        return;
+      }
       let filePath = path.join(rootDir, cleanUrl === "/" ? "index.html" : cleanUrl);
       if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
         filePath = path.join(rootDir, "index.html");
@@ -90,7 +95,10 @@ function startStaticServer(rootDir) {
 }
 
 async function runAxe(page, label) {
-  await page.addScriptTag({ content: axeSource });
+  const hasAxe = await page.evaluate(() => typeof window.axe !== "undefined");
+  if (!hasAxe) {
+    await page.addScriptTag({ url: "/__axe_audit__.js" });
+  }
   const results = await page.evaluate(async () => {
     // eslint-disable-next-line no-undef
     return await axe.run(document, {
@@ -137,8 +145,15 @@ function buildDesktopCatalogFixture() {
 async function auditWebStudio(browser) {
   console.log("\n=== [1/2] Auditing Web Recipe Studio (`build:web`) ===");
   execSync("npm --prefix apps/desktop/web run build:web", { cwd: repoRoot, stdio: "inherit" });
-  const { server, url } = await startStaticServer(distDir);
+  const webHtml = fs.readFileSync(path.join(distDir, "index.html"), "utf8");
   let failures = 0;
+  if (!webHtml.includes('http-equiv="Content-Security-Policy"')) {
+    console.error("[FAIL] Web production index.html is missing Content-Security-Policy meta tag!");
+    failures++;
+  } else {
+    console.log("  [CSP OK] Web production index.html includes Content-Security-Policy meta tag.");
+  }
+  const { server, url } = await startStaticServer(distDir);
 
   try {
     const viewports = [
@@ -428,17 +443,57 @@ async function auditDesktopWorkbench(browser) {
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step1-system`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step1-system`)).length > 0) failures++;
 
+      if (vp.width === 1080) {
+        // Verify Raw ISO Pass-Through collapses sidebar steps to 2 (`System` + `Create`) and restores 4 steps.
+        await page.getByRole("button", { name: /Raw ISO Pass-Through/i }).first().click();
+        await page.waitForTimeout(150);
+        const rawStepCount = await page.locator("nav button").count();
+        if (rawStepCount !== 2) {
+          console.error(`[FAIL] Expected 2 sidebar steps in Raw ISO mode, got ${rawStepCount}!`);
+          failures++;
+        } else {
+          console.log("  [UX OK] Raw ISO Pass-Through collapsed sidebar cleanly to 2 steps.");
+        }
+        await page.getByRole("button", { name: /Ubuntu 26\.04 LTS \(Pre-Configured\)/i }).first().click();
+        await page.waitForTimeout(150);
+      }
+
       // Step 2: Apps
       await page.locator("nav button").nth(1).click();
       await page.waitForTimeout(250);
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step2-apps`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step2-apps`)).length > 0) failures++;
 
+      if (vp.width === 1080) {
+        const hasStage2Badge = await page.getByText(/Online After First Boot/i).first().isVisible().catch(() => false);
+        if (!hasStage2Badge) {
+          console.error("[FAIL] Step 2 did not render Steam's honest 'Online After First Boot · 32-bit APT' badge!");
+          failures++;
+        } else {
+          console.log("  [BADGE OK] Step 2 rendered Steam's honest online_stage2_apt badge.");
+        }
+      }
+
       // Step 3: Account & Network
       await page.locator("nav button").nth(2).click();
       await page.waitForTimeout(250);
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step3-account`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step3-account`)).length > 0) failures++;
+
+      if (vp.width === 1080) {
+        // Verify blurring an empty required input surfaces inline validation error linked via aria-describedby.
+        const dn = page.locator("#gfl-input-display-name");
+        await dn.focus();
+        await dn.blur();
+        await page.waitForTimeout(150);
+        const dnErrVisible = await page.locator("#gfl-err-display-name").isVisible().catch(() => false);
+        if (!dnErrVisible) {
+          console.error("[FAIL] Step 3 did not show inline error after blurring empty Display Name!");
+          failures++;
+        } else {
+          console.log("  [A11Y OK] Step 3 displayed inline required-field error linked via aria-describedby.");
+        }
+      }
 
       // Fill required account fields explicitly by ID (no heuristics, no silent skip!) so Step 4 Flash button opens erase modal.
       await page.locator("#gfl-input-display-name").fill("Alice Tester");

@@ -23,6 +23,7 @@ import { Button } from "./ui/Button";
 import { ThemeToggle } from "./ui/ThemeToggle";
 
 const DESKTOP_STEPS: StepId[] = ["system", "apps", "account", "flash"];
+const RAW_ISO_STEPS: StepId[] = ["system", "flash"];
 const WEB_STEPS: StepId[] = ["system", "apps", "flash"];
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -32,6 +33,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const t = useAppStore((s) => s.t);
   const step = useAppStore((s) => s.step);
   const setStep = useAppStore((s) => s.setStep);
+  const outputMode = useAppStore((s) => s.output.mode);
   const hostPreflight = useAppStore((s) => s.hostPreflight);
   const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateDismissed = useAppStore((s) => s.updateDismissed);
@@ -42,8 +44,13 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [toolsOpen, setToolsOpen] = useState(false);
   const [recipeOpen, setRecipeOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [updateErr, setUpdateErr] = useState<string | null>(null);
 
-  const steps = isTauri ? DESKTOP_STEPS : WEB_STEPS;
+  const steps = !isTauri
+    ? WEB_STEPS
+    : outputMode === "raw_iso_pass_through"
+      ? RAW_ISO_STEPS
+      : DESKTOP_STEPS;
   const currentIdx = Math.max(0, steps.indexOf(step));
   const selectedAppCount =
     software.curated_ids.length + software.flatpak_ids.length;
@@ -51,21 +58,27 @@ export function AppShell({ children }: { children: ReactNode }) {
     (hostPreflight?.advisories.filter((a) => a.severity !== "info").length ??
       0) > 0;
 
+  const stepNum = (id: StepId) => {
+    const i = steps.indexOf(id);
+    return i >= 0 ? i + 1 : 1;
+  };
   const stepMeta: Record<StepId, { label: string; icon: ReactNode }> = {
     system: {
-      label: `1. ${t.steps.system}`,
+      label: `${stepNum("system")}. ${t.steps.system}`,
       icon: <MonitorCog className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
     apps: {
-      label: `2. ${t.steps.apps}`,
+      label: `${stepNum("apps")}. ${t.steps.apps}`,
       icon: <Boxes className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
     account: {
-      label: `3. ${t.steps.account}`,
+      label: `${stepNum("account")}. ${t.steps.account}`,
       icon: <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
     flash: {
-      label: isTauri ? `4. ${t.steps.flash}` : `3. ${t.steps.webFlash}`,
+      label: isTauri
+        ? `${stepNum("flash")}. ${t.steps.flash}`
+        : `${stepNum("flash")}. ${t.steps.webFlash}`,
       icon: <Disc className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
   };
@@ -235,15 +248,21 @@ export function AppShell({ children }: { children: ReactNode }) {
 
         {/* Optional Update Banner */}
         {isTauri && availableUpdate && !updateDismissed && (
-          <div className="px-4 py-2 bg-accent-soft border-b border-accent-border flex items-center justify-between gap-2 text-xs text-accent-fg shrink-0">
+          <div className="px-4 py-2 bg-accent-soft border-b border-accent-border flex flex-wrap items-center justify-between gap-2 text-xs text-accent-fg shrink-0">
             <span>
               {t.update.available}: <strong>v{availableUpdate.latest_version}</strong>
+              {updateErr ? <span className="ml-2 text-danger-fg">{updateErr}</span> : null}
             </span>
             <div className="flex items-center gap-2">
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => void gflApi.openReleasePage(availableUpdate.release_url)}
+                onClick={() => {
+                  setUpdateErr(null);
+                  void gflApi.openReleasePage(availableUpdate.release_url).catch((e) => {
+                    setUpdateErr(e instanceof Error ? e.message : String(e));
+                  });
+                }}
               >
                 {t.update.download}
               </Button>

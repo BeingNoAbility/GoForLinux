@@ -8,8 +8,9 @@ use gfl_engine::recipe::{
     InitIntentParams, build_initialized_intent, parse_recipe_arg, safe_join_rel,
 };
 use gfl_schema::{
-    ContainerRuntime, GflRecipe, RegionProfile, RemoteCatalog, UserIntent, hash_password_sha512,
+    ContainerRuntime, GflRecipe, RegionProfile, RemoteCatalog, UserIntent, hash_password_yescrypt,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::CliError;
 
@@ -20,42 +21,47 @@ pub fn load_intent(path: &Path) -> Result<UserIntent, CliError> {
 
 /// Resolve the optional login passphrase used to seal Wi-Fi/proxy credentials into `secrets.age`
 /// from `--secrets-passphrase-file` or `GFL_SECRETS_PASSPHRASE` env var.
-pub fn resolve_secrets_passphrase(file: Option<&Path>) -> Result<Option<String>, CliError> {
+pub fn resolve_secrets_passphrase(
+    file: Option<&Path>,
+) -> Result<Option<Zeroizing<String>>, CliError> {
     if let Some(p) = file {
-        let raw = std::fs::read_to_string(p)?;
+        let mut raw = std::fs::read_to_string(p)?;
         let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
+        raw.zeroize();
         if trimmed.is_empty() {
             return Err(CliError::Msg(format!(
                 "secrets passphrase file `{}` is empty",
                 p.display()
             )));
         }
-        return Ok(Some(trimmed));
+        return Ok(Some(Zeroizing::new(trimmed)));
     }
-    if let Ok(env_val) = std::env::var("GFL_SECRETS_PASSPHRASE") {
+    if let Ok(mut env_val) = std::env::var("GFL_SECRETS_PASSPHRASE") {
         let trimmed = env_val.trim_end_matches(['\r', '\n']).to_string();
+        env_val.zeroize();
         if !trimmed.is_empty() {
-            return Ok(Some(trimmed));
+            return Ok(Some(Zeroizing::new(trimmed)));
         }
     }
     Ok(None)
 }
 
-fn read_password_from_stdin() -> Result<String, CliError> {
+fn read_password_from_stdin() -> Result<Zeroizing<String>, CliError> {
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;
     let plain = buf.trim_end_matches(['\r', '\n']).to_string();
+    buf.zeroize();
     if plain.is_empty() {
         return Err(CliError::Msg(
             "expected password on stdin (never pass plaintext passwords via CLI flags)".into(),
         ));
     }
-    Ok(plain)
+    Ok(Zeroizing::new(plain))
 }
 
 pub fn cmd_hash_password() -> Result<(), CliError> {
     let plain = read_password_from_stdin()?;
-    println!("{}", hash_password_sha512(&plain)?);
+    println!("{}", hash_password_yescrypt(&plain)?);
     Ok(())
 }
 
@@ -139,7 +145,7 @@ pub fn cmd_generate(
         &intent,
         cat,
         &PayloadGenOptions {
-            secrets_passphrase: passphrase.as_deref(),
+            secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256: BTreeMap::new(),
         },
     )?;

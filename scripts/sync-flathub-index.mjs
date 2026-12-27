@@ -108,7 +108,7 @@ async function fetchJson(url) {
   const res = await fetch(url, {
     headers: {
       Accept: "application/json",
-      "User-Agent": "GoForLinux-CatalogSync/0.5 (+https://github.com/BeingNoAbility/GoForLinux)",
+      "User-Agent": "GoForLinux-CatalogSync/1.0 (+https://github.com/BeingNoAbility/GoForLinux)",
     },
     signal: AbortSignal.timeout(20_000),
   });

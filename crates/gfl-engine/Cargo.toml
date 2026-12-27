@@ -1,6 +1,6 @@
 [package]
 name = "gfl-engine"
-description = "Shared headless orchestration engine for GoForLinux CLI and Desktop (downloads, offline cache, pure-Rust USB/To-Go flashing & restore, Ventoy, catalog health, and recipe resolution)."
+description = "Shared headless orchestration engine for GoForLinux CLI and Desktop (downloads, offline SquashFS vault, pure-Rust GPT 3-Partition & Raw ISO flashing/restore, catalog health, and recipe resolution)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

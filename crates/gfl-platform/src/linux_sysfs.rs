@@ -359,6 +359,36 @@ fn read_linux_disk_serial(disk_dir: &Path) -> Option<String> {
     None
 }
 
+/// Parse `/proc/self/mountinfo` to locate an actually mounted FAT EFI System Partition at
+/// `/boot/efi` (preferred) or `/efi` (requiring filesystem type `vfat`, `msdos`, or `fat`).
+/// Returns `None` if neither mount point is backed by an active FAT mount (preventing false
+/// reporting of `/` rootfs free space when `/boot/efi` is an unmounted directory).
+pub(crate) fn parse_linux_esp_mount_point(mountinfo: &str) -> Option<PathBuf> {
+    let mut efi_fallback: Option<PathBuf> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let left_cols: Vec<&str> = left.split_whitespace().collect();
+        let right_cols: Vec<&str> = right.split_whitespace().collect();
+        if left_cols.len() < 5 || right_cols.is_empty() {
+            continue;
+        }
+        let mount_point = left_cols[4];
+        let fs_type = right_cols[0];
+        if !matches!(fs_type, "vfat" | "msdos" | "fat") {
+            continue;
+        }
+        if mount_point == "/boot/efi" {
+            return Some(PathBuf::from("/boot/efi"));
+        }
+        if mount_point == "/efi" && efi_fallback.is_none() {
+            efi_fallback = Some(PathBuf::from("/efi"));
+        }
+    }
+    efi_fallback
+}
+
 fn detect_linux_esp_backing_dev_prefix() -> Option<String> {
     let raw = std::fs::read_to_string("/proc/mounts").ok()?;
     for line in raw.lines() {
@@ -482,4 +512,37 @@ pub(crate) fn scan_linux_internal_disks_at(
     }
 
     (saw_internal.then_some(max_unalloc), anchors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_linux_esp_mount_point_only_when_mounted_as_vfat() {
+        let mounted = "\
+22 0 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+35 22 259:1 / /boot/efi rw,relatime shared:18 - vfat /dev/nvme0n1p1 rw,fmask=0077
+";
+        assert_eq!(
+            parse_linux_esp_mount_point(mounted),
+            Some(PathBuf::from("/boot/efi"))
+        );
+
+        let efi_only = "\
+22 0 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+35 22 259:1 / /efi rw,relatime - vfat /dev/nvme0n1p1 rw
+";
+        assert_eq!(
+            parse_linux_esp_mount_point(efi_only),
+            Some(PathBuf::from("/efi"))
+        );
+
+        // Unmounted /boot/efi (only `/` ext4 mounted) or non-FAT mount must return None!
+        let unmounted = "\
+22 0 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw
+40 22 0:24 / /boot/efi rw,relatime - autofs systemd-1 rw
+";
+        assert_eq!(parse_linux_esp_mount_point(unmounted), None);
+    }
 }

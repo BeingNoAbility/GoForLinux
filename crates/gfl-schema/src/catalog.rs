@@ -186,14 +186,17 @@ pub struct CuratedPreset {
     pub flatpak_ids: Vec<String>,
 }
 
-/// Honest 3-tier offline/trust classification surfaced directly in the Desktop & Web UI.
+/// Honest offline/online trust classification surfaced directly in the Desktop & Web UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OfflineTier {
     /// Non-`extra-data` Flathub Flatpak verified via Flathub GPG + OSTree delta SquashFS.
     OfflineFlatpak,
-    /// Distro APT or official GPG-signed vendor APT repo solved via `resolvo` into SquashFS.
+    /// Distro APT (`amd64`/`all`) or official GPG-signed vendor APT repo solved into SquashFS.
     OfflineGpgVendorApt,
+    /// Official Ubuntu GPG-signed APT package requiring `:i386` multiarch (e.g. Steam);
+    /// installed automatically in Stage 2 once online (excluded from `amd64/all` `apt-local.sqfs`).
+    OnlineStage2Apt,
     /// Proprietary/runtime-online app without GPG APT repo; guided cleanly once online.
     OnlineGuided,
 }
@@ -215,7 +218,13 @@ pub struct CuratedApp {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AppInstaller {
     /// Packages from Ubuntu's own GPG-verified APT archive.
-    Apt { packages: Vec<String> },
+    Apt {
+        packages: Vec<String>,
+        /// True when the package closure requires `:i386` multiarch (e.g. `steam-installer`),
+        /// keeping `apt-local.sqfs` cleanly `amd64/all` and installing automatically in Stage 2.
+        #[serde(default)]
+        requires_i386: bool,
+    },
     /// Official third-party GPG-signed APT repository (e.g. VS Code, Chrome, Edge).
     AptVendorRepo {
         repo_url: String,
@@ -266,6 +275,8 @@ pub struct MirrorSpeedReport {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ResolvedSoftware {
     pub apt_packages: Vec<String>,
+    /// Multi-arch (`:i386`) distro APT packages deferred cleanly to online Stage 2.
+    pub online_apt_packages: Vec<String>,
     pub vendor_apt_repos: Vec<VendorAptRepoPlan>,
     pub flatpak_ids: Vec<String>,
     pub needs_ffmpeg_full: bool,
@@ -579,7 +590,17 @@ impl RemoteCatalog {
                     (OfflineTier::OfflineFlatpak, AppInstaller::Flatpak { .. })
                         | (
                             OfflineTier::OfflineGpgVendorApt,
-                            AppInstaller::Apt { .. } | AppInstaller::AptVendorRepo { .. }
+                            AppInstaller::Apt {
+                                requires_i386: false,
+                                ..
+                            } | AppInstaller::AptVendorRepo { .. }
+                        )
+                        | (
+                            OfflineTier::OnlineStage2Apt,
+                            AppInstaller::Apt {
+                                requires_i386: true,
+                                ..
+                            }
                         )
                         | (OfflineTier::OnlineGuided, AppInstaller::OnlineGuided { .. })
                 );
@@ -595,7 +616,7 @@ impl RemoteCatalog {
                             return Err(CatalogLookupError::InvalidFlatpakId(app_id.clone()));
                         }
                     }
-                    AppInstaller::Apt { packages } => {
+                    AppInstaller::Apt { packages, .. } => {
                         if packages.is_empty() || !packages.iter().all(|p| is_valid_pkg_name(p)) {
                             return Err(CatalogLookupError::InvalidEntry(format!(
                                 "invalid APT package in app `{}`",
@@ -692,6 +713,7 @@ impl RemoteCatalog {
         };
         let mut seen_curated = BTreeSet::new();
         let mut seen_apt = BTreeSet::new();
+        let mut seen_online_apt = BTreeSet::new();
         for id in curated {
             if !seen_curated.insert(id.clone()) {
                 continue;
@@ -712,10 +734,21 @@ impl RemoteCatalog {
                     out.needs_ffmpeg_full |= *needs_ffmpeg_full;
                     flatpaks.push(app_id.clone());
                 }
-                AppInstaller::Apt { packages } => {
-                    for pkg in packages {
-                        if seen_apt.insert(pkg.clone()) {
-                            out.apt_packages.push(pkg.clone());
+                AppInstaller::Apt {
+                    packages,
+                    requires_i386,
+                } => {
+                    if *requires_i386 || app.offline_tier == OfflineTier::OnlineStage2Apt {
+                        for pkg in packages {
+                            if seen_online_apt.insert(pkg.clone()) {
+                                out.online_apt_packages.push(pkg.clone());
+                            }
+                        }
+                    } else {
+                        for pkg in packages {
+                            if seen_apt.insert(pkg.clone()) {
+                                out.apt_packages.push(pkg.clone());
+                            }
                         }
                     }
                 }

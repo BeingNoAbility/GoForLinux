@@ -6,7 +6,7 @@ use gfl_platform::native_host_service;
 use gfl_schema::{
     ContainerRuntime, ExperienceConfig, GflRecipe, IdentityConfig, LocalizationConfig,
     RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig, UserIntent,
-    hash_password_sha512,
+    hash_password_yescrypt,
 };
 
 use crate::EngineError;
@@ -65,7 +65,7 @@ pub fn build_initialized_intent(
     params: InitIntentParams<'_>,
 ) -> Result<UserIntent, EngineError> {
     let host = native_host_service().detect_host_defaults();
-    let password_sha512 = hash_password_sha512(params.plain_password)?;
+    let password_sha512 = hash_password_yescrypt(params.plain_password)?;
     let clean_user = params.user.trim();
     let derived_host = format!(
         "{}-pc",

@@ -9,8 +9,65 @@ use gfl_schema::{TargetPlanMeta, TargetPlanSecrets};
 use sha2::{Digest, Sha256};
 
 use super::{
-    AgentPaths, append_output_to_log, command_exists, is_in_chroot, redact_url_credentials,
+    AgentPaths, append_output_to_log, command_exists, is_in_chroot, lookup_passwd_user,
+    redact_url_credentials, verify_no_symlinks_under,
 };
+
+/// Recover persisted proxy settings materialized by `pam-unlock` (`0600 ~/.config/environment.d/`
+/// or `0644 /etc/environment.d/95-goforlinux-proxy.conf`) after `secrets.age` has been shredded,
+/// so `gfl-online-finish.service` and `pkexec gfl-agent apply --stage retry` retain proxy access.
+pub fn load_persisted_proxy_secrets(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+) -> TargetPlanSecrets {
+    let mut candidates = Vec::new();
+    if let Some((_, _, home)) = lookup_passwd_user(&paths.root_prefix, &meta.username) {
+        let user_conf = home.join(".config/environment.d/95-goforlinux-proxy.conf");
+        if verify_no_symlinks_under(&home, &user_conf).is_ok() && user_conf.is_file() {
+            candidates.push(user_conf);
+        }
+    }
+    let sys_conf = paths.root_path("/etc/environment.d/95-goforlinux-proxy.conf");
+    if sys_conf.is_file() {
+        candidates.push(sys_conf);
+    }
+
+    let mut out = TargetPlanSecrets::default();
+    for cand in candidates {
+        let Ok(raw) = fs::read_to_string(&cand) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let val = v.trim();
+                if val.is_empty() {
+                    continue;
+                }
+                match k.trim() {
+                    "http_proxy" | "HTTP_PROXY" if out.proxy_http.is_none() => {
+                        out.proxy_http = Some(val.to_string());
+                    }
+                    "https_proxy" | "HTTPS_PROXY" if out.proxy_https.is_none() => {
+                        out.proxy_https = Some(val.to_string());
+                    }
+                    "no_proxy" | "NO_PROXY" if out.no_proxy.is_empty() => {
+                        out.no_proxy = val.to_string();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if out.proxy_http.is_some() || out.proxy_https.is_some() {
+            break;
+        }
+    }
+    let _ = out.strip_host_only_proxies();
+    out
+}
 
 pub const PROXY_ENV_KEYS: &[&str] = &[
     "http_proxy",

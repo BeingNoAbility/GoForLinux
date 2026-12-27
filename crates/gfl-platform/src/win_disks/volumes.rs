@@ -561,7 +561,12 @@ pub(super) fn lock_and_dismount_usb_volumes(
                     ),
                 });
             }
-            return Err(err);
+            return Err(PlatformError::UnsafeDisk {
+                disk_id: disk_id.to_string(),
+                reason: format!(
+                    "{err} — no specific file handles were reported by Restart Manager; close any File Explorer windows, PowerShell/Terminal tabs whose working directory is on {display_name}, or active antivirus scanners and retry"
+                ),
+            });
         }
 
         locked_volumes.push(vol_file);

@@ -76,6 +76,10 @@ pub struct TargetPlanMeta {
     pub flathub_mirrors: Vec<String>,
     #[serde(default)]
     pub apt_packages: Vec<String>,
+    /// Multi-arch (`:i386`) distro APT packages (e.g. `steam-installer`) installed online in
+    /// Stage 2 after `dpkg --add-architecture i386`, excluded from `amd64/all` `apt-local.sqfs`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub online_apt_packages: Vec<String>,
     #[serde(default)]
     pub vendor_apt_repos: Vec<VendorAptRepoPlan>,
     #[serde(default)]
@@ -94,7 +98,7 @@ pub struct TargetPlanMeta {
 
 /// Root-only secret payload sealed inside `secrets.age` (decrypted in `mlock` memory on first
 /// login, written with `0600` permissions, then shredded immediately).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetPlanSecrets {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wifi: Option<WifiConfig>,
@@ -104,6 +108,38 @@ pub struct TargetPlanSecrets {
     pub proxy_https: Option<String>,
     #[serde(default)]
     pub no_proxy: String,
+}
+
+impl std::fmt::Debug for TargetPlanSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TargetPlanSecrets")
+            .field("wifi_configured", &self.wifi.is_some())
+            .field("wifi_ssid", &self.wifi.as_ref().map(|w| w.ssid.as_str()))
+            .field(
+                "wifi_psk",
+                &self
+                    .wifi
+                    .as_ref()
+                    .and_then(|w| w.psk.as_ref())
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "proxy_http",
+                &self
+                    .proxy_http
+                    .as_deref()
+                    .map(crate::validation::redact_proxy_url_credentials),
+            )
+            .field(
+                "proxy_https",
+                &self
+                    .proxy_https
+                    .as_deref()
+                    .map(crate::validation::redact_proxy_url_credentials),
+            )
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
 }
 
 impl Drop for TargetPlanSecrets {

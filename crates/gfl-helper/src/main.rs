@@ -61,11 +61,7 @@ pub enum StreamKind {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Read-only hardware, ESP free-space (30/40 MiB), and internal disk serial/WWN anchor scan.
-    ProbePreflight {
-        /// Optional path to write `preflight-report.json`.
-        #[arg(long)]
-        write_report: Option<PathBuf>,
-    },
+    ProbePreflight,
     /// Read active host Wi-Fi SSID & PSK (simple `Option<WifiConfig>`).
     ReadWifi,
     /// Read active host Wi-Fi SSID & PSK with detailed Enterprise / Location Services diagnostics.
@@ -81,9 +77,13 @@ enum Commands {
         iso: PathBuf,
         #[arg(long)]
         payload_json: Option<PathBuf>,
-        /// Optional directory containing verified paired `BOOTX64.EFI` and `grubx64.efi`.
+        /// Directory containing verified paired `BOOTX64.EFI` and `grubx64.efi` (required for
+        /// `gpt3` mode unless `--allow-iso-efi-fallback` is explicitly set).
         #[arg(long)]
         efi_dir: Option<PathBuf>,
+        /// Explicitly allow falling back to ISO-embedded EFI binaries instead of paired APT EFI.
+        #[arg(long)]
+        allow_iso_efi_fallback: bool,
         #[arg(long)]
         offline_cache: Option<PathBuf>,
         #[arg(long)]
@@ -144,7 +144,81 @@ fn is_valid_unix_sock_path(s: &str) -> bool {
         .is_some_and(is_valid_hex_128)
 }
 
-fn read_verified_token_file(path_str: &str) -> Result<String, String> {
+#[cfg(unix)]
+fn unix_expected_caller_uid_from_env() -> Result<Option<u32>, String> {
+    if let Ok(raw) = std::env::var("PKEXEC_UID") {
+        let uid = raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| "invalid PKEXEC_UID environment variable".to_string())?;
+        return Ok(Some(uid));
+    }
+    if let Ok(raw) = std::env::var("SUDO_UID")
+        && let Ok(uid) = raw.trim().parse::<u32>()
+    {
+        return Ok(Some(uid));
+    }
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn unix_stream_peer_uid(stream: &std::os::unix::net::UnixStream) -> Result<u32, String> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&raw mut cred).cast(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+            return Err("getsockopt(SO_PEERCRED) failed on Unix helper socket".into());
+        }
+        Ok(cred.uid)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut euid: libc::uid_t = u32::MAX;
+        let mut egid: libc::gid_t = u32::MAX;
+        let rc = unsafe { libc::getpeereid(fd, &raw mut euid, &raw mut egid) };
+        if rc != 0 {
+            return Err("getpeereid failed on Unix helper socket".into());
+        }
+        Ok(euid)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        Err("peer UID verification unsupported on this Unix platform".into())
+    }
+}
+
+#[cfg(unix)]
+struct VerifiedTokenFile {
+    token: String,
+    owner_uid: u32,
+    parent_dir: PathBuf,
+}
+
+#[cfg(not(unix))]
+struct VerifiedTokenFile {
+    token: String,
+}
+
+fn read_verified_token_file(
+    path_str: &str,
+    #[cfg(unix)] expected_uid: Option<u32>,
+) -> Result<VerifiedTokenFile, String> {
     if path_str.contains("..") || path_str.chars().any(char::is_control) {
         return Err("invalid --token-file path".into());
     }
@@ -167,6 +241,25 @@ fn read_verified_token_file(path_str: &str) -> Result<String, String> {
     if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
         return Err("refusing symlinked token directory".into());
     }
+    #[cfg(unix)]
+    let dir_uid = {
+        use std::os::unix::fs::MetadataExt;
+        let mode = pmeta.mode() & 0o777;
+        if mode != 0o700 {
+            return Err(format!(
+                "refusing token directory with mode {mode:04o} (expected 0700)"
+            ));
+        }
+        let uid = pmeta.uid();
+        if let Some(exp) = expected_uid
+            && uid != exp
+        {
+            return Err(format!(
+                "token directory owner UID {uid} does not match expected caller UID {exp}"
+            ));
+        }
+        uid
+    };
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -189,6 +282,22 @@ fn read_verified_token_file(path_str: &str) -> Result<String, String> {
     if !meta.file_type().is_file() || meta.len() > 128 {
         return Err("invalid --token-file metadata".into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let mode = meta.mode() & 0o777;
+        if mode != 0o600 {
+            return Err(format!(
+                "refusing --token-file with mode {mode:04o} (expected 0600)"
+            ));
+        }
+        if meta.uid() != dir_uid {
+            return Err(format!(
+                "--token-file owner UID {} does not match directory owner UID {dir_uid}",
+                meta.uid()
+            ));
+        }
+    }
     let mut raw = String::new();
     f.read_to_string(&mut raw)
         .map_err(|e| format!("failed reading --token-file: {e}"))?;
@@ -196,7 +305,68 @@ fn read_verified_token_file(path_str: &str) -> Result<String, String> {
     if !is_valid_hex_128(&tok) {
         return Err("malformed token in --token-file".into());
     }
-    Ok(tok)
+    #[cfg(unix)]
+    {
+        Ok(VerifiedTokenFile {
+            token: tok,
+            owner_uid: dir_uid,
+            parent_dir: parent.to_path_buf(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(VerifiedTokenFile { token: tok })
+    }
+}
+
+#[cfg(unix)]
+fn connect_and_verify_unix_socket(
+    pipe_name: &str,
+    tok_info: &VerifiedTokenFile,
+    expected_uid: Option<u32>,
+) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::fs::MetadataExt;
+    if !is_valid_unix_sock_path(pipe_name) {
+        return Err(format!("refusing invalid Unix helper socket `{pipe_name}`"));
+    }
+    let sock_path = Path::new(pipe_name);
+    let parent = sock_path
+        .parent()
+        .ok_or_else(|| "missing socket directory".to_string())?;
+    if parent != tok_info.parent_dir {
+        return Err("Unix --pipe and --token-file must reside in the same 0700 directory".into());
+    }
+    let pmeta =
+        std::fs::symlink_metadata(parent).map_err(|e| format!("stat socket directory: {e}"))?;
+    if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
+        return Err("refusing symlinked elevation socket directory".into());
+    }
+    let mode = pmeta.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(format!(
+            "refusing elevation socket directory with mode {mode:04o} (expected 0700)"
+        ));
+    }
+    if pmeta.uid() != tok_info.owner_uid {
+        return Err("socket directory owner UID mismatch".into());
+    }
+    let stream = std::os::unix::net::UnixStream::connect(sock_path)
+        .map_err(|e| format!("connect Unix helper socket: {e}"))?;
+    let peer_uid = unix_stream_peer_uid(&stream)?;
+    if peer_uid != tok_info.owner_uid {
+        return Err(format!(
+            "Unix helper socket peer UID {peer_uid} does not match directory/token owner UID {}",
+            tok_info.owner_uid
+        ));
+    }
+    if let Some(exp) = expected_uid
+        && peer_uid != exp
+    {
+        return Err(format!(
+            "Unix helper socket peer UID {peer_uid} does not match PKEXEC_UID/caller UID {exp}"
+        ));
+    }
+    Ok(stream)
 }
 
 /// Connect and verify the IPC peer BEFORE executing any privileged primitive!
@@ -205,42 +375,43 @@ fn connect_and_verify_ipc(
     token_file: Option<&str>,
     duplex: bool,
 ) -> Result<(IpcChannel, String), String> {
-    let token = match token_file {
-        Some(tf) => read_verified_token_file(tf)?,
-        None => String::new(),
-    };
-    let Some(pipe_name) = pipe else {
-        return Ok((IpcChannel::Stdout, token));
-    };
-
-    #[cfg(windows)]
-    {
-        let file = win_ipc::open_pipe_client(pipe_name, duplex)?;
-        win_ipc::verify_pipe_server_peer(&file)?;
-        Ok((IpcChannel::WinPipe(file), token))
-    }
-
     #[cfg(unix)]
     {
         let _ = duplex;
-        if !is_valid_unix_sock_path(pipe_name) {
-            return Err(format!("refusing invalid Unix helper socket `{pipe_name}`"));
+        let euid = unsafe { libc::geteuid() };
+        let pkexec_present = std::env::var_os("PKEXEC_UID").is_some();
+        let expected_uid = unix_expected_caller_uid_from_env()?;
+        if (euid == 0 || pkexec_present) && (pipe.is_none() || token_file.is_none()) {
+            return Err(
+                "SECURITY: privileged Unix gfl-helper requires authenticated --pipe and --token-file"
+                    .into(),
+            );
         }
-        if token.is_empty() {
-            return Err("Unix --pipe requires --token-file".into());
-        }
-        let sock_path = Path::new(pipe_name);
-        let parent = sock_path
-            .parent()
-            .ok_or_else(|| "missing socket directory".to_string())?;
-        let pmeta =
-            std::fs::symlink_metadata(parent).map_err(|e| format!("stat socket directory: {e}"))?;
-        if pmeta.file_type().is_symlink() || !pmeta.file_type().is_dir() {
-            return Err("refusing symlinked elevation socket directory".into());
-        }
-        let stream = std::os::unix::net::UnixStream::connect(sock_path)
-            .map_err(|e| format!("connect Unix helper socket: {e}"))?;
-        Ok((IpcChannel::UnixSock(stream), token))
+        let Some(pipe_name) = pipe else {
+            let tok = match token_file {
+                Some(tf) => read_verified_token_file(tf, expected_uid)?.token,
+                None => String::new(),
+            };
+            return Ok((IpcChannel::Stdout, tok));
+        };
+        let tf = token_file.ok_or_else(|| "Unix --pipe requires --token-file".to_string())?;
+        let tok_info = read_verified_token_file(tf, expected_uid)?;
+        let stream = connect_and_verify_unix_socket(pipe_name, &tok_info, expected_uid)?;
+        Ok((IpcChannel::UnixSock(stream), tok_info.token))
+    }
+
+    #[cfg(windows)]
+    {
+        let token = match token_file {
+            Some(tf) => read_verified_token_file(tf)?.token,
+            None => String::new(),
+        };
+        let Some(pipe_name) = pipe else {
+            return Ok((IpcChannel::Stdout, token));
+        };
+        let file = win_ipc::open_pipe_client(pipe_name, duplex)?;
+        win_ipc::verify_pipe_server_peer(&file)?;
+        Ok((IpcChannel::WinPipe(file), token))
     }
 }
 
@@ -320,31 +491,8 @@ fn main() -> ExitCode {
 
     match cli.command {
         Commands::ServeStream { kind } => stream::run_serve_stream(channel, kind, &token),
-        Commands::ProbePreflight { write_report } => {
+        Commands::ProbePreflight => {
             let report = native_host_service().run_preflight_scan();
-            if let Some(dest) = write_report {
-                match serde_json::to_vec_pretty(&report) {
-                    Ok(bytes) => {
-                        if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if let Err(e) = std::fs::write(&dest, bytes) {
-                            return deliver_result::<()>(
-                                channel,
-                                token,
-                                Err(format!("write {}: {e}", dest.display())),
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        return deliver_result::<()>(
-                            channel,
-                            token,
-                            Err(format!("serialize preflight report: {e}")),
-                        );
-                    }
-                }
-            }
             deliver_result(channel, token, Ok(report))
         }
         Commands::ReadWifi => {
@@ -365,6 +513,7 @@ fn main() -> ExitCode {
             iso,
             payload_json,
             efi_dir,
+            allow_iso_efi_fallback,
             offline_cache,
             allow_fixed_usb,
             expected_size,
@@ -407,8 +556,20 @@ fn main() -> ExitCode {
                             .map_err(|e| format!("parse payload json: {e}"))?;
                         let efi_binaries = match efi_dir {
                             Some(ref dir) => Some(load_efi_dir(dir)?),
-                            None => None,
+                            None if allow_iso_efi_fallback => None,
+                            None => {
+                                return Err(
+                                    "--efi-dir is required for gpt3 mode to guarantee paired Secure Boot EFI binaries (pass --allow-iso-efi-fallback only for explicit debugging)"
+                                        .into(),
+                                );
+                            }
                         };
+                        if let Some(ref cache_dir) = offline_cache {
+                            gfl_engine::offline::verify_offline_cache_against_payload(
+                                cache_dir, &payload,
+                            )
+                            .map_err(|e| e.to_string())?;
+                        }
                         let rep = flash_usb_direct_cancellable(
                             svc.as_ref(),
                             UsbFlashSpec {
@@ -465,5 +626,66 @@ fn main() -> ExitCode {
             let res = set_fast_startup(enable).map_err(|e| e.to_string());
             deliver_result(channel, token, res)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probe_preflight_refuses_removed_write_report_flag() {
+        let res = Cli::try_parse_from([
+            "gfl-helper",
+            "probe-preflight",
+            "--write-report",
+            "/etc/shadow",
+        ]);
+        assert!(res.is_err(), "--write-report must not exist on gfl-helper");
+        assert!(Cli::try_parse_from(["gfl-helper", "probe-preflight"]).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_and_token_enforce_0700_0600_same_dir_and_peer_uid() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let id = "0123456789abcdef0123456789abcdef";
+        let dir = PathBuf::from(format!("/tmp/gfl-elev-{id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let tok_path = dir.join("auth.tok");
+        let sock_path = dir.join("ipc.sock");
+        std::fs::write(&tok_path, "fedcba9876543210fedcba9876543210").unwrap();
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let self_uid = unsafe { libc::geteuid() };
+        let tok_info =
+            read_verified_token_file(tok_path.to_str().unwrap(), Some(self_uid)).unwrap();
+        assert_eq!(tok_info.owner_uid, self_uid);
+        assert!(
+            connect_and_verify_unix_socket(sock_path.to_str().unwrap(), &tok_info, Some(self_uid))
+                .is_ok()
+        );
+        // Mismatched expected PKEXEC_UID must fail closed!
+        assert!(
+            connect_and_verify_unix_socket(
+                sock_path.to_str().unwrap(),
+                &tok_info,
+                Some(self_uid.wrapping_add(1)),
+            )
+            .is_err()
+        );
+        // Permissive 0644 token file must fail closed!
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_verified_token_file(tok_path.to_str().unwrap(), Some(self_uid)).is_err());
+        // Permissive 0755 directory must fail closed!
+        std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(read_verified_token_file(tok_path.to_str().unwrap(), Some(self_uid)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

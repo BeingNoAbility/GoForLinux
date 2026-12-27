@@ -2,8 +2,8 @@
 # GoForLinux — Headless / VNC QEMU + KVM + OVMF (UEFI Secure Boot) E2E test harness.
 #
 # Usage:
-#   ./tests/e2e-qemu/run.sh --intent tests/fixtures/ubuntu-global-safe.json --iso /path/to/ubuntu-26.04.1-desktop-amd64.iso
-#   ./tests/e2e-qemu/run.sh --intent tests/fixtures/ubuntu-cn-wipe.json --iso /path/to/ubuntu-26.04.1-desktop-amd64.iso --secure-boot
+#   printf 'TestPass2026!\n' | cargo run --locked -p gfl-cli -- init-intent --user alex --out /tmp/intent.json
+#   ./tests/e2e-qemu/run.sh --intent /tmp/intent.json --iso /path/to/ubuntu-26.04.1-desktop-amd64.iso --secure-boot
 #
 # Builds a rootless GPT 3-Partition Raw ISO virtual UEFI USB stick (`gfl build-virtual-usb`)
 # and boots it against a fresh 30 GiB virtio target disk under OVMF UEFI (with optional real

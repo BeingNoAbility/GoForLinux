@@ -1,5 +1,7 @@
-import { Wifi, X } from "lucide-react";
+import { useState } from "react";
+import { Info, Wifi, X } from "lucide-react";
 import { useAppStore } from "../store/appStore";
+import type { WifiSecurity } from "../types/gfl";
 import { Button } from "./ui/Button";
 import { Disclosure } from "./ui/Disclosure";
 import { Toggle } from "./ui/Toggle";
@@ -32,7 +34,16 @@ export function StepAccount() {
   const setSshKeysInput = useAppStore((s) => s.setSshKeysInput);
   const getAccountErrors = useAppStore((s) => s.getAccountErrors);
 
+  const [touched, setTouched] = useState<Record<string, boolean>>({});
+  const markTouched = (k: string) => setTouched((prev) => ({ ...prev, [k]: true }));
   const errors = getAccountErrors();
+  const showErr = (field: string, value: string) =>
+    Boolean(errors[field] && (touched[field] || value.length > 0));
+  const hasTargetSecrets = Boolean(
+    wifi || (proxy.mode === "manual" && proxy.apply_to_target),
+  );
+  const wifiSecurity: WifiSecurity =
+    wifi?.security ?? (wifi?.psk ? "wpa_psk" : "open");
 
   return (
     <div className="space-y-5">
@@ -51,14 +62,23 @@ export function StepAccount() {
             <input
               id="gfl-input-display-name"
               type="text"
-              aria-invalid={Boolean(displayName && errors["identity.display_name"])}
+              required
+              aria-invalid={showErr("identity.display_name", displayName)}
+              aria-describedby={
+                showErr("identity.display_name", displayName)
+                  ? "gfl-err-display-name"
+                  : undefined
+              }
               placeholder={t.account.displayNamePlaceholder}
               value={displayName}
+              onBlur={() => markTouched("identity.display_name")}
               onChange={(e) => setDisplayName(e.target.value)}
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-sm text-fg-primary"
             />
-            {displayName && errors["identity.display_name"] && (
-              <p className="text-xs text-danger-fg">{errors["identity.display_name"]}</p>
+            {showErr("identity.display_name", displayName) && (
+              <p id="gfl-err-display-name" className="text-xs text-danger-fg">
+                {errors["identity.display_name"]}
+              </p>
             )}
           </div>
 
@@ -69,14 +89,21 @@ export function StepAccount() {
             <input
               id="gfl-input-username"
               type="text"
-              aria-invalid={Boolean(username && errors["identity.username"])}
+              required
+              aria-invalid={showErr("identity.username", username)}
+              aria-describedby={
+                showErr("identity.username", username) ? "gfl-err-username" : undefined
+              }
               placeholder={t.account.usernamePlaceholder}
               value={username}
+              onBlur={() => markTouched("identity.username")}
               onChange={(e) => setUsername(e.target.value)}
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-sm font-mono text-fg-primary"
             />
-            {username && errors["identity.username"] && (
-              <p className="text-xs text-danger-fg">{errors["identity.username"]}</p>
+            {showErr("identity.username", username) && (
+              <p id="gfl-err-username" className="text-xs text-danger-fg">
+                {errors["identity.username"]}
+              </p>
             )}
           </div>
 
@@ -87,14 +114,21 @@ export function StepAccount() {
             <input
               id="gfl-input-password"
               type="password"
-              aria-invalid={Boolean(plainPassword && errors["password"])}
+              required
+              aria-invalid={showErr("password", plainPassword)}
+              aria-describedby={
+                showErr("password", plainPassword) ? "gfl-err-password" : undefined
+              }
               autoComplete="new-password"
               value={plainPassword}
+              onBlur={() => markTouched("password")}
               onChange={(e) => setPlainPassword(e.target.value)}
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-sm text-fg-primary"
             />
-            {plainPassword && errors["password"] && (
-              <p className="text-xs text-danger-fg">{errors["password"]}</p>
+            {showErr("password", plainPassword) && (
+              <p id="gfl-err-password" className="text-xs text-danger-fg">
+                {errors["password"]}
+              </p>
             )}
           </div>
 
@@ -105,14 +139,23 @@ export function StepAccount() {
             <input
               id="gfl-input-password-confirm"
               type="password"
-              aria-invalid={Boolean(confirmPassword && errors["password.confirm"])}
+              required
+              aria-invalid={showErr("password.confirm", confirmPassword)}
+              aria-describedby={
+                showErr("password.confirm", confirmPassword)
+                  ? "gfl-err-password-confirm"
+                  : undefined
+              }
               autoComplete="new-password"
               value={confirmPassword}
+              onBlur={() => markTouched("password.confirm")}
               onChange={(e) => setConfirmPassword(e.target.value)}
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-sm text-fg-primary"
             />
-            {confirmPassword && errors["password.confirm"] && (
-              <p className="text-xs text-danger-fg">{errors["password.confirm"]}</p>
+            {showErr("password.confirm", confirmPassword) && (
+              <p id="gfl-err-password-confirm" className="text-xs text-danger-fg">
+                {errors["password.confirm"]}
+              </p>
             )}
           </div>
 
@@ -123,14 +166,21 @@ export function StepAccount() {
             <input
               id="gfl-input-hostname"
               type="text"
-              aria-invalid={Boolean(hostname && errors["identity.hostname"])}
+              required
+              aria-invalid={showErr("identity.hostname", hostname)}
+              aria-describedby={
+                showErr("identity.hostname", hostname) ? "gfl-err-hostname" : undefined
+              }
               placeholder={t.account.hostnamePlaceholder}
               value={hostname}
+              onBlur={() => markTouched("identity.hostname")}
               onChange={(e) => setHostname(e.target.value)}
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-sm font-mono text-fg-primary"
             />
-            {hostname && errors["identity.hostname"] && (
-              <p className="text-xs text-danger-fg">{errors["identity.hostname"]}</p>
+            {showErr("identity.hostname", hostname) && (
+              <p id="gfl-err-hostname" className="text-xs text-danger-fg">
+                {errors["identity.hostname"]}
+              </p>
             )}
           </div>
         </div>
@@ -140,6 +190,15 @@ export function StepAccount() {
           onChange={setAutoLogin}
           label={t.account.autoLogin}
         />
+        {errors["identity.auto_login"] && (
+          <p className="text-xs text-danger-fg">{errors["identity.auto_login"]}</p>
+        )}
+        {autoLogin && hasTargetSecrets && !errors["identity.auto_login"] && (
+          <p className="text-xs text-info-fg bg-info-soft border border-info-border rounded-lg p-2.5 flex items-start gap-2">
+            <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+            <span>{t.account.autoLoginSecretsHint}</span>
+          </p>
+        )}
       </section>
 
       {/* Wi-Fi Card */}
@@ -182,6 +241,7 @@ export function StepAccount() {
               id="gfl-input-wifi-ssid"
               type="text"
               aria-invalid={Boolean(errors["network.wifi.ssid"])}
+              aria-describedby={errors["network.wifi.ssid"] ? "gfl-err-wifi-ssid" : undefined}
               value={wifi?.ssid ?? ""}
               onChange={(e) => {
                 const v = e.target.value;
@@ -198,7 +258,9 @@ export function StepAccount() {
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
             />
             {errors["network.wifi.ssid"] && (
-              <p className="text-xs text-danger-fg">{errors["network.wifi.ssid"]}</p>
+              <p id="gfl-err-wifi-ssid" className="text-xs text-danger-fg">
+                {errors["network.wifi.ssid"]}
+              </p>
             )}
           </div>
           <div className="space-y-1">
@@ -209,6 +271,7 @@ export function StepAccount() {
               id="gfl-input-wifi-psk"
               type="password"
               aria-invalid={Boolean(errors["network.wifi.psk"])}
+              aria-describedby={errors["network.wifi.psk"] ? "gfl-err-wifi-psk" : undefined}
               value={wifi?.psk ?? ""}
               onChange={(e) => {
                 const v = e.target.value || null;
@@ -229,10 +292,45 @@ export function StepAccount() {
               className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
             />
             {errors["network.wifi.psk"] && (
-              <p className="text-xs text-danger-fg">{errors["network.wifi.psk"]}</p>
+              <p id="gfl-err-wifi-psk" className="text-xs text-danger-fg">
+                {errors["network.wifi.psk"]}
+              </p>
             )}
           </div>
         </div>
+        {wifi && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-border-subtle items-center">
+            <div className="space-y-1">
+              <label htmlFor="gfl-select-wifi-sec" className="text-xs font-medium block">
+                {t.account.wifiSecurity}
+              </label>
+              <select
+                id="gfl-select-wifi-sec"
+                value={wifiSecurity}
+                onChange={(e) => {
+                  const sec = e.target.value as WifiSecurity;
+                  setWifi({
+                    ...wifi,
+                    security: sec,
+                    psk: sec === "open" ? null : wifi.psk,
+                  });
+                }}
+                className="w-full h-8 px-2.5 rounded-lg bg-surface-1 border border-border-control text-xs"
+              >
+                <option value="wpa_psk">{t.account.wifiSecWpa2}</option>
+                <option value="wpa3_sae">{t.account.wifiSecWpa3}</option>
+                <option value="open">{t.account.wifiSecOpen}</option>
+              </select>
+            </div>
+            <div className="pt-3 sm:pt-4">
+              <Toggle
+                checked={wifi.hidden}
+                onChange={(hidden) => setWifi({ ...wifi, hidden })}
+                label={t.account.wifiHidden}
+              />
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Progressive Disclosure: Proxy & SSH */}
@@ -265,13 +363,16 @@ export function StepAccount() {
                   id="gfl-input-proxy-http"
                   type="text"
                   aria-invalid={Boolean(errors["network.proxy"])}
+                  aria-describedby={errors["network.proxy"] ? "gfl-err-proxy-http" : undefined}
                   placeholder="http://127.0.0.1:7890"
                   value={proxy.http_url ?? ""}
                   onChange={(e) => setProxy({ http_url: e.target.value || null })}
                   className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs font-mono"
                 />
                 {errors["network.proxy"] && (
-                  <p className="text-xs text-danger-fg">{errors["network.proxy"]}</p>
+                  <p id="gfl-err-proxy-http" className="text-xs text-danger-fg">
+                    {errors["network.proxy"]}
+                  </p>
                 )}
               </div>
               <Toggle
@@ -301,13 +402,16 @@ export function StepAccount() {
                 id="gfl-textarea-ssh-keys"
                 rows={2}
                 aria-invalid={Boolean(errors["identity.ssh_authorized_keys"])}
+                aria-describedby={
+                  errors["identity.ssh_authorized_keys"] ? "gfl-err-ssh-keys" : undefined
+                }
                 value={sshKeysInput}
                 onChange={(e) => setSshKeysInput(e.target.value)}
                 placeholder="ssh-ed25519 AAAA... user@host"
                 className="w-full p-2.5 rounded-lg bg-surface-1 border border-border-control text-xs font-mono"
               />
               {errors["identity.ssh_authorized_keys"] && (
-                <p className="text-xs text-danger-fg">
+                <p id="gfl-err-ssh-keys" className="text-xs text-danger-fg">
                   {errors["identity.ssh_authorized_keys"]}
                 </p>
               )}

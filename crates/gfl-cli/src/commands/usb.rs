@@ -31,7 +31,7 @@ pub fn cmd_export_vm(
         &intent,
         cat,
         &PayloadGenOptions {
-            secrets_passphrase: passphrase.as_deref(),
+            secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256: BTreeMap::new(),
         },
     )?;
@@ -105,7 +105,7 @@ pub async fn cmd_build_virtual_usb(
         &intent,
         cat,
         &PayloadGenOptions {
-            secrets_passphrase: passphrase.as_deref(),
+            secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256,
         },
     )?;
@@ -233,7 +233,7 @@ pub async fn cmd_flash_usb(cat: &RemoteCatalog, args: FlashUsbCliArgs) -> Result
         &intent,
         cat,
         &PayloadGenOptions {
-            secrets_passphrase: passphrase.as_deref(),
+            secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256,
         },
     )?;
@@ -328,7 +328,7 @@ pub fn cmd_verify_usb(disk: String, allow_fixed_usb: bool, json: bool) -> Result
             "OK verified GoForLinux GPT 3-Partition USB `{}` (distro={}, iso_sha256={}.., verified_files={}, GFL_VAULT_cache={})",
             disk,
             r.distro_id,
-            &r.iso_sha256[..12],
+            r.iso_sha256.get(..12).unwrap_or(&r.iso_sha256),
             r.verified_files_count,
             r.has_offline_cache
         );

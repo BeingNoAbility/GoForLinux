@@ -3,13 +3,14 @@
 #
 # Dynamically derives the target OCI image tag from `catalog/catalog.v1.json` (`ubuntu:26.04`)
 # and exercises the static `x86_64-unknown-linux-musl` `gfl-agent` binary under `--network=none`:
-#   1. Zero-dependency execution, real `gfl generate --secrets-passphrase-file` sealed `secrets.age`,
-#      `stage-payload` under `umask 077`, and `cache-mount`/`cache-umount`.
+#   1. Zero-dependency execution, real Ubuntu 26.04 `libxcrypt` `$y$j9T$` yescrypt interop,
+#      real `gfl generate --secrets-passphrase-file` sealed `secrets.age`, `stage-payload` under `umask 077`.
 #   2. Real `gfl-agent pam-unlock` Argon2id + ChaCha20-Poly1305 decryption, `0600` NM Wi-Fi keyfile,
-#      `0600` user-scoped `socks5h://` environment.d, `0600` APT proxy, vault shredding & PAM removal.
+#      `0600` user-scoped `socks5h://` environment.d, `apt_auth.conf(5)` proxy separation (`0644` + `0640 root:_apt`),
+#      vault shredding & PAM removal.
 #   3. Fail-closed `stage-vault` SHA-256 pinning (pinned `.sqfs` passes; tampered `.sqfs` fails & deletes).
 #   4. Root symlink privilege-escalation defense, `/etc/fwupd/fwupd.conf` capsule merge,
-#      `90-gfl-no-snap-plugin` APT pin, Zero-Snap Experience, & offline Loopback OSTree Flatpak sideload.
+#      `90-gfl-no-snap-plugin` APT pin, Mutter scaling dconf, Zero-Snap Experience, & offline Loopback OSTree Flatpak sideload.
 #   5. Fail-closed `storage-guard` (single disk passes, dual disk aborts, `--expected-serial` check).
 
 set -euo pipefail
@@ -114,6 +115,15 @@ cat > "${SEALED_TMP}/intent.json" <<'EOF'
 EOF
 
 printf 'TestUnlockPass2026\n' > "${SEALED_TMP}/pass.txt"
+YESCRYPT_HASH="$(printf 'TestUnlockPass2026\n' | "${GFL_BIN}" hash-password)"
+case "${YESCRYPT_HASH}" in
+    \$y\$j9T\$*) ;;
+    *)
+        echo "ERROR: expected Ubuntu 26.04 yescrypt hash (\$y\$j9T\$...), got: ${YESCRYPT_HASH}" >&2
+        exit 1
+        ;;
+esac
+printf '%s\n' "${YESCRYPT_HASH}" > "${SEALED_TMP}/yescrypt.hash"
 "${GFL_BIN}" generate \
     --intent "${SEALED_TMP}/intent.json" \
     --out "${SEALED_TMP}/gen" \
@@ -140,11 +150,21 @@ docker run --rm --network=none \
     -v "${AGENT_BIN}:/mnt/gfl-agent:ro" \
     -v "${SEALED_TMP}/gen:/mnt/sealed-gen:ro" \
     -v "${SEALED_TMP}/vault:/mnt/vault-fixture:ro" \
+    -v "${SEALED_TMP}/yescrypt.hash:/mnt/yescrypt.hash:ro" \
     "${UBUNTU_IMAGE}" \
     bash -euo pipefail -c '
 install -m 0755 /mnt/gfl-agent /usr/local/bin/gfl-agent
 ln -sf /usr/local/bin/gfl-agent /usr/local/bin/gfl-doctor
 /usr/local/bin/gfl-agent --version
+
+# 0. Real Ubuntu 26.04 libxcrypt `$y$j9T$` yescrypt cryptographic interop check!
+YC_HASH="$(cat /mnt/yescrypt.hash)"
+perl -e '\''my ($pw, $h) = @ARGV; my $out = crypt($pw, $h); exit(($out && $out eq $h) ? 0 : 1);'\'' "TestUnlockPass2026" "${YC_HASH}"
+if perl -e '\''my ($pw, $h) = @ARGV; my $out = crypt($pw, $h); exit(($out && $out eq $h) ? 0 : 1);'\'' "WrongPassword99" "${YC_HASH}"; then
+    echo "FAIL: libxcrypt accepted wrong password for yescrypt hash!" >&2
+    exit 1
+fi
+echo "   [OK] Real Ubuntu 26.04 libxcrypt yescrypt (\$y\$j9T\$) verification passed."
 
 # 1. Real sealed `stage-payload` under umask 077 + `cache-mount --copy-agent`
 umask 077
@@ -188,7 +208,7 @@ fi
 printf "WrongPassword99" | PAM_USER=alex PAM_SERVICE=gdm-password /usr/local/bin/gfl-agent pam-unlock
 test -f /var/lib/gfl/staging/secrets.age
 
-# Real passphrase decrypts, writes 0600 NM Wi-Fi + user socks5h:// + 0600 APT proxy, shreds vault & removes PAM hook!
+# Real passphrase decrypts, writes 0600 NM Wi-Fi + user socks5h:// + apt_auth.conf(5) proxy, shreds vault & removes PAM hook!
 printf "TestUnlockPass2026" | PAM_USER=alex PAM_SERVICE=gdm-password /usr/local/bin/gfl-agent pam-unlock
 test ! -e /var/lib/gfl/staging/secrets.age
 test ! -e /usr/share/pam-configs/goforlinux-unlock
@@ -200,8 +220,26 @@ test "$(stat -c "%a" /home/alex/.config/environment.d/95-goforlinux-proxy.conf)"
 grep -q "socks5h://alice:TOPSECRET_PROXY_PASS@10.0.0.2:7890" /home/alex/.config/environment.d/95-goforlinux-proxy.conf
 test ! -e /etc/environment.d/95-goforlinux-proxy.conf
 test -f /etc/apt/apt.conf.d/95goforlinux-proxy
-test "$(stat -c "%a" /etc/apt/apt.conf.d/95goforlinux-proxy)" = "600"
-echo "   [OK] Real pam-unlock GFLSEC01 decryption, socks5h:// 0600 scoping, vault shred & PAM cleanup verified."
+test "$(stat -c "%a" /etc/apt/apt.conf.d/95goforlinux-proxy)" = "644"
+if grep -q "TOPSECRET_PROXY_PASS" /etc/apt/apt.conf.d/95goforlinux-proxy; then
+    echo "FAIL: proxy password leaked into world-readable apt.conf.d!" >&2
+    exit 1
+fi
+test -f /etc/apt/auth.conf.d/95goforlinux-proxy.conf
+test "$(stat -c "%a %U:%G" /etc/apt/auth.conf.d/95goforlinux-proxy.conf)" = "600 _apt:root"
+grep -q "login alice" /etc/apt/auth.conf.d/95goforlinux-proxy.conf
+grep -q "password TOPSECRET_PROXY_PASS" /etc/apt/auth.conf.d/95goforlinux-proxy.conf
+if su -s /bin/sh alex -c "test -r /etc/apt/auth.conf.d/95goforlinux-proxy.conf"; then
+    echo "FAIL: unprivileged user alex could read 0600 _apt:root apt auth.conf.d!" >&2
+    exit 1
+fi
+if su -s /bin/sh nobody -c "test -r /etc/apt/auth.conf.d/95goforlinux-proxy.conf"; then
+    echo "FAIL: nobody/nogroup daemon could read 0600 _apt:root apt auth.conf.d!" >&2
+    exit 1
+fi
+su -s /bin/sh _apt -c "test -r /etc/apt/auth.conf.d/95goforlinux-proxy.conf"
+su -s /bin/sh alex -c "apt-cache --version >/dev/null"
+echo "   [OK] Real pam-unlock GFLSEC01 decryption, 0600 _apt:root apt_auth.conf(5) split, nobody denied, non-root apt-cache, vault shred & PAM cleanup verified."
 
 # 3. Fail-closed `stage-vault` SHA-256 pinning
 mkdir -p /tmp/vault-src /tmp/vault-dest
@@ -256,6 +294,12 @@ cat > /tmp/fp-mockbin/systemctl << "MOCK_SYSTEMCTL"
 exit 0
 MOCK_SYSTEMCTL
 
+cat > /tmp/fp-mockbin/dconf << "MOCK_DCONF"
+#!/usr/bin/env bash
+echo "DCONF:$*" >> /tmp/fp-order.log
+exit 0
+MOCK_DCONF
+
 cat > /tmp/fp-mockbin/apt-get << "MOCK_APT"
 #!/usr/bin/env bash
 echo "APT:$*" >> /tmp/fp-order.log
@@ -283,7 +327,7 @@ fi
 exit 0
 MOCK_APT
 
-chmod 0755 /tmp/fp-mockbin/curl /tmp/fp-mockbin/systemctl /tmp/fp-mockbin/apt-get
+chmod 0755 /tmp/fp-mockbin/curl /tmp/fp-mockbin/systemctl /tmp/fp-mockbin/dconf /tmp/fp-mockbin/apt-get
 PATH="/tmp/fp-mockbin:${PATH}" /usr/local/bin/gfl-agent apply --stage retry || true
 
 test "$(cat /etc/gfl-symlink-canary)" = "CANARY_UNTOUCHED"
@@ -296,9 +340,17 @@ grep -q "test" /etc/fwupd/fwupd.conf
 grep -q "NoDisplay=true" /usr/local/share/applications/firefox_firefox.desktop
 grep -q "NoDisplay=true" /usr/local/share/applications/snap-store_snap-store.desktop
 grep -q "org.mozilla.firefox.desktop" /etc/xdg/mimeapps.list
+test -f /etc/dconf/db/local.d/25-goforlinux-mutter
+grep -q "scale-monitor-framebuffer" /etc/dconf/db/local.d/25-goforlinux-mutter
+grep -q "xwayland-native-scaling" /etc/dconf/db/local.d/25-goforlinux-mutter
+if grep -q "variable-refresh-rate" /etc/dconf/db/local.d/25-goforlinux-mutter; then
+    echo "FAIL: invalid GNOME 50 mutter flag variable-refresh-rate emitted in 25-goforlinux-mutter!" >&2
+    exit 1
+fi
+grep -q "DCONF:update" /tmp/fp-order.log
 grep -q "APT_INSTALLED_FLATPAK" /tmp/fp-order.log
 grep -q "FLATPAK_OFFLINE_SIDELOAD_RAN" /tmp/fp-order.log
-echo "   [OK] Symlink defense, fwupd.conf merge, Zero-Snap guardrails & offline Flatpak sideload verified."
+echo "   [OK] Symlink defense, fwupd.conf merge, Mutter scaling dconf, Zero-Snap guardrails & offline Flatpak sideload verified."
 
 # 5. Fail-closed storage-guard (single internal NVMe passes; serial mismatch aborts)
 mkdir -p /tmp/sg/sys_block/nvme0n1/device /tmp/sg/sys_class_block /tmp/sg/by_label

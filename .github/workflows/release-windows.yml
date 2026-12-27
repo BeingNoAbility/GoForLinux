@@ -200,7 +200,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install Tauri v2 CLI wrapper
         working-directory: apps/desktop
@@ -228,7 +228,7 @@ jobs:
 
       - name: Authenticate Azure OIDC for Trusted Signing
         if: ${{ vars.GFL_SIGNING_ENABLED == 'true' && vars.AZURE_CLIENT_ID != '' }}
-        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -266,9 +266,13 @@ jobs:
               Select-Object -First 1 -ExpandProperty FullName
             if (-not $dlib) {
               $pkgDir = Join-Path $env:RUNNER_TEMP "az-codesign-dlib"
-              nuget install Microsoft.Trusted.Signing.Client -Version 1.0.95 -OutputDirectory $pkgDir -NonInteractive | Out-Null
+              nuget install Microsoft.Trusted.Signing.Client -Version 1.0.95 -Source https://api.nuget.org/v3/index.json -OutputDirectory $pkgDir -NonInteractive | Out-Null
               $dlib = Get-ChildItem $pkgDir -Recurse -Filter "Azure.CodeSigning.Dlib.dll" |
                 Where-Object { $_.FullName -match "x64" } | Select-Object -First 1 -ExpandProperty FullName
+              $dlibSig = Get-AuthenticodeSignature -FilePath $dlib
+              if ($dlibSig.Status -ne "Valid" -or $dlibSig.SignerCertificate.Subject -notmatch "CN=Microsoft") {
+                throw "Azure.CodeSigning.Dlib.dll failed Microsoft Authenticode verification ($($dlibSig.Status))"
+              }
             }
             $metaPath = Join-Path $env:RUNNER_TEMP "trusted-signing-metadata.json"
             @{
@@ -281,7 +285,12 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Azure Trusted Signing failed for $FilePath" }
           } elseif ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORG_ID) {
             if (-not (Get-Command Submit-SigningRequest -ErrorAction SilentlyContinue)) {
-              Install-Module -Name SignPath -RequiredVersion 4.4.6 -Force -Scope CurrentUser
+              Install-Module -Name SignPath -RequiredVersion 4.4.6 -Repository PSGallery -Force -Scope CurrentUser
+              $spMod = (Get-Module -ListAvailable -Name SignPath | Sort-Object Version -Descending | Select-Object -First 1).Path
+              $spSig = Get-AuthenticodeSignature -FilePath $spMod
+              if ($spSig.Status -ne "Valid" -or $spSig.SignerCertificate.Subject -notmatch "SignPath") {
+                throw "SignPath module failed Authenticode publisher verification ($($spSig.Status): $($spSig.SignerCertificate.Subject))"
+              }
             }
             Submit-SigningRequest `
               -OrganizationId $env:SIGNPATH_ORG_ID `
@@ -404,11 +413,30 @@ jobs:
           if ($msiFiles.Count -eq 0)  { throw "Expected MSI .msi installer bundle was not produced" }
 
           foreach ($f in $nsisFiles) {
+            $listing = & 7z l $f.FullName | Out-String
+            if ($listing -notmatch "gfl-helper\.exe") {
+              throw "NSIS installer $($f.Name) is missing bundled gfl-helper.exe"
+            }
             Copy-Item -Path $f.FullName -Destination (Join-Path "dist-release" $f.Name) -Force
           }
           Copy-Item -Path $nsisFiles[0].FullName -Destination "dist-release/GoForLinux-setup-x64.exe" -Force
 
+          $wi = New-Object -ComObject WindowsInstaller.Installer
           foreach ($f in $msiFiles) {
+            $db = $wi.GetType().InvokeMember("OpenDatabase", "InvokeMethod", $null, $wi, @($f.FullName, 0))
+            $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, @("SELECT FileName FROM File"))
+            $view.GetType().InvokeMember("Execute", "InvokeMethod", $null, $view, $null) | Out-Null
+            $foundHelper = $false
+            while ($true) {
+              $rec = $view.GetType().InvokeMember("Fetch", "InvokeMethod", $null, $view, $null)
+              if ($null -eq $rec) { break }
+              $fname = $rec.GetType().InvokeMember("StringData", "GetProperty", $null, $rec, @(1))
+              if ($fname -match "gfl-helper\.exe") { $foundHelper = $true; break }
+            }
+            $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) | Out-Null
+            if (-not $foundHelper) {
+              throw "MSI installer $($f.Name) File table is missing bundled gfl-helper.exe"
+            }
             Copy-Item -Path $f.FullName -Destination (Join-Path "dist-release" $f.Name) -Force
           }
           Copy-Item -Path $msiFiles[0].FullName -Destination "dist-release/GoForLinux-x64.msi" -Force
@@ -475,7 +503,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install Tauri v2 CLI wrapper
         working-directory: apps/desktop
@@ -538,6 +566,8 @@ jobs:
           fi
 
           DEB_SRC="${DEB_FILES[0]}"
+          dpkg-deb -c "$DEB_SRC" | grep -q "/usr/libexec/gfl-helper" || { echo "::error::DEB missing /usr/libexec/gfl-helper"; exit 1; }
+          dpkg-deb -c "$DEB_SRC" | grep -q "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy" || { echo "::error::DEB missing Polkit policy"; exit 1; }
           DEB_BASE="$(basename "$DEB_SRC")"
           if [[ "$DEB_BASE" == GoForLinux_*_amd64.deb ]]; then
             cp -f "$DEB_SRC" "dist-release/${DEB_BASE}"
@@ -547,6 +577,8 @@ jobs:
           cp -f "$DEB_SRC" "dist-release/GoForLinux-linux-amd64.deb"
 
           RPM_SRC="${RPM_FILES[0]}"
+          rpm -qlp "$RPM_SRC" | grep -q "/usr/libexec/gfl-helper" || { echo "::error::RPM missing /usr/libexec/gfl-helper"; exit 1; }
+          rpm -qlp "$RPM_SRC" | grep -q "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy" || { echo "::error::RPM missing Polkit policy"; exit 1; }
           RPM_BASE="$(basename "$RPM_SRC")"
           if [[ "$RPM_BASE" == GoForLinux-*.x86_64.rpm ]]; then
             cp -f "$RPM_SRC" "dist-release/${RPM_BASE}"
@@ -608,7 +640,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22
+          node-version: 24
 
       - name: Install Tauri v2 CLI wrapper
         working-directory: apps/desktop
@@ -707,12 +739,24 @@ jobs:
 
             codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "target/release/gfl"
             codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "target/release/gfl-helper"
-            codesign --force --deep --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
+            # Apple TN3127 inside-out signing: sign nested executables individually first, then sign the outer .app bundle WITHOUT --deep.
+            codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE/Contents/MacOS/gfl-helper"
+            while IFS= read -r bin; do
+              [[ "$bin" == "$APP_BUNDLE/Contents/MacOS/gfl-helper" ]] && continue
+              codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+            done < <(find "$APP_BUNDLE/Contents/MacOS" -maxdepth 1 -type f -perm -111)
+            codesign --force --options runtime --timestamp "${SIGN_KEYCHAIN_ARGS[@]}" --sign "$APPLE_SIGNING_IDENTITY" "$APP_BUNDLE"
           else
-            codesign --force --deep --sign - "$APP_BUNDLE"
+            codesign --force --sign - "$APP_BUNDLE/Contents/MacOS/gfl-helper"
+            while IFS= read -r bin; do
+              [[ "$bin" == "$APP_BUNDLE/Contents/MacOS/gfl-helper" ]] && continue
+              codesign --force --sign - "$bin"
+            done < <(find "$APP_BUNDLE/Contents/MacOS" -maxdepth 1 -type f -perm -111)
+            codesign --force --sign - "$APP_BUNDLE"
             codesign --force --sign - "target/release/gfl"
             codesign --force --sign - "target/release/gfl-helper"
           fi
+          test -x "$APP_BUNDLE/Contents/MacOS/gfl-helper"
           codesign --verify --deep --strict "$APP_BUNDLE"
 
           if [[ -n "${APPLE_SIGNING_IDENTITY:-}" && -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
@@ -857,7 +901,7 @@ jobs:
           )
 
       - name: Attest SLSA Build Provenance for all release binaries
-        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: "release-assets/*"
 

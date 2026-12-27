@@ -11,6 +11,7 @@ pub mod grub;
 pub mod nm;
 pub mod receipt;
 pub mod ubuntu;
+pub mod yaml;
 
 use std::collections::BTreeMap;
 
@@ -26,10 +27,22 @@ pub use context::{
 
 /// Extra options passed when rendering a [`GeneratedPayload`] (passphrase for `secrets.age`
 /// sealing and pinned `.sqfs` SHA-256 digests for `P3 (GFL_VAULT)` fail-closed verification).
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct PayloadGenOptions<'a> {
     pub secrets_passphrase: Option<&'a str>,
     pub vault_sha256: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for PayloadGenOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PayloadGenOptions")
+            .field(
+                "secrets_passphrase",
+                &self.secrets_passphrase.map(|_| "<redacted>"),
+            )
+            .field("vault_sha256", &self.vault_sha256)
+            .finish()
+    }
 }
 
 /// Fail closed before generating real install media if `gfl-adapter` was built in debug mode

@@ -7,6 +7,7 @@ use gfl_schema::{
     DistroFamily, DistroSpec, ProxyMode, RemoteCatalog, ResolvedSoftware, SafetyMode,
     TargetPlanMeta, TargetPlanSecrets, UserIntent, region_tags,
 };
+use zeroize::Zeroize;
 
 use crate::AdapterError;
 
@@ -33,6 +34,7 @@ pub const GFL_AGENT_EMBEDDED: bool = matches!(env!("GFL_AGENT_EMBEDDED").as_byte
 /// Embedded static pure-Rust `x86_64-unknown-linux-musl` `gfl-agent` ELF binary built by `build.rs`.
 pub const GFL_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfl-agent.bin"));
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
+pub const ONLINE_FINISH_UNIT: &str = include_str!("../assets/gfl-online-finish.service");
 pub const FLATHUB_REPO: &str = include_str!("../assets/flathub.flatpakrepo");
 
 pub const DOCTOR_WRAPPER: &str = "#!/bin/sh\nexec /usr/local/bin/gfl-agent doctor \"$@\"\n";
@@ -60,7 +62,7 @@ impl InstalledFile {
 }
 
 /// Everything the Ubuntu adapter needs, resolved once.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProvisionContext {
     pub intent: UserIntent,
     pub distro: DistroSpec,
@@ -74,6 +76,33 @@ pub struct ProvisionContext {
     pub secrets_passphrase: Option<String>,
     /// Verified SHA-256 hex digests of `P3 (GFL_VAULT)` SquashFS images pinned into `plan-meta.json`.
     pub vault_sha256: BTreeMap<String, String>,
+}
+
+impl Drop for ProvisionContext {
+    fn drop(&mut self) {
+        if let Some(ref mut p) = self.secrets_passphrase {
+            p.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for ProvisionContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvisionContext")
+            .field("intent", &self.intent.redacted())
+            .field("distro_id", &self.distro.id)
+            .field("family", &self.family)
+            .field("region_tags", &self.region_tags)
+            .field("pkg_mirrors", &self.pkg_mirrors)
+            .field("flathub_mirrors", &self.flathub_mirrors)
+            .field("software", &self.software)
+            .field(
+                "secrets_passphrase",
+                &self.secrets_passphrase.as_ref().map(|_| "<redacted>"),
+            )
+            .field("vault_sha256", &self.vault_sha256)
+            .finish()
+    }
 }
 
 fn chain(
@@ -242,6 +271,7 @@ impl ProvisionContext {
             pkg_mirrors: self.pkg_mirrors.clone(),
             flathub_mirrors: self.flathub_mirrors.clone(),
             apt_packages,
+            online_apt_packages: self.software.online_apt_packages.clone(),
             vendor_apt_repos,
             flatpak_ids: self.software.flatpak_ids.clone(),
             needs_ffmpeg_full: self.software.needs_ffmpeg_full,
@@ -302,6 +332,11 @@ impl ProvisionContext {
             InstalledFile::new(
                 format!("{LIB_DIR}/gfl-firstboot.service"),
                 FIRSTBOOT_UNIT,
+                0o644,
+            ),
+            InstalledFile::new(
+                format!("{LIB_DIR}/gfl-online-finish.service"),
+                ONLINE_FINISH_UNIT,
                 0o644,
             ),
             InstalledFile::new(

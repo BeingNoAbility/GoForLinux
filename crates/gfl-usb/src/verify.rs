@@ -425,9 +425,17 @@ pub fn verify_usb_image_aligned_cancellable<R: Read + Seek>(
         let fs = fatfs::FileSystem::new(slice, fatfs::FsOptions::new()).map_err(|e| {
             UsbError::Layout(format!("P1 (CIDATA) FAT32 failed mount verification: {e}"))
         })?;
+        const MAX_FLASH_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
         let mut mf = open_fat_file_ci(&fs, FLASH_MANIFEST_PATH)?;
         let mut raw = Vec::new();
-        mf.read_to_end(&mut raw)?;
+        (&mut mf)
+            .take(MAX_FLASH_MANIFEST_BYTES + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_FLASH_MANIFEST_BYTES {
+            return Err(UsbError::Layout(format!(
+                "{FLASH_MANIFEST_PATH} exceeds maximum allowed size ({MAX_FLASH_MANIFEST_BYTES} bytes)"
+            )));
+        }
         let manifest: FlashDigestManifest = serde_json::from_slice(&raw)
             .map_err(|e| UsbError::Layout(format!("corrupt {FLASH_MANIFEST_PATH}: {e}")))?;
 
@@ -498,11 +506,13 @@ pub fn verify_usb_image_aligned_cancellable<R: Read + Seek>(
             for (rel, expected) in &manifest.verified_files {
                 check_cancel()?;
                 if let Some(sub) = rel.strip_prefix(&cache_prefix) {
-                    let actual = crate::exfat::verify_exfat_root_file_sha256(
+                    let actual = crate::exfat::verify_exfat_root_file_sha256_cancellable(
                         &mut aligned,
                         p3_part.byte_offset(),
                         p3_part.byte_len(),
                         sub,
+                        cancel,
+                        progress,
                     )?;
                     if !actual.eq_ignore_ascii_case(expected) {
                         return Err(UsbError::Layout(format!(

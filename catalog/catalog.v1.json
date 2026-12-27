@@ -314,16 +314,17 @@
       "id": "steam",
       "name": "Steam",
       "category": "gaming",
-      "offline_tier": "offline_gpg_vendor_apt",
+      "offline_tier": "online_stage2_apt",
       "regions": ["*"],
       "description_i18n": {
-        "en": "Valve's PC gaming platform with Proton for Windows games.",
-        "zh-CN": "Valve 游戏平台，支持 Proton 运行 Windows 游戏。"
+        "en": "Valve's PC gaming platform with Proton for Windows games (installed automatically in Stage 2 once online due to 32-bit multiarch dependencies).",
+        "zh-CN": "Valve 游戏平台，支持 Proton 运行 Windows 游戏（含 32 位多架构依赖，首次联网后由 Stage 2 自动安装）。"
       },
       "installers": {
         "ubuntu": {
           "kind": "apt",
-          "packages": ["steam-installer"]
+          "packages": ["steam-installer"],
+          "requires_i386": true
         }
       }
     },

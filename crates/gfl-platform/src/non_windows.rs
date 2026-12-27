@@ -7,8 +7,9 @@ use gfl_schema::WifiConfig;
 
 #[cfg(any(not(target_os = "macos"), test))]
 use crate::linux_sysfs::{
-    detect_linux_dmi_oem_hotkey_at, detect_linux_intel_vmd_at, parse_proc_meminfo_total_bytes,
-    scan_linux_internal_disks_at, scan_linux_pci_gpus_at, scan_linux_wifi_adapters_at,
+    detect_linux_dmi_oem_hotkey_at, detect_linux_intel_vmd_at, parse_linux_esp_mount_point,
+    parse_proc_meminfo_total_bytes, scan_linux_internal_disks_at, scan_linux_pci_gpus_at,
+    scan_linux_wifi_adapters_at,
 };
 #[cfg(any(target_os = "macos", test))]
 use crate::macos_disks::parse_plist_xml;
@@ -18,9 +19,7 @@ use crate::mapping::{
 #[cfg(any(target_os = "macos", test))]
 use crate::{DetectedGpu, GpuVendor};
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-use crate::{
-    DiskService, MountedVentoyVolume, PhysicalDisk, RawUsbDevice, UsbSpeedBenchmarkReport,
-};
+use crate::{DiskService, PhysicalDisk, RawUsbDevice};
 use crate::{FirmwareMode, HostDefaults, HostInfoService, HostPreflightReport, PlatformError};
 #[cfg(any(target_os = "macos", test))]
 use plist::Value as PlistValue;
@@ -34,43 +33,6 @@ impl DiskService for StubDiskService {
         Err(PlatformError::Unsupported(
             "USB physical disk enumeration is supported on Windows, Linux, and macOS",
         ))
-    }
-
-    fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
-        let mut out = Vec::new();
-        for base in ["/media", "/run/media", "/mnt"] {
-            let Ok(entries) = std::fs::read_dir(base) else {
-                continue;
-            };
-            for entry in entries.flatten().take(32) {
-                let path = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.eq_ignore_ascii_case("ventoy") && path.is_dir() {
-                    out.push(MountedVentoyVolume {
-                        root_path: path,
-                        volume_label: name,
-                        free_bytes: 0,
-                        total_bytes: 0,
-                    });
-                    continue;
-                }
-                if let Ok(sub_entries) = std::fs::read_dir(&path) {
-                    for sub in sub_entries.flatten().take(16) {
-                        let sub_name = sub.file_name().to_string_lossy().into_owned();
-                        let sub_path: PathBuf = sub.path();
-                        if sub_name.eq_ignore_ascii_case("ventoy") && sub_path.is_dir() {
-                            out.push(MountedVentoyVolume {
-                                root_path: sub_path,
-                                volume_label: sub_name,
-                                free_bytes: 0,
-                                total_bytes: 0,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        out
     }
 
     fn open_raw_usb_verified(
@@ -94,18 +56,6 @@ impl DiskService for StubDiskService {
     ) -> Result<RawUsbDevice, PlatformError> {
         Err(PlatformError::Unsupported(
             "raw physical USB verification is supported on Windows, Linux, and macOS",
-        ))
-    }
-
-    fn benchmark_usb_for_togo(
-        &self,
-        _disk_id: &str,
-        _allow_fixed_usb: bool,
-        _expected_size: Option<u64>,
-        _expected_serial: Option<&str>,
-    ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "USB 4K benchmark is supported on Windows, Linux, and macOS",
         ))
     }
 }
@@ -367,6 +317,28 @@ pub(crate) fn parse_macos_spdisplays_xml(xml: &str) -> Vec<DetectedGpu> {
     gpus
 }
 
+/// Query exact `(free_bytes, total_bytes)` on a verified mount point WITHOUT walking up to
+/// parent directories (used for mounted FAT EFI System Partitions).
+#[cfg(not(target_os = "macos"))]
+fn statvfs_exact_free_and_total(path: &Path) -> Option<(u64, u64)> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut st) } != 0 {
+        return None;
+    }
+    let unit = if st.f_frsize > 0 {
+        st.f_frsize as u64
+    } else {
+        st.f_bsize as u64
+    };
+    let free = (st.f_bavail as u64).checked_mul(unit)?;
+    let total = (st.f_blocks as u64).checked_mul(unit)?;
+    (total > 0).then_some((free, total))
+}
+
 fn statvfs_available_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -518,7 +490,7 @@ impl HostInfoService for UnixHostInfoService {
         Ok(None)
     }
 
-    fn run_preflight_scan(&self) -> HostPreflightReport {
+    fn run_preflight_scan_with_vault(&self, vault_bytes: u64) -> HostPreflightReport {
         let (firmware, secure_boot) = detect_unix_efi_and_secure_boot();
         let cache_free_bytes = query_unix_cache_free_bytes();
         let host_arch = Some(std::env::consts::ARCH.to_string());
@@ -549,7 +521,7 @@ impl HostInfoService for UnixHostInfoService {
                 esp_free_bytes: None,
                 total_ram_bytes,
                 is_apple_silicon_mac: is_apple_silicon,
-                vault_bytes: 0,
+                vault_bytes,
             });
             HostPreflightReport {
                 firmware,
@@ -586,8 +558,11 @@ impl HostInfoService for UnixHostInfoService {
                 .and_then(|s| parse_proc_meminfo_total_bytes(&s));
             let (max_internal_unallocated_bytes, internal_disks) =
                 scan_linux_internal_disks_at(sys_root);
-            let esp_free_bytes = statvfs_available_bytes(Path::new("/boot/efi"))
-                .or_else(|| statvfs_available_bytes(Path::new("/efi")));
+            let (esp_free_bytes, esp_total_bytes) = std::fs::read_to_string("/proc/self/mountinfo")
+                .ok()
+                .and_then(|m| parse_linux_esp_mount_point(&m))
+                .and_then(|mp| statvfs_exact_free_and_total(&mp))
+                .map_or((None, None), |(f, t)| (Some(f), Some(t)));
             let advisories = evaluate_preflight_advisories_from_signals(&PreflightSignals {
                 firmware,
                 secure_boot,
@@ -600,7 +575,7 @@ impl HostInfoService for UnixHostInfoService {
                 esp_free_bytes,
                 total_ram_bytes,
                 is_apple_silicon_mac: false,
-                vault_bytes: 0,
+                vault_bytes,
             });
             HostPreflightReport {
                 firmware,
@@ -615,7 +590,7 @@ impl HostInfoService for UnixHostInfoService {
                 boot_menu_hotkey,
                 max_internal_unallocated_bytes,
                 esp_free_bytes,
-                esp_total_bytes: None,
+                esp_total_bytes,
                 internal_disks,
                 host_arch,
                 total_ram_bytes,

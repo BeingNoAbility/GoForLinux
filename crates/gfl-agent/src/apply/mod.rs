@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 use gfl_schema::{ContainerRuntime, ImePreset, RegionProfile, TargetPlanMeta, TargetPlanSecrets};
 
 use crate::sys::{
-    AgentPaths, OfflineCacheGuard, ProxyPolicy, resolve_online_proxy_policy,
-    wait_and_resolve_network,
+    AgentPaths, OfflineCacheGuard, ProxyPolicy, load_persisted_proxy_secrets,
+    resolve_online_proxy_policy, wait_and_resolve_network,
 };
 
 pub use desktop::{apply_autologin, apply_dualboot_tuning};
@@ -28,23 +28,25 @@ pub use hardware::{
     apply_gaming_offline_tuning, install_ntfs_steam_shortcut, run_setup_nvidia_mok,
 };
 pub use mirrors::apply_dev_cn_mirrors;
+pub(crate) use mirrors::write_apt_proxy_config;
 
-use apps::{setup_flatpak_base, setup_native_apps};
+use apps::{preconfigure_offline_apt_guardrails, setup_flatpak_base, setup_native_apps};
 use desktop::{
-    apply_wifi_regdom, apply_windows_like, apply_zero_snap_experience, dconf_write,
+    apply_mutter_scaling_dconf, apply_wifi_regdom, apply_windows_like, apply_zero_snap_experience,
     setup_cjk_fonts, setup_codecs, setup_language_support,
 };
 use dev::{setup_container_runtime, setup_dev_toolchain};
 use firstboot::{
-    install_retry_shortcut, mark_deferred_items, remove_retry_shortcut, remove_welcome_autostart,
-    setup_ssh_server, sshd_is_installed, unregister_firstboot_unit,
+    install_retry_shortcut, mark_deferred_items, register_online_finish_unit,
+    remove_retry_shortcut, remove_welcome_autostart, setup_ssh_server, sshd_is_installed,
+    unregister_firstboot_unit, unregister_online_finish_unit,
 };
 use flatpak::{all_flatpaks_installed, flatpak_offline_sideload, flatpak_online_stage};
 use hardware::{setup_gaming, setup_gpu_drivers, sync_gamemode_group};
-use ime::setup_ime;
-use mirrors::setup_mirrors;
+use ime::{configure_ime_dconf_offline, ime_package_and_engine, setup_ime};
+use mirrors::{ensure_ubuntu_security_sources_offline, setup_mirrors};
 
-const FIRSTBOOT_BUDGET_SECS: u64 = 280;
+const ONLINE_FINISH_BUDGET_SECS: u64 = 1600;
 const STAGING_DIR: &str = "/var/lib/gfl/staging";
 
 struct SquashfsLoopMount {
@@ -102,10 +104,69 @@ fn is_valid_deb_pkg_name(name: &str) -> bool {
         })
 }
 
+pub(super) fn dpkg_package_installed(pkg: &str) -> bool {
+    std::process::Command::new("dpkg-query")
+        .args(["-W", "-f=${Status}", pkg])
+        .output()
+        .ok()
+        .is_some_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).contains("install ok installed")
+        })
+}
+
+fn has_remaining_online_native_work(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    let loc_short = meta
+        .locale
+        .split('.')
+        .next()
+        .unwrap_or("en_US")
+        .split('_')
+        .next()
+        .unwrap_or("en");
+    let needs_lang = loc_short != "en" && !paths.is_done("step-language");
+    let needs_ime = meta.ime_preset != ImePreset::None && !paths.is_done("step-ime");
+    let needs_cjk = meta.cjk_font_tuning && !paths.is_done("step-cjk-fonts");
+    let needs_codecs = meta.multimedia_codecs && !paths.is_done("step-codecs");
+    let needs_gpu = meta.auto_gpu_driver && !paths.is_done("step-gpu");
+    let needs_gaming = meta.gaming_ready && !paths.is_done("step-gaming");
+    let needs_dev = meta.dev_toolchain && !paths.is_done("step-dev-toolchain");
+    let needs_container = meta.container_runtime != ContainerRuntime::None
+        && !paths.is_done("step-container-runtime");
+    let needs_ssh = meta.enable_ssh_server && !paths.is_done("step-ssh-server");
+    let needs_online_apt = !meta.online_apt_packages.is_empty()
+        && !meta
+            .online_apt_packages
+            .iter()
+            .all(|p| dpkg_package_installed(p));
+    let needs_vendor = meta
+        .vendor_apt_repos
+        .iter()
+        .any(|r| !paths.is_done(&format!("vendor-apt-{}", r.id)));
+    let needs_offline_apt = meta.apt_packages.iter().any(|p| !dpkg_package_installed(p));
+    let needs_flatpak_base = (!meta.flatpak_ids.is_empty() || meta.zero_snap_experience)
+        && !paths.is_done("step-flatpak-base");
+
+    needs_lang
+        || needs_ime
+        || needs_cjk
+        || needs_codecs
+        || needs_gpu
+        || needs_gaming
+        || needs_dev
+        || needs_container
+        || needs_ssh
+        || needs_online_apt
+        || needs_vendor
+        || needs_offline_apt
+        || needs_flatpak_base
+}
+
 /// Loop-mount `/var/lib/gfl/staging/apt-local.sqfs` read-only after verifying its pinned SHA-256
-/// against `plan-meta.json`, install local packages offline with zero network access, then unmount
-/// and remove the staged vault only after installation succeeds.
-fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
+/// against `plan-meta.json`, pre-apply Chrome/VS Code/Zero-Snap guardrails, install local packages
+/// offline with zero network access, mark satisfied markers + configure IBus dconf offline, then
+/// unmount and remove the staged vault only after installation succeeds.
+fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta, policy: &ProxyPolicy) {
     if paths.is_sandboxed() {
         return;
     }
@@ -120,6 +181,8 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
         let _ = std::fs::remove_file(&sqfs);
         return;
     }
+    preconfigure_offline_apt_guardrails(paths, meta);
+
     let Some(guard) = SquashfsLoopMount::mount_ro(&sqfs, PathBuf::from("/run/gfl-sqfs-apt")) else {
         return;
     };
@@ -187,8 +250,27 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta) {
                 ) {
                     installed_ok = true;
                     paths.mark_done("offline-apt-sqfs-used");
-                    if !meta.flatpak_ids.is_empty() && crate::sys::command_exists("flatpak") {
+                    if (!meta.flatpak_ids.is_empty() || meta.zero_snap_experience)
+                        && crate::sys::command_exists("flatpak")
+                    {
                         paths.mark_done("step-flatpak-base");
+                    }
+                    for repo in &meta.vendor_apt_repos {
+                        if !repo.packages.is_empty()
+                            && repo.packages.iter().all(|p| dpkg_package_installed(p))
+                        {
+                            // Mark only the offline package-install milestone; leave
+                            // `vendor-apt-{id}` pending so Stage 2 enrolls the GPG-verified
+                            // `.sources` file for ongoing security updates.
+                            paths.mark_done(&format!("vendor-apt-pkg-{}", repo.id));
+                        }
+                    }
+                    if let Some((ime_pkg, _)) = ime_package_and_engine(meta.ime_preset)
+                        && dpkg_package_installed(ime_pkg)
+                        && configure_ime_dconf_offline(paths, meta, policy)
+                    {
+                        paths.mark_done("step-ime");
+                        paths.clear_failure("step:ime");
                     }
                 }
                 let _ = std::fs::remove_file(&list_path);
@@ -235,8 +317,22 @@ pub enum ApplyStage {
     Install,
     RegisterFirstboot,
     Firstboot,
+    OnlineFinish,
     FinalizeFirstboot,
     Retry,
+}
+
+fn load_effective_secrets(paths: &AgentPaths, meta: &TargetPlanMeta) -> TargetPlanSecrets {
+    let mut raw = paths.load_secrets_optional().unwrap_or_default();
+    if raw.proxy_http.is_none() && raw.proxy_https.is_none() {
+        let mut persisted = load_persisted_proxy_secrets(paths, meta);
+        if persisted.proxy_http.is_some() || persisted.proxy_https.is_some() {
+            raw.proxy_http = persisted.proxy_http.take();
+            raw.proxy_https = persisted.proxy_https.take();
+            raw.no_proxy = std::mem::take(&mut persisted.no_proxy);
+        }
+    }
+    raw
 }
 
 fn initial_offline_policy(raw_secrets: &TargetPlanSecrets) -> (TargetPlanSecrets, ProxyPolicy) {
@@ -254,12 +350,13 @@ pub fn run_apply(paths: &AgentPaths, stage: ApplyStage) -> Result<(), String> {
     let meta = paths
         .load_meta()
         .map_err(|e| format!("failed to load plan-meta.json: {e}"))?;
-    let raw_secrets = paths.load_secrets_optional().unwrap_or_default();
+    let raw_secrets = load_effective_secrets(paths, &meta);
 
     match stage {
         ApplyStage::Install => cmd_install(paths, &meta, &raw_secrets),
         ApplyStage::RegisterFirstboot => cmd_register_firstboot(paths, &meta),
         ApplyStage::Firstboot => cmd_firstboot(paths, &meta, &raw_secrets),
+        ApplyStage::OnlineFinish => cmd_online_finish(paths, &meta, &raw_secrets),
         ApplyStage::FinalizeFirstboot => {
             cmd_finalize_firstboot(paths, &meta);
             Ok(())
@@ -319,24 +416,16 @@ fn offline_stage(
             "Applying gaming kernel & VRR tuning",
             || apply_gaming_offline_tuning(paths, meta),
         );
-        if !paths.is_sandboxed() {
-            run_step(
-                paths,
-                "distro-gaming-offline",
-                "Applying desktop VRR configuration",
-                || {
-                    dconf_write(
-                        paths,
-                        true,
-                        "25-goforlinux-gaming",
-                        "[org/gnome/mutter]\nexperimental-features=['variable-refresh-rate', 'scale-monitor-framebuffer', 'xwayland-native-scaling']",
-                        policy,
-                    )
-                },
-            );
-        }
         sync_gamemode_group(paths, meta);
         install_ntfs_steam_shortcut(paths, meta);
+    }
+    if meta.zero_snap_experience || meta.windows_like_desktop || meta.gaming_ready {
+        run_step(
+            paths,
+            "mutter-scaling",
+            "Enabling crisp GNOME Wayland/XWayland fractional scaling",
+            || apply_mutter_scaling_dconf(paths, meta, policy),
+        );
     }
     if meta.region == RegionProfile::Cn
         && (meta.dev_toolchain || meta.container_runtime != ContainerRuntime::None)
@@ -504,11 +593,16 @@ fn cmd_register_firstboot(paths: &AgentPaths, meta: &TargetPlanMeta) -> Result<(
         && !paths.has_failures()
     {
         paths.mark_done("firstboot");
+        paths.mark_done("online-finish");
         paths.log("all packages, Flatpaks, and settings completed during install");
         return Ok(());
     }
     register_firstboot_unit(paths);
-    paths.log("first-boot service armed");
+    // Pre-enroll Stage 2 (`gfl-online-finish.service`) before first boot so systemd includes it in
+    // the initial `multi-user.target` transaction; if Stage 1 completes 100% offline, Stage 1 writes
+    // `online-finish.done` and disarms it so `ConditionPathExists` skips it cleanly.
+    register_online_finish_unit(paths);
+    paths.log("Stage 1 firstboot and Stage 2 online-finish services armed");
     Ok(())
 }
 
@@ -517,13 +611,18 @@ fn cmd_firstboot(
     meta: &TargetPlanMeta,
     raw_secrets: &TargetPlanSecrets,
 ) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(FIRSTBOOT_BUDGET_SECS);
-    paths.log("=== GoForLinux first boot (Stage 1) ===");
+    // Stage 1 (`Before=display-manager.service`) is strictly 100% OFFLINE-ONLY: zero network
+    // waiting, zero GDM login blocking, and zero race against NetworkManager or `pam-unlock`!
+    paths.log("=== GoForLinux Stage 1 first boot (100% offline pre-login) ===");
     let (sanitized_secrets, base_policy) = initial_offline_policy(raw_secrets);
     apply_wifi_regdom(paths, meta);
 
-    // Stage 1 offline vaults copied onto NVMe during install (USB-unplug safe!):
-    consume_staged_apt_squashfs(paths, meta);
+    // Unconditionally restore `{codename}-security` in `ubuntu.sources` so pure-offline installs
+    // receive security updates the moment the user connects online later.
+    ensure_ubuntu_security_sources_offline(paths, meta);
+
+    // Consume Stage 1 offline vaults copied onto NVMe during install (USB-unplug safe!).
+    consume_staged_apt_squashfs(paths, meta, &base_policy);
     consume_staged_flatpak_squashfs(paths, meta);
 
     offline_stage(paths, meta, &sanitized_secrets, &base_policy);
@@ -534,35 +633,89 @@ fn cmd_firstboot(
         let _ = flatpak_offline_sideload(paths, meta, cdir);
     }
 
-    if paths.is_done("native") && all_flatpaks_installed(meta) && !paths.has_failures() {
+    if !has_remaining_online_native_work(paths, meta) {
+        paths.mark_done("native");
+        paths.clear_failure("step:native-incomplete");
+    }
+
+    let online_pending = !paths.is_done("native")
+        || !all_flatpaks_installed(meta)
+        || !meta.online_apt_packages.is_empty()
+        || paths.has_failures();
+
+    if !online_pending {
         remove_retry_shortcut(paths, meta);
         paths.mark_done("firstboot");
+        paths.mark_done("online-finish");
         unregister_firstboot_unit(paths);
+        unregister_online_finish_unit(paths);
         return Ok(());
     }
 
-    let Some(policy) = wait_and_resolve_network(paths, meta, raw_secrets, 15) else {
+    // Arm non-blocking Stage 2 (`After=network-online.target display-manager.service`) so GDM
+    // opens immediately and `pam-unlock` can unlock Wi-Fi/proxy before online catch-up runs.
+    register_online_finish_unit(paths);
+    paths.mark_done("firstboot");
+    unregister_firstboot_unit(paths);
+    paths.log(
+        "Stage 1 offline setup complete; armed non-blocking Stage 2 gfl-online-finish.service",
+    );
+    Ok(())
+}
+
+fn cmd_online_finish(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    raw_secrets: &TargetPlanSecrets,
+) -> Result<(), String> {
+    if paths.is_done("online-finish") {
+        unregister_online_finish_unit(paths);
+        return Ok(());
+    }
+    let deadline = Instant::now() + Duration::from_secs(ONLINE_FINISH_BUDGET_SECS);
+    paths.log("=== GoForLinux Stage 2 online catch-up (post-login) ===");
+    let (sanitized_secrets, _) = initial_offline_policy(raw_secrets);
+
+    if paths.is_done("native") && all_flatpaks_installed(meta) && !paths.has_failures() {
+        remove_retry_shortcut(paths, meta);
+        paths.mark_done("online-finish");
+        unregister_online_finish_unit(paths);
+        return Ok(());
+    }
+
+    let Some(policy) = wait_and_resolve_network(paths, meta, raw_secrets, 25) else {
+        let sealed_secrets = paths.root_path(&format!("{STAGING_DIR}/secrets.age"));
+        if sealed_secrets.is_file() {
+            // Wi-Fi/proxy credentials are still sealed waiting for GDM `pam-unlock`; keep
+            // `online-finish.done` unset and the unit armed so `pam-unlock` triggers Stage 2
+            // immediately after unlocking Wi-Fi.
+            paths.log(
+                "offline during Stage 2 while secrets.age is still sealed; deferring until GDM pam-unlock",
+            );
+            return Ok(());
+        }
         paths.log(
-            "offline or captive portal on first boot; deferring online setup to desktop shortcut",
+            "offline or captive portal during Stage 2; creating desktop shortcut for one-click finish once online",
         );
         mark_deferred_items(paths, meta);
         install_retry_shortcut(paths, meta);
-        paths.mark_done("firstboot");
-        unregister_firstboot_unit(paths);
+        paths.mark_done("online-finish");
+        unregister_online_finish_unit(paths);
         return Ok(());
     };
 
     if native_stage(paths, meta, &sanitized_secrets, &policy) {
         paths.clear_failure("step:native-incomplete");
     }
-    if let Some(cdir) = cache_dir {
-        let _ = flatpak_offline_sideload(paths, meta, cdir);
+    let cache = OfflineCacheGuard::locate_or_mount(paths);
+    if let Some(ref c) = cache {
+        let _ = flatpak_offline_sideload(paths, meta, &c.dir);
     }
     offline_stage(paths, meta, &sanitized_secrets, &policy);
     flatpak_online_stage(paths, meta, &policy, deadline);
 
-    paths.mark_done("firstboot");
-    if paths.has_failures() || !paths.is_done("native") {
+    paths.mark_done("online-finish");
+    if paths.has_failures() || !paths.is_done("native") || !all_flatpaks_installed(meta) {
         mark_deferred_items(paths, meta);
         install_retry_shortcut(paths, meta);
         paths.progress(
@@ -571,7 +724,7 @@ fn cmd_firstboot(
     } else {
         remove_retry_shortcut(paths, meta);
     }
-    unregister_firstboot_unit(paths);
+    unregister_online_finish_unit(paths);
     Ok(())
 }
 
@@ -633,7 +786,7 @@ fn cmd_retry(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::fs;
     #[cfg(unix)]
     use std::io;
@@ -651,7 +804,7 @@ mod tests {
     #[cfg(unix)]
     use crate::sys::write_user_file;
 
-    fn sample_meta() -> TargetPlanMeta {
+    pub(super) fn sample_meta() -> TargetPlanMeta {
         TargetPlanMeta {
             schema_version: 2,
             gfl_version: "2.0.0".into(),
@@ -685,6 +838,7 @@ mod tests {
             pkg_mirrors: vec!["https://mirrors.ustc.edu.cn/ubuntu".into()],
             flathub_mirrors: vec!["https://dl.flathub.org/repo".into()],
             apt_packages: vec![],
+            online_apt_packages: vec![],
             vendor_apt_repos: vec![],
             flatpak_ids: vec!["org.mozilla.firefox".into()],
             needs_ffmpeg_full: true,

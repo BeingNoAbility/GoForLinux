@@ -29,6 +29,7 @@ export function EraseConfirmModal({
 }) {
   const t = useAppStore((s) => s.t);
   const titleId = useId();
+  const descId = useId();
   const [phrase, setPhrase] = useState("");
 
   useEffect(() => {
@@ -38,7 +39,13 @@ export function EraseConfirmModal({
   const ready = !requireWipePhrase || phrase.trim().toUpperCase() === "WIPE";
 
   return (
-    <Modal open={open} onClose={onClose} labelledBy={titleId} srTitle={t.modals.eraseTitle}>
+    <Modal
+      open={open}
+      onClose={onClose}
+      labelledBy={titleId}
+      describedBy={descId}
+      srTitle={t.modals.eraseTitle}
+    >
       <div className="rounded-2xl bg-surface-2 border border-danger-border shadow-elevated p-5 space-y-4">
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-2 text-danger-fg">
@@ -57,7 +64,9 @@ export function EraseConfirmModal({
           </button>
         </div>
 
-        <p className="text-xs text-fg-secondary leading-relaxed">{t.modals.eraseWarning}</p>
+        <p id={descId} className="text-xs text-fg-secondary leading-relaxed">
+          {t.modals.eraseWarning}
+        </p>
 
         {disk && (
           <div className="p-3 rounded-lg bg-danger-soft border border-danger-border text-xs font-mono text-fg-primary">
@@ -127,13 +136,26 @@ export function ToolsModal({ open, onClose }: { open: boolean; onClose: () => vo
   const selectedRestoreDisk = usbDisks.find((d) => d.disk_id === diskId) ?? null;
 
   return (
-    <Modal open={open} onClose={onClose} labelledBy={titleId} srTitle={t.modals.toolsTitle} maxWidthClass="max-w-lg">
+    <Modal
+      open={open}
+      onClose={onClose}
+      lockClose={restoringUsb}
+      labelledBy={titleId}
+      srTitle={t.modals.toolsTitle}
+      maxWidthClass="max-w-lg"
+    >
       <div className="rounded-2xl bg-surface-2 border border-border-subtle shadow-elevated p-5 space-y-4">
         <div className="flex items-center justify-between gap-2">
           <h2 id={titleId} className="font-semibold text-base">
             {t.modals.toolsTitle}
           </h2>
-          <button type="button" aria-label={t.modals.close} onClick={onClose} className="p-1 rounded-lg hover:bg-surface-hover cursor-pointer">
+          <button
+            type="button"
+            disabled={restoringUsb}
+            aria-label={t.modals.close}
+            onClick={onClose}
+            className="p-1 rounded-lg hover:bg-surface-hover cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+          >
             <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>

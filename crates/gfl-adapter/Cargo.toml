@@ -9,11 +9,11 @@ rust-version.workspace = true
 [dependencies]
 gfl-schema.workspace = true
 serde_json.workspace = true
-serde_yaml.workspace = true
 qrcode.workspace = true
 sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 gfl-catalog.workspace = true

@@ -1,0 +1,109 @@
+import { useState } from "react";
+import { Check, Copy, Download, ExternalLink } from "lucide-react";
+import {
+  DESKTOP_DOWNLOAD_OS_ORDER,
+  getReleaseDownloadProfile,
+} from "../lib/hostPlatform";
+import { encodeRecipeDeepLink, encodeRecipeShareHash } from "../lib/recipe";
+import { useAppStore } from "../store/appStore";
+import { Button } from "./ui/Button";
+
+export function WebRecipeHandoff() {
+  const t = useAppStore((s) => s.t);
+  const distroId = useAppStore((s) => s.distroId);
+  const includeLiveEntry = useAppStore((s) => s.includeLiveEntry);
+  const localization = useAppStore((s) => s.localization);
+  const experience = useAppStore((s) => s.experience);
+  const software = useAppStore((s) => s.software);
+  const webDownloadOs = useAppStore((s) => s.webDownloadOs);
+  const setWebDownloadOs = useAppStore((s) => s.setWebDownloadOs);
+
+  const [copied, setCopied] = useState(false);
+
+  const recipe = {
+    schema_version: 1,
+    distro_id: distroId,
+    include_live_entry: includeLiveEntry,
+    region_profile: localization.region_profile,
+    experience,
+    software,
+  };
+  const shareHash = encodeRecipeShareHash(recipe);
+  const shareUrl =
+    typeof window !== "undefined" && /^https?:/i.test(window.location.protocol)
+      ? `${window.location.origin}${window.location.pathname}${shareHash}`
+      : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
+  const deepLink = encodeRecipeDeepLink(recipe);
+  const dlProfile = getReleaseDownloadProfile(webDownloadOs);
+
+  return (
+    <div className="space-y-5">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">{t.flash.webTitle}</h1>
+        <p className="text-sm text-fg-secondary mt-1">{t.flash.webMobileTip}</p>
+      </div>
+
+      <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
+        <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary">
+          {shareUrl}
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="primary"
+            size="lg"
+            className="min-h-[44px]"
+            leftIcon={
+              copied ? (
+                <Check className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Copy className="w-4 h-4" aria-hidden="true" />
+              )
+            }
+            onClick={() => {
+              void navigator.clipboard?.writeText(shareUrl);
+              setCopied(true);
+              window.setTimeout(() => setCopied(false), 1800);
+            }}
+          >
+            {copied ? t.flash.webCopied : t.flash.webCopyLink}
+          </Button>
+          <a
+            href={deepLink}
+            className="hidden md:inline-flex items-center gap-2 h-10 px-4 rounded-xl bg-surface-2 hover:bg-surface-hover border border-border-control text-sm font-medium text-fg-primary"
+          >
+            <ExternalLink className="w-4 h-4" aria-hidden="true" />
+            {t.flash.webOpenDesktop}
+          </a>
+        </div>
+      </section>
+
+      {/* Desktop-only installer downloads (hidden on 375px mobile per WCAG & Playwright contract) */}
+      <section className="hidden md:block rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">{t.flash.webDownloadDesktop}</h2>
+          <div className="inline-flex gap-1">
+            {DESKTOP_DOWNLOAD_OS_ORDER.map((os) => (
+              <Button
+                key={os}
+                variant={webDownloadOs === os ? "primary" : "secondary"}
+                size="sm"
+                onClick={() => setWebDownloadOs(os)}
+              >
+                {getReleaseDownloadProfile(os).osLabel}
+              </Button>
+            ))}
+          </div>
+        </div>
+        <a
+          href={dlProfile.primaryUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="inline-flex items-center gap-2 h-10 px-4 rounded-xl bg-accent-solid hover:bg-accent-hover text-accent-on text-sm font-semibold"
+        >
+          <Download className="w-4 h-4" aria-hidden="true" />
+          {dlProfile.primaryAsset}
+        </a>
+      </section>
+    </div>
+  );
+}

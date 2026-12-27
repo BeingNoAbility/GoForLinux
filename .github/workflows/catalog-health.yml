@@ -39,7 +39,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -51,16 +50,37 @@ jobs:
         run: cargo test --locked -p gfl-schema -p gfl-mirror -p gfl-catalog -p gfl-download -p gfl-engine -p gfl-cli
 
       - name: Verify signed catalog & probe live mirror/checksum/package URLs
-        id: live_probe
-        continue-on-error: true
         run: >-
           cargo run --locked -p gfl-cli -- verify-catalog
           --catalog catalog/catalog.v1.json
           --sig catalog/catalog.v1.json.minisig
           --live
 
-      - name: Create or update deduplicated `catalog-health` Issue on scheduled failure
-        if: ${{ steps.live_probe.outcome == 'failure' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+      - name: Validate static Web Flathub top-500 index integrity
+        run: |
+          node -e '
+            const fs = require("fs");
+            const idx = JSON.parse(fs.readFileSync("catalog/flathub-top.json", "utf8"));
+            if (!Array.isArray(idx.apps) || idx.apps.length < 200) {
+              throw new Error("flathub-top.json must contain at least 200 apps");
+            }
+            const withIcons = idx.apps.filter((a) => typeof a.icon_url === "string" && a.icon_url.startsWith("https://")).length;
+            if (withIcons < 150) {
+              throw new Error("flathub-top.json has too few HTTPS icons: " + withIcons);
+            }
+            console.log(`flathub-top.json OK: ${idx.apps.length} apps (${withIcons} with HTTPS icons)`);
+          '
+
+  report-catalog-issue:
+    name: Create or Update Deduplicated Catalog Health Issue
+    needs: [verify-catalog]
+    if: ${{ failure() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: File or comment on `catalog-health` GitHub Issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
@@ -77,22 +97,3 @@ jobs:
               --label "catalog-health" \
               --body "$BODY"
           fi
-
-      - name: Enforce live catalog probe outcome
-        if: ${{ steps.live_probe.outcome == 'failure' }}
-        run: exit 1
-
-      - name: Validate static Web Flathub top-500 index integrity
-        run: |
-          node -e '
-            const fs = require("fs");
-            const idx = JSON.parse(fs.readFileSync("catalog/flathub-top.json", "utf8"));
-            if (!Array.isArray(idx.apps) || idx.apps.length < 200) {
-              throw new Error("flathub-top.json must contain at least 200 apps");
-            }
-            const withIcons = idx.apps.filter((a) => typeof a.icon_url === "string" && a.icon_url.startsWith("https://")).length;
-            if (withIcons < 150) {
-              throw new Error("flathub-top.json has too few HTTPS icons: " + withIcons);
-            }
-            console.log(`flathub-top.json OK: ${idx.apps.length} apps (${withIcons} with HTTPS icons)`);
-          '

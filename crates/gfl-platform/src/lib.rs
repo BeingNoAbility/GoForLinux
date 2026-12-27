@@ -1,8 +1,7 @@
 //! # gfl-platform
 //!
 //! Cross-platform physical USB / Thunderbolt disk enumeration, raw verified sector access,
-//! safe non-destructive 4K random write `Linux To Go` qualification, and host
-//! locale/keyboard/timezone/hardware pre-flight detection across Windows, Linux, and macOS.
+//! and host locale/keyboard/timezone/hardware pre-flight detection across Windows, Linux, and macOS.
 //!
 //! Architectural invariant: `gfl-platform` sits strictly below `gfl-usb` and `gfl-engine` — it
 //! owns OS device discovery, Fail-Closed boot-disk protection, exclusive raw handle acquisition,
@@ -40,8 +39,43 @@ use gfl_schema::{RegionProfile, WifiConfig};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-mod benchmark;
-pub use benchmark::*;
+/// Shared heuristic recognizing common external NVMe / SATA portable SSDs and USB-to-NVMe
+/// bridge controllers whose reported model string may omit literal `"SSD"` or `"NVME"`.
+pub(crate) fn model_hints_external_ssd(model: &str) -> bool {
+    let up = model.to_ascii_uppercase();
+    [
+        "SSD",
+        "NVME",
+        "PSSD",
+        "RTL9210",
+        "ASM2362",
+        "ASM2364",
+        "ASM2464",
+        "JMS583",
+        "VL716",
+        "SN850",
+        "SN770",
+        "SN580",
+        "990 PRO",
+        "980 PRO",
+        "970 EVO",
+        "T7 SHIELD",
+        "T7 TOUCH",
+        "SAMSUNG T7",
+        "SAMSUNG T9",
+        "EXTREME PRO",
+        "SANDISK EXTREME",
+        "CRUCIAL X9",
+        "CRUCIAL X10",
+        "CRUCIAL X8",
+        "SOLIDIGM",
+        "SK HYNIX",
+        "KC3000",
+        "FURY RENEGADE",
+    ]
+    .iter()
+    .any(|kw| up.contains(kw))
+}
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -132,15 +166,6 @@ pub struct RestoredUsb {
     pub filesystem: String,
     pub volume_label: String,
     pub size_bytes: u64,
-}
-
-/// Mounted Ventoy data volume discovered on the host (read-only inspection).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MountedVentoyVolume {
-    pub root_path: PathBuf,
-    pub volume_label: String,
-    pub free_bytes: u64,
-    pub total_bytes: u64,
 }
 
 /// Detailed result of reading the currently connected Wi-Fi profile from the host OS.
@@ -609,11 +634,6 @@ pub trait DiskService: Send + Sync {
     /// List physical external USB / Thunderbolt disks that pass safety checks.
     fn list_usb_disks(&self, include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>, PlatformError>;
 
-    /// List mounted non-system Ventoy volumes discovered on the host (unprivileged).
-    fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
-        Vec::new()
-    }
-
     /// Unmount/lock all mounted volumes on `disk_id`, verify safety and TOCTOU identity
     /// (`expected_size` / `expected_serial`), and open the whole physical drive for direct
     /// sector-aligned raw writing.
@@ -641,19 +661,6 @@ pub trait DiskService: Send + Sync {
         let _ = expected_label;
         PathBuf::from(disk_id)
     }
-
-    /// 100% non-destructive `Linux To Go` qualification:
-    /// - If a writable partition is mounted on `disk_id`, runs a 900 ms 4 KiB direct-I/O random
-    ///   write benchmark inside an isolated temporary file on that filesystem and deletes it.
-    /// - Otherwise returns a read-only hardware bus/SSD qualification report without ever
-    ///   modifying raw disk sectors.
-    fn benchmark_usb_for_togo(
-        &self,
-        disk_id: &str,
-        allow_fixed_usb: bool,
-        expected_size: Option<u64>,
-        expected_serial: Option<&str>,
-    ) -> Result<UsbSpeedBenchmarkReport, PlatformError>;
 }
 
 pub trait HostInfoService: Send + Sync {
@@ -665,7 +672,10 @@ pub trait HostInfoService: Send + Sync {
             None => Ok(WifiImportOutcome::NoActiveWifi),
         }
     }
-    fn run_preflight_scan(&self) -> HostPreflightReport;
+    fn run_preflight_scan(&self) -> HostPreflightReport {
+        self.run_preflight_scan_with_vault(0)
+    }
+    fn run_preflight_scan_with_vault(&self, vault_bytes: u64) -> HostPreflightReport;
 }
 
 pub fn native_disk_service() -> Box<dyn DiskService> {
@@ -731,8 +741,6 @@ pub fn ensure_url_protocol_registered(exe_path: &Path) -> Result<(), PlatformErr
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn disk(num: u32, bus: StorageBus, removable: bool, system: bool, gib: u64) -> PhysicalDisk {
@@ -802,125 +810,12 @@ mod tests {
     }
 
     #[test]
-    fn temp_file_4k_benchmark_is_non_destructive_and_cleans_up_temp_file() {
-        let tmp = tempfile::tempdir().unwrap();
-        let existing = tmp.path().join("precious_photos.txt");
-        std::fs::write(&existing, b"DO_NOT_TOUCH_USER_DATA").unwrap();
-
-        let fast_ssd = disk(3, StorageBus::Usb, false, false, 64);
-        let rep =
-            benchmark_4k_in_mounted_dir(tmp.path(), &fast_ssd, Duration::from_millis(60)).unwrap();
-        assert!(
-            matches!(
-                rep.method,
-                BenchmarkMethod::TempFileDirectIo | BenchmarkMethod::TempFileBuffered
-            ),
-            "unexpected benchmark method: {:?}",
-            rep.method
-        );
-        assert!(rep.samples_written >= 8);
-        assert!(rep.passes_capacity_gate);
-        assert_eq!(std::fs::read(&existing).unwrap(), b"DO_NOT_TOUCH_USER_DATA");
-        // Verify temp file was deleted cleanly
-        let remaining: Vec<_> = std::fs::read_dir(tmp.path())
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(remaining, vec!["precious_photos.txt"]);
-    }
-
-    #[test]
-    fn probe_engine_does_not_call_per_write_flush_on_direct_io_and_batches_buffered() {
-        let mut buf = std::io::Cursor::new(vec![0u8; 2 * 1024 * 1024]);
-        let mut sync_calls = 0u32;
-        let rep = run_4k_random_write_probe(
-            &mut buf,
-            &Probe4KSpec {
-                window_start: 0,
-                window_bytes: 2 * 1024 * 1024,
-                reported_disk_bytes: 64 * 1024 * 1024 * 1024,
-                duration_budget: Duration::from_millis(25),
-                disk_id: "/dev/sdb",
-                is_usb_ssd_candidate: true,
-                method: BenchmarkMethod::TempFileDirectIo,
-            },
-            |_| {
-                sync_calls += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            sync_calls, 1,
-            "direct I/O must issue only ONE final media flush"
-        );
-        assert!(rep.samples_written > 100);
-        assert!(rep.qualified_for_linux_to_go);
-
-        // Buffered fallback flushes once per 32 writes + warmup + final flush (far fewer than 1:1).
-        let mut buf2 = std::io::Cursor::new(vec![0u8; 2 * 1024 * 1024]);
-        let mut buffered_syncs = 0u32;
-        let rep2 = run_4k_random_write_probe(
-            &mut buf2,
-            &Probe4KSpec {
-                window_start: 0,
-                window_bytes: 2 * 1024 * 1024,
-                reported_disk_bytes: 64 * 1024 * 1024 * 1024,
-                duration_budget: Duration::from_millis(15),
-                disk_id: "/dev/sdb",
-                is_usb_ssd_candidate: true,
-                method: BenchmarkMethod::TempFileBuffered,
-            },
-            |_| {
-                buffered_syncs += 1;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert!(buffered_syncs >= 2);
-        assert!(
-            buffered_syncs <= (rep2.samples_written / BUFFERED_SYNC_BATCH_WRITES) + 3,
-            "buffered syncs ({buffered_syncs}) should be ~1/32 of samples ({})",
-            rep2.samples_written
-        );
-    }
-
-    #[test]
     fn model_hints_recognize_common_usb_nvme_enclosures() {
         assert!(model_hints_external_ssd("Realtek RTL9210B-CG"));
         assert!(model_hints_external_ssd("Samsung PSSD T7 Shield"));
         assert!(model_hints_external_ssd("WD_BLACK SN850X 2TB"));
         assert!(model_hints_external_ssd("ASMT ASM2464PD"));
         assert!(!model_hints_external_ssd("SanDisk Cruzer Blade"));
-    }
-
-    #[test]
-    fn hardware_bus_probe_qualifies_external_ssd_and_blocks_small_or_thumb_drive() {
-        let thumb = disk(4, StorageBus::Usb, true, false, 64);
-        let rep_thumb = hardware_bus_togo_report(&thumb);
-        assert_eq!(rep_thumb.method, BenchmarkMethod::HardwareBusProbe);
-        assert!(rep_thumb.passes_capacity_gate);
-        assert!(!rep_thumb.qualified_for_linux_to_go);
-
-        let small_ssd = disk(5, StorageBus::Thunderbolt, false, false, 16);
-        let rep_small = hardware_bus_togo_report(&small_ssd);
-        assert!(!rep_small.passes_capacity_gate);
-        assert!(!rep_small.qualified_for_linux_to_go);
-
-        let tb_ssd = disk(6, StorageBus::Thunderbolt, false, false, 512);
-        let rep_tb = hardware_bus_togo_report(&tb_ssd);
-        assert!(rep_tb.passes_capacity_gate);
-        assert!(rep_tb.passes_speed_gate);
-        assert!(rep_tb.qualified_for_linux_to_go);
-
-        // Fixed external USB HDD with unknown seek-penalty (`is_ssd_like: None`) must NOT be
-        // misclassified as an SSD or allowed to bypass the 4K speed gate.
-        let mut usb_hdd = disk(7, StorageBus::Usb, false, false, 500);
-        usb_hdd.is_ssd_like = None;
-        let rep_hdd = hardware_bus_togo_report(&usb_hdd);
-        assert!(!rep_hdd.is_usb_ssd_candidate);
-        assert!(!rep_hdd.qualified_for_linux_to_go);
     }
 
     #[test]

@@ -12,6 +12,7 @@ import {
   RESERVED_USERNAMES,
   isHostOnlyProxyUrl,
   isValidHostname,
+  isValidNoProxy,
   isValidProxyUrl,
   isValidSshPublicKey,
   isValidTimezone,
@@ -37,6 +38,7 @@ interface CrossStackVectors {
     ssh_keys: { input: string; valid: boolean }[];
     proxy_urls: { input: string; valid: boolean }[];
     host_only_proxy_urls: { input: string; host_only: boolean }[];
+    no_proxy_values: { input: string; valid: boolean }[];
   };
   software_resolution_vectors: {
     distro_id: string;
@@ -44,6 +46,7 @@ interface CrossStackVectors {
     curated_ids: string[];
     flatpak_ids: string[];
     expected_apt_pkgs: string[];
+    expected_online_apt_pkgs?: string[];
     expected_vendor_apt_ids: string[];
     expected_online_guided_ids: string[];
     expected_gaming_ready: boolean;
@@ -94,6 +97,9 @@ describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)
         v.host_only,
       );
     }
+    for (const v of vectors.validation_vectors.no_proxy_values) {
+      expect(isValidNoProxy(v.input), `no_proxy=${v.input}`).toBe(v.valid);
+    }
   });
 
   it("matches every Rust 3-tier software resolution vector", () => {
@@ -111,6 +117,7 @@ describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)
         true,
       );
       expect(resolved.aptPkgs).toEqual(vec.expected_apt_pkgs);
+      expect(resolved.onlineAptPkgs).toEqual(vec.expected_online_apt_pkgs ?? []);
       expect(resolved.vendorAptIds).toEqual(vec.expected_vendor_apt_ids);
       expect(resolved.onlineGuidedIds).toEqual(vec.expected_online_guided_ids);
       expect(resolved.gamingReady).toBe(vec.expected_gaming_ready);

@@ -1,6 +1,6 @@
 [package]
 name = "gfl-cli"
-description = "Headless CLI for GoForLinux: mirror speedtest, Flathub search, payload generation, UEFI image building, Linux To Go SSD streaming, and VM/Ventoy export."
+description = "Headless CLI for GoForLinux: mirror speedtest, Flathub search, payload generation, GPT 3-Partition UEFI USB flashing, Tier-2 Raw ISO pass-through, and VM seed export."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -31,4 +31,5 @@ tempfile.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 minisign = { workspace = true, optional = true }

@@ -23,8 +23,9 @@ GPT Disk (512B logical sector verified, fake-capacity probed)
 │           ├── 00-plan-meta.json           0644 非敏感装机元数据
 │           ├── 01-secrets.age              0600 GFLSEC01 AEAD 加密凭据（省略明文 secrets/wifi）
 │           ├── 02-gfl-agent                0755 静态 musl 目标机代理
-│           ├── 03-gfl-firstboot.service    Stage 1 首启服务单元
-│           ├── 04-goforlinux-unlock        PAM 首次登录自毁解锁配置
+│           ├── 03-gfl-firstboot.service    Stage 1 首启离线服务单元（TimeoutStartSec=90）
+│           ├── 04-gfl-online-finish.service Stage 2 登录后联网收尾单元（After=network-online.target）
+│           ├── 05-goforlinux-unlock        PAM 首次登录自毁解锁配置
 │           └── ...                         setup-receipt.html、desktop-check 自启项等
 ├── P2  ISO 大小  LINUX_FILESYSTEM_DATA      100% 逐字节未修改官方 ubuntu-26.04.1-desktop-amd64.iso
 └── P3  剩余容量  BASIC_DATA (>= 64 MiB)     纯 Rust exFAT (NoFatChain=1), LABEL=GFL_VAULT
@@ -33,7 +34,7 @@ GPT Disk (512B logical sector verified, fake-capacity probed)
     └── flatpak-repo.sqfs                   无压缩数据块 GZIP SquashFS 4.0（验签 Flathub OSTree 静态增量）
 ```
 
-- **动态定位原样 ISO**：`EFI/ubuntu/grub.cfg` 不写死设备号，而是执行 `search --no-floppy --set=isoroot --file /.disk/info`，直接加载 `($isoroot)/casper/vmlinuz` 与 `($isoroot)/casper/initrd`，同时保留英文默认安全项（仅选盘确认）与 `Try Live Desktop` 体验项。
+- **动态定位原样 ISO**：`EFI/ubuntu/grub.cfg` 优先通过内建 `regexp` 提取引导设备 `$gfl_disk` 并检查同盘 `($gfl_disk,gpt2)/.disk/info`（防止多支 Ubuntu 启动盘同时插入时加载错盘），回退 `search --no-floppy --set=isoroot --file /.disk/info`，直接加载 `($isoroot)/casper/vmlinuz` 与 `($isoroot)/casper/initrd`，同时保留英文默认安全项（仅选盘确认）与 `Try Live Desktop` 体验项。
 - **全自动清盘单盘安全门禁**：`user-data` 默认保持 `interactive-sections: [storage]`；仅当用户主动选择高危清盘启动项（内核参数含 `gfl.mode=wipe`）时，`early-commands` 才调用 `gfl-agent storage-guard` 扫描 `/sys/block/*`（排除虚拟设备、安装介质、USB、只读/可移动盘、非 `MMC` 的外置 SD 卡及 LVM/RAID 成员盘），且支持 `--expected-serial` 硬件序列号锚定——只要合格内盘不严格等于 1 块或序列号不匹配，自动退回图形化手动选盘。
 
 ## 2. 零明文 `secrets.age` 与首次 GDM 登录自毁式 PAM 解锁
@@ -46,15 +47,15 @@ GPT Disk (512B logical sector verified, fake-capacity probed)
 - **首次登录解锁 (`gfl-agent pam-unlock`)**：
   - 仅响应 `PAM_SERVICE == "gdm-password"` 且 `PAM_USER == meta.username` 的合法桌面登录（忽略 `sudo`/`su`/`sshd`/`login`）；
   - 在 `read()` 之前即锁定固定内存缓冲（`mlock` + `Zeroizing`）并持有至 `unseal_secrets` 完成，读取 PAM 暴露的认证口令并解密 `/var/lib/gfl/staging/secrets.age`；
-  - 成功后以 `0600` 落盘 `/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection`、`0600 /etc/apt/apt.conf.d/95goforlinux-proxy`、按是否含凭据分层落盘代理环境（含凭据写入用户私有 `0600 ~/.config/environment.d/95-goforlinux-proxy.conf`，自动将 `socks5://` 升级为 `socks5h://`；无凭据写入 `0644 /etc/environment.d/95-goforlinux-proxy.conf`）及 Docker 代理配置，随后**立即覆写粉碎 `secrets.age`**、先以 3s 有界超时运行 `pam-auth-update --package --remove goforlinux-unlock` 再删除 `/usr/share/pam-configs/goforlinux-unlock`；
+  - 成功后以 `0600` 落盘 `/etc/NetworkManager/system-connections/goforlinux-wifi.nmconnection`，使用 `apt_auth.conf(5)` 分离落盘 APT 代理（无凭据 `0644 /etc/apt/apt.conf.d/95goforlinux-proxy` + 凭据 `0640 root:_apt /etc/apt/auth.conf.d/95goforlinux-proxy.conf`），按是否含凭据分层落盘代理环境（含凭据写入用户私有 `0600 ~/.config/environment.d/95-goforlinux-proxy.conf`，自动将 `socks5://` 升级为 `socks5h://`；无凭据写入 `0644 /etc/environment.d/95-goforlinux-proxy.conf`）及 Docker 代理配置，随后**立即覆写粉碎 `secrets.age`**、先以 3s 有界超时运行 `pam-auth-update --package --remove goforlinux-unlock` 且确认退出码为 0 后再删除 `/usr/share/pam-configs/goforlinux-unlock`；
   - 无论解密成功或失败均**恒返回退出码 `0`**，永不锁死用户登录；支持终端 `sudo gfl-agent unlock-secrets`（关闭回显 `TermiosEchoGuard`）手动重试，自动登录场景下桌面首次会话自动提醒解锁。
 
-## 3. 两阶段首次启动架构（Stage 1 离线 + Stage 2 联网）
+## 3. 严格两阶段首次启动架构（Stage 1 100% 离线 + Stage 2 登录后联网）
 
-- **Stage 1（`gfl-firstboot.service`：`Before=display-manager.service systemd-timesyncd.service`，`TimeoutStartSec=300`）**：
-  - 消费 `.sqfs` 前再次执行 `plan-meta.json` `vault_sha256` 校验，并通过只读回环挂载（`SquashfsLoopMount` RAII 守卫）直接消费 `/var/lib/gfl/staging/apt-local.sqfs` 与 `flatpak-repo.sqfs`（仅在安装成功后清理对应 `.sqfs`，避免中途失败丢失重试素材），零外网完成 Tier-0 包（`flatpak`、`gnome-software`、`gnome-software-plugin-flatpak`、`ibus-libpinyin`，写入 `/etc/apt/preferences.d/90-gfl-no-snap-plugin` `-1` 强排 `gnome-software-plugin-snap`）、厂商 GPG 验签包（严格校验单主密钥指纹防多密钥投毒）、硬件时钟对齐（双系统 `LOCAL` RTC）、SSH 密钥加固（`10-goforlinux-keyonly.conf`）、合并 `DisabledPlugins=uefi_capsule` 至 `0640 /etc/fwupd/fwupd.conf`（原生 `fwupd` 配置路径）与 **6 重零 Snap 体验护栏**。
-- **Stage 2（用户登录桌面后 `goforlinux-desktop-check.desktop`）**：
-  - 自动迁移桌面快捷方式至本地化 `xdg-user-dir DESKTOP`（如 `~/桌面`）、校验 `secrets.age` 是否尚待解锁、按 `meta.family` 给出 Canonical 预签名 NVIDIA / MOK 诚实指引，并展示离线装机成绩单（`/usr/share/goforlinux/setup-receipt.html`）与 `ONLINE_GUIDED` 商业应用官方入口。
+- **Stage 1（`gfl-firstboot.service`：`Before=display-manager.service systemd-timesyncd.service`，`TimeoutStartSec=90`）**：
+  - **严格零外网阻塞**：仅消费本地已验签的 `GFL_VAULT` `.sqfs` 仓库（再次强验 `plan-meta.json` `vault_sha256` 后只读回环挂载），零外网完成 Tier-0 包（`flatpak`、`gnome-software`、`gnome-software-plugin-flatpak`、`ibus-libpinyin`/`mozc`/`hangul`，写入 `90-gfl-no-snap-plugin` `-1` 强排、预置 Chrome/VS Code 跳过重复写源防止 APT 源冲突）、厂商 GPG 验签包（先在私有临时目录 `gpg --dearmor` 并校验证书主密钥非吊销/未过期且指纹精确匹配后再原子落盘）、硬件时钟对齐（双系统 `LOCAL` RTC）、SSH 密钥加固（`10-goforlinux-keyonly.conf`）、合并 `DisabledPlugins=uefi_capsule` 至 `0640 /etc/fwupd/fwupd.conf`、**全桌面通用 Mutter 分数缩放 dconf（`25-goforlinux-mutter`）** 与 **6 重零 Snap 体验护栏**；若有在线项待补齐则自动启用 Stage 2 单元并立即放行 GDM 登录（永不卡黑屏）。
+- **Stage 2（`gfl-online-finish.service`：`After=network-online.target display-manager.service` + 桌面 `goforlinux-desktop-check.desktop`）**：
+  - 在用户登录解锁 Wi-Fi/代理并连网后，后台补全残留联网项（含 `online_apt_packages` 如启用 `i386` 多架构安装 `steam-installer`、非离线 Flatpak 应用、显卡驱动与开发工具链），自动加载持久化代理凭据；桌面会话自动迁移快捷方式至本地化 `xdg-user-dir DESKTOP`、提示未解锁的 `secrets.age`、展示带可点击 `https://` 入口的离线装机成绩单（`/usr/share/goforlinux/setup-receipt.html`）。
 
 ## 4. Ubuntu 26.04 LTS Clean Flatpak 6 重零 Snap 体验护栏
 

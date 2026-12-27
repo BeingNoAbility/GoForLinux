@@ -10,10 +10,11 @@ use gfl_engine::speedtest::{DistroSpeedtestBundle, run_distro_speedtest_bundle_w
 use gfl_mirror::ProbeConfig;
 use gfl_schema::{
     GflRecipe, ProxyConfig, RegionProfile, RemoteCatalog, UserIntent, ValidationError,
-    hash_password_sha512,
+    hash_password_yescrypt,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
+use zeroize::Zeroize;
 
 use crate::commands::client_for_proxy;
 use crate::state::AppState;
@@ -269,7 +270,7 @@ pub async fn check_app_update(
         .header(reqwest::header::USER_AGENT, format!("GoForLinux/{current}"))
         .timeout(std::time::Duration::from_secs(4));
 
-    let resp = match req.send().await {
+    let mut resp = match req.send().await {
         Ok(r) if r.status().is_success() => r,
         Ok(r) => {
             tracing::debug!(status = %r.status(), "Silent app update check got non-200 status");
@@ -281,7 +282,23 @@ pub async fn check_app_update(
         }
     };
 
-    let releases = match resp.json::<Vec<GithubReleaseSummary>>().await {
+    const MAX_RELEASES_API_BYTES: usize = 256 * 1024;
+    if resp
+        .content_length()
+        .is_some_and(|n| n > MAX_RELEASES_API_BYTES as u64)
+    {
+        tracing::debug!("Silent app update check skipped: response exceeds 256 KiB cap");
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if body.len().saturating_add(chunk.len()) > MAX_RELEASES_API_BYTES {
+            tracing::debug!("Silent app update check aborted: body exceeded 256 KiB cap");
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let releases = match serde_json::from_slice::<Vec<GithubReleaseSummary>>(&body) {
         Ok(list) => list,
         Err(e) => {
             tracing::debug!(error = %e, "Silent app update check failed to parse releases JSON");
@@ -477,8 +494,10 @@ pub async fn flathub_search(
 }
 
 #[tauri::command]
-pub fn hash_password(plain: String) -> Result<String, String> {
-    hash_password_sha512(&plain).map_err(|e| e.to_string())
+pub fn hash_password(mut plain: String) -> Result<String, String> {
+    let res = hash_password_yescrypt(&plain).map_err(|e| e.to_string());
+    plain.zeroize();
+    res
 }
 
 #[tauri::command]
@@ -557,7 +576,7 @@ mod tests {
             identity: IdentityConfig {
                 display_name: "Alex".into(),
                 username: "alex".into(),
-                password_sha512: hash_password_sha512("secret123").unwrap(),
+                password_sha512: hash_password_yescrypt("secret123").unwrap(),
                 hostname: "alex-pc".into(),
                 auto_login: false,
                 ssh_authorized_keys: Vec::new(),

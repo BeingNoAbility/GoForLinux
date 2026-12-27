@@ -32,17 +32,17 @@ GoForLinux 是一款跨平台 Linux 启动盘制作工作台，提供 Windows、
 | **命令行工具 (`gfl`)** | `gfl.exe` / `gfl-macos-arm64` / `gfl-linux-x86_64` | 单文件无头 CLI，适合批量装机、运维与 CI 脚本 |
 
 首次运行提示：
-- **Windows**：如弹出 Windows Defender SmartScreen，点击 **更多信息 -> 仍要运行**。主界面始终以普通权限（`asInvoker`）运行，仅在写入物理磁盘或切换快速启动/UEFI 引导项时通过 UAC 唤起独立极简 5 原语 `gfl-helper.exe`。
+- **Windows**：如弹出 Windows Defender SmartScreen，点击 **更多信息 -> 仍要运行**。主界面始终以普通权限（`asInvoker`）运行，仅在写入物理磁盘或切换快速启动/UEFI 引导项时通过 UAC 唤起独立极简 7 原语 `gfl-helper.exe`。
 - **macOS**：将 `GoForLinux` 拖入“应用程序”；社区自签名构建首次运行可在终端执行一次 `xattr -cr /Applications/GoForLinux.app`。
 - **完整性校验**：每个版本均附带 `SHA256SUMS.txt` 与 GitHub SLSA 构建证明（`gh attestation verify <文件名> --repo BeingNoAbility/GoForLinux`）。
 
 ## 核心安全与工程保障
 
-- **零明文 `secrets.age` + 首次登录自毁 PAM 解锁**：Wi-Fi 密码与目标代理凭据使用用户开机口令经 `GFLSEC01`（Argon2id 64 MiB + ChaCha20-Poly1305）加密封装（无口令时 fail-closed 拒绝明文回退，U 盘零明文）。首次 GDM 桌面登录时，`gfl-agent pam-unlock` 在 `mlock` 锁定内存中解密、写入 `0600` NetworkManager 与用户私有代理配置（自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露），随后即刻覆写粉碎 `secrets.age` 并移除 PAM 钩子。
-- **端到端密码学供应链**：内置 `Ed25519` Minisign 双公钥轮换环与 `expires_at` 防冻结校验；固定 Ubuntu Archive / Microsoft / Google / Flathub OpenPGP 主密钥指纹；`GFL_VAULT` SquashFS 挂载前强验 SHA-256。
-- **诚实四级软件离线徽章**：每款应用均标明离线可用级别（`APT` / `签名源` / `Flatpak`）或官方联网引导（`在线引导链接`），绝不跳过签名静默降级。
-- **假容量 U 盘探针与占锁诊断**：刷盘前自动探测假容量回绕盘，写后执行 4K 对齐绕页缓存回读校验；Windows 遇到占用拒绝访问时自动通过 Restart Manager 指出占锁进程。
-- **零凭据离线小抄二维码与 U 盘一键复原**：刷盘完成后自动生成含主板启动热键（华硕、联想、ThinkPad、戴尔、惠普、宏碁、微星、技嘉）的离线二维码；在「磁盘与缓存工具」中提供带盘符二次确认的 U 盘一键容量复原（`FAT32`/`exFAT`）。
+- **零明文 `secrets.age` + 首次登录自毁 PAM 解锁**：登录密码原生生成 Ubuntu 26.04 `yescrypt`（`$y$j9T$...`），Wi-Fi 密码与目标代理凭据使用用户开机口令经 `GFLSEC01`（Argon2id 64 MiB + ChaCha20-Poly1305）加密封装（无口令时 fail-closed 拒绝明文回退，U 盘零明文）。首次 GDM 桌面登录时，`gfl-agent pam-unlock` 在 `mlock` 锁定内存中解密、写入 `0600` NetworkManager、`apt_auth.conf(5)` 分离式 APT 代理（`0644` + `0640 root:_apt`）与用户私有代理配置（自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露），随后即刻覆写粉碎 `secrets.age` 并移除 PAM 钩子。
+- **端到端密码学供应链**：内置 `Ed25519` Minisign 双公钥轮换环与 `expires_at` 防冻结校验；固定 Ubuntu Archive（覆盖 `-security`/`-updates`/主源） / Microsoft / Google / Flathub OpenPGP 主密钥指纹（强验 RFC 4880/9580 `0x19` 签名子密钥交叉绑定）；`GFL_VAULT` SquashFS 挂载前强验 SHA-256。
+- **诚实软件可用性徽章**：每款应用均标明离线可用级别（`APT` / `签名源` / `Flatpak`）、首启后联网安装（Steam 32 位 `i386`）或官方联网引导（`联网后引导安装`），绝不跳过签名静默降级。
+- **假容量 U 盘探针与占锁诊断**：刷盘前自动探测十进制与 2 的幂 GiB 假容量回绕盘，写后执行 4K 对齐绕页缓存回读校验；Windows 遇到占用拒绝访问时自动通过 Restart Manager 指出占锁进程。
+- **零凭据离线小抄二维码与 U 盘一键复原**：刷盘完成后自动生成含主板启动热键（华硕、联想、戴尔、惠普、宏碁、微星）的离线二维码；在「磁盘与缓存工具」中提供带盘符二次确认的 U 盘一键容量复原（`FAT32`/`exFAT`）。
 
 ## 命令行 (`gfl`) 常用示例
 
@@ -68,7 +68,7 @@ gfl restore-usb --disk /dev/sdb --label USB_DRIVE --yes
 
 ## 从源码构建与本地验证
 
-环境要求：Rust stable 工具链（含 `x86_64-unknown-linux-musl` 目标）与 Node.js 22+（Linux 构建桌面端另需 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`）。
+环境要求：Rust stable 工具链（含 `x86_64-unknown-linux-musl` 目标）与 Node.js 24+（Linux 构建桌面端另需 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`）。
 
 ```bash
 # 1. 先编译静态 musl 目标机代理 gfl-agent（供 gfl-adapter 嵌入）

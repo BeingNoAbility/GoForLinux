@@ -38,14 +38,27 @@ fn select_probe_offsets(device_bytes: u64, block_size: u64) -> Vec<u64> {
     if max_off <= step * 4 {
         return Vec::new();
     }
-    let raw = [
+    let mut raw = vec![
         align_down(margin),
         align_down(device_bytes / 4),
         align_down(device_bytes / 2),
         align_down((device_bytes / 4).saturating_mul(3)),
         max_off,
     ];
-    let mut unique = Vec::new();
+    // Probe `margin + 2^k GiB` (`1 GiB ..= 1024 GiB`) so counterfeit drives with power-of-2
+    // physical NAND (e.g. 16 GiB masked as decimal 120 GB) alias directly onto `margin` and
+    // trigger deterministic address wrap-around detection!
+    let base_margin = align_down(margin);
+    for shift in 0..=10u32 {
+        let pow2_gib = 1u64 << (30 + shift);
+        let candidate = align_down(base_margin.saturating_add(pow2_gib));
+        if candidate >= max_off {
+            break;
+        }
+        raw.push(candidate);
+    }
+    raw.sort_unstable();
+    let mut unique = Vec::with_capacity(raw.len());
     for off in raw {
         if off + step <= device_bytes && !unique.contains(&off) {
             unique.push(off);
@@ -186,5 +199,20 @@ mod tests {
             err.contains("fake-capacity") && err.contains("wrap-around"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn power_of_two_gib_probe_offsets_catch_16gib_nand_masked_as_decimal_120gb() {
+        let reported_decimal_120gb = 120_000_000_000u64;
+        let real_nand_16gib = 16 * 1024 * 1024 * 1024u64;
+        let offsets = select_probe_offsets(reported_decimal_120gb, 4096);
+        let margin = 4 * 1024 * 1024u64;
+        assert!(offsets.contains(&margin));
+        assert!(
+            offsets.contains(&(margin + real_nand_16gib)),
+            "must probe margin + 16 GiB to catch modulo-16GiB wrap-around on decimal capacities"
+        );
+        // Verify exact alias mod 16 GiB between `margin` and `margin + 16 GiB`:
+        assert_eq!((margin + real_nand_16gib) % real_nand_16gib, margin);
     }
 }

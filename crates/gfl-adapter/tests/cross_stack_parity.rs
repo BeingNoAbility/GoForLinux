@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use gfl_catalog::bundled_catalog;
 use gfl_schema::{
     GflRecipe, IdentityConfig, LocalizationConfig, RegionProfile, SafetyMode, SoftwareSelection,
-    TargetConfig, UserIntent, is_host_only_proxy_url, is_valid_proxy_url, is_valid_ssh_public_key,
-    is_valid_timezone, validate_hostname, validate_username,
+    TargetConfig, UserIntent, is_host_only_proxy_url, is_valid_no_proxy, is_valid_proxy_url,
+    is_valid_ssh_public_key, is_valid_timezone, validate_hostname, validate_username,
 };
 use serde::Deserialize;
 
@@ -30,6 +30,7 @@ struct ValidationVectors {
     ssh_keys: Vec<BoolVector>,
     proxy_urls: Vec<BoolVector>,
     host_only_proxy_urls: Vec<HostOnlyProxyVector>,
+    no_proxy_values: Vec<BoolVector>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -39,6 +40,8 @@ struct SoftwareResolutionVector {
     curated_ids: Vec<String>,
     flatpak_ids: Vec<String>,
     expected_apt_pkgs: Vec<String>,
+    #[serde(default)]
+    expected_online_apt_pkgs: Vec<String>,
     expected_vendor_apt_ids: Vec<String>,
     expected_online_guided_ids: Vec<String>,
     expected_gaming_ready: bool,
@@ -152,6 +155,14 @@ fn cross_stack_golden_equivalence_contract() {
             v.input
         );
     }
+    for v in &vecs.validation_vectors.no_proxy_values {
+        assert_eq!(
+            is_valid_no_proxy(&v.input),
+            v.valid,
+            "no_proxy mismatch: {}",
+            v.input
+        );
+    }
 
     // 3. Three-tier software resolution parity on Ubuntu 26.04 LTS
     for sw_vec in &vecs.software_resolution_vectors {
@@ -193,6 +204,7 @@ fn cross_stack_golden_equivalence_contract() {
         let resolved = cat.resolve_software_for_distro(&intent, distro).unwrap();
 
         let apt_pkgs = resolved.apt_packages.clone();
+        let online_apt_pkgs = resolved.online_apt_packages.clone();
         let vendor_apt_ids: Vec<String> = resolved
             .vendor_apt_repos
             .iter()
@@ -205,6 +217,7 @@ fn cross_stack_golden_equivalence_contract() {
             .collect();
 
         assert_eq!(apt_pkgs, sw_vec.expected_apt_pkgs);
+        assert_eq!(online_apt_pkgs, sw_vec.expected_online_apt_pkgs);
         assert_eq!(vendor_apt_ids, sw_vec.expected_vendor_apt_ids);
         assert_eq!(online_guided_ids, sw_vec.expected_online_guided_ids);
         assert_eq!(resolved.gaming_ready, sw_vec.expected_gaming_ready);

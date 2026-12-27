@@ -27,11 +27,7 @@ use std::path::PathBuf;
 use crate::{DiskVolumeInfo, PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
 
 #[cfg(target_os = "linux")]
-use crate::{
-    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, MountedVentoyVolume, RawUsbDevice,
-    UsbSpeedBenchmarkReport, benchmark_4k_in_mounted_dir, check_disk_safety, disk_ids_match,
-    hardware_bus_togo_report, verify_disk_identity,
-};
+use crate::{DiskService, RawUsbDevice, check_disk_safety, disk_ids_match, verify_disk_identity};
 
 mod sysfs;
 pub use sysfs::*;
@@ -297,38 +293,6 @@ fn parse_major_minor_pair(s: &str) -> Option<(u32, u32)> {
 }
 
 #[cfg(target_os = "linux")]
-fn query_statvfs_bytes(path: &Path) -> (u64, u64) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return (0, 0);
-    };
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
-    if rc != 0 {
-        return (0, 0);
-    }
-    let frsize = if st.f_frsize > 0 {
-        st.f_frsize as u64
-    } else {
-        st.f_bsize as u64
-    };
-    let free = (st.f_bavail as u64).saturating_mul(frsize);
-    let total = (st.f_blocks as u64).saturating_mul(frsize);
-    (free, total)
-}
-
-#[cfg(target_os = "linux")]
-fn is_ventoy_directory(dir: &Path) -> bool {
-    let name_matches = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("ventoy"));
-    name_matches || dir.join("ventoy/ventoy.json").is_file()
-}
-
-#[cfg(target_os = "linux")]
 #[derive(Debug, Clone)]
 struct MountedChildPartition {
     part_kname: String,
@@ -431,55 +395,6 @@ impl DiskService for LinuxDiskService {
             swaps.as_deref(),
             include_fixed_usb,
         )
-    }
-
-    fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
-        let Ok((mountinfo, swaps)) = Self::read_live_mount_state() else {
-            return Vec::new();
-        };
-        let sys = Path::new("/sys");
-        let dev = Path::new("/dev");
-        let Ok(safe_disks) = scan_linux_usb_disks_at(sys, dev, &mountinfo, swaps.as_deref(), true)
-        else {
-            return Vec::new();
-        };
-        let safe_knames: BTreeSet<String> = safe_disks
-            .iter()
-            .filter_map(|d| d.disk_id.strip_prefix("/dev/").map(str::to_string))
-            .collect();
-
-        let mut seen_paths = BTreeSet::new();
-        let mut out = Vec::new();
-        for m in parse_mountinfo(&mountinfo) {
-            let mp = PathBuf::from(&m.mount_point);
-            if !mp.is_dir() || !is_ventoy_directory(&mp) {
-                continue;
-            }
-            let Some(part_kname) = resolve_major_minor_to_kname(sys, &m.major_minor)
-                .or_else(|| resolve_dev_source_to_kname(sys, dev, &m.mount_source))
-            else {
-                continue;
-            };
-            let owners = trace_block_node_to_whole_disks(sys, &part_kname);
-            if owners.is_empty() || !owners.iter().all(|d| safe_knames.contains(d)) {
-                continue;
-            }
-            if seen_paths.insert(mp.clone()) {
-                let (free_bytes, total_bytes) = query_statvfs_bytes(&mp);
-                let label = mp
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("Ventoy")
-                    .to_string();
-                out.push(MountedVentoyVolume {
-                    root_path: mp,
-                    volume_label: label,
-                    free_bytes,
-                    total_bytes,
-                });
-            }
-        }
-        out
     }
 
     fn post_restore_mount(&self, disk_id: &str, _expected_label: &str) -> PathBuf {
@@ -701,58 +616,6 @@ impl DiskService for LinuxDiskService {
             true,
             false,
         ))
-    }
-
-    fn benchmark_usb_for_togo(
-        &self,
-        disk_id: &str,
-        allow_fixed_usb: bool,
-        expected_size: Option<u64>,
-        expected_serial: Option<&str>,
-    ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
-        let sys = Path::new("/sys");
-        let dev = Path::new("/dev");
-        let (mountinfo, swaps) = Self::read_live_mount_state()?;
-        let safe_disks =
-            scan_linux_usb_disks_at(sys, dev, &mountinfo, swaps.as_deref(), allow_fixed_usb)?;
-        let found = safe_disks
-            .iter()
-            .find(|d| disk_ids_match(&d.disk_id, disk_id))
-            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
-
-        check_disk_safety(found, allow_fixed_usb)?;
-        verify_disk_identity(found, expected_size, expected_serial)?;
-
-        let kname = found
-            .disk_id
-            .strip_prefix("/dev/")
-            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
-
-        // Safe non-destructive path: prefer the mounted writable partition with the largest free
-        // space (skipping tiny EFI/recovery partitions) and benchmark inside a temporary file.
-        let mut mounted: Vec<(PathBuf, u64)> =
-            find_mounted_partitions_for_disk(sys, dev, &mountinfo, kname)
-                .into_iter()
-                .filter_map(|child| {
-                    let mp = PathBuf::from(&child.mount_point);
-                    if !mp.is_dir() {
-                        return None;
-                    }
-                    let (free, _) = query_statvfs_bytes(&mp);
-                    (free >= 8 * 1024 * 1024).then_some((mp, free))
-                })
-                .collect();
-        mounted.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
-        for (mp, _) in mounted {
-            if let Ok(rep) = benchmark_4k_in_mounted_dir(&mp, found, DEFAULT_TOGO_BENCHMARK_BUDGET)
-            {
-                return Ok(rep);
-            }
-        }
-
-        // No mounted writable partition: fall back to read-only hardware bus/SSD qualification
-        // (NEVER overwrite live raw disk sectors prior to wipe confirmation!).
-        Ok(hardware_bus_togo_report(found))
     }
 }
 

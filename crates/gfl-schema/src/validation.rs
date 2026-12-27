@@ -3,9 +3,10 @@
 use std::sync::LazyLock;
 
 use regex::Regex;
-use sha_crypt::{PasswordHasher, ShaCrypt};
+use sha_crypt::{PasswordHasher as _, ShaCrypt};
 use thiserror::Error;
 use url::{Host, Url};
+use yescrypt::Yescrypt;
 
 use crate::SCHEMA_VERSION;
 use crate::catalog::{is_safe_distro_id, is_valid_flatpak_id};
@@ -18,7 +19,11 @@ pub const MAX_NO_PROXY_LEN: usize = 1024;
 pub fn is_valid_no_proxy(s: &str) -> bool {
     s.len() <= MAX_NO_PROXY_LEN
         && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b',' | b'/' | b'*' | b'-')
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_' | b':' | b',' | b'/' | b'*' | b'-' | b'[' | b']'
+                )
         })
 }
 
@@ -349,9 +354,39 @@ pub fn is_password_crypt_hash(s: &str) -> bool {
     SHA512_CRYPT_RE.is_match(s) || YESCRYPT_RE.is_match(s)
 }
 
-/// Production SHA-512 crypt rounds (`$6$rounds=100000$...`), matching Ubuntu 26.04 `libxcrypt`
-/// and Web Recipe Studio pure-WebCrypto compatibility with zero C dependencies.
+/// Production SHA-512 crypt rounds (`$6$rounds=100000$...`), retained for legacy/Web Recipe
+/// Studio compatibility; native Desktop & CLI default to memory-hard `$y$` yescrypt via
+/// [`hash_password_yescrypt`].
 pub const PASSWORD_SHA512_ROUNDS: u32 = 100_000;
+
+/// Hash a user login password using pure-Rust memory-hard `$y$` yescrypt (`Params::default()`,
+/// `N=4096, r=32, p=1` -> `$y$j9T$...`, matching Ubuntu 26.04 `libxcrypt` / `pam_unix` defaults)
+/// so offline cracking of `P1/user-data` cannot bypass `secrets.age` Argon2id memory hardness.
+pub fn hash_password_yescrypt(plain: &str) -> Result<String, ValidationError> {
+    if plain.chars().count() < 4 {
+        return Err(field("password", "must be at least 4 characters"));
+    }
+    if plain.len() > 1024 {
+        return Err(field("password", "is unreasonably long"));
+    }
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|e| ValidationError::Hashing(e.to_string()))?;
+    let hash = Yescrypt::default()
+        .hash_password_with_salt(plain.as_bytes(), &salt)
+        .map_err(|e| ValidationError::Hashing(e.to_string()))?;
+    let encoded = hash.as_str().to_string();
+    if !is_password_crypt_hash(&encoded) {
+        return Err(ValidationError::Hashing(
+            "generated yescrypt hash did not match expected $y$ format".into(),
+        ));
+    }
+    Ok(encoded)
+}
+
+/// Default GoForLinux password hasher (memory-hard `$y$` yescrypt).
+pub fn hash_password(plain: &str) -> Result<String, ValidationError> {
+    hash_password_yescrypt(plain)
+}
 
 pub fn hash_password_sha512(plain: &str) -> Result<String, ValidationError> {
     if plain.chars().count() < 4 {
@@ -673,7 +708,7 @@ pub fn is_safe_url(u: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sha_crypt::PasswordVerifier;
+    use sha_crypt::PasswordVerifier as _;
 
     #[test]
     fn usernames_hostnames_and_passwords() {
@@ -682,6 +717,14 @@ mod tests {
         assert!(validate_username("ubuntu").is_err());
         assert!(validate_hostname("alex-linux").is_ok());
         assert!(validate_hostname("-bad").is_err());
+
+        let yh = hash_password_yescrypt("correct horse").unwrap();
+        assert!(yh.starts_with("$y$j9T$"), "{yh}");
+        assert!(is_password_crypt_hash(&yh));
+        Yescrypt::default()
+            .verify_password(b"correct horse", yh.as_str())
+            .unwrap();
+        assert!(hash_password_yescrypt("abc").is_err());
 
         let h = hash_password_sha512("correct horse").unwrap();
         assert!(h.starts_with("$6$rounds=100000$"), "{h}");

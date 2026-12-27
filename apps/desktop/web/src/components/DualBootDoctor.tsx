@@ -141,7 +141,15 @@ export function DualBootDoctor() {
         <Button
           variant="secondary"
           size="sm"
-          onClick={() => void gflApi.openDiskManagement()}
+          loading={busyAction === "diskmgmt"}
+          onClick={() => {
+            setBusyAction("diskmgmt");
+            setActionMsg(null);
+            void gflApi
+              .openDiskManagement()
+              .catch((e) => setActionMsg(e instanceof Error ? e.message : String(e)))
+              .finally(() => setBusyAction(null));
+          }}
         >
           {t.flash.openDiskMgmt}
         </Button>
@@ -191,15 +199,23 @@ export function DualBootDoctor() {
         <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
           <div className="text-fg-muted">{t.flash.bitlocker}</div>
           <div className="font-semibold mt-0.5">
-            {hostPreflight.bitlocker_active ? t.flash.statusActive : t.flash.statusOff}
+            {hostPreflight.bitlocker_active === null
+              ? "—"
+              : hostPreflight.bitlocker_active
+                ? t.flash.statusActive
+                : t.flash.statusOff}
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle">
           <div className="text-fg-muted">{t.flash.vmd}</div>
           <div
-            className={`font-semibold mt-0.5 ${hostPreflight.intel_rst_vmd_active ? "text-warning-fg" : "text-success-fg"}`}
+            className={`font-semibold mt-0.5 ${isMac ? "" : hostPreflight.intel_rst_vmd_active ? "text-warning-fg" : "text-success-fg"}`}
           >
-            {hostPreflight.intel_rst_vmd_active ? t.flash.statusVmdActive : t.flash.statusVmdOk}
+            {isMac
+              ? "—"
+              : hostPreflight.intel_rst_vmd_active
+                ? t.flash.statusVmdActive
+                : t.flash.statusVmdOk}
           </div>
         </div>
         <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle col-span-2">

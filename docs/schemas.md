@@ -15,7 +15,7 @@
   "identity": {
     "display_name": "Alex Morgan",
     "username": "alex",
-    "password_sha512": "$6$...",
+    "password_sha512": "$y$j9T$...",
     "hostname": "alex-linux-pc",
     "auto_login": false,
     "ssh_authorized_keys": [
@@ -85,10 +85,10 @@
 | :--- | :--- |
 | `target.safety_mode` | `interactive_storage`（默认，仅选盘人工确认）\| `full_wipe_unattended`（全自动单盘守护清盘，禁止与 `auto_login = true` 同用；多内盘主机自动降级回交互选盘） |
 | `identity.username` | `^[a-z_][a-z0-9_-]{0,31}$`，拒绝 36 个系统保留账户名 |
-| `identity.password_sha512` | 纯 Rust 加盐 SHA-512 crypt（`$6$rounds=100000$...`，跨 MSVC `+crt-static` 与 Web 一致性，零 C 依赖）；导出 `intent.redacted.json` 时脱敏为 `<redacted>` |
+| `identity.password_sha512` | 纯 Rust Ubuntu 26.04 原生 `yescrypt`（`$y$j9T$...`，`N=4096, r=32, p=1`，零 C 依赖，跨 MSVC `+crt-static` 与 Ubuntu 26.04 `libxcrypt` 实测兼容；同时兼容既有 `$6$` 哈希）；导出 `intent.redacted.json` 时脱敏为 `<redacted>` |
 | `identity.ssh_authorized_keys` | 最多 16 条标准 OpenSSH 公钥（严格算法头 + Base64，禁止 `command=`/`environment=` 选项前缀） |
 | `network.wifi` | `open` \| `wpa_psk` \| `wpa3_sae`；存在 Wi-Fi 或目标代理时**强制 fail-closed 要求登录口令**封装为 `secrets.age`（无口令时拒绝生成明文回退）；统一由 `gfl_schema::nm::render_wifi_nmconnection` 渲染 |
-| `network.proxy` | 仅接受 `http://`/`https://`/`socks5://`/`socks5h://`；`apply_to_target = true` 时强检目标可路由性（拒绝 `127.0.0.0/8`、`::1`、`169.254.0.0/16`、`localhost`、`host.docker.internal`）；目标端解锁自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露，含凭据代理仅写入用户私有 `0600 ~/.config/environment.d/`；`no_proxy` 限 `<= 1024B` 字符白名单 |
+| `network.proxy` | 仅接受 `http://`/`https://`/`socks5://`/`socks5h://`；`apply_to_target = true` 时强检目标可路由性（拒绝 `127.0.0.0/8`、`::1`、`169.254.0.0/16`、`localhost`、`host.docker.internal`）；目标端解锁自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露，APT 采用 `apt_auth.conf(5)` 分离（`0644 apt.conf.d` + `0640 root:_apt auth.conf.d`），含凭据环境仅写入用户私有 `0600 ~/.config/environment.d/`；`no_proxy` 限 `<= 1024B` 字符白名单 |
 | `mirrors.*` | `flathub` 强制 `https://`；全部镜像地址拒绝回环/链路本地/元数据 IP |
 | `experience.zero_snap_experience` | `bool`（默认 `true`）：开启 Ubuntu 26.04 LTS Clean Flatpak 6 重零 Snap 体验护栏 |
 | `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 原生 IBus） |
@@ -117,11 +117,12 @@
 
 - 内置 `TRUSTED_CATALOG_PUBKEYS` 双 Ed25519 公钥轮换环（Release 禁止环境变量覆盖）+ `4 MiB` 体积上限 + `generated_at` 防回滚单调检查 + `expires_at` 防冻结过期检查。
 - 发行版元数据包含 `efi_apt`（`component`、`shim_package`、`grub_package`、`archive_gpg_fingerprint`），驱动纯 Rust APT 签名链路动态提取配对 `shimx64.efi`/`mmx64.efi`/`grubx64.efi`；`TargetPlanMeta` 包含 `vault_sha256: BTreeMap<String, String>` 钉死全部离线 `.sqfs` 仓库哈希。
-- **四级软件分类契约**：
-  1. `OFFLINE_UBUNTU_APT`（Tier-0：`flatpak`、`gnome-software`、`gnome-software-plugin-flatpak`、`ibus-libpinyin` 等，显式排除 `gnome-software-plugin-snap`）
+- **五级诚实软件交付契约**：
+  1. `OFFLINE_UBUNTU_APT`（Tier-0 `amd64`/`all`：`flatpak`、`gnome-software`、`gnome-software-plugin-flatpak`、`ibus-libpinyin`/`mozc`/`hangul` 等，显式排除 `gnome-software-plugin-snap`）
   2. `OFFLINE_FLATHUB_OSTREE`（经 Flathub OpenPGP 验签的 Flatpak 静态增量对象）
   3. `OFFLINE_GPG_VENDOR_APT`（经官方 Microsoft / Google OpenPGP 公钥验签的第三方 APT 仓：VS Code、Chrome、Edge）
-  4. `ONLINE_GUIDED`（诚实联网引导安装：微信、QQ、WPS、Discord 等不具备稳定上游 GPG 仓库的商业软件，在首启桌面完成卡片提供官方指引，永不降级跳过验签）
+  4. `ONLINE_STAGE2_APT`（需启用 32 位 `i386` 多架构的官方包，如 `steam-installer`，明确标注并在首次登录后由 Stage 2 `gfl-online-finish.service` 联网安装）
+  5. `ONLINE_GUIDED`（诚实联网引导安装：微信、QQ、WPS、Discord 等不具备稳定上游 GPG 仓库的商业软件，在首启桌面完成卡片提供可点击官方 `https://` 链接，永不降级跳过验签）
 
 ## 5. 宿主硬件预检与刷盘清单契约
 

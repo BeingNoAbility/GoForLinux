@@ -243,8 +243,9 @@ pub fn clear_offline_cache_dir(cache_root: &Path) -> std::io::Result<u64> {
     Ok(freed)
 }
 
-/// Returns `true` when `intent` selects at least one Flatpak app or GPG-verified offline package
-/// eligible for host-side `GFL_VAULT` pre-bundling.
+/// Returns `true` when `intent` selects at least one Flatpak app, Zero-Snap Tier-0 package,
+/// IBus IME package, offline `amd64/all` APT package, or GPG-verified vendor APT repo eligible
+/// for host-side `GFL_VAULT` pre-bundling.
 pub fn intent_has_offline_bundle_targets(
     intent: &UserIntent,
     catalog: &RemoteCatalog,
@@ -255,7 +256,11 @@ pub fn intent_has_offline_bundle_targets(
     let resolved = catalog
         .resolve_software_for_distro(intent, distro)
         .map_err(|e| DownloadError::Checksum(e.to_string()))?;
-    Ok(!resolved.flatpak_ids.is_empty() || !resolved.vendor_apt_repos.is_empty())
+    Ok(!resolved.flatpak_ids.is_empty()
+        || !resolved.vendor_apt_repos.is_empty()
+        || !resolved.apt_packages.is_empty()
+        || intent.experience.zero_snap_experience
+        || intent.experience.ime_preset != ImePreset::None)
 }
 
 fn sha256_file_hex_sync(path: &Path) -> Result<String, DownloadError> {
@@ -279,6 +284,11 @@ fn build_tier0_ubuntu_apt_requests(
 ) -> Vec<String> {
     let mut pkgs: Vec<String> = Vec::new();
     let mut push_unique = |name: &str| {
+        // Keep `apt-local.sqfs` cleanly `amd64/all`; `:i386` multiarch packages (e.g. Steam)
+        // are deferred honestly to online Stage 2 (`online_apt_packages`).
+        if name.contains(":i386") || name == "steam-installer" {
+            return;
+        }
         if !pkgs.iter().any(|p| p == name) {
             pkgs.push(name.to_string());
         }
@@ -288,8 +298,11 @@ fn build_tier0_ubuntu_apt_requests(
         push_unique("gnome-software");
         push_unique("gnome-software-plugin-flatpak");
     }
-    if intent.experience.ime_preset == ImePreset::Pinyin {
-        push_unique("ibus-libpinyin");
+    match intent.experience.ime_preset {
+        ImePreset::Pinyin => push_unique("ibus-libpinyin"),
+        ImePreset::Mozc => push_unique("ibus-mozc"),
+        ImePreset::Hangul => push_unique("ibus-hangul"),
+        ImePreset::None => {}
     }
     for p in &resolved.apt_packages {
         push_unique(p);
@@ -403,10 +416,11 @@ pub async fn prefetch_offline_bundle_with_request(
     let mut total_bytes = 0u64;
     let mut staged_apt_packages = Vec::new();
 
-    // 1. Solve & pack `apt-local.sqfs` (Tier-0 Flatpak/GNOME Software/IME + GPG-verified vendor APT)
-    // whenever an ISO baseline or vendor APT repo is provided.
-    if iso_path.is_some() || !resolved.vendor_apt_repos.is_empty() {
-        let tier0_pkgs = build_tier0_ubuntu_apt_requests(intent, &resolved);
+    // 1. Solve & pack `apt-local.sqfs` (Tier-0 Flatpak/GNOME Software/IME + offline `amd64/all`
+    // APT + GPG-verified vendor APT) whenever an ISO baseline is provided (avoiding an empty-
+    // baseline full-OS download) or a vendor APT repo is explicitly selected.
+    let tier0_pkgs = build_tier0_ubuntu_apt_requests(intent, &resolved);
+    if (iso_path.is_some() && !tier0_pkgs.is_empty()) || !resolved.vendor_apt_repos.is_empty() {
         let ubuntu_mirrors = ubuntu_pkg_mirrors_for_intent(intent, catalog);
         let apt_req = AptVaultPrefetchRequest {
             ubuntu_mirrors: &ubuntu_mirrors,
@@ -484,6 +498,10 @@ pub async fn prefetch_offline_bundle_with_request(
             .map_err(|e| DownloadError::Checksum(e.to_string()))??;
         vault_sha256.insert("flatpak-repo.sqfs".to_string(), sha);
         total_bytes = total_bytes.saturating_add(sqfs_bytes);
+    }
+    // Always remove temporary `.ostree/` tree even when zero refs were staged so `stage_dir`
+    // remains strictly flat (`*.sqfs` + `gfl-cache-manifest.json`).
+    if ostree_root.exists() {
         let _ = tokio::fs::remove_dir_all(&ostree_root).await;
     }
 
@@ -1833,5 +1851,64 @@ version = 1.4
         let mut extracted = Vec::new();
         std::io::Read::read_to_end(&mut sqfs_reader.file(file).reader(), &mut extracted).unwrap();
         assert_eq!(extracted, valid_cmeta);
+    }
+
+    #[test]
+    fn offline_bundle_targets_and_tier0_requests_cover_zero_snap_ime_and_skip_i386_steam() {
+        let cat: RemoteCatalog =
+            serde_json::from_str(include_str!("../../../../catalog/catalog.v1.json")).unwrap();
+        let distro = cat.distro("ubuntu-26.04-lts-desktop").unwrap();
+        let mut intent: UserIntent = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/ubuntu-global.json"
+        ))
+        .unwrap();
+        intent.software.preset_ids.clear();
+        intent.software.curated_ids.clear();
+        intent.software.flatpak_ids.clear();
+        intent.experience.zero_snap_experience = false;
+        intent.experience.ime_preset = gfl_schema::ImePreset::None;
+        assert!(!intent_has_offline_bundle_targets(&intent, &cat).unwrap());
+
+        // Zero-Snap alone must qualify for offline bundling.
+        intent.experience.zero_snap_experience = true;
+        assert!(intent_has_offline_bundle_targets(&intent, &cat).unwrap());
+        let resolved_zs = cat.resolve_software_for_distro(&intent, distro).unwrap();
+        let pkgs_zs = build_tier0_ubuntu_apt_requests(&intent, &resolved_zs);
+        assert!(pkgs_zs.contains(&"flatpak".to_string()));
+        assert!(pkgs_zs.contains(&"gnome-software-plugin-flatpak".to_string()));
+
+        // Japanese Mozc / Korean Hangul IMEs must qualify and emit matching IBus packages.
+        intent.experience.zero_snap_experience = false;
+        intent.experience.ime_preset = gfl_schema::ImePreset::Mozc;
+        assert!(intent_has_offline_bundle_targets(&intent, &cat).unwrap());
+        let resolved_ja = cat.resolve_software_for_distro(&intent, distro).unwrap();
+        assert!(
+            build_tier0_ubuntu_apt_requests(&intent, &resolved_ja)
+                .contains(&"ibus-mozc".to_string())
+        );
+
+        intent.experience.ime_preset = gfl_schema::ImePreset::Hangul;
+        let resolved_ko = cat.resolve_software_for_distro(&intent, distro).unwrap();
+        assert!(
+            build_tier0_ubuntu_apt_requests(&intent, &resolved_ko)
+                .contains(&"ibus-hangul".to_string())
+        );
+
+        // Steam (`online_stage2_apt` + `requires_i386`) must NOT enter offline `apt-local.sqfs`.
+        intent.experience.ime_preset = gfl_schema::ImePreset::None;
+        intent.software.curated_ids = vec!["steam".to_string()];
+        let resolved_steam = cat.resolve_software_for_distro(&intent, distro).unwrap();
+        assert!(
+            resolved_steam
+                .online_apt_packages
+                .contains(&"steam-installer".to_string())
+        );
+        let pkgs_steam = build_tier0_ubuntu_apt_requests(&intent, &resolved_steam);
+        assert!(
+            !pkgs_steam
+                .iter()
+                .any(|p| p == "steam-installer" || p.contains(":i386")),
+            "i386 steam-installer must stay out of amd64 offline apt-local.sqfs: {pkgs_steam:?}"
+        );
     }
 }

@@ -51,13 +51,14 @@
     },
     "linux": {
       "deb": {
-        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"],
+        "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0t64 | libgtk-3-0", "pkexec"],
         "desktopTemplate": "goforlinux.desktop.hbs",
         "files": {
           "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy": "../../../packaging/linux/io.github.beingnoability.goforlinux.policy"
         }
       },
       "rpm": {
+        "depends": ["webkit2gtk4.1", "gtk3", "polkit"],
         "desktopTemplate": "goforlinux.desktop.hbs",
         "files": {
           "/usr/share/polkit-1/actions/io.github.beingnoability.goforlinux.policy": "../../../packaging/linux/io.github.beingnoability.goforlinux.policy"

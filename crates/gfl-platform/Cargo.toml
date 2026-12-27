@@ -1,15 +1,13 @@
 [package]
 name = "gfl-platform"
-description = "Cross-platform physical USB/Thunderbolt disk enumeration, raw verified device access, safe 4K To-Go qualification, and host pre-flight detection (Windows, Linux, macOS)."
+description = "Cross-platform physical USB/Thunderbolt disk enumeration, raw verified device access, and host pre-flight detection (Windows, Linux, macOS)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-getrandom.workspace = true
 gfl-schema.workspace = true
-hex.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

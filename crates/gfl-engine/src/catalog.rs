@@ -244,7 +244,11 @@ pub async fn verify_catalog_live(cat: &RemoteCatalog) -> Result<(), EngineError>
                         distro.id
                     ));
                 } else {
-                    println!("  {} ISO checksum OK ({}..)", distro.id, &resolved[..12]);
+                    println!(
+                        "  {} ISO checksum OK ({}..)",
+                        distro.id,
+                        resolved.get(..12).unwrap_or(&resolved)
+                    );
                 }
             }
             Err(err) => failures.push(format!("distro `{}` ISO checksum failed: {err}", distro.id)),

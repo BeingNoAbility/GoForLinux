@@ -7,7 +7,7 @@ import tailwindcss from "@tailwindcss/vite";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const host = process.env.TAURI_DEV_HOST;
 
-export default defineConfig(({ mode }) => {
+export default defineConfig(({ command, mode }) => {
   const appMode =
     mode === "web" || process.env.VITE_APP_MODE === "web" ? "web" : "desktop";
 
@@ -18,9 +18,24 @@ export default defineConfig(({ mode }) => {
       : "src/lib/ipcBridge.desktop.ts",
   );
 
+  const webCspPlugin = {
+    name: "gfl-web-csp",
+    transformIndexHtml(html: string) {
+      if (appMode !== "web" || command !== "build") return html;
+      const csp =
+        "default-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; " +
+        "img-src 'self' https://dl.flathub.org https://*.flathub.org data:; " +
+        "style-src 'self' 'unsafe-inline'; script-src 'self';";
+      return html.replace(
+        '<meta charset="UTF-8" />',
+        `<meta charset="UTF-8" />\n    <meta http-equiv="Content-Security-Policy" content="${csp}" />`,
+      );
+    },
+  };
+
   return {
     base: "./",
-    plugins: [react(), tailwindcss()],
+    plugins: [react(), tailwindcss(), webCspPlugin],
     clearScreen: false,
     define: {
       __GFL_APP_MODE__: JSON.stringify(appMode),

@@ -6,19 +6,25 @@ use super::desktop::dconf_write;
 use super::pkg::apt_install;
 use crate::sys::{AgentPaths, ProxyPolicy};
 
-pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta, policy: &ProxyPolicy) -> bool {
-    if meta.ime_preset == ImePreset::None {
+pub(super) fn ime_package_and_engine(preset: ImePreset) -> Option<(&'static str, &'static str)> {
+    match preset {
+        ImePreset::Pinyin => Some(("ibus-libpinyin", "libpinyin")),
+        ImePreset::Mozc => Some(("ibus-mozc", "mozc-jp")),
+        ImePreset::Hangul => Some(("ibus-hangul", "hangul")),
+        ImePreset::None => None,
+    }
+}
+
+/// Write GNOME IBus dconf input sources offline (used after `apt-local.sqfs` installs the IME
+/// package or during sandbox tests, without invoking online `apt-get`).
+pub(super) fn configure_ime_dconf_offline(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    policy: &ProxyPolicy,
+) -> bool {
+    let Some((_, engine)) = ime_package_and_engine(meta.ime_preset) else {
         return true;
-    }
-    let (pkg, engine) = match meta.ime_preset {
-        ImePreset::Pinyin => ("ibus-libpinyin", "libpinyin"),
-        ImePreset::Mozc => ("ibus-mozc", "mozc-jp"),
-        ImePreset::Hangul => ("ibus-hangul", "hangul"),
-        ImePreset::None => return true,
     };
-    if !paths.is_sandboxed() && !apt_install(paths, &["ibus", pkg], policy) {
-        return false;
-    }
     let mut xkb = meta.keyboard_layout.clone();
     if let Some(ref v) = meta.keyboard_variant
         && !v.is_empty()
@@ -27,11 +33,21 @@ pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta, policy: &Prox
     }
     dconf_write(
         paths,
-        true,
+        false,
         "10-goforlinux-input",
         &format!(
             "[org/gnome/desktop/input-sources]\nsources=[('xkb', '{xkb}'), ('ibus', '{engine}')]"
         ),
         policy,
     )
+}
+
+pub(super) fn setup_ime(paths: &AgentPaths, meta: &TargetPlanMeta, policy: &ProxyPolicy) -> bool {
+    let Some((pkg, _)) = ime_package_and_engine(meta.ime_preset) else {
+        return true;
+    };
+    if !paths.is_sandboxed() && !apt_install(paths, &["ibus", pkg], policy) {
+        return false;
+    }
+    configure_ime_dconf_offline(paths, meta, policy)
 }

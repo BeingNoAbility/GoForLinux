@@ -65,6 +65,79 @@ pub fn read_volume_label(iso: &Path) -> Result<String, UsbError> {
     ))
 }
 
+/// Detect El Torito UEFI (`Platform ID == 0xEF`) boot catalog entries for Tier-2 hybrid ISOs
+/// that store their UEFI boot image exclusively in an El Torito ESP partition rather than as a
+/// loose `EFI/BOOT/BOOTX64.EFI` file inside the ISO 9660 directory tree.
+fn detect_el_torito_uefi_x64(iso: &Path) -> bool {
+    let Ok(mut f) = File::open(iso) else {
+        return false;
+    };
+    let mut vd = [0u8; 2048];
+    let mut catalog_lba: Option<u32> = None;
+    for s in 16..64u64 {
+        if f.seek(SeekFrom::Start(s * SECTOR)).is_err() || f.read_exact(&mut vd).is_err() {
+            break;
+        }
+        if &vd[1..6] != b"CD001" {
+            continue;
+        }
+        if vd[0] == 0 && &vd[7..30] == b"EL TORITO SPECIFICATION" {
+            let lba = u32::from_le_bytes([vd[71], vd[72], vd[73], vd[74]]);
+            if lba >= 16 {
+                catalog_lba = Some(lba);
+                break;
+            }
+        }
+        if vd[0] == 255 {
+            break;
+        }
+    }
+    let Some(lba) = catalog_lba else {
+        return false;
+    };
+    let mut cat = [0u8; 2048];
+    if f.seek(SeekFrom::Start(u64::from(lba) * SECTOR)).is_err() || f.read_exact(&mut cat).is_err()
+    {
+        return false;
+    }
+    // Entry 0 must be a valid El Torito Validation Entry (`0x01`, signature `0x55 0xAA`).
+    if cat[0] != 0x01 || cat[30] != 0x55 || cat[31] != 0xAA {
+        return false;
+    }
+    // Case 1: Initial default entry itself uses EFI platform (`0xEF`) and is bootable (`0x88`).
+    if cat[1] == 0xEF && cat[32] == 0x88 {
+        return true;
+    }
+    // Case 2: Scan Section Header entries (`0x90` = more sections follow, `0x91` = final section)
+    // starting at entry 2 (byte offset 64).
+    let mut entry_idx = 2usize;
+    let total_entries = cat.len() / 32;
+    while entry_idx < total_entries {
+        let base = entry_idx * 32;
+        let header_id = cat[base];
+        if header_id != 0x90 && header_id != 0x91 {
+            break;
+        }
+        let platform_id = cat[base + 1];
+        let count = usize::from(u16::from_le_bytes([cat[base + 2], cat[base + 3]]));
+        entry_idx += 1;
+        for _ in 0..count {
+            if entry_idx >= total_entries {
+                break;
+            }
+            let e_base = entry_idx * 32;
+            if platform_id == 0xEF && cat[e_base] == 0x88 {
+                return true;
+            }
+            entry_idx += 1;
+        }
+        if header_id == 0x91 {
+            break;
+        }
+    }
+    false
+}
+
 /// Detect ECMA-167 / UDF volume recognition descriptors (`NSR02` / `NSR03`) in sectors 16..64.
 fn detect_udf_descriptors(iso: &Path) -> bool {
     let Ok(mut f) = File::open(iso) else {
@@ -250,6 +323,9 @@ pub fn analyze(iso: &Path) -> Result<(IsoAnalysis, Vec<IsoEntry>), UsbError> {
             a.has_uefi_x64_loader = true;
         }
     }
+    if !a.has_uefi_x64_loader {
+        a.has_uefi_x64_loader = detect_el_torito_uefi_x64(iso);
+    }
     Ok((a, entries))
 }
 
@@ -321,4 +397,57 @@ pub fn read_iso_file(
     let mut buf = Vec::with_capacity(e.size as usize);
     IsoFileReader::open(iso, e)?.read_to_end(&mut buf)?;
     Ok(Some(buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn detects_el_torito_efi_boot_catalog_without_loose_iso9660_efi_file() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut raw = vec![0u8; 25 * 2048];
+        // Sector 16: minimal Primary Volume Descriptor
+        let pvd = &mut raw[16 * 2048..17 * 2048];
+        pvd[0] = 1;
+        pvd[1..6].copy_from_slice(b"CD001");
+        pvd[6] = 1;
+        // Sector 17: El Torito Boot Record Volume Descriptor pointing to catalog at LBA 20
+        let brvd = &mut raw[17 * 2048..18 * 2048];
+        brvd[0] = 0;
+        brvd[1..6].copy_from_slice(b"CD001");
+        brvd[6] = 1;
+        brvd[7..30].copy_from_slice(b"EL TORITO SPECIFICATION");
+        brvd[71..75].copy_from_slice(&20u32.to_le_bytes());
+        // Sector 18: Volume Descriptor Set Terminator
+        let term = &mut raw[18 * 2048..19 * 2048];
+        term[0] = 255;
+        term[1..6].copy_from_slice(b"CD001");
+        term[6] = 1;
+        // Sector 20: Boot Catalog (x86 BIOS default + 0xEF UEFI section)
+        let cat = &mut raw[20 * 2048..21 * 2048];
+        // Entry 0: Validation Entry (Platform 0x00 BIOS)
+        cat[0] = 0x01;
+        cat[1] = 0x00;
+        cat[30] = 0x55;
+        cat[31] = 0xAA;
+        // Entry 1: Initial/Default BIOS boot entry
+        cat[32] = 0x88;
+        // Entry 2: Final Section Header (0x91), Platform ID 0xEF (UEFI), 1 entry
+        cat[64] = 0x91;
+        cat[65] = 0xEF;
+        cat[66..68].copy_from_slice(&1u16.to_le_bytes());
+        // Entry 3: Bootable UEFI image entry
+        cat[96] = 0x88;
+
+        tmp.as_file().write_all(&raw).unwrap();
+        assert!(detect_el_torito_uefi_x64(tmp.path()));
+
+        // Without 0xEF platform entry, must return false.
+        raw[20 * 2048 + 65] = 0x00;
+        let tmp_bios = tempfile::NamedTempFile::new().unwrap();
+        tmp_bios.as_file().write_all(&raw).unwrap();
+        assert!(!detect_el_torito_uefi_x64(tmp_bios.path()));
+    }
 }

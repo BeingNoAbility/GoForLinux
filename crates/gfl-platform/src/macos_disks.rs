@@ -1,6 +1,6 @@
 //! Native macOS physical USB / Thunderbolt disk discovery, APFS `APFSPhysicalStores` Fail-Closed
-//! boot-disk protection, `diskutil unmountDisk` + `/dev/rdiskN` raw block streaming, and safe
-//! mounted-temp-file `Linux To Go` qualification — backed by the standard `plist` crate.
+//! boot-disk protection, and `diskutil unmountDisk` + `/dev/rdiskN` raw block streaming — backed
+//! by the standard `plist` crate.
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
@@ -11,13 +11,9 @@ use plist::{Dictionary, Value as PlistValue};
 use crate::{DiskVolumeInfo, PhysicalDisk, PlatformError, StorageBus, filter_safe_usb_disks};
 
 #[cfg(target_os = "macos")]
-use crate::{
-    DEFAULT_TOGO_BENCHMARK_BUDGET, DiskService, MountedVentoyVolume, RawUsbDevice,
-    UsbSpeedBenchmarkReport, benchmark_4k_in_mounted_dir, check_disk_safety, disk_ids_match,
-    hardware_bus_togo_report, verify_disk_identity,
-};
+use crate::{DiskService, RawUsbDevice, check_disk_safety, disk_ids_match, verify_disk_identity};
 #[cfg(target_os = "macos")]
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Parse an Apple XML/binary Property List (`diskutil -plist` / `system_profiler -xml`).
 pub fn parse_plist_xml(xml: &str) -> Result<PlistValue, String> {
@@ -447,29 +443,6 @@ fn run_macos_cmd(bin: &'static str, args: &[&str]) -> Result<String, PlatformErr
 }
 
 #[cfg(target_os = "macos")]
-fn query_statvfs_bytes_macos(path: &Path) -> (u64, u64) {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return (0, 0);
-    };
-    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
-    if rc != 0 {
-        return (0, 0);
-    }
-    let frsize = if st.f_frsize > 0 {
-        st.f_frsize as u64
-    } else {
-        st.f_bsize as u64
-    };
-    let free = (st.f_bavail as u64).saturating_mul(frsize);
-    let total = (st.f_blocks as u64).saturating_mul(frsize);
-    (free, total)
-}
-
-#[cfg(target_os = "macos")]
 pub struct MacOsDiskService;
 
 #[cfg(target_os = "macos")]
@@ -524,36 +497,6 @@ impl MacOsDiskService {
         )?;
         Ok((disks, per_disk))
     }
-
-    fn find_mounted_volumes_for_whole(whole_bsd: &str) -> Vec<PathBuf> {
-        let Ok(entries) = std::fs::read_dir("/Volumes") else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten().take(32) {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(path_str) = path.to_str() else {
-                continue;
-            };
-            let Ok(vol_xml) = run_macos_cmd("/usr/sbin/diskutil", &["info", "-plist", path_str])
-            else {
-                continue;
-            };
-            let Ok(PlistValue::Dictionary(vol_dict)) = parse_plist_xml(&vol_xml) else {
-                continue;
-            };
-            let parent_whole = dict_str(&vol_dict, "ParentWholeDisk")
-                .or_else(|| dict_str(&vol_dict, "DeviceIdentifier"))
-                .and_then(macos_whole_disk_name);
-            if parent_whole.as_deref() == Some(whole_bsd) {
-                out.push(path);
-            }
-        }
-        out
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -561,57 +504,6 @@ impl DiskService for MacOsDiskService {
     fn list_usb_disks(&self, include_fixed_usb: bool) -> Result<Vec<PhysicalDisk>, PlatformError> {
         let (disks, _) = Self::probe_live_usb_disks(include_fixed_usb)?;
         Ok(disks)
-    }
-
-    fn list_ventoy_volumes(&self) -> Vec<MountedVentoyVolume> {
-        let Ok((safe_disks, _)) = Self::probe_live_usb_disks(true) else {
-            return Vec::new();
-        };
-        let safe_wholes: BTreeSet<String> = safe_disks
-            .iter()
-            .filter_map(|d| macos_whole_disk_name(&d.disk_id))
-            .collect();
-
-        let Ok(entries) = std::fs::read_dir("/Volumes") else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for entry in entries.flatten().take(32) {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let looks_like_ventoy =
-                name.eq_ignore_ascii_case("ventoy") || path.join("ventoy/ventoy.json").is_file();
-            if !looks_like_ventoy {
-                continue;
-            }
-            let Some(path_str) = path.to_str() else {
-                continue;
-            };
-            let Ok(vol_xml) = run_macos_cmd("/usr/sbin/diskutil", &["info", "-plist", path_str])
-            else {
-                continue;
-            };
-            let Ok(PlistValue::Dictionary(vol_dict)) = parse_plist_xml(&vol_xml) else {
-                continue;
-            };
-            let parent_whole = dict_str(&vol_dict, "ParentWholeDisk")
-                .or_else(|| dict_str(&vol_dict, "DeviceIdentifier"))
-                .and_then(macos_whole_disk_name);
-            if !parent_whole.is_some_and(|w| safe_wholes.contains(&w)) {
-                continue;
-            }
-            let (free_bytes, total_bytes) = query_statvfs_bytes_macos(&path);
-            out.push(MountedVentoyVolume {
-                root_path: path,
-                volume_label: name,
-                free_bytes,
-                total_bytes,
-            });
-        }
-        out
     }
 
     fn post_restore_mount(&self, disk_id: &str, _expected_label: &str) -> PathBuf {
@@ -871,54 +763,6 @@ impl DiskService for MacOsDiskService {
             true,
             false,
         ))
-    }
-
-    fn benchmark_usb_for_togo(
-        &self,
-        disk_id: &str,
-        allow_fixed_usb: bool,
-        expected_size: Option<u64>,
-        expected_serial: Option<&str>,
-    ) -> Result<UsbSpeedBenchmarkReport, PlatformError> {
-        let (safe_disks, _) = Self::probe_live_usb_disks(allow_fixed_usb)?;
-        let found = safe_disks
-            .iter()
-            .find(|d| disk_ids_match(&d.disk_id, disk_id))
-            .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
-
-        check_disk_safety(found, allow_fixed_usb)?;
-        verify_disk_identity(found, expected_size, expected_serial)?;
-
-        if let Some(bsd) = macos_whole_disk_name(&found.disk_id) {
-            let mut mounts: Vec<(PathBuf, u64)> = Self::find_mounted_volumes_for_whole(&bsd)
-                .into_iter()
-                .filter_map(|mp| {
-                    use std::ffi::CString;
-                    use std::os::unix::ffi::OsStrExt;
-                    let c_path = CString::new(mp.as_os_str().as_bytes()).ok()?;
-                    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-                    if unsafe { libc::statvfs(c_path.as_ptr(), &mut st) } != 0 {
-                        return None;
-                    }
-                    let frsize = if st.f_frsize > 0 {
-                        st.f_frsize as u64
-                    } else {
-                        st.f_bsize as u64
-                    };
-                    let free = (st.f_bavail as u64).saturating_mul(frsize);
-                    (free >= 8 * 1024 * 1024).then_some((mp, free))
-                })
-                .collect();
-            mounts.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
-            for (mp, _) in mounts {
-                if let Ok(rep) =
-                    benchmark_4k_in_mounted_dir(&mp, found, DEFAULT_TOGO_BENCHMARK_BUDGET)
-                {
-                    return Ok(rep);
-                }
-            }
-        }
-        Ok(hardware_bus_togo_report(found))
     }
 }
 

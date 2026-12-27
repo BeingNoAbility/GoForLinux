@@ -63,6 +63,28 @@ export function isCjkLocale(locale: string): boolean {
   return l.startsWith("zh") || l.startsWith("ja") || l.startsWith("ko");
 }
 
+export function buildDefaultOutputPath(
+  defaultDir: string | undefined,
+  distroId: string,
+  mode: OutputMode,
+): string {
+  const filename = mode === "vm_seed" ? `${distroId}-seed.iso` : `${distroId}-usb.img`;
+  const dir = defaultDir?.trim();
+  if (!dir) return filename;
+  const sep = dir.includes("\\") ? "\\" : "/";
+  const cleanDir = dir.endsWith("\\") || dir.endsWith("/") ? dir.slice(0, -1) : dir;
+  return `${cleanDir}${sep}${filename}`;
+}
+
+export function estimateVaultBytes(s: Pick<AppState, "output" | "software" | "offlineCache">): number {
+  if (!s.output.bundle_offline_packages) return 0;
+  const cached = s.offlineCache?.total_bytes ?? 0;
+  if (cached > 0) return cached;
+  const appCount = s.software.curated_ids.length + s.software.flatpak_ids.length;
+  // Conservative estimate (~1.2 GiB base GNOME/Freedesktop runtime + ~250 MiB per selected app)
+  return (1200 + appCount * 250) * 1024 * 1024;
+}
+
 export function mergeRecipeIntoState(
   s: Pick<AppState, "catalog" | "localization" | "experience" | "useMirrors">,
   recipe: GflRecipe,

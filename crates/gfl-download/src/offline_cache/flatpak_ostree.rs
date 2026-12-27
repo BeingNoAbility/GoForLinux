@@ -741,32 +741,7 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         let commit_hex = &ref_entry.commit_sha256;
         let (c0, c1) = (&commit_hex[..2], &commit_hex[2..]);
 
-        // 1. `.commitmeta` (structurally validated GVariant `a{sv}` before cache commit)
-        let cmeta_rel = format!("objects/{c0}/{c1}.commitmeta");
-        let cmeta_urls: Vec<String> = fh_mirrors
-            .iter()
-            .map(|m| format!("{}/{cmeta_rel}", m.trim_end_matches('/')))
-            .collect();
-        let cache_cmeta = cache_repo.join(&cmeta_rel);
-        download_verified_file(
-            client,
-            &VerifiedFileRequest {
-                urls: &cmeta_urls,
-                cache_dest: &cache_cmeta,
-                verify: VerifyMode::OstreeCommitMeta,
-                freshness: CacheFreshness::ContentAddressed,
-                magic_ext: None,
-                max_bytes: MAX_OSTREE_META_BYTES as u64,
-                cancel_flag,
-            },
-            |_, _| {},
-        )
-        .await?;
-        ensure_bounded_meta_len(&cache_cmeta, MAX_OSTREE_META_BYTES)?;
-        total_bytes =
-            total_bytes.saturating_add(link_or_copy(&cache_cmeta, &stage_repo.join(&cmeta_rel))?);
-
-        // 2. `.index` (structurally validated for a from-scratch delta before cache commit) + `superblock`
+        // 1. `.index` (structurally validated for a from-scratch delta before cache commit) + `superblock`
         let (d0, d1) = ostree_delta_key(&ref_entry.commit_bytes);
         let didx_rel = format!("delta-indexes/{d0}/{d1}.index");
         let didx_urls: Vec<String> = fh_mirrors
@@ -881,25 +856,61 @@ pub(super) async fn prefetch_flatpak_ostree_repo(
         total_bytes =
             total_bytes.saturating_add(link_or_copy(&cache_commit, &stage_repo.join(&commit_rel))?);
 
-        // Cryptographically verify `.commitmeta` `ostree.gpgsigs` against `.commit` bytes before
-        // accepting the cached commitmeta into the offline bundle (deleting poisoned cache on failure).
-        if !is_loopback_test_mirror(&active_idx_mirror) {
-            let commit_bytes = read_bounded_meta_file(&cache_commit, MAX_OSTREE_META_BYTES)?;
-            let cmeta_bytes = read_bounded_meta_file(&cache_cmeta, MAX_OSTREE_META_BYTES)?;
-            let verify_res = extract_ostree_gpgsigs(&cmeta_bytes)
-                .map_err(DownloadError::Checksum)
-                .and_then(|blobs| {
-                    flathub_ostree_keyring().verify_any_detached_blob(&commit_bytes, &blobs)
-                });
-            if let Err(e) = verify_res {
-                let _ = std::fs::remove_file(&cache_cmeta);
-                let _ = std::fs::remove_file(stage_repo.join(&cmeta_rel));
-                return Err(DownloadError::Checksum(format!(
-                    "Flathub GPG verification failed for `{}` ({cmeta_rel}): {e}",
-                    ref_entry.ref_name
-                )));
+        // 2. Fetch and cryptographically verify `.commitmeta` (`ostree.gpgsigs`) against the
+        // verified `.commit` bytes, failing over across ALL mirrors (including official Flathub)
+        // if an earlier mirror serves a stale or unverified signature!
+        let cmeta_rel = format!("objects/{c0}/{c1}.commitmeta");
+        let cache_cmeta = cache_repo.join(&cmeta_rel);
+        let commit_bytes = read_bounded_meta_file(&cache_commit, MAX_OSTREE_META_BYTES)?;
+        let verify_cmeta_bytes = |bytes: &[u8]| -> Result<(), DownloadError> {
+            crate::gvariant::validate_ostree_commitmeta(bytes).map_err(DownloadError::Checksum)?;
+            if !is_loopback_test_mirror(&active_idx_mirror) {
+                let blobs = extract_ostree_gpgsigs(bytes).map_err(DownloadError::Checksum)?;
+                flathub_ostree_keyring().verify_any_detached_blob(&commit_bytes, &blobs)?;
             }
+            Ok(())
+        };
+        let cached_cmeta_ok = cache_cmeta.is_file()
+            && read_bounded_meta_file(&cache_cmeta, MAX_OSTREE_META_BYTES)
+                .ok()
+                .is_some_and(|b| verify_cmeta_bytes(&b).is_ok());
+        if !cached_cmeta_ok {
+            let _ = std::fs::remove_file(&cache_cmeta);
+            let mut cmeta_errs = Vec::new();
+            let mut verified_cmeta: Option<Vec<u8>> = None;
+            for m in &fh_mirrors {
+                let cmeta_url = format!("{}/{cmeta_rel}", m.trim_end_matches('/'));
+                match fetch_bounded_bytes(client, &cmeta_url, MAX_OSTREE_META_BYTES, cancel_flag)
+                    .await
+                {
+                    Ok(bytes) => match verify_cmeta_bytes(&bytes) {
+                        Ok(()) => {
+                            verified_cmeta = Some(bytes);
+                            break;
+                        }
+                        Err(e) => cmeta_errs.push(format!("{m}: {e}")),
+                    },
+                    Err(DownloadError::Cancelled) => return Err(DownloadError::Cancelled),
+                    Err(e) => cmeta_errs.push(format!("{m}: {e}")),
+                }
+            }
+            let valid_bytes = verified_cmeta.ok_or_else(|| {
+                DownloadError::Checksum(format!(
+                    "Flathub GPG verification failed for `{}` ({cmeta_rel}) across all mirrors: {}",
+                    ref_entry.ref_name,
+                    cmeta_errs.join("; ")
+                ))
+            })?;
+            if let Some(p) = cache_cmeta.parent() {
+                tokio::fs::create_dir_all(p).await?;
+            }
+            let tmp_cmeta = temp_part_path(&cache_cmeta);
+            tokio::fs::write(&tmp_cmeta, &valid_bytes).await?;
+            tokio::fs::rename(&tmp_cmeta, &cache_cmeta).await?;
         }
+        ensure_bounded_meta_len(&cache_cmeta, MAX_OSTREE_META_BYTES)?;
+        total_bytes =
+            total_bytes.saturating_add(link_or_copy(&cache_cmeta, &stage_repo.join(&cmeta_rel))?);
 
         let ref_total_bytes: u64 = parsed_sb
             .parts

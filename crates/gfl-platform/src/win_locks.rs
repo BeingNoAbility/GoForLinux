@@ -237,7 +237,7 @@ pub fn collect_volume_probe_files(
 /// Query Windows Restart Manager for processes holding open handles to concrete files under
 /// a locked volume root (`E:\`).
 pub fn find_locking_processes_under_volume(volume_root: &Path) -> Vec<String> {
-    let probe_files = collect_volume_probe_files(volume_root, 64, 2);
+    let probe_files = collect_volume_probe_files(volume_root, 256, 4);
     let refs: Vec<&Path> = probe_files.iter().map(PathBuf::as_path).collect();
     find_locking_processes(&refs)
 }

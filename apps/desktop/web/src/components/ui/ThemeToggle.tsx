@@ -1,9 +1,11 @@
+import { useRef } from "react";
 import { Monitor, Moon, Sun } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { ThemePreference } from "../../lib/theme";
 import { useAppStore } from "../../store/appStore";
 
 const THEME_CYCLE: ThemePreference[] = ["system", "light", "dark"];
+const RADIO_ORDER: ThemePreference[] = ["light", "system", "dark"];
 
 export function ThemeToggle({
   compact = false,
@@ -21,6 +23,7 @@ export function ThemeToggle({
         themeCopy: s.t.theme,
       })),
     );
+  const radioRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const labels: Record<ThemePreference, string> = {
     system: themeCopy.system,
@@ -64,17 +67,34 @@ export function ThemeToggle({
           { id: "system" as const, icon: Monitor, label: labels.system },
           { id: "dark" as const, icon: Moon, label: labels.dark },
         ] as const
-      ).map(({ id, icon: Icon, label }) => {
+      ).map(({ id, icon: Icon, label }, idx) => {
         const active = themePreference === id;
         return (
           <button
             key={id}
+            ref={(el) => {
+              radioRefs.current[idx] = el;
+            }}
             type="button"
             role="radio"
+            tabIndex={active ? 0 : -1}
             aria-checked={active}
             aria-label={label}
             title={label}
             onClick={() => setThemePreference(id)}
+            onKeyDown={(e) => {
+              let nextIdx = -1;
+              if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                nextIdx = (idx + 1) % RADIO_ORDER.length;
+              } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                nextIdx = (idx + RADIO_ORDER.length - 1) % RADIO_ORDER.length;
+              }
+              if (nextIdx >= 0) {
+                e.preventDefault();
+                setThemePreference(RADIO_ORDER[nextIdx]);
+                radioRefs.current[nextIdx]?.focus();
+              }
+            }}
             className={`h-7 w-7 rounded-md inline-flex items-center justify-center transition cursor-pointer ${
               active
                 ? "bg-surface-2 text-accent-fg shadow-card border border-border-subtle"

@@ -35,9 +35,54 @@ fn preseed_steam_eula() {
     }
 }
 
-/// Verify that `gpg --show-keys --with-colons` output contains at least one primary `pub` key
-/// and that EVERY primary key in the keyring matches the exact 40-hex `expected_fpr` (prevents
-/// multi-key keyring poisoning where an attacker appends a rogue key alongside the legitimate key).
+/// Pre-write offline APT guardrails BEFORE `apt-local.sqfs` installation:
+/// - `90-gfl-no-snap-plugin` (`Pin-Priority: -1`) when Zero-Snap is enabled;
+/// - `/etc/default/google-chrome` & `/etc/default/microsoft-edge` (`repo_add_once="false"`) so
+///   Chromium vendor postinst scripts never inject duplicate `.list` entries alongside our
+///   deb822 `.sources` files;
+/// - debconf preseed `code code/add-microsoft-repo boolean false` for VS Code.
+pub(crate) fn preconfigure_offline_apt_guardrails(paths: &AgentPaths, meta: &TargetPlanMeta) {
+    if meta.zero_snap_experience {
+        let pin_path = paths.root_path("/etc/apt/preferences.d/90-gfl-no-snap-plugin");
+        let _ = write_file_mode(
+            &pin_path,
+            b"Package: gnome-software-plugin-snap\nPin: release *\nPin-Priority: -1\n",
+            0o644,
+        );
+    }
+    if meta.vendor_apt_repos.iter().any(|r| r.id == "chrome") {
+        let _ = write_file_mode(
+            &paths.root_path("/etc/default/google-chrome"),
+            b"repo_add_once=\"false\"\nrepo_reenable_on_distupgrade=\"false\"\n",
+            0o644,
+        );
+    }
+    if meta.vendor_apt_repos.iter().any(|r| r.id == "edge") {
+        let _ = write_file_mode(
+            &paths.root_path("/etc/default/microsoft-edge"),
+            b"repo_add_once=\"false\"\nrepo_reenable_on_distupgrade=\"false\"\n",
+            0o644,
+        );
+    }
+    if !paths.is_sandboxed()
+        && meta.vendor_apt_repos.iter().any(|r| r.id == "vscode")
+        && command_exists("debconf-set-selections")
+        && let Ok(mut child) = Command::new("debconf-set-selections")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "code code/add-microsoft-repo boolean false");
+        }
+        let _ = child.wait();
+    }
+}
+
+/// Verify that `gpg --show-keys --with-colons` output contains at least one active (non-revoked,
+/// non-expired) primary `pub` key and that EVERY primary key in the keyring matches the exact
+/// 40-hex `expected_fpr` (prevents multi-key keyring poisoning and revoked/expired keys).
 fn keyring_colons_match_primary_fpr(colons_stdout: &str, expected_fpr: &str) -> bool {
     let expected = expected_fpr.trim().to_ascii_uppercase();
     if expected.len() != 40 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -49,6 +94,11 @@ fn keyring_colons_match_primary_fpr(colons_stdout: &str, expected_fpr: &str) -> 
         let mut cols = line.split(':');
         match cols.next() {
             Some("pub") => {
+                // Field 2 (index 1) is calculated trust/validity: `r` = revoked, `e` = expired.
+                let validity = cols.next().unwrap_or("");
+                if matches!(validity, "r" | "e" | "d") {
+                    return false;
+                }
                 expect_primary_fpr = true;
             }
             Some("sub") => {
@@ -120,11 +170,9 @@ fn install_vendor_apt_repo(
     if !command_exists("gpg") {
         let _ = apt_install(paths, &["gpg"], policy);
     }
-    let keyring_rel = format!("/etc/apt/keyrings/gfl-{}.gpg", repo.id);
-    let keyring_path = paths.root_path(&keyring_rel);
-    if let Some(parent) = keyring_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    // Dearmor into the private 0700 temp dir FIRST and verify primary fingerprint + non-revoked
+    // validity BEFORE atomically installing into `/etc/apt/keyrings/` (zero unverified window).
+    let tmp_gpg = key_dir.join(format!("{}.gpg", repo.id));
     let dearmor_ok = command_exists("gpg")
         && run_logged(
             paths,
@@ -133,27 +181,39 @@ fn install_vendor_apt_repo(
                 "--dearmor",
                 "--yes",
                 "-o",
-                &keyring_path.to_string_lossy(),
+                &tmp_gpg.to_string_lossy(),
                 &tmp_key.to_string_lossy(),
             ],
             &[],
         );
-    let _ = fs::remove_dir_all(&key_dir);
-    if !dearmor_ok {
-        return false;
-    }
-    if !verify_gpg_keyring_fingerprint(&keyring_path, &repo.gpg_fingerprint) {
-        let _ = fs::remove_file(&keyring_path);
+    if !dearmor_ok || !verify_gpg_keyring_fingerprint(&tmp_gpg, &repo.gpg_fingerprint) {
+        let _ = fs::remove_dir_all(&key_dir);
         paths.log(&format!(
-            "SECURITY: GPG key fingerprint verification failed for vendor repo `{}` (expected `{}`)",
+            "SECURITY: GPG key verification failed for vendor repo `{}` (expected active primary `{}`)",
             repo.id, repo.gpg_fingerprint
         ));
+        return false;
+    }
+    let keyring_rel = format!("/etc/apt/keyrings/gfl-{}.gpg", repo.id);
+    let keyring_path = paths.root_path(&keyring_rel);
+    let installed_key = fs::read(&tmp_gpg)
+        .ok()
+        .and_then(|bytes| write_file_mode(&keyring_path, &bytes, 0o644).ok())
+        .is_some();
+    let _ = fs::remove_dir_all(&key_dir);
+    if !installed_key {
         return false;
     }
 
     if repo.id == "chrome" {
         let _ = write_file_mode(
             &paths.root_path("/etc/default/google-chrome"),
+            b"repo_add_once=\"false\"\nrepo_reenable_on_distupgrade=\"false\"\n",
+            0o644,
+        );
+    } else if repo.id == "edge" {
+        let _ = write_file_mode(
+            &paths.root_path("/etc/default/microsoft-edge"),
             b"repo_add_once=\"false\"\nrepo_reenable_on_distupgrade=\"false\"\n",
             0o644,
         );
@@ -173,13 +233,27 @@ fn install_vendor_apt_repo(
     );
     let _ = write_file_mode(&sources_path, sources.as_bytes(), 0o644);
     let pkgs: Vec<&str> = repo.packages.iter().map(String::as_str).collect();
-    let installed = apt_update_ok(paths, policy) && apt_install(paths, &pkgs, policy);
+    // If the package was already installed offline from `apt-local.sqfs`, installing the
+    // GPG-verified keyring + `.sources` file above is sufficient to enable ongoing security
+    // updates without redundantly re-installing over the network.
+    let already_installed =
+        !pkgs.is_empty() && pkgs.iter().all(|p| super::dpkg_package_installed(p));
+    let installed = if already_installed {
+        true
+    } else {
+        apt_update_ok(paths, policy) && apt_install(paths, &pkgs, policy)
+    };
     if installed {
         paths.mark_done(&marker);
         paths.clear_failure(&format!("app:{}", repo.id));
         paths.log(&format!(
-            "installed `{}` via official GPG-verified APT repository",
-            repo.id
+            "configured `{}` official GPG-verified APT repository{}",
+            repo.id,
+            if already_installed {
+                " (packages already installed offline)"
+            } else {
+                " and installed packages"
+            }
         ));
     } else {
         let _ = fs::remove_file(&sources_path);
@@ -197,13 +271,18 @@ pub(super) fn setup_native_apps(
         return true;
     }
     let mut ok = true;
-    if !meta.apt_packages.is_empty() {
-        if meta.apt_packages.iter().any(|p| p.starts_with("steam")) {
+    let mut all_apt: Vec<&str> = meta.apt_packages.iter().map(String::as_str).collect();
+    for p in &meta.online_apt_packages {
+        if !all_apt.contains(&p.as_str()) {
+            all_apt.push(p.as_str());
+        }
+    }
+    if !all_apt.is_empty() {
+        if !meta.online_apt_packages.is_empty() || all_apt.iter().any(|p| p.starts_with("steam")) {
             let _ = enable_i386_ubuntu(paths, policy);
             preseed_steam_eula();
         }
-        let refs: Vec<&str> = meta.apt_packages.iter().map(String::as_str).collect();
-        if !apt_install_each(paths, &refs, policy) {
+        if !apt_install_each(paths, &all_apt, policy) {
             ok = false;
         }
     }
@@ -279,5 +358,13 @@ mod tests {
             "{clean_single}pub:-:4096:1:0123456789ABCDEF::::::scESC:\nfpr:::::::::{rogue_fpr}:\n"
         );
         assert!(!keyring_colons_match_primary_fpr(&poisoned, good_fpr));
+
+        // Revoked (`r`) or expired (`e`) primary key MUST FAIL even if fingerprint matches!
+        let revoked =
+            format!("pub:r:4096:1:7721F63BD38B4796::::::scESC:\nfpr:::::::::{good_fpr}:\n");
+        assert!(!keyring_colons_match_primary_fpr(&revoked, good_fpr));
+        let expired =
+            format!("pub:e:4096:1:7721F63BD38B4796::::::scESC:\nfpr:::::::::{good_fpr}:\n");
+        assert!(!keyring_colons_match_primary_fpr(&expired, good_fpr));
     }
 }

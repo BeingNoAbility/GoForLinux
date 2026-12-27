@@ -107,6 +107,15 @@
       { "input": "http://[::ffff:192.168.1.2]:7890", "host_only": false },
       { "input": "http://127.example.com:7890", "host_only": false },
       { "input": "http://localhost.example.com:7890", "host_only": false }
+    ],
+    "no_proxy_values": [
+      { "input": "", "valid": true },
+      { "input": "localhost,127.0.0.1,::1,[::1],*.corp.local,10.0.0.0/8", "valid": true },
+      { "input": "bad host", "valid": false },
+      { "input": "foo=bar", "valid": false },
+      { "input": "foo?bar", "valid": false },
+      { "input": "bad\nline", "valid": false },
+      { "input": "本地.internal", "valid": false }
     ]
   },
   "software_resolution_vectors": [
@@ -115,7 +124,8 @@
       "preset_ids": ["everyday", "gaming", "cn_daily"],
       "curated_ids": ["vscode", "chrome"],
       "flatpak_ids": ["md.obsidian.Obsidian"],
-      "expected_apt_pkgs": ["steam-installer"],
+      "expected_apt_pkgs": [],
+      "expected_online_apt_pkgs": ["steam-installer"],
       "expected_vendor_apt_ids": ["vscode", "chrome"],
       "expected_online_guided_ids": ["discord", "wechat", "qq", "wps"],
       "expected_gaming_ready": true,

@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_WRITE, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_CANCELLED, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_WRITE,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -26,18 +26,18 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, PIPE_ACCESS_INBOUND, ReadFile,
-    WriteFile,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    PIPE_ACCESS_INBOUND, ReadFile, WriteFile,
 };
-use windows_sys::Win32::System::IO::CancelIoEx;
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenProcessToken, TerminateProcess,
-    WaitForSingleObject,
+    CreateEventW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, INFINITE, OpenProcessToken,
+    ResetEvent, SetEvent, TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -283,23 +283,310 @@ pub fn poll_pipe_cancelled_or_broken(file: &std::fs::File, expected_token: &str)
     false
 }
 
+pub(super) struct OwnedEvent(isize);
+
+impl OwnedEvent {
+    pub(super) fn new_manual_reset() -> Result<Self, String> {
+        let h = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if h.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("CreateEventW failed (Win32 error {err})"));
+        }
+        Ok(Self(h as isize))
+    }
+
+    pub(super) fn handle(&self) -> HANDLE {
+        self.0 as HANDLE
+    }
+
+    pub(super) fn set(&self) {
+        unsafe {
+            let _ = SetEvent(self.handle());
+        }
+    }
+
+    pub(super) fn reset(&self) {
+        unsafe {
+            let _ = ResetEvent(self.handle());
+        }
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        let h = self.0 as HANDLE;
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            unsafe {
+                CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// Race-free manual-reset Win32 event + atomic flag used to wake overlapped Named Pipe I/O
+/// deterministically even if triggered BEFORE the worker thread enters `ConnectNamedPipe`.
+pub(super) struct AbortSignal {
+    flag: AtomicBool,
+    event: OwnedEvent,
+}
+
+impl AbortSignal {
+    pub(super) fn new() -> Result<Self, String> {
+        Ok(Self {
+            flag: AtomicBool::new(false),
+            event: OwnedEvent::new_manual_reset()?,
+        })
+    }
+
+    pub(super) fn trigger(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.event.set();
+    }
+
+    pub(super) fn is_triggered(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn event_handle(&self) -> HANDLE {
+        self.event.handle()
+    }
+}
+
+fn finish_cancelled_overlapped(h: HANDLE, ov: &mut OVERLAPPED) {
+    unsafe {
+        let _ = CancelIoEx(h, ov);
+        let mut dummy = 0u32;
+        let _ = GetOverlappedResult(h, ov, &raw mut dummy, 1);
+    }
+}
+
+pub(super) fn overlapped_connect_named_pipe(
+    h: HANDLE,
+    abort: &AbortSignal,
+    io_event: &OwnedEvent,
+) -> Result<bool, String> {
+    if abort.is_triggered() {
+        return Ok(false);
+    }
+    io_event.reset();
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = io_event.handle();
+    let rc = unsafe { ConnectNamedPipe(h, &raw mut ov) };
+    if rc != 0 {
+        return Ok(true);
+    }
+    let err = unsafe { GetLastError() };
+    match err {
+        ERROR_PIPE_CONNECTED | ERROR_NO_DATA => Ok(true),
+        ERROR_OPERATION_ABORTED => Ok(false),
+        ERROR_IO_PENDING => {
+            let handles = [abort.event_handle(), io_event.handle()];
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wait == WAIT_OBJECT_0 {
+                finish_cancelled_overlapped(h, &mut ov);
+                return Ok(false);
+            }
+            if wait == WAIT_OBJECT_0 + 1 {
+                let mut transferred = 0u32;
+                let ok = unsafe { GetOverlappedResult(h, &raw const ov, &raw mut transferred, 0) };
+                if ok != 0 {
+                    return Ok(true);
+                }
+                let res_err = unsafe { GetLastError() };
+                if res_err == ERROR_PIPE_CONNECTED || res_err == ERROR_NO_DATA {
+                    return Ok(true);
+                }
+                if res_err == ERROR_OPERATION_ABORTED || abort.is_triggered() {
+                    return Ok(false);
+                }
+                return Err(format!(
+                    "ConnectNamedPipe overlapped completion failed (Win32 error {res_err})"
+                ));
+            }
+            finish_cancelled_overlapped(h, &mut ov);
+            Err(format!(
+                "WaitForMultipleObjects on ConnectNamedPipe failed (rc {wait})"
+            ))
+        }
+        other if abort.is_triggered() => {
+            let _ = other;
+            Ok(false)
+        }
+        other => Err(format!("ConnectNamedPipe failed (Win32 error {other})")),
+    }
+}
+
+/// Overlapped `ReadFile` returning `Ok(None)` when aborted, `Ok(Some(0))` on EOF/broken pipe,
+/// or `Ok(Some(n))` bytes read.
+pub(super) fn overlapped_read_file(
+    h: HANDLE,
+    buf: &mut [u8],
+    abort: &AbortSignal,
+    io_event: &OwnedEvent,
+) -> Result<Option<usize>, String> {
+    if abort.is_triggered() {
+        return Ok(None);
+    }
+    io_event.reset();
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = io_event.handle();
+    let mut got = 0u32;
+    let rc = unsafe {
+        ReadFile(
+            h,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &raw mut got,
+            &raw mut ov,
+        )
+    };
+    if rc != 0 {
+        return Ok(Some(got as usize));
+    }
+    let err = unsafe { GetLastError() };
+    match err {
+        ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => Ok(Some(0)),
+        ERROR_OPERATION_ABORTED => {
+            if abort.is_triggered() {
+                Ok(None)
+            } else {
+                Ok(Some(0))
+            }
+        }
+        ERROR_IO_PENDING => {
+            let handles = [abort.event_handle(), io_event.handle()];
+            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+            if wait == WAIT_OBJECT_0 {
+                finish_cancelled_overlapped(h, &mut ov);
+                return Ok(None);
+            }
+            if wait == WAIT_OBJECT_0 + 1 {
+                let ok = unsafe { GetOverlappedResult(h, &raw const ov, &raw mut got, 0) };
+                if ok != 0 {
+                    return Ok(Some(got as usize));
+                }
+                let res_err = unsafe { GetLastError() };
+                if res_err == ERROR_BROKEN_PIPE || res_err == ERROR_PIPE_NOT_CONNECTED {
+                    return Ok(Some(0));
+                }
+                if res_err == ERROR_OPERATION_ABORTED || abort.is_triggered() {
+                    return Ok(None);
+                }
+                return Err(format!(
+                    "ReadFile overlapped completion failed (Win32 error {res_err})"
+                ));
+            }
+            finish_cancelled_overlapped(h, &mut ov);
+            Err(format!(
+                "WaitForMultipleObjects on ReadFile failed (rc {wait})"
+            ))
+        }
+        other if abort.is_triggered() => {
+            let _ = other;
+            Ok(None)
+        }
+        other => Err(format!(
+            "ReadFile on helper pipe failed (Win32 error {other})"
+        )),
+    }
+}
+
+pub(super) fn overlapped_write_all(
+    h: HANDLE,
+    data: &[u8],
+    chunk_limit: usize,
+    abort: &AbortSignal,
+    io_event: &OwnedEvent,
+) -> Result<bool, String> {
+    let mut written_total = 0usize;
+    while written_total < data.len() {
+        if abort.is_triggered() {
+            return Ok(false);
+        }
+        let rem = &data[written_total..];
+        let to_write = rem.len().min(chunk_limit) as u32;
+        io_event.reset();
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = io_event.handle();
+        let mut wrote = 0u32;
+        let rc = unsafe {
+            WriteFile(
+                h,
+                rem.as_ptr().cast(),
+                to_write,
+                &raw mut wrote,
+                &raw mut ov,
+            )
+        };
+        if rc == 0 {
+            let err = unsafe { GetLastError() };
+            if err == ERROR_IO_PENDING {
+                let handles = [abort.event_handle(), io_event.handle()];
+                let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    finish_cancelled_overlapped(h, &mut ov);
+                    return Ok(false);
+                }
+                if wait == WAIT_OBJECT_0 + 1 {
+                    let ok = unsafe { GetOverlappedResult(h, &raw const ov, &raw mut wrote, 0) };
+                    if ok == 0 {
+                        let res_err = unsafe { GetLastError() };
+                        if res_err == ERROR_OPERATION_ABORTED || abort.is_triggered() {
+                            return Ok(false);
+                        }
+                        return Err(format!(
+                            "WriteFile overlapped completion failed (Win32 error {res_err})"
+                        ));
+                    }
+                } else {
+                    finish_cancelled_overlapped(h, &mut ov);
+                    return Err(format!(
+                        "WaitForMultipleObjects on WriteFile failed (rc {wait})"
+                    ));
+                }
+            } else if err == ERROR_OPERATION_ABORTED || abort.is_triggered() {
+                return Ok(false);
+            } else {
+                return Err(format!(
+                    "WriteFile on helper duplex pipe failed (Win32 error {err})"
+                ));
+            }
+        }
+        if wrote == 0 {
+            return Err("WriteFile wrote 0 bytes to helper duplex pipe".into());
+        }
+        written_total += wrote as usize;
+    }
+    Ok(true)
+}
+
 fn send_win_cancel_and_disconnect(h: HANDLE, token: &str) {
     if let Ok(mut bytes) = serde_json::to_vec(&HelperControlCmd::Cancel {
         token: token.to_string(),
     }) {
         bytes.push(b'\n');
-        let mut wrote = 0u32;
-        let _ = unsafe {
-            WriteFile(
-                h,
-                bytes.as_ptr().cast(),
-                bytes.len() as u32,
-                &raw mut wrote,
-                std::ptr::null_mut(),
-            )
-        };
-        // NEVER call synchronous `FlushFileBuffers(h)` here: Win32 NPFS blocks `FlushFileBuffers`
-        // until the client drains the pipe, which deadlocks if the helper is hung or busy.
+        if let Ok(io_event) = OwnedEvent::new_manual_reset() {
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            ov.hEvent = io_event.handle();
+            let mut wrote = 0u32;
+            let rc = unsafe {
+                WriteFile(
+                    h,
+                    bytes.as_ptr().cast(),
+                    bytes.len() as u32,
+                    &raw mut wrote,
+                    &raw mut ov,
+                )
+            };
+            if rc == 0 && unsafe { GetLastError() } == ERROR_IO_PENDING {
+                let w = unsafe { WaitForSingleObject(io_event.handle(), 200) };
+                if w != WAIT_OBJECT_0 {
+                    finish_cancelled_overlapped(h, &mut ov);
+                } else {
+                    let _ = unsafe { GetOverlappedResult(h, &raw const ov, &raw mut wrote, 0) };
+                }
+            }
+        }
         // Give the helper's 80ms poller a brief window to observe the cancel frame before tearing
         // down the pipe (which also triggers `ERROR_BROKEN_PIPE`).
         std::thread::sleep(Duration::from_millis(120));
@@ -374,7 +661,7 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
     let raw_pipe = unsafe {
         CreateNamedPipeW(
             pipe_w.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             MAX_PIPE_RESPONSE_BYTES as u32,
@@ -427,8 +714,8 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         .collect::<Vec<_>>()
         .join(" ");
 
-    let aborted = Arc::new(AtomicBool::new(false));
-    let aborted_reader = Arc::clone(&aborted);
+    let abort = Arc::new(AbortSignal::new()?);
+    let abort_reader = Arc::clone(&abort);
     let connected = Arc::new(AtomicBool::new(false));
     let connected_reader = Arc::clone(&connected);
     let reader_done = Arc::new(AtomicBool::new(false));
@@ -445,7 +732,7 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         run_win_non_stream_pipe_reader(
             send_pipe_reader.0 as HANDLE,
             &expected_pid_reader,
-            &aborted_reader,
+            &abort_reader,
             &connected_reader,
         )
     });
@@ -467,13 +754,7 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
     let ok = unsafe { ShellExecuteExW(&raw mut sei) };
     if ok == 0 {
         let err = unsafe { GetLastError() };
-        aborted.store(true, Ordering::SeqCst);
-        unsafe {
-            CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
-        }
-        if !is_standalone {
-            let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
-        }
+        abort.trigger();
         let _ = reader.join();
         drop(send_pipe);
         drop(tok_guard);
@@ -496,10 +777,9 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, 180_000) };
         if wait_rc != WAIT_OBJECT_0 {
             timed_out = true;
-            aborted.store(true, Ordering::SeqCst);
+            abort.trigger();
             unsafe {
                 TerminateProcess(sei.hProcess, 1);
-                CancelIoEx(send_pipe.0 as HANDLE, std::ptr::null());
             }
         }
         unsafe {
@@ -508,20 +788,8 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
         }
     }
 
-    if timed_out {
-        if !is_standalone {
-            let _ = open_pipe_client_anonymous(Path::new(&pipe_name));
-        }
-    } else {
-        wait_or_abort_pipe_worker(
-            &connected,
-            &reader_done,
-            &aborted,
-            send_pipe.0 as HANDLE,
-            Path::new(&pipe_name),
-            false,
-            !is_standalone,
-        );
+    if !timed_out {
+        wait_or_abort_pipe_worker(&connected, &reader_done, &abort);
     }
 
     let raw = reader
@@ -564,30 +832,21 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
 mod stream;
 pub use stream::invoke_elevated_stream_helper;
 
-/// Non-streaming Named Pipe accept + PID verification + bounded read loop with bounded retry on
-/// unauthorized same-user clients (`MAX_PIPE_AUTH_ATTEMPTS`) and clean abort handling.
+/// Non-streaming overlapped Named Pipe accept + PID verification + bounded read loop with bounded
+/// retry on unauthorized same-user clients (`MAX_PIPE_AUTH_ATTEMPTS`) and race-free abort handling.
 fn run_win_non_stream_pipe_reader(
     h: HANDLE,
     expected_pid: &AtomicU32,
-    aborted: &AtomicBool,
+    abort: &AbortSignal,
     connected: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
+    let io_event = OwnedEvent::new_manual_reset()?;
     let mut authenticated = false;
     for _ in 0..MAX_PIPE_AUTH_ATTEMPTS {
-        if aborted.load(Ordering::SeqCst) {
+        if !overlapped_connect_named_pipe(h, abort, &io_event)? {
             return Ok(Vec::new());
         }
-        let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-        if conn_ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err != ERROR_PIPE_CONNECTED && err != ERROR_NO_DATA {
-                if err == ERROR_OPERATION_ABORTED || aborted.load(Ordering::SeqCst) {
-                    return Ok(Vec::new());
-                }
-                return Err(format!("ConnectNamedPipe failed (Win32 error {err})"));
-            }
-        }
-        if aborted.load(Ordering::SeqCst) {
+        if abort.is_triggered() {
             unsafe {
                 DisconnectNamedPipe(h);
             }
@@ -605,7 +864,7 @@ fn run_win_non_stream_pipe_reader(
     }
 
     if !authenticated {
-        if aborted.load(Ordering::SeqCst) {
+        if abort.is_triggered() {
             return Ok(Vec::new());
         }
         return Err("Rejected unauthorized Named Pipe client PID".into());
@@ -614,47 +873,27 @@ fn run_win_non_stream_pipe_reader(
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
-        let mut got = 0u32;
-        let read_ok = unsafe {
-            ReadFile(
-                h,
-                chunk.as_mut_ptr().cast(),
-                chunk.len() as u32,
-                &raw mut got,
-                std::ptr::null_mut(),
-            )
-        };
-        if read_ok == 0 {
-            let err = unsafe { GetLastError() };
-            if err == ERROR_BROKEN_PIPE || err == ERROR_OPERATION_ABORTED {
-                break;
+        match overlapped_read_file(h, &mut chunk, abort, &io_event)? {
+            None | Some(0) => break,
+            Some(got) => {
+                if out.len() + got > MAX_PIPE_RESPONSE_BYTES {
+                    return Err("Elevated helper response exceeded 64 KiB cap".into());
+                }
+                out.extend_from_slice(&chunk[..got]);
             }
-            return Err(format!(
-                "ReadFile on helper pipe failed (Win32 error {err})"
-            ));
         }
-        if got == 0 {
-            break;
-        }
-        if out.len() + (got as usize) > MAX_PIPE_RESPONSE_BYTES {
-            return Err("Elevated helper response exceeded 64 KiB cap".into());
-        }
-        out.extend_from_slice(&chunk[..got as usize]);
     }
     Ok(out)
 }
 
 /// Wait briefly for a pipe worker thread to finish draining after the elevated child process has
 /// exited; if the child exited before completing the pipe handshake (or a leaked handle keeps the
-/// pipe open past the bounded drain window), abort and wake `ConnectNamedPipe` / `ReadFile`.
+/// pipe open past the bounded drain window), signal the manual-reset abort event so overlapped
+/// `ConnectNamedPipe` / `ReadFile` wakes deterministically with zero TOCTOU race.
 fn wait_or_abort_pipe_worker(
     handshake_complete: &AtomicBool,
     worker_done: &AtomicBool,
-    aborted: &AtomicBool,
-    pipe_handle: HANDLE,
-    pipe_path: &Path,
-    duplex: bool,
-    allow_self_connect_wakeup: bool,
+    abort: &AbortSignal,
 ) {
     let pre_handshake_grace = Duration::from_millis(150);
     let post_handshake_grace = Duration::from_secs(5);
@@ -673,17 +912,7 @@ fn wait_or_abort_pipe_worker(
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    aborted.store(true, Ordering::SeqCst);
-    unsafe {
-        CancelIoEx(pipe_handle, std::ptr::null());
-    }
-    if allow_self_connect_wakeup {
-        if duplex {
-            let _ = open_pipe_client_duplex_anonymous(pipe_path);
-        } else {
-            let _ = open_pipe_client_anonymous(pipe_path);
-        }
-    }
+    abort.trigger();
 }
 
 #[cfg(all(test, windows))]
@@ -1056,11 +1285,29 @@ mod tests {
 
     #[test]
     fn early_exit_before_handshake_unblocks_connect_named_pipe_without_deadlock() {
-        let (pipe_name, server_pipe) = create_test_duplex_pipe();
-        let server_pipe = Arc::new(server_pipe);
+        let mut rand_bytes = [0u8; 16];
+        getrandom::fill(&mut rand_bytes).expect("rng");
+        let pipe_name = format!(r"\\.\pipe\gfl-test-ov-{}", hex::encode(rand_bytes));
+        let pipe_w = encode_wide_nul(&pipe_name);
+        let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_IPC_SDDL).expect("sddl");
+        let sa = sd.as_security_attributes();
+        let raw_pipe = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                5_000,
+                &raw const sa,
+            )
+        };
+        assert!(raw_pipe != INVALID_HANDLE_VALUE && !raw_pipe.is_null());
+        let server_pipe = Arc::new(SendPipeHandle(raw_pipe as isize));
         let worker_pipe = Arc::clone(&server_pipe);
-        let aborted = Arc::new(AtomicBool::new(false));
-        let aborted_w = Arc::clone(&aborted);
+        let abort = Arc::new(AbortSignal::new().expect("abort event"));
+        let abort_w = Arc::clone(&abort);
         let handshake_complete = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new(AtomicBool::new(false));
         let worker_done_w = Arc::clone(&worker_done);
@@ -1073,18 +1320,12 @@ mod tests {
                 }
             }
             let _g = DoneGuard(worker_done_w);
+            let io_ev = OwnedEvent::new_manual_reset()?;
             let h = worker_pipe.0 as HANDLE;
-            let conn_ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-            if conn_ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err != ERROR_PIPE_CONNECTED
-                    && err != ERROR_NO_DATA
-                    && (err == ERROR_OPERATION_ABORTED || aborted_w.load(Ordering::SeqCst))
-                {
-                    return Ok(None);
-                }
+            if !overlapped_connect_named_pipe(h, &abort_w, &io_ev)? {
+                return Ok(None);
             }
-            if aborted_w.load(Ordering::SeqCst) {
+            if abort_w.is_triggered() {
                 unsafe {
                     DisconnectNamedPipe(h);
                 }
@@ -1093,18 +1334,9 @@ mod tests {
             Ok(Some(()))
         });
 
-        // Give worker a moment to enter blocking `ConnectNamedPipe`.
         std::thread::sleep(Duration::from_millis(30));
         let t0 = Instant::now();
-        wait_or_abort_pipe_worker(
-            &handshake_complete,
-            &worker_done,
-            &aborted,
-            server_pipe.0 as HANDLE,
-            Path::new(&pipe_name),
-            true,
-            true,
-        );
+        wait_or_abort_pipe_worker(&handshake_complete, &worker_done, &abort);
         let res = io_worker.join().expect("worker joined without deadlock");
         assert_eq!(res, Ok(None));
         assert!(
@@ -1125,7 +1357,7 @@ mod tests {
         let raw_pipe = unsafe {
             CreateNamedPipeW(
                 pipe_w.as_ptr(),
-                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 0,
@@ -1141,8 +1373,8 @@ mod tests {
         // Expect a different PID than ours so our spoof probe is rejected without aborting the loop.
         let expected_pid = Arc::new(AtomicU32::new(std::process::id().wrapping_add(9999)));
         let expected_pid_w = Arc::clone(&expected_pid);
-        let aborted = Arc::new(AtomicBool::new(false));
-        let aborted_w = Arc::clone(&aborted);
+        let abort = Arc::new(AbortSignal::new().expect("abort event"));
+        let abort_w = Arc::clone(&abort);
         let connected = Arc::new(AtomicBool::new(false));
         let connected_w = Arc::clone(&connected);
         let reader_done = Arc::new(AtomicBool::new(false));
@@ -1159,7 +1391,7 @@ mod tests {
             run_win_non_stream_pipe_reader(
                 pipe_w_handle.0 as HANDLE,
                 &expected_pid_w,
-                &aborted_w,
+                &abort_w,
                 &connected_w,
             )
         });
@@ -1173,100 +1405,83 @@ mod tests {
             "single unauthorized client should not DoS non-stream pipe reader"
         );
 
-        // Now simulate helper early exit -> wait_or_abort wakes pipe cleanly with Ok(empty),
-        // never misattributing our own wake-up connect as a PID violation error.
-        wait_or_abort_pipe_worker(
-            &connected,
-            &reader_done,
-            &aborted,
-            pipe.0 as HANDLE,
-            Path::new(&pipe_name),
-            false,
-            true,
-        );
+        wait_or_abort_pipe_worker(&connected, &reader_done, &abort);
         let out = reader.join().expect("reader join");
         assert_eq!(out, Ok(Vec::new()));
     }
 
     #[test]
-    fn standalone_zero_ow_sddl_pipe_unblocks_via_cancel_io_ex_and_blocks_medium_il_clients() {
-        let mut rand_bytes = [0u8; 16];
-        getrandom::fill(&mut rand_bytes).expect("rng");
-        let pipe_name = format!(r"\\.\pipe\gfl-test-no-ow-{}", hex::encode(rand_bytes));
-        let pipe_w = encode_wide_nul(&pipe_name);
-        let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_STANDALONE_HELPER_SDDL)
-            .expect("zero-OW SDDL");
-        let sa = sd.as_security_attributes();
+    fn standalone_zero_ow_overlapped_pipe_abort_before_and_during_connect_never_deadlocks() {
+        // Stress 30 iterations covering abort BEFORE thread starts, immediately on spawn,
+        // and AFTER entering ConnectNamedPipe — proving zero TOCTOU deadlock under zero-OW SDDL.
+        for iter in 0..30u32 {
+            let mut rand_bytes = [0u8; 16];
+            getrandom::fill(&mut rand_bytes).expect("rng");
+            let pipe_name = format!(
+                r"\\.\pipe\gfl-test-no-ow-{iter}-{}",
+                hex::encode(rand_bytes)
+            );
+            let pipe_w = encode_wide_nul(&pipe_name);
+            let sd = OwnedSecurityDescriptor::from_sddl(RESTRICTED_STANDALONE_HELPER_SDDL)
+                .expect("zero-OW SDDL");
+            let sa = sd.as_security_attributes();
 
-        let raw_pipe = unsafe {
-            CreateNamedPipeW(
-                pipe_w.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
-                64 * 1024,
-                64 * 1024,
-                5_000,
-                &raw const sa,
-            )
-        };
-        assert!(
-            raw_pipe != INVALID_HANDLE_VALUE && !raw_pipe.is_null(),
-            "CreateNamedPipeW with zero-OW SDDL failed: {}",
-            unsafe { GetLastError() }
-        );
-        let pipe = Arc::new(SendPipeHandle(raw_pipe as isize));
-        let worker_pipe = Arc::clone(&pipe);
-        let aborted = Arc::new(AtomicBool::new(false));
-        let aborted_w = Arc::clone(&aborted);
-        let handshake = Arc::new(AtomicBool::new(false));
-        let worker_done = Arc::new(AtomicBool::new(false));
-        let worker_done_w = Arc::clone(&worker_done);
+            let raw_pipe = unsafe {
+                CreateNamedPipeW(
+                    pipe_w.as_ptr(),
+                    PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    64 * 1024,
+                    64 * 1024,
+                    5_000,
+                    &raw const sa,
+                )
+            };
+            assert!(
+                raw_pipe != INVALID_HANDLE_VALUE && !raw_pipe.is_null(),
+                "CreateNamedPipeW with zero-OW overlapped SDDL failed: {}",
+                unsafe { GetLastError() }
+            );
+            let pipe = Arc::new(SendPipeHandle(raw_pipe as isize));
+            let worker_pipe = Arc::clone(&pipe);
+            let abort = Arc::new(AbortSignal::new().expect("abort event"));
+            let abort_w = Arc::clone(&abort);
 
-        let worker = std::thread::spawn(move || -> Result<(), u32> {
-            struct DoneGuard(Arc<AtomicBool>);
-            impl Drop for DoneGuard {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                }
+            // On iteration 0, verify Medium-IL same-user client gets PermissionDenied!
+            if iter == 0 && !is_current_process_elevated() {
+                let client_err = open_pipe_client_duplex_anonymous(Path::new(&pipe_name))
+                    .expect_err("Medium-IL client must NOT open zero-OW SDDL pipe");
+                assert_eq!(client_err.kind(), std::io::ErrorKind::PermissionDenied);
             }
-            let _g = DoneGuard(worker_done_w);
-            let h = worker_pipe.0 as HANDLE;
-            let ok = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
-            if ok == 0 {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_OPERATION_ABORTED || aborted_w.load(Ordering::SeqCst) {
-                    return Ok(());
-                }
-                return Err(err);
-            }
-            Ok(())
-        });
 
-        std::thread::sleep(Duration::from_millis(30));
-        // If running non-elevated (Medium-IL), a same-user client MUST get Access Denied!
-        if !is_current_process_elevated() {
-            let client_err = open_pipe_client_duplex_anonymous(Path::new(&pipe_name))
-                .expect_err("Medium-IL client must NOT be able to open zero-OW SDDL pipe");
-            assert_eq!(client_err.kind(), std::io::ErrorKind::PermissionDenied);
+            // On even iterations < 10, fire abort BEFORE spawning worker to hammer the old TOCTOU!
+            if iter < 10 && iter % 2 == 0 {
+                abort.trigger();
+            }
+
+            let worker = std::thread::spawn(move || -> Result<bool, String> {
+                if iter % 3 == 1 {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let io_ev = OwnedEvent::new_manual_reset()?;
+                overlapped_connect_named_pipe(worker_pipe.0 as HANDLE, &abort_w, &io_ev)
+            });
+
+            if !(iter < 10 && iter % 2 == 0) {
+                if iter >= 20 {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                abort.trigger();
+            }
+
+            let t0 = Instant::now();
+            assert_eq!(worker.join().expect("worker join"), Ok(false));
+            assert!(
+                t0.elapsed() < Duration::from_millis(500),
+                "overlapped abort on iter {iter} took {:?}",
+                t0.elapsed()
+            );
         }
-
-        // CancelIoEx MUST cleanly unblock `ConnectNamedPipe` with ZERO self-connect wakeup!
-        let t0 = Instant::now();
-        wait_or_abort_pipe_worker(
-            &handshake,
-            &worker_done,
-            &aborted,
-            pipe.0 as HANDLE,
-            Path::new(&pipe_name),
-            true,
-            false,
-        );
-        assert_eq!(worker.join().expect("worker join"), Ok(()));
-        assert!(
-            t0.elapsed() < Duration::from_millis(600),
-            "CancelIoEx abort on zero-OW pipe took too long: {:?}",
-            t0.elapsed()
-        );
     }
 }

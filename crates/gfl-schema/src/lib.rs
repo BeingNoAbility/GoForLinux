@@ -30,10 +30,11 @@ pub use secrets_vault::{
     seal_secrets, seal_secrets_with_params, unseal_secrets,
 };
 pub use validation::{
-    MAX_SSH_AUTHORIZED_KEYS, ValidationError, hash_password_sha512, is_host_only_proxy_url,
-    is_password_crypt_hash, is_routable_target_proxy_url, is_safe_url, is_sha512_crypt,
-    is_valid_no_proxy, is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone,
-    redact_proxy_url_credentials, validate_hostname, validate_username,
+    MAX_SSH_AUTHORIZED_KEYS, ValidationError, hash_password, hash_password_sha512,
+    hash_password_yescrypt, is_host_only_proxy_url, is_password_crypt_hash,
+    is_routable_target_proxy_url, is_safe_url, is_sha512_crypt, is_valid_no_proxy,
+    is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone, redact_proxy_url_credentials,
+    validate_hostname, validate_username,
 };
 
 /// Current schema version written by this crate.

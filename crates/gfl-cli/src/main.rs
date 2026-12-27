@@ -149,7 +149,7 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// Hash a plain-text password read from stdin into Linux SHA-512 crypt (`$6$...`).
+    /// Hash a plain-text password read from stdin into Ubuntu 26.04 yescrypt (`$y$j9T$...`).
     HashPassword,
     /// Initialize a valid `UserIntent` JSON from host defaults and an optional recipe (reads password from stdin).
     InitIntent {
@@ -226,10 +226,12 @@ enum Command {
         #[arg(long)]
         secrets_passphrase_file: Option<PathBuf>,
     },
-    /// Pre-download Flathub OSTree static deltas into a reusable `GFL_VAULT` staging folder.
+    /// Pre-download offline APT `.sqfs` and Flathub OSTree `.sqfs` into a reusable `GFL_VAULT` staging folder.
     PrefetchPackages {
         #[arg(long)]
         intent: PathBuf,
+        #[arg(long)]
+        iso: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
         #[arg(long)]
@@ -483,9 +485,10 @@ async fn run(cli: Cli) -> Result<(), CliError> {
         } => commands::usb::cmd_export_vm(&cat, intent, out, secrets_passphrase_file),
         Command::PrefetchPackages {
             intent,
+            iso,
             out,
             no_mirrors,
-        } => commands::download::cmd_prefetch_packages(&cat, intent, out, !no_mirrors).await,
+        } => commands::download::cmd_prefetch_packages(&cat, intent, iso, out, !no_mirrors).await,
         Command::DownloadIso {
             distro,
             out,
