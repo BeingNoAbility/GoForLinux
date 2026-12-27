@@ -353,6 +353,7 @@ fn real_ubuntu_iso_manifest_and_gpt3_sealed_image() {
         efi_binaries: Some(efi),
         offline_cache_dir: Some(cache_dir),
         cancel: None,
+        ..Default::default()
     };
     let rep =
         build_virtual_usb_with_options(&iso_path, &payload, &out_path, &opts, &mut |_| {}).unwrap();
@@ -365,5 +366,170 @@ fn real_ubuntu_iso_manifest_and_gpt3_sealed_image() {
     println!(
         "Wave-2 GPT3 sealed-secrets virtual USB verified: {} bytes, iso_sha256={}, verified_files={}",
         img_len, vrep.iso_sha256, vrep.verified_files_count
+    );
+}
+
+#[test]
+#[ignore = "requires GFL_REAL_UBUNTU_ISO + GFL_L2G_TARGET_PATH (mounted 64 GiB dynamic VHDX raw disk) + GFL_L2G_TARGET_BYTES"]
+fn real_l2g_gpt4_device_write_and_verify() {
+    use std::collections::BTreeMap;
+
+    use gfl_adapter::{PayloadGenOptions, generate_payload_with_options};
+    use gfl_engine::build_http_client_for_proxy;
+    use gfl_engine::download::{EfiAcquireRequest, acquire_paired_ubuntu_efi_binaries};
+    use gfl_schema::{
+        AccentColor, ColorScheme, DesktopLayout, ExperienceConfig, IdentityConfig, L2gGptIds,
+        LocalizationConfig, NetworkConfig, OutputConfig, OutputMode, RegionProfile, SCHEMA_VERSION,
+        SafetyMode, TargetConfig, WifiConfig, WifiSecurity, hash_password_yescrypt,
+    };
+    use gfl_usb::{verify_usb_image_aligned, write_usb_device};
+
+    let iso_path =
+        PathBuf::from(std::env::var("GFL_REAL_UBUNTU_ISO").expect("set GFL_REAL_UBUNTU_ISO"));
+    let target_path =
+        PathBuf::from(std::env::var("GFL_L2G_TARGET_PATH").expect("set GFL_L2G_TARGET_PATH"));
+    let target_bytes: u64 = std::env::var("GFL_L2G_TARGET_BYTES")
+        .expect("set GFL_L2G_TARGET_BYTES")
+        .parse()
+        .expect("valid byte count");
+    let ssh_pubkey = std::env::var("GFL_L2G_SSH_PUBKEY_PATH")
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let cat: RemoteCatalog = serde_json::from_str(
+        &fs::read_to_string(repo_root.join("catalog/catalog.v1.json")).unwrap(),
+    )
+    .unwrap();
+
+    let mut intent = UserIntent {
+        schema_version: SCHEMA_VERSION,
+        target: TargetConfig {
+            distro_id: "ubuntu-26.04-lts-desktop".into(),
+            safety_mode: SafetyMode::InteractiveStorage,
+            include_live_entry: true,
+            target_disk_serial: None,
+        },
+        identity: IdentityConfig {
+            display_name: "GFL L2G Tester".into(),
+            username: "gfluser".into(),
+            password_sha512: hash_password_yescrypt("GflL2gE2ePass!26").unwrap(),
+            hostname: "gfl-l2g-e2e".into(),
+            auto_login: false,
+            ssh_authorized_keys: ssh_pubkey.into_iter().collect(),
+            enable_ssh_server: true,
+            git_name: Some("GFL E2E".into()),
+            git_email: Some("e2e@goforlinux.test".into()),
+        },
+        localization: LocalizationConfig {
+            locale: "zh_CN.UTF-8".into(),
+            timezone: "Asia/Shanghai".into(),
+            keyboard_layout: "us".into(),
+            keyboard_variant: None,
+            region_profile: RegionProfile::Cn,
+        },
+        network: NetworkConfig {
+            wifi: Some(WifiConfig {
+                ssid: "GflTestWiFi".into(),
+                psk: Some("GflTestWifiSecret99".into()),
+                security: Some(WifiSecurity::WpaPsk),
+                hidden: false,
+                inherited_from_windows: false,
+            }),
+            proxy: Default::default(),
+        },
+        mirrors: Default::default(),
+        experience: ExperienceConfig {
+            color_scheme: ColorScheme::Dark,
+            accent_color: AccentColor::Teal,
+            desktop_layout: DesktopLayout::Windows,
+            zero_snap_experience: true,
+            togo_nvidia_open: false,
+            ..Default::default()
+        },
+        software: Default::default(),
+        output: OutputConfig {
+            mode: OutputMode::LinuxToGo,
+            togo_shared_exfat_gib: 8,
+            ..Default::default()
+        },
+    };
+    intent.mirrors.use_mirrors = true;
+    intent.validate().expect("valid L2G intent");
+
+    let spec = cat.distro(&intent.target.distro_id).unwrap();
+    let client = build_http_client_for_proxy(&intent.network.proxy).unwrap();
+    let efi_cache = gfl_engine::default_cache_root().join("isos");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let paired_efi = rt
+        .block_on(acquire_paired_ubuntu_efi_binaries(
+            &client,
+            &EfiAcquireRequest {
+                cat: &cat,
+                spec,
+                cache_dir: Some(&efi_cache),
+                region: intent.localization.region_profile,
+                timezone: &intent.localization.timezone,
+                preferred_pkg_mirrors: &intent.mirrors.pkg,
+                use_mirrors: intent.mirrors.use_mirrors,
+            },
+        ))
+        .expect("acquire paired Canonical Ubuntu 26.04 EFI binaries");
+
+    let payload = generate_payload_with_options(
+        &intent,
+        &cat,
+        &PayloadGenOptions {
+            secrets_passphrase: Some("GflL2gE2ePass!26"),
+            vault_sha256: BTreeMap::new(),
+            l2g_seed_override: Some("gfl-phase-a-hyperv-e2e-seed"),
+        },
+    )
+    .expect("generate L2G Stage-0 payload");
+    let l2g = payload.l2g.as_ref().expect("l2g spec");
+    let ids = L2gGptIds::from_seed(&l2g.gpt_seed);
+
+    let mut dev = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&target_path)
+        .expect("open target raw disk/image");
+
+    let opts = UsbWriteOptions {
+        efi_binaries: Some(paired_efi),
+        offline_cache_dir: None,
+        cancel: None,
+        ..Default::default()
+    };
+    let rep = write_usb_device(
+        &iso_path,
+        &payload,
+        &mut dev,
+        target_bytes,
+        4096,
+        &opts,
+        &mut |_| {},
+    )
+    .expect("write GPT-4 L2G disk");
+    assert_eq!(rep.layout, UsbLayout::Gpt4LinuxToGo);
+
+    let vrep =
+        verify_usb_image_aligned(&mut dev, target_bytes, 4096, &mut |_| {}).expect("verify GPT-4");
+    assert_eq!(vrep.layout, UsbLayout::Gpt4LinuxToGo);
+    assert!(vrep.gpt_valid);
+
+    println!(
+        "RUST_L2G_FLASHED layout={:?} disk_guid={} p1={} p2={} p3={} p4={} root_uuid={} iso_sha256={} verified_files={}",
+        vrep.layout,
+        ids.disk_guid,
+        ids.p1_partuuid,
+        ids.p2_partuuid,
+        ids.p3_partuuid,
+        ids.p4_partuuid,
+        ids.root_fs_uuid,
+        vrep.iso_sha256,
+        vrep.verified_files_count
     );
 }

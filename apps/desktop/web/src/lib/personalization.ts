@@ -394,6 +394,7 @@ export function normalizeExperienceConfig(raw: Record<string, unknown>): Experie
   const dualboot = optEnum(raw.dualboot_default_os, VALID_DUALBOOT, "ubuntu", "experience.dualboot_default_os");
   const devToolchain = optBool(raw.dev_toolchain, false, "experience.dev_toolchain");
   const container = optEnum(raw.container_runtime, VALID_CONTAINERS, "none", "experience.container_runtime");
+  const togoNvidiaOpen = optBool(raw.togo_nvidia_open, false, "experience.togo_nvidia_open");
 
   return {
     ime_preset: ime,
@@ -419,6 +420,7 @@ export function normalizeExperienceConfig(raw: Record<string, unknown>): Experie
     ...(palette !== "ubuntu" ? { terminal_palette: palette } : {}),
     ...(dualboot !== "ubuntu" ? { dualboot_default_os: dualboot } : {}),
     zero_snap_experience: optBool(raw.zero_snap_experience, true, "experience.zero_snap_experience"),
+    ...(togoNvidiaOpen ? { togo_nvidia_open: true } : {}),
     ...(devToolchain ? { dev_toolchain: true } : {}),
     ...(container !== "none" ? { container_runtime: container } : {}),
   };

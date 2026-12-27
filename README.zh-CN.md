@@ -2,7 +2,7 @@
 
 **[English](README.md)** | **简体中文**
 
-GoForLinux 是一款跨平台 Linux 启动盘制作工作台，提供 Windows、macOS、Linux 桌面客户端、[在线配方工坊](https://beingnoability.github.io/GoForLinux/)与 `gfl` 命令行工具。通过 4 步极简向导预先配好桌面体验、语言、输入法、显卡驱动、Wi-Fi、区域高速镜像源与 Flatpak/DEB 应用，一键制作**零改原版 ISO、原生态支持 UEFI Secure Boot 的 Ubuntu 26.04 LTS（纯净 Flatpak 版）安装启动盘**，或对任意本地 Linux ISO 进行逐字节校验直刷。
+GoForLinux 是一款跨平台 Linux 启动盘制作工作台，提供 Windows、macOS、Linux 桌面客户端、[在线配方工坊](https://beingnoability.github.io/GoForLinux/)与 `gfl` 命令行工具。通过 4 步极简向导预先配好桌面体验、语言、输入法、显卡驱动、Wi-Fi、区域高速镜像源与 Flatpak/DEB 应用，一键制作**零改原版 ISO、原生态支持 UEFI Secure Boot 的 Ubuntu 26.04 LTS（纯净 Flatpak 版）装机启动盘**、**即插即用的零黄金镜像便携式 Linux To Go 移动硬盘**（绝不触碰宿主机 Windows 硬盘、BIOS NVRAM 与 BitLocker），或对任意本地 Linux ISO 进行逐字节校验直刷。
 
 - **在线配方工坊（免安装网页版）**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 在浏览器中定制系统与软件组合（零敏感凭据），生成 `#r=` 分享链接并一键唤醒桌面客户端。
 - **下载桌面客户端与 CLI**：[GitHub Releases 最新版](https://github.com/BeingNoAbility/GoForLinux/releases/latest)（支持 Windows x64、macOS Apple Silicon 与 Linux x86_64）
@@ -17,6 +17,9 @@ GoForLinux 是一款跨平台 Linux 启动盘制作工作台，提供 Windows、
 - **6 重零 Snap 纯净 Flatpak 体验**：预装 Flatpak Firefox 与 GNOME Software（`gnome-software-plugin-flatpak`，并用 APT 优先级 `-1` 禁止拉入 `gnome-software-plugin-snap`），自动接管默认浏览器与商店入口、隐藏 Snap 商店图标并启用 Wayland + XWayland 原生分数缩放，同时保留底层 `snapd` 不破坏系统升级链。
 - **GNOME 50 原生桌面个性化与实时可视化预览**：开箱预配浅/深色主题、护眼夜览、10 组原生强调色（1:1 同步 `Yaru-*`）、6 组 Ubuntu 26.04 内置壁纸（零额外空间）、3 种原生 `ubuntu-dock` 布局（类 Windows / 类 macOS / 经典 Ubuntu）、显式默认浏览器、触控板/时间/CapsLock 手感、原生 IBus 全拼/6 种双拼/Rime、Bash/Zsh/Fish、编程字体与 8 组 Ptyxis 50.1 内置终端配色，配合零凭据实时预览卡与一键 `#r=` 场景风格预设。
 - **安全默认双系统 + 双系统体检医生（Dual-Boot Doctor）**：默认 `interactive-sections: [storage]` 绝不静默清空 Windows；内置 ESP 剩余空间检测（`< 30 MiB` 阻断 / `< 40 MiB` 警告）、Windows 快速启动一键开关、UEFI 引导顺序修复、Intel RST/VMD 与 BitLocker 检查，以及按盘未分配空间扫描。
+- **便携式随身 Linux To Go（零黄金镜像 GPT 四分区 Ubuntu 26.04 LTS）**：
+  - **预分区 GPT-4 布局（需 `>= 64 GiB` 外置移动固态硬盘）**：`P1`（`512 MiB` `EF00` FAT32 `CIDATA`，永久 `/boot/efi`）+ `P2`（原样官方 ISO，永久离线救援）+ `P3`（Windows/macOS/Linux 跨系统共享 `exFAT` `GFL_VAULT`，Windows 唯一可见盘符）+ `P4`（`GFL_ROOT` 持久化 ext4 根分区，首次启动由 `gfl-agent materialize-togo` 离线自动物化约 2–4 分钟，全程内存回环暂存 EFI 并单次原子切换引导）。
+  - **6 层宿主机隔离与跨机漫游**：启动期 `gfl-agent isolate-host` 动态隐藏宿主机内置硬盘（含 BitLocker/LVM/RAID）并关闭本盘 USB autosuspend；`dpkg-divert` `grub-multi-install` 包装器在未来每次 `apt upgrade` 中强加 `--no-nvram`、原子锁步同步 `EFI/BOOT/grubx64.efi` 并清除 `fbx64.efi`/`BOOTX64.CSV`；通用 `dracut`（`hostonly="no"`）、ZRAM（`zstd`）、可选 Canonical 预签名 `nvidia-driver-595-open`（RTX 20+，零 DKMS/MOK），以及 GRUB 永久离线救援/恢复出厂入口（人工输入 `RESET` 确认且绝不触碰 `P3` 用户文件）。
 
 ### Tier 2 — 任意 Linux ISO 校验直刷与虚拟化导出
 - **Raw ISO Pass-Through（任意 Linux 发行版直刷）**：将任意本地 Linux ISO 逐字节刷入 U 盘，支持扩容假 U 盘检测与 100% 4K 对齐绕页缓存 SHA-256 回读校验。

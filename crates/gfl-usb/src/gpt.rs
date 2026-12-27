@@ -2,8 +2,6 @@
 
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use sha2::{Digest, Sha256};
-
 pub const LBA: u64 = 512;
 const ENTRIES: u32 = 128;
 const ENTRY_SIZE: u32 = 128;
@@ -32,6 +30,7 @@ pub struct GptPartition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedGptPartition {
     pub type_guid: [u8; 16],
+    pub unique_guid: [u8; 16],
     pub name: String,
     pub first_lba: u64,
     pub last_lba: u64,
@@ -79,14 +78,9 @@ pub fn guid_bytes(s: &str) -> [u8; 16] {
     parse_guid_bytes(s).expect("invalid static GPT GUID constant")
 }
 
-/// Deterministic v4-shaped GUID from a seed (reproducible images).
+/// Deterministic v4-shaped GUID from a seed (single source of truth shared with `gfl-schema`).
 fn derived_guid(seed: &str) -> [u8; 16] {
-    let h = Sha256::digest(seed.as_bytes());
-    let mut b = [0u8; 16];
-    b.copy_from_slice(&h[..16]);
-    b[7] = (b[7] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    b
+    gfl_schema::derived_gpt_guid_bytes(seed)
 }
 
 /// First/last usable LBAs for a disk of `total_lbas`.
@@ -398,6 +392,14 @@ pub fn verify_gpt<R: Read + Seek>(
     dev: &mut R,
     device_len: u64,
 ) -> io::Result<Vec<VerifiedGptPartition>> {
+    verify_gpt_with_disk_guid(dev, device_len).map(|(_, parts)| parts)
+}
+
+/// Same as [`verify_gpt`] while also returning the verified on-disk GPT Disk GUID bytes.
+pub fn verify_gpt_with_disk_guid<R: Read + Seek>(
+    dev: &mut R,
+    device_len: u64,
+) -> io::Result<([u8; 16], Vec<VerifiedGptPartition>)> {
     let total_lbas = device_len / LBA;
     if total_lbas < MIN_GPT_LBAS {
         return Err(io::Error::new(
@@ -565,6 +567,8 @@ pub fn verify_gpt<R: Read + Seek>(
         if type_guid == [0u8; 16] {
             continue;
         }
+        let mut unique_guid = [0u8; 16];
+        unique_guid.copy_from_slice(&e[16..32]);
         let first_lba = u64::from_le_bytes(e[32..40].try_into().unwrap());
         let last_lba = u64::from_le_bytes(e[40..48].try_into().unwrap());
         if first_lba < pri.first_usable_lba
@@ -587,6 +591,7 @@ pub fn verify_gpt<R: Read + Seek>(
         let name = String::from_utf16_lossy(&u16_name);
         parts.push(VerifiedGptPartition {
             type_guid,
+            unique_guid,
             name,
             first_lba,
             last_lba,
@@ -601,7 +606,7 @@ pub fn verify_gpt<R: Read + Seek>(
             ));
         }
     }
-    Ok(parts)
+    Ok((pri.disk_guid, parts))
 }
 
 #[cfg(test)]

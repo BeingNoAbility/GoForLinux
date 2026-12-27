@@ -21,6 +21,7 @@ pub mod fake_capacity;
 pub mod fat32;
 pub mod gpt;
 pub mod iso;
+pub mod l2g;
 pub mod offline_stage;
 pub mod restore;
 pub mod target;
@@ -46,6 +47,7 @@ pub use exporters::export_vm_seed_iso;
 pub use fake_capacity::probe_fake_capacity_tail_lba;
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
+pub use l2g::{L2G_MIN_P3_BYTES, L2gPlanParams, plan_gpt4_l2g_partitions, preflight_gpt4_l2g_iso};
 pub use offline_stage::offline_cache_partition_bytes;
 pub use restore::{
     MAX_RESTORE_FAT32_BYTES, RestoreReport, restore_usb_device, restore_usb_device_cancellable,
@@ -80,6 +82,9 @@ pub const MIN_VAULT_BYTES: u64 = 64 * 1024 * 1024;
 pub enum UsbLayout {
     /// GPT 3-Partition: `P1 (96 MiB EF00 FAT32 CIDATA)` + `P2 (Raw ISO)` + `P3 (GFL_VAULT)`.
     Gpt3Partition,
+    /// GPT 4-Partition Linux To Go: `P1 (512 MiB EF00 CIDATA)` + `P2 (Raw ISO Rescue)` +
+    /// `P3 (exFAT GFL_VAULT Share)` + `P4 (Unformatted ext4 Portable Root)`.
+    Gpt4LinuxToGo,
     /// Tier-2 raw byte-for-byte ISO pass-through written directly to LBA 0.
     RawIsoPassThrough,
 }
@@ -120,6 +125,10 @@ pub struct UsbWriteOptions {
     pub offline_cache_dir: Option<PathBuf>,
     /// Optional cooperative cancellation flag polled on every sector-aligned device I/O boundary.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Test/virtual-image override for the `64 GiB` physical disk floor in [`UsbLayout::Gpt4LinuxToGo`].
+    pub l2g_min_disk_bytes_override: Option<u64>,
+    /// Explicit disk size used by [`build_virtual_usb_with_options`] for Linux To Go virtual disks.
+    pub l2g_virtual_disk_bytes: Option<u64>,
 }
 
 #[derive(Debug, Error)]
@@ -239,7 +248,7 @@ fn sha256_hex_slice(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-fn resolve_efi_binaries(
+pub(crate) fn resolve_efi_binaries(
     iso_path: &Path,
     options: &UsbWriteOptions,
 ) -> Result<EfiBootBinaries, UsbError> {
@@ -329,6 +338,26 @@ fn plan_gpt3_partitions(
             last_lba: p3_last,
         },
     ])
+}
+
+/// Validate ISO readability, UEFI loader presence, offline cache entries, and target drive size
+/// BEFORE prompting elevation or touching a physical block device (auto-dispatches GPT-3 vs GPT-4).
+pub fn preflight_usb_iso(
+    iso_path: &Path,
+    payload: &GeneratedPayload,
+    target_device_bytes: Option<u64>,
+    options: &UsbWriteOptions,
+) -> Result<u64, UsbError> {
+    if let Some(ref l2g_spec) = payload.l2g {
+        preflight_gpt4_l2g_iso(
+            iso_path,
+            target_device_bytes,
+            l2g_spec.shared_exfat_gib,
+            options,
+        )
+    } else {
+        preflight_gpt3_iso(iso_path, target_device_bytes, options)
+    }
 }
 
 /// Validate ISO readability, UEFI loader presence, offline cache entries, and target drive size
@@ -463,7 +492,38 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         None => (MIN_VAULT_BYTES, None),
     };
 
-    let parts = plan_gpt3_partitions(total_lbas, iso_size_bytes, min_p3_bytes, cap_p3_bytes)?;
+    let (layout, parts, seed, l2g_disk_guid) = if let Some(ref l2g_spec) = payload.l2g {
+        if let Some((_, entries)) = &cache_entries
+            && !offline_stage::is_flat_sqfs_vault(entries)
+        {
+            return Err(UsbError::Layout(
+                "Linux To Go P3 (GFL_VAULT) requires flat SquashFS vault files (`*.sqfs` + `gfl-cache-manifest.json`); nested directories are not supported".into(),
+            ));
+        }
+        let p4_parts = l2g::plan_gpt4_l2g_partitions(&L2gPlanParams {
+            total_lbas,
+            iso_size_bytes,
+            min_p3_bytes,
+            requested_p3_gib: l2g_spec.shared_exfat_gib,
+            min_disk_bytes_override: options.l2g_min_disk_bytes_override,
+        })?;
+        let ids = gfl_schema::L2gGptIds::from_seed(&l2g_spec.gpt_seed);
+        (
+            UsbLayout::Gpt4LinuxToGo,
+            p4_parts.to_vec(),
+            l2g_spec.gpt_seed.clone(),
+            Some(ids.disk_guid),
+        )
+    } else {
+        let p3_parts =
+            plan_gpt3_partitions(total_lbas, iso_size_bytes, min_p3_bytes, cap_p3_bytes)?;
+        (
+            UsbLayout::Gpt3Partition,
+            p3_parts.to_vec(),
+            format!("gfl-gpt3:{}:{}", payload.distro_id, iso_size_bytes),
+            None,
+        )
+    };
     let p1_offset = parts[0].first_lba * gpt::LBA;
     let p1_len = (parts[0].last_lba - parts[0].first_lba + 1) * gpt::LBA;
     let p2_offset = parts[1].first_lba * gpt::LBA;
@@ -496,7 +556,6 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         aligned.write_all(&zeros)?;
     }
 
-    let seed = format!("gfl-gpt3:{}:{}", payload.distro_id, iso_size_bytes);
     gpt::write_gpt(&mut aligned, total_lbas, &parts, &seed)?;
 
     // 1. Stream the untouched raw official ISO directly into P2 while computing SHA-256 on the fly!
@@ -632,8 +691,18 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         false
     };
 
-    // 3. Populate P1 (`96 MiB`, `EF00` FAT32 label `CIDATA`) with paired EFI binaries,
-    //    `/EFI/ubuntu/grub.cfg`, `user-data`/`meta-data`/`gfl/payload/*`, and `gfl/flash-manifest.json`.
+    // 2b. For GPT-4 Linux To Go, wipe ONLY the first and last 4 MiB of unformatted P4 (`GFL_ROOT`).
+    if layout == UsbLayout::Gpt4LinuxToGo
+        && let Some(p4) = parts.get(3)
+    {
+        let p4_offset = p4.first_lba * gpt::LBA;
+        let p4_len = (p4.last_lba - p4.first_lba + 1) * gpt::LBA;
+        l2g::zero_p4_edges(&mut aligned, p4_offset, p4_len)?;
+    }
+
+    // 3. Populate P1 (`96 MiB` GPT-3 or `512 MiB` GPT-4 L2G, `EF00` FAT32 label `CIDATA`) with
+    //    paired EFI binaries, `/EFI/ubuntu/grub.cfg`, `user-data`/`meta-data`/`gfl/payload/*`,
+    //    and `gfl/flash-manifest.json`.
     let mut p1_builder = Fat32Builder::new(
         &mut aligned,
         p1_offset,
@@ -680,10 +749,11 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         schema_version: 2,
         distro_id: payload.distro_id.clone(),
         adapter_id: payload.adapter_id.clone(),
-        layout: UsbLayout::Gpt3Partition,
+        layout,
         iso_size_bytes,
         iso_sha256: iso_sha256.clone(),
         has_offline_cache,
+        l2g_disk_guid,
         verified_files,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -711,7 +781,7 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
     });
 
     Ok(WriteReport {
-        layout: UsbLayout::Gpt3Partition,
+        layout,
         iso_size_bytes,
         iso_sha256,
         files_written,
@@ -836,7 +906,13 @@ pub fn build_virtual_usb_with_options(
         }
         None => MIN_VAULT_BYTES,
     };
-    let total_bytes = mib + DUAL_ESP_BYTES + iso_mib * mib + p3_bytes + 4 * mib;
+    let total_bytes = if payload.l2g.is_some() {
+        options
+            .l2g_virtual_disk_bytes
+            .unwrap_or(gfl_schema::L2G_MIN_DISK_BYTES)
+    } else {
+        mib + DUAL_ESP_BYTES + iso_mib * mib + p3_bytes + 4 * mib
+    };
 
     if let Some(parent) = out_img.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;

@@ -64,7 +64,12 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
     let x = &i.experience;
 
     let mut badges = Vec::new();
-    if x.auto_gpu_driver {
+    if i.output.mode == gfl_schema::OutputMode::LinuxToGo {
+        badges.push("Portable Linux To Go (GPT-4) / 便携式随身 Linux SSD");
+        if x.togo_nvidia_open {
+            badges.push("Pre-signed NVIDIA Open (RTX 20+) / 官方预签名 NVIDIA 开源驱动");
+        }
+    } else if x.auto_gpu_driver {
         badges.push("Auto GPU Driver / 显卡驱动");
     }
     if x.multimedia_codecs {

@@ -384,6 +384,87 @@ def cmd_generated(args: argparse.Namespace, rec: ContractRecorder) -> None:
                     iso_ok = f.read(5) == b"CD001"
             rec.check("G-01", f"{did}:export-vm-iso", iso_ok, f"seed ISO valid ISO9660 ({vm_iso.stat().st_size if vm_iso.is_file() else 0} bytes)")
 
+            # U-09: Linux To Go (GPT-4 Zero-Golden-Image Stage-0) static contract
+            l2g_intent = make_synthetic_intent(did)
+            l2g_intent["output"] = {"mode": "linux_to_go", "togo_shared_exfat_gib": 8}
+            l2g_intent_path = tmp / f"{did}-l2g.json"
+            l2g_intent_path.write_text(json.dumps(l2g_intent, indent=2))
+            l2g_dir = tmp / f"gen-{did}-l2g"
+            r_l2g = run_cmd([
+                str(gfl_bin),
+                "generate",
+                "--intent",
+                str(l2g_intent_path),
+                "--out",
+                str(l2g_dir),
+                "--secrets-passphrase-file",
+                str(pass_file),
+            ])
+            rec.check("U-09", f"{did}:l2g-generate", r_l2g.returncode == 0, r_l2g.stdout.strip() or r_l2g.stderr.strip())
+            if r_l2g.returncode == 0:
+                l2g_grub = l2g_dir / "EFI" / "ubuntu" / "grub.cfg"
+                if l2g_grub.is_file():
+                    lg_ok, lg_msg = check_grub_syntax(l2g_grub)
+                    rec.check("U-09", f"{did}:l2g-grub-syntax", lg_ok, lg_msg)
+                    lg_txt = l2g_grub.read_text(encoding="utf-8")
+                    rec.check(
+                        "U-09",
+                        f"{did}:l2g-grub-isolation-pins",
+                        "live-media=/dev/disk/by-partuuid/" in lg_txt
+                        and "fsck.mode=skip" in lg_txt
+                        and "systemd.gpt_auto=0" in lg_txt
+                        and "rd.systemd.gpt_auto=0" in lg_txt
+                        and "gfl.l2g.stage=bootstrap" in lg_txt
+                        and "gfl.l2g.disk_guid=" in lg_txt
+                        and "gfl.l2g.p4=" in lg_txt,
+                        "Stage-0 GRUB pins live-media PARTUUID, fsck.mode=skip, host isolation flags, and GPT-4 UUIDs",
+                    )
+                else:
+                    rec.check("U-09", f"{did}:l2g-grub-present", False, "missing EFI/ubuntu/grub.cfg")
+
+                l2g_ud = (l2g_dir / "user-data").read_text(encoding="utf-8")
+                rec.check(
+                    "U-09",
+                    f"{did}:l2g-stage0-pure-nocloud",
+                    l2g_ud.startswith("#cloud-config\n")
+                    and "autoinstall:" not in l2g_ud
+                    and "/tmp/gfl-bin" in l2g_ud
+                    and "materialize-togo" in l2g_ud
+                    and "top-secret-proxy-pw" not in l2g_ud,
+                    "Stage-0 user-data is pure NoCloud without autoinstall:, copies gfl-agent to /tmp/gfl-bin, and leaks zero secrets",
+                )
+
+                l2g_leaked = [
+                    str(p.relative_to(l2g_dir))
+                    for p in l2g_dir.rglob("*")
+                    if p.is_file() and b"top-secret-proxy-pw" in p.read_bytes()
+                ]
+                rec.check("U-09", f"{did}:l2g-zero-plaintext-secrets", len(l2g_leaked) == 0, f"leaked={l2g_leaked}")
+
+                l2g_manifest_p = l2g_dir / "gfl" / "payload" / "manifest.json"
+                l2g_nonce_p = l2g_dir / "gfl" / "l2g-nonce.json"
+                l2g_boot_p = l2g_dir / "gfl" / "l2g-bootstrap.json"
+                l2g_entries = json.loads(l2g_manifest_p.read_text(encoding="utf-8")) if l2g_manifest_p.is_file() else []
+                l2g_meta_entry = next((e for e in l2g_entries if e["dest"].endswith("plan-meta.json")), None)
+                l2g_meta_raw = (l2g_manifest_p.parent / l2g_meta_entry["staged"]).read_text(encoding="utf-8") if l2g_meta_entry else ""
+                l2g_meta_obj = json.loads(l2g_meta_raw) if l2g_meta_raw else {}
+                l2g_iso_svc = next((e for e in l2g_entries if e["dest"].endswith("gfl-l2g-isolate-host.service")), None)
+                nonce_obj = json.loads(l2g_nonce_p.read_text(encoding="utf-8")) if l2g_nonce_p.is_file() else {}
+                boot_obj = json.loads(l2g_boot_p.read_text(encoding="utf-8")) if l2g_boot_p.is_file() else {}
+                rec.check(
+                    "U-09",
+                    f"{did}:l2g-meta-isolation-and-nonce",
+                    l2g_meta_obj.get("linux_to_go") is True
+                    and l2g_meta_obj.get("dualboot_safe") is False
+                    and l2g_meta_obj.get("auto_gpu_driver") is False
+                    and "$6$" not in l2g_meta_raw
+                    and "$y$" not in l2g_meta_raw
+                    and l2g_iso_svc is not None
+                    and bool(nonce_obj.get("nonce"))
+                    and nonce_obj.get("nonce") == boot_obj.get("nonce") == l2g_meta_obj.get("togo_nonce"),
+                    "plan-meta.json enforces linux_to_go/!dualboot_safe/!auto_gpu_driver, zero password hash, stages gfl-l2g-isolate-host.service, and matches nonce across files",
+                )
+
         # G-07: Negative proxy boundaries
         ubuntu_id = cat["distros"][0]["id"]
         bad_loopback = make_synthetic_intent(ubuntu_id)

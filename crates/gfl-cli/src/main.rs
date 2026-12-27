@@ -261,7 +261,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Build a rootless GPT 3-Partition UEFI disk image for QEMU/OVMF / Hyper-V.
+    /// Build a rootless GPT-3 Installer or GPT-4 Linux To Go UEFI disk image for QEMU/OVMF / Hyper-V.
     BuildVirtualUsb {
         #[arg(long)]
         intent: PathBuf,
@@ -275,6 +275,9 @@ enum Command {
         offline_cache_dir: Option<PathBuf>,
         #[arg(long)]
         secrets_passphrase_file: Option<PathBuf>,
+        /// Optional virtual disk size in GiB for Linux To Go images (defaults to 64 GiB).
+        #[arg(long)]
+        virtual_disk_gib: Option<u64>,
         #[arg(long)]
         no_mirrors: bool,
     },
@@ -519,6 +522,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             bundle_packages,
             offline_cache_dir,
             secrets_passphrase_file,
+            virtual_disk_gib,
             no_mirrors,
         } => {
             commands::usb::cmd_build_virtual_usb(
@@ -530,6 +534,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     bundle_packages,
                     offline_cache_dir,
                     secrets_passphrase_file,
+                    virtual_disk_gib,
                     use_mirrors: !no_mirrors,
                 },
             )

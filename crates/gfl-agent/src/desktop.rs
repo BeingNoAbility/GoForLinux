@@ -731,6 +731,15 @@ mod tests {
             online_guided: vec![],
             target_disk_serial: None,
             vault_sha256: std::collections::BTreeMap::new(),
+            linux_to_go: false,
+            togo_disk_guid: None,
+            togo_p1_partuuid: None,
+            togo_p2_partuuid: None,
+            togo_p3_partuuid: None,
+            togo_p4_partuuid: None,
+            togo_root_fs_uuid: None,
+            togo_nonce: None,
+            togo_nvidia_open: false,
         };
         crate::sys::write_file_mode(
             &paths.plan_meta_path(),

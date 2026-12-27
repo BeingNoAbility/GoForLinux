@@ -496,6 +496,7 @@ mod tests {
                 vm_seed_label: "CIDATA".into(),
                 vm_seed_files: vec![],
                 vm_seed_kernel_args: vec![],
+                l2g: None,
             },
             allow_fixed_usb: false,
             expected_size: None,
@@ -553,6 +554,7 @@ mod tests {
                 vm_seed_label: "CIDATA".into(),
                 vm_seed_files: vec![],
                 vm_seed_kernel_args: vec![],
+                l2g: None,
             },
             allow_fixed_usb: false,
             expected_size: None,
@@ -779,6 +781,7 @@ mod tests {
                     target_disk_id: Some("/dev/sdb".into()),
                     iso_source: IsoSource::default(),
                     bundle_offline_packages: true,
+                    ..Default::default()
                 },
             };
 

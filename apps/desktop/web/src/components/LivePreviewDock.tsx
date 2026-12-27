@@ -22,6 +22,7 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
   const uiLang = useAppStore((s) => s.uiLang);
   const isTauri = useAppStore((s) => s.isTauri);
   const step = useAppStore((s) => s.step);
+  const outputMode = useAppStore((s) => s.output.mode);
   const experience = useAppStore((s) => s.experience);
   const software = useAppStore((s) => s.software);
   const username = useAppStore((s) => s.username);
@@ -121,7 +122,7 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
 
           <div className="flex items-center gap-1.5 shrink-0">
             <span className="hidden sm:inline-flex text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-success-soft text-success-fg border border-success-border">
-              {p.offlineBadge}
+              {outputMode === "linux_to_go" ? p.modePortableBadge : p.offlineBadge}
             </span>
 
             {/* Narrow (< lg): Flush Collapse / Expand */}

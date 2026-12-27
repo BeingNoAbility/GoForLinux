@@ -24,6 +24,7 @@ export function PersonalizeDesktopPanel() {
   const t = useAppStore((s) => s.t);
   const uiLang = useAppStore((s) => s.uiLang);
   const safetyMode = useAppStore((s) => s.safetyMode);
+  const outputMode = useAppStore((s) => s.output.mode);
   const experience = useAppStore((s) => s.experience);
   const setExperience = useAppStore((s) => s.setExperience);
   const applyPersonaPreset = useAppStore((s) => s.applyPersonaPreset);
@@ -353,7 +354,7 @@ export function PersonalizeDesktopPanel() {
               </div>
             </div>
 
-            {safetyMode === "interactive_storage" && (
+            {safetyMode === "interactive_storage" && outputMode !== "linux_to_go" && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">
                 <label htmlFor="gfl-select-dualboot-os" className="text-xs font-medium text-fg-primary">
                   {p.dualbootDefaultLabel}

@@ -132,6 +132,7 @@ where
         efi_binaries: spec.efi_binaries,
         offline_cache_dir: spec.offline_cache_dir,
         cancel: spec.cancel,
+        ..Default::default()
     };
 
     let mut raw = svc.open_raw_usb_verified(
@@ -237,11 +238,28 @@ pub fn build_virtual_usb_image_cancellable(
     cancel: Option<Arc<AtomicBool>>,
     on_progress: &mut dyn FnMut(WriteProgress),
 ) -> Result<(WriteReport, UsbVerifyReport), EngineError> {
-    let opts = UsbWriteOptions {
-        efi_binaries,
-        offline_cache_dir,
-        cancel: cancel.clone(),
-    };
+    build_virtual_usb_image_with_options(
+        iso,
+        payload,
+        out,
+        UsbWriteOptions {
+            efi_binaries,
+            offline_cache_dir,
+            cancel,
+            ..Default::default()
+        },
+        on_progress,
+    )
+}
+
+pub fn build_virtual_usb_image_with_options(
+    iso: &Path,
+    payload: &GeneratedPayload,
+    out: &Path,
+    opts: UsbWriteOptions,
+    on_progress: &mut dyn FnMut(WriteProgress),
+) -> Result<(WriteReport, UsbVerifyReport), EngineError> {
+    let cancel = opts.cancel.clone();
     let report = build_virtual_usb_with_options(iso, payload, out, &opts, on_progress)?;
     if cancel.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
         return Err(EngineError::Cancelled);

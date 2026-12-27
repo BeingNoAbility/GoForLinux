@@ -7,12 +7,13 @@
 //! - `P3` (`BASIC_DATA`, exFAT label `GFL_VAULT`): offline package caches & SquashFS vaults.
 
 use gfl_schema::{
-    BootEntry, BootEntryKind, BootMenu, DistroSpec, GeneratedPayload, OverlayFile, ProxyMode,
-    RemoteCatalog, SEED_VOLUME_LABEL, SafetyMode, UserIntent,
+    BootEntry, BootEntryKind, BootMenu, DistroSpec, GeneratedPayload, L2gGptIds, OutputMode,
+    OverlayFile, ProxyMode, RemoteCatalog, SEED_VOLUME_LABEL, SafetyMode, UserIntent,
+    generate_random_hex_128,
 };
 use serde_json::{Value, json};
 
-use crate::context::{GFL_AGENT_PATH, InstalledFile, ProvisionContext};
+use crate::context::{GFL_AGENT_PATH, InstalledFile, L2gContext, ProvisionContext};
 use crate::{AdapterError, DistroAdapter};
 
 pub struct UbuntuSubiquityAdapter;
@@ -132,7 +133,7 @@ fn conditional_storage_guard_early_command(
     ))
 }
 
-fn render_staged_manifest_json(files: &[InstalledFile]) -> Result<String, AdapterError> {
+pub(crate) fn render_staged_manifest_json(files: &[InstalledFile]) -> Result<String, AdapterError> {
     let entries: Vec<Value> = files
         .iter()
         .enumerate()
@@ -265,7 +266,7 @@ pub fn render_user_data(
     ))
 }
 
-fn meta_data(ctx: &ProvisionContext, suffix: &str) -> String {
+pub(crate) fn meta_data(ctx: &ProvisionContext, suffix: &str) -> String {
     format!(
         "instance-id: goforlinux-{}{suffix}\nlocal-hostname: {}\n",
         ctx.config_digest(),
@@ -301,6 +302,36 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             opts.secrets_passphrase,
             opts.vault_sha256.clone(),
         )?;
+
+        if intent.output.mode == OutputMode::LinuxToGo {
+            let gpt_seed = match opts.l2g_seed_override {
+                Some(s) if !s.trim().is_empty() => s.trim().to_string(),
+                _ => {
+                    let rnd = generate_random_hex_128().map_err(AdapterError::Render)?;
+                    format!("gfl-l2g:{}:{rnd}", distro.id)
+                }
+            };
+            let nonce = match opts.l2g_seed_override {
+                Some(s) if !s.trim().is_empty() => {
+                    use sha2::{Digest, Sha256};
+                    hex::encode(&Sha256::digest(format!("{s}:nonce").as_bytes())[..16])
+                }
+                _ => generate_random_hex_128().map_err(AdapterError::Render)?,
+            };
+            let ids = L2gGptIds::from_seed(&gpt_seed);
+            let l2g_ctx = ctx.with_l2g_context(L2gContext {
+                gpt_seed: gpt_seed.clone(),
+                ids: ids.clone(),
+                nonce: nonce.clone(),
+            });
+            return crate::l2g::generate_l2g_payload(
+                self.adapter_id(),
+                &l2g_ctx,
+                &ids,
+                &gpt_seed,
+                &nonce,
+            );
+        }
         let wipe_enabled = intent.target.safety_mode == SafetyMode::FullWipeUnattended;
         let installed = ctx.installed_files()?;
 
@@ -401,6 +432,7 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             vm_seed_label: SEED_VOLUME_LABEL.into(),
             vm_seed_files,
             vm_seed_kernel_args,
+            l2g: None,
         })
     }
 }

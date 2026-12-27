@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Copy, Download, ExternalLink } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, HardDrive } from "lucide-react";
 import {
   DESKTOP_DOWNLOAD_OS_ORDER,
   getReleaseDownloadProfile,
@@ -18,6 +18,7 @@ export function WebRecipeHandoff() {
   const localization = useAppStore((s) => s.localization);
   const experience = useAppStore((s) => s.experience);
   const software = useAppStore((s) => s.software);
+  const outputMode = useAppStore((s) => s.output.mode);
   const webDownloadOs = useAppStore((s) => s.webDownloadOs);
   const setWebDownloadOs = useAppStore((s) => s.setWebDownloadOs);
 
@@ -54,6 +55,13 @@ export function WebRecipeHandoff() {
       </div>
 
       <DesktopPreviewCard model={previewModel} compact uiLang={uiLang} />
+
+      {outputMode === "linux_to_go" && (
+        <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 text-xs text-fg-primary flex items-start gap-2.5 leading-relaxed">
+          <HardDrive className="w-4 h-4 text-accent-fg shrink-0 mt-0.5" aria-hidden="true" />
+          <span>{t.flash.webL2gModeNotice}</span>
+        </div>
+      )}
 
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
         <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary">

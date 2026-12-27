@@ -133,6 +133,25 @@ pub struct TargetPlanMeta {
     /// `flatpak-repo.sqfs`) verified fail-closed by `gfl-agent stage-vault` and `apply`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub vault_sha256: BTreeMap<String, String>,
+    /// `true` when provisioned as a portable GPT-4 Zero-Golden-Image Linux To Go drive.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub linux_to_go: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo_disk_guid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo_p1_partuuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo_p2_partuuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo_p3_partuuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo_p4_partuuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo_root_fs_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub togo_nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub togo_nvidia_open: bool,
 }
 
 /// Root-only secret payload sealed inside `secrets.age` (decrypted in `mlock` memory on first
@@ -231,4 +250,8 @@ impl TargetPlanSecrets {
 
 fn default_true() -> bool {
     true
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }

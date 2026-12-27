@@ -7,7 +7,7 @@
 
 ## 权衡 1：单一旗舰深度托管（Ubuntu 26.04 Clean Flatpak）+ 通用 ISO 直刷 vs. 多发行版重度适配矩阵
 
-- **当前选择**：Phase 1 聚焦 **Ubuntu 26.04 LTS (Clean Flatpak Edition)** 作为唯一 Tier-1 深度托管旗舰；其余发行版通过 **Tier-2 `RawIsoPassThrough`** 原样直刷 + 写后校验零维护覆盖；移除高维护熵的 Linux To Go / Ventoy / Fedora / Bazzite 与日语/韩语分支（净减 `63,600+` 行代码）。
+- **当前选择**：Phase 1 聚焦 **Ubuntu 26.04 LTS (Clean Flatpak Edition)** 作为唯一 Tier-1 深度托管旗舰（覆盖 GPT-3 装机盘与 v2.1 零黄金镜像 GPT-4 便携式 Linux To Go 两种形态）；其余发行版通过 **Tier-2 `RawIsoPassThrough`** 原样直刷 + 写后校验零维护覆盖；移除 Ventoy / Fedora / Bazzite 与日语/韩语分支（净减 `63,600+` 行代码）。
 - **收益**：彻底消除多发行版安装器私有钩子（Anaconda Live / Dracut / bootc / To-Go 黄金镜像构建）带来的脆弱漂移，将全部工程精力集中于安全供应链、离线求解、零明文凭据与双系统零事故体验。
 - **代价与局限**：Fedora / Bazzite 用户在 Phase 1 仅获原样直刷而非自动装机编排。
 - **何时重新评估**：当 Ubuntu 26.04 Clean Flatpak 在大规模真实硬件上达成稳定零回归，且有明确社区贡献者维护第二旗舰的端到端自动化验收矩阵时，可按同样 GPT 3-Partition + 声明式隔离标准新增 Tier-1 适配器。
@@ -63,3 +63,15 @@
   - UAC 边界仅在用户显式执行物理磁盘刷写或双系统修复原语时才单次唤起 `gfl-helper.exe`。
 - **代价与局限**：`%LOCALAPPDATA%` 属于当前登录用户可写目录。在“非管理员标准账户”场景下不会引入跨用户风险，但若同一用户的低信任进程在用户目录下篡改未签名本地可执行文件，仍可能干扰同用户安装的二进制（Windows Authenticode 发布签名通过 `gfl-helper` 对等端 `WinVerifyTrust` 与同目录主程序签名者指纹强钉死已封堵跨进程提权利用链）。
 - **何时重新评估**：若未来正式签署 EV/Azure Trusted Signing 证书且决定将默认桌面安装包全面切换为管理员级 `perMachine` 安装（放弃无 UAC 安装体验），或微软提供 Store/MSIX 托管打包时重新评估。
+
+---
+
+## 权衡 7：零黄金镜像 GPT-4 自物化 Linux To Go vs. 预构建黄金磁盘镜像 / Live Overlay 持久化
+
+- **当前选择**：在宿主端直接写出预分区 GPT-4（`P1 512 MiB EF00` + `P2 原样官方 ISO` + `P3 exFAT 共享/离线仓` + `P4 未格式化 ext4 目标`），零预建黄金镜像、零云端大体积分发；首次上电由静态 `gfl-agent materialize-togo` 在离线状态下通过内核只读 `overlayfs` 展开 `minimal.squashfs + minimal.<lang>.squashfs` 至 `P4`，用 `64 MiB` 内存回环 FAT32 暂存 `/boot/efi` 并以单次原子重命名完成 `S5` 引导切换。
+- **收益**：
+  - 彻底免去自托管 6+ GiB 黄金镜像仓库、自签名内核/镜像维护与每季重制镜像的运维负担；
+  - 100% 复用官方原版 Ubuntu 26.04 ISO 信任链（Secure Boot 原生开箱）、加密 `secrets.age`、Wave 6 个性化与 `GFL_VAULT` 离线仓；
+  - `S0–S4` 全程对 `P1` 零写入，50% 断电重启自动重跑零砖机，且 `P2` 永久自带离线恢复出厂能力（保护 `P3` 用户文件）。
+- **代价与局限**：首次启动需要约 2–4 分钟无人值守离线初始化；强依赖 `>= 64 GiB` 外置驱动器（强烈建议 USB 3.2/USB4 移动 SSD）。
+- **何时重新评估**：若 Canonical 未来官方直接发布带完整桌面、签名校验和与动态扩容支持的 Ubuntu Desktop Cloud/Raw 镜像，可评估简化 `S3` SquashFS 展开步骤。

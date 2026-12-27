@@ -495,6 +495,21 @@ async function auditDesktopWorkbench(browser) {
       if ((await runAxe(page, `desktop/${vp.name}/step1-system`)).length > 0) failures++;
 
       if (vp.width === 1080) {
+        // Verify Linux To Go mode renders 6-layer host isolation banner, NVIDIA Open toggle, and passes axe WCAG 2.1 AA!
+        await page.getByRole("button", { name: /Linux To Go/i }).first().click();
+        await page.waitForTimeout(150);
+        const l2gStepCount = await page.locator("nav button").count();
+        const l2gSafeVisible = await page.getByText(/6-Layer Host Isolation Active/i).first().isVisible().catch(() => false);
+        const l2gNvVisible = await page.getByText(/Pre-Signed NVIDIA Open Driver/i).first().isVisible().catch(() => false);
+        if (l2gStepCount !== 4 || !l2gSafeVisible || !l2gNvVisible) {
+          console.error(`[FAIL] Linux To Go Step 1 checks failed (steps=${l2gStepCount}, safe=${l2gSafeVisible}, nv=${l2gNvVisible})!`);
+          failures++;
+        } else {
+          console.log("  [L2G OK] Linux To Go mode kept 4 steps, showed Host Isolation banner & NVIDIA Open toggle.");
+        }
+        if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step1-l2g`))) failures++;
+        if ((await runAxe(page, `desktop/${vp.name}/step1-l2g`)).length > 0) failures++;
+
         // Verify Raw ISO Pass-Through collapses sidebar steps to 2 (`System` + `Create`) and restores 4 steps.
         await page.getByRole("button", { name: /Raw ISO Pass-Through/i }).first().click();
         await page.waitForTimeout(150);

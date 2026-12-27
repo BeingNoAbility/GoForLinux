@@ -59,6 +59,7 @@ pub fn render_gpt3_grub_cfg(menu: &BootMenu) -> String {
             BootEntryKind::SafeInstall => "gfl-safe-install",
             BootEntryKind::TryLive => "gfl-try-live",
             BootEntryKind::FullWipe => "gfl-full-wipe",
+            BootEntryKind::LinuxToGoBootstrap => "gfl-l2g-bootstrap",
         };
         let mut args: Vec<String> = menu
             .default_base_args

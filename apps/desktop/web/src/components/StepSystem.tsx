@@ -1,4 +1,4 @@
-import { Gauge, ShieldAlert, ShieldCheck, Sparkles, Usb } from "lucide-react";
+import { Gauge, HardDrive, ShieldAlert, ShieldCheck, Sparkles, Usb } from "lucide-react";
 import { pickI18n } from "../i18n";
 import { SHUANGPIN_OPTIONS } from "../lib/personalization";
 import { useAppStore } from "../store/appStore";
@@ -41,6 +41,8 @@ export function StepSystem() {
   const distro =
     catalog.distros.find((d) => d.id === distroId) ?? catalog.distros[0];
   const isRawIso = output.mode === "raw_iso_pass_through";
+  const isLinuxToGo = output.mode === "linux_to_go";
+  const isInstaller = !isRawIso && !isLinuxToGo;
   const errors = getAccountErrors();
 
   return (
@@ -50,27 +52,53 @@ export function StepSystem() {
         <p className="text-sm text-fg-secondary mt-1">{t.system.subtitle}</p>
       </div>
 
-      {/* Mode & Flagship Distro Card */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      {/* Mode & Flagship Distro Cards */}
+      <section
+        className={`grid grid-cols-1 gap-3 ${isTauri ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}
+      >
         <button
           type="button"
           onClick={() => setOutputMode("usb_uefi")}
-          aria-pressed={!isRawIso}
+          aria-pressed={isInstaller}
           className={`text-left p-4 rounded-xl border transition cursor-pointer shadow-card space-y-2 ${
-            !isRawIso
+            isInstaller
               ? "bg-surface-2 border-accent-solid ring-1 ring-accent-solid"
               : "bg-surface-2 border-border-subtle hover:border-border-control"
           }`}
         >
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-full bg-accent-soft text-accent-fg border border-accent-border">
-              <Sparkles className="w-3 h-3" aria-hidden="true" />
-              {pickI18n(distro?.scene_badge_i18n, uiLang, t.system.flagshipBadge)}
+              <Sparkles className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {pickI18n(distro?.scene_badge_i18n, uiLang, t.system.flagshipBadge)}
+              </span>
             </span>
           </div>
           <div className="font-semibold text-sm">{t.system.modeFlagship}</div>
           <p className="text-xs text-fg-secondary leading-relaxed">
             {t.system.modeFlagshipDesc}
+          </p>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setOutputMode("linux_to_go")}
+          aria-pressed={isLinuxToGo}
+          className={`text-left p-4 rounded-xl border transition cursor-pointer shadow-card space-y-2 ${
+            isLinuxToGo
+              ? "bg-surface-2 border-accent-solid ring-1 ring-accent-solid"
+              : "bg-surface-2 border-border-subtle hover:border-border-control"
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-2 py-0.5 rounded-full bg-success-soft text-success-fg border border-success-border">
+              <HardDrive className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span className="truncate">{t.system.modeLinuxToGoBadge}</span>
+            </span>
+          </div>
+          <div className="font-semibold text-sm">{t.system.modeLinuxToGo}</div>
+          <p className="text-xs text-fg-secondary leading-relaxed">
+            {t.system.modeLinuxToGoDesc}
           </p>
         </button>
 
@@ -99,8 +127,20 @@ export function StepSystem() {
 
       {!isRawIso && (
         <>
-          {/* Safety Mode */}
-          {isTauri && (
+          {/* Safety Mode (Installer) OR Host Isolation Guarantee (Linux To Go) */}
+          {isLinuxToGo ? (
+            <section className="rounded-xl bg-success-soft border border-success-border p-4 flex items-start gap-2.5">
+              <ShieldCheck className="w-4 h-4 text-success-fg shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="space-y-0.5 min-w-0">
+                <h2 className="text-xs font-semibold text-success-fg">
+                  {t.system.togoHostSafeTitle}
+                </h2>
+                <p className="text-xs text-fg-secondary leading-relaxed">
+                  {t.system.togoHostSafeDesc}
+                </p>
+              </div>
+            </section>
+          ) : isTauri ? (
             <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
               <h2 className="text-sm font-semibold">{t.system.safetyTitle}</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -139,7 +179,7 @@ export function StepSystem() {
                 </button>
               </div>
             </section>
-          )}
+          ) : null}
 
           {/* Personalize Desktop, Persona Presets & Passive Live Preview */}
           <PersonalizeDesktopPanel />
@@ -154,12 +194,21 @@ export function StepSystem() {
                 label={t.system.zeroSnap}
                 description={t.system.zeroSnapDesc}
               />
-              <Toggle
-                checked={experience.auto_gpu_driver}
-                onChange={(v) => setExperience({ auto_gpu_driver: v })}
-                label={t.system.autoGpu}
-                description={t.system.autoGpuDesc}
-              />
+              {isLinuxToGo ? (
+                <Toggle
+                  checked={Boolean(experience.togo_nvidia_open)}
+                  onChange={(v) => setExperience({ togo_nvidia_open: v })}
+                  label={t.system.togoNvidiaOpen}
+                  description={t.system.togoNvidiaOpenDesc}
+                />
+              ) : (
+                <Toggle
+                  checked={experience.auto_gpu_driver}
+                  onChange={(v) => setExperience({ auto_gpu_driver: v })}
+                  label={t.system.autoGpu}
+                  description={t.system.autoGpuDesc}
+                />
+              )}
               <Toggle
                 checked={experience.multimedia_codecs}
                 onChange={(v) => setExperience({ multimedia_codecs: v })}

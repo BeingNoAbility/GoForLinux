@@ -212,6 +212,7 @@ fn sealed_secrets_omits_plaintext_credentials_and_pins_vault_sha256() {
         &PayloadGenOptions {
             secrets_passphrase: Some("UserLoginPass!42"),
             vault_sha256: vault_pins.clone(),
+            l2g_seed_override: None,
         },
     )
     .unwrap();

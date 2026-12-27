@@ -4,8 +4,9 @@
 use std::collections::BTreeMap;
 
 use gfl_schema::{
-    DistroFamily, DistroSpec, ProxyMode, RemoteCatalog, ResolvedSoftware, SafetyMode,
-    TargetPlanMeta, TargetPlanSecrets, UserIntent, region_tags,
+    DistroFamily, DistroSpec, L2G_NVIDIA_OPEN_PACKAGES, L2G_ZRAM_PACKAGE, L2gGptIds, OutputMode,
+    ProxyMode, RemoteCatalog, ResolvedSoftware, SafetyMode, TargetPlanMeta, TargetPlanSecrets,
+    UserIntent, region_tags,
 };
 use zeroize::Zeroize;
 
@@ -35,6 +36,7 @@ pub const GFL_AGENT_EMBEDDED: bool = matches!(env!("GFL_AGENT_EMBEDDED").as_byte
 pub const GFL_AGENT_BIN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfl-agent.bin"));
 pub const FIRSTBOOT_UNIT: &str = include_str!("../assets/gfl-firstboot.service");
 pub const ONLINE_FINISH_UNIT: &str = include_str!("../assets/gfl-online-finish.service");
+pub const L2G_ISOLATE_HOST_UNIT: &str = include_str!("../assets/gfl-l2g-isolate-host.service");
 pub const FLATHUB_REPO: &str = include_str!("../assets/flathub.flatpakrepo");
 
 pub const DOCTOR_WRAPPER: &str = "#!/bin/sh\nexec /usr/local/bin/gfl-agent doctor \"$@\"\n";
@@ -61,6 +63,14 @@ impl InstalledFile {
     }
 }
 
+/// Deterministic per-drive identity & nonce attached to [`ProvisionContext`] for Linux To Go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L2gContext {
+    pub gpt_seed: String,
+    pub ids: L2gGptIds,
+    pub nonce: String,
+}
+
 /// Everything the Ubuntu adapter needs, resolved once.
 #[derive(Clone)]
 pub struct ProvisionContext {
@@ -76,6 +86,8 @@ pub struct ProvisionContext {
     pub secrets_passphrase: Option<String>,
     /// Verified SHA-256 hex digests of `P3 (GFL_VAULT)` SquashFS images pinned into `plan-meta.json`.
     pub vault_sha256: BTreeMap<String, String>,
+    /// Present when targeting [`OutputMode::LinuxToGo`].
+    pub l2g: Option<L2gContext>,
 }
 
 impl Drop for ProvisionContext {
@@ -201,7 +213,13 @@ impl ProvisionContext {
                 .filter(|p| !p.is_empty())
                 .map(ToOwned::to_owned),
             vault_sha256,
+            l2g: None,
         })
+    }
+
+    pub fn with_l2g_context(mut self, l2g: L2gContext) -> Self {
+        self.l2g = Some(l2g);
+        self
     }
 
     /// Returns `true` when secrets will be sealed into `secrets.age` (zero plaintext credentials on USB).
@@ -226,7 +244,20 @@ impl ProvisionContext {
         let i = &self.intent;
         let x = &i.experience;
 
-        let apt_packages = self.software.apt_packages.clone();
+        let mut apt_packages = self.software.apt_packages.clone();
+        let is_l2g = self.l2g.is_some() || i.output.mode == OutputMode::LinuxToGo;
+        if is_l2g {
+            if !apt_packages.iter().any(|p| p == L2G_ZRAM_PACKAGE) {
+                apt_packages.push(L2G_ZRAM_PACKAGE.to_string());
+            }
+            if x.togo_nvidia_open {
+                for &pkg in L2G_NVIDIA_OPEN_PACKAGES {
+                    if !apt_packages.iter().any(|p| p == pkg) {
+                        apt_packages.push(pkg.to_string());
+                    }
+                }
+            }
+        }
         let vendor_apt_repos = self.software.vendor_apt_repos.clone();
         let online_guided = self.software.online_guided.clone();
 
@@ -257,7 +288,7 @@ impl ProvisionContext {
             gfl_version: env!("CARGO_PKG_VERSION").to_string(),
             distro_id: self.distro.id.clone(),
             family: self.family,
-            dualboot_safe: i.target.safety_mode == SafetyMode::InteractiveStorage,
+            dualboot_safe: !is_l2g && i.target.safety_mode == SafetyMode::InteractiveStorage,
             ubuntu_codename: self.distro.codename.clone(),
             region: i.localization.region_profile,
             username: i.identity.username.clone(),
@@ -271,7 +302,7 @@ impl ProvisionContext {
             shuangpin_schema: x.shuangpin_schema,
             cjk_font_tuning: x.cjk_font_tuning,
             multimedia_codecs: x.multimedia_codecs,
-            auto_gpu_driver: x.auto_gpu_driver,
+            auto_gpu_driver: !is_l2g && x.auto_gpu_driver,
             gaming_ready: self.gaming(),
             desktop_layout: x.desktop_layout,
             color_scheme: x.color_scheme,
@@ -319,8 +350,21 @@ impl ProvisionContext {
             flatpak_ids: self.software.flatpak_ids.clone(),
             needs_ffmpeg_full: self.software.needs_ffmpeg_full,
             online_guided,
-            target_disk_serial: i.target.target_disk_serial.clone(),
+            target_disk_serial: if is_l2g {
+                None
+            } else {
+                i.target.target_disk_serial.clone()
+            },
             vault_sha256: self.vault_sha256.clone(),
+            linux_to_go: is_l2g,
+            togo_disk_guid: self.l2g.as_ref().map(|c| c.ids.disk_guid.clone()),
+            togo_p1_partuuid: self.l2g.as_ref().map(|c| c.ids.p1_partuuid.clone()),
+            togo_p2_partuuid: self.l2g.as_ref().map(|c| c.ids.p2_partuuid.clone()),
+            togo_p3_partuuid: self.l2g.as_ref().map(|c| c.ids.p3_partuuid.clone()),
+            togo_p4_partuuid: self.l2g.as_ref().map(|c| c.ids.p4_partuuid.clone()),
+            togo_root_fs_uuid: self.l2g.as_ref().map(|c| c.ids.root_fs_uuid.clone()),
+            togo_nonce: self.l2g.as_ref().map(|c| c.nonce.clone()),
+            togo_nvidia_open: is_l2g && x.togo_nvidia_open,
         }
     }
 
@@ -410,6 +454,14 @@ impl ProvisionContext {
             ),
         ];
 
+        if self.l2g.is_some() || self.intent.output.mode == OutputMode::LinuxToGo {
+            files.push(InstalledFile::new(
+                "/etc/systemd/system/gfl-l2g-isolate-host.service",
+                L2G_ISOLATE_HOST_UNIT,
+                0o644,
+            ));
+        }
+
         let secrets = self.build_plan_secrets();
         if !secrets.is_empty() {
             // Fail-closed Article II invariant: NEVER fall back to writing plaintext Wi-Fi PSKs
@@ -444,6 +496,23 @@ impl ProvisionContext {
     }
 
     pub fn medium_readme(&self) -> String {
+        if self.l2g.is_some() || self.intent.output.mode == OutputMode::LinuxToGo {
+            return format!(
+                "GoForLinux Portable Linux To Go Drive\n=====================================\n\n\
+                 Distribution : {name} ({id})\n\
+                 Created by   : GoForLinux {ver}\n\n\
+                 How to boot safely on any UEFI x86_64 PC (zero changes to host disks or BIOS NVRAM):\n\
+                 1. Plug this portable SSD into any UEFI PC and open the one-time boot menu\n\
+                    (F12 / F11 / F8 / Esc / F2) to pick this USB drive — Windows BitLocker stays untouched.\n\
+                 2. On first boot, GoForLinux automatically initializes your persistent Ubuntu root\n\
+                    on Partition 4 (~2-4 min), then reboots straight into your portable GNOME 50 desktop.\n\
+                 3. Partition 3 (GFL_VAULT) becomes a Windows / macOS / Linux cross-OS shared drive.\n\
+                 4. Partition 2 keeps the untouched Ubuntu ISO permanently for offline Rescue / Factory Reset.\n",
+                name = self.distro.name,
+                id = self.distro.id,
+                ver = env!("CARGO_PKG_VERSION"),
+            );
+        }
         format!(
             "GoForLinux boot medium\n======================\n\n\
              Distribution : {name} ({id})\n\

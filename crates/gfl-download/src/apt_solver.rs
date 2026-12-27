@@ -461,6 +461,15 @@ enum SolvableKind {
     Available(usize),
 }
 
+/// Optional policy knobs for [`solve_missing_debs_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AptSolveOptions {
+    /// Exclude real `dkms`, `nvidia-dkms-*`, and `linux-image-unsigned-*` packages by real package
+    /// name (never by virtual `NameId`), forcing Canonical's pre-signed LRM providers (e.g.
+    /// `linux-modules-nvidia-595-open-generic` + signed `linux-image-*-generic`) for Secure Boot.
+    pub disallow_dkms: bool,
+}
+
 struct AptProvider {
     names: Vec<String>,
     name_to_id: BTreeMap<String, NameId>,
@@ -472,6 +481,7 @@ struct AptProvider {
     unions: Vec<Vec<VersionSetId>>,
     strings: Vec<String>,
     excluded_names: BTreeSet<String>,
+    disallow_dkms: bool,
 }
 
 impl AptProvider {
@@ -479,6 +489,7 @@ impl AptProvider {
         baseline: &BTreeMap<String, String>,
         packages: Vec<DebPackage>,
         excluded: &[&str],
+        opts: AptSolveOptions,
     ) -> Self {
         let mut p = Self {
             names: Vec::new(),
@@ -491,6 +502,7 @@ impl AptProvider {
             unions: Vec::new(),
             strings: Vec::new(),
             excluded_names: excluded.iter().map(|s| (*s).to_string()).collect(),
+            disallow_dkms: opts.disallow_dkms,
         };
 
         // Build lookup of known `Provides:` by package name (+ exact version preference) so
@@ -590,8 +602,18 @@ impl AptProvider {
                 }
             }
         }
-        p.intern_string("excluded by Zero-Snap policy");
+        p.intern_string("excluded by Zero-Snap / signed-kernel policy");
         p
+    }
+
+    fn is_real_package_excluded(&self, real_name: &str) -> bool {
+        if self.excluded_names.contains(real_name) {
+            return true;
+        }
+        self.disallow_dkms
+            && (real_name == "dkms"
+                || real_name.starts_with("nvidia-dkms-")
+                || real_name.starts_with("linux-image-unsigned-"))
     }
 
     fn intern_name(&mut self, name: &str) -> NameId {
@@ -786,8 +808,24 @@ impl DependencyProvider for AptProvider {
             }
             return Some(cands);
         }
-        cands.candidates = all.clone();
-        cands.favored = self.baseline_by_name.get(&name).copied();
+        let mut eligible = Vec::with_capacity(all.len());
+        for &sid in all {
+            let real_name = match &self.solvables[sid.to_index()].1 {
+                SolvableKind::Baseline { name, .. } => name.as_str(),
+                SolvableKind::Available(idx) => self.packages[*idx].name.as_str(),
+            };
+            if self.is_real_package_excluded(real_name) {
+                cands.excluded.push((sid, StringId::from_index(0)));
+            } else {
+                eligible.push(sid);
+            }
+        }
+        cands.candidates = eligible;
+        if let Some(&fav) = self.baseline_by_name.get(&name)
+            && cands.candidates.contains(&fav)
+        {
+            cands.favored = Some(fav);
+        }
         Some(cands)
     }
 
@@ -839,10 +877,26 @@ pub fn solve_missing_debs(
     available: Vec<DebPackage>,
     requested_packages: &[String],
 ) -> Result<Vec<DebPackage>, DownloadError> {
+    solve_missing_debs_with_options(
+        baseline,
+        available,
+        requested_packages,
+        AptSolveOptions::default(),
+    )
+}
+
+/// Like [`solve_missing_debs`] with explicit [`AptSolveOptions`] (e.g. `disallow_dkms` for
+/// Linux To Go Secure Boot pre-signed NVIDIA LRM packages).
+pub fn solve_missing_debs_with_options(
+    baseline: &BTreeMap<String, String>,
+    available: Vec<DebPackage>,
+    requested_packages: &[String],
+    opts: AptSolveOptions,
+) -> Result<Vec<DebPackage>, DownloadError> {
     if requested_packages.is_empty() {
         return Ok(Vec::new());
     }
-    let mut provider = AptProvider::new(baseline, available, EXCLUDED_APT_PACKAGES);
+    let mut provider = AptProvider::new(baseline, available, EXCLUDED_APT_PACKAGES, opts);
     let mut root_reqs = Vec::new();
     for pkg in requested_packages {
         if EXCLUDED_APT_PACKAGES.contains(&pkg.as_str()) {
@@ -1108,5 +1162,93 @@ SHA256: 4444444444444444444444444444444444444444444444444444444444444444
         let written = std::fs::read_to_string(tmp.path().join("Packages")).unwrap();
         assert!(written.contains("Pre-Depends: libasound2 (>= 1.2.0)"));
         assert!(written.contains("Provides: custom-editor (= 1.0.0)"));
+    }
+
+    #[test]
+    fn disallow_dkms_picks_presigned_nvidia_lrm_and_signed_kernel_never_dkms() {
+        // Real Ubuntu 26.04 version relationship: `nvidia-dkms-595-open` has higher version string
+        // (595.112.07) than virtual provider `linux-modules-nvidia-595-open-generic` (7.0.0-56.56).
+        // Exclusion MUST match real package names (not NameId) so the virtual LRM provider stays
+        // solvable while real `nvidia-dkms-595-open`, `dkms`, and `linux-image-unsigned-*` are excluded.
+        let mut baseline = BTreeMap::new();
+        baseline.insert("linux-image-7.0.0-30-generic".into(), "7.0.0-30.30".into());
+        let index = "\
+Package: dkms
+Architecture: all
+Version: 3.1.5-1ubuntu1
+Filename: pool/main/d/dkms/dkms_3.1.5_all.deb
+Size: 60000
+SHA256: 0000000000000000000000000000000000000000000000000000000000000001
+
+Package: nvidia-dkms-595-open
+Architecture: amd64
+Version: 595.112.07-0ubuntu0.26.04.1
+Depends: dkms (>= 3.0)
+Filename: pool/restricted/n/nvidia-graphics-drivers-595-open/nvidia-dkms-595-open_595.112.07_amd64.deb
+Size: 20000000
+SHA256: 0000000000000000000000000000000000000000000000000000000000000002
+
+Package: linux-image-unsigned-7.0.0-56-generic
+Architecture: amd64
+Version: 7.0.0-56.56
+Filename: pool/main/l/linux/linux-image-unsigned-7.0.0-56-generic_7.0.0-56.56_amd64.deb
+Size: 15000000
+SHA256: 0000000000000000000000000000000000000000000000000000000000000003
+
+Package: linux-image-7.0.0-56-generic
+Architecture: amd64
+Version: 7.0.0-56.56
+Filename: pool/main/l/linux-signed/linux-image-7.0.0-56-generic_7.0.0-56.56_amd64.deb
+Size: 15000000
+SHA256: 0000000000000000000000000000000000000000000000000000000000000004
+
+Package: linux-modules-nvidia-595-open-7.0.0-56-generic
+Architecture: amd64
+Version: 7.0.0-56.56
+Depends: linux-image-7.0.0-56-generic | linux-image-unsigned-7.0.0-56-generic
+Provides: nvidia-dkms-595-open (= 595.112.07-0ubuntu0.26.04.1)
+Filename: pool/restricted/l/linux-restricted-modules/linux-modules-nvidia-595-open-7.0.0-56-generic_7.0.0-56.56_amd64.deb
+Size: 18000000
+SHA256: 0000000000000000000000000000000000000000000000000000000000000005
+
+Package: linux-modules-nvidia-595-open-generic
+Architecture: amd64
+Version: 7.0.0-56.56
+Depends: linux-modules-nvidia-595-open-7.0.0-56-generic (= 7.0.0-56.56)
+Provides: nvidia-dkms-595-open (= 595.112.07-0ubuntu0.26.04.1)
+Filename: pool/restricted/l/linux-restricted-modules/linux-modules-nvidia-595-open-generic_7.0.0-56.56_amd64.deb
+Size: 8000
+SHA256: 0000000000000000000000000000000000000000000000000000000000000006
+
+Package: nvidia-driver-595-open
+Architecture: amd64
+Version: 595.112.07-0ubuntu0.26.04.1
+Depends: nvidia-dkms-595-open (>= 595.112.07)
+Filename: pool/restricted/n/nvidia-graphics-drivers-595-open/nvidia-driver-595-open_595.112.07_amd64.deb
+Size: 500000
+SHA256: 0000000000000000000000000000000000000000000000000000000000000007
+";
+        let available = parse_packages_index(index, "https://archive.ubuntu.com/ubuntu");
+        let solved = solve_missing_debs_with_options(
+            &baseline,
+            available,
+            &[
+                "linux-modules-nvidia-595-open-generic".into(),
+                "nvidia-driver-595-open".into(),
+            ],
+            AptSolveOptions {
+                disallow_dkms: true,
+            },
+        )
+        .expect("pre-signed LRM provider must satisfy nvidia-dkms-595-open");
+
+        let names: Vec<&str> = solved.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"linux-modules-nvidia-595-open-generic"));
+        assert!(names.contains(&"linux-modules-nvidia-595-open-7.0.0-56-generic"));
+        assert!(names.contains(&"linux-image-7.0.0-56-generic"));
+        assert!(names.contains(&"nvidia-driver-595-open"));
+        assert!(!names.contains(&"nvidia-dkms-595-open"));
+        assert!(!names.contains(&"dkms"));
+        assert!(!names.contains(&"linux-image-unsigned-7.0.0-56-generic"));
     }
 }

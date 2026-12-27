@@ -603,6 +603,7 @@ mod tests {
                 },
                 target_disk_id: Some("PhysicalDrive2".into()),
                 bundle_offline_packages: false,
+                ..Default::default()
             },
         };
         let payload =

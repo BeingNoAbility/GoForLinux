@@ -49,6 +49,7 @@ struct Cli {
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum FlashMode {
     Gpt3,
+    Gpt4L2g,
     RawIso,
 }
 
@@ -545,21 +546,34 @@ fn main() -> ExitCode {
                     .map_err(|e| e.to_string());
                     deliver_result(channel, token, res)
                 }
-                FlashMode::Gpt3 => {
+                FlashMode::Gpt3 | FlashMode::Gpt4L2g => {
+                    let require_l2g = matches!(mode, FlashMode::Gpt4L2g);
                     let res = (|| -> Result<serde_json::Value, String> {
                         let p_path = payload_json.ok_or_else(|| {
-                            "--payload-json is required for gpt3 mode".to_string()
+                            "--payload-json is required for gpt3 / gpt4-l2g mode".to_string()
                         })?;
                         let raw = std::fs::read(&p_path)
                             .map_err(|e| format!("read {}: {e}", p_path.display()))?;
                         let payload: GeneratedPayload = serde_json::from_slice(&raw)
                             .map_err(|e| format!("parse payload json: {e}"))?;
+                        if require_l2g && payload.l2g.is_none() {
+                            return Err(
+                                "--mode gpt4-l2g requires a Linux To Go payload (`l2g` metadata missing)"
+                                    .into(),
+                            );
+                        }
+                        if !require_l2g && payload.l2g.is_some() {
+                            return Err(
+                                "Linux To Go payload requires `--mode gpt4-l2g` (refusing gpt3 mode)"
+                                    .into(),
+                            );
+                        }
                         let efi_binaries = match efi_dir {
                             Some(ref dir) => Some(load_efi_dir(dir)?),
                             None if allow_iso_efi_fallback => None,
                             None => {
                                 return Err(
-                                    "--efi-dir is required for gpt3 mode to guarantee paired Secure Boot EFI binaries (pass --allow-iso-efi-fallback only for explicit debugging)"
+                                    "--efi-dir is required to guarantee paired Secure Boot EFI binaries (pass --allow-iso-efi-fallback only for explicit debugging)"
                                         .into(),
                                 );
                             }

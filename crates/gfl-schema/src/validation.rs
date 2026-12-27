@@ -10,7 +10,8 @@ use yescrypt::Yescrypt;
 
 use crate::SCHEMA_VERSION;
 use crate::catalog::{is_safe_distro_id, is_valid_flatpak_id};
-use crate::intent::{ProxyMode, SafetyMode, UserIntent, WifiSecurity};
+use crate::intent::{OutputMode, ProxyMode, SafetyMode, UserIntent, WifiSecurity};
+use crate::l2g::{L2G_MAX_SHARED_EXFAT_GIB, L2G_MIN_SHARED_EXFAT_GIB};
 use crate::personalization::{is_valid_git_email, is_valid_git_name};
 use crate::recipe::{MAX_RECIPE_CURATED_IDS, MAX_RECIPE_FLATPAK_IDS, MAX_RECIPE_PRESET_IDS};
 
@@ -641,10 +642,25 @@ impl UserIntent {
             }
         }
 
-        if self.target.safety_mode == SafetyMode::FullWipeUnattended && id.auto_login {
+        if self.target.safety_mode == SafetyMode::FullWipeUnattended
+            && self.output.mode != OutputMode::LinuxToGo
+            && id.auto_login
+        {
             push(Err(field(
                 "identity.auto_login",
                 "auto-login cannot be combined with full_wipe_unattended",
+            )));
+        }
+
+        if self.output.mode == OutputMode::LinuxToGo
+            && !(L2G_MIN_SHARED_EXFAT_GIB..=L2G_MAX_SHARED_EXFAT_GIB)
+                .contains(&self.output.togo_shared_exfat_gib)
+        {
+            push(Err(field(
+                "output.togo_shared_exfat_gib",
+                format!(
+                    "must be between {L2G_MIN_SHARED_EXFAT_GIB} and {L2G_MAX_SHARED_EXFAT_GIB} GiB"
+                ),
             )));
         }
 

@@ -6,6 +6,7 @@
 mod apply;
 mod desktop;
 mod installer;
+mod l2g;
 mod ntfs_steam;
 mod pam_unlock;
 mod storage_guard;
@@ -178,6 +179,20 @@ enum Commands {
         #[arg(long)]
         skip_host_probes: bool,
     },
+    /// Linux To Go Stage-0 unattended materializer (`S0–S5`) executed from live RAM.
+    MaterializeTogo {
+        #[arg(long, default_value = "/proc/cmdline")]
+        cmdline_path: PathBuf,
+    },
+    /// Linux To Go boot-time dynamic host disk isolation (`Before=udisks2.service`).
+    IsolateHost {
+        #[arg(long)]
+        root_prefix: Option<PathBuf>,
+        #[arg(long)]
+        plan_dir: Option<PathBuf>,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -337,6 +352,15 @@ fn main() -> ExitCode {
                 skip_host_probes,
             };
             installer::run_stage_payload(&opts)
+        }
+        Commands::MaterializeTogo { cmdline_path } => l2g::run_materialize_togo(&cmdline_path),
+        Commands::IsolateHost {
+            root_prefix,
+            plan_dir,
+            state_dir,
+        } => {
+            let paths = AgentPaths::resolve(root_prefix, plan_dir, state_dir);
+            l2g::run_isolate_host(&paths)
         }
     };
 

@@ -65,3 +65,32 @@ GPT Disk (512B logical sector verified, fake-capacity probed)
 4. **隐藏 Snap 桌面入口**：在 `/usr/local/share/applications/` 生成 `NoDisplay=true` 遮罩文件屏蔽 `/var/lib/snapd/desktop/applications/` 下的 `firefox_firefox.desktop` 与 `snap-store_snap-store.desktop`。
 5. **纯 Wayland + XWayland 原生分数缩放**：Mutter 启用 `['scale-monitor-framebuffer', 'xwayland-native-scaling']`，消除高分屏 XWayland 应用模糊。
 6. **保留底层 `snapd` 稳定性**：不暴力 `apt purge snapd`（规避 Canonical 元包依赖链断裂与升级冲突），只提供 100% Clean Flatpak 用户体验。
+
+## 5. 便携式零黄金镜像 Linux To Go（`OutputMode::LinuxToGo` / GPT-4）
+
+当用户选择 **Linux To Go（便携式随身 Ubuntu 移动硬盘）** 时，复用同一套签名目录、未篡改官方 ISO、加密 `secrets.age`、Wave 6 个性化与 `gfl-agent`，零独立镜像构建链路实现高可靠随身系统：
+
+```text
+GPT-4 Portable SSD (>= 64 GiB hard floor; ZERO post-flash GPT mutation)
+├── P1  512 MiB  EF00 (EFI System)          FAT32, LABEL=CIDATA (永久 /boot/efi，Windows 隐藏)
+│   ├── EFI/BOOT/* & EFI/ubuntu/grub.cfg    Stage-0 引导 P2 ISO（S5 原子切换为 P4 根引导）
+│   ├── user-data                           纯 NoCloud runcmd（零 autoinstall:），复制 gfl-agent 至 0700 `mktemp -d /tmp/gfl-bin.XXXXXX`
+│   └── gfl/{l2g-nonce.json,l2g-bootstrap.json,payload/*}（`l2g-bootstrap.json` 与 `*-secrets.age` 在 `S5` 落盘后立即粉碎）
+├── P2  ISO 大小 LINUX_FILESYSTEM_DATA      100% 原样官方 Ubuntu 26.04.1 ISO（永久离线救援，Windows 隐藏）
+├── P3  可调容量 BASIC_DATA (exFAT)          LABEL=GFL_VAULT（Windows 唯一可见盘符；Stage-1 消费后清理 .sqfs 留 README-SHARE.txt）
+└── P4  剩余容量 LINUX_FILESYSTEM_DATA      LABEL=GFL_ROOT（>= 40 GiB，刷盘期仅清零首尾 4 MiB，Windows 隐藏）
+```
+
+- **Stage-0 离线自物化流水线（`gfl-agent materialize-togo`，`S0 → S5`）**：
+  - **`S0`（Cmdline 守卫）**：仅 `gfl.l2g.stage=bootstrap` 无人值守执行；`gfl.l2g.stage=rescue`（GRUB 永久离线救援/恢复出厂入口）强制在 `/dev/tty1` 要求人工输入 `RESET` 确认且绝不触碰 `P3` 用户文件（并诚实说明已释放的离线应用将在联网后由 Stage-2 补装；若 Day-0 `l2g-bootstrap.json` 已于首启 `S5` 粉碎，则在 `/dev/tty1` 闭回显提示设置新密码并通过 `MlockedPassphraseBuf` + yescrypt 在内存哈希）；普通 Live 启动直接退出 `0`。
+  - **`S1`（拓扑与防伪核验）**：强制校验 `P1..P4` 属于同一父块设备、`PTUUID == gfl.l2g.disk_guid`、`l2g-nonce.json == plan-meta.json.togo_nonce` 及身份/时区/VFAT UUID 白名单，将载荷拷贝至内存后立即 `umount P1`（`S2–S4` 全程对真实 `P1` 零写入）。
+  - **`S2–S3`（格式化 `P4` 与内核 OverlayFS 解包）**：仅格式化钉死的 `P4`（`mkfs.ext4 -m 1 -L GFL_ROOT -U <root_uuid>`），从 `P2` 挂载 `minimal.squashfs` + 匹配语言层 `minimal.<lang>.squashfs`（严格排除 `.standard` 与 `.live`）以内核只读 `overlayfs` + `rsync -aHAX --numeric-ids` 保留全部 POSIX Capabilities。
+  - **`S4`（64 MiB 内存回环 FAT32 离线 Chroot 终态化）**：在 `/run/gfl-efi-stage.img` 挂为 `/mnt/togo-root/boot/efi`，执行 `stage-payload`、`stage-vault`（不删 `P3`，且对共享 `P3` 上的无关用户 `.sqfs` 免疫、仅对官方仓文件 fail-closed）、清除 `cdrom.sources`、写入 6 层宿主机隔离与 ZRAM/Dracut/GRUB 配置、预填 4 项可移动 GRUB debconf、安装 `/usr/lib/grub/grub-multi-install` `dpkg-divert` 包装器（注入 `--no-nvram` + 原子锁步同步 `shimx64.efi`/`mmx64.efi`/`grubx64.efi` 至 `EFI/BOOT/` + 清除 `fbx64.efi`/`BOOTX64.CSV`）、从 ISO `/pool/main` 离线安装 6 个 EFI `.deb`、运行 `dracut --force --no-hostonly --regenerate-all`、`grub-multi-install`、`update-grub` 与 `e2fsck -fn <P4>`。
+  - **`S5`（单次原子引导切换 + 事后粉碎）**：挂载真实 `P1`，原子同步 EFI 二进制，执行单次 `EFI/ubuntu/grub.cfg.tmp → EFI/ubuntu/grub.cfg` 原子重命名并 `sync` 落盘；**严格在 `grub.cfg` 持久落盘之后**，零覆盖粉碎并删除 `P1/gfl/l2g-bootstrap.json` 与 `P1/gfl/payload/*-secrets.age` / `*-goforlinux-unlock`，原子重写 `P1/gfl/payload/manifest.json`，最后卸载并强制重启。
+- **6 层宿主机保护与随身漫游**：
+  1. Stage-0 GRUB 钉死 `live-media=/dev/disk/by-partuuid/<P2> fsck.mode=skip` 阻止 `casper` 探测宿主机磁盘；
+  2. `systemd.gpt_auto=0 rd.systemd.gpt_auto=0 rd.lvm=0 rd.md=0 rd.dm=0 nohibernate` + 禁用休眠目标；
+  3. `/etc/lvm/lvm.conf`（`global_filter=["r|.*|"]`）、`/etc/mdadm/mdadm.conf`（`AUTO -all`）、`/etc/fwupd/fwupd.conf`（禁用 `uefi_capsule;uefi_dbx;uefi_db;uefi_kek;uefi_pk;uefi_recovery;bios`）、`/etc/udev/rules.d/59-gfl-no-foreign-btrfs.rules`（`< 64-btrfs.rules`，`ENV{SYSTEMD_READY}="0"`）、`omit_dracutmodules+=" resume lvm mdraid btrfs "` 与 `/etc/cloud/cloud-init.disabled`；
+  4. `gfl-l2g-isolate-host.service`（`Before=udisks2.service gdm.service gfl-firstboot.service`）运行 `gfl-agent isolate-host` 动态生成 `/run/udev/rules.d/99-gfl-l2g-isolate-host.rules` 隐藏全部非 USB 宿主机盘（按 `ID_PART_TABLE_UUID != <OUR_GUID>` 兼容 USB4/雷电 NVMe）及自身 `P1`/`P2`，沿 `/sys/block/<pk>/device` 祖先节点直接向物理 `usb_device` 的 `power/control` 写入 `on` 并生成对应 `idVendor`/`idProduct` udev 规则，最后同步执行 `udevadm trigger --subsystem-match=block --settle`；
+  5. 通用 `dracut`（`hostonly="no"` + USB/NVMe/Thunderbolt/AHCI/Hyper-V 驱动）、`noatime,commit=15`、`fstrim.timer` 与 `systemd-zram-generator`（`zstd`，`min(ram/2, 8192 MiB)`）；
+  6. 永久 `/etc/grub.d/40_custom`（动态解析最新 `/boot/vmlinuz-*` 的 Safe USB Storage 模式 `rd.driver.blacklist=uas modprobe.blacklist=uas` + `insmod regexp` 严格同盘无跨盘搜索回退的交互式 Offline Rescue）与 Boot #2 Stage-1 延迟清理 `P3` `.sqfs` 暂存文件（校验同父盘 + `PTUUID` 且以 `nosuid,nodev,noexec` 挂载，拒跟符号链接）。

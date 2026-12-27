@@ -342,6 +342,18 @@ pub fn run_stage_vault(
                     "SECURITY: refusing to stage `{name}` without readable plan-meta.json vault_sha256 pins"
                 ));
             };
+            // Check pin membership BEFORE copying (eliminates unpinned copy DoS).
+            // On Linux To Go Cross-OS Shared P3, unrelated user `.sqfs` files are ignored safely
+            // during Offline Rescue while official GFL vault names remain strictly fail-closed!
+            if !meta.vault_sha256.contains_key(&name) {
+                let is_gfl_vault = matches!(name.as_str(), "apt-local.sqfs" | "flatpak-repo.sqfs");
+                if meta.linux_to_go && !is_gfl_vault {
+                    continue;
+                }
+                return Err(format!(
+                    "SECURITY: refusing unpinned SquashFS vault `{name}` (not listed in plan-meta.json vault_sha256)"
+                ));
+            }
             let dst = target_dir.join(&name);
             fs::copy(entry.path(), &dst).map_err(|e| {
                 format!("copy {} -> {}: {e}", entry.path().display(), dst.display())
@@ -648,6 +660,15 @@ mod tests {
             online_guided: vec![],
             target_disk_serial: None,
             vault_sha256: pins,
+            linux_to_go: false,
+            togo_disk_guid: None,
+            togo_p1_partuuid: None,
+            togo_p2_partuuid: None,
+            togo_p3_partuuid: None,
+            togo_p4_partuuid: None,
+            togo_root_fs_uuid: None,
+            togo_nonce: None,
+            togo_nvidia_open: false,
         };
         fs::write(&meta_file, serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
 
@@ -688,5 +709,37 @@ mod tests {
         .unwrap_err();
         assert!(err2.contains("unpinned"), "{err2}");
         assert!(!target_staging.join("evil.sqfs").exists());
+
+        // 4. Linux To Go shared P3: unrelated user `.sqfs` is ignored cleanly (not copied!),
+        //    while unpinned or tampered `apt-local.sqfs` / `flatpak-repo.sqfs` still fails closed!
+        let _ = fs::remove_file(src.join("evil.sqfs"));
+        let _ = fs::remove_file(target_staging.join("apt-local.sqfs"));
+        let mut l2g_meta = meta;
+        l2g_meta.linux_to_go = true;
+        fs::write(&meta_file, serde_json::to_vec_pretty(&l2g_meta).unwrap()).unwrap();
+        fs::write(src.join("user-backup.sqfs"), b"my-personal-squashfs").unwrap();
+        run_stage_vault(
+            Some(&src),
+            &target_staging,
+            &tmp.path().join("by-label"),
+            &tmp.path().join("mnt"),
+            None,
+        )
+        .expect("unrelated user .sqfs on L2G P3 must be ignored cleanly");
+        assert!(target_staging.join("apt-local.sqfs").is_file());
+        assert!(!target_staging.join("user-backup.sqfs").exists());
+
+        // Unpinned official GFL vault name (`flatpak-repo.sqfs`) MUST still fail closed on L2G!
+        fs::write(src.join("flatpak-repo.sqfs"), b"forged-vault").unwrap();
+        let err3 = run_stage_vault(
+            Some(&src),
+            &target_staging,
+            &tmp.path().join("by-label"),
+            &tmp.path().join("mnt"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err3.contains("unpinned"), "{err3}");
+        assert!(!target_staging.join("flatpak-repo.sqfs").exists());
     }
 }

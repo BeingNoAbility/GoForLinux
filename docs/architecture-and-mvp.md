@@ -9,7 +9,7 @@
 GoForLinux 面向希望零门槛装好、开箱即用桌面 Linux 的普通电脑用户、开发者与实验室机房管理员，提供 Windows 10/11 (x64 MSVC) 与 Linux (x86_64) 原生桌面客户端（macOS Apple Silicon 保持 CI 绿线）、[在线配方工坊](https://beingnoability.github.io/GoForLinux/)与无头命令行工具 `gfl`。
 
 核心架构遵循四项解耦原则：
-- **单一旗舰 + 通用直刷**：Phase 1 将旗舰全托管深度适配收敛至 **Ubuntu 26.04 LTS (Clean Flatpak Edition)**（`26.04.1` `resolute`、Linux 7.0、GNOME 50 纯 Wayland、底部 `ubuntu-dock`、6 重零 Snap 体验护栏、原生 IBus 中文输入法、Canonical 预签名 NVIDIA）；其他任意 Linux ISO 通过 **Tier-2 `RawIsoPassThrough`**（纯 Rust 逐字节流式直刷 + 写后回读校验）零维护兼容。
+- **单一旗舰双形态（装机盘 + 随身 Linux To Go）+ 通用直刷**：Phase 1 将旗舰全托管深度适配收敛至 **Ubuntu 26.04 LTS (Clean Flatpak Edition)**（`26.04.1` `resolute`、Linux 7.0、GNOME 50 纯 Wayland、底部 `ubuntu-dock`、6 重零 Snap 体验护栏、原生 IBus 中文输入法、Canonical 预签名 NVIDIA），同时原生支持 **GPT 三分区 UEFI 装机盘** 与 **GPT 四分区零黄金镜像便携式 Linux To Go（`>= 64 GiB` 外置 SSD，首次上电自动物化持久化根分区、6 层宿主机硬盘/NVRAM/BitLocker 隔离、跨系统共享 exFAT + 永久离线救援）**；其他任意 Linux ISO 通过 **Tier-2 `RawIsoPassThrough`**（纯 Rust 逐字节流式直刷 + 写后回读校验）零维护兼容。
 - **核心无头化**：配置校验、镜像测速、OpenPGP 验签、纯 Rust `resolvo` APT 求解、无压缩数据块 SquashFS 打包、GPT 三分区构建、流式写盘与绕过页缓存回读校验全部位于零 C 依赖的纯 Rust 工作区（`crates/*`），桌面端与 CLI 共用同一套引擎。
 - **零明文凭据与最小特权**：U 盘上不再落盘明文 Wi-Fi/代理凭据（改用 `GFLSEC01` Argon2id + ChaCha20-Poly1305 封装 `secrets.age` + 首次 GDM 登录自毁式 PAM 解锁）；桌面主进程常驻普通用户权限，独立极简 `gfl-helper` 仅暴露 5 项特权原语。
 - **中英双语精简表面**：前端聚焦 `en` / `zh-CN` 双语与 4 步极简工作台（系统 → 应用 → 账户与网络 → 预检、双系统修复与制盘），所有 Rust 生产文件 `<= 1,000 LOC`、TS/TSX 文件 `<= 600 LOC`（零豁免清单）。
@@ -30,9 +30,9 @@ flowchart TB
         Catalog["gfl-catalog<br/>Minisign Ed25519 Dual-Key Verification + Flathub Client"]
         Mirror["gfl-mirror<br/>Geo-Aware Concurrent Mirror Probing + Official Fallback"]
         Download["gfl-download<br/>Embedded OpenPGP Keyrings / .deb EFI Extractor / resolvo APT Solver / SquashFS 4.0 + Flathub OSTree"]
-        Agent["gfl-agent<br/>Static musl Target Agent: pam-unlock / stage-vault / Two-Stage First-Boot / Zero-Snap / Storage Guard"]
-        Adapter["gfl-adapter<br/>Ubuntu 26.04 Subiquity CIDATA + Embedded Static musl gfl-agent"]
-        Usb["gfl-usb<br/>Pure-Rust GPT 3-Partition (FAT32 CIDATA + Untouched Raw ISO + exFAT GFL_VAULT) & Fake-Capacity Probe"]
+        Agent["gfl-agent<br/>Static musl Target Agent: pam-unlock / stage-vault / Two-Stage First-Boot / L2G materialize-togo & isolate-host"]
+        Adapter["gfl-adapter<br/>Ubuntu 26.04 Subiquity CIDATA + L2G Stage-0 + Embedded Static musl gfl-agent"]
+        Usb["gfl-usb<br/>Pure-Rust GPT-3 Installer & GPT-4 Linux To Go (FAT32 CIDATA + Raw ISO + exFAT GFL_VAULT + P4 Root) & Fake-Capacity Probe"]
         Engine["gfl-engine<br/>Shared Build, Paired EFI Acquisition, Download & Flash Orchestration"]
     end
 
@@ -97,11 +97,16 @@ flowchart TB
 - **配对 Ubuntu 26.04 EFI 二进制自动获取（`deb_extract.rs`）**：绕过官方 ISO 内仅硬编码 `CD001` 的 `grubx64.efi`，从 GPG 验签的 `resolute` APT 仓库拉取 `shim-signed`（`shimx64.efi.dualsigned` + `mmx64.efi`）与 `grub-efi-amd64-signed`（`grubx64.efi.signed`），纯 Rust `ar`+`tar`+`zstd`/`xz`/`gz` 解包并本地缓存。
 - **纯 Rust `resolvo` APT 求解 + 无压缩 SquashFS 4.0 打包（`apt_solver.rs`, `squashfs.rs`）**：直接用 `hadris-iso` 读取本地 Ubuntu ISO 内 `casper/minimal.manifest.full` 锁定 1,500+ 基础包零下载，仅求解缺失的 Tier-0 与厂商 `.deb` 闭包（显式拉黑 `gnome-software-plugin-snap`），并通过 `backhand`（GZIP SuperBlock ID=1 + 零压缩存储块）打包为任意主线 Linux 内核可原生 `mount -t squashfs -o ro,loop` 挂载的 `apt-local.sqfs`。
 
-### 4.2 Wave-0 实证 GPT 三分区引擎与假容量/绕缓存校验（`gfl-usb`）
-- **GPT 三分区原样 ISO 布局（零改盘 + 原生 UEFI Secure Boot）**：
+### 4.2 GPT 三分区装机盘 / GPT 四分区便携式 Linux To Go 与假容量/绕缓存校验（`gfl-usb`）
+- **GPT 三分区装机盘布局（零改盘 + 原生 UEFI Secure Boot）**：
   - **`P1`（`96 MiB`，`EF00` EFI System，FAT32 卷标 `CIDATA`）**：配对微软/Canonical 签名 `shim` + `grubx64.efi`、`EFI/ubuntu/grub.cfg`、`user-data`、`meta-data`、`gfl/payload/*`（含加密 `secrets.age` 与 `gfl-agent`）与 `/gfl/flash-manifest.json`；对 Windows Explorer 自动隐藏。
   - **`P2`（`LINUX_FILESYSTEM_DATA`，1 MiB 对齐）**：100% 逐字节未修改的官方 `ubuntu-26.04.1-desktop-amd64.iso` 原始镜像，对 Windows Explorer 自动隐藏。
   - **`P3`（`BASIC_DATA`，剩余容量 `>= 64 MiB`，卷标 `GFL_VAULT`）**：纯 Rust 微软 exFAT Rev 1.00 连续无碎片文件分区（`NoFatChain=1`，突破 FAT32 4 GiB 限制），存放 `apt-local.sqfs` / `flatpak-repo.sqfs` 与 `gfl-cache-manifest.json`（已通过 `exfatprogs 1.3.2 fsck.exfat -n` 零错误验证）。
+- **GPT 四分区零黄金镜像 Linux To Go 布局（`OutputMode::LinuxToGo`，`>= 64 GiB` 外置盘）**：
+  - **`P1`（`512 MiB`，`EF00` FAT32 `CIDATA`）**：永久 `/boot/efi` + Stage-0 引导与离线救援载荷（对 Windows 隐藏）。
+  - **`P2`（`LINUX_FILESYSTEM_DATA`，原样官方 ISO）**：首次上电离线物化来源与永久离线救援镜像（对 Windows 隐藏）。
+  - **`P3`（`BASIC_DATA`，exFAT `GFL_VAULT`，默认 `8 GiB`，自动为 `P4` 保留 `>= 40 GiB`）**：Windows 唯一可见盘符；Stage-1 消费完毕后自动清理 `.sqfs` 暂存并保留 `README-SHARE.txt` 成为跨系统共享盘。
+  - **`P4`（`LINUX_FILESYSTEM_DATA`，剩余容量 `GFL_ROOT`）**：刷盘期仅清零首尾 `4 MiB`，首次启动由静态 `gfl-agent materialize-togo` 在同盘 Disk GUID + PARTUUID + nonce 强验后离线物化持久化 Ubuntu 26.04 LTS，并经 `S5` 单次原子重命名切换引导；后续每次启动由 `gfl-agent isolate-host` 动态隔离宿主机内置磁盘。
 - **假容量 U 盘探针与绕缓存写后校验**：写盘前通过 `probe_fake_capacity_tail_lba` 在关键 LBA 写入随机 nonce 并跨缓存回读拦截扩容假盘；写后通过 `flush_os_cache`（Linux `BLKFLSBUF` / Windows `FlushFileBuffers`）+ 4K 对齐绕页缓存句柄（`FILE_FLAG_NO_BUFFERING` / `O_DIRECT`）逐字节核验 GPT、P1 载荷、P2 整盘 ISO 与 P3 `GFL_VAULT` SHA-256。
 
 ### 4.3 零权限预检、双系统医生与独立极简提权助手（`gfl-platform` & `gfl-helper`）

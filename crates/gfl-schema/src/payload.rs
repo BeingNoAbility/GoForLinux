@@ -67,6 +67,8 @@ pub enum BootEntryKind {
     TryLive,
     /// Zero-touch install that erases the serial-matched target disk.
     FullWipe,
+    /// Stage-0 unattended Linux To Go self-materialization into pinned `P4` on the same USB SSD.
+    LinuxToGoBootstrap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +123,10 @@ pub struct GeneratedPayload {
     pub vm_seed_files: Vec<OverlayFile>,
     /// Kernel args when booting the official ISO with the VM seed attached.
     pub vm_seed_kernel_args: Vec<String>,
+    /// Present when targeting [`crate::OutputMode::LinuxToGo`]; instructs `gfl-usb` to format
+    /// the pre-partitioned 4-partition GPT layout with the exact deterministic `gpt_seed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2g: Option<crate::l2g::LinuxToGoPayloadSpec>,
 }
 
 impl GeneratedPayload {
@@ -140,6 +146,7 @@ impl GeneratedPayload {
             vm_seed_label: self.vm_seed_label.clone(),
             vm_seed_files: Vec::new(),
             vm_seed_kernel_args: Vec::new(),
+            l2g: self.l2g.clone(),
         }
     }
 }
@@ -180,6 +187,7 @@ mod tests {
             vm_seed_label: "CIDATA".into(),
             vm_seed_files: vec![OverlayFile::binary("gfl-agent", vec![9; 1024])],
             vm_seed_kernel_args: vec!["autoinstall".into()],
+            l2g: None,
         };
         let slim = full.for_usb_flash();
         assert_eq!(slim.overlay_files, full.overlay_files);

@@ -189,8 +189,9 @@ fn execute_raw_flash_job_inner(
         efi_binaries: req.efi_binaries.clone(),
         offline_cache_dir: req.offline_cache_dir.clone(),
         cancel: cancel.clone(),
+        ..Default::default()
     };
-    gfl_usb::preflight_gpt3_iso(&iso_read_path, req.expected_size, &write_opts)
+    gfl_usb::preflight_usb_iso(&iso_read_path, &req.payload, req.expected_size, &write_opts)
         .map_err(|e| e.to_string())?;
 
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {

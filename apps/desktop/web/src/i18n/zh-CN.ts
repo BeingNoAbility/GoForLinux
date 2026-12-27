@@ -43,9 +43,19 @@ export const zhCN: Dictionary = {
     modeFlagship: "Ubuntu 26.04 LTS（开箱即用预配置）",
     modeFlagshipDesc:
       "GPT 三分区架构：官方原版 ISO 零篡改 + 预填账号/Wi-Fi/零 Snap 体验 + 离线软件仓。",
+    modeLinuxToGoBadge: "便携 SSD · 零改动宿主机",
+    modeLinuxToGo: "Linux To Go（便携式随身 Ubuntu 移动硬盘）",
+    modeLinuxToGoDesc:
+      "即插即用的持久化 Ubuntu 26.04 LTS（需 >=64 GiB 外置 SSD，推荐 128 GB 及以上）。零改动宿主机 Windows 硬盘、BIOS NVRAM 与 BitLocker。",
     modeRawIso: "Raw ISO 原样直刷（支持任意 Linux 发行版）",
     modeRawIsoDesc:
       "将任意本地 Linux ISO 逐字节直写 U 盘并执行 100% SHA-256 回读校验，不注入配置。",
+    togoHostSafeTitle: "六层宿主机隔离已启用（绝不触碰本机内置硬盘）",
+    togoHostSafeDesc:
+      "Linux To Go 仅写入你的便携移动硬盘（P1 512 MiB 引导 + P2 原版离线救援 + P3 跨系统共享 exFAT + P4 ext4 系统根分区），严格隔离宿主机 Windows/macOS 硬盘、NVRAM 与 BitLocker。",
+    togoNvidiaOpen: "预装 Canonical 官方预签名 NVIDIA 开源驱动（RTX 20+ / GTX 16+）",
+    togoNvidiaOpenDesc:
+      "可选预装 nvidia-driver-595-open（零 DKMS 编译、免 MOK 注册，原生兼容 Secure Boot）。注意：开启后老款 GTX 10/900 显卡会回落至基础显示模式。",
     safetyTitle: "硬盘安全模式",
     safetySafe: "安全双系统 / 手动选盘（推荐）",
     safetySafeDesc:
@@ -113,6 +123,7 @@ export const zhCN: Dictionary = {
     summaryApps: "已选应用",
     summaryHost: "目标主机",
     offlineBadge: "离线秒生效",
+    modePortableBadge: "随身 Linux To Go",
     colorScheme: "外观主题",
     light: "浅色",
     dark: "深色",
@@ -255,6 +266,7 @@ export const zhCN: Dictionary = {
     outputModeTitle: "输出目标",
     modes: {
       usb_uefi: "UEFI 装机 U 盘（GPT 三分区）",
+      linux_to_go: "Linux To Go 便携式移动硬盘（GPT 四分区，需 >=64 GiB）",
       raw_iso_pass_through: "Raw ISO 原样直刷 U 盘",
       virtual_usb_image: "虚拟 UEFI 磁盘镜像（.img）",
       vm_seed: "虚拟机 Cloud-Init 种子镜像（.iso）",
@@ -273,8 +285,28 @@ export const zhCN: Dictionary = {
     outputPathLabel: "输出文件路径",
     browseSave: "选择路径...",
     createCta: "制作预配置 Linux 启动盘",
+    createL2gCta: "制作便携式 Linux To Go 移动硬盘",
     createRawCta: "原样直刷 ISO 到 U 盘",
     createFileCta: "生成输出文件",
+    l2gShareSizeLabel: "跨系统共享 exFAT 分区大小（P3 GFL_VAULT）",
+    l2gShareSizeHint:
+      "Windows / macOS / Linux 均可直接读写；自动保留至少 40 GiB 给便携 Ubuntu 系统根分区（P4）。",
+    l2gMinCapacityError:
+      "Linux To Go 要求目标外置硬盘容量 >= 64 GiB（推荐 128 GiB+ USB 固态硬盘），请更换更大容量的外置盘。",
+    l2gSlowDriveWarnTitle: "检测到非固态或未验证介质的 USB 硬盘",
+    l2gSlowDriveWarnDesc:
+      "系统未能确认该外置设备为固态硬盘（可能是普通 U 盘、机械移动硬盘或隐藏介质属性的 USB 桥接盒）。在非 SSD 闪存上运行持久化系统可能明显卡顿，强烈推荐使用 USB 3.2 / USB4 外置 NVMe 移动固态硬盘。",
+    l2gSlowDriveAck: "我了解该设备并非已验证的固态硬盘且可能运行较慢，仍继续制作",
+    l2gDoneGuideTitle: "如何安全启动你的便携式 Linux To Go 移动硬盘",
+    l2gDoneDetectedKey: (brand: string, key: string) =>
+      `已检测到当前电脑（${brand}）一次性启动菜单热键：${key}`,
+    l2gDoneSteps: [
+      "插入任意 UEFI x86_64 电脑，开机按主板一次性启动菜单热键（F12 / F11 / F8 / Esc / F2）选择本外置硬盘启动——绝不改动宿主机 BIOS NVRAM 与 Windows BitLocker。",
+      "首次启动时会自动在离线状态下初始化第 4 分区持久化 Ubuntu 26.04 LTS 系统（约 2–4 分钟），完成后自动重启直达 GNOME 50 桌面。",
+      "首次进入桌面后，第 3 分区（GFL_VAULT）即变为干净的 Windows/macOS/Linux 跨系统共享盘，第 2 分区永久保留离线救援与恢复出厂能力。",
+    ],
+    webL2gModeNotice:
+      "Linux To Go 提示：分享链接（#r=...）仅包含与硬件无关的桌面与软件偏好。在 GoForLinux 桌面端打开此链接后，请在第 1 步确认选中「Linux To Go」模式，再选择 >=64 GiB 的外置 SSD 进行制作。",
     cancelBuild: "取消制作",
     cancelling: "正在取消...",
     doneTitle: "启动盘制作完成！",

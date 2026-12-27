@@ -126,8 +126,13 @@ export function assembleIntentFromState(
   s: AppState,
   passwordSha512: string,
 ): UserIntent {
+  const isL2g = s.output.mode === "linux_to_go";
+  const effectiveSafetyMode: SafetyMode = isL2g
+    ? "interactive_storage"
+    : s.safetyMode;
   const internalDisks = s.hostPreflight?.internal_disks ?? [];
   const targetDiskSerial =
+    !isL2g &&
     s.safetyMode === "full_wipe_unattended" &&
     s.targetPcScope === "this_pc" &&
     internalDisks.length === 1 &&
@@ -138,7 +143,7 @@ export function assembleIntentFromState(
     schema_version: 1,
     target: {
       distro_id: s.distroId,
-      safety_mode: s.safetyMode,
+      safety_mode: effectiveSafetyMode,
       include_live_entry: s.includeLiveEntry,
       ...(targetDiskSerial ? { target_disk_serial: targetDiskSerial } : {}),
     },
@@ -244,6 +249,7 @@ export interface AppState {
   output: OutputConfig;
   outputPath: string;
   allowFixedUsb: boolean;
+  allowFixedUsbBeforeL2g: boolean | null;
   skipLocalChecksum: boolean;
 
   usbDisks: PhysicalDisk[];

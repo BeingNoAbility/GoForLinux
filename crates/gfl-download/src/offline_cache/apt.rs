@@ -23,8 +23,8 @@ use super::direct::{
     CacheFreshness, VerifiedFileRequest, VerifyMode, download_verified_file, link_or_copy,
 };
 use crate::apt_solver::{
-    DebPackage, parse_packages_index, read_iso_baseline_manifest, solve_missing_debs,
-    write_local_apt_index,
+    AptSolveOptions, DebPackage, parse_packages_index, read_iso_baseline_manifest,
+    solve_missing_debs_with_options, write_local_apt_index,
 };
 use crate::deb_extract::{
     decompress_apt_index, fetch_verified_apt_release, parse_inrelease_sha256,
@@ -58,6 +58,7 @@ pub struct AptVaultPrefetchRequest<'a> {
     pub cache_root: &'a Path,
     pub stage_dir: &'a Path,
     pub cancel_flag: Option<&'a AtomicBool>,
+    pub disallow_dkms: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,10 +241,14 @@ pub async fn prefetch_apt_squashfs_vault(
 
     // 3. Solve minimal missing `.deb` closure in pure Rust with `resolvo`.
     let req_clone = requested.clone();
-    let missing_debs =
-        tokio::task::spawn_blocking(move || solve_missing_debs(&baseline, available, &req_clone))
-            .await
-            .map_err(|e| DownloadError::Checksum(e.to_string()))??;
+    let solve_opts = AptSolveOptions {
+        disallow_dkms: req.disallow_dkms,
+    };
+    let missing_debs = tokio::task::spawn_blocking(move || {
+        solve_missing_debs_with_options(&baseline, available, &req_clone, solve_opts)
+    })
+    .await
+    .map_err(|e| DownloadError::Checksum(e.to_string()))??;
 
     if missing_debs.is_empty() {
         return Ok(None);

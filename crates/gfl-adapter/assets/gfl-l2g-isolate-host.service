@@ -1,0 +1,16 @@
+[Unit]
+Description=GoForLinux Linux To Go dynamic host disk isolation
+Documentation=https://github.com/BeingNoAbility/GoForLinux
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service
+Before=udisks2.service gdm.service display-manager.service gfl-firstboot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/gfl-agent isolate-host
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=local-fs.target

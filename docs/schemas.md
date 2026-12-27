@@ -116,7 +116,9 @@
 | `experience.user_shell` / `terminal_font` / `terminal_palette` | `bash`/`zsh`/`fish`（先验包后切换；`fish` 仅设 Ptyxis 自定义命令保留 `/bin/bash` 登录 Shell防破坏 GDM）、`system`/`jetbrains_mono`/`cascadia_code`（装包后才写 dconf）、8 组 Ptyxis 50.1 内置配色方案 |
 | `experience.dualboot_default_os` | `"ubuntu"` \| `"windows"` \| `"saved"`（类型化枚举，`windows` 仅在真实探测到 `osprober-efi-*` 条目后通过 `grub-set-default` 设置） |
 | `experience.container_runtime` | `"none"` \| `"podman_rootless"` \| `"docker"` |
-| `output.mode` | `usb_uefi`（GPT 3-Partition 原样 ISO 启动盘）\| `raw_iso_pass_through`（Tier-2 任意 ISO 直刷）\| `virtual_usb_image`（GPT 3-Partition 虚拟盘）\| `vm_seed`（`CIDATA` 种子 ISO） |
+| `experience.togo_nvidia_open` | `bool`（默认 `false`，仅 `linux_to_go` 模式生效）：可选预装 Canonical 预签名 `linux-modules-nvidia-595-open-generic` + `nvidia-driver-595-open`（RTX 20+ / GTX 16+，零 DKMS/MOK，原生兼容 Secure Boot；开启后老款 GTX 10/900 回落基础显示模式） |
+| `output.mode` | `usb_uefi`（GPT 3-Partition 装机盘）\| `linux_to_go`（GPT 4-Partition 零黄金镜像便携式随身 Ubuntu SSD，`>= 64 GiB`）\| `raw_iso_pass_through`（Tier-2 任意 ISO 直刷）\| `virtual_usb_image`（虚拟盘）\| `vm_seed`（`CIDATA` 种子 ISO） |
+| `output.togo_shared_exfat_gib` | `u16`（默认 `8`，范围 `1..=512`）：`linux_to_go` 模式下 `P3 (GFL_VAULT)` 跨系统 exFAT 共享分区目标容量（GiB），写盘规划器自动钳制确保 `P4` 至少保留 `40 GiB` |
 
 ## 2. 零明文凭据保险库：`GFLSEC01`（`gfl_schema::secrets_vault`）
 
@@ -133,7 +135,7 @@
 
 ## 3. 可分享装机配方：`GflRecipe`（`.gfl.json` / `#r=` / `goforlinux://`）
 
-- 严格无服务端、零凭据：仅携带 `distro_id`、`region_profile`、`experience` 与 `software`；Rust `GflRecipe::parse_json` 与 TypeScript `validateRecipe` 共同递归拦截全树 `FORBIDDEN_RECIPE_KEYS`（身份、密码、口令、Wi-Fi、代理、清盘模式、目标盘等）并钳制 `safety_mode = interactive_storage`，Base64URL 解码上限 `16 KiB`。
+- 严格无服务端、零凭据：仅携带 `distro_id`、`region_profile`、`experience` 与 `software`；Rust `GflRecipe::parse_json` 与 TypeScript `validateRecipe` 共同递归拦截全树 `FORBIDDEN_RECIPE_KEYS`（身份、密码、口令、Wi-Fi、代理、清盘模式、目标盘及 `togo_nonce`/`togo_disk_guid`/`gpt_seed`/`l2g_seed`）并钳制 `safety_mode = interactive_storage`，Base64URL 解码上限 `16 KiB`。
 - 同步支持 `gfl/intent.redacted.json` 导入并剥离本机身份与网络字段。
 
 ## 4. 签名目录：`RemoteCatalog`（`catalog/catalog.v1.json`）
@@ -150,4 +152,5 @@
 ## 5. 宿主硬件预检与刷盘清单契约
 
 - **`HostPreflightReport`（`gfl_platform`）**：包含 `firmware`、`secure_boot`、`gpus`、`intel_rst_vmd_active`、`fast_startup_enabled`、`bitlocker_active`、`wifi_adapters`、`max_internal_unallocated_bytes`、`esp_free_bytes`、`esp_total_bytes`、`internal_disks: Vec<InternalDiskAnchor>`、`host_arch`、`total_ram_bytes`、`cache_free_bytes` 与分级 `advisories`（新增 `LowEspFreeSpace`：`< 40 MiB` 警告 / `< 30 MiB` 阻断；双系统未分配空间门槛 `max(30 GiB, 25 GiB + ceil(2.2 × vault_bytes))`）。
-- **`FlashDigestManifest`（`/gfl/flash-manifest.json`）**：记录 `distro_id`、`adapter_id`、`layout`（`gpt3_partition`）、`iso_size_bytes`、`iso_sha256`、`has_offline_cache` 与 P1 / P3 `GFL_VAULT`（FAT32 或 exFAT `.sqfs` 根文件）逐文件预期 SHA-256，供写后 4K 对齐绕页缓存回读校验核对。
+- **`FlashDigestManifest`（`/gfl/flash-manifest.json`）**：记录 `distro_id`、`adapter_id`、`layout`（`gpt3_partition` \| `gpt4_linux_to_go`）、可选 `l2g_disk_guid`、`iso_size_bytes`、`iso_sha256`、`has_offline_cache` 与 P1 / P3 `GFL_VAULT`（FAT32 或 exFAT `.sqfs` 根文件）逐文件预期 SHA-256，供写后 4K 对齐绕页缓存回读校验核对。
+- **Linux To Go 确定性单一事实源（`gfl_schema::l2g::L2gGptIds`）**：由每次制盘生成的 128-bit CSPRNG `gpt_seed` 统一派生 `disk_guid`、`p1..p4` PARTUUID 与 `root_fs_uuid`，由 `gfl-adapter`（Stage-0 `grub.cfg` / `plan-meta.json` / `l2g-nonce.json` / `l2g-bootstrap.json`）与 `gfl-usb`（`gpt::write_gpt`）共同消费，确保盘上 GPT 头与内核命令行钉死值 100% 一致且多块便携盘互不冲突；`plan-meta.json`（`0644`）绝不存放用户密码哈希（`$y$` 仅保留于 `P1:/gfl/l2g-bootstrap.json` 并随 `umask=0077` 挂载于 `/boot/efi`）。

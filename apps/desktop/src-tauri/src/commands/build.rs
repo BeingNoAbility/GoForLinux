@@ -380,6 +380,7 @@ pub async fn execute_build(
             &PayloadGenOptions {
                 secrets_passphrase: request.secrets_passphrase.as_deref(),
                 vault_sha256: BTreeMap::new(),
+                l2g_seed_override: None,
             },
         )
         .map_err(|e| e.to_string())?;
@@ -581,6 +582,7 @@ pub async fn execute_build(
         &PayloadGenOptions {
             secrets_passphrase: request.secrets_passphrase.as_deref(),
             vault_sha256,
+            l2g_seed_override: None,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -668,7 +670,7 @@ pub async fn execute_build(
             drop_guard.disarm();
             Ok(result)
         }
-        OutputMode::UsbUefi => {
+        OutputMode::UsbUefi | OutputMode::LinuxToGo => {
             let disk_id = request
                 .intent
                 .output
@@ -682,6 +684,7 @@ pub async fn execute_build(
             let expected_serial = request.expected_disk_serial.clone();
 
             let iso_for_preflight = iso_path.clone();
+            let payload_for_preflight = payload.for_usb_flash();
             let stage_for_preflight = resolved_cache.stage_dir.clone();
             let efi_for_preflight = Some(paired_efi.clone());
             let disk_for_preflight = disk_id.clone();
@@ -702,13 +705,15 @@ pub async fn execute_build(
                         }
                         Err(e) => return Err(map_engine_err(e)),
                     };
-                    gfl_usb::preflight_gpt3_iso(
+                    gfl_usb::preflight_usb_iso(
                         &iso_for_preflight,
+                        &payload_for_preflight,
                         pin_sz,
                         &UsbWriteOptions {
                             efi_binaries: efi_for_preflight,
                             offline_cache_dir: stage_for_preflight,
                             cancel: None,
+                            ..Default::default()
                         },
                     )
                     .map_err(|e| e.to_string())?;
@@ -767,10 +772,17 @@ pub async fn execute_build(
             .await
             .map_err(|e| e.to_string())??;
 
-            let summary = format!(
-                "Flashed & verified GPT 3-Partition UEFI USB on {} ({} files, {} verified)",
-                outcome.disk_id, outcome.files_written, outcome.verified_files_count
-            );
+            let summary = if outcome.layout == UsbLayout::Gpt4LinuxToGo {
+                format!(
+                    "Flashed & verified Portable Linux To Go (GPT-4) SSD on {} ({} files, {} verified)",
+                    outcome.disk_id, outcome.files_written, outcome.verified_files_count
+                )
+            } else {
+                format!(
+                    "Flashed & verified GPT 3-Partition UEFI USB on {} ({} files, {} verified)",
+                    outcome.disk_id, outcome.files_written, outcome.verified_files_count
+                )
+            };
             let result = BuildResult {
                 mode,
                 output_location: format!("{} ({})", outcome.disk_id, SEED_VOLUME_LABEL),

@@ -12,6 +12,7 @@
 
 pub mod catalog;
 pub mod intent;
+pub mod l2g;
 pub mod nm;
 pub mod payload;
 pub mod personalization;
@@ -22,6 +23,7 @@ pub mod validation;
 
 pub use catalog::*;
 pub use intent::*;
+pub use l2g::*;
 pub use nm::{NM_CONNECTION_PATH, render_wifi_keyfile};
 pub use payload::*;
 pub use personalization::*;

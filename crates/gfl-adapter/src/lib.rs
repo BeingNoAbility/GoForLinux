@@ -8,6 +8,7 @@
 
 pub mod context;
 pub mod grub;
+pub mod l2g;
 pub mod nm;
 pub mod receipt;
 pub mod ubuntu;
@@ -31,6 +32,8 @@ pub use context::{
 pub struct PayloadGenOptions<'a> {
     pub secrets_passphrase: Option<&'a str>,
     pub vault_sha256: BTreeMap<String, String>,
+    /// Optional deterministic seed override for `OutputMode::LinuxToGo` unit/E2E tests.
+    pub l2g_seed_override: Option<&'a str>,
 }
 
 impl std::fmt::Debug for PayloadGenOptions<'_> {
@@ -93,6 +96,7 @@ pub trait DistroAdapter: Send + Sync {
             &PayloadGenOptions {
                 secrets_passphrase,
                 vault_sha256: BTreeMap::new(),
+                l2g_seed_override: None,
             },
         )
     }
@@ -141,6 +145,7 @@ pub fn generate_payload_with_passphrase(
         &PayloadGenOptions {
             secrets_passphrase,
             vault_sha256: BTreeMap::new(),
+            l2g_seed_override: None,
         },
     )
 }

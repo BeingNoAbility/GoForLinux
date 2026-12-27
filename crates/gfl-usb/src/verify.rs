@@ -19,6 +19,9 @@ pub struct FlashDigestManifest {
     pub iso_size_bytes: u64,
     pub iso_sha256: String,
     pub has_offline_cache: bool,
+    /// Verified GPT Disk GUID for [`UsbLayout::Gpt4LinuxToGo`] portable drives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2g_disk_guid: Option<String>,
     /// Verified SHA-256 digests for `P1 (CIDATA)` boot/seed/payload files and `P3 (GFL_VAULT)`
     /// cache manifests (`GFL_VAULT/...`).
     pub verified_files: BTreeMap<String, String>,
@@ -407,10 +410,10 @@ pub fn verify_usb_image_aligned_cancellable<R: Read + Seek>(
     check_cancel()?;
     let usable_bytes = (total_bytes / gpt::LBA) * gpt::LBA;
     let mut aligned = AlignedReadDevice::new(dev, usable_bytes, sector_align)?;
-    let parts = gpt::verify_gpt(&mut aligned, usable_bytes)?;
+    let (disk_guid, parts) = gpt::verify_gpt_with_disk_guid(&mut aligned, usable_bytes)?;
     if parts.len() < 2 {
         return Err(UsbError::Layout(format!(
-            "expected GPT 3-partition layout (>= 2 partitions), found {}",
+            "expected GPT partition layout (>= 2 partitions), found {}",
             parts.len()
         )));
     }
@@ -457,6 +460,42 @@ pub fn verify_usb_image_aligned_cancellable<R: Read + Seek>(
         }
         (manifest, checked)
     };
+
+    // 1b. Verify GPT-4 Linux To Go partition types, Disk GUID, and P3 exFAT signature.
+    if manifest.layout == UsbLayout::Gpt4LinuxToGo {
+        if parts.len() != 4 {
+            return Err(UsbError::Layout(format!(
+                "expected 4 partitions for GPT-4 Linux To Go, found {}",
+                parts.len()
+            )));
+        }
+        if parts[0].type_guid != gpt::guid_bytes(gpt::EFI_SYSTEM)
+            || parts[1].type_guid != gpt::guid_bytes(gpt::LINUX_FILESYSTEM_DATA)
+            || parts[2].type_guid != gpt::guid_bytes(gpt::BASIC_DATA)
+            || parts[3].type_guid != gpt::guid_bytes(gpt::LINUX_FILESYSTEM_DATA)
+        {
+            return Err(UsbError::Layout(
+                "GPT-4 Linux To Go partition type GUIDs do not match EF00/Linux/Basic/Linux contract"
+                    .into(),
+            ));
+        }
+        if let Some(ref exp_guid) = manifest.l2g_disk_guid {
+            let actual_guid = gfl_schema::format_gpt_guid_mixed_endian(&disk_guid);
+            if !actual_guid.eq_ignore_ascii_case(exp_guid) {
+                return Err(UsbError::Layout(format!(
+                    "GPT-4 Linux To Go Disk GUID mismatch: expected {exp_guid}, got {actual_guid}"
+                )));
+            }
+        }
+        let mut p3_sig = [0u8; 16];
+        aligned.seek(SeekFrom::Start(parts[2].byte_offset()))?;
+        aligned.read_exact(&mut p3_sig)?;
+        if &p3_sig[3..11] != b"EXFAT   " {
+            return Err(UsbError::Layout(
+                "GPT-4 Linux To Go P3 (GFL_VAULT) is missing EXFAT filesystem signature".into(),
+            ));
+        }
+    }
 
     // 2. Stream-verify the ENTIRE untouched official ISO stored on P2 (`0..iso_size_bytes`).
     if manifest.iso_size_bytes == 0 || manifest.iso_size_bytes > p2.byte_len() {

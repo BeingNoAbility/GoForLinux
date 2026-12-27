@@ -37,7 +37,7 @@ const PAM_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Fixed-capacity RAM-locked passphrase buffer: `mlock`ed BEFORE reading stdin, kept locked
 /// throughout Argon2id + ChaCha20-Poly1305 unsealing, and zeroized BEFORE `munlock` on drop.
-struct MlockedPassphraseBuf {
+pub(crate) struct MlockedPassphraseBuf {
     buf: Zeroizing<Vec<u8>>,
     len: usize,
     #[cfg(unix)]
@@ -45,7 +45,7 @@ struct MlockedPassphraseBuf {
 }
 
 impl MlockedPassphraseBuf {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let buf = Zeroizing::new(vec![0u8; MAX_PASSPHRASE_BYTES]);
         #[cfg(unix)]
         let locked = unsafe { libc::mlock(buf.as_ptr() as *const libc::c_void, buf.len()) == 0 };
@@ -57,7 +57,7 @@ impl MlockedPassphraseBuf {
         }
     }
 
-    fn read_from<R: Read>(&mut self, mut reader: R) {
+    pub(crate) fn read_from<R: Read>(&mut self, mut reader: R) {
         let mut total = 0usize;
         while total < self.buf.len() {
             match reader.read(&mut self.buf[total..]) {
@@ -85,11 +85,42 @@ impl MlockedPassphraseBuf {
         self.len = end;
     }
 
-    fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
+    /// Read a single line directly into the `mlock`ed buffer without consuming bytes past `\n`
+    /// (safe for consecutive password + confirmation prompts on `/dev/tty1` or `BufRead` streams).
+    pub(crate) fn read_line_from<R: io::BufRead + ?Sized>(&mut self, reader: &mut R) {
+        self.buf.as_mut_slice().zeroize();
+        self.len = 0;
+        let mut done = false;
+        while !done {
+            let Ok(avail) = reader.fill_buf() else {
+                break;
+            };
+            if avail.is_empty() {
+                break;
+            }
+            let mut take = avail.len();
+            if let Some(nl) = avail.iter().position(|&b| b == b'\n' || b == 0) {
+                take = nl + 1;
+                done = true;
+            }
+            for &b in &avail[..take] {
+                if b == b'\n' || b == b'\r' || b == 0 {
+                    continue;
+                }
+                if self.len < self.buf.len() {
+                    self.buf[self.len] = b;
+                    self.len += 1;
+                }
+            }
+            reader.consume(take);
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.buf[..self.len])
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
 }
@@ -108,7 +139,7 @@ impl Drop for MlockedPassphraseBuf {
 }
 
 #[cfg(unix)]
-struct TermiosEchoGuard {
+pub(crate) struct TermiosEchoGuard {
     fd: libc::c_int,
     orig: libc::termios,
     active: bool,
@@ -116,7 +147,7 @@ struct TermiosEchoGuard {
 
 #[cfg(unix)]
 impl TermiosEchoGuard {
-    fn disable_echo_if_tty(fd: libc::c_int) -> Option<Self> {
+    pub(crate) fn disable_echo_if_tty(fd: libc::c_int) -> Option<Self> {
         unsafe {
             if libc::isatty(fd) != 1 {
                 return None;
@@ -545,6 +576,15 @@ mod tests {
             online_guided: vec![],
             target_disk_serial: None,
             vault_sha256: BTreeMap::new(),
+            linux_to_go: false,
+            togo_disk_guid: None,
+            togo_p1_partuuid: None,
+            togo_p2_partuuid: None,
+            togo_p3_partuuid: None,
+            togo_p4_partuuid: None,
+            togo_root_fs_uuid: None,
+            togo_nonce: None,
+            togo_nvidia_open: false,
         };
         write_file_mode(
             &paths.plan_meta_path(),

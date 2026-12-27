@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import {
+  L2G_MIN_DISK_BYTES,
+  needsSlowDriveAck,
+} from "../src/components/LinuxToGoFlashPanel";
 import { buildOfflineCheatSheetText, renderQrSvgPath } from "../src/lib/qr";
 import { validateRecipe } from "../src/lib/recipe";
 import { computePipelineProgress } from "../src/store/appTypes";
@@ -275,5 +279,92 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     );
     expect(afterVerify).toBeGreaterThanOrEqual(pct);
     expect(afterVerify).toBeLessThanOrEqual(99);
+  });
+
+  it("handles Linux To Go mode safety clamp, fixed USB SSD discovery, and recipe security", () => {
+    useAppStore.setState({
+      safetyMode: "full_wipe_unattended",
+      autoLogin: true,
+      allowFixedUsb: false,
+      targetPcScope: "this_pc",
+      output: {
+        mode: "usb_uefi",
+        iso_source: { kind: "download", local_path: null },
+        target_disk_id: null,
+        bundle_offline_packages: false,
+        togo_shared_exfat_gib: 8,
+      },
+    });
+    useAppStore.getState().setOutputMode("linux_to_go");
+    const st = useAppStore.getState();
+    expect(st.output.mode).toBe("linux_to_go");
+    expect(st.allowFixedUsb).toBe(true);
+    // In L2G mode, full_wipe_unattended + autoLogin is NOT blocked and target_disk_serial is never attached.
+    const intent = st.buildPreviewIntent();
+    expect(intent.target.safety_mode).toBe("interactive_storage");
+    expect(intent.target.target_disk_serial).toBeUndefined();
+    expect(intent.output.togo_shared_exfat_gib).toBe(8);
+
+    // Recipe round-trip preserves opt-in togo_nvidia_open and rejects forbidden L2G nonce/seed keys.
+    const l2gRecipe = validateRecipe(
+      {
+        schema_version: 1,
+        distro_id: "ubuntu-26.04-lts-desktop",
+        include_live_entry: true,
+        region_profile: "global",
+        experience: {
+          ime_preset: "none",
+          cjk_font_tuning: false,
+          auto_gpu_driver: true,
+          multimedia_codecs: true,
+          gaming_ready: false,
+          desktop_layout: "windows",
+          zero_snap_experience: true,
+          togo_nvidia_open: true,
+        },
+        software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
+      },
+      BUNDLED_CATALOG,
+    );
+    expect(l2gRecipe.experience.togo_nvidia_open).toBe(true);
+    expect(() =>
+      validateRecipe({ ...l2gRecipe, togo_nonce: "leaked-nonce" }, BUNDLED_CATALOG),
+    ).toThrow(/disallowed field `togo_nonce`/i);
+
+    // Leaving Linux To Go MUST restore prior allowFixedUsb (zero permanent opt-in leak).
+    useAppStore.getState().setOutputMode("usb_uefi");
+    expect(useAppStore.getState().allowFixedUsb).toBe(false);
+    // Applying a recipe with togo_nvidia_open=true auto-selects linux_to_go so toggle stays visible.
+    useAppStore.getState().applyRecipe(l2gRecipe);
+    expect(useAppStore.getState().output.mode).toBe("linux_to_go");
+    expect(useAppStore.getState().allowFixedUsb).toBe(true);
+    // If user had opted into allowFixedUsb=true before L2G, leaving L2G preserves true.
+    useAppStore.setState({
+      output: { ...useAppStore.getState().output, mode: "usb_uefi" },
+      allowFixedUsb: true,
+      allowFixedUsbBeforeL2g: null,
+    });
+    useAppStore.getState().setOutputMode("linux_to_go");
+    useAppStore.getState().setOutputMode("raw_iso_pass_through");
+    expect(useAppStore.getState().allowFixedUsb).toBe(true);
+
+    // Fail-safe slow-drive gate: requires ack on false AND undefined/unverified drives, not verified SSD.
+    const baseDisk = {
+      id: "disk-1",
+      device_path: "\\\\.\\PhysicalDrive2",
+      model: "USB Drive",
+      size_bytes: L2G_MIN_DISK_BYTES * 2,
+      bus: "usb" as const,
+      is_removable: true,
+      is_system_disk: false,
+      mount_points: [],
+      safety_reason: null,
+    };
+    expect(needsSlowDriveAck({ ...baseDisk, is_ssd_like: false })).toBe(true);
+    expect(needsSlowDriveAck({ ...baseDisk, is_ssd_like: undefined })).toBe(true);
+    expect(needsSlowDriveAck({ ...baseDisk, is_ssd_like: true })).toBe(false);
+    expect(needsSlowDriveAck({ ...baseDisk, size_bytes: 32 * 1024 ** 3, is_ssd_like: false })).toBe(
+      false,
+    );
   });
 });

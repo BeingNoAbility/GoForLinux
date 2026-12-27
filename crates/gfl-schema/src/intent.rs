@@ -345,6 +345,10 @@ pub struct ExperienceConfig {
     /// bind `/etc/xdg/mimeapps.list`, and mask Snap Store / Snap Firefox icons (`NoDisplay=true`).
     #[serde(default = "default_true")]
     pub zero_snap_experience: bool,
+    /// Linux To Go opt-in: bundle Canonical pre-signed `nvidia-driver-595-open` +
+    /// `linux-modules-nvidia-595-open-generic` (RTX 20+ / GTX 16+; zero DKMS / zero MOK).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub togo_nvidia_open: bool,
 }
 
 impl Default for ExperienceConfig {
@@ -375,6 +379,7 @@ impl Default for ExperienceConfig {
             dev_toolchain: false,
             container_runtime: ContainerRuntime::None,
             zero_snap_experience: true,
+            togo_nvidia_open: false,
         }
     }
 }
@@ -474,6 +479,13 @@ pub struct OutputConfig {
     /// into single-file `-noD` SquashFS archives on `P3 (GFL_VAULT)` for 100% offline install.
     #[serde(default, skip_serializing_if = "is_false")]
     pub bundle_offline_packages: bool,
+    /// Desired `P3 (GFL_VAULT)` Cross-OS exFAT shared partition size in GiB for `linux_to_go`
+    /// portable drives (clamped automatically so `P4` retains >= 40 GiB ext4 root space).
+    #[serde(
+        default = "default_l2g_shared_exfat_gib",
+        skip_serializing_if = "is_default_l2g_shared_exfat_gib"
+    )]
+    pub togo_shared_exfat_gib: u16,
 }
 
 impl Default for OutputConfig {
@@ -483,6 +495,7 @@ impl Default for OutputConfig {
             iso_source: IsoSource::default(),
             target_disk_id: None,
             bundle_offline_packages: false,
+            togo_shared_exfat_gib: crate::l2g::L2G_DEFAULT_SHARED_EXFAT_GIB,
         }
     }
 }
@@ -493,6 +506,9 @@ pub enum OutputMode {
     /// Write a GPT 3-partition UEFI installer USB (`P1 CIDATA + P2 Raw ISO + P3 GFL_VAULT`).
     #[default]
     UsbUefi,
+    /// Write a GPT 4-partition Zero-Golden-Image self-materializing Portable Ubuntu To Go SSD
+    /// (`P1 512 MiB EF00 + P2 Raw ISO Rescue + P3 exFAT Share/Vault + P4 ext4 Portable Root`).
+    LinuxToGo,
     /// Tier-2 verified pass-through write of any user-supplied official ISO (no auto-provisioning).
     RawIsoPassThrough,
     /// Build a GPT 3-partition virtual USB disk image file (for QEMU/Hyper-V testing & CI).
@@ -524,6 +540,14 @@ fn default_true() -> bool {
 
 fn is_false(v: &bool) -> bool {
     !*v
+}
+
+fn default_l2g_shared_exfat_gib() -> u16 {
+    crate::l2g::L2G_DEFAULT_SHARED_EXFAT_GIB
+}
+
+fn is_default_l2g_shared_exfat_gib(v: &u16) -> bool {
+    *v == crate::l2g::L2G_DEFAULT_SHARED_EXFAT_GIB
 }
 
 fn default_no_proxy() -> String {

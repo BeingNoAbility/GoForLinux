@@ -1219,6 +1219,7 @@ mod tests {
                 vm_seed_label: "CIDATA".into(),
                 vm_seed_files: vec![],
                 vm_seed_kernel_args: vec![],
+                l2g: None,
             },
             allow_fixed_usb: true,
             expected_size: Some(36 * 1024 * 1024 * 1024),

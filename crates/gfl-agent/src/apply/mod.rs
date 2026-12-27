@@ -671,6 +671,9 @@ fn cmd_firstboot(
     // Consume Stage 1 offline vaults copied onto NVMe during install (USB-unplug safe!).
     consume_staged_apt_squashfs(paths, meta, &base_policy);
     consume_staged_flatpak_squashfs(paths, meta);
+    if meta.linux_to_go {
+        crate::l2g::cleanup_p3_vault_after_firstboot(paths, meta);
+    }
 
     offline_stage(paths, meta, &sanitized_secrets, &base_policy);
 
@@ -851,7 +854,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     use crate::sys::write_user_file;
 
-    pub(super) fn sample_meta() -> TargetPlanMeta {
+    pub(crate) fn sample_meta() -> TargetPlanMeta {
         TargetPlanMeta {
             schema_version: 2,
             gfl_version: "2.0.0".into(),
@@ -909,6 +912,15 @@ pub(super) mod tests {
             online_guided: vec![],
             target_disk_serial: None,
             vault_sha256: std::collections::BTreeMap::new(),
+            linux_to_go: false,
+            togo_disk_guid: None,
+            togo_p1_partuuid: None,
+            togo_p2_partuuid: None,
+            togo_p3_partuuid: None,
+            togo_p4_partuuid: None,
+            togo_root_fs_uuid: None,
+            togo_nonce: None,
+            togo_nvidia_open: false,
         }
     }
 

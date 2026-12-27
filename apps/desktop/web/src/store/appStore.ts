@@ -103,6 +103,7 @@ export const useAppStore = create<AppState>((set, get, api) => ({
     multimedia_codecs: true,
     gaming_ready: false,
     zero_snap_experience: true,
+    togo_nvidia_open: false,
     dev_toolchain: false,
     container_runtime: "none",
   },
@@ -116,9 +117,11 @@ export const useAppStore = create<AppState>((set, get, api) => ({
     iso_source: { kind: "download", local_path: null },
     target_disk_id: null,
     bundle_offline_packages: savedPrefs?.bundleOfflinePackages ?? false,
+    togo_shared_exfat_gib: 8,
   },
   outputPath: `${DEFAULT_DISTRO_ID}-usb.img`,
   allowFixedUsb: false,
+  allowFixedUsbBeforeL2g: null,
   skipLocalChecksum: false,
 
   bootstrap: async () => {
@@ -364,7 +367,20 @@ export const useAppStore = create<AppState>((set, get, api) => ({
           : s.experience,
     })),
 
-  setOutputMode: (mode) =>
+  setOutputMode: (mode) => {
+    const prev = get();
+    const wasL2g = prev.output.mode === "linux_to_go";
+    const switchingToL2g = mode === "linux_to_go";
+    let nextAllowFixed = prev.allowFixedUsb;
+    let nextAllowFixedBefore = prev.allowFixedUsbBeforeL2g;
+    if (switchingToL2g && !wasL2g) {
+      nextAllowFixedBefore = prev.allowFixedUsb;
+      nextAllowFixed = true;
+    } else if (!switchingToL2g && wasL2g) {
+      nextAllowFixed = prev.allowFixedUsbBeforeL2g ?? false;
+      nextAllowFixedBefore = null;
+    }
+    const fixedChanged = nextAllowFixed !== prev.allowFixedUsb;
     set((s) => ({
       output: {
         ...s.output,
@@ -376,6 +392,8 @@ export const useAppStore = create<AppState>((set, get, api) => ({
               ? { kind: "download", local_path: null }
               : s.output.iso_source,
       },
+      allowFixedUsb: nextAllowFixed,
+      allowFixedUsbBeforeL2g: nextAllowFixedBefore,
       outputPath: buildDefaultOutputPath(
         s.hostInfo?.default_output_dir,
         s.distroId,
@@ -387,7 +405,11 @@ export const useAppStore = create<AppState>((set, get, api) => ({
           : s.step,
       buildError: null,
       buildResult: null,
-    })),
+    }));
+    if (fixedChanged && prev.isTauri) {
+      void get().refreshUsbDisks(nextAllowFixed);
+    }
+  },
 
   setOutput: (patch) => {
     set((s) => {
@@ -415,6 +437,9 @@ export const useAppStore = create<AppState>((set, get, api) => ({
 
   applyRecipe: (recipe) => {
     set((s) => mergeRecipeIntoState(s, recipe));
+    if (recipe.experience.togo_nvidia_open && get().output.mode !== "linux_to_go") {
+      get().setOutputMode("linux_to_go");
+    }
     announceStatus(`Applied recipe: ${recipe.name ?? recipe.distro_id}`);
   },
 
@@ -434,7 +459,7 @@ export const useAppStore = create<AppState>((set, get, api) => ({
         confirmPassword: s.confirmPassword,
         hostname: s.hostname,
         autoLogin: s.autoLogin,
-        safetyMode: s.safetyMode,
+        safetyMode: s.output.mode === "linux_to_go" ? "interactive_storage" : s.safetyMode,
         timezone: s.localization.timezone,
         keyboardVariant: s.localization.keyboard_variant,
         wifi: s.wifi,

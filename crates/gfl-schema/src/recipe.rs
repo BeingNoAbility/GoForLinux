@@ -69,6 +69,10 @@ const FORBIDDEN_RECIPE_KEYS: &[&str] = &[
     "git_user",
     "target_disk_id",
     "target_disk_serial",
+    "togo_nonce",
+    "togo_disk_guid",
+    "gpt_seed",
+    "l2g_seed",
     "dotfiles_repo",
     "__proto__",
     "constructor",
@@ -547,6 +551,7 @@ mod tests {
                 iso_source: Default::default(),
                 target_disk_id: Some("PhysicalDrive2".to_string()),
                 bundle_offline_packages: true,
+                ..Default::default()
             },
         }
     }

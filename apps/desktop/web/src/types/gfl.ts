@@ -44,12 +44,16 @@ export type ImePreset = "none" | "pinyin" | "rime" | "mozc" | "hangul";
 export type ContainerRuntime = "none" | "podman_rootless" | "docker";
 export type OutputMode =
   | "usb_uefi"
+  | "linux_to_go"
   | "raw_iso_pass_through"
   | "virtual_usb_image"
   | "vm_seed";
 export type IsoSourceKind = "download" | "local";
 export type DistroFamily = "ubuntu";
-export type UsbLayout = "gpt3_partition" | "raw_iso_pass_through";
+export type UsbLayout =
+  | "gpt3_partition"
+  | "gpt4_linux_to_go"
+  | "raw_iso_pass_through";
 
 export type FirmwareMode = "uefi" | "legacy_bios" | "unknown";
 export type GpuVendor = "nvidia" | "amd" | "intel" | "other";
@@ -264,6 +268,7 @@ export interface ExperienceConfig {
   terminal_palette?: TerminalPalette;
   dualboot_default_os?: DualBootDefaultOs;
   zero_snap_experience: boolean;
+  togo_nvidia_open?: boolean;
   dev_toolchain?: boolean;
   container_runtime?: ContainerRuntime;
 }
@@ -284,6 +289,7 @@ export interface OutputConfig {
   iso_source: IsoSource;
   target_disk_id: string | null;
   bundle_offline_packages?: boolean;
+  togo_shared_exfat_gib?: number;
 }
 
 export interface UserIntent {

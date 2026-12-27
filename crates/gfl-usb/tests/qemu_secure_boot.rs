@@ -226,6 +226,7 @@ fn qemu_ovmf_secure_boot_boots_gpt3_raw_iso_layout() {
         }),
         offline_cache_dir: None,
         cancel: None,
+        ..Default::default()
     };
     build_virtual_usb_with_options(&iso_path, &payload, &usb_img, &opts, &mut |_| {}).unwrap();
     inject_serial_probe_into_p1_grub(&usb_img);

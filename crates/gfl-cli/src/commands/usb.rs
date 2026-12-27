@@ -7,13 +7,13 @@ use gfl_engine::download::{
     download_distro_iso, verify_local_iso_detailed,
 };
 use gfl_engine::usb::{
-    UsbFlashSpec, build_virtual_usb_image_cancellable, flash_raw_iso_passthrough,
+    UsbFlashSpec, build_virtual_usb_image_with_options, flash_raw_iso_passthrough,
     flash_usb_direct_cancellable, restore_usb_full_capacity, verify_usb_path_or_device,
 };
 use gfl_engine::{build_http_client_for_proxy, default_cache_root};
 use gfl_platform::native_disk_service;
 use gfl_schema::{RemoteCatalog, SEED_VOLUME_LABEL};
-use gfl_usb::export_vm_seed_iso;
+use gfl_usb::{UsbWriteOptions, export_vm_seed_iso};
 
 use crate::commands::CliError;
 use crate::commands::download::{make_cli_download_logger, resolve_cli_offline_cache};
@@ -33,6 +33,7 @@ pub fn cmd_export_vm(
         &PayloadGenOptions {
             secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256: BTreeMap::new(),
+            l2g_seed_override: None,
         },
     )?;
     export_vm_seed_iso(&payload, &out)?;
@@ -52,6 +53,7 @@ pub struct BuildVirtualUsbCliArgs {
     pub bundle_packages: bool,
     pub offline_cache_dir: Option<PathBuf>,
     pub secrets_passphrase_file: Option<PathBuf>,
+    pub virtual_disk_gib: Option<u64>,
     pub use_mirrors: bool,
 }
 
@@ -107,17 +109,21 @@ pub async fn cmd_build_virtual_usb(
         &PayloadGenOptions {
             secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256,
+            l2g_seed_override: None,
         },
     )?;
-    let (report, vrep) = build_virtual_usb_image_cancellable(
-        &args.iso,
-        &payload,
-        &args.out,
-        Some(paired_efi),
-        resolved.stage_dir.clone(),
-        None,
-        &mut |_| {},
-    )?;
+    let virtual_bytes = args
+        .virtual_disk_gib
+        .map(|g| g.saturating_mul(1024 * 1024 * 1024));
+    let opts = UsbWriteOptions {
+        efi_binaries: Some(paired_efi),
+        offline_cache_dir: resolved.stage_dir.clone(),
+        cancel: None,
+        l2g_min_disk_bytes_override: virtual_bytes,
+        l2g_virtual_disk_bytes: virtual_bytes,
+    };
+    let (report, vrep) =
+        build_virtual_usb_image_with_options(&args.iso, &payload, &args.out, opts, &mut |_| {})?;
     println!(
         "Built & verified UEFI {:?} virtual USB ({} files, {} verified hashes, {} MiB) -> {}",
         report.layout,
@@ -235,6 +241,7 @@ pub async fn cmd_flash_usb(cat: &RemoteCatalog, args: FlashUsbCliArgs) -> Result
         &PayloadGenOptions {
             secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256,
+            l2g_seed_override: None,
         },
     )?;
 
@@ -325,7 +332,8 @@ pub fn cmd_verify_usb(disk: String, allow_fixed_usb: bool, json: bool) -> Result
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
         println!(
-            "OK verified GoForLinux GPT 3-Partition USB `{}` (distro={}, iso_sha256={}.., verified_files={}, GFL_VAULT_cache={})",
+            "OK verified GoForLinux {:?} USB `{}` (distro={}, iso_sha256={}.., verified_files={}, GFL_VAULT_cache={})",
+            r.layout,
             disk,
             r.distro_id,
             r.iso_sha256.get(..12).unwrap_or(&r.iso_sha256),

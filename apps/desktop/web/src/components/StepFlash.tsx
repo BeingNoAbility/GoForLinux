@@ -18,6 +18,12 @@ import { buildOfflineCheatSheetText, renderQrSvgPath } from "../lib/qr";
 import { useAppStore } from "../store/appStore";
 import type { IsoInspectResult, OutputMode, PhysicalDisk, PipelineEvent } from "../types/gfl";
 import { DualBootDoctor } from "./DualBootDoctor";
+import {
+  L2G_MIN_DISK_BYTES,
+  LinuxToGoDoneGuide,
+  LinuxToGoFlashOptions,
+  needsSlowDriveAck,
+} from "./LinuxToGoFlashPanel";
 import { EraseConfirmModal } from "./Modals";
 import { WebRecipeHandoff } from "./WebRecipeHandoff";
 import { Button } from "./ui/Button";
@@ -111,6 +117,7 @@ export function StepFlash() {
   const getAccountErrors = useAppStore((s) => s.getAccountErrors);
 
   const [eraseOpen, setEraseOpen] = useState(false);
+  const [slowDriveAck, setSlowDriveAck] = useState(false);
   const [brandTouched, setBrandTouched] = useState(false);
   const [brandId, setBrandId] = useState<OemBrandId>(() =>
     detectOemBrand(hostPreflight),
@@ -165,19 +172,28 @@ export function StepFlash() {
     }
   }, [hostPreflight, brandTouched]);
 
+  useEffect(() => {
+    setSlowDriveAck(false);
+  }, [output.target_disk_id, output.mode]);
+
   if (!isTauri) {
     return <WebRecipeHandoff />;
   }
 
-  const isUsbTarget =
-    output.mode === "usb_uefi" || output.mode === "raw_iso_pass_through";
+  const isLinuxToGo = output.mode === "linux_to_go";
   const isRawIso = output.mode === "raw_iso_pass_through";
+  const isUsbTarget =
+    output.mode === "usb_uefi" || isLinuxToGo || isRawIso;
   const selectedDisk = usbDisks.find((d) => d.disk_id === output.target_disk_id) ?? null;
   const accountErrors = isRawIso ? {} : getAccountErrors();
   const hasAccountErrors = Object.keys(accountErrors).length > 0;
   const needsLocalIso = isRawIso || output.iso_source.kind === "local";
   const missingLocalIso = needsLocalIso && !output.iso_source.local_path?.trim();
   const missingUsb = isUsbTarget && !selectedDisk;
+  const l2gTooSmall =
+    isLinuxToGo && selectedDisk !== null && selectedDisk.size_bytes < L2G_MIN_DISK_BYTES;
+  const l2gSlowBlocked =
+    isLinuxToGo && needsSlowDriveAck(selectedDisk) && !slowDriveAck;
   const espLow =
     hostPreflight?.esp_free_bytes != null &&
     hostPreflight.esp_free_bytes < 30 * 1024 * 1024;
@@ -191,6 +207,8 @@ export function StepFlash() {
     !hasAccountErrors &&
     !missingLocalIso &&
     !missingUsb &&
+    !l2gTooSmall &&
+    !l2gSlowBlocked &&
     !hasPreflightBlocker;
   const latestEvent = pipelineEvents[pipelineEvents.length - 1];
   const currentPhaseText = phaseLabel(latestEvent, t);
@@ -219,8 +237,8 @@ export function StepFlash() {
         <p className="text-sm text-fg-secondary mt-1">{t.flash.subtitle}</p>
       </div>
 
-      {/* Dual-Boot & Hardware Preflight Doctor */}
-      <DualBootDoctor />
+      {/* Dual-Boot & Hardware Preflight Doctor (hidden for Linux To Go: zero host disk touches) */}
+      {!isLinuxToGo && <DualBootDoctor />}
 
       {/* Output Mode Selector */}
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
@@ -234,6 +252,7 @@ export function StepFlash() {
           className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs font-medium text-fg-primary"
         >
           <option value="usb_uefi">{t.flash.modes.usb_uefi}</option>
+          <option value="linux_to_go">{t.flash.modes.linux_to_go}</option>
           <option value="raw_iso_pass_through">{t.flash.modes.raw_iso_pass_through}</option>
           <option value="virtual_usb_image">{t.flash.modes.virtual_usb_image}</option>
           <option value="vm_seed">{t.flash.modes.vm_seed}</option>
@@ -387,6 +406,13 @@ export function StepFlash() {
                 })}
               </div>
             )}
+            {isLinuxToGo && (
+              <LinuxToGoFlashOptions
+                selectedDisk={selectedDisk}
+                slowDriveAck={slowDriveAck}
+                onSlowDriveAckChange={setSlowDriveAck}
+              />
+            )}
           </div>
         ) : (
           <div className="space-y-1.5 pt-2 border-t border-border-subtle">
@@ -482,9 +508,11 @@ export function StepFlash() {
           >
             {isRawIso
               ? t.flash.createRawCta
-              : isUsbTarget
-                ? t.flash.createCta
-                : t.flash.createFileCta}
+              : isLinuxToGo
+                ? t.flash.createL2gCta
+                : isUsbTarget
+                  ? t.flash.createCta
+                  : t.flash.createFileCta}
           </Button>
         </div>
       )}
@@ -499,6 +527,13 @@ export function StepFlash() {
               <div className="text-xs mt-0.5 text-fg-primary">{buildResult.summary}</div>
             </div>
           </div>
+
+          {buildResult.mode === "linux_to_go" && (
+            <LinuxToGoDoneGuide
+              detectedBrand={oem.brandName}
+              detectedBootKey={oem.bootMenuKey}
+            />
+          )}
 
           {buildResult.mode === "usb_uefi" && qrSvg && (
             <div className="rounded-xl bg-surface-2 border border-border-subtle p-3.5 flex flex-col sm:flex-row items-center gap-4">
@@ -545,7 +580,7 @@ export function StepFlash() {
       <EraseConfirmModal
         open={eraseOpen}
         disk={selectedDisk}
-        requireWipePhrase={!isRawIso && safetyMode === "full_wipe_unattended"}
+        requireWipePhrase={!isRawIso && !isLinuxToGo && safetyMode === "full_wipe_unattended"}
         onClose={() => setEraseOpen(false)}
         onConfirm={() => {
           setEraseOpen(false);

@@ -41,9 +41,19 @@ export const en = {
     modeFlagship: "Ubuntu 26.04 LTS (Pre-Configured)",
     modeFlagshipDesc:
       "GPT 3-Partition USB: untouched official ISO + automatic account, Wi-Fi, Zero-Snap Flatpak apps, and offline vault.",
+    modeLinuxToGoBadge: "Portable SSD · Zero Host Changes",
+    modeLinuxToGo: "Linux To Go (Portable Ubuntu SSD)",
+    modeLinuxToGoDesc:
+      "Plug-and-boot persistent Ubuntu 26.04 LTS on a >=64 GiB USB SSD (128+ GB SSD recommended). Zero touches to host Windows disks, BIOS NVRAM, or BitLocker.",
     modeRawIso: "Raw ISO Pass-Through (Any Linux Distro)",
     modeRawIsoDesc:
       "Write any local Linux ISO byte-for-byte with 100% SHA-256 read-back verification. No configuration injected.",
+    togoHostSafeTitle: "6-Layer Host Isolation Active (Zero Internal Disk Touches)",
+    togoHostSafeDesc:
+      "Linux To Go writes only to your portable USB SSD (P1 512 MiB EFI + P2 Offline Rescue ISO + P3 Cross-OS exFAT Share + P4 ext4 Root). Internal Windows/macOS disks, BIOS NVRAM, and BitLocker are strictly isolated.",
+    togoNvidiaOpen: "Pre-Signed NVIDIA Open Driver (RTX 20+ / GTX 16+)",
+    togoNvidiaOpenDesc:
+      "Optional Canonical pre-signed nvidia-driver-595-open (zero DKMS / zero MOK, Secure Boot ready). Note: older GTX 10/900 cards fall back to basic display mode when enabled.",
     safetyTitle: "Installation Safety",
     safetySafe: "Safe Dual-Boot / Manual Disk Pick (Recommended)",
     safetySafeDesc:
@@ -111,6 +121,7 @@ export const en = {
     summaryApps: "Apps",
     summaryHost: "Target",
     offlineBadge: "Instant Offline",
+    modePortableBadge: "Linux To Go",
     colorScheme: "Appearance",
     light: "Light",
     dark: "Dark",
@@ -256,6 +267,7 @@ export const en = {
     outputModeTitle: "Output Target",
     modes: {
       usb_uefi: "Bootable UEFI USB (GPT 3-Partition)",
+      linux_to_go: "Linux To Go Portable SSD (GPT 4-Partition, >=64 GiB)",
       raw_iso_pass_through: "Raw ISO Pass-Through USB",
       virtual_usb_image: "Virtual UEFI Disk Image (.img)",
       vm_seed: "VM Cloud-Init Seed ISO (.iso)",
@@ -274,8 +286,29 @@ export const en = {
     outputPathLabel: "Output File Path",
     browseSave: "Save As...",
     createCta: "Create Pre-Configured Linux USB",
+    createL2gCta: "Create Portable Linux To Go SSD",
     createRawCta: "Flash Raw ISO to USB",
     createFileCta: "Generate Output File",
+    l2gShareSizeLabel: "Cross-OS Shared exFAT Partition (P3 GFL_VAULT)",
+    l2gShareSizeHint:
+      "Accessible from Windows, macOS & Linux. Automatically clamped to preserve >= 40 GiB for your portable Ubuntu root (P4).",
+    l2gMinCapacityError:
+      "Linux To Go requires a >= 64 GiB external drive (128+ GiB USB SSD recommended). Select a larger drive to continue.",
+    l2gSlowDriveWarnTitle: "Non-SSD or Unverified USB Drive Detected",
+    l2gSlowDriveWarnDesc:
+      "The OS could not verify this drive as a solid-state SSD (it may be a thumb drive, mechanical USB HDD, or opaque USB bridge). Running a persistent OS on non-SSD flash can feel sluggish and wear out quickly; a USB 3.2/USB4 external NVMe SSD is strongly recommended.",
+    l2gSlowDriveAck:
+      "I understand this drive is not a verified SSD and may run slowly; proceed anyway",
+    l2gDoneGuideTitle: "How to Boot Your Portable Linux To Go Drive",
+    l2gDoneDetectedKey: (brand: string, key: string) =>
+      `This PC (${brand}) one-time boot menu key: ${key}`,
+    l2gDoneSteps: [
+      "Plug into any UEFI x86_64 PC and use the one-time boot menu (F12 / F11 / F8 / Esc / F2) to boot this USB SSD — Windows BitLocker & BIOS NVRAM stay untouched.",
+      "First boot automatically initializes your persistent Ubuntu 26.04 LTS root on Partition 4 (~2–4 minutes), then reboots directly into your GNOME 50 desktop.",
+      "After first desktop boot, Partition 3 (GFL_VAULT) becomes a clean Windows/macOS/Linux shared drive, while Partition 2 stays ready for Offline Rescue / Factory Reset in GRUB.",
+    ],
+    webL2gModeNotice:
+      "Portable Linux To Go reminder: shareable #r= recipes store your desktop & app preferences (hardware-agnostic). After opening this link in GoForLinux Desktop, confirm \"Linux To Go\" is selected on Step 1 before choosing your >=64 GiB USB SSD.",
     cancelBuild: "Cancel",
     cancelling: "Cancelling...",
     doneTitle: "Bootable Media Ready!",

@@ -128,6 +128,7 @@ fn sample_payload() -> GeneratedPayload {
             OverlayFile::text("meta-data", "instance-id: gfl-vm\n"),
         ],
         vm_seed_kernel_args: vec!["autoinstall".into(), "gfl.mode=safe".into()],
+        l2g: None,
     }
 }
 
@@ -148,6 +149,7 @@ fn gpt3_virtual_usb_preserves_untouched_iso_verifies_cryptographically_and_catch
         }),
         offline_cache_dir: None,
         cancel: None,
+        ..Default::default()
     };
 
     let rep =
@@ -247,6 +249,7 @@ fn gpt3_with_offline_cache_stages_and_verifies_p3_vault() {
         efi_binaries: None, // exercises fallback ISO EFI binary extraction
         offline_cache_dir: Some(cache_dir),
         cancel: None,
+        ..Default::default()
     };
     let rep =
         build_virtual_usb_with_options(&iso_path, &sample_payload(), &out_img, &opts, &mut |_| {})

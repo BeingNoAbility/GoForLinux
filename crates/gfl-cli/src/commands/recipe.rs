@@ -147,6 +147,7 @@ pub fn cmd_generate(
         &PayloadGenOptions {
             secrets_passphrase: passphrase.as_deref().map(String::as_str),
             vault_sha256: BTreeMap::new(),
+            l2g_seed_override: None,
         },
     )?;
     for f in &payload.overlay_files {

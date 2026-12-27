@@ -15,7 +15,10 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use gfl_schema::{ImePreset, RemoteCatalog, TerminalFont, UserIntent, UserShell};
+use gfl_schema::{
+    ImePreset, L2G_NVIDIA_OPEN_PACKAGES, L2G_ZRAM_PACKAGE, OutputMode, RemoteCatalog, TerminalFont,
+    UserIntent, UserShell,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -256,7 +259,8 @@ pub fn intent_has_offline_bundle_targets(
     let resolved = catalog
         .resolve_software_for_distro(intent, distro)
         .map_err(|e| DownloadError::Checksum(e.to_string()))?;
-    Ok(!resolved.flatpak_ids.is_empty()
+    Ok(intent.output.mode == OutputMode::LinuxToGo
+        || !resolved.flatpak_ids.is_empty()
         || !resolved.vendor_apt_repos.is_empty()
         || !resolved.apt_packages.is_empty()
         || intent.experience.zero_snap_experience
@@ -317,6 +321,14 @@ fn build_tier0_ubuntu_apt_requests(
     }
     if let Some(font_pkg) = intent.experience.terminal_font.apt_package() {
         push_unique(font_pkg);
+    }
+    if intent.output.mode == OutputMode::LinuxToGo {
+        push_unique(L2G_ZRAM_PACKAGE);
+        if intent.experience.togo_nvidia_open {
+            for &pkg in L2G_NVIDIA_OPEN_PACKAGES {
+                push_unique(pkg);
+            }
+        }
     }
     for p in &resolved.apt_packages {
         push_unique(p);
@@ -445,6 +457,8 @@ pub async fn prefetch_offline_bundle_with_request(
             cache_root,
             stage_dir,
             cancel_flag,
+            disallow_dkms: intent.output.mode == OutputMode::LinuxToGo
+                && intent.experience.togo_nvidia_open,
         };
         if let Some(apt_res) = prefetch_apt_squashfs_vault(client, &apt_req, &mut on_event).await? {
             let sqfs_path = apt_res.sqfs_path.clone();
