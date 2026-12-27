@@ -434,6 +434,91 @@ pub async fn export_recipe(
     })
 }
 
+fn write_redacted_recipe_file(
+    dest_path: &str,
+    intent: &UserIntent,
+    name: Option<String>,
+    description: Option<String>,
+    cat: &RemoteCatalog,
+) -> Result<u64, String> {
+    use std::io::Write;
+
+    let trimmed = dest_path.trim();
+    if trimmed.is_empty() {
+        return Err("Please choose a destination path for the recipe file.".to_string());
+    }
+    let dest = std::path::PathBuf::from(trimmed);
+    let is_json = dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_json {
+        return Err("Recipe files must use a `.json` or `.gfl.json` extension.".to_string());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && (meta.file_type().is_symlink() || meta.is_dir())
+    {
+        return Err("Refusing to write recipe to a symbolic link or directory.".to_string());
+    }
+
+    let clean_name = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let clean_desc = description
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let recipe = GflRecipe::from_intent(intent, clean_name, clean_desc);
+    recipe.validate(Some(cat)).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&recipe).map_err(|e| e.to_string())?;
+    let payload = format!("{json}\n");
+
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory `{}`: {e}", parent.display()))?;
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts
+        .open(&dest)
+        .map_err(|e| format!("Failed to open `{}` for writing: {e}", dest.display()))?;
+    let fmeta = file.metadata().map_err(|e| e.to_string())?;
+    if !fmeta.file_type().is_file() {
+        return Err("Refusing to write recipe to a non-regular file.".to_string());
+    }
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("Failed to write recipe file `{}`: {e}", dest.display()))?;
+    file.sync_all().ok();
+    Ok(payload.len() as u64)
+}
+
+#[tauri::command]
+pub async fn save_recipe_file(
+    dest_path: String,
+    intent: UserIntent,
+    name: Option<String>,
+    description: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<u64, String> {
+    let cat = state.catalog.read().await.catalog.clone();
+    tokio::task::spawn_blocking(move || {
+        write_redacted_recipe_file(&dest_path, &intent, name, description, &cat)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 pub async fn import_recipe(input: String, state: State<'_, AppState>) -> Result<GflRecipe, String> {
     let cat = state.catalog.read().await.catalog.clone();
@@ -798,5 +883,93 @@ mod tests {
             picked.release_url,
             "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.1.0"
         );
+    }
+
+    #[test]
+    fn write_redacted_recipe_file_enforces_extension_no_symlinks_and_zero_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cat = bundled_catalog();
+        let intent = UserIntent {
+            schema_version: 1,
+            target: TargetConfig {
+                distro_id: cat.distros[0].id.clone(),
+                safety_mode: SafetyMode::InteractiveStorage,
+                include_live_entry: true,
+                target_disk_serial: None,
+            },
+            identity: IdentityConfig {
+                display_name: "Alex".into(),
+                username: "alex".into(),
+                password_sha512: "$y$j9T$secret$hash".into(),
+                hostname: "alex-pc".into(),
+                auto_login: false,
+                ssh_authorized_keys: Vec::new(),
+                enable_ssh_server: false,
+                git_name: Some("Alex Local".into()),
+                git_email: Some("private@local.test".into()),
+            },
+            localization: LocalizationConfig {
+                locale: "en_US.UTF-8".into(),
+                timezone: "UTC".into(),
+                keyboard_layout: "us".into(),
+                keyboard_variant: None,
+                region_profile: RegionProfile::Global,
+            },
+            network: gfl_schema::NetworkConfig {
+                wifi: Some(gfl_schema::WifiConfig {
+                    ssid: "SecretNet".into(),
+                    psk: Some("UltraSecretPsk!".into()),
+                    security: Some(gfl_schema::WifiSecurity::WpaPsk),
+                    hidden: false,
+                    inherited_from_windows: false,
+                }),
+                ..Default::default()
+            },
+            mirrors: Default::default(),
+            experience: ExperienceConfig::default(),
+            software: SoftwareSelection::default(),
+            output: OutputConfig {
+                mode: OutputMode::UsbUefi,
+                iso_source: IsoSource {
+                    kind: IsoSourceKind::Download,
+                    local_path: None,
+                },
+                target_disk_id: Some("PhysicalDrive2".into()),
+                bundle_offline_packages: false,
+                ..Default::default()
+            },
+        };
+
+        // Rejects non-.json extension
+        let bad_ext = dir.path().join("recipe.txt");
+        assert!(
+            write_redacted_recipe_file(bad_ext.to_str().unwrap(), &intent, None, None, &cat)
+                .is_err()
+        );
+
+        // Writes valid redacted .gfl.json with zero secrets
+        let good = dir.path().join("my-setup.gfl.json");
+        let written =
+            write_redacted_recipe_file(good.to_str().unwrap(), &intent, None, None, &cat).unwrap();
+        assert!(written > 20);
+        let raw = std::fs::read_to_string(&good).unwrap();
+        assert!(!raw.contains("UltraSecretPsk"));
+        assert!(!raw.contains("private@local.test"));
+        assert!(!raw.contains("$y$j9T$secret"));
+        let parsed = GflRecipe::parse_json_or_redacted_intent(&raw, Some(&cat)).unwrap();
+        assert_eq!(parsed.distro_id, cat.distros[0].id);
+
+        // Rejects symlink destination
+        let link = dir.path().join("link.gfl.json");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&good, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&good, &link).is_ok();
+        if linked {
+            assert!(
+                write_redacted_recipe_file(link.to_str().unwrap(), &intent, None, None, &cat)
+                    .is_err()
+            );
+        }
     }
 }

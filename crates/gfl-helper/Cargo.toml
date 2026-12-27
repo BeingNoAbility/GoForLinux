@@ -1,6 +1,6 @@
 [package]
 name = "gfl-helper"
-description = "Minimal standalone privileged helper for GoForLinux (7 audited primitives: probe-preflight, read-wifi, read-wifi-detailed, flash-and-verify, restore-usb, fix-uefi-boot-order, set-fast-startup)."
+description = "Minimal standalone privileged helper for GoForLinux (8 audited primitives: probe-preflight, read-wifi, read-wifi-detailed, flash-and-verify, restore-usb, verify-usb, fix-uefi-boot-order, set-fast-startup)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

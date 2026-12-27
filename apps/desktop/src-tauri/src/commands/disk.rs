@@ -9,13 +9,15 @@ pub use gfl_engine::download::{
     inspect_iso_cache_dir, inspect_local_iso as engine_inspect_local_iso,
     is_safe_cached_iso_filename,
 };
+use gfl_engine::usb::verify_usb_image_file;
 use gfl_platform::{PhysicalDisk, PlatformError, RestoredUsb, native_disk_service};
 use gfl_schema::ProxyConfig;
+use gfl_usb::UsbVerifyReport;
 use serde::Deserialize;
 use tauri::State;
 
 use crate::commands::client_for_proxy;
-use crate::elevate::restore_usb_privileged;
+use crate::elevate::{restore_usb_privileged, verify_usb_privileged};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -23,6 +25,17 @@ pub struct RestoreUsbRequest {
     pub disk_id: String,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub allow_fixed_usb: bool,
+    #[serde(default)]
+    pub expected_disk_size: Option<u64>,
+    #[serde(default)]
+    pub expected_disk_serial: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct VerifyUsbRequest {
+    pub target: String,
     #[serde(default)]
     pub allow_fixed_usb: bool,
     #[serde(default)]
@@ -72,6 +85,46 @@ pub async fn restore_usb_disk(
         restore_usb_privileged(
             &disk_id,
             &label,
+            allow_fixed,
+            expected_size,
+            expected_serial.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn verify_usb_disk(
+    request: VerifyUsbRequest,
+    state: State<'_, AppState>,
+) -> Result<UsbVerifyReport, String> {
+    let _build_guard = state.build_lock.try_lock().map_err(|_| {
+        "Another build or USB task is already in progress. Please wait for it to finish."
+            .to_string()
+    })?;
+    let target = request.target.trim().to_string();
+    if target.is_empty() {
+        return Err("Please select a USB drive or virtual disk image to verify.".to_string());
+    }
+    let allow_fixed = request.allow_fixed_usb;
+    let expected_size = request.expected_disk_size;
+    let expected_serial = request.expected_disk_serial;
+
+    tokio::task::spawn_blocking(move || {
+        // Local regular `.img` files verify directly with zero OS elevation (and zero symlink
+        // following / zero unpinned fallback to physical block devices).
+        let as_path = PathBuf::from(&target);
+        if let Ok(meta) = std::fs::symlink_metadata(&as_path) {
+            if meta.file_type().is_symlink() {
+                return Err("Refusing to verify a symbolic link image file.".to_string());
+            }
+            if meta.file_type().is_file() {
+                return verify_usb_image_file(&as_path).map_err(|e| e.to_string());
+            }
+        }
+        verify_usb_privileged(
+            &target,
             allow_fixed,
             expected_size,
             expected_serial.as_deref(),

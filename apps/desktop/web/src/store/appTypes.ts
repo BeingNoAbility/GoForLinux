@@ -28,6 +28,7 @@ import type {
   SafetyMode,
   SoftwareSelection,
   SpeedtestBundle,
+  UsbVerifyReport,
   UserIntent,
   WifiConfig,
 } from "../types/gfl";
@@ -247,10 +248,13 @@ export interface AppState {
   experience: ExperienceConfig;
   software: SoftwareSelection;
   output: OutputConfig;
+  lastPrimaryMode: "usb_uefi" | "linux_to_go" | "raw_iso_pass_through";
   outputPath: string;
   allowFixedUsb: boolean;
   allowFixedUsbBeforeL2g: boolean | null;
   skipLocalChecksum: boolean;
+  rawIsoExpectedSha256: string;
+  imeTouched: boolean;
 
   usbDisks: PhysicalDisk[];
   isoCache: IsoCacheStatus | null;
@@ -267,12 +271,15 @@ export interface AppState {
   building: boolean;
   cancelling: boolean;
   restoringUsb: boolean;
+  verifyingUsb: boolean;
   pipelineEvents: PipelineEvent[];
   progressPct: number;
   buildError: string | null;
   buildResult: BuildResult | null;
   restoreError: string | null;
   restoreResult: RestoredUsb | null;
+  verifyUsbError: string | null;
+  verifyUsbResult: UsbVerifyReport | null;
 
   bootstrap: () => Promise<void>;
   setStep: (step: StepId) => void;
@@ -317,6 +324,7 @@ export interface AppState {
   setOutputPath: (p: string) => void;
   setAllowFixedUsb: (v: boolean) => void;
   setSkipLocalChecksum: (v: boolean) => void;
+  setRawIsoExpectedSha256: (v: string) => void;
   applyRecipe: (recipe: GflRecipe) => void;
   importRecipeText: (raw: string) => Promise<GflRecipe>;
 
@@ -325,5 +333,16 @@ export interface AppState {
   buildPreviewIntent: () => UserIntent;
   startBuild: () => Promise<void>;
   cancelBuild: () => Promise<void>;
-  restoreUsb: (diskId: string, label: string) => Promise<void>;
+  restoreUsb: (
+    diskId: string,
+    label: string,
+    allowFixedOverride?: boolean,
+    diskOverride?: PhysicalDisk | null,
+  ) => Promise<void>;
+  verifyUsb: (
+    target: string,
+    allowFixedOverride?: boolean,
+    diskOverride?: PhysicalDisk | null,
+  ) => Promise<void>;
+  clearVerifyUsbResult: () => void;
 }

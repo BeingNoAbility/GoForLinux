@@ -1,36 +1,34 @@
 import { useEffect, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   AlertTriangle,
-  CheckCircle2,
-  FolderOpen,
+  ArrowRight,
+  FileOutput,
   HardDrive,
   RefreshCw,
   Usb,
 } from "lucide-react";
 import { gflApi } from "../lib/ipc";
-import {
-  OEM_BIOS_PROFILES,
-  OEM_BRAND_ORDER,
-  detectOemBrand,
-  type OemBrandId,
-} from "../lib/oemBiosProfiles";
-import { buildOfflineCheatSheetText, renderQrSvgPath } from "../lib/qr";
-import { useAppStore } from "../store/appStore";
+import { useAppStore, type StepId } from "../store/appStore";
 import type { IsoInspectResult, OutputMode, PhysicalDisk, PipelineEvent } from "../types/gfl";
 import { DualBootDoctor } from "./DualBootDoctor";
+import { FlashCompletionCard } from "./FlashCompletionCard";
+import { FlashIsoSourceSection } from "./FlashIsoSourceSection";
 import {
   L2G_MIN_DISK_BYTES,
-  LinuxToGoDoneGuide,
   LinuxToGoFlashOptions,
   needsSlowDriveAck,
 } from "./LinuxToGoFlashPanel";
 import { EraseConfirmModal } from "./Modals";
 import { WebRecipeHandoff } from "./WebRecipeHandoff";
 import { Button } from "./ui/Button";
+import { Disclosure } from "./ui/Disclosure";
 import { Toggle } from "./ui/Toggle";
 
+const HEX64_RE = /^[0-9a-fA-F]{64}$/;
+
 function formatGiB(bytes: number): string {
-  return `${(bytes / (1024 ** 3)).toFixed(1)} GiB`;
+  return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 }
 
 function formatVolumes(disk: PhysicalDisk): string {
@@ -46,7 +44,19 @@ function formatVolumes(disk: PhysicalDisk): string {
     .join(", ");
 }
 
-function phaseLabel(ev: PipelineEvent | undefined, t: ReturnType<typeof useAppStore.getState>["t"]): string {
+function formatBusLabel(bus: PhysicalDisk["bus"]): string {
+  if (typeof bus === "string") {
+    return bus === "thunderbolt" ? "Thunderbolt" : bus.toUpperCase();
+  }
+  return "USB";
+}
+
+function phaseLabel(
+  ev: PipelineEvent | undefined,
+  mode: OutputMode,
+  progressPct: number,
+  t: ReturnType<typeof useAppStore.getState>["t"],
+): string {
   if (!ev) return t.flash.phases.writing;
   switch (ev.phase) {
     case "resolving_checksum":
@@ -56,6 +66,9 @@ function phaseLabel(ev: PipelineEvent | undefined, t: ReturnType<typeof useAppSt
     case "mirror_switched":
       return t.flash.phases.mirrorSwitched;
     case "verifying_checksum":
+      return progressPct >= 80
+        ? t.flash.phases.verifyingReadback
+        : t.flash.phases.verifying;
     case "checksum_verified":
       return t.flash.phases.verifying;
     case "generating_payload":
@@ -63,6 +76,8 @@ function phaseLabel(ev: PipelineEvent | undefined, t: ReturnType<typeof useAppSt
     case "downloading_offline_packages":
       return t.flash.phases.offline;
     case "formatting_usb":
+      if (mode === "linux_to_go") return t.flash.phases.formattingGpt4;
+      if (mode === "raw_iso_pass_through") return t.flash.phases.formattingRaw;
       return t.flash.phases.formatting;
     default:
       return t.flash.phases.writing;
@@ -86,24 +101,24 @@ function formatTelemetry(ev: PipelineEvent | undefined): string {
 export function StepFlash() {
   const isTauri = useAppStore((s) => s.isTauri);
   const t = useAppStore((s) => s.t);
-  const uiLang = useAppStore((s) => s.uiLang);
+  const setStep = useAppStore((s) => s.setStep);
   const catalog = useAppStore((s) => s.catalog);
   const distroId = useAppStore((s) => s.distroId);
   const safetyMode = useAppStore((s) => s.safetyMode);
-  const username = useAppStore((s) => s.username);
-  const hostname = useAppStore((s) => s.hostname);
+  const software = useAppStore((s) => s.software);
   const proxy = useAppStore((s) => s.proxy);
   const hostPreflight = useAppStore((s) => s.hostPreflight);
+  const isoCache = useAppStore((s) => s.isoCache);
   const targetPcScope = useAppStore((s) => s.targetPcScope);
   const output = useAppStore((s) => s.output);
+  const lastPrimaryMode = useAppStore((s) => s.lastPrimaryMode);
   const setOutputMode = useAppStore((s) => s.setOutputMode);
   const setOutput = useAppStore((s) => s.setOutput);
   const outputPath = useAppStore((s) => s.outputPath);
   const setOutputPath = useAppStore((s) => s.setOutputPath);
   const allowFixedUsb = useAppStore((s) => s.allowFixedUsb);
   const setAllowFixedUsb = useAppStore((s) => s.setAllowFixedUsb);
-  const skipLocalChecksum = useAppStore((s) => s.skipLocalChecksum);
-  const setSkipLocalChecksum = useAppStore((s) => s.setSkipLocalChecksum);
+  const rawIsoExpectedSha256 = useAppStore((s) => s.rawIsoExpectedSha256);
   const usbDisks = useAppStore((s) => s.usbDisks);
   const refreshUsbDisks = useAppStore((s) => s.refreshUsbDisks);
   const building = useAppStore((s) => s.building);
@@ -114,14 +129,13 @@ export function StepFlash() {
   const buildResult = useAppStore((s) => s.buildResult);
   const startBuild = useAppStore((s) => s.startBuild);
   const cancelBuild = useAppStore((s) => s.cancelBuild);
-  const getAccountErrors = useAppStore((s) => s.getAccountErrors);
+  // Reactive shallow selector so Step 4 immediately re-renders when autoLogin/account fields change!
+  const accountErrors = useAppStore(
+    useShallow((s) => (s.output.mode === "raw_iso_pass_through" ? {} : s.getAccountErrors())),
+  );
 
   const [eraseOpen, setEraseOpen] = useState(false);
   const [slowDriveAck, setSlowDriveAck] = useState(false);
-  const [brandTouched, setBrandTouched] = useState(false);
-  const [brandId, setBrandId] = useState<OemBrandId>(() =>
-    detectOemBrand(hostPreflight),
-  );
   const [isoInspect, setIsoInspect] = useState<IsoInspectResult | null>(null);
   const [isoInspectErr, setIsoInspectErr] = useState<string | null>(null);
   const [isoInspecting, setIsoInspecting] = useState(false);
@@ -167,12 +181,6 @@ export function StepFlash() {
   }, [inspectNeeded, localIsoPath, distroId, proxy]);
 
   useEffect(() => {
-    if (!brandTouched && hostPreflight) {
-      setBrandId(detectOemBrand(hostPreflight));
-    }
-  }, [hostPreflight, brandTouched]);
-
-  useEffect(() => {
     setSlowDriveAck(false);
   }, [output.target_disk_id, output.mode]);
 
@@ -182,13 +190,15 @@ export function StepFlash() {
 
   const isLinuxToGo = output.mode === "linux_to_go";
   const isRawIso = output.mode === "raw_iso_pass_through";
-  const isUsbTarget =
-    output.mode === "usb_uefi" || isLinuxToGo || isRawIso;
+  const isFileExport = output.mode === "virtual_usb_image" || output.mode === "vm_seed";
+  const isUsbTarget = output.mode === "usb_uefi" || isLinuxToGo || isRawIso;
   const selectedDisk = usbDisks.find((d) => d.disk_id === output.target_disk_id) ?? null;
-  const accountErrors = isRawIso ? {} : getAccountErrors();
-  const hasAccountErrors = Object.keys(accountErrors).length > 0;
+  const accountErrorEntries = Object.entries(accountErrors);
+  const hasAccountErrors = accountErrorEntries.length > 0;
   const needsLocalIso = isRawIso || output.iso_source.kind === "local";
-  const missingLocalIso = needsLocalIso && !output.iso_source.local_path?.trim();
+  const missingLocalIso = output.mode !== "vm_seed" && needsLocalIso && !localIsoPath;
+  const trimmedSha = rawIsoExpectedSha256.trim();
+  const invalidRawSha = isRawIso && trimmedSha.length > 0 && !HEX64_RE.test(trimmedSha);
   const missingUsb = isUsbTarget && !selectedDisk;
   const l2gTooSmall =
     isLinuxToGo && selectedDisk !== null && selectedDisk.size_bytes < L2G_MIN_DISK_BYTES;
@@ -206,29 +216,62 @@ export function StepFlash() {
     !building &&
     !hasAccountErrors &&
     !missingLocalIso &&
+    !invalidRawSha &&
     !missingUsb &&
     !l2gTooSmall &&
     !l2gSlowBlocked &&
     !hasPreflightBlocker;
+
   const latestEvent = pipelineEvents[pipelineEvents.length - 1];
-  const currentPhaseText = phaseLabel(latestEvent, t);
+  const currentPhaseText = phaseLabel(latestEvent, output.mode, progressPct, t);
   const telemetryText = formatTelemetry(latestEvent);
 
-  const distroName =
-    catalog.distros.find((d) => d.id === distroId)?.name ?? "Ubuntu 26.04 LTS";
-  const oem = OEM_BIOS_PROFILES[brandId];
-  const qrText = buildOfflineCheatSheetText({
-    distroName,
-    username: username || "linuxuser",
-    hostname: hostname || "linux-pc",
-    safetyMode,
-    oemBrand: oem.brandName,
-    bootHotkey: oem.bootMenuKey,
-    biosSetupKey: oem.biosSetupKey,
-    vmdTip: hostPreflight?.intel_rst_vmd_active ? oem.qrVmdHint[uiLang] : null,
-    uiLang,
-  });
-  const qrSvg = renderQrSvgPath(qrText, "M");
+  const distro = catalog.distros.find((d) => d.id === distroId) ?? catalog.distros[0];
+  const distroName = distro?.name ?? "Ubuntu 26.04 LTS";
+  const cachedIsoEntry =
+    isoCache?.entries.find(
+      (e) => !e.is_partial && (e.filename === distro?.iso.filename || e.distro_id === distroId),
+    ) ?? null;
+
+  const internalDisks = hostPreflight?.internal_disks ?? [];
+  const lockedInternalDisk =
+    !isRawIso &&
+    !isLinuxToGo &&
+    safetyMode === "full_wipe_unattended" &&
+    targetPcScope === "this_pc" &&
+    internalDisks.length === 1 &&
+    internalDisks[0]?.serial?.trim()
+      ? internalDisks[0]
+      : null;
+
+  const summarySafetyText = isLinuxToGo
+    ? t.nav.hardwareL2gSafe
+    : isRawIso
+      ? t.system.modeRawIso
+      : safetyMode === "full_wipe_unattended"
+        ? lockedInternalDisk
+          ? t.flash.singleDiskLocked(lockedInternalDisk.model, lockedInternalDisk.serial ?? "")
+          : t.system.safetyWipe
+        : t.system.safetySafe;
+
+  const selectedAppsCount = software.curated_ids.length + software.flatpak_ids.length;
+  const summaryPayloadText = isRawIso
+    ? trimmedSha
+      ? `${localIsoPath || "—"} · SHA-256 ✓`
+      : localIsoPath || "—"
+    : `${distroName} · ${selectedAppsCount} ${t.apps.selectedCount} · ${
+        output.bundle_offline_packages
+          ? t.personalize.offlineVaultReadyBadge
+          : t.apps.deliveryOnlineShort
+      }`;
+
+  const errorStepForField = (field: string): StepId =>
+    field.startsWith("identity.") ||
+    field.startsWith("password") ||
+    field.startsWith("localization.") ||
+    field.startsWith("network.")
+      ? "account"
+      : "system";
 
   return (
     <div className="space-y-5">
@@ -237,117 +280,43 @@ export function StepFlash() {
         <p className="text-sm text-fg-secondary mt-1">{t.flash.subtitle}</p>
       </div>
 
-      {/* Dual-Boot & Hardware Preflight Doctor (hidden for Linux To Go: zero host disk touches) */}
-      {!isLinuxToGo && <DualBootDoctor />}
+      <DualBootDoctor />
 
-      {/* Output Mode Selector */}
-      <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
-        <label htmlFor="gfl-select-output-mode" className="text-sm font-semibold block">
-          {t.flash.outputModeTitle}
-        </label>
-        <select
-          id="gfl-select-output-mode"
-          value={output.mode}
-          onChange={(e) => setOutputMode(e.target.value as OutputMode)}
-          className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs font-medium text-fg-primary"
-        >
-          <option value="usb_uefi">{t.flash.modes.usb_uefi}</option>
-          <option value="linux_to_go">{t.flash.modes.linux_to_go}</option>
-          <option value="raw_iso_pass_through">{t.flash.modes.raw_iso_pass_through}</option>
-          <option value="virtual_usb_image">{t.flash.modes.virtual_usb_image}</option>
-          <option value="vm_seed">{t.flash.modes.vm_seed}</option>
-        </select>
-
-        {/* ISO Source */}
-        {output.mode !== "vm_seed" && (
-          <div className="space-y-2 pt-2 border-t border-border-subtle">
-            <div className="flex flex-wrap items-center gap-2">
-              {!isRawIso && (
-                <Button
-                  variant={output.iso_source.kind === "download" ? "primary" : "secondary"}
-                  size="sm"
-                  onClick={() =>
-                    setOutput({ iso_source: { kind: "download", local_path: null } })
-                  }
-                >
-                  {t.flash.isoDownload}
-                </Button>
-              )}
-              <Button
-                variant={needsLocalIso ? "primary" : "secondary"}
-                size="sm"
-                leftIcon={<FolderOpen className="w-3.5 h-3.5" aria-hidden="true" />}
-                onClick={async () => {
-                  const picked = await gflApi.pickIsoFile();
-                  setOutput({
-                    iso_source: {
-                      kind: "local",
-                      local_path: picked ?? output.iso_source.local_path,
-                    },
-                  });
-                }}
-              >
-                {t.flash.pickIso}
-              </Button>
-            </div>
-            {needsLocalIso && (
-              <div className="space-y-2">
-                <input
-                  type="text"
-                  aria-label={t.flash.isoLocal}
-                  value={output.iso_source.local_path ?? ""}
-                  onChange={(e) =>
-                    setOutput({
-                      iso_source: { kind: "local", local_path: e.target.value || null },
-                    })
-                  }
-                  placeholder="C:\path\to\ubuntu-26.04.1-desktop-amd64.iso"
-                  className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs font-mono"
-                />
-                {isoInspecting && (
-                  <p className="text-xs text-fg-muted">{t.flash.isoInspecting}</p>
-                )}
-                {isoInspectErr && (
-                  <p className="text-xs text-danger-fg">{isoInspectErr}</p>
-                )}
-                {isoInspect && (
-                  <div
-                    className={`text-xs p-2 rounded-lg border ${
-                      isoInspect.layout_valid && isoInspect.has_uefi_x64_loader
-                        ? "bg-success-soft border-success-border text-success-fg"
-                        : "bg-warning-soft border-warning-border text-warning-fg"
-                    }`}
-                  >
-                    <span className="font-semibold">
-                      {isoInspect.has_uefi_x64_loader
-                        ? t.flash.isoValidUefi
-                        : t.flash.isoNoUefi}
-                    </span>
-                    {isoInspect.volume_label ? (
-                      <span className="ml-2 font-mono">
-                        ({isoInspect.volume_label})
-                      </span>
-                    ) : null}
-                    {isoInspect.layout_error ? (
-                      <div className="mt-0.5 text-danger-fg">{isoInspect.layout_error}</div>
-                    ) : null}
-                  </div>
-                )}
-                {!isRawIso && (
-                  <Toggle
-                    checked={skipLocalChecksum}
-                    onChange={setSkipLocalChecksum}
-                    label={t.flash.skipChecksum}
-                  />
-                )}
-              </div>
-            )}
+      {isFileExport && (
+        <div className="rounded-xl bg-accent-soft border border-accent-border p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 font-medium text-accent-fg">
+            <FileOutput className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>{t.flash.advancedExportActiveBanner(t.flash.modes[output.mode])}</span>
           </div>
+          <Button variant="secondary" size="sm" onClick={() => setOutputMode(lastPrimaryMode)}>
+            {t.flash.switchBackToUsb}
+          </Button>
+        </div>
+      )}
+
+      {/* ISO Source & Target Media Card */}
+      <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">{t.flash.outputModeTitle}</h2>
+          <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-surface-1 border border-border-subtle text-fg-secondary">
+            {t.flash.modes[output.mode]}
+          </span>
+        </div>
+
+        {output.mode !== "vm_seed" && (
+          <FlashIsoSourceSection
+            isRawIso={isRawIso}
+            needsLocalIso={needsLocalIso}
+            cachedIsoEntry={cachedIsoEntry}
+            isoInspecting={isoInspecting}
+            isoInspectErr={isoInspectErr}
+            isoInspect={isoInspect}
+            invalidRawSha={invalidRawSha}
+          />
         )}
 
-        {/* USB Disk Picker OR Output File Path */}
         {isUsbTarget ? (
-          <div className="space-y-2.5 pt-2 border-t border-border-subtle">
+          <div className="space-y-2.5 pt-2.5 border-t border-border-subtle">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-semibold inline-flex items-center gap-1.5">
                 <Usb className="w-4 h-4 text-accent-fg" aria-hidden="true" />
@@ -372,7 +341,7 @@ export function StepFlash() {
 
             {usbDisks.length === 0 ? (
               <p className="text-xs text-fg-muted p-3 rounded-lg bg-surface-1 border border-border-subtle">
-                {t.flash.noUsbFound}
+                {isLinuxToGo ? t.flash.noUsbFoundL2g : t.flash.noUsbFound}
               </p>
             ) : (
               <div className="space-y-2">
@@ -391,12 +360,29 @@ export function StepFlash() {
                           : "bg-surface-1 border-border-subtle hover:border-border-control"
                       }`}
                     >
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold flex items-center gap-1.5">
-                          <HardDrive className="w-3.5 h-3.5 text-accent-fg shrink-0" aria-hidden="true" />
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-xs font-semibold flex flex-wrap items-center gap-1.5">
+                          <HardDrive
+                            className="w-3.5 h-3.5 text-accent-fg shrink-0"
+                            aria-hidden="true"
+                          />
                           <span className="truncate">{disk.model}</span>
+                          <span className="text-[10px] font-mono px-1.5 py-0.2 rounded bg-surface-2 border border-border-subtle text-fg-secondary">
+                            {formatBusLabel(disk.bus)}
+                          </span>
+                          <span
+                            className={`text-[10px] font-medium px-1.5 py-0.2 rounded border ${
+                              disk.is_ssd_like === true
+                                ? "bg-success-soft text-success-fg border-success-border"
+                                : "bg-warning-soft text-warning-fg border-warning-border"
+                            }`}
+                          >
+                            {disk.is_ssd_like === true
+                              ? t.flash.diskSsdVerified
+                              : t.flash.diskNonSsd}
+                          </span>
                         </div>
-                        <div className="text-[11px] text-fg-secondary font-mono mt-0.5 truncate">
+                        <div className="text-[11px] text-fg-secondary font-mono truncate">
                           {disk.disk_id} · {formatGiB(disk.size_bytes)}
                           {vols ? ` · ${vols}` : ""}
                         </div>
@@ -415,7 +401,7 @@ export function StepFlash() {
             )}
           </div>
         ) : (
-          <div className="space-y-1.5 pt-2 border-t border-border-subtle">
+          <div className="space-y-1.5 pt-2.5 border-t border-border-subtle">
             <label htmlFor="gfl-input-output-path" className="text-xs font-medium block">
               {t.flash.outputPathLabel}
             </label>
@@ -441,9 +427,42 @@ export function StepFlash() {
             </div>
           </div>
         )}
+
+        {/* Advanced Export (.img / VM Seed) builds GPT-3 installer payloads only — hidden in Raw ISO & Linux To Go */}
+        {!isRawIso && !isLinuxToGo && (
+          <div className="pt-2 border-t border-border-subtle">
+            <Disclosure title={t.flash.advancedExportTitle} defaultOpen={isFileExport}>
+              <div className="flex flex-wrap gap-2 pt-2">
+                <Button
+                  variant={output.mode === "virtual_usb_image" ? "primary" : "secondary"}
+                  size="sm"
+                  onClick={() => setOutputMode("virtual_usb_image")}
+                >
+                  {t.flash.modes.virtual_usb_image}
+                </Button>
+                <Button
+                  variant={output.mode === "vm_seed" ? "primary" : "secondary"}
+                  size="sm"
+                  onClick={() => setOutputMode("vm_seed")}
+                >
+                  {t.flash.modes.vm_seed}
+                </Button>
+                {isFileExport && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setOutputMode(lastPrimaryMode === "linux_to_go" ? "usb_uefi" : lastPrimaryMode)}
+                  >
+                    {t.flash.switchBackToUsb}
+                  </Button>
+                )}
+              </div>
+            </Disclosure>
+          </div>
+        )}
       </section>
 
-      {/* Validation summary or build error */}
+      {/* Actionable Validation Blockers */}
       {hasPreflightBlocker && (
         <div className="p-3 rounded-xl bg-danger-soft border border-danger-border text-xs text-danger-fg flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
@@ -457,9 +476,23 @@ export function StepFlash() {
         </div>
       )}
       {hasAccountErrors && (
-        <div className="p-3 rounded-xl bg-warning-soft border border-warning-border text-xs text-warning-fg flex items-start gap-2">
-          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>{Object.values(accountErrors)[0]}</div>
+        <div className="p-3 rounded-xl bg-warning-soft border border-warning-border text-xs text-warning-fg space-y-1.5">
+          {accountErrorEntries.map(([field, msg]) => (
+            <div key={field} className="flex items-center justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{msg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStep(errorStepForField(field))}
+                className="shrink-0 font-semibold underline hover:opacity-80 cursor-pointer inline-flex items-center gap-0.5"
+              >
+                {t.flash.fixBlockerLink}
+                <ArrowRight className="w-3 h-3" aria-hidden="true" />
+              </button>
+            </div>
+          ))}
         </div>
       )}
       {buildError && (
@@ -467,6 +500,37 @@ export function StepFlash() {
           {buildError}
         </div>
       )}
+
+      {/* 4-Line Final Pre-Flight Summary Card */}
+      <section className="rounded-xl bg-surface-2 border border-border-subtle p-3.5 shadow-card space-y-2">
+        <div className="text-xs font-semibold text-fg-secondary">
+          {t.flash.preflightSummaryTitle}
+        </div>
+        <dl className="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1.5 text-xs">
+          <div className="flex justify-between gap-2">
+            <dt className="text-fg-muted shrink-0">{t.flash.summaryMode}</dt>
+            <dd className="font-medium text-right truncate">{t.flash.modes[output.mode]}</dd>
+          </div>
+          <div className="flex justify-between gap-2">
+            <dt className="text-fg-muted shrink-0">{t.flash.summaryTarget}</dt>
+            <dd className="font-mono text-[11px] text-right truncate">
+              {isUsbTarget
+                ? selectedDisk
+                  ? `${selectedDisk.model} (${formatGiB(selectedDisk.size_bytes)})`
+                  : "—"
+                : outputPath}
+            </dd>
+          </div>
+          <div className="flex justify-between gap-2">
+            <dt className="text-fg-muted shrink-0">{t.flash.summarySafety}</dt>
+            <dd className="font-medium text-right truncate">{summarySafetyText}</dd>
+          </div>
+          <div className="flex justify-between gap-2">
+            <dt className="text-fg-muted shrink-0">{t.flash.summaryPayload}</dt>
+            <dd className="font-medium text-right truncate">{summaryPayloadText}</dd>
+          </div>
+        </dl>
+      </section>
 
       {/* Progress or Primary Action */}
       {building ? (
@@ -517,69 +581,13 @@ export function StepFlash() {
         </div>
       )}
 
-      {/* Completion + Offline Emergency QR Cheat-Sheet */}
-      {buildResult && (
-        <section className="rounded-xl bg-success-soft border border-success-border p-4 space-y-4">
-          <div className="flex items-start gap-2.5 text-success-fg">
-            <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" aria-hidden="true" />
-            <div>
-              <div className="font-semibold text-sm">{t.flash.doneTitle}</div>
-              <div className="text-xs mt-0.5 text-fg-primary">{buildResult.summary}</div>
-            </div>
-          </div>
-
-          {buildResult.mode === "linux_to_go" && (
-            <LinuxToGoDoneGuide
-              detectedBrand={oem.brandName}
-              detectedBootKey={oem.bootMenuKey}
-            />
-          )}
-
-          {buildResult.mode === "usb_uefi" && qrSvg && (
-            <div className="rounded-xl bg-surface-2 border border-border-subtle p-3.5 flex flex-col sm:flex-row items-center gap-4">
-              <svg
-                viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}
-                className="w-36 h-36 bg-white rounded-lg p-1 shrink-0"
-                role="img"
-                aria-label={t.flash.qrTitle}
-              >
-                <rect width="100%" height="100%" fill="#ffffff" />
-                <path d={qrSvg.pathD} fill="#0f172a" />
-              </svg>
-              <div className="space-y-2 min-w-0 flex-1">
-                <div className="font-semibold text-xs">{t.flash.qrTitle}</div>
-                <p className="text-xs text-fg-secondary">{t.flash.qrSubtitle}</p>
-                <div className="flex flex-wrap gap-1">
-                  {OEM_BRAND_ORDER.map((b) => (
-                    <button
-                      key={b}
-                      type="button"
-                      onClick={() => {
-                        setBrandTouched(true);
-                        setBrandId(b);
-                      }}
-                      className={`px-2 py-0.5 rounded text-[11px] border cursor-pointer ${
-                        brandId === b
-                          ? "bg-accent-solid text-accent-on border-accent-solid"
-                          : "bg-surface-1 text-fg-secondary border-border-subtle"
-                      }`}
-                    >
-                      {OEM_BIOS_PROFILES[b].pillLabel[uiLang]}
-                    </button>
-                  ))}
-                </div>
-                <pre className="text-[11px] font-mono bg-surface-1 p-2 rounded border border-border-subtle whitespace-pre-wrap">
-                  {qrText}
-                </pre>
-              </div>
-            </div>
-          )}
-        </section>
-      )}
+      {buildResult && <FlashCompletionCard buildResult={buildResult} />}
 
       <EraseConfirmModal
         open={eraseOpen}
         disk={selectedDisk}
+        outputMode={output.mode}
+        lockedInternalDisk={lockedInternalDisk}
         requireWipePhrase={!isRawIso && !isLinuxToGo && safetyMode === "full_wipe_unattended"}
         onClose={() => setEraseOpen(false)}
         onConfirm={() => {

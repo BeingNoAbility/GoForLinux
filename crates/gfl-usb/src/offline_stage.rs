@@ -41,7 +41,7 @@ fn is_pinned_self_fd(path: &Path) -> bool {
 /// by `FILE_FLAG_OPEN_REPARSE_POINT`. Instead, we inspect `symlink_metadata()` (which distinguishes
 /// symlink/junction reparse tags from cloud/dedup tags), refuse symlinks/junctions, and verify the
 /// opened handle is a regular file.
-pub(crate) fn open_regular_file_nofollow(
+pub fn open_regular_file_nofollow(
     path: &Path,
 ) -> std::io::Result<(std::fs::File, std::fs::Metadata)> {
     let mut opts = OpenOptions::new();

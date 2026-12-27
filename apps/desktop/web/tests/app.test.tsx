@@ -1,15 +1,22 @@
 import { describe, expect, it } from "vitest";
 import {
   L2G_MIN_DISK_BYTES,
+  L2G_MIN_ROOT_BYTES,
+  computeL2gPartitionPlan,
   needsSlowDriveAck,
 } from "../src/components/LinuxToGoFlashPanel";
+import { hasPreflightWarning } from "../src/lib/preflight";
 import { buildOfflineCheatSheetText, renderQrSvgPath } from "../src/lib/qr";
-import { validateRecipe } from "../src/lib/recipe";
+import {
+  buildCliInitSnippet,
+  encodeRecipeShareHash,
+  validateRecipe,
+} from "../src/lib/recipe";
 import { computePipelineProgress } from "../src/store/appTypes";
 import { BUNDLED_CATALOG, useAppStore } from "../src/store/appStore";
 
 describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
-  it("generates zero-secret offline QR cheat-sheet <= 220 UTF-8 bytes", () => {
+  it("generates zero-secret offline QR cheat-sheet <= 220 UTF-8 bytes for Installer and Linux To Go", () => {
     const text = buildOfflineCheatSheetText({
       distroName: "Ubuntu 26.04 LTS",
       username: "alex",
@@ -24,6 +31,22 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(220);
     expect(text).toContain("alex@alex-pc");
     expect(renderQrSvgPath(text, "M")).not.toBeNull();
+
+    const l2gText = buildOfflineCheatSheetText({
+      distroName: "Ubuntu 26.04 LTS",
+      username: "alex",
+      hostname: "alex-pc",
+      safetyMode: "interactive_storage",
+      isLinuxToGo: true,
+      oemBrand: "Dell",
+      bootHotkey: "F12",
+      biosSetupKey: "F2",
+      uiLang: "en",
+    });
+    expect(new TextEncoder().encode(l2gText).length).toBeLessThanOrEqual(220);
+    expect(l2gText).toContain("Linux To Go");
+    expect(l2gText).toContain("host disks untouched");
+    expect(renderQrSvgPath(l2gText, "M")).not.toBeNull();
   });
 
   it("derives username & hostname cleanly from display name and toggles presets", () => {
@@ -86,7 +109,32 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     );
   });
 
-  it("applies persona presets and projects secret-free DesktopPreviewModel", () => {
+  it("enforces strict pure #r= base64url whitelist in buildCliInitSnippet (zero shell injection)", () => {
+    const hash = encodeRecipeShareHash({
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: useAppStore.getState().experience,
+      software: { preset_ids: [], curated_ids: ["firefox"], flatpak_ids: [] },
+    });
+    const snippet = buildCliInitSnippet(
+      `https://evil.example/%PATH%/$(whoami)${hash}`,
+      "alex",
+      "windows",
+    );
+    expect(snippet).toContain(`--recipe "${hash}"`);
+    expect(snippet).not.toContain("evil.example");
+    expect(snippet).not.toContain("%PATH%");
+    expect(snippet).not.toContain("whoami");
+
+    expect(() => buildCliInitSnippet("#r=abc;rm -rf /", "alex")).toThrow(/Invalid recipe share token/i);
+    expect(() => buildCliInitSnippet("#r=abc$(id)", "alex")).toThrow(/Invalid recipe share token/i);
+    expect(() => buildCliInitSnippet("#r=abc%TEMP%", "alex")).toThrow(/Invalid recipe share token/i);
+    expect(() => buildCliInitSnippet("#r=abc!bang", "alex")).toThrow(/Invalid recipe share token/i);
+  });
+
+  it("decouples Look & Feel persona presets from Step 2 apps/capabilities and protects Step 2 IME via imeTouched", () => {
     useAppStore.setState({
       plainPassword: "SuperSecretPassword123!",
       wifi: {
@@ -98,7 +146,28 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
       },
       gitName: "Alex Local",
       gitEmail: "alex@local.dev",
+      imeTouched: false,
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "UTC",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
+      software: {
+        preset_ids: [],
+        curated_ids: ["firefox", "chrome"],
+        flatpak_ids: ["org.videolan.VLC"],
+      },
+      experience: {
+        ...useAppStore.getState().experience,
+        default_browser: "chrome",
+        dev_toolchain: false,
+        ime_preset: "none",
+      },
     });
+
+    // Persona preset changes Look & Feel ONLY — NEVER overwrites curated apps, flatpaks, browser, or dev_toolchain!
     useAppStore.getState().applyPersonaPreset("dark_dev");
     const st = useAppStore.getState();
     expect(st.experience.color_scheme).toBe("dark");
@@ -107,14 +176,28 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     expect(st.experience.terminal_font).toBe("jetbrains_mono");
     expect(st.experience.terminal_palette).toBe("tokyo_night");
     expect(st.experience.caps_lock_remap).toBe("ctrl");
-    expect(st.software.curated_ids).toContain("vscode");
+    expect(st.experience.default_browser).toBe("chrome");
+    expect(st.experience.dev_toolchain).toBe(false);
+    expect(st.software.curated_ids).toEqual(["firefox", "chrome"]);
+    expect(st.software.flatpak_ids).toEqual(["org.videolan.VLC"]);
+
+    // Explicit IME choice on Step 2 sets imeTouched so changing Step 3 locale never overwrites IME!
+    useAppStore.getState().setExperience({ ime_preset: "rime" });
+    expect(useAppStore.getState().imeTouched).toBe(true);
+    useAppStore.getState().setLocalization({ locale: "ja_JP.UTF-8" });
+    expect(useAppStore.getState().experience.ime_preset).toBe("rime");
+
+    // When imeTouched is false, changing locale updates default IME cleanly.
+    useAppStore.setState({ imeTouched: false });
+    useAppStore.getState().setLocalization({ locale: "ko_KR.UTF-8" });
+    expect(useAppStore.getState().experience.ime_preset).toBe("hangul");
 
     // Ensure assembleIntent attaches local Git identity while buildPreviewIntent omits secrets
-    const intent = st.buildPreviewIntent();
+    const intent = useAppStore.getState().buildPreviewIntent();
     expect(intent.identity.git_name).toBe("Alex Local");
     expect(intent.identity.git_email).toBe("alex@local.dev");
 
-    // W6-PROD-P2-1: explicit default_browser resets cleanly on browser uncheck, clearAll & persona switch
+    // Explicit default_browser still resets cleanly on browser uncheck & clearAll
     useAppStore.getState().setExperience({ default_browser: "chrome" });
     expect(useAppStore.getState().software.curated_ids).toContain("chrome");
     useAppStore.getState().toggleCuratedApp("chrome");
@@ -124,15 +207,9 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     useAppStore.getState().clearSelectedApps();
     expect(useAppStore.getState().experience.default_browser).toBe("auto");
 
-    useAppStore.getState().setExperience({ default_browser: "chrome" });
-    useAppStore.getState().applyPersonaPreset("macos_minimal");
-    expect(useAppStore.getState().experience.default_browser).toBe("auto");
-
-    // W6-PROD-P1-1: importing a default/light #r= recipe over Dark Developer resets all defaults cleanly
+    // Importing a default/light #r= recipe over Dark Developer resets all defaults cleanly
     useAppStore.getState().applyPersonaPreset("dark_dev");
-    expect(useAppStore.getState().experience.color_scheme).toBe("dark");
-    expect(useAppStore.getState().experience.user_shell).toBe("zsh");
-    expect(useAppStore.getState().experience.dev_toolchain).toBe(true);
+    useAppStore.getState().setExperience({ dev_toolchain: true });
     useAppStore.setState({
       localization: {
         locale: "en_US.UTF-8",
@@ -224,7 +301,7 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     expect(st.mirrors.iso).toEqual([]);
   });
 
-  it("anchors target_disk_serial only for single-disk this_pc full wipe and resets local ISO when leaving raw_iso", () => {
+  it("anchors target_disk_serial only for single-disk this_pc full wipe, tracks lastPrimaryMode, and resets local ISO when leaving raw_iso", () => {
     useAppStore.setState({
       safetyMode: "full_wipe_unattended",
       targetPcScope: "this_pc",
@@ -263,6 +340,10 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
         bundle_offline_packages: false,
       },
     });
+    useAppStore.getState().setOutputMode("linux_to_go");
+    useAppStore.getState().setOutputMode("virtual_usb_image");
+    expect(useAppStore.getState().lastPrimaryMode).toBe("linux_to_go");
+
     useAppStore.getState().setOutputMode("raw_iso_pass_through");
     expect(useAppStore.getState().output.iso_source.kind).toBe("local");
     useAppStore.getState().setOutputMode("usb_uefi");
@@ -281,7 +362,7 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     expect(afterVerify).toBeLessThanOrEqual(99);
   });
 
-  it("handles Linux To Go mode safety clamp, fixed USB SSD discovery, and recipe security", () => {
+  it("handles Linux To Go mode safety clamp, GPT-4 live partition math, fixed USB discovery, and recipe security", () => {
     useAppStore.setState({
       safetyMode: "full_wipe_unattended",
       autoLogin: true,
@@ -299,11 +380,72 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     const st = useAppStore.getState();
     expect(st.output.mode).toBe("linux_to_go");
     expect(st.allowFixedUsb).toBe(true);
-    // In L2G mode, full_wipe_unattended + autoLogin is NOT blocked and target_disk_serial is never attached.
     const intent = st.buildPreviewIntent();
     expect(intent.target.safety_mode).toBe("interactive_storage");
     expect(intent.target.target_disk_serial).toBeUndefined();
     expect(intent.output.togo_shared_exfat_gib).toBe(8);
+
+    // Live GPT-4 partition math mirrors Rust l2g.rs: clamps 64 GiB share on a 64 GiB drive to preserve >= 40 GiB P4!
+    const plan64 = computeL2gPartitionPlan(64 * 1024 ** 3, 64, 6 * 1024 ** 3);
+    expect(plan64).not.toBeNull();
+    expect(plan64!.clamped).toBe(true);
+    expect(plan64!.p4Bytes).toBeGreaterThanOrEqual(L2G_MIN_ROOT_BYTES);
+
+    const plan128 = computeL2gPartitionPlan(128 * 1024 ** 3, 64, 6 * 1024 ** 3);
+    expect(plan128).not.toBeNull();
+    expect(plan128!.clamped).toBe(false);
+    expect(plan128!.p3Bytes).toBe(64 * 1024 ** 3);
+    expect(plan128!.p4Bytes).toBeGreaterThanOrEqual(L2G_MIN_ROOT_BYTES);
+
+    // Offline vault expansion mirrors Rust l2g.rs:110 (`user_req.max(vault_floor + 512 MiB)`).
+    const planVault = computeL2gPartitionPlan(128 * 1024 ** 3, 4, 6 * 1024 ** 3, 6 * 1024 ** 3);
+    expect(planVault).not.toBeNull();
+    expect(planVault!.expandedForVault).toBe(true);
+    expect(planVault!.p3Bytes).toBeGreaterThanOrEqual(6.5 * 1024 ** 3);
+
+    // Single source of truth `hasPreflightWarning`: L2G surfaces low_system_ram/wifi warnings
+    // while ignoring BitLocker/Fast Startup/ESP dual-boot advisories.
+    const dualBootOnlyReport = {
+      firmware: "uefi" as const,
+      secure_boot: true,
+      gpus: [],
+      intel_rst_vmd_active: false,
+      fast_startup_enabled: true,
+      bitlocker_active: true,
+      wifi_adapters: [],
+      esp_free_bytes: 20 * 1024 * 1024,
+      cache_free_bytes: 50 * 1024 ** 3,
+      advisories: [
+        {
+          code: "fast_startup_enabled" as const,
+          severity: "warning" as const,
+          title: "Fast Startup",
+          detail: "Enabled",
+          recommended_distro_id: null,
+        },
+      ],
+    };
+    expect(hasPreflightWarning(dualBootOnlyReport, "usb_uefi", "this_pc")).toBe(true);
+    expect(hasPreflightWarning(dualBootOnlyReport, "usb_uefi", "other_pc")).toBe(false);
+    expect(hasPreflightWarning(dualBootOnlyReport, "linux_to_go", "this_pc")).toBe(false);
+    expect(
+      hasPreflightWarning(
+        {
+          ...dualBootOnlyReport,
+          advisories: [
+            {
+              code: "low_system_ram" as const,
+              severity: "warning" as const,
+              title: "Low RAM",
+              detail: "< 4 GiB",
+              recommended_distro_id: null,
+            },
+          ],
+        },
+        "linux_to_go",
+        "this_pc",
+      ),
+    ).toBe(true);
 
     // Recipe round-trip preserves opt-in togo_nvidia_open and rejects forbidden L2G nonce/seed keys.
     const l2gRecipe = validateRecipe(
@@ -331,14 +473,11 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
       validateRecipe({ ...l2gRecipe, togo_nonce: "leaked-nonce" }, BUNDLED_CATALOG),
     ).toThrow(/disallowed field `togo_nonce`/i);
 
-    // Leaving Linux To Go MUST restore prior allowFixedUsb (zero permanent opt-in leak).
     useAppStore.getState().setOutputMode("usb_uefi");
     expect(useAppStore.getState().allowFixedUsb).toBe(false);
-    // Applying a recipe with togo_nvidia_open=true auto-selects linux_to_go so toggle stays visible.
     useAppStore.getState().applyRecipe(l2gRecipe);
     expect(useAppStore.getState().output.mode).toBe("linux_to_go");
     expect(useAppStore.getState().allowFixedUsb).toBe(true);
-    // If user had opted into allowFixedUsb=true before L2G, leaving L2G preserves true.
     useAppStore.setState({
       output: { ...useAppStore.getState().output, mode: "usb_uefi" },
       allowFixedUsb: true,
@@ -348,17 +487,15 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     useAppStore.getState().setOutputMode("raw_iso_pass_through");
     expect(useAppStore.getState().allowFixedUsb).toBe(true);
 
-    // Fail-safe slow-drive gate: requires ack on false AND undefined/unverified drives, not verified SSD.
     const baseDisk = {
-      id: "disk-1",
-      device_path: "\\\\.\\PhysicalDrive2",
+      disk_number: 2,
+      disk_id: "\\\\.\\PhysicalDrive2",
       model: "USB Drive",
+      serial: null,
       size_bytes: L2G_MIN_DISK_BYTES * 2,
       bus: "usb" as const,
-      is_removable: true,
+      removable: true,
       is_system_disk: false,
-      mount_points: [],
-      safety_reason: null,
     };
     expect(needsSlowDriveAck({ ...baseDisk, is_ssd_like: false })).toBe(true);
     expect(needsSlowDriveAck({ ...baseDisk, is_ssd_like: undefined })).toBe(true);

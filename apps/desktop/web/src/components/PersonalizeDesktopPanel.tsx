@@ -11,7 +11,6 @@ import type {
   ClockFormat,
   DefaultBrowser,
   DesktopLayout,
-  DualBootDefaultOs,
   TerminalFont,
   TerminalPalette,
   TextScale,
@@ -23,8 +22,6 @@ import { Toggle } from "./ui/Toggle";
 export function PersonalizeDesktopPanel() {
   const t = useAppStore((s) => s.t);
   const uiLang = useAppStore((s) => s.uiLang);
-  const safetyMode = useAppStore((s) => s.safetyMode);
-  const outputMode = useAppStore((s) => s.output.mode);
   const experience = useAppStore((s) => s.experience);
   const setExperience = useAppStore((s) => s.setExperience);
   const applyPersonaPreset = useAppStore((s) => s.applyPersonaPreset);
@@ -48,9 +45,9 @@ export function PersonalizeDesktopPanel() {
 
   return (
     <div className="space-y-4">
-      {/* One-Click Shareable Persona Presets */}
+      {/* Decoupled Desktop Look & Feel Presets (Never clobbers Step 2 apps/capabilities) */}
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
             <Sparkles className="w-4 h-4 text-accent-fg" aria-hidden="true" />
             {p.personasTitle}
@@ -63,7 +60,8 @@ export function PersonalizeDesktopPanel() {
               experience.desktop_layout === preset.experience.desktop_layout &&
               (experience.color_scheme ?? "light") === preset.experience.color_scheme &&
               (experience.accent_color ?? "orange") === preset.experience.accent_color &&
-              (experience.wallpaper_preset ?? "resolute_raccoon") === preset.experience.wallpaper_preset &&
+              (experience.wallpaper_preset ?? "resolute_raccoon") ===
+                preset.experience.wallpaper_preset &&
               (experience.user_shell ?? "bash") === preset.experience.user_shell &&
               (experience.terminal_palette ?? "ubuntu") === preset.experience.terminal_palette;
             return (
@@ -102,13 +100,19 @@ export function PersonalizeDesktopPanel() {
 
         {/* Appearance: Light / Dark + Night Light */}
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="inline-flex rounded-lg bg-surface-1 p-0.5 border border-border-subtle" role="group" aria-label={p.colorScheme}>
+          <div
+            className="inline-flex rounded-lg bg-surface-1 p-0.5 border border-border-subtle"
+            role="group"
+            aria-label={p.colorScheme}
+          >
             <button
               type="button"
               aria-pressed={!dark}
               onClick={() => setExperience({ color_scheme: "light" })}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
-                !dark ? "bg-surface-2 text-fg-primary shadow-sm" : "text-fg-secondary hover:text-fg-primary"
+                !dark
+                  ? "bg-surface-2 text-fg-primary shadow-sm"
+                  : "text-fg-secondary hover:text-fg-primary"
               }`}
             >
               <Sun className="w-3.5 h-3.5" aria-hidden="true" />
@@ -119,7 +123,9 @@ export function PersonalizeDesktopPanel() {
               aria-pressed={dark}
               onClick={() => setExperience({ color_scheme: "dark" })}
               className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-medium transition cursor-pointer ${
-                dark ? "bg-surface-2 text-fg-primary shadow-sm" : "text-fg-secondary hover:text-fg-primary"
+                dark
+                  ? "bg-surface-2 text-fg-primary shadow-sm"
+                  : "text-fg-secondary hover:text-fg-primary"
               }`}
             >
               <Moon className="w-3.5 h-3.5" aria-hidden="true" />
@@ -149,7 +155,9 @@ export function PersonalizeDesktopPanel() {
                   title={isZh ? sw.zh : sw.en}
                   onClick={() => setExperience({ accent_color: sw.id })}
                   className={`w-7 h-7 rounded-full border-2 transition cursor-pointer flex items-center justify-center ${
-                    active ? "border-fg-primary scale-110 ring-2 ring-accent-soft" : "border-transparent hover:scale-105"
+                    active
+                      ? "border-fg-primary scale-110 ring-2 ring-accent-soft"
+                      : "border-transparent hover:scale-105"
                   }`}
                   style={{ backgroundColor: sw.hex }}
                 >
@@ -237,7 +245,7 @@ export function PersonalizeDesktopPanel() {
           </select>
         </div>
 
-        {/* Progressive Disclosure: Ergonomics, Terminal & Dual-Boot Default */}
+        {/* Progressive Disclosure: Ergonomics & Terminal (Dual-Boot GRUB Default moved to Step 4) */}
         <Disclosure title={p.moreTitle}>
           <div className="space-y-3 pt-2">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
@@ -260,7 +268,10 @@ export function PersonalizeDesktopPanel() {
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle">
               <div className="space-y-1">
-                <label htmlFor="gfl-select-clock" className="text-xs font-medium text-fg-secondary block">
+                <label
+                  htmlFor="gfl-select-clock"
+                  className="text-xs font-medium text-fg-secondary block"
+                >
                   {p.clockLabel}
                 </label>
                 <select
@@ -274,7 +285,10 @@ export function PersonalizeDesktopPanel() {
                 </select>
               </div>
               <div className="space-y-1">
-                <label htmlFor="gfl-select-text-scale" className="text-xs font-medium text-fg-secondary block">
+                <label
+                  htmlFor="gfl-select-text-scale"
+                  className="text-xs font-medium text-fg-secondary block"
+                >
                   {p.textScaleLabel}
                 </label>
                 <select
@@ -288,13 +302,18 @@ export function PersonalizeDesktopPanel() {
                 </select>
               </div>
               <div className="space-y-1">
-                <label htmlFor="gfl-select-caps" className="text-xs font-medium text-fg-secondary block">
+                <label
+                  htmlFor="gfl-select-caps"
+                  className="text-xs font-medium text-fg-secondary block"
+                >
                   {p.capsLabel}
                 </label>
                 <select
                   id="gfl-select-caps"
                   value={experience.caps_lock_remap ?? "none"}
-                  onChange={(e) => setExperience({ caps_lock_remap: e.target.value as CapsLockRemap })}
+                  onChange={(e) =>
+                    setExperience({ caps_lock_remap: e.target.value as CapsLockRemap })
+                  }
                   className="w-full h-8 px-2 rounded-lg bg-surface-1 border border-border-control text-xs"
                 >
                   <option value="none">{p.capsNone}</option>
@@ -306,7 +325,10 @@ export function PersonalizeDesktopPanel() {
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-border-subtle">
               <div className="space-y-1">
-                <label htmlFor="gfl-select-shell" className="text-xs font-medium text-fg-secondary block">
+                <label
+                  htmlFor="gfl-select-shell"
+                  className="text-xs font-medium text-fg-secondary block"
+                >
                   {p.shellLabel}
                 </label>
                 <select
@@ -321,7 +343,10 @@ export function PersonalizeDesktopPanel() {
                 </select>
               </div>
               <div className="space-y-1">
-                <label htmlFor="gfl-select-font" className="text-xs font-medium text-fg-secondary block">
+                <label
+                  htmlFor="gfl-select-font"
+                  className="text-xs font-medium text-fg-secondary block"
+                >
                   {p.fontLabel}
                 </label>
                 <select
@@ -336,13 +361,18 @@ export function PersonalizeDesktopPanel() {
                 </select>
               </div>
               <div className="space-y-1">
-                <label htmlFor="gfl-select-palette" className="text-xs font-medium text-fg-secondary block">
+                <label
+                  htmlFor="gfl-select-palette"
+                  className="text-xs font-medium text-fg-secondary block"
+                >
                   {p.paletteLabel}
                 </label>
                 <select
                   id="gfl-select-palette"
                   value={experience.terminal_palette ?? "ubuntu"}
-                  onChange={(e) => setExperience({ terminal_palette: e.target.value as TerminalPalette })}
+                  onChange={(e) =>
+                    setExperience({ terminal_palette: e.target.value as TerminalPalette })
+                  }
                   className="w-full h-8 px-2 rounded-lg bg-surface-1 border border-border-control text-xs"
                 >
                   {PTYXIS_PALETTES.map((pal) => (
@@ -353,26 +383,6 @@ export function PersonalizeDesktopPanel() {
                 </select>
               </div>
             </div>
-
-            {safetyMode === "interactive_storage" && outputMode !== "linux_to_go" && (
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">
-                <label htmlFor="gfl-select-dualboot-os" className="text-xs font-medium text-fg-primary">
-                  {p.dualbootDefaultLabel}
-                </label>
-                <select
-                  id="gfl-select-dualboot-os"
-                  value={experience.dualboot_default_os ?? "ubuntu"}
-                  onChange={(e) =>
-                    setExperience({ dualboot_default_os: e.target.value as DualBootDefaultOs })
-                  }
-                  className="h-8 px-2.5 rounded-lg bg-surface-1 border border-border-control text-xs"
-                >
-                  <option value="ubuntu">{p.dualbootUbuntu}</option>
-                  <option value="windows">{p.dualbootWindows}</option>
-                  <option value="saved">{p.dualbootSaved}</option>
-                </select>
-              </div>
-            )}
           </div>
         </Disclosure>
       </section>

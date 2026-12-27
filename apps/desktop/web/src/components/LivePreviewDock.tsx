@@ -22,7 +22,7 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
   const uiLang = useAppStore((s) => s.uiLang);
   const isTauri = useAppStore((s) => s.isTauri);
   const step = useAppStore((s) => s.step);
-  const outputMode = useAppStore((s) => s.output.mode);
+  const output = useAppStore((s) => s.output);
   const experience = useAppStore((s) => s.experience);
   const software = useAppStore((s) => s.software);
   const username = useAppStore((s) => s.username);
@@ -39,6 +39,8 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
 
   const isZh = uiLang === "zh-CN";
   const p = t.personalize;
+  const outputMode = output.mode;
+  const vaultEnabled = Boolean(output.bundle_offline_packages);
   const previewModel = buildDesktopPreviewModel({
     experience,
     curatedIds: software.curated_ids,
@@ -63,6 +65,32 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
     previewModel.imePreset === "pinyin"
       ? `${t.system.imes.pinyin.split("（")[0].split(" (")[0]} · ${isZh ? (shuangpin?.zh ?? "") : (shuangpin?.en ?? "")}`
       : t.system.imes[previewModel.imePreset];
+
+  const stackParts: string[] = [];
+  if (experience.zero_snap_experience) stackParts.push("Zero-Snap");
+  if (outputMode === "linux_to_go") {
+    if (experience.togo_nvidia_open) stackParts.push("NVIDIA Open");
+  } else if (experience.auto_gpu_driver) {
+    stackParts.push("GPU");
+  }
+  if (experience.container_runtime && experience.container_runtime !== "none") {
+    stackParts.push(experience.container_runtime === "docker" ? "Docker" : "Podman");
+  }
+  if (experience.dev_toolchain) stackParts.push("Dev");
+  if (experience.gaming_ready) stackParts.push("Gaming");
+  if (vaultEnabled) stackParts.push("GFL_VAULT");
+  const stackSummary = stackParts.length > 0 ? stackParts.join(" · ") : p.summaryStackBase;
+
+  const statusBadgeText =
+    outputMode === "linux_to_go"
+      ? p.modePortableBadge
+      : vaultEnabled
+        ? p.offlineVaultReadyBadge
+        : p.offlineBadge;
+  const statusBadgeClass =
+    outputMode === "linux_to_go" || vaultEnabled
+      ? "bg-success-soft text-success-fg border-success-border"
+      : "bg-info-soft text-info-fg border-info-border";
 
   const compactSummaryText =
     `${previewModel.colorScheme === "dark" ? p.dark : p.light} · ` +
@@ -121,8 +149,10 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <span className="hidden sm:inline-flex text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-success-soft text-success-fg border border-success-border">
-              {outputMode === "linux_to_go" ? p.modePortableBadge : p.offlineBadge}
+            <span
+              className={`hidden sm:inline-flex text-[10px] font-medium px-1.5 py-0.5 rounded-full border ${statusBadgeClass}`}
+            >
+              {statusBadgeText}
             </span>
 
             {/* Narrow (< lg): Flush Collapse / Expand */}
@@ -158,7 +188,7 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
           </div>
         </div>
 
-        {/* Preview Body (collapses cleanly on < lg, always fills height on >= lg) */}
+        {/* Preview Body */}
         <div
           className={`${
             mobileOpen
@@ -170,7 +200,7 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
             <DesktopPreviewCard model={previewModel} compact uiLang={uiLang} />
           </div>
 
-          {/* Native Inspector Spec Sheet (beside monitor on sm..lg; stacked below monitor on lg+) */}
+          {/* Native Inspector Spec Sheet */}
           <div className="hidden sm:block flex-1 min-w-0 space-y-2.5">
             <div className="hidden lg:block text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
               {p.summaryTitle}
@@ -214,6 +244,12 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
                 <dd className="font-medium text-right truncate">{imeSummary}</dd>
               </div>
               <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
+                <dt className="text-fg-secondary shrink-0">{p.summaryStack}</dt>
+                <dd className="text-[11px] text-fg-primary font-medium text-right truncate">
+                  {stackSummary}
+                </dd>
+              </div>
+              <div className="py-1.5 lg:py-2 flex items-center justify-between gap-2">
                 <dt className="text-fg-secondary shrink-0">{p.summaryApps}</dt>
                 <dd className="font-mono text-right">
                   {selectedApps} {t.apps.selectedCount}
@@ -236,7 +272,7 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
               className="hidden lg:inline-flex w-full h-8 px-3 rounded-lg bg-surface-2 hover:bg-surface-hover border border-border-control text-xs font-medium text-fg-secondary hover:text-fg-primary items-center justify-center gap-1.5 transition cursor-pointer"
             >
               <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{t.nav.preview}</span>
+              <span className="truncate">{p.auditConfigCta}</span>
             </button>
           </div>
         </div>

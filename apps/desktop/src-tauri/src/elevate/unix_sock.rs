@@ -237,7 +237,37 @@ end run",
     }
 }
 
+fn read_unix_helper_envelope<T: DeserializeOwned>(
+    stream: &mut UnixStream,
+    token: &str,
+    read_timeout: Duration,
+) -> Option<Result<T, String>> {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(read_timeout));
+    let mut buf = Vec::new();
+    if std::io::Read::by_ref(stream)
+        .take(MAX_FLASH_REQUEST_BYTES)
+        .read_to_end(&mut buf)
+        .is_ok()
+        && let Ok(env) = serde_json::from_slice::<HelperEnvelope<T>>(&buf)
+    {
+        match env {
+            HelperEnvelope::Ok { token: t, data } if t == token => return Some(Ok(data)),
+            HelperEnvelope::Err { token: t, message } if t == token => return Some(Err(message)),
+            _ => {}
+        }
+    }
+    None
+}
+
 pub fn invoke_unix_elevated_helper<T: DeserializeOwned>(base_args: &[String]) -> Result<T, String> {
+    invoke_unix_elevated_helper_with_timeout(base_args, Duration::from_secs(300))
+}
+
+pub fn invoke_unix_elevated_helper_with_timeout<T: DeserializeOwned>(
+    base_args: &[String],
+    timeout: Duration,
+) -> Result<T, String> {
     let (guard, token) = UnixElevSocketGuard::create_fresh()?;
     let sock_str = guard
         .sock_path
@@ -257,7 +287,7 @@ pub fn invoke_unix_elevated_helper<T: DeserializeOwned>(base_args: &[String]) ->
     helper_args.push(tok_str);
 
     let mut child = spawn_unix_elevated_child(&helper_args)?;
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + timeout;
 
     while Instant::now() < deadline {
         match guard.listener.accept() {
@@ -265,49 +295,25 @@ pub fn invoke_unix_elevated_helper<T: DeserializeOwned>(base_args: &[String]) ->
                 if !verify_unix_peer_uid(&stream) {
                     continue;
                 }
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                let mut buf = Vec::new();
-                if std::io::Read::by_ref(&mut stream)
-                    .take(MAX_FLASH_REQUEST_BYTES)
-                    .read_to_end(&mut buf)
-                    .is_ok()
-                    && let Ok(env) = serde_json::from_slice::<HelperEnvelope<T>>(&buf)
-                {
-                    match env {
-                        HelperEnvelope::Ok { token: t, data } if t == token => {
-                            let _ = child.wait();
-                            return Ok(data);
-                        }
-                        HelperEnvelope::Err { token: t, message } if t == token => {
-                            let _ = child.wait();
-                            return Err(message);
-                        }
-                        _ => {}
-                    }
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_secs(1));
+                if let Some(outcome) = read_unix_helper_envelope::<T>(&mut stream, &token, rem) {
+                    let _ = child.wait();
+                    return outcome;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if let Ok(Some(status)) = child.try_wait() {
                     if let Ok((mut stream, _)) = guard.listener.accept()
                         && verify_unix_peer_uid(&stream)
+                        && let Some(outcome) = read_unix_helper_envelope::<T>(
+                            &mut stream,
+                            &token,
+                            Duration::from_secs(5),
+                        )
                     {
-                        let _ = stream.set_nonblocking(false);
-                        let mut buf = Vec::new();
-                        let _ = std::io::Read::by_ref(&mut stream)
-                            .take(MAX_FLASH_REQUEST_BYTES)
-                            .read_to_end(&mut buf);
-                        if let Ok(env) = serde_json::from_slice::<HelperEnvelope<T>>(&buf) {
-                            match env {
-                                HelperEnvelope::Ok { token: t, data } if t == token => {
-                                    return Ok(data);
-                                }
-                                HelperEnvelope::Err { token: t, message } if t == token => {
-                                    return Err(message);
-                                }
-                                _ => {}
-                            }
-                        }
+                        return outcome;
                     }
                     let mut stderr_txt = String::new();
                     if let Some(mut se) = child.stderr.take() {
@@ -726,5 +732,24 @@ mod tests {
             "unix accept loop should exit immediately on abort, took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn read_unix_helper_envelope_honors_configured_long_timeout() {
+        let (mut server, mut client) = UnixStream::pair().expect("unix stream pair");
+        let writer = std::thread::spawn(move || {
+            // Simulate long-running USB hash after initial socket connection.
+            std::thread::sleep(Duration::from_millis(180));
+            let env = HelperEnvelope::Ok {
+                token: "tok-123".to_string(),
+                data: "verified-ok".to_string(),
+            };
+            let bytes = serde_json::to_vec(&env).unwrap();
+            client.write_all(&bytes).unwrap();
+        });
+        let res =
+            read_unix_helper_envelope::<String>(&mut server, "tok-123", Duration::from_secs(5));
+        writer.join().unwrap();
+        assert_eq!(res, Some(Ok("verified-ok".to_string())));
     }
 }

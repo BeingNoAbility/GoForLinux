@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use gfl_engine::usb::{
     RawIsoFlashSpec, UsbFlashSpec, flash_raw_iso_passthrough, flash_usb_direct_cancellable,
-    restore_usb_full_capacity,
+    restore_usb_full_capacity, verify_usb_device_checked,
 };
 use gfl_platform::{
     fix_uefi_boot_order, native_disk_service, native_host_service, set_fast_startup,
@@ -100,6 +100,17 @@ enum Commands {
         disk: String,
         #[arg(long, default_value = "USB_DRIVE")]
         label: String,
+        #[arg(long)]
+        allow_fixed_usb: bool,
+        #[arg(long)]
+        expected_size: Option<u64>,
+        #[arg(long)]
+        expected_serial: Option<String>,
+    },
+    /// Read-only cryptographic verification of a GoForLinux GPT-3 or GPT-4 Linux To Go USB drive.
+    VerifyUsb {
+        #[arg(long)]
+        disk: String,
         #[arg(long)]
         allow_fixed_usb: bool,
         #[arg(long)]
@@ -632,6 +643,23 @@ fn main() -> ExitCode {
             .map_err(|e| e.to_string());
             deliver_result(channel, token, res)
         }
+        Commands::VerifyUsb {
+            disk,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+        } => {
+            let svc = native_disk_service();
+            let res = verify_usb_device_checked(
+                svc.as_ref(),
+                &disk,
+                allow_fixed_usb,
+                expected_size,
+                expected_serial.as_deref(),
+            )
+            .map_err(|e| e.to_string());
+            deliver_result(channel, token, res)
+        }
         Commands::FixUefiBootOrder { prefer_windows } => {
             let res = fix_uefi_boot_order(!prefer_windows).map_err(|e| e.to_string());
             deliver_result(channel, token, res)
@@ -657,6 +685,20 @@ mod tests {
         ]);
         assert!(res.is_err(), "--write-report must not exist on gfl-helper");
         assert!(Cli::try_parse_from(["gfl-helper", "probe-preflight"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "gfl-helper",
+                "verify-usb",
+                "--disk",
+                "/dev/sdb",
+                "--allow-fixed-usb",
+                "--expected-size",
+                "68719476736",
+                "--expected-serial",
+                "SN123",
+            ])
+            .is_ok()
+        );
     }
 
     #[cfg(unix)]

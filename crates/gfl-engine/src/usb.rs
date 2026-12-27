@@ -12,9 +12,9 @@ use gfl_platform::{
 use gfl_schema::GeneratedPayload;
 use gfl_usb::{
     EfiBootBinaries, UsbVerifyReport, UsbWriteOptions, WriteProgress, WriteReport,
-    build_virtual_usb_with_options, restore_usb_device, verify_raw_iso_device_cancellable,
-    verify_usb_image, verify_usb_image_aligned, verify_usb_image_aligned_cancellable,
-    write_raw_iso_passthrough, write_usb_device,
+    build_virtual_usb_with_options, open_regular_file_nofollow, restore_usb_device,
+    verify_raw_iso_device_cancellable, verify_usb_image, verify_usb_image_aligned,
+    verify_usb_image_aligned_cancellable, write_raw_iso_passthrough, write_usb_device,
 };
 
 use crate::EngineError;
@@ -73,23 +73,46 @@ pub fn restore_usb_full_capacity(
     })
 }
 
+pub fn verify_usb_device_checked(
+    svc: &dyn DiskService,
+    disk_id: &str,
+    allow_fixed_usb: bool,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+) -> Result<UsbVerifyReport, EngineError> {
+    let mut raw =
+        svc.open_raw_usb_readonly(disk_id, allow_fixed_usb, expected_size, expected_serial)?;
+    let rep =
+        verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align, &mut |_| {})?;
+    raw.finish()?;
+    Ok(rep)
+}
+
+/// Verify a local virtual USB `.img` regular file strictly without following symlinks and
+/// without ever falling back to unpinned block-device access.
+pub fn verify_usb_image_file(path: &Path) -> Result<UsbVerifyReport, EngineError> {
+    let (mut f, meta) = open_regular_file_nofollow(path)?;
+    Ok(verify_usb_image(&mut f, meta.len(), &mut |_| {})?)
+}
+
 pub fn verify_usb_path_or_device(
     svc: &dyn DiskService,
     disk_or_img: &str,
     allow_fixed_usb: bool,
 ) -> Result<UsbVerifyReport, EngineError> {
     let as_path = Path::new(disk_or_img);
-    if let Ok(meta) = std::fs::metadata(as_path)
-        && meta.is_file()
-    {
-        let mut f = std::fs::File::open(as_path)?;
-        return Ok(verify_usb_image(&mut f, meta.len(), &mut |_| {})?);
+    if let Ok(meta) = std::fs::symlink_metadata(as_path) {
+        if meta.file_type().is_symlink() {
+            return Err(EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to verify symbolic link `{}`", as_path.display()),
+            )));
+        }
+        if meta.file_type().is_file() {
+            return verify_usb_image_file(as_path);
+        }
     }
-    let mut raw = svc.open_raw_usb_readonly(disk_or_img, allow_fixed_usb, None, None)?;
-    let rep =
-        verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align, &mut |_| {})?;
-    raw.finish()?;
-    Ok(rep)
+    verify_usb_device_checked(svc, disk_or_img, allow_fixed_usb, None, None)
 }
 
 #[derive(Debug, Clone)]
@@ -320,5 +343,38 @@ mod tests {
             spy.readonly_called
                 .load(std::sync::atomic::Ordering::SeqCst)
         );
+    }
+
+    #[test]
+    fn verify_usb_image_file_rejects_directories_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_err = verify_usb_image_file(dir.path()).unwrap_err();
+        assert!(matches!(dir_err, EngineError::Io(_)));
+
+        let target = dir.path().join("real.img");
+        std::fs::write(&target, b"not-a-gpt").unwrap();
+        let link = dir.path().join("link.img");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        if linked {
+            let link_err = verify_usb_image_file(&link).unwrap_err();
+            assert!(
+                matches!(link_err, EngineError::Io(_)),
+                "symlinked .img must fail closed before GPT parsing: {link_err:?}"
+            );
+            let spy = ReadOnlySpyDiskService {
+                readonly_called: AtomicBool::new(false),
+            };
+            let path_err =
+                verify_usb_path_or_device(&spy, link.to_str().unwrap(), false).unwrap_err();
+            assert!(matches!(path_err, EngineError::Io(_)));
+            assert!(
+                !spy.readonly_called
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                "symlinked .img must never fall back to block-device verification"
+            );
+        }
     }
 }

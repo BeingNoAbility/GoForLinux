@@ -12,27 +12,35 @@ export type BuildSlice = Pick<
   | "building"
   | "cancelling"
   | "restoringUsb"
+  | "verifyingUsb"
   | "pipelineEvents"
   | "progressPct"
   | "buildError"
   | "buildResult"
   | "restoreError"
   | "restoreResult"
+  | "verifyUsbError"
+  | "verifyUsbResult"
   | "startBuild"
   | "cancelBuild"
   | "restoreUsb"
+  | "verifyUsb"
+  | "clearVerifyUsbResult"
 >;
 
 export const createBuildSlice: StateCreator<AppState, [], [], BuildSlice> = (set, get) => ({
   building: false,
   cancelling: false,
   restoringUsb: false,
+  verifyingUsb: false,
   pipelineEvents: [],
   progressPct: 0,
   buildError: null,
   buildResult: null,
   restoreError: null,
   restoreResult: null,
+  verifyUsbError: null,
+  verifyUsbResult: null,
 
   startBuild: async () => {
     const s = get();
@@ -54,6 +62,7 @@ export const createBuildSlice: StateCreator<AppState, [], [], BuildSlice> = (set
       const disk = s.usbDisks.find((d) => d.disk_id === s.output.target_disk_id);
       const needsPath =
         s.output.mode === "virtual_usb_image" || s.output.mode === "vm_seed";
+      const rawSha = isRaw ? s.rawIsoExpectedSha256.trim() || null : null;
       const result = await gflApi.executeBuild(
         {
           intent,
@@ -62,6 +71,7 @@ export const createBuildSlice: StateCreator<AppState, [], [], BuildSlice> = (set
           expected_disk_size: disk?.size_bytes ?? null,
           expected_disk_serial: disk?.serial ?? null,
           skip_local_checksum: s.skipLocalChecksum,
+          expected_iso_sha256: rawSha,
           secrets_passphrase: isRaw ? null : s.plainPassword || null,
         },
         (ev) =>
@@ -91,15 +101,17 @@ export const createBuildSlice: StateCreator<AppState, [], [], BuildSlice> = (set
     }
   },
 
-  restoreUsb: async (diskId, label) => {
+  restoreUsb: async (diskId, label, allowFixedOverride, diskOverride) => {
     const s = get();
-    const disk = s.usbDisks.find((d) => d.disk_id === diskId);
+    const disk =
+      diskOverride ?? s.usbDisks.find((d) => d.disk_id === diskId) ?? null;
+    const allowFixed = allowFixedOverride ?? s.allowFixedUsb;
     set({ restoringUsb: true, restoreError: null, restoreResult: null });
     try {
       const res = await gflApi.restoreUsbDisk({
         disk_id: diskId,
         label: label.trim().toUpperCase().slice(0, 11) || "USB_DRIVE",
-        allow_fixed_usb: s.allowFixedUsb,
+        allow_fixed_usb: allowFixed,
         expected_disk_size: disk?.size_bytes ?? null,
         expected_disk_serial: disk?.serial ?? null,
       });
@@ -111,4 +123,27 @@ export const createBuildSlice: StateCreator<AppState, [], [], BuildSlice> = (set
       set({ restoringUsb: false });
     }
   },
+
+  verifyUsb: async (target, allowFixedOverride, diskOverride) => {
+    const s = get();
+    const disk =
+      diskOverride ?? s.usbDisks.find((d) => d.disk_id === target) ?? null;
+    const allowFixed = allowFixedOverride ?? s.allowFixedUsb;
+    set({ verifyingUsb: true, verifyUsbError: null, verifyUsbResult: null });
+    try {
+      const res = await gflApi.verifyUsbDisk({
+        target: target.trim(),
+        allow_fixed_usb: allowFixed,
+        expected_disk_size: disk?.size_bytes ?? null,
+        expected_disk_serial: disk?.serial ?? null,
+      });
+      set({ verifyUsbResult: res });
+    } catch (e) {
+      set({ verifyUsbError: e instanceof Error ? e.message : String(e) });
+    } finally {
+      set({ verifyingUsb: false });
+    }
+  },
+
+  clearVerifyUsbResult: () => set({ verifyUsbError: null, verifyUsbResult: null }),
 });

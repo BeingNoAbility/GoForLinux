@@ -47,6 +47,9 @@ pub struct BuildRequest {
     pub expected_disk_serial: Option<String>,
     #[serde(default)]
     pub skip_local_checksum: bool,
+    /// Optional user-supplied 64-hex SHA-256 digest for Tier-2 Raw ISO Pass-Through verification.
+    #[serde(default)]
+    pub expected_iso_sha256: Option<String>,
     /// Optional login passphrase kept strictly in RAM to seal Wi-Fi/proxy credentials into
     /// `secrets.age` (`GFLSEC01`: Argon2id 64 MiB + ChaCha20-Poly1305) — NEVER logged or saved.
     #[serde(default)]
@@ -62,6 +65,7 @@ impl fmt::Debug for BuildRequest {
             .field("expected_disk_size", &self.expected_disk_size)
             .field("expected_disk_serial", &self.expected_disk_serial)
             .field("skip_local_checksum", &self.skip_local_checksum)
+            .field("expected_iso_sha256", &self.expected_iso_sha256)
             .field(
                 "secrets_passphrase",
                 &self.secrets_passphrase.as_ref().map(|_| "[REDACTED]"),
@@ -463,13 +467,32 @@ pub async fn execute_build(
             .map_err(|e| e.to_string())??;
         ensure_not_cancelled(&state.cancel_flag)?;
 
+        let expected_iso_sha256 = match request
+            .expected_iso_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                let norm = raw.to_ascii_lowercase();
+                if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(
+                        "Expected SHA-256 must be a valid 64-character hexadecimal string."
+                            .to_string(),
+                    );
+                }
+                Some(norm)
+            }
+            None => None,
+        };
+
         let job = FlashRawIsoJob {
             disk_id: disk_id.clone(),
             iso_path,
             allow_fixed_usb: allow_fixed,
             expected_size: pinned_size,
             expected_serial: pinned_serial,
-            expected_iso_sha256: None,
+            expected_iso_sha256,
         };
         let disk_id_for_fmt = disk_id.clone();
         let ch = on_event.clone();

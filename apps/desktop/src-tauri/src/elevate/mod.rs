@@ -16,6 +16,7 @@ use gfl_platform::{
     FastStartupResult, RestoredUsb, UefiBootOrderReport, WifiImportOutcome, native_host_service,
 };
 use gfl_schema::WifiConfig;
+use gfl_usb::UsbVerifyReport;
 
 pub use protocol::{
     FlashRawIsoJob, FlashRawIsoOutcome, FlashUsbJob, FlashUsbOutcome, HelperProgress,
@@ -293,6 +294,84 @@ pub fn restore_usb_privileged(
     }
 }
 
+pub fn verify_usb_privileged(
+    disk_id: &str,
+    allow_fixed_usb: bool,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+) -> Result<UsbVerifyReport, String> {
+    #[cfg(windows)]
+    {
+        if win_pipe::is_current_process_elevated() {
+            return worker::verify_usb_checked(
+                disk_id,
+                allow_fixed_usb,
+                expected_size,
+                expected_serial,
+            );
+        }
+        let args = protocol::build_disk_helper_args(
+            "verify-usb",
+            disk_id,
+            None,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+        );
+        // Full multi-GiB USB read-back verification (e.g. 6+ GiB ISO + vault over USB 2.0) can
+        // take several minutes; grant a generous 15-minute ceiling instead of the 3-minute default.
+        win_pipe::invoke_elevated_helper_with_timeout(&args, std::time::Duration::from_secs(900))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if unix_sock::is_unix_root() {
+            return worker::verify_usb_checked(
+                disk_id,
+                allow_fixed_usb,
+                expected_size,
+                expected_serial,
+            );
+        }
+        let args = protocol::build_disk_helper_args(
+            "verify-usb",
+            disk_id,
+            None,
+            allow_fixed_usb,
+            expected_size,
+            expected_serial,
+        );
+        unix_sock::invoke_unix_elevated_helper_with_timeout(
+            &args,
+            std::time::Duration::from_secs(900),
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match worker::verify_usb_checked(disk_id, allow_fixed_usb, expected_size, expected_serial) {
+            Ok(res) => Ok(res),
+            Err(err) if !unix_sock::is_unix_root() && should_fallback_to_pkexec_on_linux(&err) => {
+                let args = protocol::build_disk_helper_args(
+                    "verify-usb",
+                    disk_id,
+                    None,
+                    allow_fixed_usb,
+                    expected_size,
+                    expected_serial,
+                );
+                unix_sock::invoke_unix_elevated_helper_with_timeout(
+                    &args,
+                    std::time::Duration::from_secs(900),
+                )
+            }
+            Err(err) => Err(err),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        worker::verify_usb_checked(disk_id, allow_fixed_usb, expected_size, expected_serial)
+    }
+}
+
 pub fn flash_usb_raw_privileged(
     mut req: FlashUsbJob,
     cancel: Option<Arc<AtomicBool>>,
@@ -429,13 +508,14 @@ mod tests {
         assert!(!is_valid_elev_pipe_name(r"C:\Users\Public\hijack.json"));
 
         let bench_args = build_disk_helper_args(
-            "benchmark-usb",
+            "verify-usb",
             "/dev/sdb",
             None,
             true,
             Some(128_000_000_000),
             Some("SSD-SN-99"),
         );
+        assert_eq!(translate_to_standalone_helper_args(&bench_args), bench_args);
         let parsed = parse_helper_flags(&bench_args[1..]).unwrap();
         assert_eq!(parsed.disk.as_deref(), Some("/dev/sdb"));
         assert!(parsed.allow_fixed_usb);

@@ -119,10 +119,13 @@ export const useAppStore = create<AppState>((set, get, api) => ({
     bundle_offline_packages: savedPrefs?.bundleOfflinePackages ?? false,
     togo_shared_exfat_gib: 8,
   },
+  lastPrimaryMode: "usb_uefi",
   outputPath: `${DEFAULT_DISTRO_ID}-usb.img`,
   allowFixedUsb: false,
   allowFixedUsbBeforeL2g: null,
   skipLocalChecksum: false,
+  rawIsoExpectedSha256: "",
+  imeTouched: false,
 
   bootstrap: async () => {
     if (get().bootstrapped) return;
@@ -255,11 +258,12 @@ export const useAppStore = create<AppState>((set, get, api) => ({
   setLocalization: (patch) =>
     set((s) => {
       const localization = { ...s.localization, ...patch };
+      // Honor `imeTouched`: changing Step 3 `locale` NEVER clobbers an IME/Shuangpin explicitly chosen on Step 2!
       const experience =
         patch.locale !== undefined
           ? {
               ...s.experience,
-              ime_preset: defaultIme(localization.locale),
+              ...(s.imeTouched ? {} : { ime_preset: defaultIme(localization.locale) }),
               cjk_font_tuning: isCjkLocale(localization.locale),
             }
           : s.experience;
@@ -272,6 +276,10 @@ export const useAppStore = create<AppState>((set, get, api) => ({
   setExperience: (patch) =>
     set((s) => {
       const experience = { ...s.experience, ...patch };
+      const imeTouched =
+        s.imeTouched ||
+        patch.ime_preset !== undefined ||
+        patch.shuangpin_schema !== undefined;
       let software = s.software;
       if (patch.default_browser && patch.default_browser !== "auto") {
         const browserApp = patch.default_browser;
@@ -283,28 +291,20 @@ export const useAppStore = create<AppState>((set, get, api) => ({
           };
         }
       }
-      return { experience, software };
+      return { experience, software, imeTouched };
     }),
 
   applyPersonaPreset: (presetId) => {
     const preset = PERSONA_PRESETS.find((p) => p.id === presetId);
     if (!preset) return;
+    // Strictly decoupled Look & Feel preset: NEVER overwrites Step 2 apps, browser, or capability stack!
     set((s) => ({
       experience: {
         ...s.experience,
         ...preset.experience,
-        default_browser: "auto",
-      },
-      software: {
-        preset_ids: [],
-        curated_ids: [...preset.curatedIds],
-        flatpak_ids: [...preset.flatpakIds],
       },
     }));
-    if (get().output.bundle_offline_packages && get().isTauri) {
-      void get().refreshPreflight();
-    }
-    announceStatus(`Applied persona preset: ${preset.enName}`);
+    announceStatus(`Applied look & feel preset: ${preset.enName}`);
   },
 
   togglePreset: (presetId) =>
@@ -381,6 +381,8 @@ export const useAppStore = create<AppState>((set, get, api) => ({
       nextAllowFixedBefore = null;
     }
     const fixedChanged = nextAllowFixed !== prev.allowFixedUsb;
+    const isPrimary =
+      mode === "usb_uefi" || mode === "linux_to_go" || mode === "raw_iso_pass_through";
     set((s) => ({
       output: {
         ...s.output,
@@ -392,6 +394,7 @@ export const useAppStore = create<AppState>((set, get, api) => ({
               ? { kind: "download", local_path: null }
               : s.output.iso_source,
       },
+      ...(isPrimary ? { lastPrimaryMode: mode } : {}),
       allowFixedUsb: nextAllowFixed,
       allowFixedUsbBeforeL2g: nextAllowFixedBefore,
       outputPath: buildDefaultOutputPath(
@@ -434,9 +437,15 @@ export const useAppStore = create<AppState>((set, get, api) => ({
     void get().refreshUsbDisks(allowFixedUsb);
   },
   setSkipLocalChecksum: (skipLocalChecksum) => set({ skipLocalChecksum }),
+  setRawIsoExpectedSha256: (rawIsoExpectedSha256) => set({ rawIsoExpectedSha256 }),
 
   applyRecipe: (recipe) => {
-    set((s) => mergeRecipeIntoState(s, recipe));
+    set((s) => ({
+      ...mergeRecipeIntoState(s, recipe),
+      ...(recipe.experience.ime_preset && recipe.experience.ime_preset !== "none"
+        ? { imeTouched: true }
+        : {}),
+    }));
     if (recipe.experience.togo_nvidia_open && get().output.mode !== "linux_to_go") {
       get().setOutputMode("linux_to_go");
     }

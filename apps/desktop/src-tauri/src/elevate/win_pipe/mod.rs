@@ -633,6 +633,13 @@ const MAX_PIPE_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_PIPE_AUTH_ATTEMPTS: usize = 8;
 
 pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Result<T, String> {
+    invoke_elevated_helper_with_timeout(helper_args, Duration::from_secs(180))
+}
+
+pub fn invoke_elevated_helper_with_timeout<T: DeserializeOwned>(
+    helper_args: &[String],
+    timeout: Duration,
+) -> Result<T, String> {
     let mut pipe_rand = [0u8; 16];
     getrandom::fill(&mut pipe_rand).map_err(|e| format!("RNG failure: {e}"))?;
     let pipe_id = hex::encode(pipe_rand);
@@ -774,7 +781,8 @@ pub fn invoke_elevated_helper<T: DeserializeOwned>(helper_args: &[String]) -> Re
     let mut exit_code = 0u32;
     let mut timed_out = false;
     if !sei.hProcess.is_null() {
-        let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, 180_000) };
+        let timeout_ms = timeout.as_millis().min(u32::MAX as u128 - 1) as u32;
+        let wait_rc = unsafe { WaitForSingleObject(sei.hProcess, timeout_ms) };
         if wait_rc != WAIT_OBJECT_0 {
             timed_out = true;
             abort.trigger();

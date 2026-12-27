@@ -51,6 +51,7 @@ export interface OfflineCheatSheetParams {
   username: string;
   hostname: string;
   safetyMode: "interactive_storage" | "full_wipe_unattended";
+  isLinuxToGo?: boolean;
   oemBrand?: string | null;
   bootHotkey?: string | null;
   biosSetupKey?: string | null;
@@ -62,12 +63,16 @@ export function buildOfflineCheatSheetText(p: OfflineCheatSheetParams): string {
   const keyHint = p.bootHotkey
     ? `${p.oemBrand ? `${p.oemBrand} ` : ""}${p.bootHotkey}`
     : "F12/F11/F8/F9";
-  const menuEntry =
-    p.safetyMode === "full_wipe_unattended"
+  const menuEntry = p.isLinuxToGo
+    ? "Linux To Go (Portable SSD)"
+    : p.safetyMode === "full_wipe_unattended"
       ? "Full Unattended Wipe"
       : "Safe Preconfigured Install";
-  const diskStep =
-    p.safetyMode === "full_wipe_unattended"
+  const diskStep = p.isLinuxToGo
+    ? p.uiLang === "zh-CN"
+      ? "从外置 SSD 启动（绝不改动本机硬盘）"
+      : "Boot USB SSD (host disks untouched)"
+    : p.safetyMode === "full_wipe_unattended"
       ? p.uiLang === "zh-CN"
         ? "单硬盘自动重装(多盘自动暂停)"
         : "Single-disk wipe (multi-disk pauses)"

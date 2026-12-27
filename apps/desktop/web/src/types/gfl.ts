@@ -526,7 +526,25 @@ export interface BuildRequest {
   expected_disk_size?: number | null;
   expected_disk_serial?: string | null;
   skip_local_checksum: boolean;
+  expected_iso_sha256?: string | null;
   secrets_passphrase?: string | null;
+}
+
+export interface VerifyUsbRequest {
+  target: string;
+  allow_fixed_usb: boolean;
+  expected_disk_size?: number | null;
+  expected_disk_serial?: string | null;
+}
+
+export interface UsbVerifyReport {
+  layout: UsbLayout;
+  distro_id: string;
+  adapter_id: string;
+  has_offline_cache: boolean;
+  verified_files_count: number;
+  iso_sha256: string;
+  gpt_valid: boolean;
 }
 
 export interface BuildResult {

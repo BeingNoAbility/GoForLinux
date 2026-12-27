@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { UI_LANG_LABELS } from "../i18n";
 import { gflApi } from "../lib/ipc";
+import { hasPreflightWarning } from "../lib/preflight";
 import { useAppStore, type StepId } from "../store/appStore";
 import { LivePreviewDock } from "./LivePreviewDock";
 import { PreviewModal, RecipeModal, ToolsModal } from "./Modals";
@@ -35,55 +36,72 @@ export function AppShell({ children }: { children: ReactNode }) {
   const step = useAppStore((s) => s.step);
   const setStep = useAppStore((s) => s.setStep);
   const outputMode = useAppStore((s) => s.output.mode);
+  const targetPcScope = useAppStore((s) => s.targetPcScope);
   const hostPreflight = useAppStore((s) => s.hostPreflight);
   const availableUpdate = useAppStore((s) => s.availableUpdate);
   const updateDismissed = useAppStore((s) => s.updateDismissed);
   const dismissUpdate = useAppStore((s) => s.dismissUpdate);
   const software = useAppStore((s) => s.software);
   const building = useAppStore((s) => s.building);
+  // Reactive primitive boolean selector so Step 3 indicator updates live as account fields change.
+  const hasAccountErrors = useAppStore(
+    (s) =>
+      s.isTauri &&
+      s.output.mode !== "raw_iso_pass_through" &&
+      Object.keys(s.getAccountErrors()).length > 0,
+  );
 
   const [toolsOpen, setToolsOpen] = useState(false);
   const [recipeOpen, setRecipeOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [updateErr, setUpdateErr] = useState<string | null>(null);
 
+  const isRawIso = outputMode === "raw_iso_pass_through";
+  const isLinuxToGo = outputMode === "linux_to_go";
   const steps = !isTauri
     ? WEB_STEPS
-    : outputMode === "raw_iso_pass_through"
+    : isRawIso
       ? RAW_ISO_STEPS
       : DESKTOP_STEPS;
-  const showLivePreview =
-    outputMode !== "raw_iso_pass_through" && step !== "flash";
+  const showLivePreview = !isRawIso && step !== "flash";
   const currentIdx = Math.max(0, steps.indexOf(step));
   const selectedAppCount =
     software.curated_ids.length + software.flatpak_ids.length;
-  const hasWarn =
-    (hostPreflight?.advisories.filter((a) => a.severity !== "info").length ??
-      0) > 0;
+
+  const hasWarn = hasPreflightWarning(hostPreflight, outputMode, targetPcScope);
 
   const stepNum = (id: StepId) => {
     const i = steps.indexOf(id);
     return i >= 0 ? i + 1 : 1;
   };
-  const stepMeta: Record<StepId, { label: string; icon: ReactNode }> = {
+  const stepMeta: Record<StepId, { label: string; short: string; icon: ReactNode }> = {
     system: {
       label: `${stepNum("system")}. ${t.steps.system}`,
+      short: t.steps.system,
       icon: <MonitorCog className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
     apps: {
       label: `${stepNum("apps")}. ${t.steps.apps}`,
+      short: t.steps.apps,
       icon: <Boxes className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
     account: {
       label: `${stepNum("account")}. ${t.steps.account}`,
+      short: t.steps.account,
       icon: <UserCheck className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
     flash: {
       label: isTauri
         ? `${stepNum("flash")}. ${t.steps.flash}`
         : `${stepNum("flash")}. ${t.steps.webFlash}`,
+      short: isTauri ? t.steps.flash : t.steps.webFlash,
       icon: <Disc className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
+  };
+
+  const canSwitchStep = !building;
+  const safeSetStep = (id: StepId) => {
+    if (canSwitchStep) setStep(id);
   };
 
   return (
@@ -100,7 +118,7 @@ export function AppShell({ children }: { children: ReactNode }) {
                 {t.brand}
               </div>
               <div className="text-[11px] text-fg-muted truncate">
-                {isTauri ? t.tagline : t.webBadge}
+                {t.tagline}
               </div>
             </div>
           </div>
@@ -108,11 +126,15 @@ export function AppShell({ children }: { children: ReactNode }) {
           {isTauri && hostPreflight ? (
             <button
               type="button"
-              onClick={() => setStep("flash")}
-              className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition ${
+              disabled={!canSwitchStep}
+              title={!canSwitchStep ? t.nav.buildingLocked : undefined}
+              onClick={() => safeSetStep("flash")}
+              className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition disabled:opacity-50 disabled:cursor-not-allowed ${
                 hasWarn
                   ? "bg-warning-soft border-warning-border text-warning-fg"
-                  : "bg-surface-2 border-border-subtle text-fg-secondary hover:bg-surface-hover"
+                  : isLinuxToGo
+                    ? "bg-success-soft border-success-border text-success-fg"
+                    : "bg-surface-2 border-border-subtle text-fg-secondary hover:bg-surface-hover"
               }`}
             >
               {hasWarn ? (
@@ -121,7 +143,11 @@ export function AppShell({ children }: { children: ReactNode }) {
                 <ShieldCheck className="w-3.5 h-3.5 text-success-fg shrink-0" aria-hidden="true" />
               )}
               <span className="truncate">
-                {hasWarn ? t.nav.hardwareWarn : t.nav.hardwareOk}
+                {hasWarn
+                  ? t.nav.hardwareWarn
+                  : isLinuxToGo
+                    ? t.nav.hardwareL2gSafe
+                    : t.nav.hardwareOk}
               </span>
             </button>
           ) : !isTauri ? (
@@ -135,13 +161,22 @@ export function AppShell({ children }: { children: ReactNode }) {
         <nav aria-label={t.nav.navAria} className="flex-1 overflow-y-auto p-2.5 space-y-1">
           {steps.map((id) => {
             const active = step === id;
+            const showIncomplete = id === "account" && hasAccountErrors;
             return (
               <button
                 key={id}
                 type="button"
+                disabled={!canSwitchStep}
+                title={
+                  !canSwitchStep
+                    ? t.nav.buildingLocked
+                    : showIncomplete
+                      ? t.nav.stepIncomplete
+                      : undefined
+                }
                 aria-current={active ? "page" : undefined}
-                onClick={() => setStep(id)}
-                className={`gfl-touch-target w-full text-left px-3 py-2.5 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer ${
+                onClick={() => safeSetStep(id)}
+                className={`gfl-touch-target w-full text-left px-3 py-2.5 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
                   active
                     ? "bg-surface-2 text-fg-primary shadow-card border border-border-subtle font-semibold"
                     : "text-fg-secondary hover:text-fg-primary hover:bg-surface-hover-soft border border-transparent"
@@ -157,6 +192,12 @@ export function AppShell({ children }: { children: ReactNode }) {
                   <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-accent-soft text-accent-fg border border-accent-border">
                     {selectedAppCount}
                   </span>
+                )}
+                {showIncomplete && (
+                  <span
+                    className="w-2 h-2 rounded-full bg-warning-fg shrink-0"
+                    aria-label={t.nav.stepIncomplete}
+                  />
                 )}
               </button>
             );
@@ -176,25 +217,27 @@ export function AppShell({ children }: { children: ReactNode }) {
               {t.nav.tools}
             </Button>
           )}
-          <div className="grid grid-cols-2 gap-1.5">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={building}
-              leftIcon={<Share2 className="w-3.5 h-3.5" aria-hidden="true" />}
-              onClick={() => setRecipeOpen(true)}
-            >
-              {t.nav.recipes}
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              leftIcon={<Eye className="w-3.5 h-3.5" aria-hidden="true" />}
-              onClick={() => setPreviewOpen(true)}
-            >
-              {t.nav.preview}
-            </Button>
-          </div>
+          {!isRawIso && (
+            <div className="grid grid-cols-2 gap-1.5">
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={building}
+                leftIcon={<Share2 className="w-3.5 h-3.5" aria-hidden="true" />}
+                onClick={() => setRecipeOpen(true)}
+              >
+                {t.nav.recipes}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={<Eye className="w-3.5 h-3.5" aria-hidden="true" />}
+                onClick={() => setPreviewOpen(true)}
+              >
+                {t.nav.preview}
+              </Button>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2 pt-0.5">
             <ThemeToggle />
             <Button
@@ -211,42 +254,85 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col h-full overflow-hidden">
-        {/* Mobile Header */}
-        <header className="md:hidden flex items-center justify-between gap-2 px-3 py-2 bg-surface-0 border-b border-border-subtle shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-accent-solid text-accent-on flex items-center justify-center shrink-0">
-              <Compass className="w-4 h-4" aria-hidden="true" />
+        {/* Mobile / Narrow Header (< 768px) */}
+        <header className="md:hidden bg-surface-0 border-b border-border-subtle shrink-0">
+          <div className="flex items-center justify-between gap-2 px-3 py-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="w-7 h-7 rounded-lg bg-accent-solid text-accent-on flex items-center justify-center shrink-0">
+                <Compass className="w-4 h-4" aria-hidden="true" />
+              </div>
+              <span className="font-semibold text-sm truncate">{t.brand}</span>
             </div>
-            <span className="font-semibold text-sm truncate">{t.brand}</span>
+            <div className="flex items-center gap-1.5">
+              {isTauri && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={building}
+                  onClick={() => setToolsOpen(true)}
+                  aria-label={t.nav.tools}
+                >
+                  <Wrench className="w-3.5 h-3.5" aria-hidden="true" />
+                </Button>
+              )}
+              {!isRawIso && (
+                <>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={building}
+                    onClick={() => setRecipeOpen(true)}
+                    aria-label={t.nav.recipes}
+                  >
+                    <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setPreviewOpen(true)}
+                    aria-label={t.nav.preview}
+                  >
+                    <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                  </Button>
+                </>
+              )}
+              <ThemeToggle compact />
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
+                aria-label={`${UI_LANG_LABELS[uiLang].short} — ${uiLang === "en" ? "Switch to Simplified Chinese" : "切换为 English"}`}
+              >
+                {UI_LANG_LABELS[uiLang].short}
+              </Button>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={building}
-              onClick={() => setRecipeOpen(true)}
-              aria-label={t.nav.recipes}
-            >
-              <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
-            </Button>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setPreviewOpen(true)}
-              aria-label={t.nav.preview}
-            >
-              <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-            </Button>
-            <ThemeToggle compact />
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => setUiLang(uiLang === "en" ? "zh-CN" : "en")}
-              aria-label={`${UI_LANG_LABELS[uiLang].short} — ${uiLang === "en" ? "Switch to Simplified Chinese" : "切换为 English"}`}
-            >
-              {UI_LANG_LABELS[uiLang].short}
-            </Button>
-          </div>
+
+          {/* Compact Step Strip for Narrow Viewports */}
+          <nav
+            aria-label={t.nav.navAria}
+            className="flex items-center gap-1 px-3 pb-2 overflow-x-auto"
+          >
+            {steps.map((id, idx) => {
+              const active = step === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  disabled={!canSwitchStep}
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => safeSetStep(id)}
+                  className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer disabled:opacity-50 ${
+                    active
+                      ? "bg-accent-solid text-accent-on border-accent-solid"
+                      : "bg-surface-1 text-fg-secondary border-border-subtle"
+                  }`}
+                >
+                  {idx + 1}. {stepMeta[id].short}
+                </button>
+              );
+            })}
+          </nav>
         </header>
 
         {/* Optional Update Banner */}
@@ -295,10 +381,10 @@ export function AppShell({ children }: { children: ReactNode }) {
         <footer className="px-4 sm:px-6 py-3 bg-surface-0 border-t border-border-subtle flex items-center justify-between gap-3 shrink-0 gfl-safe-bottom">
           <Button
             variant="secondary"
-            disabled={currentIdx === 0}
+            disabled={currentIdx === 0 || building}
             leftIcon={<ArrowLeft className="w-4 h-4" aria-hidden="true" />}
             onClick={() => {
-              if (currentIdx > 0) setStep(steps[currentIdx - 1]);
+              if (currentIdx > 0 && canSwitchStep) setStep(steps[currentIdx - 1]);
             }}
           >
             {t.nav.back}
@@ -308,10 +394,12 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
           <Button
             variant="primary"
-            disabled={currentIdx >= steps.length - 1}
+            disabled={currentIdx >= steps.length - 1 || building}
             rightIcon={<ArrowRight className="w-4 h-4" aria-hidden="true" />}
             onClick={() => {
-              if (currentIdx < steps.length - 1) setStep(steps[currentIdx + 1]);
+              if (currentIdx < steps.length - 1 && canSwitchStep) {
+                setStep(steps[currentIdx + 1]);
+              }
             }}
           >
             {t.nav.next}
@@ -320,8 +408,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       </div>
 
       <ToolsModal open={toolsOpen} onClose={() => setToolsOpen(false)} />
-      <RecipeModal open={recipeOpen} onClose={() => setRecipeOpen(false)} />
-      <PreviewModal open={previewOpen} onClose={() => setPreviewOpen(false)} />
+      <RecipeModal open={recipeOpen && !isRawIso} onClose={() => setRecipeOpen(false)} />
+      <PreviewModal open={previewOpen && !isRawIso} onClose={() => setPreviewOpen(false)} />
     </div>
   );
 }

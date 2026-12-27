@@ -33,7 +33,9 @@ import type {
   RestoredUsb,
   SpeedtestBundle,
   UefiBootOrderReport,
+  UsbVerifyReport,
   UserIntent,
+  VerifyUsbRequest,
   WifiImportOutcome,
 } from "../types/gfl.ts";
 import {
@@ -230,6 +232,9 @@ export const gflApi = {
   async restoreUsbDisk(_req: RestoreUsbRequest): Promise<RestoredUsb> {
     throw new Error("Requires GoForLinux Desktop App.");
   },
+  async verifyUsbDisk(_req: VerifyUsbRequest): Promise<UsbVerifyReport> {
+    throw new Error("Requires GoForLinux Desktop App.");
+  },
   async runSpeedtest(
     distroId: string,
     region: RegionProfile,
@@ -321,6 +326,9 @@ export const gflApi = {
       share_code: encodeRecipeShareHash(recipe),
     };
   },
+  async saveRecipeFile(): Promise<number> {
+    throw new Error("Saving local recipe files directly requires GoForLinux Desktop App.");
+  },
   async importRecipe(input: string): Promise<GflRecipe> {
     return importRecipeTextOrShare(input, BUNDLED_CATALOG);
   },
@@ -331,6 +339,9 @@ export const gflApi = {
     throw new Error("Media flashing requires GoForLinux Desktop App.");
   },
   async pickIsoFile(): Promise<string | null> {
+    return null;
+  },
+  async pickDiskImageFile(): Promise<string | null> {
     return null;
   },
   async pickSavePath(): Promise<string | null> {

@@ -353,7 +353,13 @@ export function buildCliInitSnippet(
   os?: DesktopDownloadOs,
 ): string {
   const safeUser = /^[a-z_][a-z0-9_-]{0,31}$/.test(username) ? username : "alex";
-  const safeShare = shareUrlOrHash.replace(/["`\\$\n\r]/g, "");
+  // Security invariant: emit ONLY a strictly whitelisted pure `#r=<base64url>` token
+  // (zero shell metacharacters across Bash, Zsh, Fish, PowerShell, and Windows cmd.exe).
+  const token = extractShareToken(shareUrlOrHash);
+  if (!token || !/^[A-Za-z0-9_-]+$/.test(token)) {
+    throw new Error("Invalid recipe share token for CLI snippet.");
+  }
+  const safeShare = `#r=${token}`;
   const bin = os ? getReleaseDownloadProfile(os).cliBinary : "gfl";
   return `${bin} init-intent --recipe "${safeShare}" --user ${safeUser} --out intent.json`;
 }

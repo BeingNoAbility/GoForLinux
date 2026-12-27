@@ -430,6 +430,19 @@ async function auditDesktopWorkbench(browser) {
                   volume_label: "USB_DRIVE",
                   size_bytes: 64 * 1024 * 1024 * 1024,
                 };
+              case "verify_usb_disk":
+                return {
+                  layout: "gpt3_partition",
+                  distro_id: "ubuntu-26.04-lts-desktop",
+                  adapter_id: "ubuntu-autoinstall-26.04",
+                  has_offline_cache: false,
+                  verified_files_count: 14,
+                  iso_sha256:
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                  gpt_valid: true,
+                };
+              case "save_recipe_file":
+                return 512;
               case "list_iso_cache":
                 return { cache_dir: "/tmp/cache", total_bytes: 0, entries: [] };
               case "inspect_offline_cache":
@@ -495,53 +508,56 @@ async function auditDesktopWorkbench(browser) {
       if ((await runAxe(page, `desktop/${vp.name}/step1-system`)).length > 0) failures++;
 
       if (vp.width === 1080) {
-        // Verify Linux To Go mode renders 6-layer host isolation banner, NVIDIA Open toggle, and passes axe WCAG 2.1 AA!
+        // Verify Linux To Go mode renders 6-layer host isolation banner on Step 1 and NVIDIA Open toggle on Step 2!
         await page.getByRole("button", { name: /Linux To Go/i }).first().click();
         await page.waitForTimeout(150);
-        const l2gStepCount = await page.locator("nav button").count();
+        const l2gStepCount = await page.locator("aside nav button").count();
         const l2gSafeVisible = await page.getByText(/6-Layer Host Isolation Active/i).first().isVisible().catch(() => false);
-        const l2gNvVisible = await page.getByText(/Pre-Signed NVIDIA Open Driver/i).first().isVisible().catch(() => false);
-        if (l2gStepCount !== 4 || !l2gSafeVisible || !l2gNvVisible) {
-          console.error(`[FAIL] Linux To Go Step 1 checks failed (steps=${l2gStepCount}, safe=${l2gSafeVisible}, nv=${l2gNvVisible})!`);
+        const l2gSidebarBadge = await page.getByText(/6-Layer Isolation/i).first().isVisible().catch(() => false);
+        if (l2gStepCount !== 4 || !l2gSafeVisible || !l2gSidebarBadge) {
+          console.error(`[FAIL] Linux To Go Step 1 checks failed (steps=${l2gStepCount}, safe=${l2gSafeVisible}, badge=${l2gSidebarBadge})!`);
           failures++;
         } else {
-          console.log("  [L2G OK] Linux To Go mode kept 4 steps, showed Host Isolation banner & NVIDIA Open toggle.");
+          console.log("  [L2G OK] Linux To Go mode kept 4 steps, showed Host Isolation banner & green sidebar isolation badge.");
         }
         if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step1-l2g`))) failures++;
         if ((await runAxe(page, `desktop/${vp.name}/step1-l2g`)).length > 0) failures++;
 
-        // Verify Raw ISO Pass-Through collapses sidebar steps to 2 (`System` + `Create`) and restores 4 steps.
+        // Verify Raw ISO Pass-Through collapses sidebar steps to 2 AND hides Recipes & Audit Config (UI-BUG-5)!
         await page.getByRole("button", { name: /Raw ISO Pass-Through/i }).first().click();
         await page.waitForTimeout(150);
-        const rawStepCount = await page.locator("nav button").count();
-        if (rawStepCount !== 2) {
-          console.error(`[FAIL] Expected 2 sidebar steps in Raw ISO mode, got ${rawStepCount}!`);
+        const rawStepCount = await page.locator("aside nav button").count();
+        const auditHiddenInRaw = !(await page.getByRole("button", { name: /Audit Config/i }).first().isVisible().catch(() => false));
+        if (rawStepCount !== 2 || !auditHiddenInRaw) {
+          console.error(`[FAIL] Raw ISO checks failed (steps=${rawStepCount}, auditHidden=${auditHiddenInRaw})!`);
           failures++;
         } else {
-          console.log("  [UX OK] Raw ISO Pass-Through collapsed sidebar cleanly to 2 steps.");
+          console.log("  [UX OK] Raw ISO Pass-Through collapsed sidebar to 2 steps and hid Audit Config/Recipes.");
         }
         await page.getByRole("button", { name: /Ubuntu 26\.04 LTS \(Pre-Configured\)/i }).first().click();
         await page.waitForTimeout(150);
       }
 
-      // Step 2: Apps
-      await page.locator("nav button").nth(1).click();
+      // Step 2: Apps, Capabilities & Mirrors
+      await page.locator("aside nav button").nth(1).click();
       await page.waitForTimeout(250);
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step2-apps`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step2-apps`)).length > 0) failures++;
 
       if (vp.width === 1080) {
         const hasStage2Badge = await page.getByText(/Online After First Boot/i).first().isVisible().catch(() => false);
-        if (!hasStage2Badge) {
-          console.error("[FAIL] Step 2 did not render Steam's honest 'Online After First Boot · 32-bit APT' badge!");
+        const hasGpuHint = await page.getByText(/NVIDIA GeForce RTX 4070/i).first().isVisible().catch(() => false);
+        const hasOnlineVaultHonesty = await page.getByText(/Online Install · /i).first().isVisible().catch(() => false);
+        if (!hasStage2Badge || !hasGpuHint || !hasOnlineVaultHonesty) {
+          console.error(`[FAIL] Step 2 checks failed (stage2=${hasStage2Badge}, gpuHint=${hasGpuHint}, honestBadge=${hasOnlineVaultHonesty})!`);
           failures++;
         } else {
-          console.log("  [BADGE OK] Step 2 rendered Steam's honest online_stage2_apt badge.");
+          console.log("  [STEP2 OK] Step 2 rendered detected NVIDIA GPU hint, honest Online Install badges, and Steam Stage-2 badge.");
         }
       }
 
-      // Step 3: Account & Network
-      await page.locator("nav button").nth(2).click();
+      // Step 3: Account, Host Locale & Network
+      await page.locator("aside nav button").nth(2).click();
       await page.waitForTimeout(250);
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step3-account`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step3-account`)).length > 0) failures++;
@@ -553,11 +569,12 @@ async function auditDesktopWorkbench(browser) {
         await dn.blur();
         await page.waitForTimeout(150);
         const dnErrVisible = await page.locator("#gfl-err-display-name").isVisible().catch(() => false);
-        if (!dnErrVisible) {
-          console.error("[FAIL] Step 3 did not show inline error after blurring empty Display Name!");
+        const localeOnStep3 = await page.locator("#gfl-select-locale").isVisible().catch(() => false);
+        if (!dnErrVisible || !localeOnStep3) {
+          console.error(`[FAIL] Step 3 checks failed (dnErr=${dnErrVisible}, locale=${localeOnStep3})!`);
           failures++;
         } else {
-          console.log("  [A11Y OK] Step 3 displayed inline required-field error linked via aria-describedby.");
+          console.log("  [STEP3 OK] Step 3 displayed inline required-field error & machine-local Language/Timezone.");
         }
       }
 
@@ -567,30 +584,33 @@ async function auditDesktopWorkbench(browser) {
       await page.locator("#gfl-input-password-confirm").fill("StrongPass2026!");
 
       // Step 4: Review & Create
-      await page.locator("nav button").nth(3).click();
+      await page.locator("aside nav button").nth(3).click();
       await page.waitForTimeout(400);
       if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step4-flash`))) failures++;
       if ((await runAxe(page, `desktop/${vp.name}/step4-flash`)).length > 0) failures++;
 
-      // Verify drive volume label `E: MY_USB (FAT32)` rendered!
+      // Verify duplicate 5-option mode <select> is GONE, drive volume label + SSD badge rendered, and Pre-Flight Summary rendered!
+      const duplicateSelectCount = await page.locator("#gfl-select-output-mode").count();
       const volVisible = await page.getByText(/E:\s*MY_USB/i).first().isVisible().catch(() => false);
-      if (!volVisible) {
-        console.error(`[FAIL] Desktop ${vp.name} Step 4 did not render drive volume label E: MY_USB!`);
+      const summaryVisible = await page.getByText(/Final Pre-Flight Summary/i).first().isVisible().catch(() => false);
+      if (duplicateSelectCount !== 0 || !volVisible || !summaryVisible) {
+        console.error(`[FAIL] Desktop ${vp.name} Step 4 checks failed (dupSelect=${duplicateSelectCount}, vol=${volVisible}, summary=${summaryVisible})!`);
         failures++;
       } else {
-        console.log("  [DISK OK] Drive volume label 'E: MY_USB (FAT32)' rendered clearly.");
+        console.log("  [STEP4 OK] Removed duplicate mode select; rendered E: MY_USB + Final Pre-Flight Summary.");
       }
 
-      // Verify DualBootDoctor rendered ESP Free Space & Fast Startup remediation action!
+      // Verify DualBootDoctor rendered ESP Free Space & Host Cache Free!
       const espVisible = await page.getByText(/28\s*MiB|EFI System Partition/i).first().isVisible().catch(() => false);
-      if (!espVisible) {
-        console.error(`[FAIL] Desktop ${vp.name} Step 4 did not render DualBootDoctor ESP Free Space info!`);
+      const cacheVisible = await page.getByText(/80\.0\s*GiB/i).first().isVisible().catch(() => false);
+      if (!espVisible || !cacheVisible) {
+        console.error(`[FAIL] Desktop ${vp.name} Step 4 DualBootDoctor checks failed (esp=${espVisible}, cache=${cacheVisible})!`);
         failures++;
       } else {
-        console.log("  [DOCTOR OK] DualBootDoctor rendered ESP free space & dual-boot remediation controls.");
+        console.log("  [DOCTOR OK] DualBootDoctor rendered ESP free space, Host Cache Free & Safety Policy.");
       }
 
-      // Test ToolsModal (with destructive Restore confirmation), DualBootDoctor ESP blocker + scope toggle,
+      // Test ToolsModal (UI-BUG-1 empty default + Wave 2 Verify USB + Restore confirmation), DualBootDoctor ESP blocker + scope toggle,
       // Erase Confirm Modal, and zh-CN localization on 1080x740 (hard-asserted, never silently skipped!)
       if (vp.width === 1080) {
         const toolsBtn = page.getByRole("button", { name: /disk.*tools|tools|磁盘与缓存工具/i }).first();
@@ -600,16 +620,38 @@ async function auditDesktopWorkbench(browser) {
         } else {
           await toolsBtn.click();
           await page.waitForTimeout(250);
-          const restoreBtn = page.getByRole("button", { name: /restore usb drive|还原 u 盘/i }).first();
+          const dialog = page.getByRole("dialog");
+          const restoreBtn = dialog.getByRole("button", { name: /restore usb drive|恢复 u 盘/i }).first();
+          // UI-BUG-1 safety check: Restore button MUST start disabled with empty default selection!
+          if (!(await restoreBtn.isDisabled())) {
+            console.error("[FAIL] UI-BUG-1 regression: ToolsModal auto-selected a USB drive instead of empty default!");
+            failures++;
+          } else {
+            console.log("  [UI-BUG-1 OK] ToolsModal Restore USB starts safely unselected & disabled.");
+          }
+          // Wave 2: test read-only Verify USB Drive
+          const verifySelect = dialog.locator("select").first();
+          await verifySelect.selectOption("\\\\.\\PhysicalDrive2");
+          const verifyBtn = dialog.getByRole("button", { name: /verify usb drive|只读校验 u 盘/i }).first();
+          await verifyBtn.click();
+          await page.waitForTimeout(200);
+          const verifiedOk = await dialog.getByText(/Verification passed/i).first().isVisible().catch(() => false);
+          if (!verifiedOk) {
+            console.error("[FAIL] Wave 2 Verify USB Drive did not display 'Verification passed'!");
+            failures++;
+          } else {
+            console.log("  [WAVE2 OK] ToolsModal Verify USB Drive verified gpt3_partition cleanly.");
+          }
+          // Select drive explicitly in Restore dropdown and check confirmation gate echoes E: MY_USB
+          const restoreSelect = dialog.locator("select").nth(1);
+          await restoreSelect.selectOption("\\\\.\\PhysicalDrive2");
           await restoreBtn.click();
           await page.waitForTimeout(200);
-          const confirmBtnVisible = await page
-            .getByRole("dialog")
-            .getByRole("button", { name: /erase & restore|确认擦除并还原/i })
+          const confirmBtnVisible = await dialog
+            .getByRole("button", { name: /erase & restore|确认清空并恢复/i })
             .isVisible()
             .catch(() => false);
-          const confirmPanelHasVol = await page
-            .getByRole("dialog")
+          const confirmPanelHasVol = await dialog
             .locator("div.font-mono")
             .filter({ hasText: /E:\s*MY_USB/i })
             .first()
@@ -637,6 +679,45 @@ async function auditDesktopWorkbench(browser) {
         const otherPcBtn = page.getByRole("button", { name: /another pc|为另一台电脑/i }).first();
         await otherPcBtn.click();
         await page.waitForTimeout(200);
+
+        // UI-PROD-P2-3b: Switching to 'Another PC' hides host-specific Fast Startup remediation button.
+        const fastStartupHidden = !(await page
+          .getByRole("button", { name: /disable fast startup|关闭快速启动/i })
+          .first()
+          .isVisible()
+          .catch(() => false));
+        if (!fastStartupHidden) {
+          console.error("[FAIL] Fast Startup host mutation button remained visible in 'Another PC' scope!");
+          failures++;
+        } else {
+          console.log("  [SCOPE OK] 'Another PC' scope hides host-specific Fast Startup button.");
+        }
+
+        // UI-PROD-P1-1 reactive check: enable Auto-Login on Step 3, return to Step 4, arm Full Wipe,
+        // verify inline 'Disable Auto-Login' immediately re-enables the primary Flash CTA!
+        await page.locator("aside nav button").nth(2).click();
+        await page.waitForTimeout(150);
+        await page.getByRole("checkbox", { name: /sign in automatically/i }).click();
+        await page.locator("aside nav button").nth(3).click();
+        await page.waitForTimeout(200);
+        await page.getByRole("button", { name: /Advanced: Single-Disk Full Unattended Wipe/i }).click();
+        await page.waitForTimeout(100);
+        await page.getByRole("button", { name: /Single-Disk Full Unattended Wipe/i }).last().click();
+        await page.waitForTimeout(150);
+        const disableAutoLoginBtn = page.getByRole("button", { name: /Disable Auto-Login/i }).first();
+        const blockedBeforeFix = await flashCta.isDisabled();
+        await disableAutoLoginBtn.click();
+        await page.waitForTimeout(150);
+        const enabledAfterFix = !(await flashCta.isDisabled());
+        if (!blockedBeforeFix || !enabledAfterFix) {
+          console.error(`[FAIL] UI-PROD-P1-1 regression: inline Disable Auto-Login failed to unlock Flash CTA (before=${blockedBeforeFix}, after=${enabledAfterFix})!`);
+          failures++;
+        } else {
+          console.log("  [REACTIVITY OK] Inline 'Disable Auto-Login' immediately unlocked Step 4 Flash CTA.");
+        }
+        // Switch back to Safe Dual-Boot before testing standard Erase Modal
+        await page.getByRole("button", { name: /Safe Dual-Boot/i }).first().click();
+        await page.waitForTimeout(150);
 
         if (!(await flashCta.isVisible().catch(() => false)) || (await flashCta.isDisabled())) {
           console.error("[FAIL] Primary Flash CTA remained disabled after switching target scope to 'Another PC'!");

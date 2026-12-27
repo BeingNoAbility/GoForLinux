@@ -1,14 +1,19 @@
 import { useState } from "react";
-import { Check, Copy, Download, ExternalLink, HardDrive } from "lucide-react";
+import { Check, Copy, Download, ExternalLink, HardDrive, Terminal } from "lucide-react";
 import {
   DESKTOP_DOWNLOAD_OS_ORDER,
   getReleaseDownloadProfile,
 } from "../lib/hostPlatform";
 import { buildDesktopPreviewModel } from "../lib/personalization";
-import { encodeRecipeDeepLink, encodeRecipeShareHash } from "../lib/recipe";
+import {
+  buildCliInitSnippet,
+  encodeRecipeDeepLink,
+  encodeRecipeShareHash,
+} from "../lib/recipe";
 import { useAppStore } from "../store/appStore";
 import { DesktopPreviewCard } from "./DesktopPreviewCard";
 import { Button } from "./ui/Button";
+import { Disclosure } from "./ui/Disclosure";
 
 export function WebRecipeHandoff() {
   const t = useAppStore((s) => s.t);
@@ -23,6 +28,7 @@ export function WebRecipeHandoff() {
   const setWebDownloadOs = useAppStore((s) => s.setWebDownloadOs);
 
   const [copied, setCopied] = useState(false);
+  const [cliCopied, setCliCopied] = useState(false);
 
   const recipe = {
     schema_version: 1,
@@ -38,6 +44,7 @@ export function WebRecipeHandoff() {
       ? `${window.location.origin}${window.location.pathname}${shareHash}`
       : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
   const deepLink = encodeRecipeDeepLink(recipe);
+  const cliSnippet = buildCliInitSnippet(shareHash, "alex", webDownloadOs);
   const dlProfile = getReleaseDownloadProfile(webDownloadOs);
   const previewModel = buildDesktopPreviewModel({
     experience,
@@ -123,6 +130,39 @@ export function WebRecipeHandoff() {
           <Download className="w-4 h-4" aria-hidden="true" />
           {dlProfile.primaryAsset}
         </a>
+
+        {/* Collapsible Developer CLI Snippet (strict pure #r= base64url whitelist) */}
+        <div className="pt-2 border-t border-border-subtle">
+          <Disclosure title={t.flash.webCliTitle}>
+            <div className="space-y-2 pt-2">
+              <p className="text-xs text-fg-secondary flex items-center gap-1.5">
+                <Terminal className="w-3.5 h-3.5 text-accent-fg shrink-0" aria-hidden="true" />
+                <span>{t.flash.webCliHint}</span>
+              </p>
+              <pre className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-all">
+                {cliSnippet}
+              </pre>
+              <Button
+                variant="secondary"
+                size="sm"
+                leftIcon={
+                  cliCopied ? (
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  )
+                }
+                onClick={() => {
+                  void navigator.clipboard?.writeText(cliSnippet);
+                  setCliCopied(true);
+                  window.setTimeout(() => setCliCopied(false), 1800);
+                }}
+              >
+                {cliCopied ? t.flash.webCopied : t.modals.copySource}
+              </Button>
+            </div>
+          </Disclosure>
+        </div>
       </section>
     </div>
   );

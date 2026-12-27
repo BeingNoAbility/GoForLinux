@@ -26,7 +26,9 @@ import type {
   RestoredUsb,
   SpeedtestBundle,
   UefiBootOrderReport,
+  UsbVerifyReport,
   UserIntent,
+  VerifyUsbRequest,
   WifiImportOutcome,
 } from "../types/gfl";
 
@@ -156,6 +158,10 @@ export const gflApi = {
     return invoke<RestoredUsb>("restore_usb_disk", { request });
   },
 
+  async verifyUsbDisk(request: VerifyUsbRequest): Promise<UsbVerifyReport> {
+    return invoke<UsbVerifyReport>("verify_usb_disk", { request });
+  },
+
   async runSpeedtest(
     distroId: string,
     region: RegionProfile,
@@ -208,6 +214,20 @@ export const gflApi = {
     });
   },
 
+  async saveRecipeFile(
+    destPath: string,
+    intent: UserIntent,
+    name?: string | null,
+    description?: string | null,
+  ): Promise<number> {
+    return invoke<number>("save_recipe_file", {
+      destPath,
+      intent,
+      name: name ?? null,
+      description: description ?? null,
+    });
+  },
+
   async importRecipe(input: string): Promise<GflRecipe> {
     return invoke<GflRecipe>("import_recipe", { input });
   },
@@ -240,6 +260,15 @@ export const gflApi = {
       multiple: false,
       directory: false,
       filters: [{ name: "Linux ISO Image", extensions: ["iso"] }],
+    });
+    return typeof picked === "string" ? picked : null;
+  },
+
+  async pickDiskImageFile(): Promise<string | null> {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "Virtual USB Disk Image", extensions: ["img"] }],
     });
     return typeof picked === "string" ? picked : null;
   },

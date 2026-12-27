@@ -48,7 +48,7 @@ pub use fake_capacity::probe_fake_capacity_tail_lba;
 pub use fat32::{Fat32Builder, Fat32Geometry};
 pub use iso::{IsoAnalysis, IsoEntry, analyze};
 pub use l2g::{L2G_MIN_P3_BYTES, L2gPlanParams, plan_gpt4_l2g_partitions, preflight_gpt4_l2g_iso};
-pub use offline_stage::offline_cache_partition_bytes;
+pub use offline_stage::{offline_cache_partition_bytes, open_regular_file_nofollow};
 pub use restore::{
     MAX_RESTORE_FAT32_BYTES, RestoreReport, restore_usb_device, restore_usb_device_cancellable,
 };
@@ -61,8 +61,7 @@ pub use verify::{
 };
 
 use offline_stage::{
-    OfflineCachePartitionSpec, collect_offline_cache_entries, open_regular_file_nofollow,
-    populate_offline_cache_partition,
+    OfflineCachePartitionSpec, collect_offline_cache_entries, populate_offline_cache_partition,
 };
 use verify::Sha256TeeReader;
 

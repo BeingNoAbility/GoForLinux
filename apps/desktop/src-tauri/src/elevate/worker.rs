@@ -37,6 +37,23 @@ pub fn restore_usb_checked(
     .map_err(|e| e.to_string())
 }
 
+pub fn verify_usb_checked(
+    disk_id: &str,
+    allow_fixed: bool,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+) -> Result<gfl_usb::UsbVerifyReport, String> {
+    let svc = native_disk_service();
+    gfl_engine::usb::verify_usb_device_checked(
+        svc.as_ref(),
+        disk_id,
+        allow_fixed,
+        expected_size,
+        expected_serial,
+    )
+    .map_err(|e| e.to_string())
+}
+
 fn open_locked_source_file(path: &Path, label: &str) -> Result<std::fs::File, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
@@ -254,14 +271,16 @@ pub fn execute_raw_iso_job_in_process(
 fn execute_raw_iso_job_inner(
     req: &FlashRawIsoJob,
     cancel: Option<Arc<AtomicBool>>,
-    same_process_already_verified: bool,
+    _same_process_already_verified: bool,
     on_progress: &mut dyn FnMut(HelperProgress),
 ) -> Result<FlashRawIsoOutcome, String> {
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
         return Err(gfl_usb::UsbError::Cancelled.to_string());
     }
     let mut locked_iso = open_locked_source_file(&req.iso_path, "ISO")?;
-    if !same_process_already_verified && let Some(ref exp_sha) = req.expected_iso_sha256 {
+    // Raw ISO Pass-Through does not pre-verify in `commands/build.rs`, so always enforce
+    // caller-supplied `expected_iso_sha256` in both in-process and elevated helper paths.
+    if let Some(ref exp_sha) = req.expected_iso_sha256 {
         verify_stream_sha256(
             &mut locked_iso,
             exp_sha,
@@ -741,6 +760,22 @@ pub fn run_helper_cli(args: &[String]) -> i32 {
             let res = restore_usb_checked(
                 disk,
                 label,
+                flags.allow_fixed_usb,
+                flags.expected_size,
+                flags.expected_serial.as_deref(),
+            );
+            write_helper_output(pipe_path, token, res)
+        }
+        "verify-usb" => {
+            let Some(disk) = flags.disk.as_deref() else {
+                return write_helper_output::<gfl_usb::UsbVerifyReport>(
+                    pipe_path,
+                    token,
+                    Err("missing --disk argument".into()),
+                );
+            };
+            let res = verify_usb_checked(
+                disk,
                 flags.allow_fixed_usb,
                 flags.expected_size,
                 flags.expected_serial.as_deref(),
