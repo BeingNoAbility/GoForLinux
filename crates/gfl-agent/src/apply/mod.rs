@@ -9,12 +9,16 @@ mod hardware;
 mod ime;
 mod mirrors;
 mod ostree_http;
+mod personalize;
 mod pkg;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use gfl_schema::{ContainerRuntime, ImePreset, RegionProfile, TargetPlanMeta, TargetPlanSecrets};
+use gfl_schema::{
+    ContainerRuntime, ImePreset, RegionProfile, TargetPlanMeta, TargetPlanSecrets, TerminalFont,
+    UserShell,
+};
 
 use crate::sys::{
     AgentPaths, OfflineCacheGuard, ProxyPolicy, load_persisted_proxy_secrets,
@@ -32,8 +36,8 @@ pub(crate) use mirrors::write_apt_proxy_config;
 
 use apps::{preconfigure_offline_apt_guardrails, setup_flatpak_base, setup_native_apps};
 use desktop::{
-    apply_mutter_scaling_dconf, apply_wifi_regdom, apply_windows_like, apply_zero_snap_experience,
-    setup_cjk_fonts, setup_codecs, setup_language_support,
+    apply_default_browser_mimeapps, apply_mutter_scaling_dconf, apply_wifi_regdom,
+    apply_zero_snap_experience, setup_cjk_fonts, setup_codecs, setup_language_support,
 };
 use dev::{setup_container_runtime, setup_dev_toolchain};
 use firstboot::{
@@ -43,8 +47,11 @@ use firstboot::{
 };
 use flatpak::{all_flatpaks_installed, flatpak_offline_sideload, flatpak_online_stage};
 use hardware::{setup_gaming, setup_gpu_drivers, sync_gamemode_group};
-use ime::{configure_ime_dconf_offline, ime_package_and_engine, setup_ime};
+use ime::{configure_ime_dconf_offline, ime_packages_and_engine, setup_ime};
 use mirrors::{ensure_ubuntu_security_sources_offline, setup_mirrors};
+use personalize::{
+    apply_desktop_personalization, setup_git_identity, setup_terminal_font, setup_user_shell,
+};
 
 const ONLINE_FINISH_BUDGET_SECS: u64 = 1600;
 const STAGING_DIR: &str = "/var/lib/gfl/staging";
@@ -146,6 +153,9 @@ fn has_remaining_online_native_work(paths: &AgentPaths, meta: &TargetPlanMeta) -
     let needs_offline_apt = meta.apt_packages.iter().any(|p| !dpkg_package_installed(p));
     let needs_flatpak_base = (!meta.flatpak_ids.is_empty() || meta.zero_snap_experience)
         && !paths.is_done("step-flatpak-base");
+    let needs_shell = meta.user_shell != UserShell::Bash && !paths.is_done("step-user-shell");
+    let needs_font =
+        meta.terminal_font != TerminalFont::System && !paths.is_done("step-terminal-font");
 
     needs_lang
         || needs_ime
@@ -160,6 +170,8 @@ fn has_remaining_online_native_work(paths: &AgentPaths, meta: &TargetPlanMeta) -
         || needs_vendor
         || needs_offline_apt
         || needs_flatpak_base
+        || needs_shell
+        || needs_font
 }
 
 /// Loop-mount `/var/lib/gfl/staging/apt-local.sqfs` read-only after verifying its pinned SHA-256
@@ -265,12 +277,22 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta, policy
                             paths.mark_done(&format!("vendor-apt-pkg-{}", repo.id));
                         }
                     }
-                    if let Some((ime_pkg, _)) = ime_package_and_engine(meta.ime_preset)
-                        && dpkg_package_installed(ime_pkg)
+                    if let Some((ime_pkgs, _)) = ime_packages_and_engine(meta.ime_preset)
+                        && ime_pkgs.iter().all(|p| dpkg_package_installed(p))
                         && configure_ime_dconf_offline(paths, meta, policy)
                     {
                         paths.mark_done("step-ime");
                         paths.clear_failure("step:ime");
+                    }
+                    if meta.user_shell != UserShell::Bash && setup_user_shell(paths, meta, policy) {
+                        paths.mark_done("step-user-shell");
+                        paths.clear_failure("step:user-shell");
+                    }
+                    if meta.terminal_font != TerminalFont::System
+                        && setup_terminal_font(paths, meta, policy)
+                    {
+                        paths.mark_done("step-terminal-font");
+                        paths.clear_failure("step:terminal-font");
                     }
                 }
                 let _ = std::fs::remove_file(&list_path);
@@ -406,7 +428,7 @@ fn offline_stage(
             paths,
             "dualboot-rtc",
             "Aligning dual-boot hardware clock and GRUB menu",
-            || apply_dualboot_tuning(paths),
+            || apply_dualboot_tuning(paths, meta),
         );
     }
     if meta.gaming_ready {
@@ -419,14 +441,12 @@ fn offline_stage(
         sync_gamemode_group(paths, meta);
         install_ntfs_steam_shortcut(paths, meta);
     }
-    if meta.zero_snap_experience || meta.windows_like_desktop || meta.gaming_ready {
-        run_step(
-            paths,
-            "mutter-scaling",
-            "Enabling crisp GNOME Wayland/XWayland fractional scaling",
-            || apply_mutter_scaling_dconf(paths, meta, policy),
-        );
-    }
+    run_step(
+        paths,
+        "mutter-scaling",
+        "Enabling crisp GNOME Wayland/XWayland fractional scaling",
+        || apply_mutter_scaling_dconf(paths, meta, policy),
+    );
     if meta.region == RegionProfile::Cn
         && (meta.dev_toolchain || meta.container_runtime != ContainerRuntime::None)
     {
@@ -450,12 +470,26 @@ fn offline_stage(
             setup_ssh_server(paths, policy)
         });
     }
-    if meta.windows_like_desktop {
+    if meta.git_name.is_some() || meta.git_email.is_some() {
         run_step(
             paths,
-            "windows-like",
-            "Applying a familiar Windows-like layout",
-            || apply_windows_like(paths, policy),
+            "git-identity",
+            "Configuring local Git user identity",
+            || setup_git_identity(paths, meta),
+        );
+    }
+    run_step(
+        paths,
+        "desktop-personalization",
+        "Applying GNOME 50 theme, layout, wallpaper & terminal personalization",
+        || apply_desktop_personalization(paths, meta, policy),
+    );
+    if !meta.default_browser_desktop.trim().is_empty() {
+        run_step(
+            paths,
+            "default-browser",
+            "Configuring default web browser handlers",
+            || apply_default_browser_mimeapps(paths, meta),
         );
     }
     if meta.zero_snap_experience {
@@ -531,6 +565,19 @@ fn native_stage(
             "dev-toolchain",
             "Installing developer toolchain",
             || setup_dev_toolchain(paths, policy),
+        );
+    }
+    if meta.user_shell != UserShell::Bash {
+        ok &= run_step(paths, "user-shell", "Configuring terminal shell", || {
+            setup_user_shell(paths, meta, policy)
+        });
+    }
+    if meta.terminal_font != TerminalFont::System {
+        ok &= run_step(
+            paths,
+            "terminal-font",
+            "Installing monospace terminal font",
+            || setup_terminal_font(paths, meta, policy),
         );
     }
     if meta.container_runtime != ContainerRuntime::None {
@@ -821,11 +868,28 @@ pub(super) mod tests {
             keyboard_layout: "us".into(),
             keyboard_variant: None,
             ime_preset: ImePreset::Pinyin,
+            shuangpin_schema: Default::default(),
             cjk_font_tuning: true,
             multimedia_codecs: true,
             auto_gpu_driver: true,
             gaming_ready: true,
-            windows_like_desktop: true,
+            desktop_layout: gfl_schema::DesktopLayout::Windows,
+            color_scheme: Default::default(),
+            accent_color: Default::default(),
+            wallpaper_preset: Default::default(),
+            night_light: false,
+            show_battery_percentage: true,
+            clock_format: Default::default(),
+            touchpad_tap_to_click: true,
+            touchpad_natural_scroll: true,
+            caps_lock_remap: Default::default(),
+            text_scale: Default::default(),
+            user_shell: Default::default(),
+            terminal_font: Default::default(),
+            terminal_palette: Default::default(),
+            dualboot_default_os: Default::default(),
+            git_name: None,
+            git_email: None,
             zero_snap_experience: true,
             default_browser_desktop: "org.mozilla.firefox.desktop".into(),
             dev_toolchain: false,
@@ -874,7 +938,9 @@ pub(super) mod tests {
         )
         .unwrap();
 
-        let latched = apply_dualboot_tuning(&paths);
+        let mut meta = sample_meta();
+        meta.dualboot_default_os = gfl_schema::DualBootDefaultOs::Saved;
+        let latched = apply_dualboot_tuning(&paths, &meta);
         assert!(!latched);
         let adj = fs::read_to_string(paths.root_path("/etc/adjtime")).unwrap();
         assert!(adj.contains("\nLOCAL\n"));
@@ -882,6 +948,8 @@ pub(super) mod tests {
         assert!(grub.contains("GRUB_DISABLE_OS_PROBER=false"));
         assert!(grub.contains("GRUB_TIMEOUT_STYLE=menu"));
         assert!(grub.contains("GRUB_TIMEOUT=10"));
+        assert!(grub.contains("GRUB_DEFAULT=saved"));
+        assert!(grub.contains("GRUB_SAVEDEFAULT=true"));
     }
 
     #[test]

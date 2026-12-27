@@ -98,6 +98,10 @@ fn sample_payload() -> GeneratedPayload {
         overlay_files: vec![
             OverlayFile::text("user-data", "#cloud-config\nautoinstall:\n  version: 1\n"),
             OverlayFile::text("meta-data", "instance-id: gfl-test\n"),
+            OverlayFile::text(
+                "EFI/ubuntu/grub.cfg",
+                "# synthetic test grub.cfg\nset timeout=5\n",
+            ),
             OverlayFile::text("gfl/payload/manifest.json", "[]\n"),
             OverlayFile::binary("gfl/payload/00-gfl-agent", b"\x7fELF_TEST_AGENT".to_vec()),
         ],
@@ -148,6 +152,26 @@ fn gpt3_virtual_usb_preserves_untouched_iso_verifies_cryptographically_and_catch
 
     let rep =
         build_virtual_usb_with_options(&iso_path, &payload, &out_img, &opts, &mut |_| {}).unwrap();
+    assert_eq!(rep.grub_cfgs_written, vec!["EFI/ubuntu/grub.cfg"]);
+
+    // Reserved P1 paths (EFI/BOOT/*, *.efi, flash-manifest.json) must be refused fail-closed.
+    for forbidden in [
+        "EFI/BOOT/BOOTX64.EFI",
+        "efi/boot/grubx64.efi",
+        "EFI/ubuntu/custom.EFI",
+        "GFL/FLASH-MANIFEST.JSON",
+        "gfl/flash-manifest.json/nested",
+    ] {
+        let mut evil = sample_payload();
+        evil.overlay_files
+            .push(OverlayFile::binary(forbidden, b"EVIL".to_vec()));
+        let evil_img = tmp.path().join("evil.img");
+        assert!(
+            build_virtual_usb_with_options(&iso_path, &evil, &evil_img, &opts, &mut |_| {})
+                .is_err(),
+            "overlay path `{forbidden}` must be rejected"
+        );
+    }
     assert_eq!(rep.layout, UsbLayout::Gpt3Partition);
     assert_eq!(rep.iso_size_bytes, iso_len);
     assert_eq!(rep.iso_sha256, iso_sha);

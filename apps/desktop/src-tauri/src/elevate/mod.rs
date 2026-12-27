@@ -746,6 +746,8 @@ mod tests {
                     auto_login: false,
                     ssh_authorized_keys: vec![],
                     enable_ssh_server: true,
+                    git_name: None,
+                    git_email: None,
                 },
                 localization: LocalizationConfig {
                     locale: "zh_CN.UTF-8".into(),
@@ -765,10 +767,11 @@ mod tests {
                     auto_gpu_driver: true,
                     multimedia_codecs: true,
                     gaming_ready: true,
-                    windows_like_desktop: true,
+                    desktop_layout: gfl_schema::DesktopLayout::Windows,
                     zero_snap_experience: true,
                     dev_toolchain: true,
                     container_runtime: gfl_schema::ContainerRuntime::Docker,
+                    ..Default::default()
                 },
                 software: SoftwareSelection::default(),
                 output: OutputConfig {

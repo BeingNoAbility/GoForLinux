@@ -1,12 +1,46 @@
 import type { GflRecipe } from "../lib/recipe";
+import type {
+  AccentColor,
+  CapsLockRemap,
+  ClockFormat,
+  ColorScheme,
+  DefaultBrowser,
+  DesktopLayout,
+  DesktopPreviewModel,
+  DualBootDefaultOs,
+  PersonaPresetId,
+  ShuangpinSchema,
+  TerminalFont,
+  TerminalPalette,
+  TextScale,
+  UserShell,
+  WallpaperPreset,
+} from "./personalization";
 
-export type { GflRecipe };
+export type {
+  AccentColor,
+  CapsLockRemap,
+  ClockFormat,
+  ColorScheme,
+  DefaultBrowser,
+  DesktopLayout,
+  DesktopPreviewModel,
+  DualBootDefaultOs,
+  GflRecipe,
+  PersonaPresetId,
+  ShuangpinSchema,
+  TerminalFont,
+  TerminalPalette,
+  TextScale,
+  UserShell,
+  WallpaperPreset,
+};
 
 export type SafetyMode = "interactive_storage" | "full_wipe_unattended";
 export type RegionProfile = "global" | "cn" | "jp" | "kr";
 export type WifiSecurity = "open" | "wpa_psk" | "wpa3_sae";
 export type ProxyMode = "none" | "manual";
-export type ImePreset = "none" | "pinyin" | "mozc" | "hangul";
+export type ImePreset = "none" | "pinyin" | "rime" | "mozc" | "hangul";
 export type ContainerRuntime = "none" | "podman_rootless" | "docker";
 export type OutputMode =
   | "usb_uefi"
@@ -166,6 +200,8 @@ export interface IdentityConfig {
   auto_login: boolean;
   ssh_authorized_keys?: string[];
   enable_ssh_server?: boolean;
+  git_name?: string | null;
+  git_email?: string | null;
 }
 
 export interface LocalizationConfig {
@@ -206,11 +242,27 @@ export interface MirrorSelection {
 
 export interface ExperienceConfig {
   ime_preset: ImePreset;
+  shuangpin_schema?: ShuangpinSchema;
   cjk_font_tuning: boolean;
   auto_gpu_driver: boolean;
   multimedia_codecs: boolean;
   gaming_ready: boolean;
-  windows_like_desktop: boolean;
+  desktop_layout: DesktopLayout;
+  color_scheme?: ColorScheme;
+  accent_color?: AccentColor;
+  wallpaper_preset?: WallpaperPreset;
+  night_light?: boolean;
+  default_browser?: DefaultBrowser;
+  show_battery_percentage?: boolean;
+  clock_format?: ClockFormat;
+  touchpad_tap_to_click?: boolean;
+  touchpad_natural_scroll?: boolean;
+  caps_lock_remap?: CapsLockRemap;
+  text_scale?: TextScale;
+  user_shell?: UserShell;
+  terminal_font?: TerminalFont;
+  terminal_palette?: TerminalPalette;
+  dualboot_default_os?: DualBootDefaultOs;
   zero_snap_experience: boolean;
   dev_toolchain?: boolean;
   container_runtime?: ContainerRuntime;

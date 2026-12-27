@@ -100,7 +100,11 @@ cat > "${SEALED_TMP}/intent.json" <<'EOF'
     "multimedia_codecs": false,
     "auto_gpu_driver": false,
     "gaming_ready": false,
-    "windows_like_desktop": true,
+    "desktop_layout": "windows",
+    "color_scheme": "dark",
+    "accent_color": "teal",
+    "wallpaper_preset": "simple_raccoon",
+    "shuangpin_schema": "xiaohe",
     "zero_snap_experience": true,
     "dev_toolchain": true,
     "container_runtime": "none"

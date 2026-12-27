@@ -574,6 +574,8 @@ fn read_cached_deb_if_sha_matches(path: &Path, expected_sha256: &str) -> Option<
 fn load_verified_cached_efi_offline(
     cache_dir: &Path,
     codename: &str,
+    shim_pkg: &str,
+    grub_pkg: &str,
     keyring: &TrustedKeyring,
 ) -> Option<PairedEfiBinaries> {
     let dir = cache_dir.join("efi-boot").join(codename);
@@ -607,12 +609,8 @@ fn load_verified_cached_efi_offline(
             find_deb_in_packages_index(&packages_txt, pkg_name)
         };
 
-    let shim_ref = verify_cached_pocket(&m.shim_pocket, &m.shim_packages_rel, "shim-signed")?;
-    let grub_ref = verify_cached_pocket(
-        &m.grub_pocket,
-        &m.grub_packages_rel,
-        "grub-efi-amd64-signed",
-    )?;
+    let shim_ref = verify_cached_pocket(&m.shim_pocket, &m.shim_packages_rel, shim_pkg)?;
+    let grub_ref = verify_cached_pocket(&m.grub_pocket, &m.grub_packages_rel, grub_pkg)?;
     let shim_deb = read_cached_deb_if_sha_matches(&dir.join("shim-signed.deb"), &shim_ref.sha256)?;
     let grub_deb =
         read_cached_deb_if_sha_matches(&dir.join("grub-efi-amd64-signed.deb"), &grub_ref.sha256)?;
@@ -690,16 +688,67 @@ pub async fn fetch_paired_ubuntu_efi_binaries(
     codename: &str,
     cache_dir: Option<&Path>,
 ) -> Result<PairedEfiBinaries, DownloadError> {
-    let keyring = ubuntu_archive_keyring();
+    fetch_paired_ubuntu_efi_binaries_with_spec(client, mirror_bases, codename, None, cache_dir)
+        .await
+}
+
+struct EfiAptTarget<'a> {
+    component: &'a str,
+    shim_pkg: &'a str,
+    grub_pkg: &'a str,
+    keyring: &'a TrustedKeyring,
+}
+
+/// Catalog-driven variant of [`fetch_paired_ubuntu_efi_binaries`] consuming `DistroSpec.efi_apt`
+/// while enforcing our compile-time pinned OpenPGP keyring registry (fail-closed on unknown key).
+pub async fn fetch_paired_ubuntu_efi_binaries_with_spec(
+    client: &reqwest::Client,
+    mirror_bases: &[String],
+    codename: &str,
+    efi_apt: Option<&gfl_schema::EfiAptPairSpec>,
+    cache_dir: Option<&Path>,
+) -> Result<PairedEfiBinaries, DownloadError> {
+    let target = match efi_apt {
+        Some(spec) => {
+            let keyring = crate::openpgp::pinned_keyring_for_role(
+                crate::openpgp::KeyringRole::OsArchiveApt,
+                &spec.archive_gpg_fingerprint,
+            )
+            .ok_or_else(|| {
+                DownloadError::Checksum(format!(
+                    "catalog efi_apt.archive_gpg_fingerprint `{}` is not permitted for OsArchiveApt role",
+                    spec.archive_gpg_fingerprint
+                ))
+            })?;
+            EfiAptTarget {
+                component: spec.component.as_str(),
+                shim_pkg: spec.shim_package.as_str(),
+                grub_pkg: spec.grub_package.as_str(),
+                keyring,
+            }
+        }
+        None => EfiAptTarget {
+            component: "main",
+            shim_pkg: "shim-signed",
+            grub_pkg: "grub-efi-amd64-signed",
+            keyring: ubuntu_archive_keyring(),
+        },
+    };
     let mut errors = Vec::new();
     for mirror in mirror_bases {
-        match fetch_paired_efi_from_mirror(client, mirror, codename, keyring, cache_dir).await {
+        match fetch_paired_efi_from_mirror(client, mirror, codename, &target, cache_dir).await {
             Ok(bins) => return Ok(bins),
             Err(e) => errors.push(format!("{mirror}: {e}")),
         }
     }
     if let Some(dir) = cache_dir
-        && let Some(offline_verified) = load_verified_cached_efi_offline(dir, codename, keyring)
+        && let Some(offline_verified) = load_verified_cached_efi_offline(
+            dir,
+            codename,
+            target.shim_pkg,
+            target.grub_pkg,
+            target.keyring,
+        )
     {
         return Ok(offline_verified);
     }
@@ -710,7 +759,7 @@ async fn fetch_pocket_snapshot(
     client: &reqwest::Client,
     mirror: &str,
     pocket: &str,
-    keyring: &TrustedKeyring,
+    target: &EfiAptTarget<'_>,
 ) -> Result<VerifiedPocketSnapshot, DownloadError> {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -721,22 +770,24 @@ async fn fetch_pocket_snapshot(
     let inrelease_raw = String::from_utf8(raw_bytes).map_err(|e| {
         DownloadError::Checksum(format!("InRelease at `{inrelease_url}` is not UTF-8: {e}"))
     })?;
-    let verified_release = keyring.verify_clearsigned(&inrelease_raw)?;
+    let verified_release = target.keyring.verify_clearsigned(&inrelease_raw)?;
     validate_apt_release_metadata(&verified_release, pocket, now_unix)?;
     let hashes = parse_inrelease_sha256(&verified_release);
 
-    let (idx_rel, (idx_sha, _)) = [
-        "main/binary-amd64/Packages.xz",
-        "main/binary-amd64/Packages.gz",
-        "main/binary-amd64/Packages",
-    ]
-    .into_iter()
-    .find_map(|rel| hashes.get(rel).map(|entry| (rel, entry.clone())))
-    .ok_or_else(|| {
-        DownloadError::Checksum(format!(
-            "InRelease for `{pocket}` missing main/binary-amd64/Packages.{{xz,gz}}"
-        ))
-    })?;
+    let candidates = [
+        format!("{}/binary-amd64/Packages.xz", target.component),
+        format!("{}/binary-amd64/Packages.gz", target.component),
+        format!("{}/binary-amd64/Packages", target.component),
+    ];
+    let (idx_rel, (idx_sha, _)) = candidates
+        .iter()
+        .find_map(|rel| hashes.get(rel).map(|entry| (rel.clone(), entry.clone())))
+        .ok_or_else(|| {
+            DownloadError::Checksum(format!(
+                "InRelease for `{pocket}` missing {}/binary-amd64/Packages.{{xz,gz}}",
+                target.component
+            ))
+        })?;
 
     let idx_url = join_url(mirror, &format!("dists/{pocket}/{idx_rel}"));
     let idx_raw = fetch_bytes_verified(
@@ -746,13 +797,13 @@ async fn fetch_pocket_snapshot(
         Some(&idx_sha),
     )
     .await?;
-    let packages_txt = decompress_apt_index(&idx_raw, idx_rel)?;
-    let shim_ref = find_deb_in_packages_index(&packages_txt, "shim-signed");
-    let grub_ref = find_deb_in_packages_index(&packages_txt, "grub-efi-amd64-signed");
+    let packages_txt = decompress_apt_index(&idx_raw, &idx_rel)?;
+    let shim_ref = find_deb_in_packages_index(&packages_txt, target.shim_pkg);
+    let grub_ref = find_deb_in_packages_index(&packages_txt, target.grub_pkg);
     Ok(VerifiedPocketSnapshot {
         pocket: pocket.to_string(),
         inrelease_raw,
-        packages_rel: idx_rel.to_string(),
+        packages_rel: idx_rel,
         packages_raw: idx_raw,
         shim_ref,
         grub_ref,
@@ -763,7 +814,7 @@ async fn fetch_paired_efi_from_mirror(
     client: &reqwest::Client,
     mirror: &str,
     codename: &str,
-    keyring: &TrustedKeyring,
+    target: &EfiAptTarget<'_>,
     cache_dir: Option<&Path>,
 ) -> Result<PairedEfiBinaries, DownloadError> {
     let pockets = [
@@ -774,7 +825,7 @@ async fn fetch_paired_efi_from_mirror(
     let mut snapshots = Vec::new();
     let mut pocket_errs = Vec::new();
     for pocket in &pockets {
-        match fetch_pocket_snapshot(client, mirror, pocket, keyring).await {
+        match fetch_pocket_snapshot(client, mirror, pocket, target).await {
             Ok(snap) => snapshots.push(snap),
             Err(e) => pocket_errs.push(format!("{pocket}: {e}")),
         }

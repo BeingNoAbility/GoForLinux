@@ -15,6 +15,7 @@ GoForLinux 是一款跨平台 Linux 启动盘制作工作台，提供 Windows、
   - **分区 2（精确 ISO 大小）**：100% 逐字节未修改的官方原版 `ubuntu-26.04.1-desktop-amd64.iso`（绝不解包破坏官方签名）。
   - **分区 3（`exFAT`，`LABEL=GFL_VAULT`）**：可选离线 SquashFS 4.0 软件包仓库（`apt-local.sqfs` + `flatpak-repo.sqfs`），全程经 Ubuntu/微软/Google/Flathub 固定 OpenPGP 指纹验签，并在 `plan-meta.json` 中钉死 SHA-256 哈希。
 - **6 重零 Snap 纯净 Flatpak 体验**：预装 Flatpak Firefox 与 GNOME Software（`gnome-software-plugin-flatpak`，并用 APT 优先级 `-1` 禁止拉入 `gnome-software-plugin-snap`），自动接管默认浏览器与商店入口、隐藏 Snap 商店图标并启用 Wayland + XWayland 原生分数缩放，同时保留底层 `snapd` 不破坏系统升级链。
+- **GNOME 50 原生桌面个性化与实时可视化预览**：开箱预配浅/深色主题、护眼夜览、10 组原生强调色（1:1 同步 `Yaru-*`）、6 组 Ubuntu 26.04 内置壁纸（零额外空间）、3 种原生 `ubuntu-dock` 布局（类 Windows / 类 macOS / 经典 Ubuntu）、显式默认浏览器、触控板/时间/CapsLock 手感、原生 IBus 全拼/6 种双拼/Rime、Bash/Zsh/Fish、编程字体与 8 组 Ptyxis 50.1 内置终端配色，配合零凭据实时预览卡与一键 `#r=` 场景风格预设。
 - **安全默认双系统 + 双系统体检医生（Dual-Boot Doctor）**：默认 `interactive-sections: [storage]` 绝不静默清空 Windows；内置 ESP 剩余空间检测（`< 30 MiB` 阻断 / `< 40 MiB` 警告）、Windows 快速启动一键开关、UEFI 引导顺序修复、Intel RST/VMD 与 BitLocker 检查，以及按盘未分配空间扫描。
 
 ### Tier 2 — 任意 Linux ISO 校验直刷与虚拟化导出
@@ -38,7 +39,7 @@ GoForLinux 是一款跨平台 Linux 启动盘制作工作台，提供 Windows、
 
 ## 核心安全与工程保障
 
-- **零明文 `secrets.age` + 首次登录自毁 PAM 解锁**：登录密码原生生成 Ubuntu 26.04 `yescrypt`（`$y$j9T$...`），Wi-Fi 密码与目标代理凭据使用用户开机口令经 `GFLSEC01`（Argon2id 64 MiB + ChaCha20-Poly1305）加密封装（无口令时 fail-closed 拒绝明文回退，U 盘零明文）。首次 GDM 桌面登录时，`gfl-agent pam-unlock` 在 `mlock` 锁定内存中解密、写入 `0600` NetworkManager、`apt_auth.conf(5)` 分离式 APT 代理（`0644` + `0640 root:_apt`）与用户私有代理配置（自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露），随后即刻覆写粉碎 `secrets.age` 并移除 PAM 钩子。
+- **零明文 `secrets.age` + 首次登录自毁 PAM 解锁**：登录密码原生生成 Ubuntu 26.04 `yescrypt`（`$y$j9T$...`），Wi-Fi 密码与目标代理凭据使用用户开机口令经 `GFLSEC01`（Argon2id 64 MiB + ChaCha20-Poly1305）加密封装（无口令时 fail-closed 拒绝明文回退，U 盘零明文）。首次 GDM 桌面登录时，`gfl-agent pam-unlock` 在 `mlock` 锁定内存中解密、写入 `0600` NetworkManager、`apt_auth.conf(5)` 分离式 APT 代理（`0644` + `0600 _apt:root`）与用户私有代理配置（自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露），随后即刻覆写粉碎 `secrets.age` 并移除 PAM 钩子。
 - **端到端密码学供应链**：内置 `Ed25519` Minisign 双公钥轮换环与 `expires_at` 防冻结校验；固定 Ubuntu Archive（覆盖 `-security`/`-updates`/主源） / Microsoft / Google / Flathub OpenPGP 主密钥指纹（强验 RFC 4880/9580 `0x19` 签名子密钥交叉绑定）；`GFL_VAULT` SquashFS 挂载前强验 SHA-256。
 - **诚实软件可用性徽章**：每款应用均标明离线可用级别（`APT` / `签名源` / `Flatpak`）、首启后联网安装（Steam 32 位 `i386`）或官方联网引导（`联网后引导安装`），绝不跳过签名静默降级。
 - **假容量 U 盘探针与占锁诊断**：刷盘前自动探测十进制与 2 的幂 GiB 假容量回绕盘，写后执行 4K 对齐绕页缓存回读校验；Windows 遇到占用拒绝访问时自动通过 Restart Manager 指出占锁进程。

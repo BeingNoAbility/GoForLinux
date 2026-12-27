@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod intent;
 pub mod nm;
 pub mod payload;
+pub mod personalization;
 pub mod plan;
 pub mod recipe;
 pub mod secrets_vault;
@@ -23,6 +24,7 @@ pub use catalog::*;
 pub use intent::*;
 pub use nm::{NM_CONNECTION_PATH, render_wifi_keyfile};
 pub use payload::*;
+pub use personalization::*;
 pub use plan::*;
 pub use recipe::*;
 pub use secrets_vault::{

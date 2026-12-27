@@ -116,6 +116,26 @@
       { "input": "foo?bar", "valid": false },
       { "input": "bad\nline", "valid": false },
       { "input": "本地.internal", "valid": false }
+    ],
+    "git_names": [
+      { "input": "Alex Morgan", "valid": true },
+      { "input": "张三", "valid": true },
+      { "input": "Alex O'Connor", "valid": true },
+      { "input": "", "valid": false },
+      { "input": "   ", "valid": false },
+      { "input": "[core]", "valid": false },
+      { "input": "Alex\n[core]\nsshCommand=id", "valid": false },
+      { "input": "name=value", "valid": false }
+    ],
+    "git_emails": [
+      { "input": "alex@example.com", "valid": true },
+      { "input": "dev+linux@sub.corp.org", "valid": true },
+      { "input": "", "valid": false },
+      { "input": "not-an-email", "valid": false },
+      { "input": "bad email@example.com", "valid": false },
+      { "input": "a@b.com\n[core]", "valid": false },
+      { "input": "a@b.com;evil", "valid": false },
+      { "input": "a@.example.com", "valid": false }
     ]
   },
   "software_resolution_vectors": [
@@ -149,11 +169,27 @@
     "region_profile": "cn",
     "experience": {
       "ime_preset": "pinyin",
+      "shuangpin_schema": "xiaohe",
       "cjk_font_tuning": true,
       "auto_gpu_driver": true,
       "multimedia_codecs": true,
       "gaming_ready": true,
-      "windows_like_desktop": true,
+      "desktop_layout": "windows",
+      "color_scheme": "dark",
+      "accent_color": "blue",
+      "wallpaper_preset": "simple_raccoon",
+      "night_light": true,
+      "default_browser": "auto",
+      "show_battery_percentage": true,
+      "clock_format": "h24",
+      "touchpad_tap_to_click": true,
+      "touchpad_natural_scroll": true,
+      "caps_lock_remap": "ctrl",
+      "text_scale": "standard",
+      "user_shell": "zsh",
+      "terminal_font": "jetbrains_mono",
+      "terminal_palette": "tokyo_night",
+      "dualboot_default_os": "saved",
       "zero_snap_experience": true,
       "dev_toolchain": true,
       "container_runtime": "podman_rootless"
@@ -176,7 +212,7 @@
       "auto_gpu_driver": true,
       "multimedia_codecs": true,
       "gaming_ready": false,
-      "windows_like_desktop": true,
+      "desktop_layout": "macos",
       "zero_snap_experience": true
     },
     "software": {

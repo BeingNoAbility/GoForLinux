@@ -486,6 +486,32 @@ pub fn vendor_apt_keyring(vendor_id: &str) -> Option<&'static TrustedKeyring> {
     }
 }
 
+/// Explicit trust-domain role for compile-time pinned OpenPGP keyrings, preventing cross-role
+/// key substitution (e.g. a third-party app vendor or Flathub key signing OS ISO checksums or
+/// UEFI Secure Boot EFI packages).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringRole {
+    /// Official OS ISO `SHA256SUMS.gpg` signatures.
+    IsoChecksum,
+    /// Official OS archive `InRelease` / `Release.gpg` signatures (paired Secure Boot EFI `.deb`s).
+    OsArchiveApt,
+}
+
+/// Fail-closed role-scoped compile-time keyring registry keyed strictly by 40-hex primary
+/// OpenPGP fingerprint. Catalog metadata may select a pinned trust root within its allowed role,
+/// but can NEVER supply key material or substitute a cross-role key.
+pub fn pinned_keyring_for_role(
+    role: KeyringRole,
+    fingerprint: &str,
+) -> Option<&'static TrustedKeyring> {
+    let norm = fingerprint.trim().to_ascii_uppercase();
+    match (role, norm.as_str()) {
+        (KeyringRole::IsoChecksum, UBUNTU_CDIMAGE_FP) => Some(ubuntu_cdimage_keyring()),
+        (KeyringRole::OsArchiveApt, UBUNTU_ARCHIVE_FP) => Some(ubuntu_archive_keyring()),
+        _ => None,
+    }
+}
+
 /// Returns `true` when `checksum_url` points to an official Ubuntu release/cdimage host
 /// whose `SHA256SUMS` must be accompanied by a valid `SHA256SUMS.gpg` detached signature.
 pub fn is_official_ubuntu_checksum_url(checksum_url: &str) -> bool {
@@ -682,5 +708,21 @@ mod tests {
                 .verify_detached(payload, &det_binary)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn pinned_keyring_for_role_blocks_cross_role_key_substitution() {
+        assert!(pinned_keyring_for_role(KeyringRole::IsoChecksum, UBUNTU_CDIMAGE_FP).is_some());
+        assert!(pinned_keyring_for_role(KeyringRole::OsArchiveApt, UBUNTU_ARCHIVE_FP).is_some());
+
+        // Cross-role OS key swap must fail closed:
+        assert!(pinned_keyring_for_role(KeyringRole::IsoChecksum, UBUNTU_ARCHIVE_FP).is_none());
+        assert!(pinned_keyring_for_role(KeyringRole::OsArchiveApt, UBUNTU_CDIMAGE_FP).is_none());
+
+        // Third-party vendor / Flathub keys must NEVER be accepted for OS ISO or Secure Boot EFI:
+        for disallowed in [GOOGLE_APT_FP, MICROSOFT_APT_FP, FLATHUB_OSTREE_FP] {
+            assert!(pinned_keyring_for_role(KeyringRole::IsoChecksum, disallowed).is_none());
+            assert!(pinned_keyring_for_role(KeyringRole::OsArchiveApt, disallowed).is_none());
+        }
     }
 }

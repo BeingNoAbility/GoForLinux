@@ -1,7 +1,9 @@
 import { Gauge, ShieldAlert, ShieldCheck, Sparkles, Usb } from "lucide-react";
 import { pickI18n } from "../i18n";
+import { SHUANGPIN_OPTIONS } from "../lib/personalization";
 import { useAppStore } from "../store/appStore";
-import type { ContainerRuntime, ImePreset, RegionProfile } from "../types/gfl";
+import type { ContainerRuntime, ImePreset, RegionProfile, ShuangpinSchema } from "../types/gfl";
+import { PersonalizeDesktopPanel } from "./PersonalizeDesktopPanel";
 import { Button } from "./ui/Button";
 import { Disclosure } from "./ui/Disclosure";
 import { Toggle } from "./ui/Toggle";
@@ -139,6 +141,9 @@ export function StepSystem() {
             </section>
           )}
 
+          {/* Personalize Desktop, Persona Presets & Passive Live Preview */}
+          <PersonalizeDesktopPanel />
+
           {/* Out-of-the-Box Experience */}
           <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
             <h2 className="text-sm font-semibold">{t.system.experienceTitle}</h2>
@@ -148,12 +153,6 @@ export function StepSystem() {
                 onChange={(v) => setExperience({ zero_snap_experience: v })}
                 label={t.system.zeroSnap}
                 description={t.system.zeroSnapDesc}
-              />
-              <Toggle
-                checked={experience.windows_like_desktop}
-                onChange={(v) => setExperience({ windows_like_desktop: v })}
-                label={t.system.winDesktop}
-                description={t.system.winDesktopDesc}
               />
               <Toggle
                 checked={experience.auto_gpu_driver}
@@ -226,12 +225,17 @@ export function StepSystem() {
                   id="gfl-input-timezone"
                   type="text"
                   aria-invalid={Boolean(errors["localization.timezone"])}
+                  aria-describedby={
+                    errors["localization.timezone"] ? "gfl-err-timezone" : undefined
+                  }
                   value={localization.timezone}
                   onChange={(e) => setLocalization({ timezone: e.target.value })}
                   className="w-full h-9 px-2.5 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
                 />
                 {errors["localization.timezone"] && (
-                  <p className="text-xs text-danger-fg">{errors["localization.timezone"]}</p>
+                  <p id="gfl-err-timezone" className="text-xs text-danger-fg">
+                    {errors["localization.timezone"]}
+                  </p>
                 )}
               </div>
 
@@ -247,10 +251,33 @@ export function StepSystem() {
                 >
                   <option value="none">{t.system.imes.none}</option>
                   <option value="pinyin">{t.system.imes.pinyin}</option>
+                  <option value="rime">{t.system.imes.rime}</option>
                   <option value="mozc">{t.system.imes.mozc}</option>
                   <option value="hangul">{t.system.imes.hangul}</option>
                 </select>
               </div>
+
+              {experience.ime_preset === "pinyin" && (
+                <div className="space-y-1">
+                  <label htmlFor="gfl-select-shuangpin" className="text-xs font-medium text-fg-secondary block">
+                    {t.system.shuangpinLabel}
+                  </label>
+                  <select
+                    id="gfl-select-shuangpin"
+                    value={experience.shuangpin_schema ?? "full_pinyin"}
+                    onChange={(e) =>
+                      setExperience({ shuangpin_schema: e.target.value as ShuangpinSchema })
+                    }
+                    className="w-full h-9 px-2.5 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
+                  >
+                    {SHUANGPIN_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>
+                        {uiLang === "zh-CN" ? opt.zh : opt.en}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="space-y-1">
                 <label htmlFor="gfl-select-region" className="text-xs font-medium text-fg-secondary block">

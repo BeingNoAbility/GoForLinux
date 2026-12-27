@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use gfl_catalog::bundled_catalog;
 use gfl_schema::{
     GflRecipe, IdentityConfig, LocalizationConfig, RegionProfile, SafetyMode, SoftwareSelection,
-    TargetConfig, UserIntent, is_host_only_proxy_url, is_valid_no_proxy, is_valid_proxy_url,
-    is_valid_ssh_public_key, is_valid_timezone, validate_hostname, validate_username,
+    TargetConfig, UserIntent, is_host_only_proxy_url, is_valid_git_email, is_valid_git_name,
+    is_valid_no_proxy, is_valid_proxy_url, is_valid_ssh_public_key, is_valid_timezone,
+    validate_hostname, validate_username,
 };
 use serde::Deserialize;
 
@@ -31,6 +32,10 @@ struct ValidationVectors {
     proxy_urls: Vec<BoolVector>,
     host_only_proxy_urls: Vec<HostOnlyProxyVector>,
     no_proxy_values: Vec<BoolVector>,
+    #[serde(default)]
+    git_names: Vec<BoolVector>,
+    #[serde(default)]
+    git_emails: Vec<BoolVector>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,6 +168,22 @@ fn cross_stack_golden_equivalence_contract() {
             v.input
         );
     }
+    for v in &vecs.validation_vectors.git_names {
+        assert_eq!(
+            is_valid_git_name(&v.input),
+            v.valid,
+            "git_name mismatch: {}",
+            v.input
+        );
+    }
+    for v in &vecs.validation_vectors.git_emails {
+        assert_eq!(
+            is_valid_git_email(&v.input),
+            v.valid,
+            "git_email mismatch: {}",
+            v.input
+        );
+    }
 
     // 3. Three-tier software resolution parity on Ubuntu 26.04 LTS
     for sw_vec in &vecs.software_resolution_vectors {
@@ -183,6 +204,8 @@ fn cross_stack_golden_equivalence_contract() {
                 auto_login: false,
                 ssh_authorized_keys: Vec::new(),
                 enable_ssh_server: false,
+                git_name: None,
+                git_email: None,
             },
             localization: LocalizationConfig {
                 locale: "en_US.UTF-8".into(),
@@ -263,6 +286,8 @@ fn cross_stack_golden_equivalence_contract() {
             auto_login: false,
             ssh_authorized_keys: Vec::new(),
             enable_ssh_server: false,
+            git_name: None,
+            git_email: None,
         },
         localization: LocalizationConfig {
             locale: "zh_CN.UTF-8".into(),

@@ -32,6 +32,10 @@ export function StepAccount() {
   const setEnableSshServer = useAppStore((s) => s.setEnableSshServer);
   const sshKeysInput = useAppStore((s) => s.sshKeysInput);
   const setSshKeysInput = useAppStore((s) => s.setSshKeysInput);
+  const gitName = useAppStore((s) => s.gitName);
+  const setGitName = useAppStore((s) => s.setGitName);
+  const gitEmail = useAppStore((s) => s.gitEmail);
+  const setGitEmail = useAppStore((s) => s.setGitEmail);
   const getAccountErrors = useAppStore((s) => s.getAccountErrors);
 
   const [touched, setTouched] = useState<Record<string, boolean>>({});
@@ -415,6 +419,55 @@ export function StepAccount() {
                   {errors["identity.ssh_authorized_keys"]}
                 </p>
               )}
+            </div>
+          </div>
+
+          <div className="pt-3 border-t border-border-subtle space-y-2.5">
+            <div>
+              <div className="text-xs font-semibold text-fg-primary">{t.account.gitTitle}</div>
+              <p className="text-[11px] text-fg-secondary">{t.account.gitLocalOnlyHint}</p>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label htmlFor="gfl-input-git-name" className="text-xs font-medium block">
+                  {t.account.gitName}
+                </label>
+                <input
+                  id="gfl-input-git-name"
+                  type="text"
+                  aria-invalid={Boolean(errors["identity.git_name"])}
+                  aria-describedby={errors["identity.git_name"] ? "gfl-err-git-name" : undefined}
+                  placeholder="Alex Chen"
+                  value={gitName}
+                  onChange={(e) => setGitName(e.target.value)}
+                  className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs text-fg-primary"
+                />
+                {errors["identity.git_name"] && (
+                  <p id="gfl-err-git-name" className="text-xs text-danger-fg">
+                    {errors["identity.git_name"]}
+                  </p>
+                )}
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="gfl-input-git-email" className="text-xs font-medium block">
+                  {t.account.gitEmail}
+                </label>
+                <input
+                  id="gfl-input-git-email"
+                  type="email"
+                  aria-invalid={Boolean(errors["identity.git_email"])}
+                  aria-describedby={errors["identity.git_email"] ? "gfl-err-git-email" : undefined}
+                  placeholder="alex@example.com"
+                  value={gitEmail}
+                  onChange={(e) => setGitEmail(e.target.value)}
+                  className="w-full h-9 px-3 rounded-lg bg-surface-1 border border-border-control text-xs font-mono text-fg-primary"
+                />
+                {errors["identity.git_email"] && (
+                  <p id="gfl-err-git-email" className="text-xs text-danger-fg">
+                    {errors["identity.git_email"]}
+                  </p>
+                )}
+              </div>
             </div>
           </div>
         </div>

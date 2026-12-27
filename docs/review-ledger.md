@@ -1,6 +1,23 @@
 # GoForLinux 工程评审与重构演进台账
 
-> **最新里程碑 — Wave 5 常驻架构与审计委员会实证审计全量清零（2026-12-27 · `main`）**：
+> **最新里程碑 — Wave 6 架构接缝清理 + GNOME 50 原生个性化 + 静态实时预览卡（2026-12-27 · `main`）**：
+> 遵循常驻委员会 4–0 一致裁决（`#83`），一次性交付 **Wave 6.0 + Wave 6A + Wave 6B**：
+> - **Wave 6.0（解耦与供应链卫生）**：
+>   - `gfl-usb` 彻底移除对 `gfl-adapter` 的运行时依赖（改为由 `gfl-adapter` 通过 `overlay_files` 产出 `EFI/ubuntu/grub.cfg`），并在 `gfl-usb` 增加大小写无关的 `P1` 保留路径拒收名单（禁止 `overlay_files` 覆盖 `EFI/BOOT/*`、`*.efi` 或 `gfl/flash-manifest.json`）；
+>   - `gfl-engine` / `gfl-download` 真正消费 `catalog.v1.json` `spec.efi_apt`，接入编译期固定指纹钥匙环注册表（`pinned_keyring_by_fingerprint`），当 `gpg_fingerprint` 非空而 `checksum_sig_url` 缺失时 fail-closed 拒绝，并移除 `offline_cache/mod.rs` 中的 `archive.ubuntu.com` 硬编码兜底；
+>   - 收紧 `gfl-schema` `is_valid_pkg_name` 拒绝尾随 `-`、`:` 与多冒号；将 `apps/desktop/web/src/store/appStore.ts`（原 599/600 LOC）模块化拆分为 `hostSlice.ts`、`buildSlice.ts` 与精简 `appStore.ts`。
+> - **Wave 6A（Stage-1 100% 离线桌面个性化 + 只读实时预览卡 `<= 250 LOC`）**：
+>   - 新增 `crates/gfl-schema/src/personalization.rs` 与 `crates/gfl-agent/src/apply/personalize.rs`：经真实 Ubuntu 26.04 LTS / GNOME 50 / `ubuntu-wallpapers-resolute 26.04.2` / `ibus-libpinyin 1.16.5` 实证对齐的浅/深色 + 护眼夜览、10 原生强调色 + `Yaru-*` 同步、6 组内置壁纸（USB 零字节开销）、3 态原生 `ubuntu-dock`（Ubuntu / Windows / macOS，零第三方扩展）、显式默认浏览器、手感细节（电池百分比、12/24h、触控板、CapsLock 映射、文字缩放）、全拼 + 6 方案双拼 + 官方 `ibus-rime` 与 4 套一键可分享场景预设；
+>   - 新增只读、零密文、214 LOC 的 `DesktopPreviewCard.tsx`（`aria-hidden` 装饰画布 + 简洁读屏摘要，零 `dangerouslySetInnerHTML` / 零 CSP 放宽），集成于 Step 1、Web 配方工坊 `#r=` 落地页及 `PreviewModal`。
+> - **Wave 6B（先装后切工作流与本机隔离 Git 署名）**：
+>   - `user_shell`（`bash` / `zsh` 校验 `/usr/bin/zsh` 与 `/etc/shells` 后才 `usermod -s` / `fish` 仅配置 Ptyxis `custom-command` 保留 `/bin/bash` 登录 Shell）、`terminal_font`（`fonts-jetbrains-mono` / `fonts-cascadia-code` 装包后才写 `monospace-font-name`）、8 组 Ptyxis 50.1 精确大小写内置配色；
+>   - Step 3 本机隔离 `git_name` / `git_email`（列入 `FORBIDDEN_RECIPE_KEYS` 永不导出至 `#r=`，校验阻断 INI 注入，仅写用户 `$HOME/.gitconfig` 绝不写 `/etc/skel`）；
+>   - 类型化 `dualboot_default_os`（`ubuntu` / `windows` 经真实 `osprober-efi-*` 条目查找后 `grub-set-default` / `saved`）。
+- **委员会复审裁决（Wave 6.1）**：三常驻委员会（`@comm-systems` `#94` / `@comm-product` `#95` / `@comm-security` `#96`）首轮发现并 3–0 收敛 11 项整改（`5 P1 + 4 P2 + 2 P3`：`setup_git_identity` 改为 `O_NOFOLLOW | O_NONBLOCK` 64 KiB 有界读 + `fchmod`/`fchown` 先于原子重命名消除 TOCTOU；离线字体安装补全 dconf 刷新；`ImePreset::Rime` 切至对齐 `rime-prelude` `default.yaml` 的 `rime-data-luna-pinyin`；解耦 `default_browser` `mimeapps.list` 与 `zero_snap_experience`；修复 `#r=` 配方导入状态污染；OpenPGP 固定指纹注册表按 `KeyringRole` 域隔离 + `checksum_url` 强验 HTTPS；`find_windows_grub_entry_id` 严限 Windows 并拒绝前导 `-` 参数注入；修复前端浏览器取消勾选/切预设状态同步、4 处文档 `0600 _apt:root` 对齐、`flash-manifest.json/*` 子路径拦截与无障碍细节）。经全量双端实测与真 Linux 34/34 `gfl-agent` 单测验证后，**4–0 一致 `[SIGN-OFF: CLEAN]`（0 P0 / 0 P1 / 0 P2 / 0 P3）**。
+>
+> ---
+>
+> **前序里程碑 — Wave 5 常驻架构与审计委员会实证审计全量清零（2026-12-27 · `main`）**：
 > 由三常驻架构委员会主席（Security & Supply-Chain / Systems, Storage & Linux / Product, UX & Release）结合联网上游文档与真实 Win11 + Hyper-V Ubuntu 26.04 LTS / `ubuntu:26.04` 容器实证交叉质证后，**Wave 5** 一次性清零全部 **4 项 P0 阻断缺陷、20 项 P1 高优缺陷、14 项 P2 加固项、3 项 P3 清理项及 1 项架构权衡落盘**：
 > - **Batch 5A（权限边界、IPC 异步化、OpenPGP/EFI 供应链与 yescrypt）**：
 >   - `U-P0-1`：Polkit 策略由 `auth_admin_keep` 改为逐次确认 `auth_admin`；移除 `probe-preflight --write-report` 任意写路径；Unix 提权强制 `--pipe` + `--token-file`、校验 `0700` 同目录/`0600 O_NOFOLLOW` 令牌与 `SO_PEERCRED`/`getpeereid` UID 匹配；

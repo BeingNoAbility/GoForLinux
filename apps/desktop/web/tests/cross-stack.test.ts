@@ -11,6 +11,8 @@ import { resolveSoftwareForDistro } from "../src/lib/softwareModel";
 import {
   RESERVED_USERNAMES,
   isHostOnlyProxyUrl,
+  isValidGitEmail,
+  isValidGitName,
   isValidHostname,
   isValidNoProxy,
   isValidProxyUrl,
@@ -39,6 +41,8 @@ interface CrossStackVectors {
     proxy_urls: { input: string; valid: boolean }[];
     host_only_proxy_urls: { input: string; host_only: boolean }[];
     no_proxy_values: { input: string; valid: boolean }[];
+    git_names?: { input: string; valid: boolean }[];
+    git_emails?: { input: string; valid: boolean }[];
   };
   software_resolution_vectors: {
     distro_id: string;
@@ -99,6 +103,12 @@ describe("Cross-Stack Parity with Rust (tests/fixtures/cross-stack-vectors.json)
     }
     for (const v of vectors.validation_vectors.no_proxy_values) {
       expect(isValidNoProxy(v.input), `no_proxy=${v.input}`).toBe(v.valid);
+    }
+    for (const v of vectors.validation_vectors.git_names ?? []) {
+      expect(isValidGitName(v.input), `git_name=${v.input}`).toBe(v.valid);
+    }
+    for (const v of vectors.validation_vectors.git_emails ?? []) {
+      expect(isValidGitEmail(v.input), `git_email=${v.input}`).toBe(v.valid);
     }
   });
 

@@ -15,7 +15,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use gfl_schema::{ImePreset, RemoteCatalog, UserIntent};
+use gfl_schema::{ImePreset, RemoteCatalog, TerminalFont, UserIntent, UserShell};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -260,7 +260,9 @@ pub fn intent_has_offline_bundle_targets(
         || !resolved.vendor_apt_repos.is_empty()
         || !resolved.apt_packages.is_empty()
         || intent.experience.zero_snap_experience
-        || intent.experience.ime_preset != ImePreset::None)
+        || intent.experience.ime_preset != ImePreset::None
+        || intent.experience.user_shell != UserShell::Bash
+        || intent.experience.terminal_font != TerminalFont::System)
 }
 
 fn sha256_file_hex_sync(path: &Path) -> Result<String, DownloadError> {
@@ -300,9 +302,21 @@ fn build_tier0_ubuntu_apt_requests(
     }
     match intent.experience.ime_preset {
         ImePreset::Pinyin => push_unique("ibus-libpinyin"),
+        ImePreset::Rime => {
+            push_unique("ibus-rime");
+            push_unique("rime-data-luna-pinyin");
+        }
         ImePreset::Mozc => push_unique("ibus-mozc"),
         ImePreset::Hangul => push_unique("ibus-hangul"),
         ImePreset::None => {}
+    }
+    match intent.experience.user_shell {
+        UserShell::Bash => {}
+        UserShell::Zsh => push_unique("zsh"),
+        UserShell::Fish => push_unique("fish"),
+    }
+    if let Some(font_pkg) = intent.experience.terminal_font.apt_package() {
+        push_unique(font_pkg);
     }
     for p in &resolved.apt_packages {
         push_unique(p);
@@ -311,13 +325,11 @@ fn build_tier0_ubuntu_apt_requests(
 }
 
 fn ubuntu_pkg_mirrors_for_intent(intent: &UserIntent, catalog: &RemoteCatalog) -> Vec<String> {
-    let distro = match catalog.distro(&intent.target.distro_id) {
-        Ok(d) => d,
-        Err(_) => return vec!["https://archive.ubuntu.com/ubuntu".to_string()],
+    let Ok(distro) = catalog.distro(&intent.target.distro_id) else {
+        return Vec::new();
     };
-    let pkg_pool = match catalog.pool(distro, &distro.pools.pkg) {
-        Ok(p) => p,
-        Err(_) => return vec!["https://archive.ubuntu.com/ubuntu".to_string()],
+    let Ok(pkg_pool) = catalog.pool(distro, &distro.pools.pkg) else {
+        return Vec::new();
     };
     let mut urls = if !intent.mirrors.use_mirrors {
         pkg_pool
@@ -338,8 +350,10 @@ fn ubuntu_pkg_mirrors_for_intent(intent: &UserIntent, catalog: &RemoteCatalog) -
     {
         urls.push(off.base_url.clone());
     }
-    if urls.is_empty() {
-        urls.push("https://archive.ubuntu.com/ubuntu".to_string());
+    if urls.is_empty()
+        && let Some(first) = pkg_pool.mirrors.first()
+    {
+        urls.push(first.base_url.clone());
     }
     urls
 }
@@ -850,6 +864,8 @@ version = 1.4
                 auto_login: false,
                 ssh_authorized_keys: Vec::new(),
                 enable_ssh_server: false,
+                git_name: None,
+                git_email: None,
             },
             localization: gfl_schema::LocalizationConfig {
                 locale: "en_US.UTF-8".into(),
@@ -1040,6 +1056,8 @@ version = 1.4
                 auto_login: false,
                 ssh_authorized_keys: Vec::new(),
                 enable_ssh_server: false,
+                git_name: None,
+                git_email: None,
             },
             localization: gfl_schema::LocalizationConfig {
                 locale: "en_US.UTF-8".into(),
@@ -1330,6 +1348,8 @@ version = 1.4
                 auto_login: false,
                 ssh_authorized_keys: Vec::new(),
                 enable_ssh_server: false,
+                git_name: None,
+                git_email: None,
             },
             localization: gfl_schema::LocalizationConfig {
                 locale: "en_US.UTF-8".into(),

@@ -368,6 +368,11 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             entries,
         };
 
+        let rendered_grub = crate::grub::render_gpt3_grub_cfg(&boot_menu);
+        for grub_path in &boot_menu.grub_cfg_paths {
+            overlay.push(OverlayFile::text(grub_path.clone(), rendered_grub.clone()));
+        }
+
         let mut vm_seed_files = vec![
             OverlayFile::text("user-data", user_data),
             OverlayFile::text("meta-data", meta_data(&ctx, "-vm")),

@@ -4,6 +4,7 @@ import type { Dictionary } from "../i18n/en";
 import type { DesktopDownloadOs } from "../lib/hostPlatform";
 import type { ResolvedTheme, ThemePreference } from "../lib/theme";
 import { RESERVED_USERNAMES, parseSshAuthorizedKeysInput } from "../lib/validation";
+import { DEFAULT_PERSONALIZATION_EXPERIENCE } from "../lib/personalization";
 import type {
   AppUpdateInfo,
   BuildResult,
@@ -18,6 +19,7 @@ import type {
   OfflineCacheStatus,
   OutputConfig,
   OutputMode,
+  PersonaPresetId,
   PhysicalDisk,
   PipelineEvent,
   ProxyConfig,
@@ -99,11 +101,12 @@ export function mergeRecipeIntoState(
   }
   const keepCjk = isCjkLocale(s.localization.locale);
   const experience: ExperienceConfig = {
-    ...s.experience,
+    ...DEFAULT_PERSONALIZATION_EXPERIENCE,
     ...recipe.experience,
-    ...(keepCjk
+    ...(keepCjk && recipe.experience.ime_preset === "none"
       ? {
           ime_preset: s.experience.ime_preset,
+          shuangpin_schema: s.experience.shuangpin_schema,
           cjk_font_tuning: s.experience.cjk_font_tuning,
         }
       : {}),
@@ -147,6 +150,8 @@ export function assembleIntentFromState(
       auto_login: s.autoLogin,
       ssh_authorized_keys: parseSshAuthorizedKeysInput(s.sshKeysInput),
       enable_ssh_server: s.enableSshServer,
+      ...(s.gitName.trim() ? { git_name: s.gitName.trim() } : {}),
+      ...(s.gitEmail.trim() ? { git_email: s.gitEmail.trim() } : {}),
     },
     localization: s.localization,
     network: { wifi: s.wifi, proxy: s.proxy },
@@ -227,6 +232,8 @@ export interface AppState {
   autoLogin: boolean;
   enableSshServer: boolean;
   sshKeysInput: string;
+  gitName: string;
+  gitEmail: string;
   localization: LocalizationConfig;
   wifi: WifiConfig | null;
   proxy: ProxyConfig;
@@ -287,11 +294,14 @@ export interface AppState {
   setAutoLogin: (v: boolean) => void;
   setEnableSshServer: (v: boolean) => void;
   setSshKeysInput: (v: string) => void;
+  setGitName: (v: string) => void;
+  setGitEmail: (v: string) => void;
   setLocalization: (patch: Partial<LocalizationConfig>) => void;
   setWifi: (w: WifiConfig | null) => void;
   setProxy: (patch: Partial<ProxyConfig>) => void;
   setUseMirrors: (v: boolean) => void;
   setExperience: (patch: Partial<ExperienceConfig>) => void;
+  applyPersonaPreset: (presetId: PersonaPresetId) => void;
   togglePreset: (presetId: string) => void;
   toggleCuratedApp: (appId: string) => void;
   toggleFlatpakApp: (appId: string) => void;

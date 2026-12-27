@@ -3,6 +3,12 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::personalization::{
+    AccentColor, CapsLockRemap, ClockFormat, ColorScheme, DefaultBrowser, DesktopLayout,
+    DualBootDefaultOs, ShuangpinSchema, TerminalFont, TerminalPalette, TextScale, UserShell,
+    WallpaperPreset,
+};
+
 /// Complete local configuration envelope. Shareable recipes use [`crate::GflRecipe`],
 /// which structurally excludes identity, Wi-Fi, proxy, output target, and safety mode.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -107,6 +113,12 @@ pub struct IdentityConfig {
     /// Optional local-only toggle to install & enable `openssh-server` (`sshd`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub enable_ssh_server: bool,
+    /// Optional local-only Git `user.name` (NEVER exported into shareable `GflRecipe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_name: Option<String>,
+    /// Optional local-only Git `user.email` (NEVER exported into shareable `GflRecipe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_email: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -262,6 +274,9 @@ impl Default for MirrorSelection {
 pub struct ExperienceConfig {
     #[serde(default)]
     pub ime_preset: ImePreset,
+    /// Native `ibus-libpinyin` Shuangpin schema (applied when `ime_preset == Pinyin`).
+    #[serde(default)]
+    pub shuangpin_schema: ShuangpinSchema,
     #[serde(default)]
     pub cjk_font_tuning: bool,
     /// Detect GPUs on the target machine and install Canonical pre-signed NVIDIA drivers if needed.
@@ -269,12 +284,57 @@ pub struct ExperienceConfig {
     pub auto_gpu_driver: bool,
     #[serde(default = "default_true")]
     pub multimedia_codecs: bool,
-    /// Steam-ready: 32-bit libs, Vulkan, GameMode, MangoHud, VRR & controller udev rules.
+    /// Steam-ready: 32-bit libs, Vulkan, GameMode, MangoHud & controller udev rules.
     #[serde(default)]
     pub gaming_ready: bool,
-    /// Bottom taskbar / minimize-on-click defaults via native `ubuntu-dock` dconf keys.
+    /// Native Ubuntu 26.04 `ubuntu-dock` + GNOME 50 window-button layout paradigm.
     #[serde(default)]
-    pub windows_like_desktop: bool,
+    pub desktop_layout: DesktopLayout,
+    /// GNOME 50 light/dark color scheme (synced with stock `Yaru-*` GTK3/icon themes).
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
+    /// Native GNOME 50 accent color (all 10 enum values, synced with stock `Yaru-*` themes).
+    #[serde(default)]
+    pub accent_color: AccentColor,
+    /// Curated built-in Ubuntu 26.04 light/dark paired wallpaper (`/usr/share/backgrounds/`).
+    #[serde(default)]
+    pub wallpaper_preset: WallpaperPreset,
+    /// Automatic sunset-to-sunrise warm color tint (`night-light-enabled`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub night_light: bool,
+    /// Explicit default browser wired to Dock + `/etc/xdg/mimeapps.list`.
+    #[serde(default)]
+    pub default_browser: DefaultBrowser,
+    /// Show battery percentage in the GNOME top bar.
+    #[serde(default = "default_true")]
+    pub show_battery_percentage: bool,
+    /// Top-bar clock format (`24h` or `12h`).
+    #[serde(default)]
+    pub clock_format: ClockFormat,
+    /// Touchpad tap-to-click toggle.
+    #[serde(default = "default_true")]
+    pub touchpad_tap_to_click: bool,
+    /// Touchpad natural scroll direction toggle.
+    #[serde(default = "default_true")]
+    pub touchpad_natural_scroll: bool,
+    /// Optional CapsLock remap (`none`, `ctrl`, `escape`) via GNOME `xkb-options`.
+    #[serde(default)]
+    pub caps_lock_remap: CapsLockRemap,
+    /// Honest monitor-independent text scaling (`standard` 1.0x or `large` 1.25x).
+    #[serde(default)]
+    pub text_scale: TextScale,
+    /// Interactive shell preference (`bash`, `zsh`, or Ptyxis-hosted `fish`).
+    #[serde(default)]
+    pub user_shell: UserShell,
+    /// Monospace font for GNOME & Ptyxis terminal (`system`, `jetbrains_mono`, `cascadia_code`).
+    #[serde(default)]
+    pub terminal_font: TerminalFont,
+    /// Built-in Ptyxis 50.1 terminal color palette.
+    #[serde(default)]
+    pub terminal_palette: TerminalPalette,
+    /// Dual-boot GRUB default OS preference (`ubuntu`, `windows`, or `saved`).
+    #[serde(default)]
+    pub dualboot_default_os: DualBootDefaultOs,
     /// Developer CLI & compiler toolchain (`git`, C/C++, `cmake`, `python3-venv`, `ripgrep`, `tmux`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub dev_toolchain: bool,
@@ -291,11 +351,27 @@ impl Default for ExperienceConfig {
     fn default() -> Self {
         Self {
             ime_preset: ImePreset::None,
+            shuangpin_schema: ShuangpinSchema::FullPinyin,
             cjk_font_tuning: false,
             auto_gpu_driver: true,
             multimedia_codecs: true,
             gaming_ready: false,
-            windows_like_desktop: false,
+            desktop_layout: DesktopLayout::Ubuntu,
+            color_scheme: ColorScheme::Light,
+            accent_color: AccentColor::Orange,
+            wallpaper_preset: WallpaperPreset::ResoluteRaccoon,
+            night_light: false,
+            default_browser: DefaultBrowser::Auto,
+            show_battery_percentage: true,
+            clock_format: ClockFormat::H24,
+            touchpad_tap_to_click: true,
+            touchpad_natural_scroll: true,
+            caps_lock_remap: CapsLockRemap::None,
+            text_scale: TextScale::Standard,
+            user_shell: UserShell::Bash,
+            terminal_font: TerminalFont::System,
+            terminal_palette: TerminalPalette::Ubuntu,
+            dualboot_default_os: DualBootDefaultOs::Ubuntu,
             dev_toolchain: false,
             container_runtime: ContainerRuntime::None,
             zero_snap_experience: true,
@@ -320,6 +396,7 @@ pub enum ImePreset {
     #[default]
     None,
     Pinyin,
+    Rime,
     Mozc,
     Hangul,
 }
@@ -329,6 +406,7 @@ impl ImePreset {
         match self {
             ImePreset::None => "none",
             ImePreset::Pinyin => "pinyin",
+            ImePreset::Rime => "rime",
             ImePreset::Mozc => "mozc",
             ImePreset::Hangul => "hangul",
         }

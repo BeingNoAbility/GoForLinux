@@ -156,19 +156,25 @@ pub fn cmd_generate(
         }
         std::fs::write(&dest, &f.contents)?;
     }
-    let grub = render_gpt3_grub_cfg(&payload.boot_menu);
     let first_grub_path = payload
         .boot_menu
         .grub_cfg_paths
         .first()
         .ok_or_else(|| CliError::Msg("adapter produced no GRUB config path".into()))?;
-    let grub_path = safe_join_rel(&out, first_grub_path)?;
-    if let Some(p) = grub_path.parent() {
-        std::fs::create_dir_all(p)?;
+    let has_staged_grub = payload
+        .overlay_files
+        .iter()
+        .any(|f| f.path.eq_ignore_ascii_case(first_grub_path));
+    if !has_staged_grub {
+        let grub = render_gpt3_grub_cfg(&payload.boot_menu);
+        let grub_path = safe_join_rel(&out, first_grub_path)?;
+        if let Some(p) = grub_path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(&grub_path, grub)?;
     }
-    std::fs::write(&grub_path, grub)?;
     println!(
-        "Generated {} overlay files + {} for {} -> {}",
+        "Generated {} overlay files ({}) for {} -> {}",
         payload.overlay_files.len(),
         first_grub_path,
         payload.distro_id,

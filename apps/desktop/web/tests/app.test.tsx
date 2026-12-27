@@ -52,13 +52,120 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
         auto_gpu_driver: true,
         multimedia_codecs: true,
         gaming_ready: false,
-        windows_like_desktop: true,
+        desktop_layout: "windows",
         zero_snap_experience: true,
         nested_leak: { psk: "Hunter2!" },
       },
       software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
     };
     expect(() => validateRecipe(poisoned, BUNDLED_CATALOG)).toThrow(/disallowed field `psk`/i);
+
+    const poisonedGit = {
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: {
+        ime_preset: "none",
+        cjk_font_tuning: false,
+        auto_gpu_driver: true,
+        multimedia_codecs: true,
+        gaming_ready: false,
+        desktop_layout: "windows",
+        zero_snap_experience: true,
+      },
+      git_email: "leak@example.com",
+      software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
+    };
+    expect(() => validateRecipe(poisonedGit, BUNDLED_CATALOG)).toThrow(
+      /disallowed field `git_email`/i,
+    );
+  });
+
+  it("applies persona presets and projects secret-free DesktopPreviewModel", () => {
+    useAppStore.setState({
+      plainPassword: "SuperSecretPassword123!",
+      wifi: {
+        ssid: "HomeWiFi-6E",
+        psk: "UltraSecretWifiPsk!",
+        security: "wpa3_sae",
+        hidden: false,
+        inherited_from_windows: false,
+      },
+      gitName: "Alex Local",
+      gitEmail: "alex@local.dev",
+    });
+    useAppStore.getState().applyPersonaPreset("dark_dev");
+    const st = useAppStore.getState();
+    expect(st.experience.color_scheme).toBe("dark");
+    expect(st.experience.accent_color).toBe("blue");
+    expect(st.experience.user_shell).toBe("zsh");
+    expect(st.experience.terminal_font).toBe("jetbrains_mono");
+    expect(st.experience.terminal_palette).toBe("tokyo_night");
+    expect(st.experience.caps_lock_remap).toBe("ctrl");
+    expect(st.software.curated_ids).toContain("vscode");
+
+    // Ensure assembleIntent attaches local Git identity while buildPreviewIntent omits secrets
+    const intent = st.buildPreviewIntent();
+    expect(intent.identity.git_name).toBe("Alex Local");
+    expect(intent.identity.git_email).toBe("alex@local.dev");
+
+    // W6-PROD-P2-1: explicit default_browser resets cleanly on browser uncheck, clearAll & persona switch
+    useAppStore.getState().setExperience({ default_browser: "chrome" });
+    expect(useAppStore.getState().software.curated_ids).toContain("chrome");
+    useAppStore.getState().toggleCuratedApp("chrome");
+    expect(useAppStore.getState().experience.default_browser).toBe("auto");
+
+    useAppStore.getState().setExperience({ default_browser: "edge" });
+    useAppStore.getState().clearSelectedApps();
+    expect(useAppStore.getState().experience.default_browser).toBe("auto");
+
+    useAppStore.getState().setExperience({ default_browser: "chrome" });
+    useAppStore.getState().applyPersonaPreset("macos_minimal");
+    expect(useAppStore.getState().experience.default_browser).toBe("auto");
+
+    // W6-PROD-P1-1: importing a default/light #r= recipe over Dark Developer resets all defaults cleanly
+    useAppStore.getState().applyPersonaPreset("dark_dev");
+    expect(useAppStore.getState().experience.color_scheme).toBe("dark");
+    expect(useAppStore.getState().experience.user_shell).toBe("zsh");
+    expect(useAppStore.getState().experience.dev_toolchain).toBe(true);
+    useAppStore.setState({
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "UTC",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
+    });
+    const lightRecipe = validateRecipe(
+      {
+        schema_version: 1,
+        distro_id: "ubuntu-26.04-lts-desktop",
+        include_live_entry: true,
+        region_profile: "global",
+        experience: {
+          ime_preset: "none",
+          cjk_font_tuning: false,
+          auto_gpu_driver: true,
+          multimedia_codecs: true,
+          gaming_ready: false,
+          desktop_layout: "ubuntu",
+          zero_snap_experience: true,
+        },
+        software: { preset_ids: [], curated_ids: ["firefox"], flatpak_ids: [] },
+      },
+      BUNDLED_CATALOG,
+    );
+    useAppStore.getState().applyRecipe(lightRecipe);
+    const afterLight = useAppStore.getState().experience;
+    expect(afterLight.color_scheme).toBe("light");
+    expect(afterLight.accent_color).toBe("orange");
+    expect(afterLight.user_shell).toBe("bash");
+    expect(afterLight.terminal_palette).toBe("ubuntu");
+    expect(afterLight.caps_lock_remap).toBe("none");
+    expect(afterLight.dev_toolchain).toBeFalsy();
+    expect(afterLight.container_runtime ?? "none").toBe("none");
   });
 
   it("preserves CJK IME, clamps safetyMode to interactive_storage, and resets stale mirrors on applyRecipe", () => {
@@ -77,7 +184,7 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
         auto_gpu_driver: true,
         multimedia_codecs: true,
         gaming_ready: false,
-        windows_like_desktop: true,
+        desktop_layout: "windows",
         zero_snap_experience: true,
         dev_toolchain: false,
         container_runtime: "none",
@@ -95,7 +202,9 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
         auto_gpu_driver: true,
         multimedia_codecs: true,
         gaming_ready: true,
-        windows_like_desktop: true,
+        desktop_layout: "macos",
+        color_scheme: "dark",
+        accent_color: "teal",
         zero_snap_experience: true,
       },
       software: { preset_ids: [], curated_ids: ["firefox"], flatpak_ids: [] },
@@ -105,6 +214,9 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     expect(st.experience.ime_preset).toBe("pinyin");
     expect(st.experience.cjk_font_tuning).toBe(true);
     expect(st.experience.gaming_ready).toBe(true);
+    expect(st.experience.desktop_layout).toBe("macos");
+    expect(st.experience.color_scheme).toBe("dark");
+    expect(st.experience.accent_color).toBe("teal");
     expect(st.mirrors.iso).toEqual([]);
   });
 

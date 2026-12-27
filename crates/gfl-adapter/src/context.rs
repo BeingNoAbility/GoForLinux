@@ -230,13 +230,27 @@ impl ProvisionContext {
         let vendor_apt_repos = self.software.vendor_apt_repos.clone();
         let online_guided = self.software.online_guided.clone();
 
-        let default_browser_desktop = if vendor_apt_repos.iter().any(|r| r.id == "chrome") {
-            "google-chrome.desktop".to_string()
-        } else if vendor_apt_repos.iter().any(|r| r.id == "edge") {
-            "microsoft-edge.desktop".to_string()
-        } else {
-            "org.mozilla.firefox.desktop".to_string()
-        };
+        let default_browser_desktop = x
+            .default_browser
+            .desktop_file()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if vendor_apt_repos.iter().any(|r| r.id == "chrome") {
+                    "google-chrome.desktop".to_string()
+                } else if vendor_apt_repos.iter().any(|r| r.id == "edge") {
+                    "microsoft-edge.desktop".to_string()
+                } else if x.zero_snap_experience
+                    || self
+                        .software
+                        .flatpak_ids
+                        .iter()
+                        .any(|id| id == "org.mozilla.firefox")
+                {
+                    "org.mozilla.firefox.desktop".to_string()
+                } else {
+                    String::new()
+                }
+            });
 
         TargetPlanMeta {
             schema_version: 2,
@@ -254,11 +268,40 @@ impl ProvisionContext {
             keyboard_layout: i.localization.keyboard_layout.clone(),
             keyboard_variant: i.localization.keyboard_variant.clone(),
             ime_preset: x.ime_preset,
+            shuangpin_schema: x.shuangpin_schema,
             cjk_font_tuning: x.cjk_font_tuning,
             multimedia_codecs: x.multimedia_codecs,
             auto_gpu_driver: x.auto_gpu_driver,
             gaming_ready: self.gaming(),
-            windows_like_desktop: x.windows_like_desktop,
+            desktop_layout: x.desktop_layout,
+            color_scheme: x.color_scheme,
+            accent_color: x.accent_color,
+            wallpaper_preset: x.wallpaper_preset,
+            night_light: x.night_light,
+            show_battery_percentage: x.show_battery_percentage,
+            clock_format: x.clock_format,
+            touchpad_tap_to_click: x.touchpad_tap_to_click,
+            touchpad_natural_scroll: x.touchpad_natural_scroll,
+            caps_lock_remap: x.caps_lock_remap,
+            text_scale: x.text_scale,
+            user_shell: x.user_shell,
+            terminal_font: x.terminal_font,
+            terminal_palette: x.terminal_palette,
+            dualboot_default_os: x.dualboot_default_os,
+            git_name: i
+                .identity
+                .git_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            git_email: i
+                .identity
+                .git_email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
             zero_snap_experience: x.zero_snap_experience,
             default_browser_desktop,
             dev_toolchain: x.dev_toolchain,

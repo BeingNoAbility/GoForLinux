@@ -40,7 +40,7 @@
     "auto_gpu_driver": true,
     "multimedia_codecs": true,
     "gaming_ready": false,
-    "windows_like_desktop": true
+    "desktop_layout": "windows"
   },
   "software": {
     "preset_ids": ["cn_daily"],

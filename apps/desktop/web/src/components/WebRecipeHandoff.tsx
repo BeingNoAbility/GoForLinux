@@ -4,12 +4,15 @@ import {
   DESKTOP_DOWNLOAD_OS_ORDER,
   getReleaseDownloadProfile,
 } from "../lib/hostPlatform";
+import { buildDesktopPreviewModel } from "../lib/personalization";
 import { encodeRecipeDeepLink, encodeRecipeShareHash } from "../lib/recipe";
 import { useAppStore } from "../store/appStore";
+import { DesktopPreviewCard } from "./DesktopPreviewCard";
 import { Button } from "./ui/Button";
 
 export function WebRecipeHandoff() {
   const t = useAppStore((s) => s.t);
+  const uiLang = useAppStore((s) => s.uiLang);
   const distroId = useAppStore((s) => s.distroId);
   const includeLiveEntry = useAppStore((s) => s.includeLiveEntry);
   const localization = useAppStore((s) => s.localization);
@@ -35,6 +38,13 @@ export function WebRecipeHandoff() {
       : `https://beingnoability.github.io/GoForLinux/${shareHash}`;
   const deepLink = encodeRecipeDeepLink(recipe);
   const dlProfile = getReleaseDownloadProfile(webDownloadOs);
+  const previewModel = buildDesktopPreviewModel({
+    experience,
+    curatedIds: software.curated_ids,
+    username: "alex",
+    hostname: "ubuntu",
+    wifi: null,
+  });
 
   return (
     <div className="space-y-5">
@@ -42,6 +52,8 @@ export function WebRecipeHandoff() {
         <h1 className="text-xl font-semibold tracking-tight">{t.flash.webTitle}</h1>
         <p className="text-sm text-fg-secondary mt-1">{t.flash.webMobileTip}</p>
       </div>
+
+      <DesktopPreviewCard model={previewModel} compact uiLang={uiLang} />
 
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
         <div className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary">

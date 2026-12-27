@@ -18,7 +18,8 @@ pub use apt_solver::{
 };
 pub use deb_extract::{
     PairedEfiBinaries, decompress_apt_index, extract_deb_files, fetch_paired_ubuntu_efi_binaries,
-    fetch_verified_apt_release, find_deb_in_packages_index, parse_inrelease_sha256,
+    fetch_paired_ubuntu_efi_binaries_with_spec, fetch_verified_apt_release,
+    find_deb_in_packages_index, parse_inrelease_sha256,
 };
 pub use gvariant::is_safe_ostree_ref;
 pub use offline_cache::{
@@ -30,9 +31,10 @@ pub use offline_cache::{
     verify_flatpak_ostree_refs_live,
 };
 pub use openpgp::{
-    FLATHUB_OSTREE_FP, GOOGLE_APT_FP, MICROSOFT_APT_FP, TrustedKeyring, UBUNTU_ARCHIVE_FP,
-    UBUNTU_CDIMAGE_FP, flathub_ostree_keyring, google_apt_keyring, microsoft_apt_keyring,
-    ubuntu_archive_keyring, ubuntu_cdimage_keyring, vendor_apt_keyring,
+    FLATHUB_OSTREE_FP, GOOGLE_APT_FP, KeyringRole, MICROSOFT_APT_FP, TrustedKeyring,
+    UBUNTU_ARCHIVE_FP, UBUNTU_CDIMAGE_FP, flathub_ostree_keyring, google_apt_keyring,
+    microsoft_apt_keyring, pinned_keyring_for_role, ubuntu_archive_keyring, ubuntu_cdimage_keyring,
+    vendor_apt_keyring,
 };
 pub use squashfs::pack_directory_to_squashfs;
 
@@ -162,6 +164,20 @@ async fn fetch_checksum_document_bytes(
         .map_err(|e| DownloadError::Checksum(e.to_string()))
 }
 
+fn is_allowed_trusted_url_scheme(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        url.starts_with("http://127.0.0.1:") || url.starts_with("http://localhost:")
+    }
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        false
+    }
+}
+
 /// Resolve the trusted SHA-256: pinned in the signed catalog, else fetched directly from the
 /// official HTTPS `checksum_url`. For official Ubuntu `SHA256SUMS` URLs, also fetches and
 /// cryptographically verifies `SHA256SUMS.gpg` against the pinned Ubuntu CD Image OpenPGP key.
@@ -180,20 +196,40 @@ pub async fn resolve_expected_sha256(
     if iso.checksum_url.is_empty() {
         return Err(DownloadError::Checksum("empty checksum_url".into()));
     }
+    if !is_allowed_trusted_url_scheme(&iso.checksum_url) {
+        return Err(DownloadError::Checksum(format!(
+            "refusing non-HTTPS checksum_url `{}`",
+            iso.checksum_url
+        )));
+    }
     let raw = fetch_checksum_document_bytes(client, &iso.checksum_url).await?;
     let sig_url_opt = iso.checksum_sig_url.clone().or_else(|| {
         openpgp::is_official_ubuntu_checksum_url(&iso.checksum_url)
             .then(|| format!("{}.gpg", iso.checksum_url))
     });
+    if iso.gpg_fingerprint.is_some() && sig_url_opt.is_none() {
+        return Err(DownloadError::Checksum(
+            "catalog ISO specifies gpg_fingerprint without checksum_sig_url (refusing unsigned downgrade)"
+                .into(),
+        ));
+    }
     if let Some(sig_url) = sig_url_opt {
-        if let Some(fpr) = iso.gpg_fingerprint.as_deref()
-            && !fpr.eq_ignore_ascii_case(openpgp::UBUNTU_CDIMAGE_FP)
-        {
+        if !is_allowed_trusted_url_scheme(&sig_url) {
             return Err(DownloadError::Checksum(format!(
-                "catalog ISO gpg_fingerprint `{fpr}` does not match pinned Ubuntu CD Image key `{}`",
-                openpgp::UBUNTU_CDIMAGE_FP
+                "refusing non-HTTPS OpenPGP signature URL `{sig_url}`"
             )));
         }
+        let keyring = if let Some(fpr) = iso.gpg_fingerprint.as_deref() {
+            openpgp::pinned_keyring_for_role(openpgp::KeyringRole::IsoChecksum, fpr).ok_or_else(
+                || {
+                    DownloadError::Checksum(format!(
+                        "catalog ISO gpg_fingerprint `{fpr}` is not permitted for IsoChecksum role"
+                    ))
+                },
+            )?
+        } else {
+            openpgp::ubuntu_cdimage_keyring()
+        };
         let sig_resp = client
             .get(&sig_url)
             .timeout(Duration::from_secs(20))
@@ -208,7 +244,7 @@ pub async fn resolve_expected_sha256(
         let sig_bytes = read_bounded_bytes(sig_resp, 256 * 1024, false, None, None)
             .await
             .map_err(|e| DownloadError::Checksum(e.to_string()))?;
-        openpgp::ubuntu_cdimage_keyring().verify_detached(&raw, &sig_bytes)?;
+        keyring.verify_detached(&raw, &sig_bytes)?;
     }
     let text = String::from_utf8_lossy(&raw);
     parse_checksum_file(&text, &iso.filename).ok_or_else(|| {
@@ -850,5 +886,23 @@ mod tests {
         let res = sha256_file_cancellable(&tmp, Some(&flag));
         let _ = std::fs::remove_file(&tmp);
         assert!(matches!(res, Err(DownloadError::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn resolve_expected_sha256_rejects_non_https_checksum_url_and_missing_sig() {
+        let client = reqwest::Client::new();
+        let bad_http = IsoSpec {
+            filename: "ubuntu.iso".into(),
+            size_bytes: 1024,
+            sha256: None,
+            checksum_url: "http://example.com/SHA256SUMS".into(),
+            checksum_sig_url: Some("https://example.com/SHA256SUMS.gpg".into()),
+            gpg_fingerprint: Some(UBUNTU_CDIMAGE_FP.into()),
+            relative_path: "26.04.1/ubuntu.iso".into(),
+        };
+        let err = resolve_expected_sha256(&client, &bad_http)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("non-HTTPS"), "{err}");
     }
 }

@@ -123,6 +123,8 @@ fn collect_catalog_flatpak_matrix(
                         auto_login: false,
                         ssh_authorized_keys: Vec::new(),
                         enable_ssh_server: false,
+                        git_name: None,
+                        git_email: None,
                     },
                     localization: LocalizationConfig {
                         locale: "en_US.UTF-8".into(),

@@ -8,7 +8,6 @@ rust-version.workspace = true
 
 [dependencies]
 gfl-schema.workspace = true
-gfl-adapter.workspace = true
 hadris-iso.workspace = true
 hadris-io.workspace = true
 base64.workspace = true
@@ -25,5 +24,6 @@ tracing.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+gfl-adapter.workspace = true
 gpt.workspace = true
 tempfile.workspace = true

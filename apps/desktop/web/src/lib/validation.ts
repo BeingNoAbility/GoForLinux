@@ -377,6 +377,38 @@ export function isValidNoProxy(noProxy: string): boolean {
   return noProxy.length <= 1024 && NO_PROXY_RE.test(noProxy);
 }
 
+/** Validate local-only Git `user.name` matching `crates/gfl-schema/src/personalization.rs`. */
+export function isValidGitName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || [...trimmed].length > 128 || hasControlChars(trimmed)) {
+    return false;
+  }
+  return !/[\[\]=\0\r\n]/.test(trimmed);
+}
+
+/** Validate local-only Git `user.email` matching `crates/gfl-schema/src/personalization.rs`. */
+export function isValidGitEmail(email: string): boolean {
+  const trimmed = email.trim();
+  if (
+    !trimmed ||
+    trimmed.length > 254 ||
+    hasControlChars(trimmed) ||
+    /\s/.test(trimmed) ||
+    /[\[\]="\'\\<>;]/.test(trimmed)
+  ) {
+    return false;
+  }
+  const atIdx = trimmed.indexOf("@");
+  if (atIdx <= 0 || trimmed.indexOf("@", atIdx + 1) !== -1) return false;
+  const domain = trimmed.slice(atIdx + 1);
+  return (
+    domain.length > 0 &&
+    domain.includes(".") &&
+    !domain.startsWith(".") &&
+    !domain.endsWith(".")
+  );
+}
+
 export interface ValidationMessages {
   displayName: string;
   usernameFormat: string;
@@ -394,6 +426,8 @@ export interface ValidationMessages {
   proxyApplyTargetHostOnly: string;
   noProxyInvalid: string;
   sshKeyInvalid: string;
+  gitNameInvalid: string;
+  gitEmailInvalid: string;
 }
 
 export function validateAccountFields(
@@ -410,6 +444,8 @@ export function validateAccountFields(
     wifi: WifiConfig | null;
     proxy: ProxyConfig;
     sshAuthorizedKeys: string[];
+    gitName?: string;
+    gitEmail?: string;
   },
   msg: ValidationMessages,
 ): Record<string, string> {
@@ -499,6 +535,13 @@ export function validateAccountFields(
 
   if (!isValidNoProxy(input.proxy.no_proxy.trim())) {
     errs["network.proxy.no_proxy"] = msg.noProxyInvalid;
+  }
+
+  if (input.gitName && input.gitName.trim() && !isValidGitName(input.gitName)) {
+    errs["identity.git_name"] = msg.gitNameInvalid;
+  }
+  if (input.gitEmail && input.gitEmail.trim() && !isValidGitEmail(input.gitEmail)) {
+    errs["identity.git_email"] = msg.gitEmailInvalid;
   }
 
   return errs;

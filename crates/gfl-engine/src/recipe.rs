@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 use gfl_platform::native_host_service;
 use gfl_schema::{
-    ContainerRuntime, ExperienceConfig, GflRecipe, IdentityConfig, LocalizationConfig,
-    RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig, UserIntent,
-    hash_password_yescrypt,
+    ContainerRuntime, DesktopLayout, ExperienceConfig, GflRecipe, IdentityConfig,
+    LocalizationConfig, RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig,
+    UserIntent, hash_password_yescrypt,
 };
 
 use crate::EngineError;
@@ -109,6 +109,8 @@ pub fn build_initialized_intent(
             auto_login: true,
             ssh_authorized_keys: params.ssh_authorized_keys,
             enable_ssh_server: params.enable_ssh_server,
+            git_name: None,
+            git_email: None,
         },
         localization: LocalizationConfig {
             locale: effective_locale.clone(),
@@ -120,7 +122,7 @@ pub fn build_initialized_intent(
         network: Default::default(),
         mirrors: Default::default(),
         experience: ExperienceConfig {
-            windows_like_desktop: true,
+            desktop_layout: DesktopLayout::Windows,
             ..ExperienceConfig::for_locale(&effective_locale)
         },
         software: SoftwareSelection {

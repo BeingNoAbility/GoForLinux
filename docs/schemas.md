@@ -21,7 +21,9 @@
     "ssh_authorized_keys": [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4rT3vTt99Ox5kndS4HmgTrKBT8SKzhK4rhGkEVGlCI alex@laptop"
     ],
-    "enable_ssh_server": false
+    "enable_ssh_server": false,
+    "git_name": "Alex Morgan",
+    "git_email": "alex@example.com"
   },
   "localization": {
     "locale": "zh_CN.UTF-8",
@@ -53,11 +55,27 @@
   },
   "experience": {
     "ime_preset": "pinyin",
+    "shuangpin_schema": "xiaohe",
     "cjk_font_tuning": true,
     "auto_gpu_driver": true,
     "multimedia_codecs": true,
     "gaming_ready": false,
-    "windows_like_desktop": true,
+    "desktop_layout": "windows",
+    "color_scheme": "dark",
+    "accent_color": "blue",
+    "wallpaper_preset": "simple_raccoon",
+    "night_light": false,
+    "default_browser": "auto",
+    "show_battery_percentage": true,
+    "clock_format": "h24",
+    "touchpad_tap_to_click": true,
+    "touchpad_natural_scroll": true,
+    "caps_lock_remap": "ctrl",
+    "text_scale": "standard",
+    "user_shell": "zsh",
+    "terminal_font": "jetbrains_mono",
+    "terminal_palette": "tokyo_night",
+    "dualboot_default_os": "ubuntu",
     "zero_snap_experience": true,
     "dev_toolchain": true,
     "container_runtime": "podman_rootless"
@@ -87,11 +105,16 @@
 | `identity.username` | `^[a-z_][a-z0-9_-]{0,31}$`，拒绝 36 个系统保留账户名 |
 | `identity.password_sha512` | 纯 Rust Ubuntu 26.04 原生 `yescrypt`（`$y$j9T$...`，`N=4096, r=32, p=1`，零 C 依赖，跨 MSVC `+crt-static` 与 Ubuntu 26.04 `libxcrypt` 实测兼容；同时兼容既有 `$6$` 哈希）；导出 `intent.redacted.json` 时脱敏为 `<redacted>` |
 | `identity.ssh_authorized_keys` | 最多 16 条标准 OpenSSH 公钥（严格算法头 + Base64，禁止 `command=`/`environment=` 选项前缀） |
+| `identity.git_name` / `git_email` | 可选本机 Git 署名，严禁控制字符与 INI 注入符号（`[`、`]`、`=`）；**严格隔离于本机，绝不导出至 `#r=` 配方（列入 `FORBIDDEN_RECIPE_KEYS`）**，目标端仅写入用户私有 `~/.gitconfig`（绝不写 `/etc/skel/.gitconfig`） |
 | `network.wifi` | `open` \| `wpa_psk` \| `wpa3_sae`；存在 Wi-Fi 或目标代理时**强制 fail-closed 要求登录口令**封装为 `secrets.age`（无口令时拒绝生成明文回退）；统一由 `gfl_schema::nm::render_wifi_nmconnection` 渲染 |
-| `network.proxy` | 仅接受 `http://`/`https://`/`socks5://`/`socks5h://`；`apply_to_target = true` 时强检目标可路由性（拒绝 `127.0.0.0/8`、`::1`、`169.254.0.0/16`、`localhost`、`host.docker.internal`）；目标端解锁自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露，APT 采用 `apt_auth.conf(5)` 分离（`0644 apt.conf.d` + `0640 root:_apt auth.conf.d`），含凭据环境仅写入用户私有 `0600 ~/.config/environment.d/`；`no_proxy` 限 `<= 1024B` 字符白名单 |
+| `network.proxy` | 仅接受 `http://`/`https://`/`socks5://`/`socks5h://`；`apply_to_target = true` 时强检目标可路由性（拒绝 `127.0.0.0/8`、`::1`、`169.254.0.0/16`、`localhost`、`host.docker.internal`）；目标端解锁自动将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露，APT 采用 `apt_auth.conf(5)` 分离（`0644 apt.conf.d` + `0600 _apt:root auth.conf.d`），含凭据环境仅写入用户私有 `0600 ~/.config/environment.d/`；`no_proxy` 限 `<= 1024B` 字符白名单 |
 | `mirrors.*` | `flathub` 强制 `https://`；全部镜像地址拒绝回环/链路本地/元数据 IP |
 | `experience.zero_snap_experience` | `bool`（默认 `true`）：开启 Ubuntu 26.04 LTS Clean Flatpak 6 重零 Snap 体验护栏 |
-| `experience.ime_preset` | `none` \| `pinyin` \| `mozc` \| `hangul`（Ubuntu GNOME 原生 IBus） |
+| `experience.desktop_layout` | `"ubuntu"` \| `"windows"` \| `"macos"`（原生 `ubuntu-dock` + 窗口按钮位置，零第三方扩展） |
+| `experience.color_scheme` / `accent_color` / `wallpaper_preset` | GNOME 50 原生 `light`/`dark` + 10 原生强调色（1:1 同步预装 `Yaru-*` 主题）+ 6 组 Ubuntu 26.04 内置浅/深双色壁纸（USB 零额外体积、Stage-1 离线即刻生效、100% `#r=` 可分享） |
+| `experience.ime_preset` / `shuangpin_schema` | `none` \| `pinyin`（支持全拼与 6 种原生 `ibus-libpinyin` 双拼方案）\| `rime`（官方 `ibus-rime` + `rime-data-luna-pinyin`）\| `mozc` \| `hangul` |
+| `experience.user_shell` / `terminal_font` / `terminal_palette` | `bash`/`zsh`/`fish`（先验包后切换；`fish` 仅设 Ptyxis 自定义命令保留 `/bin/bash` 登录 Shell防破坏 GDM）、`system`/`jetbrains_mono`/`cascadia_code`（装包后才写 dconf）、8 组 Ptyxis 50.1 内置配色方案 |
+| `experience.dualboot_default_os` | `"ubuntu"` \| `"windows"` \| `"saved"`（类型化枚举，`windows` 仅在真实探测到 `osprober-efi-*` 条目后通过 `grub-set-default` 设置） |
 | `experience.container_runtime` | `"none"` \| `"podman_rootless"` \| `"docker"` |
 | `output.mode` | `usb_uefi`（GPT 3-Partition 原样 ISO 启动盘）\| `raw_iso_pass_through`（Tier-2 任意 ISO 直刷）\| `virtual_usb_image`（GPT 3-Partition 虚拟盘）\| `vm_seed`（`CIDATA` 种子 ISO） |
 

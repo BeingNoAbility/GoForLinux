@@ -33,7 +33,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gfl_adapter::grub::render_gpt3_grub_cfg;
 use gfl_schema::{GeneratedPayload, SEED_VOLUME_LABEL, VAULT_VOLUME_LABEL};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -399,6 +398,20 @@ pub fn write_usb_device<D: Read + Write + Seek>(
     .map_err(|e| map_cancelled_err(e, cancel_check.as_ref()))
 }
 
+/// Case-insensitive reserved P1 (`CIDATA` / ESP) path guard: prevents any `overlay_files` entry
+/// crossing the IPC boundary from overwriting verified Secure Boot EFI binaries or the embedded
+/// post-flash verification manifest.
+pub fn is_reserved_p1_overlay_path(rel: &str) -> bool {
+    let norm = rel.replace('\\', "/");
+    let trimmed = norm.trim_start_matches('/').to_ascii_lowercase();
+    let manifest_lower = FLASH_MANIFEST_PATH.to_ascii_lowercase();
+    trimmed == "efi/boot"
+        || trimmed.starts_with("efi/boot/")
+        || trimmed.ends_with(".efi")
+        || trimmed == manifest_lower
+        || trimmed.starts_with(&format!("{manifest_lower}/"))
+}
+
 fn write_usb_device_inner<D: Read + Write + Seek>(
     iso_path: &Path,
     payload: &GeneratedPayload,
@@ -420,7 +433,15 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
     }
 
     let efi_bins = resolve_efi_binaries(iso_path, options)?;
-    let grub_cfg = render_gpt3_grub_cfg(&payload.boot_menu);
+    for f in &payload.overlay_files {
+        check_rel_path(&f.path)?;
+        if is_reserved_p1_overlay_path(&f.path) {
+            return Err(UsbError::Layout(format!(
+                "refusing reserved P1 overlay path `{}` (cannot overwrite Secure Boot EFI or flash manifest)",
+                f.path
+            )));
+        }
+    }
 
     let cache_entries = match &options.offline_cache_dir {
         Some(dir) => {
@@ -461,8 +482,7 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         .sum::<u64>()
         + efi_bins.shim_x64.len() as u64
         + efi_bins.mm_x64.len() as u64
-        + efi_bins.grub_x64.len() as u64
-        + grub_cfg.len() as u64;
+        + efi_bins.grub_x64.len() as u64;
     let grand_total = iso_size_bytes + p1_payload_bytes + cache_total_bytes;
 
     let mut aligned = AlignedSectorDevice::new(dev, usable_bytes, align)?;
@@ -642,10 +662,18 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         write_p1_file("EFI/BOOT/mmx64.efi", &efi_bins.mm_x64)?;
     }
     write_p1_file("EFI/BOOT/grubx64.efi", &efi_bins.grub_x64)?;
-    write_p1_file("EFI/ubuntu/grub.cfg", grub_cfg.as_bytes())?;
 
+    let mut grub_cfgs_written = Vec::new();
     for f in &payload.overlay_files {
         write_p1_file(&f.path, &f.contents)?;
+        if payload
+            .boot_menu
+            .grub_cfg_paths
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&f.path))
+        {
+            grub_cfgs_written.push(f.path.clone());
+        }
     }
 
     let manifest = FlashDigestManifest {
@@ -688,7 +716,7 @@ fn write_usb_device_inner<D: Read + Write + Seek>(
         iso_sha256,
         files_written,
         bytes_written,
-        grub_cfgs_written: vec!["EFI/ubuntu/grub.cfg".into()],
+        grub_cfgs_written,
         vault_partition: Some((parts[2].first_lba, p3_len)),
     })
 }

@@ -11,6 +11,7 @@ use yescrypt::Yescrypt;
 use crate::SCHEMA_VERSION;
 use crate::catalog::{is_safe_distro_id, is_valid_flatpak_id};
 use crate::intent::{ProxyMode, SafetyMode, UserIntent, WifiSecurity};
+use crate::personalization::{is_valid_git_email, is_valid_git_name};
 use crate::recipe::{MAX_RECIPE_CURATED_IDS, MAX_RECIPE_FLATPAK_IDS, MAX_RECIPE_PRESET_IDS};
 
 pub const MAX_SSH_AUTHORIZED_KEYS: usize = 16;
@@ -466,6 +467,30 @@ impl UserIntent {
                 break;
             }
         }
+        if let Some(name) = id
+            .git_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_valid_git_name(name)
+        {
+            push(Err(field(
+                "identity.git_name",
+                "must be 1-128 chars without control or INI syntax characters (`[`, `]`, `=`)",
+            )));
+        }
+        if let Some(email) = id
+            .git_email
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !is_valid_git_email(email)
+        {
+            push(Err(field(
+                "identity.git_email",
+                "must be a valid single-line email address without whitespace or INI characters",
+            )));
+        }
 
         let loc = &self.localization;
         if !LOCALE_RE.is_match(&loc.locale) {
@@ -629,6 +654,12 @@ impl UserIntent {
     pub fn redacted(&self) -> UserIntent {
         let mut c = self.clone();
         c.identity.password_sha512 = "<redacted>".into();
+        if c.identity.git_name.is_some() {
+            c.identity.git_name = Some("<redacted>".into());
+        }
+        if c.identity.git_email.is_some() {
+            c.identity.git_email = Some("<redacted>".into());
+        }
         for key in &mut c.identity.ssh_authorized_keys {
             *key = "<redacted-ssh-key>".into();
         }
@@ -772,5 +803,19 @@ mod tests {
             "localhost,127.0.0.1,::1,.corp.lan,10.0.0.0/8"
         ));
         assert!(!is_valid_no_proxy("localhost;rm -rf /"));
+    }
+
+    #[test]
+    fn git_identity_validation_blocks_ini_injection() {
+        assert!(is_valid_git_name("Alex Morgan"));
+        assert!(is_valid_git_name("张三"));
+        assert!(!is_valid_git_name(""));
+        assert!(!is_valid_git_name("[core]\nsshCommand=id"));
+        assert!(!is_valid_git_name("foo=bar"));
+        assert!(is_valid_git_email("alex@example.com"));
+        assert!(is_valid_git_email("dev+linux@sub.corp.org"));
+        assert!(!is_valid_git_email("not-an-email"));
+        assert!(!is_valid_git_email("a@b.com\n[core]"));
+        assert!(!is_valid_git_email("a@b.com;evil"));
     }
 }

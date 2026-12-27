@@ -64,6 +64,9 @@ const FORBIDDEN_RECIPE_KEYS: &[&str] = &[
     "auto_login",
     "ssh_authorized_keys",
     "enable_ssh_server",
+    "git_name",
+    "git_email",
+    "git_user",
     "target_disk_id",
     "target_disk_serial",
     "dotfiles_repo",
@@ -495,6 +498,8 @@ mod tests {
                     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alex@key".to_string(),
                 ],
                 enable_ssh_server: true,
+                git_name: Some("Alex Secret Git".to_string()),
+                git_email: Some("alex.private@corp.example".to_string()),
             },
             localization: LocalizationConfig {
                 locale: "zh_CN.UTF-8".to_string(),
@@ -526,10 +531,11 @@ mod tests {
                 auto_gpu_driver: true,
                 multimedia_codecs: true,
                 gaming_ready: true,
-                windows_like_desktop: true,
+                desktop_layout: crate::DesktopLayout::Windows,
                 dev_toolchain: true,
                 container_runtime: crate::ContainerRuntime::PodmanRootless,
                 zero_snap_experience: true,
+                ..Default::default()
             },
             software: SoftwareSelection {
                 preset_ids: vec!["gaming".to_string(), "cn_daily".to_string()],

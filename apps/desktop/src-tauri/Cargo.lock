@@ -2223,7 +2223,6 @@ dependencies = [
  "base64 0.22.1",
  "crc32fast",
  "fatfs",
- "gfl-adapter",
  "gfl-schema",
  "hadris-io",
  "hadris-iso",

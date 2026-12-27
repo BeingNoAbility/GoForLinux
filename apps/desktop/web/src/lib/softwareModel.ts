@@ -1,6 +1,7 @@
 import type {
   CuratedApp,
   CuratedPreset,
+  DefaultBrowser,
   DistroSpec,
   RegionProfile,
   RemoteCatalog,
@@ -71,6 +72,7 @@ export function resolveSoftwareForDistro(
   distro: DistroSpec,
   selection: SoftwareSelection,
   zeroSnapExperience = true,
+  defaultBrowser: DefaultBrowser = "auto",
 ): ResolvedDistroSoftware {
   const curatedIds: string[] = [];
   const flatpakIds: string[] = [];
@@ -90,6 +92,10 @@ export function resolveSoftwareForDistro(
   }
   for (const cid of selection.curated_ids) pushUniq(curatedIds, cid);
   for (const fid of selection.flatpak_ids) pushUniq(flatpakIds, fid);
+
+  if (defaultBrowser === "chrome") pushUniq(curatedIds, "chrome");
+  else if (defaultBrowser === "edge") pushUniq(curatedIds, "edge");
+  else if (defaultBrowser === "firefox") pushUniq(curatedIds, "firefox");
 
   const aptPkgs: string[] = [];
   const onlineAptPkgs: string[] = [];

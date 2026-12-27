@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gfl_download::{
     DownloadEvent, DownloadOptions, MirrorDownloadRequest, download_iso_with_fallback_cancellable,
-    fetch_paired_ubuntu_efi_binaries, resolve_expected_sha256, sha256_file,
+    fetch_paired_ubuntu_efi_binaries_with_spec, resolve_expected_sha256, sha256_file,
 };
 use gfl_mirror::{ProbeConfig, rank_pool};
 use gfl_schema::{
@@ -177,9 +177,14 @@ pub async fn acquire_paired_ubuntu_efi_binaries(
         },
     )
     .await;
-    let paired =
-        fetch_paired_ubuntu_efi_binaries(client, &mirrors, &req.spec.codename, req.cache_dir)
-            .await?;
+    let paired = fetch_paired_ubuntu_efi_binaries_with_spec(
+        client,
+        &mirrors,
+        &req.spec.codename,
+        req.spec.efi_apt.as_ref(),
+        req.cache_dir,
+    )
+    .await?;
     Ok(EfiBootBinaries {
         shim_x64: paired.shim_x64,
         mm_x64: paired.mm_x64,

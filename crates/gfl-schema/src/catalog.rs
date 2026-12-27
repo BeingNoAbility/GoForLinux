@@ -362,11 +362,30 @@ pub fn is_valid_flatpak_id(id: &str) -> bool {
 }
 
 fn is_valid_pkg_name(p: &str) -> bool {
-    !p.is_empty()
-        && p.len() <= 128
-        && p.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && p.chars()
-            .all(|c| c.is_ascii_alphanumeric() || ".+_-:".contains(c))
+    if p.is_empty() || p.len() > 128 {
+        return false;
+    }
+    let (base, arch) = match p.split_once(':') {
+        Some((b, a)) => (b, Some(a)),
+        None => (p, None),
+    };
+    let valid_base = !base.is_empty()
+        && base.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !base.ends_with('-')
+        && base
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".+_-".contains(c));
+    let valid_arch = match arch {
+        None => true,
+        Some(a) => {
+            !a.is_empty()
+                && !a.contains(':')
+                && a.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && !a.ends_with('-')
+                && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        }
+    };
+    valid_base && valid_arch
 }
 
 fn is_valid_sha256(s: &str) -> bool {
@@ -698,6 +717,29 @@ impl RemoteCatalog {
         curated.extend(intent.software.curated_ids.iter().cloned());
         flatpaks.extend(intent.software.flatpak_ids.iter().cloned());
 
+        // Ensure an explicitly selected default browser is always installed so Dock pins and
+        // `/etc/xdg/mimeapps.list` never dangle on an uninstalled desktop entry.
+        match intent.experience.default_browser {
+            crate::personalization::DefaultBrowser::Auto => {}
+            crate::personalization::DefaultBrowser::Firefox => {
+                if !curated.iter().any(|c| c == "firefox")
+                    && !flatpaks.iter().any(|f| f == "org.mozilla.firefox")
+                {
+                    curated.insert(0, "firefox".to_string());
+                }
+            }
+            crate::personalization::DefaultBrowser::Chrome => {
+                if !curated.iter().any(|c| c == "chrome") {
+                    curated.insert(0, "chrome".to_string());
+                }
+            }
+            crate::personalization::DefaultBrowser::Edge => {
+                if !curated.iter().any(|c| c == "edge") {
+                    curated.insert(0, "edge".to_string());
+                }
+            }
+        }
+
         // Zero-Snap Experience always includes Flathub Firefox (with ffmpeg-full) unless
         // the user explicitly chose another browser — and even then keeps Firefox available.
         if intent.experience.zero_snap_experience
@@ -817,6 +859,9 @@ mod tests {
         assert!(is_valid_pkg_name("steam-installer"));
         assert!(is_valid_pkg_name("libvulkan1:i386"));
         assert!(!is_valid_pkg_name("-y"));
+        assert!(!is_valid_pkg_name("sudo-"));
+        assert!(!is_valid_pkg_name("pkg:"));
+        assert!(!is_valid_pkg_name("pkg:amd64:extra"));
         assert!(is_safe_iso_filename("ubuntu-26.04.1-desktop-amd64.iso"));
         assert!(!is_safe_iso_filename("../evil.iso"));
     }

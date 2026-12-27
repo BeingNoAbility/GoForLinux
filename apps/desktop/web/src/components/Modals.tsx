@@ -1,8 +1,10 @@
 import { useEffect, useId, useState } from "react";
 import { AlertTriangle, Check, Copy, Trash2, X } from "lucide-react";
 import { gflApi } from "../lib/ipc";
+import { buildDesktopPreviewModel } from "../lib/personalization";
 import { useAppStore } from "../store/appStore";
 import type { PayloadPreview, PhysicalDisk } from "../types/gfl";
+import { DesktopPreviewCard } from "./DesktopPreviewCard";
 import { Button } from "./ui/Button";
 import { Modal } from "./ui/Modal";
 
@@ -392,10 +394,23 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
 
 export function PreviewModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useAppStore((s) => s.t);
+  const uiLang = useAppStore((s) => s.uiLang);
   const buildPreviewIntent = useAppStore((s) => s.buildPreviewIntent);
+  const experience = useAppStore((s) => s.experience);
+  const software = useAppStore((s) => s.software);
+  const username = useAppStore((s) => s.username);
+  const hostname = useAppStore((s) => s.hostname);
+  const wifi = useAppStore((s) => s.wifi);
   const titleId = useId();
   const [preview, setPreview] = useState<PayloadPreview | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const previewModel = buildDesktopPreviewModel({
+    experience,
+    curatedIds: software.curated_ids,
+    username,
+    hostname,
+    wifi: wifi ? { ssid: wifi.ssid, security: wifi.security } : null,
+  });
 
   useEffect(() => {
     if (!open) return;
@@ -417,6 +432,7 @@ export function PreviewModal({ open, onClose }: { open: boolean; onClose: () => 
             <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
+        <DesktopPreviewCard model={previewModel} uiLang={uiLang} />
         {err && <p className="text-xs text-danger-fg">{err}</p>}
         {preview && (
           <div className="space-y-3">

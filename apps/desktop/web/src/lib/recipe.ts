@@ -1,7 +1,5 @@
 import type {
-  ContainerRuntime,
   ExperienceConfig,
-  ImePreset,
   RegionProfile,
   RemoteCatalog,
   SoftwareSelection,
@@ -10,6 +8,7 @@ import {
   getReleaseDownloadProfile,
   type DesktopDownloadOs,
 } from "./hostPlatform.ts";
+import { normalizeExperienceConfig } from "./personalization.ts";
 import { hasControlChars } from "./validation.ts";
 
 export interface GflRecipe {
@@ -33,12 +32,6 @@ const MAX_CURATED_IDS = 128;
 const MAX_FLATPAK_IDS = 256;
 
 const VALID_REGIONS: RegionProfile[] = ["global", "cn", "jp", "kr"];
-const VALID_IMES: ImePreset[] = ["none", "pinyin", "mozc", "hangul"];
-const VALID_CONTAINER_RUNTIMES: ContainerRuntime[] = [
-  "none",
-  "podman_rootless",
-  "docker",
-];
 const SAFE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -78,6 +71,9 @@ const FORBIDDEN_RECIPE_KEYS = new Set([
   "auto_login",
   "ssh_authorized_keys",
   "enable_ssh_server",
+  "git_name",
+  "git_email",
+  "git_user",
   "target_disk_id",
   "target_disk_serial",
   "dotfiles_repo",
@@ -268,35 +264,7 @@ export function validateRecipe(
   }
 
   const rawExp = (obj.experience as Record<string, unknown> | undefined) ?? {};
-  const imeRaw = rawExp.ime_preset ?? "none";
-  if (typeof imeRaw !== "string" || !VALID_IMES.includes(imeRaw as ImePreset)) {
-    throw new Error(`Invalid ime_preset: ${String(imeRaw)}`);
-  }
-  const devToolchain = resolveOptionalBoolean(
-    rawExp.dev_toolchain,
-    false,
-    "experience.dev_toolchain",
-  );
-  const ctRaw = rawExp.container_runtime ?? "none";
-  if (
-    typeof ctRaw !== "string" ||
-    !VALID_CONTAINER_RUNTIMES.includes(ctRaw as ContainerRuntime)
-  ) {
-    throw new Error(`Invalid container_runtime: ${String(ctRaw)}`);
-  }
-  const containerRuntime = ctRaw as ContainerRuntime;
-
-  const experience: ExperienceConfig = {
-    ime_preset: imeRaw as ImePreset,
-    cjk_font_tuning: resolveOptionalBoolean(rawExp.cjk_font_tuning, false, "experience.cjk_font_tuning"),
-    auto_gpu_driver: resolveOptionalBoolean(rawExp.auto_gpu_driver, true, "experience.auto_gpu_driver"),
-    multimedia_codecs: resolveOptionalBoolean(rawExp.multimedia_codecs, true, "experience.multimedia_codecs"),
-    gaming_ready: resolveOptionalBoolean(rawExp.gaming_ready, false, "experience.gaming_ready"),
-    windows_like_desktop: resolveOptionalBoolean(rawExp.windows_like_desktop, false, "experience.windows_like_desktop"),
-    zero_snap_experience: resolveOptionalBoolean(rawExp.zero_snap_experience, true, "experience.zero_snap_experience"),
-    ...(devToolchain ? { dev_toolchain: true } : {}),
-    ...(containerRuntime !== "none" ? { container_runtime: containerRuntime } : {}),
-  };
+  const experience = normalizeExperienceConfig(rawExp);
 
   const rawSw = (obj.software as Record<string, unknown> | undefined) ?? {};
   const toList = (val: unknown, label: string, max: number): string[] => {
@@ -366,20 +334,7 @@ export function parseRecipeJson(jsonText: string, catalog: RemoteCatalog | null)
 export function encodeRecipeShareHash(recipe: GflRecipe): string {
   const normalized: GflRecipe = {
     ...recipe,
-    experience: {
-      ime_preset: recipe.experience.ime_preset,
-      cjk_font_tuning: recipe.experience.cjk_font_tuning,
-      auto_gpu_driver: recipe.experience.auto_gpu_driver,
-      multimedia_codecs: recipe.experience.multimedia_codecs,
-      gaming_ready: recipe.experience.gaming_ready,
-      windows_like_desktop: recipe.experience.windows_like_desktop,
-      zero_snap_experience: recipe.experience.zero_snap_experience,
-      ...(recipe.experience.dev_toolchain ? { dev_toolchain: true } : {}),
-      ...(recipe.experience.container_runtime &&
-      recipe.experience.container_runtime !== "none"
-        ? { container_runtime: recipe.experience.container_runtime }
-        : {}),
-    },
+    experience: normalizeExperienceConfig(recipe.experience as unknown as Record<string, unknown>),
   };
   return `#r=${encodeBase64Url(new TextEncoder().encode(JSON.stringify(normalized)))}`;
 }

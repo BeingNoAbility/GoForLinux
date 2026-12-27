@@ -12,6 +12,10 @@ use zeroize::Zeroize;
 
 use crate::catalog::DistroFamily;
 use crate::intent::{ContainerRuntime, ImePreset, RegionProfile, WifiConfig};
+use crate::personalization::{
+    AccentColor, CapsLockRemap, ClockFormat, ColorScheme, DesktopLayout, DualBootDefaultOs,
+    ShuangpinSchema, TerminalFont, TerminalPalette, TextScale, UserShell, WallpaperPreset,
+};
 
 /// One official GPG-signed third-party APT vendor repository (e.g. VS Code, Chrome, Edge).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,11 +58,46 @@ pub struct TargetPlanMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyboard_variant: Option<String>,
     pub ime_preset: ImePreset,
+    #[serde(default)]
+    pub shuangpin_schema: ShuangpinSchema,
     pub cjk_font_tuning: bool,
     pub multimedia_codecs: bool,
     pub auto_gpu_driver: bool,
     pub gaming_ready: bool,
-    pub windows_like_desktop: bool,
+    #[serde(default)]
+    pub desktop_layout: DesktopLayout,
+    #[serde(default)]
+    pub color_scheme: ColorScheme,
+    #[serde(default)]
+    pub accent_color: AccentColor,
+    #[serde(default)]
+    pub wallpaper_preset: WallpaperPreset,
+    #[serde(default)]
+    pub night_light: bool,
+    #[serde(default = "default_true")]
+    pub show_battery_percentage: bool,
+    #[serde(default)]
+    pub clock_format: ClockFormat,
+    #[serde(default = "default_true")]
+    pub touchpad_tap_to_click: bool,
+    #[serde(default = "default_true")]
+    pub touchpad_natural_scroll: bool,
+    #[serde(default)]
+    pub caps_lock_remap: CapsLockRemap,
+    #[serde(default)]
+    pub text_scale: TextScale,
+    #[serde(default)]
+    pub user_shell: UserShell,
+    #[serde(default)]
+    pub terminal_font: TerminalFont,
+    #[serde(default)]
+    pub terminal_palette: TerminalPalette,
+    #[serde(default)]
+    pub dualboot_default_os: DualBootDefaultOs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_email: Option<String>,
     pub zero_snap_experience: bool,
     pub default_browser_desktop: String,
     pub dev_toolchain: bool,

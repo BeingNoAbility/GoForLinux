@@ -8,6 +8,10 @@ import {
 import { detectBrowserDesktopOs } from "../lib/hostPlatform";
 import { APP_MODE, gflApi, isTauriRuntime } from "../lib/ipc";
 import { loadSavedPreferences, savePreferences } from "../lib/preferences";
+import {
+  DEFAULT_PERSONALIZATION_EXPERIENCE,
+  PERSONA_PRESETS,
+} from "../lib/personalization";
 import { importRecipeTextOrShare } from "../lib/recipe";
 import { applyThemeToDocument, resolveTheme, type ThemePreference } from "../lib/theme";
 import { parseSshAuthorizedKeysInput, validateAccountFields } from "../lib/validation";
@@ -18,16 +22,16 @@ import {
   PREVIEW_PLACEHOLDER_HASH,
   assembleIntentFromState,
   buildDefaultOutputPath,
-  computePipelineProgress,
   defaultIme,
   deriveUsername,
-  estimateVaultBytes,
   isCjkLocale,
   mergeRecipeIntoState,
   type AppState,
   type StepId,
   type TargetPcScope,
 } from "./appTypes";
+import { createBuildSlice } from "./slices/buildSlice";
+import { createHostSlice } from "./slices/hostSlice";
 
 export { BUNDLED_CATALOG, type AppState, type StepId, type TargetPcScope };
 
@@ -37,9 +41,11 @@ const initialLang: UiLang =
   (typeof navigator !== "undefined" ? detectBrowserUiLang(navigator.language) : "en");
 const initialTheme: ThemePreference = savedPrefs?.theme ?? "system";
 let langSeq = 0;
-let flathubSeq = 0;
 
-export const useAppStore = create<AppState>((set, get) => ({
+export const useAppStore = create<AppState>((set, get, api) => ({
+  ...createHostSlice(set, get, api),
+  ...createBuildSlice(set, get, api),
+
   appMode: APP_MODE,
   isTauri: APP_MODE === "desktop" && isTauriRuntime(),
   uiLang: initialLang,
@@ -70,6 +76,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   autoLogin: false,
   enableSshServer: false,
   sshKeysInput: "",
+  gitName: "",
+  gitEmail: "",
   localization: {
     locale: initialLang === "zh-CN" ? "zh_CN.UTF-8" : "en_US.UTF-8",
     timezone: "UTC",
@@ -88,12 +96,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   useMirrors: true,
   mirrors: { iso: [], pkg: [], flathub: [], use_mirrors: true },
   experience: {
+    ...DEFAULT_PERSONALIZATION_EXPERIENCE,
     ime_preset: initialLang === "zh-CN" ? "pinyin" : "none",
     cjk_font_tuning: initialLang === "zh-CN",
     auto_gpu_driver: true,
     multimedia_codecs: true,
     gaming_ready: false,
-    windows_like_desktop: true,
     zero_snap_experience: true,
     dev_toolchain: false,
     container_runtime: "none",
@@ -112,28 +120,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   outputPath: `${DEFAULT_DISTRO_ID}-usb.img`,
   allowFixedUsb: false,
   skipLocalChecksum: false,
-
-  usbDisks: [],
-  isoCache: null,
-  offlineCache: null,
-  speedtest: null,
-  speedtesting: false,
-  speedtestError: null,
-  flathubQuery: "",
-  flathubResults: [],
-  flathubSearching: false,
-  wifiImporting: false,
-  wifiMessage: null,
-
-  building: false,
-  cancelling: false,
-  restoringUsb: false,
-  pipelineEvents: [],
-  progressPct: 0,
-  buildError: null,
-  buildResult: null,
-  restoreError: null,
-  restoreResult: null,
 
   bootstrap: async () => {
     if (get().bootstrapped) return;
@@ -239,113 +225,6 @@ export const useAppStore = create<AppState>((set, get) => ({
   setWebDownloadOs: (webDownloadOs) => set({ webDownloadOs }),
   dismissUpdate: () => set({ updateDismissed: true }),
 
-  refreshPreflight: async () => {
-    try {
-      const vaultBytes = estimateVaultBytes(get());
-      set({ hostPreflight: await gflApi.getHostPreflight(vaultBytes) });
-    } catch {
-      // Ignore transient preflight failures
-    }
-  },
-
-  refreshUsbDisks: async (includeFixed) => {
-    const effective = includeFixed ?? get().allowFixedUsb;
-    try {
-      const disks = await gflApi.listUsbDisks(effective);
-      set((s) => {
-        const cur = s.output.target_disk_id;
-        const nextId = disks.some((d) => d.disk_id === cur)
-          ? cur
-          : (disks[0]?.disk_id ?? null);
-        return { usbDisks: disks, output: { ...s.output, target_disk_id: nextId } };
-      });
-    } catch {
-      set({ usbDisks: [] });
-    }
-  },
-
-  refreshCaches: async () => {
-    try {
-      const [isoCache, offlineCache] = await Promise.all([
-        gflApi.listIsoCache(),
-        gflApi.inspectOfflineCache(),
-      ]);
-      set({ isoCache, offlineCache });
-    } catch {
-      // Ignore cache probe errors
-    }
-  },
-
-  deleteCachedIso: async (filename) => {
-    set({ isoCache: await gflApi.deleteCachedIso(filename) });
-  },
-
-  clearOfflineCache: async () => {
-    await gflApi.clearOfflineCache();
-    await get().refreshCaches();
-  },
-
-  runSpeedtest: async () => {
-    const s = get();
-    set({ speedtesting: true, speedtestError: null });
-    try {
-      const res = await gflApi.runSpeedtest(
-        s.distroId,
-        s.localization.region_profile,
-        s.localization.timezone,
-        s.proxy,
-        s.useMirrors,
-      );
-      set({
-        speedtest: res,
-        mirrors: {
-          iso: res.iso.ordered_fallback_urls,
-          pkg: res.pkg.ordered_fallback_urls,
-          flathub: res.flathub.ordered_fallback_urls,
-          use_mirrors: s.useMirrors,
-        },
-      });
-    } catch (e) {
-      set({ speedtestError: e instanceof Error ? e.message : String(e) });
-    } finally {
-      set({ speedtesting: false });
-    }
-  },
-
-  searchFlathub: async (query) => {
-    const seq = ++flathubSeq;
-    set({ flathubQuery: query, flathubSearching: true });
-    try {
-      const results = await gflApi.flathubSearch(query, 18, get().proxy);
-      if (seq === flathubSeq) set({ flathubResults: results });
-    } catch {
-      if (seq === flathubSeq) set({ flathubResults: [] });
-    } finally {
-      if (seq === flathubSeq) set({ flathubSearching: false });
-    }
-  },
-
-  importWindowsWifi: async () => {
-    set({ wifiImporting: true, wifiMessage: null });
-    try {
-      const res = await gflApi.readCurrentWifiDetailed();
-      const outcomes = get().t.account.wifiOutcomes;
-      if (res.status === "imported") {
-        set({ wifi: res.wifi, wifiMessage: outcomes.imported(res.wifi.ssid) });
-      } else if (res.status === "enterprise_unsupported") {
-        set({ wifiMessage: outcomes.enterprise_unsupported(res.ssid, res.auth) });
-      } else if (res.status === "location_permission_required") {
-        set({ wifiMessage: outcomes.location_permission_required });
-      } else {
-        set({ wifiMessage: outcomes.no_active_wifi });
-      }
-    } catch (e) {
-      set({ wifiMessage: e instanceof Error ? e.message : String(e) });
-    } finally {
-      set({ wifiImporting: false });
-    }
-  },
-
   setSafetyMode: (safetyMode) => set({ safetyMode }),
   setDisplayName: (displayName) =>
     set((s) => {
@@ -368,6 +247,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   setAutoLogin: (autoLogin) => set({ autoLogin }),
   setEnableSshServer: (enableSshServer) => set({ enableSshServer }),
   setSshKeysInput: (sshKeysInput) => set({ sshKeysInput }),
+  setGitName: (gitName) => set({ gitName }),
+  setGitEmail: (gitEmail) => set({ gitEmail }),
   setLocalization: (patch) =>
     set((s) => {
       const localization = { ...s.localization, ...patch };
@@ -385,7 +266,43 @@ export const useAppStore = create<AppState>((set, get) => ({
   setProxy: (patch) => set((s) => ({ proxy: { ...s.proxy, ...patch } })),
   setUseMirrors: (useMirrors) =>
     set((s) => ({ useMirrors, mirrors: { ...s.mirrors, use_mirrors: useMirrors } })),
-  setExperience: (patch) => set((s) => ({ experience: { ...s.experience, ...patch } })),
+  setExperience: (patch) =>
+    set((s) => {
+      const experience = { ...s.experience, ...patch };
+      let software = s.software;
+      if (patch.default_browser && patch.default_browser !== "auto") {
+        const browserApp = patch.default_browser;
+        if (!s.software.curated_ids.includes(browserApp)) {
+          software = {
+            ...s.software,
+            preset_ids: [],
+            curated_ids: [...s.software.curated_ids, browserApp],
+          };
+        }
+      }
+      return { experience, software };
+    }),
+
+  applyPersonaPreset: (presetId) => {
+    const preset = PERSONA_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    set((s) => ({
+      experience: {
+        ...s.experience,
+        ...preset.experience,
+        default_browser: "auto",
+      },
+      software: {
+        preset_ids: [],
+        curated_ids: [...preset.curatedIds],
+        flatpak_ids: [...preset.flatpakIds],
+      },
+    }));
+    if (get().output.bundle_offline_packages && get().isTauri) {
+      void get().refreshPreflight();
+    }
+    announceStatus(`Applied persona preset: ${preset.enName}`);
+  },
 
   togglePreset: (presetId) =>
     set((s) => {
@@ -410,15 +327,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     }),
 
   toggleCuratedApp: (appId) =>
-    set((s) => ({
-      software: {
-        ...s.software,
-        preset_ids: [],
-        curated_ids: s.software.curated_ids.includes(appId)
-          ? s.software.curated_ids.filter((id) => id !== appId)
-          : [...s.software.curated_ids, appId],
-      },
-    })),
+    set((s) => {
+      const removing = s.software.curated_ids.includes(appId);
+      const resetBrowser = removing && s.experience.default_browser === appId;
+      return {
+        software: {
+          ...s.software,
+          preset_ids: [],
+          curated_ids: removing
+            ? s.software.curated_ids.filter((id) => id !== appId)
+            : [...s.software.curated_ids, appId],
+        },
+        ...(resetBrowser
+          ? { experience: { ...s.experience, default_browser: "auto" } }
+          : {}),
+      };
+    }),
 
   toggleFlatpakApp: (appId) =>
     set((s) => ({
@@ -432,7 +356,13 @@ export const useAppStore = create<AppState>((set, get) => ({
     })),
 
   clearSelectedApps: () =>
-    set({ software: { preset_ids: [], curated_ids: [], flatpak_ids: [] } }),
+    set((s) => ({
+      software: { preset_ids: [], curated_ids: [], flatpak_ids: [] },
+      experience:
+        s.experience.default_browser && s.experience.default_browser !== "auto"
+          ? { ...s.experience, default_browser: "auto" }
+          : s.experience,
+    })),
 
   setOutputMode: (mode) =>
     set((s) => ({
@@ -510,6 +440,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         wifi: s.wifi,
         proxy: s.proxy,
         sshAuthorizedKeys: parseSshAuthorizedKeysInput(s.sshKeysInput),
+        gitName: s.gitName,
+        gitEmail: s.gitEmail,
       },
       s.t.validation,
     );
@@ -518,82 +450,4 @@ export const useAppStore = create<AppState>((set, get) => ({
   assembleIntent: (passwordSha512) => assembleIntentFromState(get(), passwordSha512),
 
   buildPreviewIntent: () => get().assembleIntent(PREVIEW_PLACEHOLDER_HASH),
-
-  startBuild: async () => {
-    const s = get();
-    if (s.building) return;
-    set({
-      building: true,
-      cancelling: false,
-      buildError: null,
-      buildResult: null,
-      pipelineEvents: [],
-      progressPct: 0,
-    });
-    try {
-      const isRaw = s.output.mode === "raw_iso_pass_through";
-      const hash = isRaw
-        ? PREVIEW_PLACEHOLDER_HASH
-        : await gflApi.hashPassword(s.plainPassword);
-      const intent = get().assembleIntent(hash);
-      const disk = s.usbDisks.find((d) => d.disk_id === s.output.target_disk_id);
-      const needsPath =
-        s.output.mode === "virtual_usb_image" || s.output.mode === "vm_seed";
-      const result = await gflApi.executeBuild(
-        {
-          intent,
-          output_path: needsPath ? s.outputPath : null,
-          allow_fixed_usb: s.allowFixedUsb,
-          expected_disk_size: disk?.size_bytes ?? null,
-          expected_disk_serial: disk?.serial ?? null,
-          skip_local_checksum: s.skipLocalChecksum,
-          secrets_passphrase: isRaw ? null : s.plainPassword || null,
-        },
-        (ev) =>
-          set((prev) => ({
-            pipelineEvents: [...prev.pipelineEvents.slice(-24), ev],
-            progressPct: computePipelineProgress(ev, prev.progressPct),
-          })),
-      );
-      set({ buildResult: result, progressPct: 100 });
-      announceStatus(result.summary);
-      void get().refreshCaches();
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      set({ buildError: msg });
-      announceStatus(msg, "assertive");
-    } finally {
-      set({ building: false, cancelling: false });
-    }
-  },
-
-  cancelBuild: async () => {
-    set({ cancelling: true });
-    try {
-      await gflApi.cancelBuild();
-    } catch {
-      // Ignore cancel IPC error
-    }
-  },
-
-  restoreUsb: async (diskId, label) => {
-    const s = get();
-    const disk = s.usbDisks.find((d) => d.disk_id === diskId);
-    set({ restoringUsb: true, restoreError: null, restoreResult: null });
-    try {
-      const res = await gflApi.restoreUsbDisk({
-        disk_id: diskId,
-        label: label.trim().toUpperCase().slice(0, 11) || "USB_DRIVE",
-        allow_fixed_usb: s.allowFixedUsb,
-        expected_disk_size: disk?.size_bytes ?? null,
-        expected_disk_serial: disk?.serial ?? null,
-      });
-      set({ restoreResult: res });
-      await get().refreshUsbDisks();
-    } catch (e) {
-      set({ restoreError: e instanceof Error ? e.message : String(e) });
-    } finally {
-      set({ restoringUsb: false });
-    }
-  },
 }));

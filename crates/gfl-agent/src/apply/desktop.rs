@@ -4,18 +4,65 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use gfl_schema::{RegionProfile, TargetPlanMeta};
+use gfl_schema::{DualBootDefaultOs, RegionProfile, TargetPlanMeta};
 
 use super::pkg::{apt_install, apt_install_each};
 use crate::sys::{
     AgentPaths, ProxyPolicy, command_exists, is_in_chroot, run_logged, write_file_mode,
 };
 
-/// Dual-boot RTC & GRUB tuning.
+/// Parse `/boot/grub/grub.cfg` and return the real Windows Boot Manager menuentry ID for
+/// `grub-set-default`, returning `None` if no Windows entry exists.
+///
+/// Security & multi-boot invariants:
+/// - Always requires `"windows"` in the menuentry line so non-Windows `osprober-efi-*` entries
+///   (e.g. Fedora, Arch, Debian) are NEVER misclassified as Windows.
+/// - Rejects any extracted ID/title starting with `'-'` because `/usr/sbin/grub-set-default`
+///   parses `-*` arguments as CLI options and does not support `--`.
+pub(crate) fn find_windows_grub_entry_id(grub_cfg: &str) -> Option<String> {
+    let is_safe_grub_arg = |s: &str| {
+        !s.is_empty() && s.len() <= 128 && !s.starts_with('-') && !s.chars().any(char::is_control)
+    };
+    for line in grub_cfg.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("menuentry ") {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.contains("windows") {
+            continue;
+        }
+        // Extract `$menuentry_id_option '<id>'` when present (standard Ubuntu 26.04 grub-mkconfig).
+        if let Some(pos) = trimmed.find("$menuentry_id_option") {
+            let after = trimmed[pos + "$menuentry_id_option".len()..].trim_start();
+            if let Some(rest) = after.strip_prefix('\'')
+                && let Some(end) = rest.find('\'')
+            {
+                let id = &rest[..end];
+                if is_safe_grub_arg(id) {
+                    return Some(id.to_string());
+                }
+                continue;
+            }
+        }
+        // Fallback: first single-quoted title (e.g. `'Windows Boot Manager (on /dev/nvme0n1p1)'`).
+        if let Some(start) = trimmed.find('\'')
+            && let Some(end_rel) = trimmed[start + 1..].find('\'')
+        {
+            let title = &trimmed[start + 1..start + 1 + end_rel];
+            if is_safe_grub_arg(title) {
+                return Some(title.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Dual-boot RTC & GRUB tuning (including typed `dualboot_default_os` selection).
 ///
 /// Writes `/etc/adjtime` and `/etc/default/grub` immediately, and only latches
 /// `step-dualboot-rtc.done` on a real booted system (never inside installer chroot).
-pub fn apply_dualboot_tuning(paths: &AgentPaths) -> bool {
+pub fn apply_dualboot_tuning(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
     let adjtime = paths.root_path("/etc/adjtime");
     let grub_def = paths.root_path("/etc/default/grub");
     let in_live_boot = !paths.is_sandboxed() && !is_in_chroot();
@@ -41,11 +88,19 @@ pub fn apply_dualboot_tuning(paths: &AgentPaths) -> bool {
         let _ = write_file_mode(&adjtime, replaced.as_bytes(), 0o644);
     }
 
+    let wants_saved = matches!(
+        meta.dualboot_default_os,
+        DualBootDefaultOs::Saved | DualBootDefaultOs::Windows
+    );
+    let wants_savedefault_true = meta.dualboot_default_os == DualBootDefaultOs::Saved;
+
     let mut grub_changed = false;
     if grub_def.is_file()
         && let Ok(raw) = fs::read_to_string(&grub_def)
     {
         let mut saw_prober = false;
+        let mut saw_default = false;
+        let mut saw_savedefault = false;
         let mut out_lines = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -53,6 +108,14 @@ pub fn apply_dualboot_tuning(paths: &AgentPaths) -> bool {
             if uncommented.starts_with("GRUB_DISABLE_OS_PROBER=") {
                 out_lines.push("GRUB_DISABLE_OS_PROBER=false".to_string());
                 saw_prober = true;
+                grub_changed = true;
+            } else if wants_saved && uncommented.starts_with("GRUB_DEFAULT=") {
+                out_lines.push("GRUB_DEFAULT=saved".to_string());
+                saw_default = true;
+                grub_changed = true;
+            } else if wants_savedefault_true && uncommented.starts_with("GRUB_SAVEDEFAULT=") {
+                out_lines.push("GRUB_SAVEDEFAULT=true".to_string());
+                saw_savedefault = true;
                 grub_changed = true;
             } else if matches!(
                 trimmed,
@@ -76,6 +139,14 @@ pub fn apply_dualboot_tuning(paths: &AgentPaths) -> bool {
             out_lines.push("GRUB_DISABLE_OS_PROBER=false".to_string());
             grub_changed = true;
         }
+        if wants_saved && !saw_default {
+            out_lines.push("GRUB_DEFAULT=saved".to_string());
+            grub_changed = true;
+        }
+        if wants_savedefault_true && !saw_savedefault {
+            out_lines.push("GRUB_SAVEDEFAULT=true".to_string());
+            grub_changed = true;
+        }
         if grub_changed {
             let body = out_lines.join("\n") + "\n";
             let _ = write_file_mode(&grub_def, body.as_bytes(), 0o644);
@@ -84,6 +155,21 @@ pub fn apply_dualboot_tuning(paths: &AgentPaths) -> bool {
 
     if in_live_boot && grub_changed && command_exists("update-grub") {
         let _ = run_logged(paths, "update-grub", &[], &[]);
+    }
+
+    if in_live_boot
+        && meta.dualboot_default_os == DualBootDefaultOs::Windows
+        && command_exists("grub-set-default")
+        && let Ok(cfg) = fs::read_to_string(paths.root_path("/boot/grub/grub.cfg"))
+    {
+        if let Some(win_id) = find_windows_grub_entry_id(&cfg) {
+            paths.log(&format!(
+                "setting GRUB default to detected Windows entry `{win_id}`"
+            ));
+            let _ = run_logged(paths, "grub-set-default", &[&win_id], &[]);
+        } else {
+            paths.log("no Windows Boot Manager entry found in grub.cfg; keeping Ubuntu default");
+        }
     }
 
     // Belt-and-suspenders: merge `uefi_capsule` into `/etc/fwupd/fwupd.conf`'s `[fwupd]`
@@ -191,22 +277,6 @@ pub(super) fn dconf_write(
     run_logged(paths, "dconf", &["update"], &[])
 }
 
-pub(super) fn apply_windows_like(paths: &AgentPaths, policy: &ProxyPolicy) -> bool {
-    dconf_write(
-        paths,
-        false,
-        "20-goforlinux-layout",
-        "[org/gnome/shell/extensions/dash-to-dock]\n\
-dock-position='BOTTOM'\n\
-extend-height=true\n\
-dock-fixed=true\n\
-click-action='minimize'\n\n\
-[org/gnome/desktop/wm/preferences]\n\
-button-layout='appmenu:minimize,maximize,close'",
-        policy,
-    )
-}
-
 /// Apply GNOME 50 Mutter Wayland fractional scaling & crisp XWayland native scaling for ALL
 /// Ubuntu 26.04 desktop installs (not gated on `gaming_ready`).
 ///
@@ -226,6 +296,28 @@ pub(super) fn apply_mutter_scaling_dconf(
         "[org/gnome/mutter]\nexperimental-features=['scale-monitor-framebuffer', 'xwayland-native-scaling']",
         policy,
     )
+}
+
+/// Bind default HTTP/HTTPS/HTML MIME handlers in `/etc/xdg/mimeapps.list` whenever a default
+/// browser desktop entry is configured (independent of `zero_snap_experience`).
+pub(super) fn apply_default_browser_mimeapps(paths: &AgentPaths, meta: &TargetPlanMeta) -> bool {
+    let browser_desktop = meta.default_browser_desktop.trim();
+    if browser_desktop.is_empty() {
+        return true;
+    }
+    let mime_body = format!(
+        "[Default Applications]\n\
+x-scheme-handler/http={browser_desktop}\n\
+x-scheme-handler/https={browser_desktop}\n\
+text/html={browser_desktop}\n\
+application/xhtml+xml={browser_desktop}\n"
+    );
+    write_file_mode(
+        &paths.root_path("/etc/xdg/mimeapps.list"),
+        mime_body.as_bytes(),
+        0o644,
+    )
+    .is_ok()
 }
 
 /// Apply the 6-guardrail Zero-Snap Experience (zero `snap remove` in Stage 1):
@@ -258,18 +350,7 @@ favorite-apps=['{browser_desktop}', 'org.gnome.Nautilus.desktop', 'org.gnome.Sof
         policy,
     );
 
-    let mime_body = format!(
-        "[Default Applications]\n\
-x-scheme-handler/http={browser_desktop}\n\
-x-scheme-handler/https={browser_desktop}\n\
-text/html={browser_desktop}\n\
-application/xhtml+xml={browser_desktop}\n"
-    );
-    let _ = write_file_mode(
-        &paths.root_path("/etc/xdg/mimeapps.list"),
-        mime_body.as_bytes(),
-        0o644,
-    );
+    let _ = apply_default_browser_mimeapps(paths, meta);
 
     // Dynamically mask any Snap `.desktop` entries (e.g. `firefox_firefox.desktop`,
     // `snap-store_snap-store.desktop`, `snap-store_show-updates.desktop`) without deleting snaps.
@@ -452,5 +533,47 @@ OverrideESPMountPoint=/boot/efi
             &meta,
             &ProxyPolicy::Inherit
         ));
+    }
+
+    #[test]
+    fn find_windows_grub_entry_id_ignores_non_windows_osprober_and_leading_dash_options() {
+        let cfg = "\
+menuentry 'Ubuntu' --class ubuntu $menuentry_id_option 'gnulinux-simple-abc' {\n}\n\
+menuentry 'Fedora Linux 42 (on /dev/nvme0n1p3)' --class fedora $menuentry_id_option 'osprober-efi-FEDORA-001' {\n}\n\
+menuentry 'Windows Boot Manager (on /dev/nvme0n1p1)' --class windows --class os $menuentry_id_option 'osprober-efi-ABCD-1234' {\n}\n";
+        assert_eq!(
+            find_windows_grub_entry_id(cfg).as_deref(),
+            Some("osprober-efi-ABCD-1234")
+        );
+        // Non-Windows osprober-efi-* alone must NEVER match Windows:
+        assert_eq!(
+            find_windows_grub_entry_id(
+                "menuentry 'Fedora Linux' $menuentry_id_option 'osprober-efi-FEDORA-001' { }\n"
+            ),
+            None
+        );
+        // Leading '-' in extracted ID or title must be rejected (grub-set-default option injection):
+        assert_eq!(
+            find_windows_grub_entry_id(
+                "menuentry 'Windows' $menuentry_id_option '--boot-directory=/tmp' { }\n"
+            ),
+            None
+        );
+        assert_eq!(
+            find_windows_grub_entry_id("menuentry '--windows-opt' { }\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn default_browser_mimeapps_applies_even_when_zero_snap_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(dir.path().to_path_buf()), None, None);
+        let mut meta = super::super::tests::sample_meta();
+        meta.zero_snap_experience = false;
+        meta.default_browser_desktop = "google-chrome.desktop".into();
+        assert!(apply_default_browser_mimeapps(&paths, &meta));
+        let mime = fs::read_to_string(paths.root_path("/etc/xdg/mimeapps.list")).unwrap();
+        assert!(mime.contains("x-scheme-handler/https=google-chrome.desktop"));
     }
 }

@@ -38,7 +38,7 @@
     "auto_gpu_driver": true,
     "multimedia_codecs": true,
     "gaming_ready": true,
-    "windows_like_desktop": true
+    "desktop_layout": "windows"
   },
   "software": {
     "preset_ids": ["gaming"],

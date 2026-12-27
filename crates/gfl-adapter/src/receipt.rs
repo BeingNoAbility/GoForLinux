@@ -73,8 +73,21 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
     if ctx.gaming() {
         badges.push("Gaming & Proton Stack / 游戏运行栈");
     }
-    if x.windows_like_desktop {
-        badges.push("Windows-Like Taskbar / 类 Win 任务栏");
+    match x.desktop_layout {
+        gfl_schema::DesktopLayout::Windows => badges.push("Windows-Like Taskbar / 类 Win 任务栏"),
+        gfl_schema::DesktopLayout::Macos => badges.push("macOS-Like Floating Dock / 类 Mac 悬浮坞"),
+        gfl_schema::DesktopLayout::Ubuntu => badges.push("Ubuntu Dock / Ubuntu 经典侧边栏"),
+    }
+    if x.color_scheme.is_dark() {
+        badges.push("Dark Theme / 深色主题");
+    }
+    if x.night_light {
+        badges.push("Night Light / 护眼夜览");
+    }
+    match x.user_shell {
+        gfl_schema::UserShell::Zsh => badges.push("Zsh Shell"),
+        gfl_schema::UserShell::Fish => badges.push("Fish Shell (Ptyxis)"),
+        gfl_schema::UserShell::Bash => {}
     }
     if x.dev_toolchain {
         badges.push("Dev Toolchain / 开发编译链");

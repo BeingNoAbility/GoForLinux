@@ -173,7 +173,22 @@ async function auditWebStudio(browser) {
       await page.goto(url, { waitUntil: "networkidle" });
       await page.waitForSelector("h1, h2", { timeout: 10000 });
 
-      // Step 1: System
+      // Step 1: System + Personalize Preview Card check
+      const previewFig = page.locator("figure[aria-label*='Ubuntu 26.04 LTS preview']").first();
+      if (!(await previewFig.isVisible())) {
+        console.error(`[FAIL] web/${vp.name}/step1-system: DesktopPreviewCard figure is not visible!`);
+        failures++;
+      } else {
+        await page.getByRole("button", { name: /Dark Developer/i }).first().click();
+        await page.waitForTimeout(150);
+        const updatedLabel = await previewFig.getAttribute("aria-label");
+        if (!updatedLabel || !updatedLabel.includes("dark theme") || !updatedLabel.includes("Tokyo Night")) {
+          console.error(`[FAIL] web/${vp.name}/step1-system: Persona preset did not update preview card (${updatedLabel})`);
+          failures++;
+        } else {
+          console.log(`  [PREVIEW OK] web/${vp.name}: Persona preset updated live preview card cleanly.`);
+        }
+      }
       if (!(await checkNoHorizontalOverflow(page, `web/${vp.name}/step1-system`))) failures++;
       if ((await runAxe(page, `web/${vp.name}/step1-system`)).length > 0) failures++;
 
