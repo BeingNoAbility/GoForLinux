@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   ArrowRight,
   Boxes,
-  Compass,
   Disc,
   Eye,
   MonitorCog,
@@ -21,6 +20,7 @@ import { hasPreflightWarning } from "../lib/preflight";
 import { useAppStore, type StepId } from "../store/appStore";
 import { LivePreviewDock } from "./LivePreviewDock";
 import { PreviewModal, RecipeModal, ToolsModal } from "./Modals";
+import { BrandMark } from "./ui/BrandMark";
 import { Button } from "./ui/Button";
 import { ThemeToggle } from "./ui/ThemeToggle";
 
@@ -118,10 +118,8 @@ export function AppShell({ children }: { children: ReactNode }) {
       {/* Desktop Sidebar */}
       <aside className="hidden md:flex md:w-[228px] xl:w-[244px] shrink-0 h-full bg-surface-0 border-r border-border-subtle flex-col justify-between select-none">
         <div className="p-3.5 border-b border-border-subtle space-y-2.5">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-accent-solid text-accent-on flex items-center justify-center shadow-card shrink-0">
-              <Compass className="w-4 h-4 stroke-[2.25]" aria-hidden="true" />
-            </div>
+          <div className="flex items-center gap-2.5">
+            <BrandMark className="w-8 h-8 shrink-0 drop-shadow-xs" />
             <div className="min-w-0">
               <div className="font-semibold text-sm leading-tight truncate">
                 {t.brand}
@@ -267,9 +265,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <header className="md:hidden bg-surface-0 border-b border-border-subtle shrink-0">
           <div className="flex items-center justify-between gap-2 px-3 py-2">
             <div className="flex items-center gap-2 min-w-0">
-              <div className="w-7 h-7 rounded-lg bg-accent-solid text-accent-on flex items-center justify-center shrink-0">
-                <Compass className="w-4 h-4" aria-hidden="true" />
-              </div>
+              <BrandMark className="w-7 h-7 shrink-0" />
               <span className="font-semibold text-sm truncate">{t.brand}</span>
             </div>
             <div className="flex items-center gap-1.5">

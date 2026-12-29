@@ -11,7 +11,7 @@ const CRC_TABLE = new Uint32Array(256);
 for (let n = 0; n < 256; n++) {
   let c = n;
   for (let k = 0; k < 8; k++) {
-    c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
   }
   CRC_TABLE[n] = c >>> 0;
 }
@@ -34,77 +34,130 @@ function pngChunk(type, data) {
   return Buffer.concat([lenBuf, body, crcBuf]);
 }
 
-function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
-  const v0x = cx - ax;
-  const v0y = cy - ay;
-  const v1x = bx - ax;
-  const v1y = by - ay;
-  const v2x = px - ax;
-  const v2y = py - ay;
-  const dot00 = v0x * v0x + v0y * v0y;
-  const dot01 = v0x * v1x + v0y * v1y;
-  const dot02 = v0x * v2x + v0y * v2y;
-  const dot11 = v1x * v1x + v1y * v1y;
-  const dot12 = v1x * v2x + v1y * v2y;
-  const denom = dot00 * dot11 - dot01 * dot01;
-  if (denom === 0) return false;
-  const inv = 1 / denom;
-  const u = (dot11 * dot02 - dot01 * dot12) * inv;
-  const v = (dot00 * dot12 - dot01 * dot02) * inv;
-  return u >= -0.002 && v >= -0.002 && u + v <= 1.002;
+function sdRoundedBox(px, py, cx, cy, halfW, halfH, r) {
+  const qx = Math.abs(px - cx) - (halfW - r);
+  const qy = Math.abs(py - cy) - (halfH - r);
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
+}
+
+function inLaunchpadGWhite(ux, uy) {
+  // Exact set-theoretic match to the single-contour Launchpad G path in `icon.svg`:
+  //   G bowl center (248, 268), R_out = 136, R_in = 102 (stroke weight W = 34)
+  //   Crossbar: x >= 248, y in [268, 302], clipped cleanly to outer circle (dist <= 136)
+  //   45 deg shaft: |x + y - 516| <= 17 * sqrt(2) bounded by x in [248, 378], y in [138, 268]
+  //   Arrowhead: top [284..378] x [138..172], right [344..378] x [138..232]
+  const cx = 248;
+  const cy = 268;
+  const dx = ux - cx;
+  const dy = uy - cy;
+  const dist = Math.hypot(dx, dy);
+
+  const onGArc = dist >= 102 && dist <= 136 && !(dx > 0 && dy < 0);
+  const onCrossbar = ux >= cx && uy >= cy && uy <= cy + 34 && dist <= 136;
+  const onShaft =
+    ux >= cx &&
+    ux <= 378 &&
+    uy >= 138 &&
+    uy <= cy &&
+    Math.abs(ux + uy - 516) <= 17 * Math.SQRT2;
+  const onArrowTop = ux >= 284 && ux <= 378 && uy >= 138 && uy <= 172;
+  const onArrowRight = ux >= 344 && ux <= 378 && uy >= 138 && uy <= 232;
+
+  return onGArc || onCrossbar || onShaft || onArrowTop || onArrowRight;
+}
+
+function sampleIconPixel(ux, uy) {
+  const distOuter = sdRoundedBox(ux, uy, 256, 256, 232, 232, 112);
+  if (distOuter > 0) {
+    return [0, 0, 0, 0];
+  }
+
+  // Diagonal gradient from upper-right vibrant teal (#14B8A6) through #0E7C73 to deep teal (#084C47)
+  const tRaw = ((468 - ux) * 0.5 + (uy - 36) * 0.5) / 440;
+  const t = Math.max(0, Math.min(1, tRaw));
+  let r;
+  let g;
+  let b;
+  if (t <= 0.52) {
+    const k = t / 0.52;
+    r = 20 + (14 - 20) * k;
+    g = 184 + (124 - 184) * k;
+    b = 166 + (115 - 166) * k;
+  } else {
+    const k = (t - 0.52) / 0.48;
+    r = 14 + (8 - 14) * k;
+    g = 124 + (76 - 124) * k;
+    b = 115 + (71 - 115) * k;
+  }
+
+  // Subtle studio inner rim highlight (x=40..472, rx=98, stroke=3.5, opacity=0.18)
+  const distInner = Math.abs(sdRoundedBox(ux, uy, 256, 256, 216, 216, 98));
+  if (distInner <= 1.75) {
+    const rimA = 0.18;
+    r = r * (1 - rimA) + 255 * rimA;
+    g = g * (1 - rimA) + 255 * rimA;
+    b = b * (1 - rimA) + 255 * rimA;
+  }
+
+  // Warm Ubuntu amber-orange glow + solid spark dot at (412, 104)
+  const sparkDist = Math.hypot(ux - 412, uy - 104);
+  if (sparkDist < 40) {
+    const glowA = 0.55 * (1 - sparkDist / 40);
+    r = r * (1 - glowA) + 249 * glowA;
+    g = g * (1 - glowA) + 115 * glowA;
+    b = b * (1 - glowA) + 22 * glowA;
+  }
+  if (sparkDist <= 18) {
+    return [249, 115, 22, 255];
+  }
+
+  if (inLaunchpadGWhite(ux, uy)) {
+    return [255, 255, 255, 255];
+  }
+
+  return [r, g, b, 255];
 }
 
 function renderRgbaPng(size) {
   const raw = Buffer.alloc(size * (1 + size * 4));
-  const pad = size * 0.047;
-  const radius = size * 0.219;
+  // 4x4 supersampling for crisp anti-aliased edges at every icon resolution (32px..512px)
+  const ss = size <= 64 ? 4 : 2;
+  const invSamples = 1 / (ss * ss);
+  const scale = 512 / size;
 
   for (let y = 0; y < size; y++) {
     const rowOffset = y * (1 + size * 4);
     raw[rowOffset] = 0;
     for (let x = 0; x < size; x++) {
-      const px = x + 0.5;
-      const py = y + 0.5;
-      const qx = Math.max(0, Math.abs(px - size * 0.5) - (size * 0.5 - pad - radius));
-      const qy = Math.max(0, Math.abs(py - size * 0.5) - (size * 0.5 - pad - radius));
-      const distEdge = Math.hypot(qx, qy) - radius;
+      let accR = 0;
+      let accG = 0;
+      let accB = 0;
+      let accA = 0;
+      for (let sy = 0; sy < ss; sy++) {
+        const uy = (y + (sy + 0.5) / ss) * scale;
+        for (let sx = 0; sx < ss; sx++) {
+          const ux = (x + (sx + 0.5) / ss) * scale;
+          const [sr, sg, sb, sa] = sampleIconPixel(ux, uy);
+          const a = sa / 255;
+          accR += sr * a;
+          accG += sg * a;
+          accB += sb * a;
+          accA += a;
+        }
+      }
       const off = rowOffset + 1 + x * 4;
-      if (distEdge > 0.5) {
+      const outA = accA * invSamples;
+      if (outA <= 0.001) {
         raw[off] = 0;
         raw[off + 1] = 0;
         raw[off + 2] = 0;
         raw[off + 3] = 0;
-        continue;
+      } else {
+        raw[off] = Math.min(255, Math.round(accR / accA));
+        raw[off + 1] = Math.min(255, Math.round(accG / accA));
+        raw[off + 2] = Math.min(255, Math.round(accB / accA));
+        raw[off + 3] = Math.min(255, Math.round(outA * 255));
       }
-
-      const alpha = distEdge > -0.5 ? Math.round((0.5 - distEdge) * 255) : 255;
-      // Warm Teal brand gradient (#14B8A6 -> #0E7C73 -> #115E59) matching in-app Compass badge
-      const t = Math.max(0, Math.min(1, (px + py) / (2 * size)));
-      let r = Math.round(20 - t * 3);
-      let g = Math.round(184 - t * 90);
-      let b = Math.round(166 - t * 77);
-
-      const nx = px / size;
-      const ny = py / size;
-      const distCenter = Math.hypot(nx - 0.5, ny - 0.5);
-      // Outer compass ring (r = 0.281, stroke width = 0.055)
-      const onRing = Math.abs(distCenter - 0.281) <= 0.028;
-      // Compass diamond needle pointing NE->SW: (0.656,0.344)-(0.559,0.559)-(0.344,0.656)-(0.441,0.441)
-      const inNeedle =
-        pointInTriangle(nx, ny, 0.656, 0.344, 0.559, 0.559, 0.441, 0.441) ||
-        pointInTriangle(nx, ny, 0.344, 0.656, 0.559, 0.559, 0.441, 0.441);
-      const inHub = distCenter <= 0.043;
-
-      if ((onRing || inNeedle) && !inHub) {
-        r = 255;
-        g = 255;
-        b = 255;
-      }
-
-      raw[off] = r;
-      raw[off + 1] = g;
-      raw[off + 2] = b;
-      raw[off + 3] = alpha;
     }
   }
 
@@ -181,11 +234,11 @@ const png256 = renderRgbaPng(256);
 const png512 = renderRgbaPng(512);
 
 const targets = [
-  { name: "32x32.png", buf: png32, pngSize: 32, isIcns: false },
-  { name: "128x128.png", buf: png128, pngSize: 128, isIcns: false },
-  { name: "128x128@2x.png", buf: png256, pngSize: 256, isIcns: false },
-  { name: "icon_512.png", buf: png512, pngSize: 512, isIcns: false },
-  { name: "icon.png", buf: png512, pngSize: 512, isIcns: false },
+  { name: "32x32.png", buf: png32 },
+  { name: "128x128.png", buf: png128 },
+  { name: "128x128@2x.png", buf: png256 },
+  { name: "icon_512.png", buf: png512 },
+  { name: "icon.png", buf: png512 },
   {
     name: "icon.ico",
     buf: buildIco([
@@ -193,8 +246,6 @@ const targets = [
       { size: 48, png: png48 },
       { size: 256, png: png256 },
     ]),
-    pngSize: null,
-    isIcns: false,
   },
   {
     name: "icon.icns",
@@ -204,8 +255,6 @@ const targets = [
       { ostype: "ic08", png: png256 },
       { ostype: "ic09", png: png512 },
     ]),
-    pngSize: null,
-    isIcns: true,
   },
 ];
 

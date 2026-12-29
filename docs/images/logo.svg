@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="gfl-bg" x1="468" y1="36" x2="44" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#14B8A6"/>
+      <stop offset="0.52" stop-color="#0E7C73"/>
+      <stop offset="1" stop-color="#084C47"/>
+    </linearGradient>
+    <radialGradient id="gfl-spark-glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#F97316" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <!-- Squircle container + subtle studio inner rim -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="url(#gfl-bg)"/>
+  <rect x="40" y="40" width="432" height="432" rx="98" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="3.5"/>
+  <!-- Launchpad G: unified geometric G monogram launching seamlessly into a 45 deg arrow -->
+  <path
+    d="M 248 132 A 136 136 0 1 0 384 268 H 272.04 L 344 196.04 V 232 H 378 V 138 H 284 V 172 H 319.96 L 248 243.96 V 302 H 344.17 A 102 102 0 1 1 248 166 Z"
+    fill="#FFFFFF"
+  />
+  <!-- Warm Ubuntu amber-orange launch spark -->
+  <circle cx="412" cy="104" r="40" fill="url(#gfl-spark-glow)"/>
+  <circle cx="412" cy="104" r="18" fill="#F97316"/>
+</svg>

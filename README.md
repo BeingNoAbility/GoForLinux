@@ -1,6 +1,12 @@
-# GoForLinux
+<p align="center">
+  <img src="docs/images/logo.svg" width="108" height="108" alt="GoForLinux Logo" />
+</p>
 
-**English** | **[简体中文](README.zh-CN.md)**
+<h1 align="center">GoForLinux</h1>
+
+<p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md"><strong>简体中文</strong></a>
+</p>
 
 Want to switch to Linux without spending hours setting up graphics drivers, input methods, app stores, mirrors, and desktop tweaks after installation?  
 **GoForLinux** lets you choose your desktop look, apps, drivers, account, and Wi-Fi *before* creating your bootable drive — so your Ubuntu desktop is ready to use on first boot.

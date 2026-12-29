@@ -1,6 +1,12 @@
-# GoForLinux
+<p align="center">
+  <img src="docs/images/logo.svg" width="108" height="108" alt="GoForLinux Logo" />
+</p>
 
-**[English](README.md)** | **简体中文**
+<h1 align="center">GoForLinux</h1>
+
+<p align="center">
+  <a href="README.md"><strong>English</strong></a> | <strong>简体中文</strong>
+</p>
 
 想把电脑装上 Linux，又不想装完系统花半天折腾显卡驱动、中文输入法、软件源和桌面美化？  
 **GoForLinux** 帮你把这些事全部挪到「制作启动盘」这一步：打开软件勾选好桌面风格、常用软件和账号 Wi-Fi，一键做好启动盘，装完开机就能直接用。
