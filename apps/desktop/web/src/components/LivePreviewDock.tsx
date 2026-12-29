@@ -261,7 +261,11 @@ export function LivePreviewDock({ onOpenConfigPreview }: { onOpenConfigPreview: 
                 <div className="hidden lg:flex py-2 items-baseline justify-between gap-2">
                   <dt className="text-fg-secondary shrink-0">{p.summaryHost}</dt>
                   <dd className="font-mono text-[11px] text-right leading-snug min-w-0 break-words">
-                    {previewModel.usernameLabel}@{previewModel.hostnameLabel}
+                    {!username.trim() && !hostname.trim()
+                      ? p.summaryHostNotSet(
+                          `${previewModel.usernameLabel}@${previewModel.hostnameLabel}`,
+                        )
+                      : `${previewModel.usernameLabel}@${previewModel.hostnameLabel}`}
                     {previewModel.wifiSsid ? ` · ${previewModel.wifiSsid}` : ""}
                   </dd>
                 </div>

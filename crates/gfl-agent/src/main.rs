@@ -353,7 +353,13 @@ fn main() -> ExitCode {
             };
             installer::run_stage_payload(&opts)
         }
-        Commands::MaterializeTogo { cmdline_path } => l2g::run_materialize_togo(&cmdline_path),
+        Commands::MaterializeTogo { cmdline_path } => {
+            let r = l2g::run_materialize_togo(&cmdline_path);
+            if let Err(ref e) = r {
+                l2g::materialize::mlog(&format!("FATAL: {e}"));
+            }
+            r
+        }
         Commands::IsolateHost {
             root_prefix,
             plan_dir,

@@ -280,6 +280,8 @@ export const gflApi = {
       distro,
       intent.software,
       intent.experience.zero_snap_experience,
+      intent.experience.default_browser ?? "auto",
+      Boolean(intent.experience.gaming_ready),
     );
     const recipe = validateRecipe(
       {
@@ -292,12 +294,25 @@ export const gflApi = {
       },
       BUNDLED_CATALOG,
     );
+    const shareHash = encodeRecipeShareHash(recipe);
+    const modeLabel =
+      intent.output.mode === "linux_to_go"
+        ? "Linux To Go (GPT-4 Portable SSD)"
+        : "Ubuntu 26.04 LTS Installer (GPT-3 USB)";
     return {
       adapter_id: `${distro.adapter} (recipe-preview)`,
       distro_id: distro.id,
       volume_label: "CIDATA",
       overlay_paths: ["user-data", "meta-data", "gfl/payload/00-plan-meta.json", "gfl/payload/gfl-agent"],
-      grub_cfg_preview: `# GoForLinux Recipe Studio — ${distro.name}\n# Share hash: ${encodeRecipeShareHash(recipe)}`,
+      grub_cfg_preview: [
+        `# GoForLinux Recipe Studio — ${distro.name}`,
+        `# Target Mode: ${modeLabel}`,
+        `# Region Profile: ${recipe.region_profile}`,
+        `# Live Entry: ${recipe.include_live_entry ? "enabled" : "disabled"}`,
+        "#",
+        "# Share Hash (#r=...):",
+        shareHash,
+      ].join("\n"),
       primary_manifest_path: "recipe.gfl.json",
       primary_manifest_preview: `${JSON.stringify({ recipe, resolved }, null, 2)}\n`,
     };

@@ -479,7 +479,7 @@ pub fn check_disk_safety(disk: &PhysicalDisk, allow_fixed_usb: bool) -> Result<(
     if !disk.removable && !allow_fixed_usb {
         return Err(PlatformError::UnsafeDisk {
             disk_id: disk.disk_id.clone(),
-            reason: "external fixed USB / Thunderbolt drives (HDD/SSD) require explicit opt-in"
+            reason: "external fixed USB / Thunderbolt drives (HDD/SSD) require explicit opt-in (`--allow-fixed-usb` in CLI, or enable \"Show fixed USB SSDs\" in Desktop)"
                 .into(),
         });
     }

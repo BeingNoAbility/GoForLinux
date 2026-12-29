@@ -120,8 +120,8 @@ export function PreviewModal({ open, onClose }: { open: boolean; onClose: () => 
           </button>
         </div>
 
-        {/* Hide duplicate visual monitor on lg+ where LivePreviewDock is already visible */}
-        <div className="lg:hidden">
+        {/* Hide duplicate visual monitor on lg+ (LivePreviewDock visible) and narrow mobile (< sm) */}
+        <div className="hidden sm:block lg:hidden">
           <DesktopPreviewCard model={previewModel} compact uiLang={uiLang} />
         </div>
 
@@ -184,7 +184,7 @@ export function PreviewModal({ open, onClose }: { open: boolean; onClose: () => 
             <div className="text-[11px] text-fg-secondary font-mono">
               {preview.adapter_id} · {preview.volume_label} ({preview.overlay_paths.length} files)
             </div>
-            <pre className="p-3 rounded-lg bg-surface-1 border border-border-subtle text-[11px] font-mono overflow-x-auto max-h-80">
+            <pre className="p-3 rounded-lg bg-surface-1 border border-border-subtle text-[11px] font-mono overflow-x-auto whitespace-pre-wrap break-all max-h-80">
               {activeSource}
             </pre>
           </div>

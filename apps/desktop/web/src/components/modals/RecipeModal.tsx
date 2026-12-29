@@ -1,5 +1,6 @@
-import { useId, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Download, ShieldCheck, Upload, X } from "lucide-react";
+import { formatRecipeError } from "../../i18n/advisories";
 import { gflApi } from "../../lib/ipc";
 import { importRecipeTextOrShare } from "../../lib/recipe";
 import { useAppStore } from "../../store/appStore";
@@ -10,6 +11,7 @@ const MAX_RECIPE_UPLOAD_BYTES = 65_536;
 
 export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const t = useAppStore((s) => s.t);
+  const uiLang = useAppStore((s) => s.uiLang);
   const isTauri = useAppStore((s) => s.isTauri);
   const catalog = useAppStore((s) => s.catalog);
   const buildPreviewIntent = useAppStore((s) => s.buildPreviewIntent);
@@ -20,6 +22,17 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
   const [status, setStatus] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
 
+  useEffect(() => {
+    if (!open) {
+      setStatus(null);
+      setCopied(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    setStatus(null);
+  }, [uiLang]);
+
   const parsedPreview = useMemo(() => {
     const trimmed = input.trim();
     if (!trimmed) return null;
@@ -28,10 +41,10 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
     } catch (e) {
       return {
         recipe: null,
-        error: e instanceof Error ? e.message : String(e),
+        error: formatRecipeError(e, uiLang),
       };
     }
-  }, [input, catalog]);
+  }, [input, catalog, uiLang]);
 
   const handleDownloadJson = async () => {
     setStatus(null);
@@ -152,7 +165,10 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
           aria-label={t.modals.recipeImportPlaceholder}
           placeholder={t.modals.recipeImportPlaceholder}
           value={input}
-          onChange={(e) => setInput(e.target.value)}
+          onChange={(e) => {
+            setInput(e.target.value);
+            setStatus(null);
+          }}
           className="w-full p-2.5 rounded-lg bg-surface-1 border border-border-control text-xs font-mono"
         />
 
@@ -165,7 +181,9 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
                 {t.modals.recipeSecuritySummary(
                   parsedPreview.recipe.software.curated_ids.length,
                   parsedPreview.recipe.software.flatpak_ids.length,
-                  parsedPreview.recipe.experience.container_runtime ?? "none",
+                  t.system.containers[
+                    parsedPreview.recipe.experience.container_runtime ?? "none"
+                  ],
                   Boolean(parsedPreview.recipe.experience.dev_toolchain),
                 )}
               </span>
@@ -191,10 +209,13 @@ export function RecipeModal({ open, onClose }: { open: boolean; onClose: () => v
             onClick={async () => {
               try {
                 const rec = await importRecipeText(input);
-                setStatus(t.modals.recipeApplied(rec.name ?? rec.distro_id));
+                const distroName =
+                  catalog.distros.find((d) => d.id === rec.distro_id)?.name ??
+                  rec.distro_id;
+                setStatus(t.modals.recipeApplied(rec.name ?? distroName));
                 setInput("");
               } catch (e) {
-                setStatus(e instanceof Error ? e.message : String(e));
+                setStatus(formatRecipeError(e, uiLang));
               }
             }}
           >

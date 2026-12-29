@@ -219,8 +219,12 @@ export function AppsCapabilitiesCard() {
       <section className="rounded-xl bg-surface-2 border border-border-subtle p-4 shadow-card space-y-3">
         <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
           <HardDriveDownload className="w-4 h-4 text-accent-fg" aria-hidden="true" />
-          {t.system.advancedTitle}
+          {isTauri ? t.system.advancedTitle : t.system.webAdvancedTitle}
         </h2>
+
+        {!isTauri && (
+          <p className="text-xs text-fg-secondary">{t.system.webOfflineDesktopHint}</p>
+        )}
 
         {isTauri && output.mode !== "vm_seed" && (
           <div className="space-y-2">

@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
@@ -6,6 +7,15 @@ import tailwindcss from "@tailwindcss/vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const host = process.env.TAURI_DEV_HOST;
+const pkgVersion = (() => {
+  try {
+    const raw = fs.readFileSync(path.join(__dirname, "package.json"), "utf8");
+    const parsed = JSON.parse(raw) as { version?: string };
+    return typeof parsed.version === "string" ? parsed.version : "";
+  } catch {
+    return "";
+  }
+})();
 
 export default defineConfig(({ command, mode }) => {
   const appMode =
@@ -39,6 +49,7 @@ export default defineConfig(({ command, mode }) => {
     clearScreen: false,
     define: {
       __GFL_APP_MODE__: JSON.stringify(appMode),
+      __GFL_APP_VERSION__: JSON.stringify(pkgVersion),
     },
     resolve: {
       preserveSymlinks: true,

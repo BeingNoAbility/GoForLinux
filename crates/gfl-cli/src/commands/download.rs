@@ -65,6 +65,7 @@ pub async fn resolve_cli_offline_cache(
 ) -> Result<ResolvedOfflineCache, CliError> {
     let client = gfl_engine::build_http_client_for_proxy(&intent.network.proxy)?;
     let cache_root = default_cache_root().join("offline-packages");
+    let mut last_printed: Option<(usize, String)> = None;
     let resolved = resolve_offline_cache(
         &client,
         OfflineCacheRequest {
@@ -87,6 +88,11 @@ pub async fn resolve_cli_offline_cache(
                 bytes_done,
                 bytes_total,
             } if bytes_done == bytes_total && bytes_total > 0 => {
+                let key = (item_index, label.clone());
+                if last_printed.as_ref() == Some(&key) {
+                    return;
+                }
+                last_printed = Some(key);
                 let mib = bytes_done as f64 / (1024.0 * 1024.0);
                 if item_index > 0 {
                     eprintln!("   [{item_index}/{item_total}] cached {label} ({mib:.1} MiB)");
@@ -197,6 +203,7 @@ pub async fn cmd_prefetch_packages(
     let _ = cat.distro(&intent.target.distro_id)?;
     let client = gfl_engine::build_http_client_for_proxy(&intent.network.proxy)?;
     let cache_root = default_cache_root().join("offline-packages");
+    let mut last_printed: Option<(usize, String)> = None;
     let manifest = prefetch_offline_bundle_with_request(
         &client,
         &OfflineBundleRequest {
@@ -218,6 +225,11 @@ pub async fn cmd_prefetch_packages(
                 && bytes_done == bytes_total
                 && bytes_total > 0
             {
+                let key = (item_index, label.clone());
+                if last_printed.as_ref() == Some(&key) {
+                    return;
+                }
+                last_printed = Some(key);
                 if item_index > 0 {
                     eprintln!("   [{item_index}/{item_total}] {label}");
                 } else {

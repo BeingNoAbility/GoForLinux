@@ -27,6 +27,24 @@ pub fn staged_payload_filename(idx: usize, f: &InstalledFile) -> String {
     format!("{idx:02}-{basename}")
 }
 
+fn is_safe_kernel_locale_token(locale: &str) -> bool {
+    !locale.is_empty()
+        && locale.len() <= 32
+        && locale
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+pub(crate) fn short_grub_distro_label(distro: &DistroSpec) -> String {
+    let base = distro.name.split('(').next().unwrap_or(&distro.name).trim();
+    let ascii: String = base.chars().filter(char::is_ascii).collect();
+    if ascii.is_empty() {
+        "Ubuntu".to_string()
+    } else {
+        ascii.chars().take(24).collect()
+    }
+}
+
 fn url_has_credentials(url: &str) -> bool {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
@@ -362,30 +380,31 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             ));
         }
 
+        let short_name = short_grub_distro_label(distro);
         let mut entries = vec![BootEntry::standard(
             BootEntryKind::SafeInstall,
-            format!(
-                "GoForLinux: Safe Preconfigured Install of {} (Confirm Disk Only)",
-                distro.name
-            ),
+            format!("GoForLinux: Safe Install {short_name} (Pick Disk)"),
             vec!["autoinstall".into(), "gfl.mode=safe".into()],
         )];
         if intent.target.include_live_entry {
             entries.push(BootEntry::standard(
                 BootEntryKind::TryLive,
-                format!("Try {} Live Desktop (No Changes to This PC)", distro.name),
+                format!("Try {short_name} Live (No Changes to This PC)"),
                 vec![],
             ));
         }
         if wipe_enabled {
             entries.push(BootEntry::standard(
                 BootEntryKind::FullWipe,
-                format!(
-                    "GoForLinux: Full Unattended Install of {} (ERASES ENTIRE DISK)",
-                    distro.name
-                ),
+                format!("GoForLinux: Full Wipe {short_name} (ERASES DISK)"),
                 vec!["autoinstall".into(), "gfl.mode=wipe".into()],
             ));
+        }
+
+        let mut base_args = Vec::new();
+        let trimmed_locale = intent.localization.locale.trim();
+        if is_safe_kernel_locale_token(trimmed_locale) {
+            base_args.push(format!("locale={trimmed_locale}"));
         }
 
         let boot_menu = BootMenu {
@@ -393,7 +412,7 @@ impl DistroAdapter for UbuntuSubiquityAdapter {
             timeout_secs: 15,
             default_kernel: "/casper/vmlinuz".into(),
             default_initrd: "/casper/initrd".into(),
-            default_base_args: vec![],
+            default_base_args: base_args,
             default_post_args: vec!["quiet".into(), "splash".into()],
             uses_triple_dash: true,
             entries,

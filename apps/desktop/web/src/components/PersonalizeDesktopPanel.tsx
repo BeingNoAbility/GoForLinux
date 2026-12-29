@@ -155,7 +155,7 @@ export function PersonalizeDesktopPanel() {
                   aria-pressed={active}
                   title={isZh ? sw.zh : sw.en}
                   onClick={() => setExperience({ accent_color: sw.id })}
-                  className={`w-7 h-7 rounded-full border-2 transition cursor-pointer flex items-center justify-center ${
+                  className={`gfl-touch-target w-7 h-7 rounded-full border-2 transition cursor-pointer flex items-center justify-center ${
                     active
                       ? "border-fg-primary scale-110 ring-2 ring-accent-soft"
                       : "border-transparent hover:scale-105"

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use gfl_platform::native_host_service;
 use gfl_schema::{
     ContainerRuntime, DesktopLayout, ExperienceConfig, GflRecipe, IdentityConfig,
-    LocalizationConfig, RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection, TargetConfig,
-    UserIntent, hash_password_yescrypt,
+    LocalizationConfig, OutputMode, RegionProfile, RemoteCatalog, SafetyMode, SoftwareSelection,
+    TargetConfig, UserIntent, hash_password_yescrypt,
 };
 
 use crate::EngineError;
@@ -58,6 +58,8 @@ pub struct InitIntentParams<'a> {
     pub timezone: Option<&'a str>,
     pub keyboard: Option<&'a str>,
     pub use_mirrors: bool,
+    pub output_mode: OutputMode,
+    pub shared_exfat_gib: Option<u16>,
 }
 
 pub fn build_initialized_intent(
@@ -160,6 +162,14 @@ pub fn build_initialized_intent(
         intent.localization.keyboard_layout = kb.to_string();
     }
     intent.mirrors.use_mirrors = params.use_mirrors;
+    intent.output.mode = params.output_mode;
+    if let Some(gib) = params.shared_exfat_gib {
+        intent.output.togo_shared_exfat_gib = gib;
+    }
+    if intent.output.mode == OutputMode::LinuxToGo {
+        intent.target.safety_mode = SafetyMode::InteractiveStorage;
+        intent.experience.auto_gpu_driver = false;
+    }
 
     if let Err(errs) = intent.validate() {
         return Err(EngineError::Validation(
@@ -216,6 +226,8 @@ mod tests {
                 timezone: Some("Asia/Shanghai"),
                 keyboard: Some("us"),
                 use_mirrors: true,
+                output_mode: OutputMode::UsbUefi,
+                shared_exfat_gib: None,
             },
         )
         .unwrap();

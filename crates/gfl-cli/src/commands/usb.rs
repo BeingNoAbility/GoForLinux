@@ -8,7 +8,8 @@ use gfl_engine::download::{
 };
 use gfl_engine::usb::{
     UsbFlashSpec, build_virtual_usb_image_with_options, flash_raw_iso_passthrough,
-    flash_usb_direct_cancellable, restore_usb_full_capacity, verify_usb_path_or_device,
+    flash_usb_direct_cancellable, restore_usb_full_capacity,
+    verify_usb_path_or_device_with_progress,
 };
 use gfl_engine::{build_http_client_for_proxy, default_cache_root};
 use gfl_platform::native_disk_service;
@@ -18,6 +19,34 @@ use gfl_usb::{UsbWriteOptions, export_vm_seed_iso};
 use crate::commands::CliError;
 use crate::commands::download::{make_cli_download_logger, resolve_cli_offline_cache};
 use crate::commands::recipe::{load_intent, resolve_secrets_passphrase};
+
+fn make_cli_write_logger(write_label: &'static str) -> impl FnMut(gfl_usb::WriteProgress) {
+    let mut last_pct = 101u64;
+    let mut verifying = false;
+    move |p| {
+        if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total) {
+            if !verifying && last_pct <= 100 && pct < last_pct {
+                verifying = true;
+                last_pct = 101;
+            }
+            if pct != last_pct && pct.is_multiple_of(10) {
+                let phase = if verifying {
+                    "verifying readback"
+                } else {
+                    write_label
+                };
+                let item = p.current.trim();
+                let detail = if item.is_empty() {
+                    if pct == 100 { "done" } else { "streaming" }
+                } else {
+                    item
+                };
+                eprintln!("   {phase}: {pct}% ({detail})");
+                last_pct = pct;
+            }
+        }
+    }
+}
 
 pub fn cmd_export_vm(
     cat: &RemoteCatalog,
@@ -122,8 +151,9 @@ pub async fn cmd_build_virtual_usb(
         l2g_min_disk_bytes_override: virtual_bytes,
         l2g_virtual_disk_bytes: virtual_bytes,
     };
+    let mut progress = make_cli_write_logger("building virtual USB");
     let (report, vrep) =
-        build_virtual_usb_image_with_options(&args.iso, &payload, &args.out, opts, &mut |_| {})?;
+        build_virtual_usb_image_with_options(&args.iso, &payload, &args.out, opts, &mut progress)?;
     println!(
         "Built & verified UEFI {:?} virtual USB ({} files, {} verified hashes, {} MiB) -> {}",
         report.layout,
@@ -246,7 +276,7 @@ pub async fn cmd_flash_usb(cat: &RemoteCatalog, args: FlashUsbCliArgs) -> Result
     )?;
 
     let svc = native_disk_service();
-    let mut last_pct = 101u64;
+    let mut progress = make_cli_write_logger("writing USB");
     let res = flash_usb_direct_cancellable(
         svc.as_ref(),
         UsbFlashSpec {
@@ -260,15 +290,7 @@ pub async fn cmd_flash_usb(cat: &RemoteCatalog, args: FlashUsbCliArgs) -> Result
             offline_cache_dir: resolved.stage_dir.clone(),
             cancel: None,
         },
-        &mut |p| {
-            if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total)
-                && pct != last_pct
-                && pct.is_multiple_of(10)
-            {
-                eprintln!("   writing USB: {pct}% ({})", p.current);
-                last_pct = pct;
-            }
-        },
+        &mut progress,
     )?;
     println!(
         "Flashed & verified {} ({}, layout={:?}, {} files, {} verified hashes)",
@@ -295,7 +317,7 @@ pub fn cmd_flash_raw_iso(
         ));
     }
     let svc = native_disk_service();
-    let mut last_pct = 101u64;
+    let mut progress = make_cli_write_logger("raw ISO pass-through");
     let (canon_id, rep) = flash_raw_iso_passthrough(
         svc.as_ref(),
         gfl_engine::usb::RawIsoFlashSpec {
@@ -306,15 +328,7 @@ pub fn cmd_flash_raw_iso(
             expected_serial: expected_serial.as_deref(),
             cancel: None,
         },
-        &mut |p| {
-            if let Some(pct) = (p.bytes_done * 100).checked_div(p.bytes_total)
-                && pct != last_pct
-                && pct.is_multiple_of(10)
-            {
-                eprintln!("   raw ISO pass-through: {pct}% ({})", p.current);
-                last_pct = pct;
-            }
-        },
+        &mut progress,
     )?;
     println!(
         "Flashed & verified raw ISO pass-through -> {} ({} MiB, sha256={})",
@@ -327,7 +341,18 @@ pub fn cmd_flash_raw_iso(
 
 pub fn cmd_verify_usb(disk: String, allow_fixed_usb: bool, json: bool) -> Result<(), CliError> {
     let svc = native_disk_service();
-    let r = verify_usb_path_or_device(svc.as_ref(), &disk, allow_fixed_usb)?;
+    let r = if json {
+        verify_usb_path_or_device_with_progress(svc.as_ref(), &disk, allow_fixed_usb, &mut |_| {})?
+    } else {
+        eprintln!("Verifying `{disk}` (read-only GPT + SHA-256 check)...");
+        let mut progress = make_cli_write_logger("verifying readback");
+        verify_usb_path_or_device_with_progress(
+            svc.as_ref(),
+            &disk,
+            allow_fixed_usb,
+            &mut progress,
+        )?
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {

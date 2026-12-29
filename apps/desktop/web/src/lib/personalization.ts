@@ -170,7 +170,7 @@ export const PERSONA_PRESETS: PersonaPresetSpec[] = [
     id: "dark_dev",
     enName: "Dark Developer",
     zhName: "深色极客终端",
-    enDesc: "Dark Blue · Zsh + JetBrains Mono · Tokyo Night · Caps->Ctrl",
+    enDesc: "Dark Blue · Zsh + JetBrains Mono · Tokyo Night · Caps to Ctrl",
     zhDesc: "深邃蓝 · Zsh + JetBrains 字体 · Tokyo Night · Caps 改 Ctrl",
     experience: {
       desktop_layout: "ubuntu",

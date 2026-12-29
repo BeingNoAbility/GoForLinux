@@ -73,10 +73,11 @@ export function resolveSoftwareForDistro(
   selection: SoftwareSelection,
   zeroSnapExperience = true,
   defaultBrowser: DefaultBrowser = "auto",
+  explicitGamingReady = false,
 ): ResolvedDistroSoftware {
   const curatedIds: string[] = [];
   const flatpakIds: string[] = [];
-  let gamingReady = false;
+  let gamingReady = Boolean(explicitGamingReady);
   let needsFfmpegFull = false;
 
   const pushUniq = (arr: string[], v: string) => {

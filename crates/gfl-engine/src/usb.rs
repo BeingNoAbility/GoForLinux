@@ -26,6 +26,28 @@ pub struct ResolvedTargetDisk {
     pub serial: Option<String>,
 }
 
+fn missing_disk_error(
+    svc: &dyn DiskService,
+    disk_id: &str,
+    allow_fixed_usb: bool,
+) -> PlatformError {
+    if !allow_fixed_usb
+        && let Ok(all_usb) = svc.list_usb_disks(true)
+        && let Some(fixed) = all_usb
+            .iter()
+            .find(|d| disk_ids_match(&d.disk_id, disk_id) && !d.removable)
+    {
+        return PlatformError::UnsafeDisk {
+            disk_id: fixed.disk_id.clone(),
+            reason: format!(
+                "{} is a fixed external USB/Thunderbolt SSD; re-run with `--allow-fixed-usb` to target it explicitly",
+                fixed.model
+            ),
+        };
+    }
+    PlatformError::DiskNotFound(disk_id.to_string())
+}
+
 pub fn resolve_and_verify_target_disk(
     svc: &dyn DiskService,
     disk_id: &str,
@@ -38,7 +60,7 @@ pub fn resolve_and_verify_target_disk(
     let found = disks
         .iter()
         .find(|d| disk_ids_match(&d.disk_id, disk_id))
-        .ok_or_else(|| PlatformError::DiskNotFound(disk_id.to_string()))?;
+        .ok_or_else(|| missing_disk_error(svc, disk_id, allow_fixed_usb))?;
     verify_disk_identity(found, expected_size, expected_serial)?;
     Ok(ResolvedTargetDisk {
         disk_id: found.disk_id.clone(),
@@ -57,8 +79,19 @@ pub fn restore_usb_full_capacity(
     expected_size: Option<u64>,
     expected_serial: Option<&str>,
 ) -> Result<RestoredUsb, EngineError> {
-    let mut raw =
-        svc.open_raw_usb_verified(disk_id, allow_fixed_usb, expected_size, expected_serial)?;
+    let target = resolve_and_verify_target_disk(
+        svc,
+        disk_id,
+        allow_fixed_usb,
+        expected_size,
+        expected_serial,
+    )?;
+    let mut raw = svc.open_raw_usb_verified(
+        &target.disk_id,
+        allow_fixed_usb,
+        Some(target.size_bytes),
+        target.serial.as_deref(),
+    )?;
     let canon_id = raw.disk_id.clone();
     let size_bytes = raw.size_bytes;
     let rep = restore_usb_device(&mut raw.file, raw.size_bytes, raw.sector_align, label)?;
@@ -80,10 +113,37 @@ pub fn verify_usb_device_checked(
     expected_size: Option<u64>,
     expected_serial: Option<&str>,
 ) -> Result<UsbVerifyReport, EngineError> {
+    verify_usb_device_checked_with_progress(
+        svc,
+        disk_id,
+        allow_fixed_usb,
+        expected_size,
+        expected_serial,
+        &mut |_| {},
+    )
+}
+
+pub fn verify_usb_device_checked_with_progress<F>(
+    svc: &dyn DiskService,
+    disk_id: &str,
+    allow_fixed_usb: bool,
+    expected_size: Option<u64>,
+    expected_serial: Option<&str>,
+    on_progress: &mut F,
+) -> Result<UsbVerifyReport, EngineError>
+where
+    F: FnMut(WriteProgress),
+{
     let mut raw =
-        svc.open_raw_usb_readonly(disk_id, allow_fixed_usb, expected_size, expected_serial)?;
+        match svc.open_raw_usb_readonly(disk_id, allow_fixed_usb, expected_size, expected_serial) {
+            Ok(r) => r,
+            Err(PlatformError::DiskNotFound(_)) if !allow_fixed_usb => {
+                return Err(missing_disk_error(svc, disk_id, allow_fixed_usb).into());
+            }
+            Err(e) => return Err(e.into()),
+        };
     let rep =
-        verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align, &mut |_| {})?;
+        verify_usb_image_aligned(&mut raw.file, raw.size_bytes, raw.sector_align, on_progress)?;
     raw.finish()?;
     Ok(rep)
 }
@@ -91,8 +151,18 @@ pub fn verify_usb_device_checked(
 /// Verify a local virtual USB `.img` regular file strictly without following symlinks and
 /// without ever falling back to unpinned block-device access.
 pub fn verify_usb_image_file(path: &Path) -> Result<UsbVerifyReport, EngineError> {
+    verify_usb_image_file_with_progress(path, &mut |_| {})
+}
+
+pub fn verify_usb_image_file_with_progress<F>(
+    path: &Path,
+    on_progress: &mut F,
+) -> Result<UsbVerifyReport, EngineError>
+where
+    F: FnMut(WriteProgress),
+{
     let (mut f, meta) = open_regular_file_nofollow(path)?;
-    Ok(verify_usb_image(&mut f, meta.len(), &mut |_| {})?)
+    Ok(verify_usb_image(&mut f, meta.len(), on_progress)?)
 }
 
 pub fn verify_usb_path_or_device(
@@ -100,6 +170,18 @@ pub fn verify_usb_path_or_device(
     disk_or_img: &str,
     allow_fixed_usb: bool,
 ) -> Result<UsbVerifyReport, EngineError> {
+    verify_usb_path_or_device_with_progress(svc, disk_or_img, allow_fixed_usb, &mut |_| {})
+}
+
+pub fn verify_usb_path_or_device_with_progress<F>(
+    svc: &dyn DiskService,
+    disk_or_img: &str,
+    allow_fixed_usb: bool,
+    on_progress: &mut F,
+) -> Result<UsbVerifyReport, EngineError>
+where
+    F: FnMut(WriteProgress),
+{
     let as_path = Path::new(disk_or_img);
     if let Ok(meta) = std::fs::symlink_metadata(as_path) {
         if meta.file_type().is_symlink() {
@@ -109,10 +191,17 @@ pub fn verify_usb_path_or_device(
             )));
         }
         if meta.file_type().is_file() {
-            return verify_usb_image_file(as_path);
+            return verify_usb_image_file_with_progress(as_path, on_progress);
         }
     }
-    verify_usb_device_checked(svc, disk_or_img, allow_fixed_usb, None, None)
+    verify_usb_device_checked_with_progress(
+        svc,
+        disk_or_img,
+        allow_fixed_usb,
+        None,
+        None,
+        on_progress,
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -330,6 +419,84 @@ mod tests {
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             Err(PlatformError::DiskNotFound(disk_id.to_string()))
         }
+    }
+
+    #[test]
+    fn missing_fixed_usb_returns_actionable_allow_fixed_usb_hint_without_leaking_internal_disks() {
+        struct FixedUsbMockDiskService;
+        impl DiskService for FixedUsbMockDiskService {
+            fn list_usb_disks(
+                &self,
+                include_fixed_usb: bool,
+            ) -> Result<Vec<PhysicalDisk>, PlatformError> {
+                if include_fixed_usb {
+                    Ok(vec![PhysicalDisk {
+                        disk_number: 2,
+                        disk_id: r"\\.\PhysicalDrive2".into(),
+                        model: "SSK USB NVMe SSD".into(),
+                        serial: Some("SSK-001".into()),
+                        size_bytes: 256 * 1024 * 1024 * 1024,
+                        bus: gfl_platform::StorageBus::Usb,
+                        removable: false,
+                        is_system_disk: false,
+                        is_ssd_like: Some(true),
+                        volumes: vec![],
+                    }])
+                } else {
+                    Ok(vec![])
+                }
+            }
+            fn open_raw_usb_verified(
+                &self,
+                _: &str,
+                _: bool,
+                _: Option<u64>,
+                _: Option<&str>,
+            ) -> Result<RawUsbDevice, PlatformError> {
+                unreachable!()
+            }
+            fn open_raw_usb_readonly(
+                &self,
+                disk_id: &str,
+                _: bool,
+                _: Option<u64>,
+                _: Option<&str>,
+            ) -> Result<RawUsbDevice, PlatformError> {
+                Err(PlatformError::DiskNotFound(disk_id.to_string()))
+            }
+        }
+
+        let err = resolve_and_verify_target_disk(
+            &FixedUsbMockDiskService,
+            "PhysicalDrive2",
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--allow-fixed-usb"), "{msg}");
+        assert!(msg.contains("SSK USB NVMe SSD"), "{msg}");
+
+        let verify_err = verify_usb_device_checked(
+            &FixedUsbMockDiskService,
+            "PhysicalDrive2",
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(verify_err.to_string().contains("--allow-fixed-usb"));
+
+        let missing_err = resolve_and_verify_target_disk(
+            &FixedUsbMockDiskService,
+            "PhysicalDrive0",
+            false,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(!missing_err.to_string().contains("--allow-fixed-usb"));
     }
 
     #[test]

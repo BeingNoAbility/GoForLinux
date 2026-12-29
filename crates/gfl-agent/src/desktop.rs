@@ -118,6 +118,42 @@ fn send_desktop_notify(urgency: Option<&str>, icon: &str, title: &str, body: &st
         .status();
 }
 
+fn is_online_finish_unit_failed(paths: &AgentPaths) -> bool {
+    if paths.is_sandboxed() || !command_exists("systemctl") {
+        return false;
+    }
+    Command::new("systemctl")
+        .args([
+            "show",
+            "-p",
+            "ActiveState",
+            "--value",
+            "gfl-online-finish.service",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "failed")
+}
+
+/// True while Stage 1 (`firstboot`) has not finished OR Stage 2 (`gfl-online-finish.service`)
+/// is armed (`multi-user.target.wants` symlink + unit file present, `online-finish.done` absent)
+/// and has not failed.
+fn is_background_setup_pending(paths: &AgentPaths, online_unit_failed: bool) -> bool {
+    if !paths.is_done("firstboot") {
+        return true;
+    }
+    !paths.is_done("online-finish")
+        && !online_unit_failed
+        && paths
+            .root_path("/etc/systemd/system/gfl-online-finish.service")
+            .is_file()
+        && paths
+            .root_path("/etc/systemd/system/multi-user.target.wants/gfl-online-finish.service")
+            .symlink_metadata()
+            .is_ok()
+}
+
 /// Unprivileged XDG autostart notification run on graphical user login.
 pub fn run_desktop_check(paths: &AgentPaths) {
     let meta = paths.load_meta().ok();
@@ -157,7 +193,7 @@ pub fn run_desktop_check(paths: &AgentPaths) {
         }
     }
 
-    if !paths.is_done("firstboot") {
+    if is_background_setup_pending(paths, is_online_finish_unit_failed(paths)) {
         if is_zh {
             send_desktop_notify(
                 None,
@@ -824,5 +860,37 @@ mod tests {
 
         let ub_tip = format_nvidia_mok_doctor_tip();
         assert!(ub_tip.contains("ubuntu-drivers install"));
+    }
+
+    #[test]
+    fn background_setup_pending_covers_stage1_stage2_armed_failed_and_crashed_states() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(d.path().to_path_buf()), None, None);
+
+        // 1. Stage 1 still running -> pending
+        assert!(is_background_setup_pending(&paths, false));
+
+        // 2. Stage 1 finished & crashed with orphaned unit file (NO wants link) -> NOT pending
+        paths.mark_done("firstboot");
+        let unit = paths.root_path("/etc/systemd/system/gfl-online-finish.service");
+        crate::sys::write_file_mode(&unit, b"[Unit]\n", 0o644).unwrap();
+        assert!(!is_background_setup_pending(&paths, false));
+
+        // 3. Stage 2 armed (unit file + multi-user.target.wants entry) -> pending
+        let wants = paths.root_path("/etc/systemd/system/multi-user.target.wants");
+        fs::create_dir_all(&wants).unwrap();
+        let want_entry = wants.join("gfl-online-finish.service");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&unit, &want_entry).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&want_entry, b"").unwrap();
+        assert!(is_background_setup_pending(&paths, false));
+
+        // 4. Stage 2 failed -> NOT pending (surface retry banner!)
+        assert!(!is_background_setup_pending(&paths, true));
+
+        // 5. Stage 2 completed (`online-finish.done` set) -> NOT pending
+        paths.mark_done("online-finish");
+        assert!(!is_background_setup_pending(&paths, false));
     }
 }

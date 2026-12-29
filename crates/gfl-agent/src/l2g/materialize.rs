@@ -18,7 +18,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gfl_schema::{L2G_ROOT_VOLUME_LABEL, TargetPlanMeta};
 
@@ -45,7 +46,18 @@ fn open_materialize_log() -> std::io::Result<File> {
     opts.open(MATERIALIZE_LOG)
 }
 
-pub(super) fn mlog(msg: &str) {
+fn open_tty_nonblocking(tty: &str) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    opts.open(tty)
+}
+
+pub(crate) fn mlog(msg: &str) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -55,14 +67,108 @@ pub(super) fn mlog(msg: &str) {
         let _ = f.write_all(line.as_bytes());
     }
     for tty in ["/dev/tty1", "/dev/ttyS0"] {
-        if let Ok(mut f) = OpenOptions::new().write(true).open(tty) {
+        if let Ok(mut f) = open_tty_nonblocking(tty) {
             let _ = f.write_all(line.as_bytes());
         }
     }
     let _ = std::io::stderr().write_all(line.as_bytes());
 }
 
+fn tty1_banner(step: u8, total: u8, msg: &str) {
+    let line = format!("\n[GoForLinux Linux To Go] [{step}/{total}] {msg}\n");
+    if let Ok(mut f) = open_tty_nonblocking("/dev/tty1") {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::useless_conversion)]
+fn fs_used_bytes(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    let blocks = u64::from(st.f_blocks);
+    let bfree = u64::from(st.f_bfree);
+    let frsize = u64::from(st.f_frsize);
+    Some(blocks.saturating_sub(bfree).saturating_mul(frsize))
+}
+
+#[cfg(not(unix))]
+fn fs_used_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
+/// RAII 15-second progress heartbeat during `S3` `rsync` using `statvfs` (zero open FDs under
+/// `/mnt/togo-root`, joins in `<10ms` on Drop even on `Err` so `umount` never hits `EBUSY`).
+struct RsyncHeartbeatGuard {
+    signal: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RsyncHeartbeatGuard {
+    fn start(target_root: PathBuf, started: Instant) -> Self {
+        let signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let sig_bg = Arc::clone(&signal);
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*sig_bg;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*done {
+                let (next, _) = cvar
+                    .wait_timeout(done, Duration::from_secs(15))
+                    .unwrap_or_else(|e| e.into_inner());
+                done = next;
+                if *done {
+                    break;
+                }
+                let elapsed = started.elapsed().as_secs();
+                if let Some(used) = fs_used_bytes(&target_root) {
+                    let mib = used >> 20;
+                    let gib = used as f64 / (1024.0 * 1024.0 * 1024.0);
+                    mlog(&format!(
+                        "S3_OVERLAY_RSYNC_PROGRESS elapsed_sec={elapsed} copied_mib={mib}"
+                    ));
+                    tty1_banner(
+                        3,
+                        5,
+                        &format!(
+                            "Copying Ubuntu 26.04 LTS system... {gib:.1} GiB copied ({elapsed}s elapsed)"
+                        ),
+                    );
+                } else {
+                    mlog(&format!("S3_OVERLAY_RSYNC_PROGRESS elapsed_sec={elapsed}"));
+                }
+            }
+        });
+        Self {
+            signal,
+            handle: Some(handle),
+        }
+    }
+}
+
+impl Drop for RsyncHeartbeatGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.signal;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 pub(super) fn run_checked(bin: &str, args: &[&str], env: &[(&str, &str)]) -> Result<(), String> {
+    if let Ok(mut f) = open_materialize_log() {
+        let _ = writeln!(f, "$ {bin} {}", args.join(" "));
+        let _ = f.flush();
+    }
     let mut cmd = Command::new(bin);
     cmd.args(args);
     for &(k, v) in env {
@@ -72,7 +178,6 @@ pub(super) fn run_checked(bin: &str, args: &[&str], env: &[(&str, &str)]) -> Res
         .output()
         .map_err(|e| format!("spawn `{bin}` failed: {e}"))?;
     if let Ok(mut f) = open_materialize_log() {
-        let _ = writeln!(f, "$ {bin} {}", args.join(" "));
         if !out.stdout.is_empty() {
             let _ = f.write_all(&out.stdout);
         }
@@ -478,14 +583,25 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
     }
 
     let _ = Command::new("systemctl")
-        .args(["stop", "gdm", "gdm3", "ubuntu-desktop-bootstrap"])
+        .args([
+            "stop",
+            "gdm",
+            "gdm3",
+            "snap.ubuntu-desktop-bootstrap.subiquity-server.service",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 
+    tty1_banner(
+        1,
+        5,
+        "Verifying portable USB SSD identity and partition safety...",
+    );
     let s1 = run_s1_verify(&cmdline)?;
 
     // S2: Format ONLY pinned P4 (`GFL_ROOT`).
+    tty1_banner(2, 5, "Formatting Ubuntu system partition (GFL_ROOT)...");
     mlog(&format!(
         "S2_FORMATTING_P4 dev={} uuid={}",
         s1.p4_dev.display(),
@@ -496,6 +612,8 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
         &[
             "-F",
             "-q",
+            "-E",
+            "nodiscard",
             "-m",
             "1",
             "-L",
@@ -512,15 +630,22 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
         "mount",
         &[
             "-o",
-            "noatime",
+            "noatime,noinit_itable",
             &s1.p4_dev.to_string_lossy(),
             &target_root.to_string_lossy(),
         ],
         &[],
     )?;
     let mut root_guard = MountGuard::new(target_root.clone());
+    mlog("S2_P4_MOUNTED");
 
     // S3: Kernel OverlayFS extract (`minimal.squashfs` + matching `minimal.<lang>.squashfs`).
+    tty1_banner(
+        3,
+        5,
+        "Copying Ubuntu 26.04 LTS system (~2-3 minutes, do not unplug)...",
+    );
+    mlog("S3_MOUNT_SQUASHFS");
     let mut _iso_guard: Option<MountGuard> = None;
     let iso_mnt = if Path::new("/cdrom/casper/minimal.squashfs").is_file() {
         PathBuf::from("/cdrom")
@@ -579,7 +704,7 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
         )?;
         sq_lang_guard = Some(MountGuard::new(sq_lang_mp.clone()));
         let lower_opt = format!(
-            "ro,lowerdir={}:{}",
+            "ro,xino=off,lowerdir={}:{}",
             sq_lang_mp.display(),
             sq_min_mp.display()
         );
@@ -595,6 +720,7 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
             ],
             &[],
         )?;
+        mlog("S3_MOUNT_OVERLAY");
     } else {
         run_checked(
             "mount",
@@ -610,16 +736,19 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
 
     let t0 = Instant::now();
     mlog("S3_OVERLAY_RSYNC_START");
-    run_checked(
-        "rsync",
-        &[
-            "-aHAX",
-            "--numeric-ids",
-            &format!("{}/", merged_mp.display()),
-            &format!("{}/", target_root.display()),
-        ],
-        &[],
-    )?;
+    {
+        let _heartbeat = RsyncHeartbeatGuard::start(target_root.clone(), t0);
+        run_checked(
+            "rsync",
+            &[
+                "-aHAX",
+                "--numeric-ids",
+                &format!("{}/", merged_mp.display()),
+                &format!("{}/", target_root.display()),
+            ],
+            &[],
+        )?;
+    }
     merged_guard.umount_now()?;
     if let Some(mut lg) = sq_lang_guard {
         lg.umount_now()?;
@@ -631,6 +760,11 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
     ));
 
     // S4: Offline chroot finalize using a 64 MiB RAM loopback FAT32 /boot/efi staging image.
+    tty1_banner(
+        4,
+        5,
+        "Configuring portable bootloader, drivers, and host isolation...",
+    );
     let efi_stage_img = PathBuf::from("/run/gfl-efi-stage.img");
     run_checked(
         "truncate",
@@ -781,6 +915,11 @@ pub fn run_materialize_togo(cmdline_path: &Path) -> Result<(), String> {
     mlog("S4_E2FSCK_CLEAN_ZERO_ERRORS");
 
     // S5: Atomic Boot Pivot — ONLY write to real P1, finishing with ONE atomic rename!
+    tty1_banner(
+        5,
+        5,
+        "Finalizing Secure Boot partition and rebooting into Ubuntu...",
+    );
     let p1_commit = PathBuf::from("/run/gfl-p1-commit");
     fs::create_dir_all(&p1_commit).map_err(|e| e.to_string())?;
     run_checked(

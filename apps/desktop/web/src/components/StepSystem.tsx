@@ -23,7 +23,9 @@ export function StepSystem() {
     <div className="space-y-5">
       <div>
         <h1 className="text-xl font-semibold tracking-tight">{t.system.title}</h1>
-        <p className="text-sm text-fg-secondary mt-1">{t.system.subtitle}</p>
+        <p className="text-sm text-fg-secondary mt-1">
+          {isTauri ? t.system.subtitle : t.system.webSubtitle}
+        </p>
       </div>
 
       {/* Primary Mode Cards (Single Authoritative Mode Entry Point) */}

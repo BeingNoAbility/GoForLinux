@@ -14,10 +14,43 @@ export const DESKTOP_DOWNLOAD_OS_ORDER: DesktopDownloadOs[] = [
   "linux",
 ];
 
-export const RELEASES_LATEST_PAGE_URL =
-  "https://github.com/BeingNoAbility/GoForLinux/releases/latest";
-export const RELEASES_LATEST_DOWNLOAD_BASE =
-  "https://github.com/BeingNoAbility/GoForLinux/releases/latest/download";
+export const RELEASES_REPO_BASE =
+  "https://github.com/BeingNoAbility/GoForLinux/releases";
+export const RELEASES_LATEST_PAGE_URL = `${RELEASES_REPO_BASE}/latest`;
+export const RELEASES_LATEST_DOWNLOAD_BASE = `${RELEASES_REPO_BASE}/latest/download`;
+
+const SEMVER_TAG_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+
+function currentAppVersion(): string {
+  try {
+    return typeof __GFL_APP_VERSION__ === "string" ? __GFL_APP_VERSION__.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Resolve release page & direct download base URLs from the build version:
+ * - Pre-release tags (e.g. `1.0.0-rc.9`) target `/releases/download/v<ver>` & `/releases/tag/v<ver>`
+ *   because GitHub's `/releases/latest` skips `prerelease: true` releases.
+ * - Clean GA SemVer (`1.0.0`) automatically targets `/releases/latest/download` & `/releases/latest`.
+ */
+export function resolveReleaseUrls(versionOverride?: string): {
+  pageUrl: string;
+  downloadBase: string;
+} {
+  const v = (versionOverride ?? currentAppVersion()).trim().replace(/^v/i, "");
+  if (v && v.includes("-") && SEMVER_TAG_RE.test(v)) {
+    return {
+      pageUrl: `${RELEASES_REPO_BASE}/tag/v${v}`,
+      downloadBase: `${RELEASES_REPO_BASE}/download/v${v}`,
+    };
+  }
+  return {
+    pageUrl: RELEASES_LATEST_PAGE_URL,
+    downloadBase: RELEASES_LATEST_DOWNLOAD_BASE,
+  };
+}
 
 export interface ReleaseSecondaryDownload {
   id: string;
@@ -111,50 +144,52 @@ export function detectBrowserDesktopOs(
 }
 
 /**
- * Return collision-free `/releases/latest/download/...` URLs and CLI binary metadata
+ * Return version-aware GitHub Releases direct download URLs and CLI binary metadata
  * matching GoForLinux's 3-OS release assets.
  */
 export function getReleaseDownloadProfile(
   os: DesktopDownloadOs,
+  versionOverride?: string,
 ): ReleaseDownloadProfile {
+  const { pageUrl, downloadBase } = resolveReleaseUrls(versionOverride);
   switch (os) {
     case "macos":
       return {
         os: "macos",
         osLabel: "macOS",
         primaryAsset: "GoForLinux-macos-arm64.dmg",
-        primaryUrl: `${RELEASES_LATEST_DOWNLOAD_BASE}/GoForLinux-macos-arm64.dmg`,
+        primaryUrl: `${downloadBase}/GoForLinux-macos-arm64.dmg`,
         secondaryDownloads: [
           {
             id: "macos-tar",
             label: "Releases Page (.app.tar.gz)",
             filename: "GoForLinux-macos-arm64.app.tar.gz",
-            url: RELEASES_LATEST_PAGE_URL,
+            url: pageUrl,
           },
         ],
         cliAsset: "gfl-macos-arm64",
-        cliUrl: `${RELEASES_LATEST_DOWNLOAD_BASE}/gfl-macos-arm64`,
+        cliUrl: `${downloadBase}/gfl-macos-arm64`,
         cliBinary: "./gfl-macos-arm64",
-        releasesPageUrl: RELEASES_LATEST_PAGE_URL,
+        releasesPageUrl: pageUrl,
       };
     case "linux":
       return {
         os: "linux",
         osLabel: "Linux",
         primaryAsset: "GoForLinux-linux-amd64.deb",
-        primaryUrl: `${RELEASES_LATEST_DOWNLOAD_BASE}/GoForLinux-linux-amd64.deb`,
+        primaryUrl: `${downloadBase}/GoForLinux-linux-amd64.deb`,
         secondaryDownloads: [
           {
             id: "linux-rpm",
             label: "GoForLinux-linux-x86_64.rpm",
             filename: "GoForLinux-linux-x86_64.rpm",
-            url: `${RELEASES_LATEST_DOWNLOAD_BASE}/GoForLinux-linux-x86_64.rpm`,
+            url: `${downloadBase}/GoForLinux-linux-x86_64.rpm`,
           },
         ],
         cliAsset: "gfl-linux-x86_64",
-        cliUrl: `${RELEASES_LATEST_DOWNLOAD_BASE}/gfl-linux-x86_64`,
+        cliUrl: `${downloadBase}/gfl-linux-x86_64`,
         cliBinary: "./gfl-linux-x86_64",
-        releasesPageUrl: RELEASES_LATEST_PAGE_URL,
+        releasesPageUrl: pageUrl,
       };
     case "windows":
     default:
@@ -162,25 +197,25 @@ export function getReleaseDownloadProfile(
         os: "windows",
         osLabel: "Windows",
         primaryAsset: "GoForLinux-setup-x64.exe",
-        primaryUrl: `${RELEASES_LATEST_DOWNLOAD_BASE}/GoForLinux-setup-x64.exe`,
+        primaryUrl: `${downloadBase}/GoForLinux-setup-x64.exe`,
         secondaryDownloads: [
           {
             id: "win-portable",
             label: "GoForLinux-portable-x64.exe",
             filename: "GoForLinux-portable-x64.exe",
-            url: `${RELEASES_LATEST_DOWNLOAD_BASE}/GoForLinux-portable-x64.exe`,
+            url: `${downloadBase}/GoForLinux-portable-x64.exe`,
           },
           {
             id: "win-msi",
             label: "GoForLinux-x64.msi",
             filename: "GoForLinux-x64.msi",
-            url: `${RELEASES_LATEST_DOWNLOAD_BASE}/GoForLinux-x64.msi`,
+            url: `${downloadBase}/GoForLinux-x64.msi`,
           },
         ],
         cliAsset: "gfl.exe",
-        cliUrl: `${RELEASES_LATEST_DOWNLOAD_BASE}/gfl.exe`,
+        cliUrl: `${downloadBase}/gfl.exe`,
         cliBinary: ".\\gfl.exe",
-        releasesPageUrl: RELEASES_LATEST_PAGE_URL,
+        releasesPageUrl: pageUrl,
       };
   }
 }

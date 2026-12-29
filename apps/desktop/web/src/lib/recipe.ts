@@ -11,6 +11,29 @@ import {
 import { normalizeExperienceConfig } from "./personalization.ts";
 import { hasControlChars } from "./validation.ts";
 
+export type RecipeErrorCode =
+  | "empty_input"
+  | "too_large"
+  | "invalid_share_code"
+  | "invalid_json"
+  | "unsupported_schema"
+  | "forbidden_field"
+  | "unknown_distro"
+  | "unknown_app"
+  | "invalid_field";
+
+export class RecipeParseError extends Error {
+  readonly code: RecipeErrorCode;
+  readonly detail?: string;
+
+  constructor(code: RecipeErrorCode, message: string, detail?: string) {
+    super(message);
+    this.name = "RecipeParseError";
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
 export interface GflRecipe {
   schema_version: number;
   name?: string | null;
@@ -94,7 +117,11 @@ function assertNoForbiddenKeysRecursive(node: unknown, depth = 0): void {
   }
   for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
     if (FORBIDDEN_RECIPE_KEYS.has(k.toLowerCase())) {
-      throw new Error(`Disallowed field \`${k}\` in recipe.`);
+      throw new RecipeParseError(
+        "forbidden_field",
+        `Disallowed field \`${k}\` in recipe.`,
+        k,
+      );
     }
     assertNoForbiddenKeysRecursive(v, depth + 1);
   }
@@ -116,18 +143,46 @@ function encodeBase64Url(bytes: Uint8Array): string {
 }
 
 function decodeBase64Url(code: string): Uint8Array {
-  if (!code || code.length > MAX_SHARE_CODE_CHARS) {
-    throw new Error("Invalid or oversized recipe share code.");
+  if (!code) {
+    throw new RecipeParseError(
+      "invalid_share_code",
+      "Invalid or oversized recipe share code.",
+    );
+  }
+  if (code.length > MAX_SHARE_CODE_CHARS) {
+    throw new RecipeParseError(
+      "too_large",
+      "Invalid or oversized recipe share code.",
+    );
   }
   if (!/^[A-Za-z0-9_-]+={0,2}$/.test(code)) {
-    throw new Error("Recipe share code contains invalid base64url characters.");
+    throw new RecipeParseError(
+      "invalid_share_code",
+      "Recipe share code contains invalid base64url characters.",
+    );
   }
   const normalized = code.replace(/-/g, "+").replace(/_/g, "/");
   const padLen = (4 - (normalized.length % 4)) % 4;
-  if (padLen === 3) throw new Error("Malformed base64url length.");
-  const bin = atob(normalized + "=".repeat(padLen));
+  if (padLen === 3) {
+    throw new RecipeParseError(
+      "invalid_share_code",
+      "Malformed base64url length.",
+    );
+  }
+  let bin: string;
+  try {
+    bin = atob(normalized + "=".repeat(padLen));
+  } catch {
+    throw new RecipeParseError(
+      "invalid_share_code",
+      "Recipe share code contains invalid base64url characters.",
+    );
+  }
   if (bin.length > MAX_DECODED_BYTES) {
-    throw new Error("Decoded recipe exceeds 16 KiB safety limit.");
+    throw new RecipeParseError(
+      "too_large",
+      "Decoded recipe exceeds 16 KiB safety limit.",
+    );
   }
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -192,18 +247,22 @@ export function validateRecipe(
   catalog: RemoteCatalog | null,
 ): GflRecipe {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("Recipe must be a JSON object.");
+    throw new RecipeParseError("invalid_json", "Recipe must be a JSON object.");
   }
   const obj = raw as Record<string, unknown>;
   const hasTarget = "target" in obj;
   const hasDistroId = "distro_id" in obj;
   if (hasTarget && hasDistroId) {
-    throw new Error("Ambiguous recipe payload.");
+    throw new RecipeParseError("invalid_field", "Ambiguous recipe payload.");
   }
   const isIntentShape = hasTarget && !hasDistroId;
 
   if (obj.schema_version !== 1) {
-    throw new Error(`Unsupported recipe schema_version: ${String(obj.schema_version)}`);
+    throw new RecipeParseError(
+      "unsupported_schema",
+      `Unsupported recipe schema_version: ${String(obj.schema_version)}`,
+      obj.schema_version === undefined ? undefined : String(obj.schema_version),
+    );
   }
 
   let distroId: unknown;
@@ -292,16 +351,30 @@ export function validateRecipe(
 
   if (catalog) {
     const distro = catalog.distros.find((d) => d.id === distroId);
-    if (!distro) throw new Error(`Unknown distribution \`${distroId}\` in recipe.`);
+    if (!distro) {
+      throw new RecipeParseError(
+        "unknown_distro",
+        `Unknown distribution \`${distroId}\` in recipe.`,
+        distroId,
+      );
+    }
     for (const p of presetIds) {
       if (!catalog.curated_presets.some((x) => x.id === p)) {
-        throw new Error(`Unknown starter preset \`${p}\` in recipe.`);
+        throw new RecipeParseError(
+          "unknown_app",
+          `Unknown starter preset \`${p}\` in recipe.`,
+          p,
+        );
       }
     }
     for (const a of curatedIds) {
       const app = catalog.curated_apps.find((x) => x.id === a);
       if (!app || !app.installers[distro.family]) {
-        throw new Error(`Unknown or unsupported curated app \`${a}\` in recipe.`);
+        throw new RecipeParseError(
+          "unknown_app",
+          `Unknown or unsupported curated app \`${a}\` in recipe.`,
+          a,
+        );
       }
     }
   }
@@ -329,10 +402,22 @@ export function serializeRecipeJson(recipe: GflRecipe): string {
 export function parseRecipeJson(jsonText: string, catalog: RemoteCatalog | null): GflRecipe {
   const cleaned = jsonText.replace(/^\uFEFF/, "").trim();
   const byteLen = new TextEncoder().encode(cleaned).length;
-  if (!cleaned || byteLen > MAX_RAW_JSON_BYTES) {
-    throw new Error("Recipe file is empty or exceeds 64 KiB maximum size.");
+  if (!cleaned) {
+    throw new RecipeParseError("empty_input", "Recipe file is empty.");
   }
-  return validateRecipe(JSON.parse(cleaned), catalog);
+  if (byteLen > MAX_RAW_JSON_BYTES) {
+    throw new RecipeParseError(
+      "too_large",
+      "Recipe file is empty or exceeds 64 KiB maximum size.",
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(cleaned);
+  } catch {
+    throw new RecipeParseError("invalid_json", "Invalid recipe JSON syntax.");
+  }
+  return validateRecipe(parsed, catalog);
 }
 
 export function encodeRecipeShareHash(recipe: GflRecipe): string {
@@ -369,10 +454,29 @@ export function decodeRecipeShareInput(
   catalog: RemoteCatalog | null,
 ): GflRecipe {
   const token = extractShareToken(input);
-  if (!token) throw new Error("No recipe `#r=...` token found.");
+  if (!token) {
+    throw new RecipeParseError(
+      "invalid_share_code",
+      "No recipe `#r=...` token found.",
+    );
+  }
   const bytes = decodeBase64Url(token);
-  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  return validateRecipe(JSON.parse(text), catalog);
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw new RecipeParseError(
+      "invalid_share_code",
+      "Recipe share code is not valid UTF-8.",
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new RecipeParseError("invalid_json", "Invalid recipe JSON payload.");
+  }
+  return validateRecipe(parsed, catalog);
 }
 
 export function importRecipeTextOrShare(
@@ -380,7 +484,9 @@ export function importRecipeTextOrShare(
   catalog: RemoteCatalog | null,
 ): GflRecipe {
   const cleaned = input.replace(/^\uFEFF/, "").trim();
-  if (!cleaned) throw new Error("Recipe input is empty.");
+  if (!cleaned) {
+    throw new RecipeParseError("empty_input", "Recipe input is empty.");
+  }
   return cleaned.startsWith("{")
     ? parseRecipeJson(cleaned, catalog)
     : decodeRecipeShareInput(cleaned, catalog);

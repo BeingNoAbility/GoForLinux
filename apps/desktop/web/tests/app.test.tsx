@@ -5,13 +5,18 @@ import {
   computeL2gPartitionPlan,
   needsSlowDriveAck,
 } from "../src/components/LinuxToGoFlashPanel";
-import { hasPreflightWarning } from "../src/lib/preflight";
+import { formatRecipeError } from "../src/i18n/advisories";
+import { getReleaseDownloadProfile, resolveReleaseUrls } from "../src/lib/hostPlatform";
+import { hasPreflightWarning, localizeAdvisory } from "../src/lib/preflight";
 import { buildOfflineCheatSheetText, renderQrSvgPath } from "../src/lib/qr";
 import {
+  RecipeParseError,
   buildCliInitSnippet,
   encodeRecipeShareHash,
+  importRecipeTextOrShare,
   validateRecipe,
 } from "../src/lib/recipe";
+import { resolveSoftwareForDistro } from "../src/lib/softwareModel";
 import { computePipelineProgress } from "../src/store/appTypes";
 import { BUNDLED_CATALOG, useAppStore } from "../src/store/appStore";
 
@@ -503,5 +508,157 @@ describe("GoForLinux v2 Clean Store, Security & QR Cheat-Sheet", () => {
     expect(needsSlowDriveAck({ ...baseDisk, size_bytes: 32 * 1024 ** 3, is_ssd_like: false })).toBe(
       false,
     );
+  });
+
+  it("ratchets WEB-B01 release URLs, WEB-M01 region_profile restore, WEB-M03 zh-CN errors, WEB-m01/m02, and MINOR #3 advisories", () => {
+    // WEB-B01: RC versions route to /releases/download/v<ver>, GA routes to /releases/latest/download
+    const rcUrls = resolveReleaseUrls("1.0.0-rc.9");
+    expect(rcUrls.downloadBase).toBe(
+      "https://github.com/BeingNoAbility/GoForLinux/releases/download/v1.0.0-rc.9",
+    );
+    expect(rcUrls.pageUrl).toBe(
+      "https://github.com/BeingNoAbility/GoForLinux/releases/tag/v1.0.0-rc.9",
+    );
+    expect(getReleaseDownloadProfile("windows", "1.0.0-rc.9").primaryUrl).toContain(
+      "/releases/download/v1.0.0-rc.9/GoForLinux-setup-x64.exe",
+    );
+    const gaUrls = resolveReleaseUrls("1.0.0");
+    expect(gaUrls.downloadBase).toBe(
+      "https://github.com/BeingNoAbility/GoForLinux/releases/latest/download",
+    );
+    expect(gaUrls.pageUrl).toBe(
+      "https://github.com/BeingNoAbility/GoForLinux/releases/latest",
+    );
+
+    // WEB-M01: explicit "cn" recipe restores region_profile="cn" onto a "global" default state
+    useAppStore.setState({
+      localization: {
+        locale: "en_US.UTF-8",
+        timezone: "UTC",
+        keyboard_layout: "us",
+        keyboard_variant: null,
+        region_profile: "global",
+      },
+    });
+    useAppStore.getState().applyRecipe({
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "cn",
+      experience: useAppStore.getState().experience,
+      software: { preset_ids: [], curated_ids: ["wechat"], flatpak_ids: [] },
+    });
+    expect(useAppStore.getState().localization.region_profile).toBe("cn");
+
+    // WEB-M03: typed RecipeParseError localizes cleanly into zh-CN without English jargon
+    try {
+      importRecipeTextOrShare("not valid base64!!!", BUNDLED_CATALOG);
+      expect.unreachable("should throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(RecipeParseError);
+      const zh = formatRecipeError(e, "zh-CN");
+      expect(zh).toContain("格式无效");
+      expect(zh).not.toContain("base64url");
+    }
+    try {
+      importRecipeTextOrShare('{"foo": 1}', BUNDLED_CATALOG);
+      expect.unreachable("should throw");
+    } catch (e) {
+      expect(e).toBeInstanceOf(RecipeParseError);
+      const zh = formatRecipeError(e, "zh-CN");
+      expect(zh).toContain("版本");
+      expect(zh).not.toContain("schema_version");
+    }
+
+    // WEB-m01: Linux To Go mode normalizes auto_gpu_driver=false
+    useAppStore.setState({
+      experience: { ...useAppStore.getState().experience, auto_gpu_driver: true },
+    });
+    useAppStore.getState().setOutputMode("linux_to_go");
+    expect(useAppStore.getState().buildPreviewIntent().experience.auto_gpu_driver).toBe(false);
+
+    // WEB-m02: resolveSoftwareForDistro honors explicit gaming_ready even when preset_ids is empty
+    const distro = BUNDLED_CATALOG.distros[0]!;
+    const res = resolveSoftwareForDistro(
+      BUNDLED_CATALOG,
+      distro,
+      { preset_ids: [], curated_ids: ["steam"], flatpak_ids: [] },
+      true,
+      "auto",
+      true,
+    );
+    expect(res.gamingReady).toBe(true);
+
+    // MINOR #3: localizeAdvisory translates preflight advisories into zh-CN
+    const zhAdv = localizeAdvisory(
+      {
+        code: "low_unallocated_disk_space",
+        severity: "warning",
+        title: "Less than 30 GiB of unallocated space on internal drives (0.0 GiB free)",
+        detail: "English fallback",
+        recommended_distro_id: null,
+      },
+      {
+        firmware: "uefi",
+        secure_boot: true,
+        gpus: [],
+        intel_rst_vmd_active: false,
+        fast_startup_enabled: false,
+        bitlocker_active: false,
+        wifi_adapters: [],
+        advisories: [],
+        max_internal_unallocated_bytes: 0,
+      },
+      "zh-CN",
+    );
+    expect(zhAdv.title).toContain("内置硬盘未分配空间不足 30 GiB");
+    expect(zhAdv.detail).toContain("至少 30 GiB");
+  });
+
+  it("normalizes overlapping curated Flatpak IDs (e.g. org.mozilla.firefox) on recipe import and toggle", () => {
+    // (a) Recipe containing BOTH curated firefox AND flatpak org.mozilla.firefox deduplicates to 1 firefox
+    useAppStore.getState().applyRecipe({
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: useAppStore.getState().experience,
+      software: {
+        preset_ids: [],
+        curated_ids: ["firefox"],
+        flatpak_ids: ["org.mozilla.firefox", "org.videolan.VLC"],
+      },
+    });
+    expect(useAppStore.getState().software.curated_ids).toEqual(["firefox"]);
+    expect(useAppStore.getState().software.flatpak_ids).toEqual(["org.videolan.VLC"]);
+
+    // Unchecking curated firefox leaves zero firefox entries anywhere
+    useAppStore.getState().toggleCuratedApp("firefox");
+    expect(useAppStore.getState().software.curated_ids).toEqual([]);
+    expect(useAppStore.getState().software.flatpak_ids).toEqual(["org.videolan.VLC"]);
+
+    // (b) Recipe containing ONLY flatpak org.mozilla.firefox promotes cleanly to curated firefox
+    useAppStore.getState().applyRecipe({
+      schema_version: 1,
+      distro_id: "ubuntu-26.04-lts-desktop",
+      include_live_entry: true,
+      region_profile: "global",
+      experience: useAppStore.getState().experience,
+      software: {
+        preset_ids: [],
+        curated_ids: [],
+        flatpak_ids: ["org.mozilla.firefox", "org.videolan.VLC"],
+      },
+    });
+    expect(useAppStore.getState().software.curated_ids).toEqual(["firefox"]);
+    expect(useAppStore.getState().software.flatpak_ids).toEqual(["org.videolan.VLC"]);
+
+    // Toggling via Flathub ID toggles curated firefox cleanly without adding a duplicate flatpak ID
+    useAppStore.getState().toggleFlatpakApp("org.mozilla.firefox");
+    expect(useAppStore.getState().software.curated_ids).toEqual([]);
+    expect(useAppStore.getState().software.flatpak_ids).toEqual(["org.videolan.VLC"]);
+    useAppStore.getState().toggleFlatpakApp("org.mozilla.firefox");
+    expect(useAppStore.getState().software.curated_ids).toEqual(["firefox"]);
+    expect(useAppStore.getState().software.flatpak_ids).toEqual(["org.videolan.VLC"]);
   });
 });

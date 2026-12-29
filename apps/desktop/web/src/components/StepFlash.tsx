@@ -9,6 +9,7 @@ import {
   Usb,
 } from "lucide-react";
 import { gflApi } from "../lib/ipc";
+import { localizeAdvisory } from "../lib/preflight";
 import { useAppStore, type StepId } from "../store/appStore";
 import type { IsoInspectResult, OutputMode, PhysicalDisk, PipelineEvent } from "../types/gfl";
 import { DualBootDoctor } from "./DualBootDoctor";
@@ -100,6 +101,7 @@ function formatTelemetry(ev: PipelineEvent | undefined): string {
 
 export function StepFlash() {
   const isTauri = useAppStore((s) => s.isTauri);
+  const uiLang = useAppStore((s) => s.uiLang);
   const t = useAppStore((s) => s.t);
   const setStep = useAppStore((s) => s.setStep);
   const catalog = useAppStore((s) => s.catalog);
@@ -471,7 +473,13 @@ export function StepFlash() {
       {hasPreflightBlocker && (
         <div className="p-3 rounded-xl bg-danger-soft border border-danger-border text-xs text-danger-fg flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <div>{espLow ? t.flash.espBlockerHint : firstBlocker?.detail}</div>
+          <div>
+            {espLow
+              ? t.flash.espBlockerHint
+              : firstBlocker && hostPreflight
+                ? localizeAdvisory(firstBlocker, hostPreflight, uiLang).detail
+                : firstBlocker?.detail}
+          </div>
         </div>
       )}
       {missingLocalIso && (

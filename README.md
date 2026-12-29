@@ -6,7 +6,7 @@ Want to switch to Linux without spending hours setting up graphics drivers, inpu
 **GoForLinux** lets you choose your desktop look, apps, drivers, account, and Wi-Fi *before* creating your bootable drive — so your Ubuntu desktop is ready to use on first boot.
 
 - 🌐 **Try Online (No Install)**: [https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — customize your look and apps in the browser, then share a link or open it directly in the Desktop App.
-- ⬇️ **Download Desktop App**: [Latest GitHub Release](https://github.com/BeingNoAbility/GoForLinux/releases/latest) (Windows, macOS & Linux)
+- ⬇️ **Download Desktop App**: [GitHub Releases](https://github.com/BeingNoAbility/GoForLinux/releases) (Windows, macOS & Linux)
 
 ![GoForLinux Step 1: Mode selection and live GNOME 50 desktop preview](docs/images/en-step1-system.png)
 
@@ -83,7 +83,7 @@ Want to switch to Linux without spending hours setting up graphics drivers, inpu
 - **Host Isolation & Roaming**: Boot-time `gfl-agent isolate-host` hides internal host disks (including BitLocker / LVM / RAID) and disables USB autosuspend for the portable drive; `dpkg-divert` `grub-multi-install` enforces `--no-nvram`, atomically syncs `EFI/BOOT/grubx64.efi`, and strips `fbx64.efi` / `BOOTX64.CSV` across future `apt upgrade` runs; universal `dracut` (`hostonly="no"`), ZRAM (`zstd`), optional Canonical pre-signed `nvidia-driver-595-open` (RTX 20+), and interactive GRUB Offline Rescue (`Type RESET`, preserving `P3` user files).
 
 ### 3. Privilege Isolation, Credential Sealing & Supply-Chain Integrity
-- **Least Privilege**: The GUI runs unprivileged (`asInvoker` on Windows) and delegates only 7 explicit privileged primitives to `gfl-helper` via UAC / Polkit / macOS elevation.
+- **Least Privilege**: The GUI runs unprivileged (`asInvoker` on Windows) and delegates only 9 explicit privileged primitives to `gfl-helper` via UAC / Polkit / macOS elevation.
 - **Encrypted `secrets.age` + Self-Destructing PAM Unlock**: Login passwords use Ubuntu 26.04 native `yescrypt`; Wi-Fi PSKs and target proxy credentials are sealed via `GFLSEC01` (Argon2id 64 MiB + ChaCha20-Poly1305) using the user's login passphrase. On first GDM login, `gfl-agent pam-unlock` decrypts in `mlock`ed memory, writes `0600` NetworkManager and `apt_auth.conf(5)` split proxy files (upgrading `socks5://` to `socks5h://`), shreds `secrets.age`, and removes the PAM hook.
 - **Supply Chain & Media Verification**: Ed25519 Minisign dual-key rotation catalog signing with `expires_at` anti-freeze verification; pinned OpenPGP fingerprints with RFC 4880/9580 `0x19` signing-subkey binding; release `SHA256SUMS.txt` and GitHub SLSA Build Provenance (`gh attestation verify <file> --repo BeingNoAbility/GoForLinux`); fake-capacity USB wrap-around probe, 4K-aligned cache-bypassed SHA-256 read-back verification, and Windows Restart Manager lock diagnostics.
 
@@ -92,7 +92,7 @@ Technical docs: [Architecture](docs/architecture-and-mvp.md) · [Schemas](docs/s
 </details>
 
 <details>
-<summary><strong>💻 Command-Line (`gfl`) & Building from Source (Click to expand)</strong></summary>
+<summary><strong>💻 Command-Line (<code>gfl</code>) &amp; Building from Source (Click to expand)</strong></summary>
 
 ### Command-Line (`gfl`) Examples
 

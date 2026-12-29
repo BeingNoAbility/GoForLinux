@@ -18,7 +18,7 @@
    ```
    (`icons/icon.ico` is gitignored and required by `tauri-build` on Windows.)
 3. **Format & lint BOTH workspaces**: the root `Cargo.toml` excludes `apps/desktop/src-tauri`, so always check both root and `apps/desktop/src-tauri/Cargo.toml` with `cargo fmt` and `cargo clippy -- -D warnings`.
-4. **Verify shipped Windows artifacts**: on Windows, test the real `x86_64-pc-windows-msvc` binaries (`+crt-static`, verified by `scripts/check-windows-pe-imports.py`) rather than relying only on `x86_64-pc-windows-gnu` cross-builds.
+4. **Verify shipped Windows artifacts**: on Windows, test the real `x86_64-pc-windows-msvc` binaries (`+crt-static`, verified by `scripts/check-windows-pe-imports.py`) rather than relying only on `x86_64-pc-windows-gnu` cross-builds. Always build `goforlinux-desktop.exe` via `npx --no-install tauri build --no-bundle -- --locked` inside `apps/desktop/` (never raw `cargo build --release` on `src-tauri`, which omits Tauri v2's `custom-protocol` asset embedding and points WebView2 at `http://localhost:1420`).
 5. **Never leak secrets**: keep credentials, tokens, Wi-Fi PSKs, and authenticated proxy URLs out of repo files, logs, `plan-meta.json`, recipes, and installer traces.
 
 ## 3. Windows 11 Host + Hyper-V Verification Discipline

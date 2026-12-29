@@ -107,7 +107,7 @@ menuentry "GoForLinux Safe USB Storage Mode (Disable UAS)" --id gfl-l2g-safe-usb
 EOF
 
 cat <<'EOF'
-menuentry "GoForLinux Offline Rescue / Factory Reset (Interactive Confirmation)" --id gfl-l2g-offline-rescue {{
+menuentry "GoForLinux Offline Rescue / Factory Reset (Confirm)" --id gfl-l2g-offline-rescue {{
     insmod regexp
     set isoroot=""
     if regexp --set=1:gfl_disk '^([^,]+),' "$root"; then
@@ -120,7 +120,7 @@ menuentry "GoForLinux Offline Rescue / Factory Reset (Interactive Confirmation)"
         echo "GoForLinux ERROR: Partition 2 offline rescue ISO not found on this portable drive."
         sleep 10
     else
-        linux ($isoroot)/casper/vmlinuz live-media=/dev/disk/by-partuuid/{p2} fsck.mode=skip systemd.unit=multi-user.target ds=nocloud systemd.gpt_auto=0 rd.systemd.gpt_auto=0 rd.lvm=0 rd.md=0 rd.dm=0 nohibernate gfl.l2g.stage=rescue gfl.l2g.disk_guid={disk_guid} gfl.l2g.p1={p1} gfl.l2g.p2={p2} gfl.l2g.p3={p3} gfl.l2g.p4={p4} ---
+        linux ($isoroot)/casper/vmlinuz live-media=/dev/disk/by-partuuid/{p2} fsck.mode=skip systemd.unit=multi-user.target systemd.mask=snapd.service systemd.mask=snapd.socket systemd.mask=snapd.seeded.service systemd.mask=casper-md5check.service ds=nocloud systemd.gpt_auto=0 rd.systemd.gpt_auto=0 rd.lvm=0 rd.md=0 rd.dm=0 nohibernate gfl.l2g.stage=rescue gfl.l2g.disk_guid={disk_guid} gfl.l2g.p1={p1} gfl.l2g.p2={p2} gfl.l2g.p3={p3} gfl.l2g.p4={p4} ---
         initrd ($isoroot)/casper/initrd
     fi
 }}
@@ -319,6 +319,8 @@ mod tests {
         let cfg = render_grub_40_custom("99999999-2222-4333-8444-555555555555", &cmd);
         assert!(cfg.contains("gfl.l2g.stage=rescue"));
         assert!(!cfg.contains("gfl.l2g.stage=bootstrap"));
+        assert!(cfg.contains("systemd.mask=snapd.service"));
+        assert!(cfg.contains("systemd.mask=casper-md5check.service"));
         assert!(
             cfg.contains("live-media=/dev/disk/by-partuuid/11111111-2222-4333-8444-000000000002")
         );

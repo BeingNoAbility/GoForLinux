@@ -32,7 +32,8 @@ use std::time::Duration;
 #[cfg(test)]
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_MORE_DATA, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_MORE_DATA, ERROR_NOT_READY, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -44,9 +45,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DISK_GEOMETRY_EX, FSCTL_ALLOW_EXTENDED_DASD_IO, GET_LENGTH_INFORMATION,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_LENGTH_INFO, IOCTL_STORAGE_GET_DEVICE_NUMBER,
-    IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_DEVICE_DESCRIPTOR,
-    STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY, StorageDeviceProperty, VOLUME_DISK_EXTENTS,
+    IOCTL_DISK_DELETE_DRIVE_LAYOUT, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_LENGTH_INFO,
+    IOCTL_STORAGE_GET_DEVICE_NUMBER, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_DEVICE_NUMBER, STORAGE_PROPERTY_QUERY,
+    StorageDeviceProperty, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -567,13 +569,40 @@ impl DiskService for WindowsDiskService {
             )
         };
 
-        // Do NOT issue `IOCTL_DISK_CREATE_DISK(PARTITION_STYLE_RAW)` here:
-        // On Windows 10 (19045+), switching an already-GPT removable USB disk to RAW while
-        // holding locked/dismounted volume handles causes `partmgr.sys` to deny EVERY subsequent
-        // `WriteFile` (including LBA 0) with `ERROR_ACCESS_DENIED (5)`. Keeping every volume on
-        // the disk locked and dismounted in `locked_volumes` already grants unrestricted raw
-        // sector writes across the whole disk, and `RawUsbDevice::finish()` refreshes the new
-        // partition table via `IOCTL_DISK_UPDATE_PROPERTIES` once all writes are flushed.
+        // Tear down any stale partition table (especially `raw.sys` ISO9660/unformatted Basic Data
+        // volumes left by Ubuntu Raw ISO / Rufus / Etcher) strictly AFTER post-open handle
+        // verification. Holding locked volume handles across a layout reset triggers
+        // `ERROR_ACCESS_DENIED (5)` on Windows 10/11, while leaving stale RAW partition extents
+        // loaded in `partmgr.sys` causes `WriteFile` inside those offsets to fail with
+        // `ERROR_INVALID_FUNCTION (1)`. Sequence:
+        //   1. `IOCTL_DISK_DELETE_DRIVE_LAYOUT` while `locked_volumes` are locked/dismounted
+        //   2. Drop `locked_volumes` so `volmgr.sys`/`partmgr.sys` destroy stale volume PDOs
+        //   3. `IOCTL_DISK_UPDATE_PROPERTIES` so 0 partition extents block subsequent raw writes.
+        let had_volumes = !locked_volumes.is_empty();
+        let mut del_ret = 0u32;
+        let del_ok = unsafe {
+            DeviceIoControl(
+                phys_handle,
+                IOCTL_DISK_DELETE_DRIVE_LAYOUT,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &raw mut del_ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if del_ok == 0 {
+            let code = unsafe { GetLastError() };
+            if !is_benign_delete_layout_error(code, had_volumes) {
+                return Err(PlatformError::Win32 {
+                    api: "IOCTL_DISK_DELETE_DRIVE_LAYOUT",
+                    code,
+                });
+            }
+        }
+        drop(locked_volumes);
+        let _ = update_disk_properties(&phys_file);
 
         Ok(RawUsbDevice::new(
             post_disk.disk_id,
@@ -581,7 +610,7 @@ impl DiskService for WindowsDiskService {
             post_disk.size_bytes,
             sector_align,
             phys_file,
-            locked_volumes,
+            Vec::new(),
         ))
     }
 
@@ -645,6 +674,20 @@ impl DiskService for WindowsDiskService {
             phys_file,
         ))
     }
+}
+
+/// Blank/uninitialized disks with zero discovered volumes may return benign "no layout" codes
+/// from `IOCTL_DISK_DELETE_DRIVE_LAYOUT`; any failure when volumes existed — or any access/sharing
+/// violation — must fail closed.
+fn is_benign_delete_layout_error(code: u32, had_volumes: bool) -> bool {
+    !had_volumes
+        && matches!(
+            code,
+            ERROR_INVALID_FUNCTION
+                | ERROR_FILE_NOT_FOUND
+                | ERROR_NOT_READY
+                | ERROR_INVALID_PARAMETER
+        )
 }
 
 /// Classify whether a Windows physical disk is SSD-like without misclassifying USB-SATA 5400 RPM
@@ -862,5 +905,14 @@ mod tests {
             ],
         );
         assert!(!usb_int && !virt_int);
+    }
+
+    #[test]
+    fn delete_layout_error_policy_fails_closed_on_active_volumes_and_access_denied() {
+        assert!(is_benign_delete_layout_error(ERROR_INVALID_FUNCTION, false));
+        assert!(is_benign_delete_layout_error(ERROR_FILE_NOT_FOUND, false));
+        assert!(!is_benign_delete_layout_error(ERROR_ACCESS_DENIED, false));
+        assert!(!is_benign_delete_layout_error(ERROR_INVALID_FUNCTION, true));
+        assert!(!is_benign_delete_layout_error(ERROR_ACCESS_DENIED, true));
     }
 }

@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use gfl_catalog::{CatalogStore, DEFAULT_CATALOG_URL, bundled_catalog};
 use gfl_engine::default_catalog_cache_dir;
 use gfl_mirror::build_client;
-use gfl_schema::{ContainerRuntime, RegionProfile};
+use gfl_schema::{ContainerRuntime, OutputMode, RegionProfile};
 
 use crate::commands::CliError;
 
@@ -37,6 +37,23 @@ impl From<ContainerRuntimeArg> for ContainerRuntime {
 enum RegionArg {
     Global,
     Cn,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum InitModeArg {
+    /// Ready-to-use GPT 3-Partition UEFI installer USB (default).
+    UsbInstaller,
+    /// Portable persistent GPT 4-Partition Linux To Go external SSD (>=64 GiB).
+    LinuxToGo,
+}
+
+impl From<InitModeArg> for OutputMode {
+    fn from(m: InitModeArg) -> Self {
+        match m {
+            InitModeArg::UsbInstaller => OutputMode::UsbUefi,
+            InitModeArg::LinuxToGo => OutputMode::LinuxToGo,
+        }
+    }
 }
 
 impl From<RegionArg> for RegionProfile {
@@ -181,6 +198,12 @@ enum Command {
         keyboard: Option<String>,
         #[arg(long)]
         no_mirrors: bool,
+        /// Target media mode (`usb-installer` or `linux-to-go`).
+        #[arg(long, value_enum, default_value = "usb-installer")]
+        mode: InitModeArg,
+        /// Shared cross-OS exFAT partition size in GiB for `--mode linux-to-go` (default: 8).
+        #[arg(long)]
+        shared_gib: Option<u16>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -281,7 +304,7 @@ enum Command {
         #[arg(long)]
         no_mirrors: bool,
     },
-    /// Stream a bootable GPT 3-Partition UEFI installer onto a USB stick and verify SHA-256.
+    /// Stream a bootable GPT-3 Installer or GPT-4 Linux To Go UEFI drive onto USB and verify SHA-256.
     FlashUsb {
         #[arg(long)]
         intent: PathBuf,
@@ -323,7 +346,7 @@ enum Command {
         #[arg(long)]
         yes: bool,
     },
-    /// Verify a flashed GoForLinux GPT 3-Partition USB stick or `.img` file.
+    /// Verify a flashed GoForLinux GPT-3 Installer or GPT-4 Linux To Go USB drive or `.img` file.
     VerifyUsb {
         #[arg(long)]
         disk: String,
@@ -443,6 +466,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             timezone,
             keyboard,
             no_mirrors,
+            mode,
+            shared_gib,
             out,
         } => commands::recipe::cmd_init_intent(
             &cat,
@@ -461,6 +486,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 timezone,
                 keyboard,
                 use_mirrors: !no_mirrors,
+                mode: mode.into(),
+                shared_gib,
                 out,
             },
         ),

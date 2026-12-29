@@ -13,6 +13,27 @@ use super::config::{
 use super::materialize::{VerifiedS1, mlog, run_checked, run_with_stdin};
 use crate::sys::{group_exists, write_file_mode};
 
+/// Parse `VERSION_ID` from `target_root/etc/os-release` (e.g. `"26.04"`), strictly constrained to
+/// ASCII digits and single dots so malformed data can never cause path traversal when seeding
+/// `gnome-initial-setup/upgrade-<VER>-done`.
+fn detect_os_version_id(target_root: &Path) -> String {
+    if let Ok(raw) = std::fs::read_to_string(target_root.join("etc/os-release")) {
+        for line in raw.lines() {
+            if let Some(rest) = line.strip_prefix("VERSION_ID=") {
+                let v = rest.trim().trim_matches('"').trim_matches('\'');
+                if !v.is_empty()
+                    && v.len() <= 16
+                    && v.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && !v.contains("..")
+                {
+                    return v.to_string();
+                }
+            }
+        }
+    }
+    "26.04".to_string()
+}
+
 pub(super) fn write_s4_static_files(
     target_root: &Path,
     s1: &VerifiedS1,
@@ -77,9 +98,49 @@ pub(super) fn write_s4_static_files(
         0o755,
     )?;
     put("/etc/timezone", &format!("{}\n", s1.meta.timezone), 0o644)?;
+    // Ubuntu 26.04 LTS makes `/etc/default/locale` a symlink to `../locale.conf` (read by
+    // systemd 259 / GDM / GNOME Shell). Write `/etc/locale.conf` directly and preserve the
+    // symlink instead of replacing `/etc/default/locale` with a detached file.
     put(
-        "/etc/default/locale",
-        &format!("LANG=\"{}\"\n", s1.meta.locale),
+        "/etc/locale.conf",
+        &format!("LANG={}\n", s1.meta.locale),
+        0o644,
+    )?;
+    #[cfg(unix)]
+    {
+        let default_locale = target_root.join("etc/default/locale");
+        if let Some(parent) = default_locale.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::remove_file(&default_locale);
+        std::os::unix::fs::symlink("../locale.conf", &default_locale)
+            .map_err(|e| format!("symlink /etc/default/locale -> ../locale.conf: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        put(
+            "/etc/default/locale",
+            &format!("LANG={}\n", s1.meta.locale),
+            0o644,
+        )?;
+    }
+    // Seed AccountsService user language (`0600 root:root`; omit hardcoded `Session=` so GDM
+    // selects Ubuntu 26.04's default Wayland session cleanly) so Boot #2 GNOME starts localized.
+    put(
+        &format!("/var/lib/AccountsService/users/{}", s1.meta.username),
+        &format!(
+            "[User]\nLanguage={loc}\nLanguages={loc};\nFormatsLocale={loc}\nSystemAccount=false\n",
+            loc = s1.meta.locale
+        ),
+        0o600,
+    )?;
+    // Suppress redundant `gnome-initial-setup` first-login AND Ubuntu release-upgrade tour
+    // (`gnome-initial-setup-upgrade-login.service` checks `!%E/gnome-initial-setup/upgrade-<VER>-done`).
+    let os_ver = detect_os_version_id(target_root);
+    put("/etc/skel/.config/gnome-initial-setup-done", "yes\n", 0o644)?;
+    put(
+        &format!("/etc/skel/.config/gnome-initial-setup/upgrade-{os_ver}-done"),
+        "yes\n",
         0o644,
     )?;
     let variant = s1.meta.keyboard_variant.as_deref().unwrap_or("");
@@ -146,9 +207,38 @@ pub(super) fn run_s4_chroot(target_root: &Path, s1: &VerifiedS1) -> Result<(), S
         &format!("{}:{}\n", s1.meta.username, s1.password_hash),
     )?;
 
+    // Ensure both `gnome-initial-setup-done` and `upgrade-<VER>-done` exist for the configured
+    // user (even if useradd skipped `/etc/skel`) and strictly keep `~/.config` owned by the user.
+    let os_ver = detect_os_version_id(target_root);
+    let user_cfg_dir = format!("/home/{}/.config", s1.meta.username);
+    let user_gis_done = target_root.join(format!(
+        "home/{}/.config/gnome-initial-setup-done",
+        s1.meta.username
+    ));
+    let user_gis_upgrade_done = target_root.join(format!(
+        "home/{}/.config/gnome-initial-setup/upgrade-{os_ver}-done",
+        s1.meta.username
+    ));
+    write_file_mode(&user_gis_done, b"yes\n", 0o644)
+        .map_err(|e| format!("write {}: {e}", user_gis_done.display()))?;
+    write_file_mode(&user_gis_upgrade_done, b"yes\n", 0o644)
+        .map_err(|e| format!("write {}: {e}", user_gis_upgrade_done.display()))?;
+    let user_owner = format!("{u}:{u}", u = s1.meta.username);
+    let _ = run_checked(
+        "chroot",
+        &[&root_s, "chown", "-R", &user_owner, &user_cfg_dir],
+        &chroot_env,
+    );
+
     let _ = run_checked(
         "chroot",
         &[&root_s, "locale-gen", &s1.meta.locale],
+        &chroot_env,
+    );
+    let lang_arg = format!("LANG={}", s1.meta.locale);
+    let _ = run_checked(
+        "chroot",
+        &[&root_s, "update-locale", &lang_arg],
         &chroot_env,
     );
 
@@ -268,7 +358,6 @@ pub(super) fn run_s4_chroot(target_root: &Path, s1: &VerifiedS1) -> Result<(), S
             "systemctl",
             "enable",
             "gfl-l2g-isolate-host.service",
-            "fstrim.timer",
         ],
         &chroot_env,
     )?;
@@ -285,6 +374,7 @@ pub(super) fn run_s4_chroot(target_root: &Path, s1: &VerifiedS1) -> Result<(), S
             &root_s,
             "systemctl",
             "mask",
+            "fstrim.timer",
             "hibernate.target",
             "hybrid-sleep.target",
             "suspend-then-hibernate.target",
@@ -316,4 +406,93 @@ pub(super) fn run_s4_chroot(target_root: &Path, s1: &VerifiedS1) -> Result<(), S
     )?;
     run_checked("chroot", &[&root_s, "update-grub"], &chroot_env)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn write_s4_static_files_sets_locale_conf_accounts_service_and_suppresses_initial_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = crate::apply::tests::sample_meta();
+        meta.username = "qauser".into();
+        meta.hostname = "gfl-l2g-qa".into();
+        meta.locale = "zh_CN.UTF-8".into();
+        meta.timezone = "Asia/Shanghai".into();
+        let s1 = VerifiedS1 {
+            meta,
+            password_hash: "$y$j9T$salt$hash".into(),
+            root_fs_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            p1_vfat_uuid: "1234-5678".into(),
+            p1_dev: PathBuf::from("/dev/sda1"),
+            p2_dev: PathBuf::from("/dev/sda2"),
+            p3_dev: PathBuf::from("/dev/sda3"),
+            p4_dev: PathBuf::from("/dev/sda4"),
+            staged_payload_dir: dir.path().to_path_buf(),
+        };
+        let cmdline = L2gCmdline {
+            stage: super::super::L2gStage::Bootstrap,
+            disk_guid: "11111111-2222-4333-8444-000000000000".into(),
+            p1: "11111111-2222-4333-8444-000000000001".into(),
+            p2: "11111111-2222-4333-8444-000000000002".into(),
+            p3: "11111111-2222-4333-8444-000000000003".into(),
+            p4: "11111111-2222-4333-8444-000000000004".into(),
+        };
+
+        write_s4_static_files(dir.path(), &s1, &cmdline).expect("write_s4_static_files");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("etc/locale.conf")).unwrap(),
+            "LANG=zh_CN.UTF-8\n"
+        );
+        #[cfg(unix)]
+        {
+            let target = std::fs::read_link(dir.path().join("etc/default/locale")).unwrap();
+            assert_eq!(target, Path::new("../locale.conf"));
+            use std::os::unix::fs::PermissionsExt;
+            let acct_mode =
+                std::fs::metadata(dir.path().join("var/lib/AccountsService/users/qauser"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+            assert_eq!(acct_mode, 0o600);
+        }
+        let acct = std::fs::read_to_string(dir.path().join("var/lib/AccountsService/users/qauser"))
+            .unwrap();
+        assert!(acct.contains("Language=zh_CN.UTF-8\n"));
+        assert!(acct.contains("Languages=zh_CN.UTF-8;\n"));
+        assert!(acct.contains("FormatsLocale=zh_CN.UTF-8\n"));
+        assert!(!acct.contains("Session="));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("etc/skel/.config/gnome-initial-setup-done"))
+                .unwrap(),
+            "yes\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(
+                dir.path()
+                    .join("etc/skel/.config/gnome-initial-setup/upgrade-26.04-done")
+            )
+            .unwrap(),
+            "yes\n"
+        );
+
+        // `detect_os_version_id` parses clean `VERSION_ID` and falls back safely on traversal/junk.
+        std::fs::create_dir_all(dir.path().join("etc")).unwrap();
+        std::fs::write(
+            dir.path().join("etc/os-release"),
+            "ID=ubuntu\nVERSION_ID=\"28.04\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_os_version_id(dir.path()), "28.04");
+        std::fs::write(
+            dir.path().join("etc/os-release"),
+            "VERSION_ID=\"../../evil\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_os_version_id(dir.path()), "26.04");
+    }
 }

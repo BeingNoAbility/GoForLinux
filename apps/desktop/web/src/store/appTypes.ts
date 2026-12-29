@@ -88,18 +88,64 @@ export function estimateVaultBytes(s: Pick<AppState, "output" | "software" | "of
   return (1200 + appCount * 250) * 1024 * 1024;
 }
 
+export function buildCuratedFlatpakMap(
+  catalog: RemoteCatalog,
+  distroId: string,
+): { flatpakToCurated: Map<string, string>; curatedToFlatpak: Map<string, string> } {
+  const family =
+    catalog.distros.find((d) => d.id === distroId)?.family ??
+    catalog.distros[0]?.family ??
+    "ubuntu";
+  const flatpakToCurated = new Map<string, string>();
+  const curatedToFlatpak = new Map<string, string>();
+  for (const app of catalog.curated_apps) {
+    const inst = app.installers[family];
+    if (inst?.kind === "flatpak") {
+      flatpakToCurated.set(inst.app_id, app.id);
+      curatedToFlatpak.set(app.id, inst.app_id);
+    }
+  }
+  return { flatpakToCurated, curatedToFlatpak };
+}
+
+export function normalizeSoftwareOverlap(
+  catalog: RemoteCatalog,
+  distroId: string,
+  curatedIds: string[],
+  flatpakIds: string[],
+): { curated_ids: string[]; flatpak_ids: string[] } {
+  const { flatpakToCurated } = buildCuratedFlatpakMap(catalog, distroId);
+  const curated = Array.from(new Set(curatedIds));
+  const flatpaks: string[] = [];
+  for (const fid of flatpakIds) {
+    const mapped = flatpakToCurated.get(fid);
+    if (mapped) {
+      if (!curated.includes(mapped)) curated.push(mapped);
+    } else if (!flatpaks.includes(fid)) {
+      flatpaks.push(fid);
+    }
+  }
+  return { curated_ids: curated, flatpak_ids: flatpaks };
+}
+
 export function mergeRecipeIntoState(
   s: Pick<AppState, "catalog" | "localization" | "experience" | "useMirrors">,
   recipe: GflRecipe,
 ) {
-  const curated = [...recipe.software.curated_ids];
-  const flatpaks = [...recipe.software.flatpak_ids];
+  const rawCurated = [...recipe.software.curated_ids];
+  const rawFlatpaks = [...recipe.software.flatpak_ids];
   for (const pid of recipe.software.preset_ids) {
     const p = s.catalog.curated_presets.find((x) => x.id === pid);
     if (!p) continue;
-    for (const c of p.curated_ids) if (!curated.includes(c)) curated.push(c);
-    for (const f of p.flatpak_ids) if (!flatpaks.includes(f)) flatpaks.push(f);
+    for (const c of p.curated_ids) if (!rawCurated.includes(c)) rawCurated.push(c);
+    for (const f of p.flatpak_ids) if (!rawFlatpaks.includes(f)) rawFlatpaks.push(f);
   }
+  const normalized = normalizeSoftwareOverlap(
+    s.catalog,
+    recipe.distro_id,
+    rawCurated,
+    rawFlatpaks,
+  );
   const keepCjk = isCjkLocale(s.localization.locale);
   const experience: ExperienceConfig = {
     ...DEFAULT_PERSONALIZATION_EXPERIENCE,
@@ -112,14 +158,19 @@ export function mergeRecipeIntoState(
         }
       : {}),
   };
+  const localization =
+    recipe.region_profile !== "global"
+      ? { ...s.localization, region_profile: recipe.region_profile }
+      : s.localization;
   return {
     distroId: recipe.distro_id,
     safetyMode: "interactive_storage" as SafetyMode,
     includeLiveEntry: recipe.include_live_entry,
+    localization,
     mirrors: { iso: [], pkg: [], flathub: [], use_mirrors: s.useMirrors },
     speedtest: null,
     experience,
-    software: { preset_ids: [], curated_ids: curated, flatpak_ids: flatpaks },
+    software: { preset_ids: [], ...normalized },
   };
 }
 
@@ -162,7 +213,9 @@ export function assembleIntentFromState(
     localization: s.localization,
     network: { wifi: s.wifi, proxy: s.proxy },
     mirrors: s.mirrors,
-    experience: s.experience,
+    experience: isL2g
+      ? { ...s.experience, auto_gpu_driver: false }
+      : s.experience,
     software: s.software,
     output: s.output,
   };

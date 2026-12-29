@@ -58,6 +58,7 @@ function resolveHonestBadge(
 export function StepApps() {
   const t = useAppStore((s) => s.t);
   const uiLang = useAppStore((s) => s.uiLang);
+  const isTauri = useAppStore((s) => s.isTauri);
   const catalog = useAppStore((s) => s.catalog);
   const distroId = useAppStore((s) => s.distroId);
   const localization = useAppStore((s) => s.localization);
@@ -91,18 +92,36 @@ export function StepApps() {
   const distro =
     catalog.distros.find((d) => d.id === distroId) ?? catalog.distros[0];
   const vaultEnabled = Boolean(output.bundle_offline_packages);
+  const curatedFlatpakToId = new Map<string, string>();
+  for (const app of catalog.curated_apps) {
+    const inst = app.installers[distro?.family ?? "ubuntu"];
+    if (inst?.kind === "flatpak") {
+      curatedFlatpakToId.set(inst.app_id, app.id);
+    }
+  }
   const visiblePresets = catalog.curated_presets.filter((p) =>
     isRegionAllowed(p.regions, localization.region_profile),
   );
-  const regionCuratedApps = catalog.curated_apps.filter((a) =>
-    isRegionAllowed(a.regions, localization.region_profile),
+  const regionCuratedApps = catalog.curated_apps.filter(
+    (a) =>
+      isRegionAllowed(a.regions, localization.region_profile) ||
+      software.curated_ids.includes(a.id),
   );
   const visibleCuratedApps = showSelectedOnly
     ? regionCuratedApps.filter((a) => software.curated_ids.includes(a.id))
     : regionCuratedApps;
-  const visibleFlathubResults = verifiedOnly
-    ? flathubResults.filter((c) => c.verified)
-    : flathubResults;
+  const isFlathubCardSelected = (appId: string) => {
+    const curatedId = curatedFlatpakToId.get(appId);
+    return (
+      software.flatpak_ids.includes(appId) ||
+      (curatedId ? software.curated_ids.includes(curatedId) : false)
+    );
+  };
+  const visibleFlathubResults = flathubResults.filter((c) => {
+    if (verifiedOnly && !c.verified) return false;
+    if (showSelectedOnly && !isFlathubCardSelected(c.app_id)) return false;
+    return true;
+  });
   const totalSelected =
     software.curated_ids.length + software.flatpak_ids.length;
 
@@ -111,7 +130,9 @@ export function StepApps() {
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
           <h1 className="text-xl font-semibold tracking-tight">{t.apps.title}</h1>
-          <p className="text-sm text-fg-secondary mt-1">{t.apps.subtitle}</p>
+          <p className="text-sm text-fg-secondary mt-1">
+            {isTauri ? t.apps.subtitle : t.apps.webSubtitle}
+          </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex rounded-lg border border-border-control bg-surface-1 p-0.5 text-xs">
@@ -119,7 +140,7 @@ export function StepApps() {
               type="button"
               aria-pressed={!showSelectedOnly}
               onClick={() => setShowSelectedOnly(false)}
-              className={`px-2 py-1 rounded-md font-medium cursor-pointer transition ${
+              className={`gfl-touch-target px-2 py-1 rounded-md font-medium cursor-pointer transition ${
                 !showSelectedOnly
                   ? "bg-surface-2 text-fg-primary shadow-sm"
                   : "text-fg-secondary hover:text-fg-primary"
@@ -131,7 +152,7 @@ export function StepApps() {
               type="button"
               aria-pressed={showSelectedOnly}
               onClick={() => setShowSelectedOnly(true)}
-              className={`px-2 py-1 rounded-md font-medium cursor-pointer transition ${
+              className={`gfl-touch-target px-2 py-1 rounded-md font-medium cursor-pointer transition ${
                 showSelectedOnly
                   ? "bg-surface-2 text-fg-primary shadow-sm"
                   : "text-fg-secondary hover:text-fg-primary"
@@ -200,6 +221,11 @@ export function StepApps() {
       {/* Curated Software with Dynamic Honest Delivery Badges */}
       <section className="space-y-2.5">
         <h2 className="text-sm font-semibold">{t.apps.curatedTitle}</h2>
+        {visibleCuratedApps.length === 0 ? (
+          <p className="text-xs text-fg-muted p-3 rounded-lg bg-surface-2 border border-border-subtle">
+            {t.apps.curatedEmptySelected}
+          </p>
+        ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           {visibleCuratedApps.map((app) => {
             const checked = software.curated_ids.includes(app.id);
@@ -250,6 +276,7 @@ export function StepApps() {
             );
           })}
         </div>
+        )}
       </section>
 
       {/* Flathub Search + Selected Chips + Verified/Community Filter */}
@@ -289,7 +316,7 @@ export function StepApps() {
                     type="button"
                     aria-label={t.apps.removeFlatpak(id)}
                     onClick={() => toggleFlatpakApp(id)}
-                    className="p-0.5 rounded-full hover:bg-surface-hover cursor-pointer"
+                    className="gfl-touch-target p-0.5 rounded-full hover:bg-surface-hover cursor-pointer inline-flex items-center justify-center"
                   >
                     <X className="w-3 h-3" aria-hidden="true" />
                   </button>
@@ -321,7 +348,7 @@ export function StepApps() {
         ) : (
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-72 overflow-y-auto pr-0.5">
             {visibleFlathubResults.map((card) => {
-              const checked = software.flatpak_ids.includes(card.app_id);
+              const checked = isFlathubCardSelected(card.app_id);
               const safeIcon =
                 card.icon_url && /^https:\/\//i.test(card.icon_url)
                   ? card.icon_url

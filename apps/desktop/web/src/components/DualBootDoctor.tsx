@@ -12,6 +12,7 @@ import { gflApi } from "../lib/ipc";
 import {
   MIN_CACHE_FREE_WARN_BYTES,
   getL2gAdvisories,
+  localizeAdvisory,
 } from "../lib/preflight";
 import { useAppStore } from "../store/appStore";
 import type { DualBootDefaultOs, PreflightAdvisory } from "../types/gfl";
@@ -37,6 +38,7 @@ function advisoryStyle(severity: PreflightAdvisory["severity"]): string {
 
 export function DualBootDoctor() {
   const t = useAppStore((s) => s.t);
+  const uiLang = useAppStore((s) => s.uiLang);
   const hostInfo = useAppStore((s) => s.hostInfo);
   const hostPreflight = useAppStore((s) => s.hostPreflight);
   const outputMode = useAppStore((s) => s.output.mode);
@@ -156,23 +158,26 @@ export function DualBootDoctor() {
 
         {l2gAdvisories.length > 0 && (
           <ul className="space-y-2" aria-label={t.flash.l2gCompatTitle}>
-            {l2gAdvisories.map((adv) => (
-              <li
-                key={`${adv.code}-${adv.title}`}
-                className={`p-2.5 rounded-lg border text-xs flex items-start gap-2 ${advisoryStyle(adv.severity)}`}
-              >
-                <Info className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-                <div className="min-w-0 space-y-0.5">
-                  <div className="font-semibold">
-                    <span className="uppercase text-[10px] mr-1.5 font-bold">
-                      [{severityLabel(adv.severity)}]
-                    </span>
-                    {adv.title}
+            {l2gAdvisories.map((adv) => {
+              const loc = localizeAdvisory(adv, hostPreflight, uiLang);
+              return (
+                <li
+                  key={`${adv.code}-${adv.title}`}
+                  className={`p-2.5 rounded-lg border text-xs flex items-start gap-2 ${advisoryStyle(adv.severity)}`}
+                >
+                  <Info className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="font-semibold">
+                      <span className="uppercase text-[10px] mr-1.5 font-bold">
+                        [{severityLabel(adv.severity)}]
+                      </span>
+                      {loc.title}
+                    </div>
+                    <p className="text-fg-primary leading-relaxed">{loc.detail}</p>
                   </div>
-                  <p className="text-fg-primary leading-relaxed">{adv.detail}</p>
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -421,29 +426,32 @@ export function DualBootDoctor() {
 
       {targetPcScope === "this_pc" && hostPreflight.advisories.length > 0 && (
         <ul className="space-y-2" aria-label={t.flash.doctorTitle}>
-          {hostPreflight.advisories.map((adv) => (
-            <li
-              key={`${adv.code}-${adv.title}`}
-              className={`p-2.5 rounded-lg border text-xs flex items-start gap-2 ${advisoryStyle(adv.severity)}`}
-            >
-              {adv.severity === "blocker" ? (
-                <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-              ) : adv.severity === "warning" ? (
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-              ) : (
-                <Info className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-              )}
-              <div className="min-w-0 space-y-0.5">
-                <div className="font-semibold">
-                  <span className="uppercase text-[10px] mr-1.5 font-bold">
-                    [{severityLabel(adv.severity)}]
-                  </span>
-                  {adv.title}
+          {hostPreflight.advisories.map((adv) => {
+            const loc = localizeAdvisory(adv, hostPreflight, uiLang);
+            return (
+              <li
+                key={`${adv.code}-${adv.title}`}
+                className={`p-2.5 rounded-lg border text-xs flex items-start gap-2 ${advisoryStyle(adv.severity)}`}
+              >
+                {adv.severity === "blocker" ? (
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : adv.severity === "warning" ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                ) : (
+                  <Info className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                )}
+                <div className="min-w-0 space-y-0.5">
+                  <div className="font-semibold">
+                    <span className="uppercase text-[10px] mr-1.5 font-bold">
+                      [{severityLabel(adv.severity)}]
+                    </span>
+                    {loc.title}
+                  </div>
+                  <p className="text-fg-primary leading-relaxed">{loc.detail}</p>
                 </div>
-                <p className="text-fg-primary leading-relaxed">{adv.detail}</p>
-              </div>
-            </li>
-          ))}
+              </li>
+            );
+          })}
         </ul>
       )}
 

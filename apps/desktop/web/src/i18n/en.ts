@@ -8,6 +8,7 @@ export const en = {
     account: "Account",
     flash: "Create",
     webFlash: "Share & Get App",
+    webFlashMobile: "Share Link",
   },
   nav: {
     back: "Back",
@@ -40,6 +41,8 @@ export const en = {
     title: "Choose Mode & Desktop Style",
     subtitle:
       "Pre-configure Ubuntu 26.04 LTS with your favorite desktop look and apps — or create a portable Linux To Go SSD or flash any Linux ISO.",
+    webSubtitle:
+      "Preview your Ubuntu 26.04 LTS desktop style and pick Installer USB or Portable Linux To Go — then open the link in GoForLinux Desktop to flash.",
     flagshipBadge: "Recommended · Ubuntu 26.04 LTS · 5-Year LTS · Secure Boot Ready",
     modeFlagship: "Ubuntu 26.04 LTS (Ready-to-Use Installer)",
     modeFlagshipDesc:
@@ -47,7 +50,7 @@ export const en = {
     modeLinuxToGoBadge: "Portable OS · External USB SSD",
     modeLinuxToGo: "Linux To Go (Portable Ubuntu Drive)",
     modeLinuxToGoDesc:
-      "Run a full, persistent Ubuntu 26.04 LTS directly from an external USB SSD (>=64 GiB, 128+ GB recommended). Plug into any PC without changing its existing OS.",
+      "Run a full, persistent Ubuntu 26.04 LTS directly from an external USB SSD (>=64 GiB, 128+ GiB recommended). Plug into any PC without changing its existing OS.",
     modeRawIsoBadge: "Any Distro",
     modeRawIso: "Flash Any Local Linux ISO (Raw ISO)",
     modeRawIsoDesc:
@@ -86,6 +89,9 @@ export const en = {
       docker: "Docker Engine",
     },
     advancedTitle: "Download Acceleration & Offline Bundling",
+    webAdvancedTitle: "Download Mirror Acceleration",
+    webOfflineDesktopHint:
+      "Offline app & driver bundling can be enabled when you open this recipe in GoForLinux Desktop.",
     localeLabel: "Target System Language",
     timezoneLabel: "Timezone",
     imeLabel: "Input Method (IBus)",
@@ -131,7 +137,8 @@ export const en = {
     summaryStackBase: "Base",
     summaryApps: "Apps",
     summaryHost: "Target",
-    offlineBadge: "Desktop Offline",
+    summaryHostNotSet: (fallback: string) => `Not set (preview: ${fallback})`,
+    offlineBadge: "Applies Offline",
     offlineVaultReadyBadge: "Offline Bundle Ready",
     modePortableBadge: "Linux To Go",
     auditConfigCta: "View Generated Config",
@@ -177,9 +184,12 @@ export const en = {
     title: "Features, Apps & Mirrors",
     subtitle:
       "Pick system features and favorite apps. Enable offline bundling below to install everything without internet.",
+    webSubtitle:
+      "Pick system features, regional mirrors, and favorite apps for your shareable recipe (offline bundling is available in the Desktop App).",
     presetsTitle: "Starter App Packs",
     presetsHint: "Click to add or remove a whole group",
     curatedTitle: "Curated Software",
+    curatedEmptySelected: "No curated apps selected.",
     filterAll: "All",
     filterSelected: "Selected",
     selectedFlatpaksTitle: "Selected Flathub Apps",
@@ -202,7 +212,7 @@ export const en = {
     offlineVaultL2gNvidiaHint:
       "Tip: NVIDIA Open Driver is enabled. Turn on Offline Bundle if the target PC has no internet on first boot.",
     presetDescOverrides: {
-      everyday: "Firefox browser, VLC media player, LibreOffice suite, and Bitwarden — ready for offline install.",
+      everyday: "Firefox browser, VLC media player, LibreOffice suite, and Bitwarden — everyday desktop essentials.",
       gaming: "Steam, Heroic (Epic/GOG), Proton tools, gaming optimizations, and online-guided Discord.",
       creator: "VS Code editor, OBS Studio, GIMP image editor, Blender 3D, and Obsidian notes.",
       cn_daily: "WeChat, QQ, and WPS Office — installed cleanly from official sources once online.",
@@ -299,6 +309,7 @@ export const en = {
     rawIsoSubtitle:
       "Select a local Linux ISO and target USB drive for direct writing with automatic verification.",
     webTitle: "Share Recipe or Open in Desktop App",
+    webMobileTitle: "Share Your Recipe Link",
     subtitle:
       "Review compatibility, safety options, and target drive details before creating your media.",
     doctorTitle: "Dual-Boot & Hardware Preflight",
@@ -370,7 +381,8 @@ export const en = {
     usbTargetTitle: "Target USB Drive",
     refreshDisks: "Refresh",
     includeFixedUsb: "Show fixed USB SSDs",
-    noUsbFound: "No removable USB drives detected. Plug in a >=16 GB USB drive and click Refresh.",
+    noUsbFound:
+      "No removable USB drives detected. Plug in a >=16 GiB USB drive and click Refresh (for external USB SSDs, enable \"Show fixed USB SSDs\" above).",
     noUsbFoundL2g:
       "No >=64 GiB external USB drives detected. Plug in a >=64 GiB USB SSD and click Refresh.",
     diskSsdVerified: "SSD",
@@ -520,7 +532,8 @@ export const en = {
   },
   validation: {
     displayName: "Enter a display name (1–64 printable characters)",
-    usernameFormat: "Lowercase letters, digits, _ or - (must start with a-z or _)",
+    usernameFormat:
+      "Linux username: lowercase letters, digits, _ or - (must start with a-z or _)",
     usernameReserved: (u: string) => `Username "${u}" is reserved by Linux`,
     passwordShort: "Password must be at least 4 characters",
     passwordMismatch: "Passwords do not match",

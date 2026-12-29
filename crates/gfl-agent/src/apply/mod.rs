@@ -787,6 +787,7 @@ fn cmd_finalize_firstboot(paths: &AgentPaths, meta: &TargetPlanMeta) {
     install_retry_shortcut(paths, meta);
     paths.mark_done("firstboot");
     unregister_firstboot_unit(paths);
+    unregister_online_finish_unit(paths);
 }
 
 fn cmd_retry(

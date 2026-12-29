@@ -422,8 +422,7 @@ pub fn evaluate_preflight_advisories_from_signals(
                 "Less than {req_gib:.0} GiB of unallocated space on internal drives ({unalloc_gib:.1} GiB free)"
             ),
             detail: format!(
-                "If dual-booting on this PC, shrink an internal partition by at least {:.0} GiB to leave unallocated space for Ubuntu + offline apps (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive.",
-                req_gib.max(40.0)
+                "If dual-booting on this PC, shrink an internal partition by at least {req_gib:.0} GiB to leave unallocated space for Ubuntu + offline apps (never third-party-resize encrypted BitLocker partitions from outside Windows). Ignore this if you are installing onto a different PC or wiping the whole drive."
             ),
             recommended_distro_id: None,
         });

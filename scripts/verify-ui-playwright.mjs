@@ -303,9 +303,20 @@ async function auditWebStudio(browser) {
       if (!(await checkNoHorizontalOverflow(page, `web/${vp.name}/step1-system`))) failures++;
       if ((await runAxe(page, `web/${vp.name}/step1-system`)).length > 0) failures++;
 
-      // Step 2: Apps (click footer Continue button so it works identically on desktop & mobile!)
+      // Step 2: Apps (first scroll Step 1 down, then click Continue and verify <main> scrollTop resets to 0!)
+      await page.evaluate(() => {
+        const main = document.querySelector("main");
+        if (main) main.scrollTop = 320;
+      });
       await page.locator("footer button").last().click();
       await page.waitForTimeout(300);
+      const step2ScrollTop = await page.evaluate(() => document.querySelector("main")?.scrollTop ?? -1);
+      if (step2ScrollTop !== 0) {
+        console.error(`[FAIL] web/${vp.name}/step2-apps: Expected <main> scrollTop === 0 after step change, got ${step2ScrollTop}!`);
+        failures++;
+      } else {
+        console.log(`  [SCROLL OK] web/${vp.name}/step2-apps: <main> scrollTop reset cleanly to 0.`);
+      }
       if (vp.width >= 1024) {
         if (!(await previewFig.isVisible())) {
           console.error(`[FAIL] web/${vp.name}/step2-apps: Native right Inspector Pane should stay visible on Step 2 (>= 1024px)!`);
@@ -855,16 +866,19 @@ async function auditDesktopWorkbench(browser) {
           }
         }
 
-        // Switch UI language to zh-CN and verify <html lang="zh-CN">, zero overflow, and zero WCAG violations!
+      // Switch UI language to zh-CN and verify <html lang="zh-CN">, localized advisories, zero overflow, and zero WCAG violations!
+        await page.getByRole("button", { name: /this pc|当前/i }).first().click();
+        await page.waitForTimeout(150);
         const langBtn = page.getByRole("button", { name: /EN\s*—|Switch to Simplified Chinese/i }).first();
         await langBtn.click();
         await page.waitForTimeout(350);
         const docLang = await page.evaluate(() => document.documentElement.lang);
-        if (docLang !== "zh-CN") {
-          console.error(`[FAIL] Expected <html lang="zh-CN"> after switching language, got "${docLang}"!`);
+        const zhAdvVisible = await page.getByText(/Windows 快速启动处于开启状态/).first().isVisible().catch(() => false);
+        if (docLang !== "zh-CN" || !zhAdvVisible) {
+          console.error(`[FAIL] Expected <html lang="zh-CN"> + localized Chinese advisories (lang=${docLang}, zhAdv=${zhAdvVisible})!`);
           failures++;
         } else {
-          console.log("  [I18N OK] Switched to zh-CN (<html lang=\"zh-CN\"> verified).");
+          console.log("  [I18N OK] Switched to zh-CN (<html lang=\"zh-CN\"> + localized Chinese preflight advisories verified).");
         }
         if (!(await checkNoHorizontalOverflow(page, `desktop/${vp.name}/step4-flash-zh-CN`))) failures++;
         if ((await runAxe(page, `desktop/${vp.name}/step4-flash-zh-CN`)).length > 0) failures++;

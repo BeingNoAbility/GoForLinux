@@ -10,6 +10,7 @@ export const zhCN: Dictionary = {
     account: "账号",
     flash: "制作",
     webFlash: "分享与下载",
+    webFlashMobile: "分享链接",
   },
   nav: {
     back: "上一步",
@@ -42,6 +43,8 @@ export const zhCN: Dictionary = {
     title: "选择模式与桌面外观",
     subtitle:
       "为 Ubuntu 26.04 LTS 提前配好桌面风格与常用软件；也支持制作随身系统移动硬盘，或直接写入任意 Linux 镜像。",
+    webSubtitle:
+      "在线预览 Ubuntu 26.04 LTS 桌面风格，并规划安装盘或随身 Linux To Go 配方；生成链接后可在桌面端一键制作启动盘。",
     flagshipBadge: "推荐 · Ubuntu 26.04 LTS · 5 年长期支持 · 安全启动直通",
     modeFlagship: "Ubuntu 26.04 LTS（开机即用安装盘）",
     modeFlagshipDesc:
@@ -88,6 +91,8 @@ export const zhCN: Dictionary = {
       docker: "Docker Engine",
     },
     advancedTitle: "下载加速与离线打包",
+    webAdvancedTitle: "下载镜像加速",
+    webOfflineDesktopHint: "离线软件与驱动打包可在桌面客户端打开此配方后开启。",
     localeLabel: "目标系统语言",
     timezoneLabel: "系统时区",
     imeLabel: "输入法（原生 IBus）",
@@ -102,7 +107,7 @@ export const zhCN: Dictionary = {
     regionLabel: "下载镜像区域",
     regions: {
       global: "全球自动",
-      cn: "中国大陆（清华 TUNA / 中科大 USTC）",
+      cn: "中国大陆（TUNA / USTC）",
       jp: "日本",
       kr: "韩国",
     },
@@ -133,6 +138,7 @@ export const zhCN: Dictionary = {
     summaryStackBase: "基础配置",
     summaryApps: "已选软件",
     summaryHost: "目标主机",
+    summaryHostNotSet: (fallback: string) => `未填写（预览：${fallback}）`,
     offlineBadge: "桌面外观离线生效",
     offlineVaultReadyBadge: "支持断网装齐",
     modePortableBadge: "随身 Linux To Go",
@@ -178,9 +184,11 @@ export const zhCN: Dictionary = {
   apps: {
     title: "功能、软件与镜像",
     subtitle: "按需挑选系统功能与常用软件；开启下方「离线打包」后，没网也能一键装齐。",
+    webSubtitle: "按需挑选系统功能、下载镜像与常用软件；生成配方后在桌面端制作时可开启离线打包。",
     presetsTitle: "常用场景套装",
     presetsHint: "点击一键加入或取消整组软件",
     curatedTitle: "精选软件",
+    curatedEmptySelected: "暂未勾选任何精选软件。",
     filterAll: "全部",
     filterSelected: "仅看已选",
     selectedFlatpaksTitle: "已选 Flathub 应用",
@@ -203,7 +211,7 @@ export const zhCN: Dictionary = {
     offlineVaultL2gNvidiaHint:
       "提示：已开启 NVIDIA 开源显卡驱动；若目标电脑首次启动无法联网，建议一并开启离线打包。",
     presetDescOverrides: {
-      everyday: "Firefox 浏览器、VLC 播放器、LibreOffice 办公套件与 Bitwarden 密码管理器，支持离线装齐。",
+      everyday: "Firefox 浏览器、VLC 播放器、LibreOffice 办公套件与 Bitwarden 密码管理器，覆盖日常办公与娱乐。",
       gaming: "Steam、Heroic（Epic/GOG）、Proton 工具与游戏性能优化套件，以及联网引导安装的 Discord。",
       creator: "VS Code 代码编辑器、OBS 录屏推流、GIMP 修图、Blender 3D 与 Obsidian 笔记。",
       cn_daily: "微信、QQ 与 WPS Office——装好系统联网后，在桌面通过官方引导一键安装。",
@@ -299,6 +307,7 @@ export const zhCN: Dictionary = {
     rawIsoSubtitle:
       "选择本地 Linux ISO 与目标 U 盘，直接写入并自动校验完整性。",
     webTitle: "分享配方或用桌面版制作启动盘",
+    webMobileTitle: "复制并分享你的配置链接",
     subtitle: "写入前核对电脑兼容情况、安装策略与目标磁盘，放心开始制作。",
     doctorTitle: "双系统与主机硬件体检",
     l2gCompatTitle: "便携系统盘兼容性检查",
@@ -368,7 +377,8 @@ export const zhCN: Dictionary = {
     usbTargetTitle: "目标 U 盘 / 移动硬盘",
     refreshDisks: "刷新列表",
     includeFixedUsb: "显示外置移动固态硬盘（Fixed USB）",
-    noUsbFound: "未检测到可用 U 盘。请插入至少 16 GB 的 U 盘后点击刷新。",
+    noUsbFound:
+      "未检测到可用 U 盘。请插入至少 16 GB 的 U 盘后点击刷新（若使用移动固态硬盘，请勾选上方「显示外置移动固态硬盘（Fixed USB）」）。",
     noUsbFoundL2g:
       "未检测到 64 GB 以上的外置移动硬盘。请插入外置移动固态硬盘后点击刷新。",
     diskSsdVerified: "固态 SSD",
@@ -509,7 +519,7 @@ export const zhCN: Dictionary = {
   },
   validation: {
     displayName: "请输入显示姓名（1–64 个可见字符）",
-    usernameFormat: "仅支持小写字母、数字、_ 或 -，且以小写字母或 _ 开头",
+    usernameFormat: "Linux 用户名：仅支持小写字母、数字、_ 或 -，且须以小写字母或 _ 开头",
     usernameReserved: (u: string) => `用户名 "${u}" 为 Linux 系统保留账号`,
     passwordShort: "密码至少需要 4 个字符",
     passwordMismatch: "两次输入的密码不一致",

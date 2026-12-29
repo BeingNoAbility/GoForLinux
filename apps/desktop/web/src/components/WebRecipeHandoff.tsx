@@ -30,12 +30,16 @@ export function WebRecipeHandoff() {
   const [copied, setCopied] = useState(false);
   const [cliCopied, setCliCopied] = useState(false);
 
+  const effectiveExperience =
+    outputMode === "linux_to_go"
+      ? { ...experience, auto_gpu_driver: false }
+      : experience;
   const recipe = {
     schema_version: 1,
     distro_id: distroId,
     include_live_entry: includeLiveEntry,
     region_profile: localization.region_profile,
-    experience,
+    experience: effectiveExperience,
     software,
   };
   const shareHash = encodeRecipeShareHash(recipe);
@@ -57,7 +61,10 @@ export function WebRecipeHandoff() {
   return (
     <div className="space-y-5">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">{t.flash.webTitle}</h1>
+        <h1 className="text-xl font-semibold tracking-tight">
+          <span className="md:hidden">{t.flash.webMobileTitle}</span>
+          <span className="hidden md:inline">{t.flash.webTitle}</span>
+        </h1>
         <p className="text-sm text-fg-secondary mt-1">{t.flash.webMobileTip}</p>
       </div>
 
@@ -75,7 +82,7 @@ export function WebRecipeHandoff() {
           tabIndex={0}
           role="region"
           aria-label={t.flash.webCopyLink}
-          className="p-2.5 rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary max-h-24 overflow-y-auto select-all"
+          className="p-2.5 pb-3 leading-relaxed rounded-lg bg-surface-1 border border-border-subtle font-mono text-xs break-all text-fg-secondary max-h-28 overflow-y-auto select-all"
         >
           {shareUrl}
         </div>

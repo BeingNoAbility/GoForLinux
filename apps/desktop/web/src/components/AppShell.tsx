@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -55,6 +55,11 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [recipeOpen, setRecipeOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [updateErr, setUpdateErr] = useState<string | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    mainRef.current?.scrollTo({ top: 0 });
+  }, [step]);
 
   const isRawIso = outputMode === "raw_iso_pass_through";
   const isLinuxToGo = outputMode === "linux_to_go";
@@ -74,7 +79,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     const i = steps.indexOf(id);
     return i >= 0 ? i + 1 : 1;
   };
-  const stepMeta: Record<StepId, { label: string; short: string; icon: ReactNode }> = {
+  const stepMeta: Record<
+    StepId,
+    { label: string; short: string; mobileShort?: string; icon: ReactNode }
+  > = {
     system: {
       label: `${stepNum("system")}. ${t.steps.system}`,
       short: t.steps.system,
@@ -95,6 +103,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         ? `${stepNum("flash")}. ${t.steps.flash}`
         : `${stepNum("flash")}. ${t.steps.webFlash}`,
       short: isTauri ? t.steps.flash : t.steps.webFlash,
+      mobileShort: isTauri ? t.steps.flash : t.steps.webFlashMobile,
       icon: <Disc className="w-4 h-4 shrink-0" aria-hidden="true" />,
     },
   };
@@ -322,13 +331,13 @@ export function AppShell({ children }: { children: ReactNode }) {
                   disabled={!canSwitchStep}
                   aria-current={active ? "page" : undefined}
                   onClick={() => safeSetStep(id)}
-                  className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer disabled:opacity-50 ${
+                  className={`gfl-touch-target shrink-0 px-2.5 py-1 rounded-full text-[11px] font-medium border transition cursor-pointer disabled:opacity-50 ${
                     active
                       ? "bg-accent-solid text-accent-on border-accent-solid"
                       : "bg-surface-1 text-fg-secondary border-border-subtle"
                   }`}
                 >
-                  {idx + 1}. {stepMeta[id].short}
+                  {idx + 1}. {stepMeta[id].mobileShort ?? stepMeta[id].short}
                 </button>
               );
             })}
@@ -372,7 +381,10 @@ export function AppShell({ children }: { children: ReactNode }) {
           {showLivePreview && (
             <LivePreviewDock onOpenConfigPreview={() => setPreviewOpen(true)} />
           )}
-          <main className="@container flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5 gfl-ambient-bg">
+          <main
+            ref={mainRef}
+            className="@container flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5 gfl-ambient-bg"
+          >
             <div className="max-w-3xl mx-auto">{children}</div>
           </main>
         </div>
@@ -394,7 +406,11 @@ export function AppShell({ children }: { children: ReactNode }) {
             )}
           </div>
           <div className="text-xs text-fg-muted font-medium text-center">
-            {currentIdx + 1} / {steps.length} · {stepMeta[step].short}
+            {currentIdx + 1} / {steps.length} ·{" "}
+            <span className="md:hidden">
+              {stepMeta[step].mobileShort ?? stepMeta[step].short}
+            </span>
+            <span className="hidden md:inline">{stepMeta[step].short}</span>
           </div>
           <div className="justify-self-end">
             {currentIdx < steps.length - 1 && (

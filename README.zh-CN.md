@@ -6,7 +6,7 @@
 **GoForLinux** 帮你把这些事全部挪到「制作启动盘」这一步：打开软件勾选好桌面风格、常用软件和账号 Wi-Fi，一键做好启动盘，装完开机就能直接用。
 
 - 🌐 **免安装网页体验版**：[https://beingnoability.github.io/GoForLinux/](https://beingnoability.github.io/GoForLinux/) — 先在浏览器里预览桌面风格、配好常用软件，生成一个链接发给电脑即可一键载入。
-- ⬇️ **下载桌面客户端**：[GitHub Releases 最新版](https://github.com/BeingNoAbility/GoForLinux/releases/latest)（支持 Windows、macOS 与 Linux）
+- ⬇️ **下载桌面客户端**：[GitHub Releases 下载页](https://github.com/BeingNoAbility/GoForLinux/releases)（支持 Windows、macOS 与 Linux）
 
 ![GoForLinux 主界面：模式选择与桌面实时预览](docs/images/zh-step1-system.png)
 
@@ -83,7 +83,7 @@
 - **宿主机隔离与跨机漫游**：启动期 `gfl-agent isolate-host` 动态隐藏宿主机内置硬盘（含 BitLocker / LVM / RAID）并关闭本盘 USB autosuspend；`dpkg-divert` `grub-multi-install` 在未来每次 `apt upgrade` 中强制 `--no-nvram`、原子同步 `EFI/BOOT/grubx64.efi` 并移除 `fbx64.efi` / `BOOTX64.CSV`；内置通用 `dracut`（`hostonly="no"`）、ZRAM（`zstd`）、可选官方预签名 `nvidia-driver-595-open`（RTX 20+）及 GRUB 离线恢复出厂入口（输入 `RESET` 确认且保留 `P3` 共享文件）。
 
 ### 3. 安全边界、凭据加密与供应链校验
-- **权限最小化**：GUI 主进程始终以非特权运行（Windows `asInvoker`），仅在物理磁盘写入或系统引导修复时通过 UAC / Polkit / macOS 授权唤起仅含 7 个原语的 `gfl-helper`。
+- **权限最小化**：GUI 主进程始终以非特权运行（Windows `asInvoker`），仅在物理磁盘写入或系统引导修复时通过 UAC / Polkit / macOS 授权唤起仅含 9 个原语的 `gfl-helper`。
 - **凭据加密与首次登录自毁**：登录密码生成 Ubuntu 26.04 原生 `yescrypt` 哈希；Wi-Fi 与目标代理凭据使用开机口令经 `GFLSEC01`（Argon2id 64 MiB + ChaCha20-Poly1305）加密密封为 `secrets.age`。首次 GDM 登录时，`gfl-agent pam-unlock` 在 `mlock` 锁定内存中解密写入 `0600` NetworkManager 与 `apt_auth.conf(5)`（并将 `socks5://` 升级为 `socks5h://` 防 DNS 泄露），随后即刻粉碎 `secrets.age` 并卸载 PAM 钩子。
 - **密码学供应链与磁盘防护**：Ed25519 Minisign 双公钥轮换目录签名与 `expires_at` 校验；OpenPGP 主密钥指纹与 RFC 4880/9580 `0x19` 子密钥绑定校验；发布制品提供 `SHA256SUMS.txt` 与 GitHub SLSA 构建证明（`gh attestation verify <文件名> --repo BeingNoAbility/GoForLinux`）；写盘前执行假容量回绕探针，写后执行 4K 对齐绕页缓存 SHA-256 回读校验，Windows 遇占锁时经 Restart Manager 报告占用进程。
 

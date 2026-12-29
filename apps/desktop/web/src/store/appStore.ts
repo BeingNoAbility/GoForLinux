@@ -21,6 +21,7 @@ import {
   DEFAULT_DISTRO_ID,
   PREVIEW_PLACEHOLDER_HASH,
   assembleIntentFromState,
+  buildCuratedFlatpakMap,
   buildDefaultOutputPath,
   defaultIme,
   deriveUsername,
@@ -331,7 +332,11 @@ export const useAppStore = create<AppState>((set, get, api) => ({
 
   toggleCuratedApp: (appId) =>
     set((s) => {
-      const removing = s.software.curated_ids.includes(appId);
+      const { curatedToFlatpak } = buildCuratedFlatpakMap(s.catalog, s.distroId);
+      const mappedFlatpak = curatedToFlatpak.get(appId);
+      const removing =
+        s.software.curated_ids.includes(appId) ||
+        (mappedFlatpak ? s.software.flatpak_ids.includes(mappedFlatpak) : false);
       const resetBrowser = removing && s.experience.default_browser === appId;
       return {
         software: {
@@ -340,6 +345,9 @@ export const useAppStore = create<AppState>((set, get, api) => ({
           curated_ids: removing
             ? s.software.curated_ids.filter((id) => id !== appId)
             : [...s.software.curated_ids, appId],
+          flatpak_ids: mappedFlatpak
+            ? s.software.flatpak_ids.filter((id) => id !== mappedFlatpak)
+            : s.software.flatpak_ids,
         },
         ...(resetBrowser
           ? { experience: { ...s.experience, default_browser: "auto" } }
@@ -348,15 +356,38 @@ export const useAppStore = create<AppState>((set, get, api) => ({
     }),
 
   toggleFlatpakApp: (appId) =>
-    set((s) => ({
-      software: {
-        ...s.software,
-        preset_ids: [],
-        flatpak_ids: s.software.flatpak_ids.includes(appId)
-          ? s.software.flatpak_ids.filter((id) => id !== appId)
-          : [...s.software.flatpak_ids, appId],
-      },
-    })),
+    set((s) => {
+      const { flatpakToCurated } = buildCuratedFlatpakMap(s.catalog, s.distroId);
+      const mappedCurated = flatpakToCurated.get(appId);
+      if (mappedCurated) {
+        const removing =
+          s.software.flatpak_ids.includes(appId) ||
+          s.software.curated_ids.includes(mappedCurated);
+        const resetBrowser = removing && s.experience.default_browser === mappedCurated;
+        return {
+          software: {
+            ...s.software,
+            preset_ids: [],
+            curated_ids: removing
+              ? s.software.curated_ids.filter((id) => id !== mappedCurated)
+              : [...s.software.curated_ids, mappedCurated],
+            flatpak_ids: s.software.flatpak_ids.filter((id) => id !== appId),
+          },
+          ...(resetBrowser
+            ? { experience: { ...s.experience, default_browser: "auto" } }
+            : {}),
+        };
+      }
+      return {
+        software: {
+          ...s.software,
+          preset_ids: [],
+          flatpak_ids: s.software.flatpak_ids.includes(appId)
+            ? s.software.flatpak_ids.filter((id) => id !== appId)
+            : [...s.software.flatpak_ids, appId],
+        },
+      };
+    }),
 
   clearSelectedApps: () =>
     set((s) => ({

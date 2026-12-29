@@ -195,10 +195,16 @@ impl GflRecipe {
 
     /// Apply this recipe onto `base`, unconditionally clamping `safety_mode` to
     /// [`SafetyMode::InteractiveStorage`] and preserving local identity/network/output.
+    ///
+    /// Explicit regional recipes (`cn`/`jp`/`kr`) activate that region on the recipient,
+    /// whereas generic `global` recipes preserve the recipient's local regional mirror profile.
     pub fn apply_to_intent(&self, base: &mut UserIntent) {
         base.target.distro_id = self.distro_id.clone();
         base.target.include_live_entry = self.include_live_entry;
         base.target.safety_mode = SafetyMode::InteractiveStorage;
+        if self.region_profile != RegionProfile::Global {
+            base.localization.region_profile = self.region_profile;
+        }
         base.mirrors = MirrorSelection {
             use_mirrors: base.mirrors.use_mirrors,
             ..Default::default()
@@ -611,5 +617,17 @@ mod tests {
         decoded.apply_to_intent(&mut base);
         assert_eq!(base.target.safety_mode, SafetyMode::InteractiveStorage);
         assert_eq!(base.identity.username, "alex");
+
+        // Explicit regional recipe ("cn") activates on a default "global" base intent,
+        // while a generic "global" recipe preserves a recipient's local "cn" mirrors.
+        let mut global_base = sample_full_intent();
+        global_base.localization.region_profile = RegionProfile::Global;
+        decoded.apply_to_intent(&mut global_base);
+        assert_eq!(global_base.localization.region_profile, RegionProfile::Cn);
+
+        let mut global_recipe = decoded.clone();
+        global_recipe.region_profile = RegionProfile::Global;
+        global_recipe.apply_to_intent(&mut global_base);
+        assert_eq!(global_base.localization.region_profile, RegionProfile::Cn);
     }
 }

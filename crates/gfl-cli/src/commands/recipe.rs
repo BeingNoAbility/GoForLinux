@@ -8,7 +8,8 @@ use gfl_engine::recipe::{
     InitIntentParams, build_initialized_intent, parse_recipe_arg, safe_join_rel,
 };
 use gfl_schema::{
-    ContainerRuntime, GflRecipe, RegionProfile, RemoteCatalog, UserIntent, hash_password_yescrypt,
+    ContainerRuntime, GflRecipe, OutputMode, RegionProfile, RemoteCatalog, UserIntent,
+    hash_password_yescrypt,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -16,7 +17,8 @@ use crate::commands::CliError;
 
 pub fn load_intent(path: &Path) -> Result<UserIntent, CliError> {
     let raw = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&raw)?)
+    let stripped = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    Ok(serde_json::from_str(stripped)?)
 }
 
 /// Resolve the optional login passphrase used to seal Wi-Fi/proxy credentials into `secrets.age`
@@ -80,6 +82,8 @@ pub struct InitIntentCliArgs {
     pub timezone: Option<String>,
     pub keyboard: Option<String>,
     pub use_mirrors: bool,
+    pub mode: OutputMode,
+    pub shared_gib: Option<u16>,
     pub out: PathBuf,
 }
 
@@ -113,6 +117,8 @@ pub fn cmd_init_intent(cat: &RemoteCatalog, args: InitIntentCliArgs) -> Result<(
             timezone: args.timezone.as_deref(),
             keyboard: args.keyboard.as_deref(),
             use_mirrors: args.use_mirrors,
+            output_mode: args.mode,
+            shared_exfat_gib: args.shared_gib,
         },
     )?;
 
@@ -122,8 +128,9 @@ pub fn cmd_init_intent(cat: &RemoteCatalog, args: InitIntentCliArgs) -> Result<(
     let rendered = serde_json::to_string_pretty(&intent)?;
     write_secret_json_file(&args.out, &format!("{rendered}\n"))?;
     println!(
-        "Initialized intent (distro={}, user={}@{}, ssh_keys={}) -> {}",
+        "Initialized intent (distro={}, mode={:?}, user={}@{}, ssh_keys={}) -> {}",
         intent.target.distro_id,
+        intent.output.mode,
         intent.identity.username,
         intent.identity.hostname,
         intent.identity.ssh_authorized_keys.len(),
@@ -262,4 +269,47 @@ fn write_secret_json_file(path: &std::path::Path, content: &str) -> Result<(), C
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gfl_catalog::bundled_catalog;
+    use gfl_schema::OutputMode;
+
+    #[test]
+    fn load_intent_accepts_utf8_bom_json() {
+        let cat = bundled_catalog();
+        let intent = build_initialized_intent(
+            &cat,
+            InitIntentParams {
+                recipe_arg: None,
+                distro_override: Some("ubuntu-26.04-lts-desktop"),
+                user: "alex",
+                display_name: Some("Alex"),
+                hostname: Some("alex-box"),
+                plain_password: "correct-horse-battery",
+                ssh_authorized_keys: vec![],
+                enable_ssh_server: false,
+                dev_toolchain: false,
+                container_runtime: None,
+                region: None,
+                locale: Some("zh_CN.UTF-8"),
+                timezone: Some("Asia/Shanghai"),
+                keyboard: Some("us"),
+                use_mirrors: true,
+                output_mode: OutputMode::LinuxToGo,
+                shared_exfat_gib: Some(16),
+            },
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bom-intent.json");
+        let bom_json = format!("\u{feff}{}", serde_json::to_string_pretty(&intent).unwrap());
+        std::fs::write(&p, bom_json).unwrap();
+        let loaded = load_intent(&p).expect("load_intent must strip UTF-8 BOM");
+        assert_eq!(loaded.output.mode, OutputMode::LinuxToGo);
+        assert_eq!(loaded.output.togo_shared_exfat_gib, 16);
+        assert!(!loaded.experience.auto_gpu_driver);
+    }
 }

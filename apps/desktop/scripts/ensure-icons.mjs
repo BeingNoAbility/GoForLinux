@@ -34,23 +34,30 @@ function pngChunk(type, data) {
   return Buffer.concat([lenBuf, body, crcBuf]);
 }
 
-function distToSegmentSq(px, py, ax, ay, bx, by) {
-  const vx = bx - ax;
-  const vy = by - ay;
-  const wx = px - ax;
-  const wy = py - ay;
-  const lenSq = vx * vx + vy * vy;
-  const t = lenSq > 0 ? Math.max(0, Math.min(1, (wx * vx + wy * vy) / lenSq)) : 0;
-  const dx = px - (ax + t * vx);
-  const dy = py - (ay + t * vy);
-  return dx * dx + dy * dy;
+function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
+  const v0x = cx - ax;
+  const v0y = cy - ay;
+  const v1x = bx - ax;
+  const v1y = by - ay;
+  const v2x = px - ax;
+  const v2y = py - ay;
+  const dot00 = v0x * v0x + v0y * v0y;
+  const dot01 = v0x * v1x + v0y * v1y;
+  const dot02 = v0x * v2x + v0y * v2y;
+  const dot11 = v1x * v1x + v1y * v1y;
+  const dot12 = v1x * v2x + v1y * v2y;
+  const denom = dot00 * dot11 - dot01 * dot01;
+  if (denom === 0) return false;
+  const inv = 1 / denom;
+  const u = (dot11 * dot02 - dot01 * dot12) * inv;
+  const v = (dot00 * dot12 - dot01 * dot02) * inv;
+  return u >= -0.002 && v >= -0.002 && u + v <= 1.002;
 }
 
 function renderRgbaPng(size) {
   const raw = Buffer.alloc(size * (1 + size * 4));
-  const pad = size * 0.055;
-  const radius = size * 0.22;
-  const strokeSq = (size * 0.043) ** 2;
+  const pad = size * 0.047;
+  const radius = size * 0.219;
 
   for (let y = 0; y < size; y++) {
     const rowOffset = y * (1 + size * 4);
@@ -71,21 +78,27 @@ function renderRgbaPng(size) {
       }
 
       const alpha = distEdge > -0.5 ? Math.round((0.5 - distEdge) * 255) : 255;
-      const t = (px + py) / (2 * size);
-      let r = Math.round(15 + t * 18);
-      let g = Math.round(23 + t * 22);
-      let b = Math.round(42 + t * 28);
+      // Warm Teal brand gradient (#14B8A6 -> #0E7C73 -> #115E59) matching in-app Compass badge
+      const t = Math.max(0, Math.min(1, (px + py) / (2 * size)));
+      let r = Math.round(20 - t * 3);
+      let g = Math.round(184 - t * 90);
+      let b = Math.round(166 - t * 77);
 
       const nx = px / size;
       const ny = py / size;
-      const d1 = distToSegmentSq(nx, ny, 0.30, 0.36, 0.48, 0.50);
-      const d2 = distToSegmentSq(nx, ny, 0.48, 0.50, 0.30, 0.64);
-      const d3 = distToSegmentSq(nx, ny, 0.53, 0.64, 0.72, 0.64);
-      const minD = Math.min(d1, d2, d3);
-      if (minD <= strokeSq / (size * size)) {
-        r = 56;
-        g = 189;
-        b = 248;
+      const distCenter = Math.hypot(nx - 0.5, ny - 0.5);
+      // Outer compass ring (r = 0.281, stroke width = 0.055)
+      const onRing = Math.abs(distCenter - 0.281) <= 0.028;
+      // Compass diamond needle pointing NE->SW: (0.656,0.344)-(0.559,0.559)-(0.344,0.656)-(0.441,0.441)
+      const inNeedle =
+        pointInTriangle(nx, ny, 0.656, 0.344, 0.559, 0.559, 0.441, 0.441) ||
+        pointInTriangle(nx, ny, 0.344, 0.656, 0.559, 0.559, 0.441, 0.441);
+      const inHub = distCenter <= 0.043;
+
+      if ((onRing || inNeedle) && !inHub) {
+        r = 255;
+        g = 255;
+        b = 255;
       }
 
       raw[off] = r;
@@ -160,34 +173,6 @@ function buildIcns(elements) {
   return Buffer.concat([fileHeader, ...chunks]);
 }
 
-function hasExpectedHeader(filePath, expectedPngSize, isIcns = false) {
-  if (!fs.existsSync(filePath)) {
-    return false;
-  }
-  try {
-    const existing = fs.readFileSync(filePath);
-    if (isIcns) {
-      return (
-        existing.length >= 16 &&
-        existing.subarray(0, 4).toString("ascii") === "icns" &&
-        existing.readUInt32BE(4) === existing.length
-      );
-    }
-    if (expectedPngSize !== null) {
-      return (
-        existing.length >= 24 &&
-        existing[0] === 0x89 &&
-        existing.subarray(1, 4).toString("ascii") === "PNG" &&
-        existing.readUInt32BE(16) === expectedPngSize &&
-        existing.readUInt32BE(20) === expectedPngSize
-      );
-    }
-    return existing.length > 0;
-  } catch {
-    return false;
-  }
-}
-
 fs.mkdirSync(iconsDir, { recursive: true });
 const png32 = renderRgbaPng(32);
 const png48 = renderRgbaPng(48);
@@ -224,9 +209,10 @@ const targets = [
   },
 ];
 
-for (const { name, buf, pngSize, isIcns } of targets) {
+for (const { name, buf } of targets) {
   const dest = path.join(iconsDir, name);
-  if (!hasExpectedHeader(dest, pngSize, isIcns)) {
+  const upToDate = fs.existsSync(dest) && fs.readFileSync(dest).equals(buf);
+  if (!upToDate) {
     fs.writeFileSync(dest, buf);
   }
 }
