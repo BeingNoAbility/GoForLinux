@@ -631,7 +631,7 @@ jobs:
       needs.build-gfl-agent.result == 'success' &&
       (needs.verify-catalog-live.result == 'success' ||
         (github.event_name == 'workflow_dispatch' && inputs.skip_live_probe == true && needs.verify-catalog-live.result == 'skipped'))
-    runs-on: macos-latest
+    runs-on: macos-15
     permissions:
       contents: read
     steps:
