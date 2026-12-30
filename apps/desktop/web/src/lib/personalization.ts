@@ -39,61 +39,62 @@ export interface WallpaperPresetMeta {
   darkBg: string;
 }
 
-/** 6 curated pre-installed Ubuntu 26.04 (`ubuntu-wallpapers-resolute`) light/dark pairs. */
+/** 6 curated pre-installed Ubuntu 26.04 (`ubuntu-wallpapers-resolute`) light/dark pairs.
+ *  Pure CSS gradients sampled directly from Ubuntu 26.04.1 artwork (zero copied CC-BY-SA assets). */
 export const WALLPAPER_PRESETS: WallpaperPresetMeta[] = [
   {
     id: "resolute_raccoon",
     en: "Resolute Raccoon",
     zh: "26.04 坚定浣熊",
     lightBg:
-      "radial-gradient(circle at 22% 24%, #f4a261 0%, transparent 45%), radial-gradient(circle at 78% 72%, #77216f 0%, transparent 55%), linear-gradient(135deg, #e95420 0%, #9b2c68 55%, #300a24 100%)",
+      "radial-gradient(circle at 50% 48%, rgba(210,170,192,0.42) 0%, rgba(154,68,112,0.22) 26%, transparent 56%), radial-gradient(circle at 82% 24%, rgba(233,84,32,0.24) 0%, transparent 48%), linear-gradient(135deg, #5f2146 0%, #73294d 52%, #4a1736 100%)",
     darkBg:
-      "radial-gradient(circle at 24% 26%, #9b3516 0%, transparent 45%), radial-gradient(circle at 78% 75%, #4a154b 0%, transparent 55%), linear-gradient(135deg, #3c1428 0%, #200a1d 55%, #120612 100%)",
+      "radial-gradient(circle at 50% 48%, rgba(160,160,160,0.26) 0%, rgba(92,92,92,0.16) 28%, transparent 56%), linear-gradient(135deg, #2d2d2d 0%, #242424 55%, #191919 100%)",
   },
   {
     id: "simple_raccoon",
     en: "Simple Raccoon",
     zh: "极简浣熊",
     lightBg:
-      "radial-gradient(circle at 70% 30%, #ffd2a6 0%, transparent 45%), linear-gradient(135deg, #f3e8ff 0%, #e0c3fc 48%, #8ec5fc 100%)",
+      "radial-gradient(circle at 50% 48%, #1693b1 0%, rgba(0,110,143,0.4) 36%, transparent 64%), linear-gradient(135deg, #005f7d 0%, #006e8f 52%, #005672 100%)",
     darkBg:
-      "radial-gradient(circle at 70% 30%, #3b2d5c 0%, transparent 48%), linear-gradient(135deg, #1b1929 0%, #24213b 52%, #131b2e 100%)",
+      "radial-gradient(circle at 50% 48%, #874166 0%, rgba(110,46,81,0.45) 38%, transparent 66%), linear-gradient(135deg, #5d2343 0%, #6e2e51 54%, #4f1c39 100%)",
   },
   {
     id: "low_poly_raccoon",
     en: "Low-Poly Raccoon",
     zh: "低多边形几何",
     lightBg:
-      "linear-gradient(125deg, #ff7e5f 0%, #feb47b 35%, #6a4c93 70%, #2d1b4e 100%)",
+      "radial-gradient(circle at 50% 48%, rgba(182,112,148,0.34) 0%, transparent 44%), linear-gradient(125deg, #762c67 0%, #7d2f61 48%, #903a55 100%)",
     darkBg:
-      "linear-gradient(125deg, #4b2330 0%, #381d3a 42%, #1e1836 75%, #0e0c1b 100%)",
+      "radial-gradient(circle at 50% 48%, #1f1f1f 0%, #0d0d0d 34%, #000000 68%)",
   },
   {
     id: "snowy_ubuntu",
     en: "Snowy Ubuntu",
-    zh: "雪山晨光",
+    zh: "雪境波纹",
     lightBg:
-      "radial-gradient(circle at 50% 18%, #ffffff 0%, transparent 46%), linear-gradient(180deg, #dbeafe 0%, #93c5fd 48%, #475569 100%)",
+      "radial-gradient(circle at 50% 50%, rgba(92,92,92,0.28) 0%, transparent 18%), linear-gradient(155deg, #fdfdfd 0%, #ececec 52%, #f8f8f8 100%)",
     darkBg:
-      "radial-gradient(circle at 50% 18%, #334155 0%, transparent 46%), linear-gradient(180deg, #1e293b 0%, #0f172a 56%, #020617 100%)",
+      "radial-gradient(circle at 50% 50%, rgba(190,190,190,0.35) 0%, transparent 18%), linear-gradient(155deg, #050505 0%, #1a1a1a 50%, #030303 100%)",
   },
   {
     id: "flying_boxes",
     en: "Flying Boxes",
     zh: "悬浮光立方",
     lightBg:
-      "radial-gradient(circle at 20% 80%, #fb7185 0%, transparent 42%), linear-gradient(135deg, #fde68a 0%, #fb923c 48%, #6366f1 100%)",
+      "radial-gradient(circle at 76% 32%, rgba(192,130,104,0.45) 0%, transparent 48%), linear-gradient(135deg, #6c3552 0%, #855352 52%, #a86e5a 100%)",
     darkBg:
-      "radial-gradient(circle at 20% 80%, #7f1d1d 0%, transparent 42%), linear-gradient(135deg, #312e81 0%, #1e1b4b 55%, #0f172a 100%)",
+      "radial-gradient(circle at 74% 34%, rgba(96,96,96,0.36) 0%, transparent 46%), linear-gradient(135deg, #2b2b2b 0%, #3b3b3b 54%, #474747 100%)",
   },
   {
     id: "coffee_mug",
     en: "Ubuntu Coffee Mug",
-    zh: "温暖咖啡馆",
+    zh: "Ubuntu 咖啡杯",
     lightBg:
-      "radial-gradient(circle at 75% 25%, #fed7aa 0%, transparent 48%), linear-gradient(135deg, #fef3c7 0%, #d97706 58%, #78350f 100%)",
+      "radial-gradient(circle at 50% 52%, #ff6600 0%, rgba(255,102,0,0.55) 18%, transparent 34%), linear-gradient(135deg, #280a22 0%, #550044 55%, #280a22 100%)",
     darkBg:
-      "radial-gradient(circle at 75% 25%, #78350f 0%, transparent 48%), linear-gradient(135deg, #292524 0%, #1c1917 58%, #0c0a09 100%)",
+      "radial-gradient(circle at 50% 52%, #792267 0%, rgba(121,34,103,0.45) 20%, transparent 36%), linear-gradient(135deg, #1a1a1a 0%, #333333 55%, #1a1a1a 100%)",
   },
 ];
 

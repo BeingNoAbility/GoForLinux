@@ -7,14 +7,45 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use gfl_schema::{ContainerRuntime, TargetPlanMeta};
 use serde::Serialize;
 
 use crate::sys::{
     AgentPaths, PciGpuInfo, command_exists, detect_pci_gpus, detect_secure_boot,
-    resolve_user_desktop_dir,
+    resolve_user_desktop_dir, verify_no_symlinks_under, write_file_mode,
 };
+
+const MAX_STAGE2_WATCH_SECS: u64 = 35 * 60;
+const STAGE2_WATCH_POLL_SECS: u64 = 5;
+
+const GUIDED_APPS_DESKTOP_ENTRY: &str = "\
+[Desktop Entry]
+Type=Application
+Name=GoForLinux Official App Downloads
+Name[zh_CN]=GoForLinux 官方软件下载引导
+Comment=Open official download links for QQ, WeChat, WPS Office, and other guided apps
+Comment[zh_CN]=打开 QQ、微信、WPS Office 等软件的官方下载引导页面
+Exec=xdg-open /usr/share/goforlinux/setup-receipt.html
+Icon=system-software-install
+Terminal=false
+Categories=System;Utility;
+";
+
+fn pango_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
 
 fn is_zh_locale(meta: Option<&TargetPlanMeta>) -> bool {
     let loc = meta
@@ -26,30 +57,53 @@ fn is_zh_locale(meta: Option<&TargetPlanMeta>) -> bool {
     loc.starts_with("zh_")
 }
 
-fn sync_localized_desktop_shortcuts() {
-    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
-        return;
-    };
-    if !home.is_dir() {
-        return;
+fn resolve_live_desktop_dir(home: &Path, is_sandboxed: bool) -> PathBuf {
+    // Close the first-login race between `goforlinux-welcome.desktop` and
+    // `xdg-user-dirs-update.desktop`: ensure `user-dirs.dirs` exists before querying DESKTOP.
+    if !is_sandboxed
+        && !home.join(".config/user-dirs.dirs").is_file()
+        && command_exists("xdg-user-dirs-update")
+    {
+        let _ = Command::new("xdg-user-dirs-update")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    let actual = if command_exists("xdg-user-dir") {
-        Command::new("xdg-user-dir")
+    if !is_sandboxed
+        && command_exists("xdg-user-dir")
+        && let Some(p) = Command::new("xdg-user-dir")
             .arg("DESKTOP")
             .output()
             .ok()
             .filter(|o| o.status.success())
             .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
             .filter(|p| p.is_absolute() && *p != home)
-            .unwrap_or_else(|| resolve_user_desktop_dir(&home))
-    } else {
-        resolve_user_desktop_dir(&home)
-    };
+    {
+        return p;
+    }
+    resolve_user_desktop_dir(home)
+}
+
+fn mark_desktop_shortcut_trusted(path: &Path) {
+    if command_exists("gio") {
+        let _ = Command::new("gio")
+            .args(["set", &path.to_string_lossy(), "metadata::trusted", "true"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn sync_localized_desktop_shortcuts_for(home: &Path, is_sandboxed: bool) {
+    if !home.is_dir() {
+        return;
+    }
+    let actual = resolve_live_desktop_dir(home, is_sandboxed);
     let english_desktop = home.join("Desktop");
-    let has_gio = command_exists("gio");
 
     if actual != english_desktop && english_desktop.is_dir() {
-        if fs::create_dir_all(&actual).is_err() {
+        if verify_no_symlinks_under(home, &actual).is_err() || fs::create_dir_all(&actual).is_err()
+        {
             return;
         }
         if let Ok(entries) = fs::read_dir(&english_desktop) {
@@ -59,47 +113,78 @@ fn sync_localized_desktop_shortcuts() {
                     continue;
                 }
                 let src = entry.path();
-                if !src.is_file() {
+                if !fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
                     continue;
                 }
                 let dst = actual.join(&name);
-                if fs::copy(&src, &dst).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o755));
-                    }
-                    if has_gio {
-                        let _ = Command::new("gio")
-                            .args(["set", &dst.to_string_lossy(), "metadata::trusted", "true"])
-                            .stdout(Stdio::null())
-                            .stderr(Stdio::null())
-                            .status();
-                    }
+                if verify_no_symlinks_under(home, &dst).is_err() {
+                    continue;
+                }
+                if let Ok(bytes) = fs::read(&src)
+                    && write_file_mode(&dst, &bytes, 0o755).is_ok()
+                {
                     let _ = fs::remove_file(&src);
                 }
             }
         }
         let _ = fs::remove_dir(&english_desktop);
-    } else if actual.is_dir()
-        && has_gio
+    }
+
+    // Unconditionally trust every `goforlinux-*.desktop` entry on `actual` (even when both
+    // `~/Desktop` and localized `~/桌面` existed simultaneously).
+    if !is_sandboxed
+        && actual.is_dir()
         && let Ok(entries) = fs::read_dir(&actual)
     {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with("goforlinux-") && name.ends_with(".desktop") {
-                let _ = Command::new("gio")
-                    .args([
-                        "set",
-                        &entry.path().to_string_lossy(),
-                        "metadata::trusted",
-                        "true",
-                    ])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
+            if name.starts_with("goforlinux-")
+                && name.ends_with(".desktop")
+                && fs::symlink_metadata(entry.path()).is_ok_and(|m| m.file_type().is_file())
+            {
+                mark_desktop_shortcut_trusted(&entry.path());
             }
         }
+    }
+}
+
+/// Place a one-time unprivileged Desktop shortcut opening `/usr/share/goforlinux/setup-receipt.html`
+/// whenever `meta.online_guided` (QQ / WeChat / WPS / Discord) is non-empty, gated by a sentinel in
+/// `cache_dir` so user deletion is permanently respected.
+fn ensure_guided_apps_desktop_shortcut(
+    paths: &AgentPaths,
+    meta: &TargetPlanMeta,
+    home: &Path,
+    cache_dir: &Path,
+) {
+    if meta.online_guided.is_empty() || !home.is_dir() {
+        return;
+    }
+    let sentinel = cache_dir.join("goforlinux-guided-shortcut.created");
+    if sentinel.is_file() {
+        return;
+    }
+    let actual = resolve_live_desktop_dir(home, paths.is_sandboxed());
+    let dst = actual.join("goforlinux-guided-apps.desktop");
+    if verify_no_symlinks_under(home, &dst).is_err() {
+        return;
+    }
+    if fs::create_dir_all(&actual).is_err() {
+        return;
+    }
+    // Never overwrite an existing regular file or symlink at `dst`.
+    let created_or_present = match fs::symlink_metadata(&dst) {
+        Ok(m) => m.file_type().is_file() && !m.file_type().is_symlink(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            write_file_mode(&dst, GUIDED_APPS_DESKTOP_ENTRY.as_bytes(), 0o755).is_ok()
+        }
+        Err(_) => false,
+    };
+    if created_or_present {
+        if !paths.is_sandboxed() {
+            mark_desktop_shortcut_trusted(&dst);
+        }
+        let _ = write_file_mode(&sentinel, b"", 0o600);
     }
 }
 
@@ -112,10 +197,91 @@ fn send_desktop_notify(urgency: Option<&str>, icon: &str, title: &str, body: &st
         cmd.args(["-u", u]);
     }
     let _ = cmd
-        .args(["-a", "GoForLinux", "-i", icon, title, body])
+        .args(["-a", "GoForLinux", "-i", icon, "--", title, body])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// True only when running inside an active interactive graphical session (prevents headless
+/// containers/SSH runs such as L1 Docker CI from entering the Stage-2 watch loop).
+fn has_live_graphical_session() -> bool {
+    let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    if !has_display {
+        return false;
+    }
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(rt).join("bus").exists();
+    }
+    std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
+}
+
+/// Acquire a non-blocking single-instance `flock` on `$XDG_CACHE_HOME/goforlinux-desktop-check.lock`
+/// (`0600`, `O_NOFOLLOW`) so duplicate `desktop-check` watchers can never stack.
+#[cfg(unix)]
+fn try_acquire_desktop_check_lock(cache_dir: &Path) -> Option<fs::File> {
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let _ = fs::create_dir_all(cache_dir);
+    let lock_path = cache_dir.join("goforlinux-desktop-check.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .ok()?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 { Some(file) } else { None }
+}
+
+#[cfg(not(unix))]
+fn try_acquire_desktop_check_lock(_cache_dir: &Path) -> Option<fs::File> {
+    None
+}
+
+fn format_completion_desktop_notice(
+    is_zh: bool,
+    guided_names: &[String],
+) -> (&'static str, String) {
+    if guided_names.is_empty() {
+        if is_zh {
+            (
+                "GoForLinux 预配置已全部就绪！",
+                "显卡驱动、输入法与所选软件均已安装完毕。终端输入 gfl-doctor 可查看完整体检报告。"
+                    .to_string(),
+            )
+        } else {
+            (
+                "GoForLinux setup is complete!",
+                "All drivers, input methods, and selected apps are ready. Run 'gfl-doctor' anytime for a health check."
+                    .to_string(),
+            )
+        }
+    } else {
+        let escaped: Vec<String> = guided_names.iter().map(|n| pango_escape(n)).collect();
+        if is_zh {
+            let list = escaped.join("、");
+            (
+                "系统与预装软件已就绪 · 尚有官网引导软件待下载",
+                format!(
+                    "驱动、输入法与离线/商店软件已安装完成。{list} 请双击桌面上的「GoForLinux 官方软件下载引导」前往官网下载 .deb 安装。"
+                ),
+            )
+        } else {
+            let list = escaped.join(", ");
+            (
+                "System Ready · Official App Downloads Waiting",
+                format!(
+                    "Drivers, input methods, and bundled apps are ready. Open 'GoForLinux Official App Downloads' on your Desktop to download official installers for: {list}."
+                ),
+            )
+        }
+    }
 }
 
 fn is_online_finish_unit_failed(paths: &AgentPaths) -> bool {
@@ -154,28 +320,43 @@ fn is_background_setup_pending(paths: &AgentPaths, online_unit_failed: bool) -> 
             .is_ok()
 }
 
-/// Unprivileged XDG autostart notification run on graphical user login.
+/// Unprivileged XDG autostart notification, Desktop shortcut sync, and bounded Stage-2 watcher.
 pub fn run_desktop_check(paths: &AgentPaths) {
     let meta = paths.load_meta().ok();
     let is_zh = is_zh_locale(meta.as_ref());
-
-    sync_localized_desktop_shortcuts();
-
+    let home = std::env::var_os("HOME").map(PathBuf::from);
     let cache_dir = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .or_else(|| home.as_ref().map(|h| h.join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
+
+    if let Some(ref h) = home {
+        sync_localized_desktop_shortcuts_for(h, paths.is_sandboxed());
+        if let Some(ref m) = meta {
+            ensure_guided_apps_desktop_shortcut(paths, m, h, &cache_dir);
+        }
+    }
+
     let seen_file = cache_dir.join("goforlinux-welcome-complete.seen");
     let mok_seen_file = cache_dir.join("goforlinux-nvidia-mok-reminder.seen");
     if seen_file.is_file() {
         return;
     }
 
-    if paths
+    let _lock = if !paths.is_sandboxed() {
+        match try_acquire_desktop_check_lock(&cache_dir) {
+            Some(f) => Some(f),
+            None => return,
+        }
+    } else {
+        None
+    };
+
+    let secrets_sealed = paths
         .root_path(crate::pam_unlock::SECRETS_AGE_PATH)
-        .is_file()
-    {
+        .is_file();
+    if secrets_sealed {
         if is_zh {
             send_desktop_notify(
                 Some("critical"),
@@ -193,23 +374,49 @@ pub fn run_desktop_check(paths: &AgentPaths) {
         }
     }
 
-    if is_background_setup_pending(paths, is_online_finish_unit_failed(paths)) {
-        if is_zh {
-            send_desktop_notify(
-                None,
-                "system-software-install",
-                "GoForLinux 正在后台配置驱动与应用",
-                "您可以正常使用桌面或打开浏览器认证校园网；终端运行 gfl-doctor 可随时查看装机进度。",
-            );
-        } else {
-            send_desktop_notify(
-                None,
-                "system-software-install",
-                "GoForLinux is finishing setup in the background",
-                "You can use your desktop normally. Run 'gfl-doctor' in a terminal anytime to inspect status.",
-            );
+    let still_pending = || {
+        is_background_setup_pending(paths, is_online_finish_unit_failed(paths))
+            || paths
+                .root_path(crate::pam_unlock::SECRETS_AGE_PATH)
+                .is_file()
+    };
+
+    if still_pending() {
+        if !secrets_sealed {
+            if is_zh {
+                send_desktop_notify(
+                    None,
+                    "system-software-install",
+                    "GoForLinux 正在后台配置驱动与应用",
+                    "您可以正常使用桌面或打开浏览器认证校园网；终端运行 gfl-doctor 可随时查看装机进度。",
+                );
+            } else {
+                send_desktop_notify(
+                    None,
+                    "system-software-install",
+                    "GoForLinux is finishing setup in the background",
+                    "You can use your desktop normally. Run 'gfl-doctor' in a terminal anytime to inspect status.",
+                );
+            }
         }
-        return;
+        if paths.is_sandboxed() || !has_live_graphical_session() {
+            return;
+        }
+        // Bounded zero-privilege watcher: poll local stat files until Stage 2 finishes (or user
+        // logs out / 35-min cap elapses), then re-sync Desktop shortcuts and emit final notice.
+        let deadline = Instant::now() + Duration::from_secs(MAX_STAGE2_WATCH_SECS);
+        while still_pending() {
+            if Instant::now() >= deadline || !has_live_graphical_session() {
+                return;
+            }
+            thread::sleep(Duration::from_secs(STAGE2_WATCH_POLL_SECS));
+        }
+        if !has_live_graphical_session() {
+            return;
+        }
+        if let Some(ref h) = home {
+            sync_localized_desktop_shortcuts_for(h, false);
+        }
     }
 
     if paths.has_failures() || !paths.is_done("native") {
@@ -243,21 +450,12 @@ pub fn run_desktop_check(paths: &AgentPaths) {
 
     let _ = fs::create_dir_all(&cache_dir);
     let _ = fs::write(&seen_file, b"");
-    if is_zh {
-        send_desktop_notify(
-            None,
-            "emblem-default",
-            "GoForLinux 预配置已全部就绪！",
-            "显卡驱动、输入法与所选软件均已安装完毕。终端输入 gfl-doctor 可查看完整体检报告。",
-        );
-    } else {
-        send_desktop_notify(
-            None,
-            "emblem-default",
-            "GoForLinux setup is complete!",
-            "All drivers, input methods, and selected apps are ready. Run 'gfl-doctor' anytime for a health check.",
-        );
-    }
+    let guided_names: Vec<String> = meta
+        .as_ref()
+        .map(|m| m.online_guided.iter().map(|g| g.name.clone()).collect())
+        .unwrap_or_default();
+    let (title, body) = format_completion_desktop_notice(is_zh, &guided_names);
+    send_desktop_notify(None, "emblem-default", title, &body);
 }
 
 fn format_nvidia_mok_desktop_notice(is_zh: bool) -> (&'static str, &'static str) {
@@ -308,6 +506,7 @@ pub struct DoctorReport {
     pub offline_cache_used: bool,
     pub receipt_present: bool,
     pub receipt_path: String,
+    pub online_guided_apps: Vec<String>,
     pub recipe_share_url: String,
 }
 
@@ -554,6 +753,10 @@ pub fn build_doctor_report(
         offline_cache_used,
         receipt_present,
         receipt_path,
+        online_guided_apps: meta
+            .as_ref()
+            .map(|m| m.online_guided.iter().map(|g| g.name.clone()).collect())
+            .unwrap_or_default(),
         recipe_share_url: meta
             .as_ref()
             .map(|m| m.recipe_share_url.clone())
@@ -696,6 +899,12 @@ pub fn run_doctor(paths: &AgentPaths, json_mode: bool, sys_efi_dir: &Path, sys_p
     }
     if rep.receipt_present {
         println!(" Setup Receipt QR  : xdg-open {}", rep.receipt_path);
+    }
+    if !rep.online_guided_apps.is_empty() {
+        println!(
+            " Guided Downloads  : {} (open Desktop 'GoForLinux Official App Downloads' or xdg-open /usr/share/goforlinux/setup-receipt.html)",
+            rep.online_guided_apps.join(", ")
+        );
     }
     println!(" Clone Recipe URL  : {}", rep.recipe_share_url);
     println!("============================================================");
@@ -892,5 +1101,56 @@ mod tests {
         // 5. Stage 2 completed (`online-finish.done` set) -> NOT pending
         paths.mark_done("online-finish");
         assert!(!is_background_setup_pending(&paths, false));
+    }
+
+    #[test]
+    fn guided_apps_shortcut_is_created_once_respects_user_deletion_and_escapes_pango() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = AgentPaths::resolve(Some(d.path().to_path_buf()), None, None);
+        let home = d.path().join("home/alex");
+        let cache = home.join(".cache");
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::write(
+            home.join(".config/user-dirs.dirs"),
+            "XDG_DESKTOP_DIR=\"$HOME/桌面\"\n",
+        )
+        .unwrap();
+
+        let mut meta = crate::apply::tests::sample_meta();
+        meta.online_guided = vec![
+            gfl_schema::OnlineGuidedAppPlan {
+                id: "qq".into(),
+                name: "QQ".into(),
+                official_url: "https://im.qq.com/linuxqq/".into(),
+            },
+            gfl_schema::OnlineGuidedAppPlan {
+                id: "wechat".into(),
+                name: "WeChat <Beta> & More".into(),
+                official_url: "https://linux.weixin.qq.com/".into(),
+            },
+        ];
+
+        ensure_guided_apps_desktop_shortcut(&paths, &meta, &home, &cache);
+        let shortcut = home.join("桌面/goforlinux-guided-apps.desktop");
+        assert!(shortcut.is_file());
+        let body = fs::read_to_string(&shortcut).unwrap();
+        assert!(body.contains("Exec=xdg-open /usr/share/goforlinux/setup-receipt.html\n"));
+        assert!(body.contains("Name[zh_CN]=GoForLinux 官方软件下载引导\n"));
+        assert!(cache.join("goforlinux-guided-shortcut.created").is_file());
+
+        // User deletes the shortcut -> sentinel prevents recreating it on next login!
+        fs::remove_file(&shortcut).unwrap();
+        ensure_guided_apps_desktop_shortcut(&paths, &meta, &home, &cache);
+        assert!(!shortcut.exists());
+
+        // Completion toast must explicitly name Pango-escaped guided apps (never claim all installed).
+        let guided_names: Vec<String> = meta.online_guided.iter().map(|g| g.name.clone()).collect();
+        let (zh_title, zh_body) = format_completion_desktop_notice(true, &guided_names);
+        assert!(zh_title.contains("尚有官网引导软件待下载"));
+        assert!(zh_body.contains("QQ、WeChat &lt;Beta&gt; &amp; More"));
+        assert!(zh_body.contains("GoForLinux 官方软件下载引导"));
+        let (_, en_body) = format_completion_desktop_notice(false, &guided_names);
+        assert!(en_body.contains("WeChat &lt;Beta&gt; &amp; More"));
+        assert!(en_body.contains("GoForLinux Official App Downloads"));
     }
 }

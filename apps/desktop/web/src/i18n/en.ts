@@ -211,11 +211,13 @@ export const en = {
       `Estimated extra space: ~${estGiB} GiB${freeGiB ? ` · Local disk free: ${freeGiB} GiB` : ""}`,
     offlineVaultL2gNvidiaHint:
       "Tip: NVIDIA Open Driver is enabled. Turn on Offline Bundle if the target PC has no internet on first boot.",
+    offlineVaultOnlineAppsNote:
+      "Note: Steam auto-installs once online; apps marked Desktop Download Guide (e.g. QQ, WeChat, WPS, Discord) appear as a Desktop shortcut to official vendor downloads.",
     presetDescOverrides: {
       everyday: "Firefox browser, VLC media player, LibreOffice suite, and Bitwarden — everyday desktop essentials.",
-      gaming: "Steam, Heroic (Epic/GOG), Proton tools, gaming optimizations, and online-guided Discord.",
+      gaming: "Steam, Heroic (Epic/GOG), Proton tools, gaming optimizations, and a Desktop download guide for Discord.",
       creator: "VS Code editor, OBS Studio, GIMP image editor, Blender 3D, and Obsidian notes.",
-      cn_daily: "WeChat, QQ, and WPS Office — installed cleanly from official sources once online.",
+      cn_daily: "WeChat, QQ, and WPS Office — adds a Desktop guide linking to official Linux (.deb) downloads.",
     } as Record<string, string>,
     appNameOverrides: {
       firefox: "Mozilla Firefox",
@@ -226,10 +228,10 @@ export const en = {
       edge: "Microsoft Edge from Microsoft's official Linux repository.",
       vscode: "Visual Studio Code editor from Microsoft's official Linux repository.",
       steam: "Valve's PC gaming platform with Proton for Windows games (installed automatically once online).",
-      discord: "Voice and chat for gamers — guided official install once online.",
-      wechat: "Tencent's native Linux client — guided official install once online.",
-      qq: "Tencent QQ for Linux — guided official install once online.",
-      wps: "WPS Office suite for Linux — guided official install once online.",
+      discord: "Voice and chat for gamers — adds a Desktop guide to the official Linux (.deb) download.",
+      wechat: "Tencent's native Linux client — adds a Desktop guide to the official Linux (.deb) download.",
+      qq: "Tencent QQ for Linux — adds a Desktop guide to the official Linux (.deb) download.",
+      wps: "WPS Office suite for Linux — adds a Desktop guide to the official Linux (.deb) download.",
     } as Record<string, string>,
     badges: {
       offline_apt: "Offline Ready",
@@ -239,7 +241,7 @@ export const en = {
       online_if_vault_off_vendor: "Online Install · Official",
       online_if_vault_off_flatpak: "Online Install · Flatpak",
       online_stage2_apt: "Online Auto-Install",
-      online_guided: "Official Guided Install",
+      online_guided: "Desktop Download Guide",
     },
   },
   account: {
@@ -266,7 +268,7 @@ export const en = {
     hostnamePlaceholder: "alex-pc",
     autoLogin: "Sign in automatically on boot",
     autoLoginSecretsHint:
-      "With automatic login enabled, encrypted Wi-Fi & proxy settings activate after you enter your password on first unlock.",
+      "With automatic login enabled, login password unlock is skipped; run `sudo gfl-agent unlock-secrets` in Terminal on first boot to unlock encrypted Wi-Fi/proxy (or connect manually in Settings).",
     wifiTitle: "Pre-Configure Wi-Fi (Optional)",
     importWifi: "Import Current Windows Wi-Fi",
     importingWifi: "Reading Wi-Fi...",

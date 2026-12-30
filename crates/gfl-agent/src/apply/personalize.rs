@@ -126,7 +126,7 @@ dock-position='LEFT'\n\
 extend-height=true\n\
 dock-fixed=true\n\n\
 [org/gnome/desktop/wm/preferences]\n\
-button-layout='appmenu:minimize,maximize,close'\n",
+button-layout=':minimize,maximize,close'\n",
             );
         }
         DesktopLayout::Windows => {
@@ -138,7 +138,7 @@ dock-fixed=true\n\
 show-apps-at-top=true\n\
 click-action='minimize'\n\n\
 [org/gnome/desktop/wm/preferences]\n\
-button-layout='appmenu:minimize,maximize,close'\n",
+button-layout=':minimize,maximize,close'\n",
             );
         }
         DesktopLayout::Macos => {
@@ -429,9 +429,9 @@ fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Resu
 }
 
 /// Atomically create, `fchmod`, `fchown` (on the open FD *before* rename), and rename a file
-/// directly inside `home` using `O_CREAT | O_EXCL | O_NOFOLLOW` so no root-owned temp file or
-/// post-rename `lchown` TOCTOU window ever exists.
-fn write_owned_file_atomic_nofollow(
+/// inside `home` using `O_CREAT | O_EXCL | O_NOFOLLOW` so no root-owned temp file or post-rename
+/// `lchown` TOCTOU window ever exists.
+pub(super) fn write_owned_file_atomic_nofollow(
     home: &Path,
     dest: &Path,
     data: &[u8],
@@ -449,7 +449,8 @@ fn write_owned_file_atomic_nofollow(
             ^ (std::process::id() as u64);
         rand_bytes = nanos.to_le_bytes();
     }
-    let tmp = home.join(format!(".gfl-gitconfig-tmp-{}", hex::encode(rand_bytes)));
+    let tmp_dir = dest.parent().unwrap_or(home);
+    let tmp = tmp_dir.join(format!(".gfl-owned-tmp-{}", hex::encode(rand_bytes)));
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -625,6 +626,16 @@ mod tests {
         assert!(written.contains("monospace-font-name='JetBrains Mono 11'"));
         assert!(written.contains("use-custom-command=true"));
         assert!(written.contains("custom-command='/usr/bin/fish'"));
+
+        // Ubuntu and Windows layouts align with Ubuntu 26.04 stock `':minimize,maximize,close'` (no legacy `appmenu:`).
+        meta.desktop_layout = DesktopLayout::Windows;
+        let win = render_personalization_dconf(&paths, &meta);
+        assert!(win.contains("button-layout=':minimize,maximize,close'"));
+        assert!(!win.contains("appmenu:"));
+        meta.desktop_layout = DesktopLayout::Ubuntu;
+        let ubu = render_personalization_dconf(&paths, &meta);
+        assert!(ubu.contains("button-layout=':minimize,maximize,close'"));
+        assert!(!ubu.contains("appmenu:"));
     }
 
     #[test]

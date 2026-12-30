@@ -210,11 +210,13 @@ export const zhCN: Dictionary = {
       `预计额外占用：约 ${estGiB} GiB${freeGiB ? ` · 本地磁盘剩余：${freeGiB} GiB` : ""}`,
     offlineVaultL2gNvidiaHint:
       "提示：已开启 NVIDIA 开源显卡驱动；若目标电脑首次启动无法联网，建议一并开启离线打包。",
+    offlineVaultOnlineAppsNote:
+      "注：Steam 将在首次联网后自动安装；标有「桌面官网引导」的软件（如 QQ / 微信 / WPS / Discord）会在桌面生成官方下载入口。",
     presetDescOverrides: {
       everyday: "Firefox 浏览器、VLC 播放器、LibreOffice 办公套件与 Bitwarden 密码管理器，覆盖日常办公与娱乐。",
-      gaming: "Steam、Heroic（Epic/GOG）、Proton 工具与游戏性能优化套件，以及联网引导安装的 Discord。",
+      gaming: "Steam、Heroic（Epic/GOG）、Proton 工具与游戏性能优化套件，以及桌面官网引导下载的 Discord。",
       creator: "VS Code 代码编辑器、OBS 录屏推流、GIMP 修图、Blender 3D 与 Obsidian 笔记。",
-      cn_daily: "微信、QQ 与 WPS Office——装好系统联网后，在桌面通过官方引导一键安装。",
+      cn_daily: "微信、QQ 与 WPS Office——装好系统后在桌面提供官网直达下载入口（需从官网下载 .deb 安装）。",
     } as Record<string, string>,
     appNameOverrides: {
       firefox: "Mozilla Firefox",
@@ -225,10 +227,10 @@ export const zhCN: Dictionary = {
       edge: "微软官方渠道提供的 Edge 浏览器。",
       vscode: "微软官方渠道提供的 Visual Studio Code 代码编辑器。",
       steam: "Valve PC 游戏平台，支持 Proton 游玩 Windows 游戏（首次联网后自动完成安装）。",
-      discord: "游戏语音与社区聊天工具，首次联网后通过官方渠道一键引导安装。",
-      wechat: "腾讯原生 Linux 客户端，首次联网后通过官网引导安装。",
-      qq: "腾讯 QQ Linux 客户端，首次联网后通过官网引导安装。",
-      wps: "WPS Office Linux 办公套件，首次联网后通过官网引导安装。",
+      discord: "游戏语音与社区聊天工具——装好后在桌面提供官网下载引导（.deb 安装包）。",
+      wechat: "腾讯原生 Linux 客户端——装好后在桌面提供官网下载引导（.deb 安装包）。",
+      qq: "腾讯 QQ Linux 客户端——装好后在桌面提供官网下载引导（.deb 安装包）。",
+      wps: "WPS Office Linux 办公套件——装好后在桌面提供官网下载引导（.deb 安装包）。",
     } as Record<string, string>,
     badges: {
       offline_apt: "支持离线安装",
@@ -238,7 +240,7 @@ export const zhCN: Dictionary = {
       online_if_vault_off_vendor: "首次联网 · 官方源",
       online_if_vault_off_flatpak: "首次联网 · Flatpak",
       online_stage2_apt: "首次联网自动安装",
-      online_guided: "联网后官方引导",
+      online_guided: "桌面官网引导",
     },
   },
   account: {
@@ -264,7 +266,7 @@ export const zhCN: Dictionary = {
     hostnamePlaceholder: "alex-pc",
     autoLogin: "开机自动登录桌面",
     autoLoginSecretsHint:
-      "提示：开启自动登录时，加密保存的 Wi-Fi 与代理配置会在首次手动输入密码解锁后自动生效。",
+      "提示：开启自动登录后将跳过登录密码校验，首次进桌面需在终端执行 sudo gfl-agent unlock-secrets 解锁已加密的 Wi-Fi / 代理（或在系统设置手动连接 Wi-Fi）。",
     wifiTitle: "预配置 Wi-Fi（可选）",
     importWifi: "一键读取当前 Windows Wi-Fi",
     importingWifi: "读取中...",

@@ -149,17 +149,21 @@ impl WallpaperPreset {
     /// Exact `(picture-uri, picture-uri-dark)` verified in `/usr/share/backgrounds/` on Ubuntu 26.04 LTS.
     pub fn uri_pair(self) -> (&'static str, &'static str) {
         match self {
+            // Ubuntu 26.04 stock default plum/charcoal Resolute Raccoon pair (`ubuntu-wallpapers.xml`
+            // & `10_ubuntu-settings.gschema.override`), NOT the monochrome greyscale variants.
             Self::ResoluteRaccoon => (
-                "file:///usr/share/backgrounds/Resolute_Raccoon_Wallpaper_Light_3840x2160.png",
-                "file:///usr/share/backgrounds/Resolute_Raccoon_Wallpaper_Dimmed_3840x2160.png",
+                "file:///usr/share/backgrounds/warty-final-ubuntu.png",
+                "file:///usr/share/backgrounds/ubuntu-wallpaper-d.png",
             ),
             Self::SimpleRaccoon => (
                 "file:///usr/share/backgrounds/cnusr25-Simple_Raccoon_Light.png",
                 "file:///usr/share/backgrounds/cnusr25-Simple_Raccoon_Dark.png",
             ),
+            // Dark URI matches `resolute-wallpapers.xml` (`Low_poly_Raccoon_Very_Dark.webp`) so
+            // GNOME Settings highlights the active stock tile.
             Self::LowPolyRaccoon => (
                 "file:///usr/share/backgrounds/moskalenko-v-Low_poly_Raccoon_Light.webp",
-                "file:///usr/share/backgrounds/moskalenko-v-Low_poly_Raccoon_Dark.webp",
+                "file:///usr/share/backgrounds/moskalenko-v-Low_poly_Raccoon_Very_Dark.webp",
             ),
             Self::SnowyUbuntu => (
                 "file:///usr/share/backgrounds/moskalenko-v-Snowy_Ubuntu_Light.webp",
@@ -401,4 +405,31 @@ pub fn is_valid_git_email(email: &str) -> bool {
         && domain.contains('.')
         && !domain.starts_with('.')
         && !domain.ends_with('.')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_wallpaper_maps_to_colorful_ubuntu_stock_pair_not_greyscale() {
+        let (light, dark) = WallpaperPreset::ResoluteRaccoon.uri_pair();
+        assert_eq!(
+            light,
+            "file:///usr/share/backgrounds/warty-final-ubuntu.png"
+        );
+        assert_eq!(dark, "file:///usr/share/backgrounds/ubuntu-wallpaper-d.png");
+        assert!(!light.contains("Resolute_Raccoon_Wallpaper_"));
+        assert!(!dark.contains("Resolute_Raccoon_Wallpaper_"));
+
+        let (lp_light, lp_dark) = WallpaperPreset::LowPolyRaccoon.uri_pair();
+        assert_eq!(
+            lp_light,
+            "file:///usr/share/backgrounds/moskalenko-v-Low_poly_Raccoon_Light.webp"
+        );
+        assert_eq!(
+            lp_dark,
+            "file:///usr/share/backgrounds/moskalenko-v-Low_poly_Raccoon_Very_Dark.webp"
+        );
+    }
 }

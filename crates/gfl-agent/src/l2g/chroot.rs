@@ -143,6 +143,15 @@ pub(super) fn write_s4_static_files(
         "yes\n",
         0o644,
     )?;
+    if s1.meta.ime_preset != gfl_schema::ImePreset::None {
+        // Prevent Ubuntu's `gsd-keyboard` first-run locale patch from duplicating `libpinyin` or
+        // injecting stray `libpinyin` alongside `Rime` in `~/.config/dconf/user`.
+        put(
+            "/etc/skel/.local/share/gnome-settings-daemon/input-sources-converted",
+            "",
+            0o644,
+        )?;
+    }
     let variant = s1.meta.keyboard_variant.as_deref().unwrap_or("");
     put(
         "/etc/default/keyboard",
@@ -478,6 +487,11 @@ mod tests {
             )
             .unwrap(),
             "yes\n"
+        );
+        assert!(
+            dir.path()
+                .join("etc/skel/.local/share/gnome-settings-daemon/input-sources-converted")
+                .is_file()
         );
 
         // `detect_os_version_id` parses clean `VERSION_ID` and falls back safely on traversal/junk.

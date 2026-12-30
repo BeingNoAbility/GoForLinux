@@ -181,11 +181,7 @@ pub(super) fn setup_container_runtime(
             if !apt_install(paths, &["docker.io"], policy) {
                 return false;
             }
-            let _ = apt_install_each(
-                paths,
-                &["docker-compose-v2", "docker-compose", "docker-buildx"],
-                policy,
-            );
+            let _ = apt_install_each(paths, &["docker-compose-v2", "docker-buildx"], policy);
             if command_exists("systemctl") {
                 let _ = enable_unit("docker.service");
             }

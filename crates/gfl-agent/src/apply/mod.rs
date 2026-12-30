@@ -47,10 +47,14 @@ use firstboot::{
 };
 use flatpak::{all_flatpaks_installed, flatpak_offline_sideload, flatpak_online_stage};
 use hardware::{setup_gaming, setup_gpu_drivers, sync_gamemode_group};
-use ime::{configure_ime_dconf_offline, ime_packages_and_engine, setup_ime};
+use ime::{
+    configure_ime_dconf_offline, ime_packages_and_engine, seed_gsd_input_sources_converted,
+    setup_ime,
+};
 use mirrors::{ensure_ubuntu_security_sources_offline, setup_mirrors};
 use personalize::{
-    apply_desktop_personalization, setup_git_identity, setup_terminal_font, setup_user_shell,
+    apply_desktop_personalization, fish_is_installed, font_is_installed, setup_git_identity,
+    setup_terminal_font, setup_user_shell, zsh_is_valid_login_shell,
 };
 
 const ONLINE_FINISH_BUDGET_SECS: u64 = 1600;
@@ -281,14 +285,23 @@ fn consume_staged_apt_squashfs(paths: &AgentPaths, meta: &TargetPlanMeta, policy
                         && ime_pkgs.iter().all(|p| dpkg_package_installed(p))
                         && configure_ime_dconf_offline(paths, meta, policy)
                     {
+                        let _ = seed_gsd_input_sources_converted(paths, meta);
                         paths.mark_done("step-ime");
                         paths.clear_failure("step:ime");
                     }
-                    if meta.user_shell != UserShell::Bash && setup_user_shell(paths, meta, policy) {
+                    // Strictly keep Stage 1 offline: only activate shell/font if already installed
+                    // from `apt-local.sqfs` (never invoke online `apt_install` pre-login!).
+                    let shell_ready = match meta.user_shell {
+                        UserShell::Bash => false,
+                        UserShell::Zsh => zsh_is_valid_login_shell(paths),
+                        UserShell::Fish => fish_is_installed(paths),
+                    };
+                    if shell_ready && setup_user_shell(paths, meta, policy) {
                         paths.mark_done("step-user-shell");
                         paths.clear_failure("step:user-shell");
                     }
                     if meta.terminal_font != TerminalFont::System
+                        && font_is_installed(paths, meta.terminal_font)
                         && setup_terminal_font(paths, meta, policy)
                     {
                         paths.mark_done("step-terminal-font");
@@ -484,6 +497,21 @@ fn offline_stage(
         "Applying GNOME 50 theme, layout, wallpaper & terminal personalization",
         || apply_desktop_personalization(paths, meta, policy),
     );
+    if meta.ime_preset != ImePreset::None {
+        // Pre-write `10-goforlinux-input` and seed `gnome-settings-daemon/input-sources-converted`
+        // BEFORE GDM starts so Ubuntu's `gsd-keyboard` first-run migration never duplicates
+        // `libpinyin` or shadows `Rime`/Shuangpin in `~/.config/dconf/user` (leaving `step-ime`
+        // pending so Stage 2 still installs missing IME packages when no offline vault exists).
+        run_step(
+            paths,
+            "ime-dconf-offline",
+            "Configuring native GNOME IBus input sources",
+            || {
+                configure_ime_dconf_offline(paths, meta, policy)
+                    && seed_gsd_input_sources_converted(paths, meta)
+            },
+        );
+    }
     if !meta.default_browser_desktop.trim().is_empty() {
         run_step(
             paths,

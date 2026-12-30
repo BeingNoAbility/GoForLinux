@@ -1,5 +1,6 @@
 import { Cpu, Gauge, HardDriveDownload, Info } from "lucide-react";
 import { SHUANGPIN_OPTIONS } from "../lib/personalization";
+import { resolveAppOfflineTier } from "../lib/softwareModel";
 import { estimateVaultBytes } from "../store/appTypes";
 import { useAppStore } from "../store/appStore";
 import type {
@@ -24,6 +25,8 @@ export function AppsCapabilitiesCard() {
   const localization = useAppStore((s) => s.localization);
   const setLocalization = useAppStore((s) => s.setLocalization);
   const software = useAppStore((s) => s.software);
+  const catalog = useAppStore((s) => s.catalog);
+  const distroId = useAppStore((s) => s.distroId);
   const offlineCache = useAppStore((s) => s.offlineCache);
   const useMirrors = useAppStore((s) => s.useMirrors);
   const setUseMirrors = useAppStore((s) => s.setUseMirrors);
@@ -33,6 +36,13 @@ export function AppsCapabilitiesCard() {
   const runSpeedtest = useAppStore((s) => s.runSpeedtest);
 
   const isLinuxToGo = output.mode === "linux_to_go";
+  const distro = catalog.distros.find((d) => d.id === distroId) ?? catalog.distros[0];
+  const hasOnlineOnlySelected = software.curated_ids.some((id) => {
+    const app = catalog.curated_apps.find((a) => a.id === id);
+    if (!app) return false;
+    const tier = resolveAppOfflineTier(app, distro);
+    return tier === "online_stage2_apt" || tier === "online_guided";
+  });
   const detectedNvidia = hostPreflight?.gpus.find((g) => g.vendor === "nvidia") ?? null;
 
   const optionalStackActiveCount =
@@ -237,6 +247,12 @@ export function AppsCapabilitiesCard() {
             <p className="text-[11px] text-fg-secondary font-mono">
               {t.apps.offlineVaultEstimate(estVaultGiB, freeCacheGiB)}
             </p>
+            {output.bundle_offline_packages && hasOnlineOnlySelected && (
+              <p className="text-xs text-info-fg bg-info-soft border border-info-border rounded-lg p-2.5 flex items-start gap-2">
+                <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{t.apps.offlineVaultOnlineAppsNote}</span>
+              </p>
+            )}
             {isLinuxToGo &&
               experience.togo_nvidia_open &&
               !output.bundle_offline_packages && (

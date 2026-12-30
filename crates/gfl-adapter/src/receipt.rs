@@ -125,7 +125,7 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
         "<span class=\"muted\">Clean base system (no extra third-party desktop apps) / 纯净基线（未额外勾选第三方桌面软件）</span>"
             .to_string()
     } else if apps.is_empty() {
-        "<span class=\"muted\">Offline-bundled apps: none (see guided online downloads below) / 无离线预装应用（见下方官方引导下载）</span>"
+        "<span class=\"muted\">Offline-bundled apps: none (see guided online downloads above) / 无离线预装应用（见上方官方引导下载）</span>"
             .to_string()
     } else {
         apps.iter()
@@ -145,18 +145,25 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
                 if g.official_url.starts_with("https://") && gfl_schema::is_safe_url(&g.official_url)
                 {
                     format!(
-                        r#"<a class="app" href="{}" target="_blank" rel="noopener noreferrer">{} ↗</a>"#,
+                        r#"<a class="guided-btn" href="{}" target="_blank" rel="noopener noreferrer"><span>{}</span><span aria-hidden="true">↗</span></a>"#,
                         html_escape(&g.official_url),
                         html_escape(&g.name)
                     )
                 } else {
-                    format!(r#"<span class="app">{}</span>"#, html_escape(&g.name))
+                    format!(r#"<span class="guided-btn">{}</span>"#, html_escape(&g.name))
                 }
             })
             .collect::<Vec<_>>()
             .join("");
         format!(
-            r#"<div class="box" style="margin-top:10px"><div class="k">Official Guided Downloads (Once Online) / 联网后官方引导下载</div><div class="apps">{links}</div></div>"#
+            r#"<section class="guided-hero" aria-label="Official Guided Downloads">
+      <div class="guided-title">Official Guided Downloads · 联网后官方软件下载引导</div>
+      <p class="guided-desc">
+        These selected apps do not provide official GPG-signed Ubuntu APT repos or official Flathub builds. Click below to download each official Linux <code>.deb</code> installer, then double-click it or run <code>sudo apt install ./package.deb</code>.<br>
+        以下已选软件暂无官方 GPG 签名软件源或官方 Flathub 包。请点击直达官网下载官方 Linux（<code>.deb</code>）安装包，双击或执行 <code>sudo apt install ./安装包.deb</code> 即可完成安装。
+      </p>
+      <div class="guided-actions">{links}</div>
+    </section>"#
         )
     };
 
@@ -166,6 +173,7 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; form-action 'none'; base-uri 'none';">
   <title>GoForLinux Setup Receipt — {distro}</title>
   <style>
     :root {{ color-scheme: dark; }}
@@ -173,7 +181,13 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
     .card {{ max-width: 760px; margin: 0 auto; background: #111827; border: 1px solid #1e293b; border-radius: 18px; padding: 24px; box-shadow: 0 20px 45px rgba(0,0,0,.45); }}
     .eyebrow {{ display: inline-block; font-size: 12px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: #34d399; background: rgba(16,185,129,.12); border: 1px solid rgba(16,185,129,.3); border-radius: 999px; padding: 4px 10px; }}
     h1 {{ margin: 12px 0 6px; font-size: 24px; color: #f8fafc; }}
-    .sub {{ margin: 0 0 20px; font-size: 14px; color: #94a3b8; line-height: 1.5; }}
+    .sub {{ margin: 0 0 18px; font-size: 14px; color: #94a3b8; line-height: 1.5; }}
+    .guided-hero {{ margin: 0 0 20px; background: linear-gradient(135deg, rgba(14,165,233,.14), rgba(16,185,129,.10)); border: 1px solid rgba(56,189,248,.4); border-radius: 14px; padding: 16px; }}
+    .guided-title {{ font-size: 14px; font-weight: 700; color: #7dd3fc; margin-bottom: 6px; }}
+    .guided-desc {{ margin: 0 0 12px; font-size: 13px; color: #cbd5e1; line-height: 1.55; }}
+    .guided-actions {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+    .guided-btn {{ display: inline-flex; align-items: center; gap: 8px; padding: 9px 14px; border-radius: 10px; background: #0284c7; color: #f8fafc; font-size: 13px; font-weight: 600; border: 1px solid rgba(125,211,252,.45); text-decoration: none; }}
+    .guided-btn:hover {{ background: #0369a1; text-decoration: none; }}
     .grid {{ display: grid; grid-template-columns: 1fr auto; gap: 20px; align-items: start; }}
     @media (max-width: 640px) {{ .grid {{ grid-template-columns: 1fr; }} }}
     .kv {{ display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; margin-bottom: 16px; }}
@@ -200,6 +214,7 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
       Configured with GoForLinux. Scan the QR code or share the <code>#r=</code> recipe link below to open or share this distro, driver, and software setup in the Online Recipe Workshop.<br>
       通过 GoForLinux 预配置生成。扫码或复制下方 <code>#r=</code> 配方链接，即可在在线配方工坊打开或分享同款系统与软件配置。
     </p>
+    {guided_section}
     <div class="grid">
       <div>
         <div class="kv">
@@ -216,7 +231,6 @@ pub fn render_setup_receipt_html(ctx: &ProvisionContext) -> String {
           <div class="k">Provisioned Apps / 预置应用清单</div>
           <div class="apps">{app_list}</div>
         </div>
-        {guided_section}
       </div>
       <aside class="qr-panel">
         {qr_svg}
@@ -318,5 +332,71 @@ mod tests {
             render_setup_receipt_desktop_for_path("/usr/share/goforlinux/setup-receipt.html"),
             render_setup_receipt_desktop()
         );
+    }
+
+    #[test]
+    fn setup_receipt_html_includes_static_csp_and_above_the_fold_guided_downloads() {
+        let cat: gfl_schema::RemoteCatalog =
+            serde_json::from_str(include_str!("../../../catalog/catalog.v1.json")).unwrap();
+        let distro = cat.distro("ubuntu-26.04-lts-desktop").unwrap();
+        let mut intent = gfl_schema::UserIntent {
+            schema_version: gfl_schema::SCHEMA_VERSION,
+            target: gfl_schema::TargetConfig {
+                distro_id: distro.id.clone(),
+                safety_mode: gfl_schema::SafetyMode::InteractiveStorage,
+                include_live_entry: true,
+                target_disk_serial: None,
+            },
+            identity: gfl_schema::IdentityConfig {
+                display_name: "Alex".into(),
+                username: "alex".into(),
+                password_sha512: gfl_schema::hash_password_yescrypt("Pass1234!").unwrap(),
+                hostname: "alex-pc".into(),
+                auto_login: false,
+                ssh_authorized_keys: vec![],
+                enable_ssh_server: false,
+                git_name: None,
+                git_email: None,
+            },
+            localization: gfl_schema::LocalizationConfig {
+                locale: "zh_CN.UTF-8".into(),
+                timezone: "Asia/Shanghai".into(),
+                keyboard_layout: "us".into(),
+                keyboard_variant: None,
+                region_profile: gfl_schema::RegionProfile::Cn,
+            },
+            network: Default::default(),
+            mirrors: Default::default(),
+            experience: Default::default(),
+            software: gfl_schema::SoftwareSelection {
+                preset_ids: vec![],
+                curated_ids: vec!["qq".into(), "wechat".into(), "wps".into()],
+                flatpak_ids: vec![],
+            },
+            output: Default::default(),
+        };
+        let ctx = ProvisionContext::build(&intent, distro, &cat).unwrap();
+        let html = render_setup_receipt_html(&ctx);
+        assert!(html.contains(r#"http-equiv="Content-Security-Policy""#));
+        assert!(html.contains("default-src 'none'"));
+        let guided_pos = html
+            .find("guided-hero")
+            .expect("guided hero card must be rendered");
+        let grid_pos = html
+            .find(r#"<div class="grid">"#)
+            .expect("main receipt grid present");
+        assert!(
+            guided_pos < grid_pos,
+            "guided downloads hero must appear above the fold before the main receipt grid"
+        );
+        assert!(html.contains("https://im.qq.com/linuxqq/"));
+        assert!(html.contains("https://linux.weixin.qq.com/"));
+        assert!(html.contains("https://linux.wps.cn/"));
+
+        // When no online_guided apps are selected, hero card is omitted cleanly.
+        intent.software.curated_ids.clear();
+        let ctx2 = ProvisionContext::build(&intent, distro, &cat).unwrap();
+        let html2 = render_setup_receipt_html(&ctx2);
+        assert!(!html2.contains("class=\"guided-hero\""));
     }
 }
