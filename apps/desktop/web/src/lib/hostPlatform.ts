@@ -185,6 +185,12 @@ export function getReleaseDownloadProfile(
             filename: "GoForLinux-linux-x86_64.rpm",
             url: `${downloadBase}/GoForLinux-linux-x86_64.rpm`,
           },
+          {
+            id: "linux-portable",
+            label: "GoForLinux-portable-linux-x86_64.tar.gz",
+            filename: "GoForLinux-portable-linux-x86_64.tar.gz",
+            url: `${downloadBase}/GoForLinux-portable-linux-x86_64.tar.gz`,
+          },
         ],
         cliAsset: "gfl-linux-x86_64",
         cliUrl: `${downloadBase}/gfl-linux-x86_64`,
@@ -201,9 +207,9 @@ export function getReleaseDownloadProfile(
         secondaryDownloads: [
           {
             id: "win-portable",
-            label: "GoForLinux-portable-x64.exe",
-            filename: "GoForLinux-portable-x64.exe",
-            url: `${downloadBase}/GoForLinux-portable-x64.exe`,
+            label: "GoForLinux-portable-x64.zip",
+            filename: "GoForLinux-portable-x64.zip",
+            url: `${downloadBase}/GoForLinux-portable-x64.zip`,
           },
           {
             id: "win-msi",

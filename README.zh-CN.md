@@ -62,9 +62,9 @@
 | 你的电脑系统 | 推荐下载文件 | 说明 |
 | :--- | :--- | :--- |
 | **Windows 10 / 11 (x64)** | `GoForLinux-setup-x64.exe`（推荐） | 标准安装包，安装后可一键打开网页版分享的配方链接 |
-| **Windows 10 / 11 (x64)** | `GoForLinux-portable-x64.exe` + `gfl-helper.exe` / `GoForLinux-x64.msi` | 免安装便携版（需与 `gfl-helper.exe` 放在同一文件夹）/ 企业 MSI 安装包 |
+| **Windows 10 / 11 (x64)** | `GoForLinux-portable-x64.zip` / `GoForLinux-x64.msi` | 免安装便携压缩包（完整解压后运行 `GoForLinux-portable-x64.exe`）/ 企业 MSI 安装包 |
 | **macOS (Apple Silicon)** | `GoForLinux-macos-arm64.dmg` | M 系列 Mac 原生应用，可为 x86_64 PC 制作 Linux 启动盘 |
-| **Linux (x86_64)** | `GoForLinux-linux-amd64.deb` / `GoForLinux-linux-x86_64.rpm` | Debian / Ubuntu / Fedora 原生安装包 |
+| **Linux (x86_64)** | `GoForLinux-linux-amd64.deb` / `GoForLinux-linux-x86_64.rpm` / `GoForLinux-portable-linux-x86_64.tar.gz` | Debian / Ubuntu / Fedora 原生安装包，或通用免安装便携压缩包 |
 | **命令行版本 (`gfl`)** | `gfl.exe` / `gfl-macos-arm64` / `gfl-linux-x86_64` | 适合运维与自动化脚本的单文件 CLI |
 
 **首次打开小提示**：

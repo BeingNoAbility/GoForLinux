@@ -367,9 +367,10 @@ jobs:
 
             # Preserve the exact SemVer portable EXE BEFORE the WiX MSI pass overwrites
             # `src-tauri/target/release/goforlinux-desktop.exe` with the numeric `$msiVer`.
-            New-Item -ItemType Directory -Force -Path "..\..\dist-release" | Out-Null
+            $portableStage = Join-Path $env:RUNNER_TEMP "portable-win-stage"
+            New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
             Copy-Item -Path "src-tauri/target/release/goforlinux-desktop.exe" `
-              -Destination "..\..\dist-release\GoForLinux-portable-x64.exe" -Force
+              -Destination (Join-Path $portableStage "GoForLinux-portable-x64.exe") -Force
 
             $baseConf["version"] = $msiVer
             $msiConfPath = Join-Path $env:RUNNER_TEMP "tauri.msi.version.conf.json"
@@ -395,8 +396,9 @@ jobs:
             "target/release/gfl-helper.exe",
             "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe"
           )
-          if (Test-Path "dist-release/GoForLinux-portable-x64.exe") {
-            $peTargets += "dist-release/GoForLinux-portable-x64.exe"
+          $preservedPortable = Join-Path $env:RUNNER_TEMP "portable-win-stage\GoForLinux-portable-x64.exe"
+          if (Test-Path $preservedPortable) {
+            $peTargets += $preservedPortable
           }
           python scripts/check-windows-pe-imports.py @peTargets
 
@@ -441,14 +443,26 @@ jobs:
           }
           Copy-Item -Path $msiFiles[0].FullName -Destination "dist-release/GoForLinux-x64.msi" -Force
 
-          if (-not (Test-Path "dist-release/GoForLinux-portable-x64.exe")) {
+          $portableStage = Join-Path $env:RUNNER_TEMP "portable-win-stage"
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          $portableExe = Join-Path $portableStage "GoForLinux-portable-x64.exe"
+          if (-not (Test-Path $portableExe)) {
             Copy-Item -Path "apps/desktop/src-tauri/target/release/goforlinux-desktop.exe" `
-              -Destination "dist-release/GoForLinux-portable-x64.exe" -Force
+              -Destination $portableExe -Force
           }
+          Copy-Item -Path "target/release/gfl-helper.exe" `
+            -Destination (Join-Path $portableStage "gfl-helper.exe") -Force
+          $portableZip = "dist-release/GoForLinux-portable-x64.zip"
+          Remove-Item -Force -ErrorAction SilentlyContinue $portableZip
+          & 7z a -tzip -mx=9 $portableZip $portableExe (Join-Path $portableStage "gfl-helper.exe") | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z failed to build $portableZip" }
+          $zipListing = & 7z l $portableZip | Out-String
+          if ($zipListing -notmatch "GoForLinux-portable-x64\.exe" -or $zipListing -notmatch "gfl-helper\.exe") {
+            throw "Portable zip $portableZip is missing GoForLinux-portable-x64.exe or gfl-helper.exe"
+          }
+
           Copy-Item -Path "target/release/gfl.exe" `
             -Destination "dist-release/gfl.exe" -Force
-          Copy-Item -Path "target/release/gfl-helper.exe" `
-            -Destination "dist-release/gfl-helper.exe" -Force
 
           Get-ChildItem "dist-release" | Format-Table Name, Length -AutoSize
 
@@ -605,12 +619,26 @@ jobs:
           fi
           cp -f "$RPM_SRC" "dist-release/GoForLinux-linux-x86_64.rpm"
 
+          PORTABLE_STAGE="$(mktemp -d)"
+          trap 'rm -rf "$PORTABLE_STAGE"' EXIT
           install -m 0755 "apps/desktop/src-tauri/target/release/goforlinux-desktop" \
-            "dist-release/GoForLinux-portable-linux-x86_64"
+            "${PORTABLE_STAGE}/GoForLinux-portable-linux-x86_64"
+          install -m 0755 "target/release/gfl-helper" \
+            "${PORTABLE_STAGE}/gfl-helper"
+          tar -czf "dist-release/GoForLinux-portable-linux-x86_64.tar.gz" \
+            -C "$PORTABLE_STAGE" "GoForLinux-portable-linux-x86_64" "gfl-helper"
+          TAR_LIST="$(tar -tzf "dist-release/GoForLinux-portable-linux-x86_64.tar.gz")"
+          grep -qx 'GoForLinux-portable-linux-x86_64' <<<"$TAR_LIST" || {
+            echo "::error::Linux portable tarball missing GoForLinux-portable-linux-x86_64"
+            exit 1
+          }
+          grep -qx 'gfl-helper' <<<"$TAR_LIST" || {
+            echo "::error::Linux portable tarball missing sibling gfl-helper"
+            exit 1
+          }
+
           install -m 0755 "target/release/gfl" \
             "dist-release/gfl-linux-x86_64"
-          install -m 0755 "target/release/gfl-helper" \
-            "dist-release/gfl-helper-linux-x86_64"
 
           ls -lh dist-release
 
@@ -818,7 +846,6 @@ jobs:
             "dist-release/GoForLinux-macos-arm64.dmg"
 
           install -m 0755 "target/release/gfl" "dist-release/gfl-macos-arm64"
-          install -m 0755 "target/release/gfl-helper" "dist-release/gfl-helper-macos-arm64"
           ls -lh dist-release
 
       - name: Upload macOS arm64 release bundle
@@ -864,27 +891,21 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x \
-            release-assets/GoForLinux-portable-linux-x86_64 \
             release-assets/gfl-linux-x86_64 \
-            release-assets/gfl-helper-linux-x86_64 \
-            release-assets/gfl-macos-arm64 \
-            release-assets/gfl-helper-macos-arm64
+            release-assets/gfl-macos-arm64
 
           REQUIRED_FILES=(
             "GoForLinux-setup-x64.exe"
-            "GoForLinux-portable-x64.exe"
+            "GoForLinux-portable-x64.zip"
             "GoForLinux-x64.msi"
             "gfl.exe"
-            "gfl-helper.exe"
             "GoForLinux-linux-amd64.deb"
             "GoForLinux-linux-x86_64.rpm"
-            "GoForLinux-portable-linux-x86_64"
+            "GoForLinux-portable-linux-x86_64.tar.gz"
             "gfl-linux-x86_64"
-            "gfl-helper-linux-x86_64"
             "GoForLinux-macos-arm64.dmg"
             "GoForLinux-macos-arm64.app.tar.gz"
             "gfl-macos-arm64"
-            "gfl-helper-macos-arm64"
           )
           for req in "${REQUIRED_FILES[@]}"; do
             if [[ ! -s "release-assets/${req}" ]]; then
@@ -932,31 +953,60 @@ jobs:
         run: |
           set -euo pipefail
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
-          cat <<'EOF' > "$NOTES_FILE"
-          ## Which File Should I Download? / 下载文件选哪一个？
+          cat <<EOF > "$NOTES_FILE"
+          [English](#english) | [简体中文](#简体中文)
 
-          ### Windows 10 / 11 (x64)
-          - **`GoForLinux-setup-x64.exe` / `GoForLinux_*_x64-setup.exe` (Recommended / 推荐绝大多数 Windows 用户)** — Graphical Windows 10/11 desktop wizard (Ubuntu 26.04 LTS Clean Flatpak Edition + GPT 3-Partition Raw ISO + Dual-Boot Doctor + Raw ISO Pass-Through) with bundled `gfl-helper.exe` and `goforlinux://` recipe links from the [Online Recipe Studio](https://beingnoability.github.io/GoForLinux/).
-          - **`GoForLinux-portable-x64.exe` + `gfl-helper.exe` (Portable GUI / 免安装便携版)** — Zero-install graphical desktop wizard (keep `gfl-helper.exe` beside the portable `.exe` for isolated privileged flashing).
-          - **`GoForLinux-x64.msi` / `GoForLinux_*_x64_en-US.msi` (Enterprise MSI / 企业与机房分发包)** — Standard Windows Installer MSI package (bundles `gfl-helper.exe`).
-          - **`gfl.exe` (Headless CLI Only / 仅限终端命令行)** — Command-line automation tool for PowerShell / lab deployment.
+          ## English
 
-          ### macOS Apple Silicon (M1 / M2 / M3 / M4 `arm64`)
-          - **`GoForLinux-macos-arm64.dmg` / `GoForLinux_*_aarch64.dmg` (Recommended / 推荐 Mac 用户)** — Graphical macOS desktop wizard for flashing pre-configured **x86_64 UEFI Ubuntu 26.04 LTS USB installers** and verified Raw ISOs for Intel/AMD PCs (bundles `gfl-helper` inside `GoForLinux.app`).
-          - **`GoForLinux_*_aarch64.app.tar.gz`** — Portable `.app` bundle archive.
-          - **`gfl-macos-arm64` & `gfl-helper-macos-arm64`** — Standalone macOS `arm64` headless CLI and helper binaries.
+          ### What's New
+          - Maintenance release with stability and usability improvements.
+          - Full technical changes: [view commits for ${TAG_NAME}](https://github.com/${REPO}/commits/${TAG_NAME})
 
-          ### Linux (`x86_64` / `amd64`)
-          - **`GoForLinux-linux-amd64.deb` / `GoForLinux_*_amd64.deb` (Ubuntu / Debian / Linux Mint)** — Install via `sudo apt install ./GoForLinux-linux-amd64.deb` (installs `/usr/libexec/gfl-helper` + Polkit policy for isolated privilege separation).
-          - **`GoForLinux-linux-x86_64.rpm` / `GoForLinux-*.x86_64.rpm` (Fedora / RHEL / openSUSE)** — Install via `sudo dnf install ./GoForLinux-linux-x86_64.rpm`.
-          - **`GoForLinux-portable-linux-x86_64`, `gfl-linux-x86_64`, & `gfl-helper-linux-x86_64`** — Standalone desktop GUI, CLI, and privileged helper binaries.
+          ### Which File Should I Download?
+
+          | Operating System | Architecture | File to Download | Notes |
+          | :--- | :--- | :--- | :--- |
+          | **Windows 10 / 11** | x64 (Intel / AMD) | \`GoForLinux-setup-x64.exe\` | **Recommended** — Standard installer |
+          | **Windows 10 / 11** | x64 (Intel / AMD) | \`GoForLinux-portable-x64.zip\` | Portable — Extract all files and open \`GoForLinux-portable-x64.exe\` |
+          | **Windows 10 / 11** | x64 (Intel / AMD) | \`GoForLinux-x64.msi\` | Enterprise MSI installer |
+          | **macOS** | Apple Silicon (M1–M4 / arm64) | \`GoForLinux-macos-arm64.dmg\` | **Recommended** — Drag into Applications |
+          | **macOS** | Apple Silicon (M1–M4 / arm64) | \`GoForLinux-macos-arm64.app.tar.gz\` | Portable \`.app\` archive |
+          | **Linux (Ubuntu / Debian / Mint)** | x86_64 (amd64) | \`GoForLinux-linux-amd64.deb\` | **Recommended** — \`sudo apt install ./GoForLinux-linux-amd64.deb\` |
+          | **Linux (Fedora / openSUSE)** | x86_64 | \`GoForLinux-linux-x86_64.rpm\` | \`sudo dnf install ./GoForLinux-linux-x86_64.rpm\` |
+          | **Linux (Other distros)** | x86_64 | \`GoForLinux-portable-linux-x86_64.tar.gz\` | Portable — Extract and run \`./GoForLinux-portable-linux-x86_64\` |
+          | **Command Line (CLI)** | Windows / macOS / Linux | \`gfl.exe\` / \`gfl-macos-arm64\` / \`gfl-linux-x86_64\` | Terminal tool for scripts and automation |
+
+          > **First-Run Tips**
+          > - **Windows**: If SmartScreen prompts on an unsigned community build, verify the checksum in \`SHA256SUMS.txt\` and click **More info -> Run anyway**.
+          > - **macOS**: If Gatekeeper prompts on first launch, run \`xattr -cr /Applications/GoForLinux.app\` in Terminal or allow it in **System Settings -> Privacy & Security**.
+          > - **Web Studio**: Preview desktop styles and build shareable links online at [beingnoability.github.io/GoForLinux](https://beingnoability.github.io/GoForLinux/).
 
           ---
 
-          > **Unsigned Community Build Tips / 社区构建安全提示**:
-          > - **Windows SmartScreen**: Verify the SHA-256 checksum against `SHA256SUMS.txt`, then click **More info -> Run anyway** (**更多信息 -> 仍要运行**).
-          > - **macOS Gatekeeper**: On ad-hoc signed builds, run `xattr -cr /Applications/GoForLinux.app` in Terminal or allow in **System Settings -> Privacy & Security -> Open Anyway** (**系统设置 -> 隐私与安全性 -> 仍要打开**).
-          > - **SLSA Build Provenance**: Verify cryptographic GitHub Actions provenance with `gh attestation verify <downloaded-file> --repo BeingNoAbility/GoForLinux`.
+          ## 简体中文
+
+          ### 本版更新
+          - 常规维护更新，进一步提升稳定性与使用体验。
+          - 技术细节与完整改动见：[查看 ${TAG_NAME} 提交记录](https://github.com/${REPO}/commits/${TAG_NAME})
+
+          ### 下载哪一个文件？
+
+          | 操作系统 | 芯片架构 | 下载文件 | 说明 |
+          | :--- | :--- | :--- | :--- |
+          | **Windows 10 / 11** | x64（常见 Intel / AMD 电脑） | \`GoForLinux-setup-x64.exe\` | **推荐** — 标准安装版，双击安装即可 |
+          | **Windows 10 / 11** | x64（常见 Intel / AMD 电脑） | \`GoForLinux-portable-x64.zip\` | 免安装便携版，请完整解压后双击 \`GoForLinux-portable-x64.exe\` |
+          | **Windows 10 / 11** | x64（常见 Intel / AMD 电脑） | \`GoForLinux-x64.msi\` | 企业与机房部署 MSI 安装包 |
+          | **macOS** | Apple Silicon（M1–M4 芯片） | \`GoForLinux-macos-arm64.dmg\` | **推荐** — 打开后拖入「应用程序」即可 |
+          | **macOS** | Apple Silicon（M1–M4 芯片） | \`GoForLinux-macos-arm64.app.tar.gz\` | 便携应用压缩包 |
+          | **Linux（Ubuntu / Debian / Mint）** | x86_64（amd64） | \`GoForLinux-linux-amd64.deb\` | **推荐** — 执行 \`sudo apt install ./GoForLinux-linux-amd64.deb\` |
+          | **Linux（Fedora / openSUSE）** | x86_64 | \`GoForLinux-linux-x86_64.rpm\` | 执行 \`sudo dnf install ./GoForLinux-linux-x86_64.rpm\` |
+          | **Linux（其他发行版）** | x86_64 | \`GoForLinux-portable-linux-x86_64.tar.gz\` | 免安装便携版，解压后运行 \`./GoForLinux-portable-linux-x86_64\` |
+          | **命令行工具（CLI）** | Windows / macOS / Linux | \`gfl.exe\` / \`gfl-macos-arm64\` / \`gfl-linux-x86_64\` | 终端命令行版本，适合脚本与自动化部署 |
+
+          > **首次打开提示**
+          > - **Windows**：社区未签名构建首次运行若弹出 SmartScreen 提示，可先核对 \`SHA256SUMS.txt\`，再点击 **更多信息 -> 仍要运行**。
+          > - **macOS**：首次打开如遇安全提示，请在终端执行一次 \`xattr -cr /Applications/GoForLinux.app\`，或在 **系统设置 -> 隐私与安全性** 中点击 **仍要打开**。
+          > - **在线配方工坊**：无需安装即可在浏览器预览桌面风格并生成分享链接：[beingnoability.github.io/GoForLinux](https://beingnoability.github.io/GoForLinux/)。
           EOF
 
           # Strip leading 10-space indentation from heredoc block

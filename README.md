@@ -62,9 +62,9 @@ Want to switch to Linux without spending hours setting up graphics drivers, inpu
 | Platform | Recommended Asset | Notes |
 | :--- | :--- | :--- |
 | **Windows 10 / 11 (x64)** | `GoForLinux-setup-x64.exe` *(Recommended)* | Standard desktop installer; supports opening `goforlinux://` links from the Web Studio |
-| **Windows 10 / 11 (x64)** | `GoForLinux-portable-x64.exe` + `gfl-helper.exe` / `GoForLinux-x64.msi` | Portable version (keep `gfl-helper.exe` in the same folder) / Enterprise MSI |
+| **Windows 10 / 11 (x64)** | `GoForLinux-portable-x64.zip` / `GoForLinux-x64.msi` | Portable archive (extract all and run `GoForLinux-portable-x64.exe`) / Enterprise MSI |
 | **macOS (Apple Silicon)** | `GoForLinux-macos-arm64.dmg` | Native ARM64 app for creating bootable drives for x86_64 PCs |
-| **Linux (x86_64)** | `GoForLinux-linux-amd64.deb` / `GoForLinux-linux-x86_64.rpm` | Native packages for Debian / Ubuntu / Fedora |
+| **Linux (x86_64)** | `GoForLinux-linux-amd64.deb` / `GoForLinux-linux-x86_64.rpm` / `GoForLinux-portable-linux-x86_64.tar.gz` | Native packages for Debian / Ubuntu / Fedora, or portable tarball for other distros |
 | **Command-Line (`gfl`)** | `gfl.exe` / `gfl-macos-arm64` / `gfl-linux-x86_64` | Single-binary headless CLI for scripting and lab automation |
 
 **First-Run Notes**:
